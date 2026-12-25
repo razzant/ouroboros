@@ -165,8 +165,8 @@ NAVIGATION_WORDS = {
         PACKET_DELIVERY: (
             "## Governance navigation (index of sources not inlined)",
             "This packet delivers the supplied rules and selected sections as governance evidence. A chapter may arrive in "
-            "parts, so a passage that a part calls above or below may be indexed only. This row has no "
-            "repository tools: indexed-only ranges were NOT delivered as governance. State any remaining uncertainty."),
+            "parts, so a passage that a part calls above or below may not be here. This row has no repository tools: "
+            "what is only named or indexed was NOT delivered as governance. State any remaining uncertainty."),
         RETRIEVING_DELIVERY: (
             "## Governance navigation (read on demand)",
             "The rules above are the ones this change activates. Available sources below remain complete on disk "
@@ -275,6 +275,16 @@ def _row(path: str, tier: int, disposition: str, chars: int, reason: str) -> dic
             "chars": int(chars), "reason": reason}
 
 
+def _omitted(text: str) -> bool:
+    return text.startswith("[⚠️ OMISSION") or not text.strip()
+
+
+def _whole_row(path: str, tier: int, text: str, reason: str) -> dict:
+    """A document the brief carries whole, unless it could not be loaded: the brief says so in its place."""
+    return (_row(path, tier, "navigation", 0, "it could not be loaded, as its place in the brief says") if _omitted(text)
+            else _row(path, tier, "inline", len(text), reason))
+
+
 def _render(title: str, text: str) -> str:
     return f"## {title}\n\n{text}"
 
@@ -300,13 +310,13 @@ def _book_sources(book) -> tuple:
 
 
 def _book_navigation(repo_dir: Path, book_id: str, book, load_doc, *, instructions: bool = True,
-                     inline: str = "") -> str:
+                     inline: str = "", touched: Iterable[str] = ()) -> str:
     from ouroboros.context_layout import book_navigation, generate_doc_nav_map
     from ouroboros.reference_books import BOOK_ENTRYPOINTS
 
     entrypoint = BOOK_ENTRYPOINTS[book_id]
     if book is not None:
-        return book_navigation(book, instructions=instructions, inline=inline)
+        return book_navigation(book, instructions=instructions, inline=inline, lines_of=frozenset(touched))
     # No book: map whatever the entrypoint reader returns, so the document stays
     # named and addressable even when its membership cannot be assembled.
     text = load_doc(repo_dir, entrypoint, on_missing="explicit")
@@ -360,7 +370,8 @@ def navigation_material(layer: str, delivery: str, *, packet_frames: bool = Fals
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): a layer's governance navigation
     as its renderer composes it for ``delivery``, over placeholders (the subject's documents, the sources a skill
     owes). The documents it names, their headings and the guides' own text are not here."""
-    from ouroboros.context_layout import PACKET_ATLAS, PACKET_CHAPTER_DIR, PACKET_INDEX, design_navigation
+    from ouroboros.context_layout import (PACKET_ATLAS, PACKET_CHANGE_INDEX, PACKET_CHAPTER_DIR, PACKET_INDEX,
+                                          design_navigation)
     from ouroboros.tools.review_helpers import GOVERNANCE_OMISSION
 
     words = NAVIGATION_WORDS.get(layer, {})
@@ -375,9 +386,11 @@ def navigation_material(layer: str, delivery: str, *, packet_frames: bool = Fals
                 pointers += [_DESIGN_SCREEN_GAP, _left_out_line([(_DESIGN_SCREEN_PATH, 0)], {})]
             pointers.extend(design_navigation("", source="⟨source⟩", disclosure=note, compact=compact) for note in notes)
             pointers.append(_INVARIANTS_UNAVAILABLE)
+        # a result's packet has no index of the books: its identity keeps the words it had
+        index = [PACKET_CHANGE_INDEX if layer in (BODY_LAYER, SKILL_LAYER) else PACKET_INDEX,
+                 PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS] if delivery == PACKET_DELIVERY else []
         return [*(text.format(required="⟨required⟩") for text in words.get(delivery, ())), *omissions,
-                *(pointers if layer == BODY_LAYER else ()), *([PACKET_INDEX, PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS]
-                  if delivery == PACKET_DELIVERY else ())]
+                *(pointers if layer == BODY_LAYER else ()), *index]
     heading, with_rules, without_rules, subject_words = words["every"]
     (tail,) = words[delivery]
     return [heading, *(rules + subject_words + tail for rules in (with_rules, without_rules)),
@@ -475,7 +488,7 @@ def _contract_text(root: Path, path: str) -> str:
 def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklist_section_text: str,
                          manifest_facts: Any) -> GovernanceContext:
     """The skill layer (module docstring): tiers by the manifest's facts, never by a verdict."""
-    from ouroboros.context_layout import PACKET_INDEX, generate_doc_nav_map
+    from ouroboros.context_layout import PACKET_CHANGE_INDEX, generate_doc_nav_map
     from ouroboros.tools.review_helpers import load_governance_doc
 
     root = Path(repo_dir)
@@ -496,8 +509,8 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
                      "a rule of this repository's own code; a skill payload is not it"))
     bible = load_governance_doc(root, BIBLE_PATH, on_missing="explicit")
     tier1.append((BIBLE_PATH, bible))
-    inline_texts[BIBLE_PATH] = bible
-    rows.append(_row(BIBLE_PATH, 1, "inline", len(bible), "tier 1: every reviewer carries it"))
+    inline_texts.update({} if _omitted(bible) else {BIBLE_PATH: bible})
+    rows.append(_whole_row(BIBLE_PATH, 1, bible, "tier 1: every reviewer carries it"))
     rows.append(_row(CHECKLISTS_ARCHIVE_PATH, 1, NOT_APPLICABLE_DISPOSITION, 0,
                      "standing disclosures of the body's own changes; not a skill rule"))
     plugin_facts = sorted(declares & set(SKILL_PLUGIN_API_FACTS))
@@ -519,7 +532,7 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
         elif packet:
             selected.append((path, text))
             inline_texts[path] = text
-            rows.append(_row(path, 2, "inline", len(text), reason))
+            rows.append(_whole_row(path, 2, text, reason))
         else:
             rows.append(_row(path, 2, "required", len(text), f"{reason}; read it in full"))
     maps: list[str] = []
@@ -541,7 +554,7 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
     required_names = [row["path"] for row in rows if row["disposition"] == "required"]
     heading, words = NAVIGATION_WORDS[SKILL_LAYER][PACKET_DELIVERY if packet else RETRIEVING_DELIVERY]
     navigation = _join([heading, words.format(required=", ".join(f"`{name}`" for name in required_names)),
-                        PACKET_INDEX if packet else "", *maps])
+                        PACKET_CHANGE_INDEX if packet else "", *maps])
     stable_inline = _join(_render(title, text) for title, text in tier1)
     selected_inline = _join(_render(title, text) for title, text in selected)
     return GovernanceContext(
@@ -613,9 +626,10 @@ def governance_context(
     (``review_admission.pack_carries``); ``packet_frames`` describes frozen input, not pixel delivery.
     ``fallback`` hands a selection derived
     from this one the fallback this one already built."""
+    touched_paths = tuple(touched_paths or ())
     call = dict(locals())  # this selection's arguments: a selection derived from it overrides only what differs
     settled = dict(settled or {})
-    from ouroboros.context_layout import PACKET_INDEX, design_navigation, design_section
+    from ouroboros.context_layout import PACKET_CHANGE_INDEX, design_navigation, design_section
     from ouroboros.tools.review_helpers import load_checklist_section, load_governance_doc
 
     if layer not in GOVERNANCE_LAYERS:
@@ -661,12 +675,12 @@ def governance_context(
     for path in (BIBLE_PATH, CHECKLISTS_ARCHIVE_PATH):
         if path in carried:
             already = load_governance_doc(root, path, on_missing="silent")
-            rows.append(_row(path, 1, "inline", len(already), carried[path]))
+            rows.append(_whole_row(path, 1, already, carried[path]))
             continue
         text = load_governance_doc(root, path, on_missing="explicit")
         tier1.append((path, text))
-        inline_texts[path] = text
-        rows.append(_row(path, 1, "inline", len(text), "tier 1: every reviewer carries it"))
+        inline_texts.update({} if _omitted(text) else {path: text})
+        rows.append(_whole_row(path, 1, text, "tier 1: every reviewer carries it"))
     packet = str(delivery or PACKET_DELIVERY) == PACKET_DELIVERY
     # Read alone, not through the book: a broken sibling chapter must not take the invariants with it. Exact
     # bytes, as book sources keep them, so a caller suppressing a duplicate compares like with like.
@@ -748,7 +762,7 @@ def governance_context(
     chapter_text = {chapter.source_path: chapter.text for chapter in dev_chapters}
     chapter_text.update((address, text) for _order, address, text, _reason in dev_units)
     chapter_text[DESIGN_PATH] = design_text
-    design_missing = design_text.startswith("[⚠️ OMISSION") or not design_text.strip()
+    design_missing = _omitted(design_text)
     bible_path, principles_path = _DESIGN_BIBLE_PATH, _DESIGN_PRINCIPLES_PATH
     bible_title, principles = (None, None) if design_missing else _design_excerpts(design_text, chapter_text)
     bible_absent = "design bible excerpt unavailable; the source has no design bible section"
@@ -844,10 +858,11 @@ def governance_context(
     navigation = _join([
         nav_heading, nav_words,
         "\n".join(pointer for pointer in pointers if pointer),
-        PACKET_INDEX if packet else "",
+        PACKET_CHANGE_INDEX if packet else "",
         _left_out_line(left_out, inline_texts) if packet else "",
         design_map,
-        *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet,
+        # an introduction that names a touched file was skipped above because this index carries it
+        *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet, touched=touched | arch_introduced | dev_introduced,
                            inline="\n".join(text for _title, text in tier1 + selected)) for book_id, book in ((DEVELOPMENT_BOOK_ID, dev_book),
                                                                                   (ARCHITECTURE_BOOK_ID, arch_book))),
     ])

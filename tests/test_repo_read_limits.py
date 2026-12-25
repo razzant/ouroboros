@@ -255,9 +255,9 @@ def test_wake_context_carries_the_resident_body_map(tmp_path):
     assert "This is the map of my body." in context
     for path, opening in (("docs/architecture/01-runtime.md", "How I keep work alive."),
                           ("docs/architecture/02-tools.md", "What my tools let me do.")):
-        assert f"Source: `{path}`\n{opening}" in context
+        assert f"\n`{path}`\n{opening}" in context
     assert "### Reference Atlas\n- `docs/DESIGN.md` — the visual semantics." in context
-    assert "- Review protocol: `docs/development/01-review.md`" in context
+    assert "`docs/development/<name>.md`:\n01-review: Review protocol" in context
     for body in ("RUNTIME_CHAPTER_BODY", "TOOLS_CHAPTER_BODY", "HANDBOOK_BODY"):
         assert body not in context  # chapters are read on demand
     assert "## ARCHITECTURE.md" not in context and "## DEVELOPMENT.md" not in context

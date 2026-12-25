@@ -12,6 +12,7 @@ import { modelCatalog } from './model_catalog_store.js';
 import { canChooseTier, routeTiers, tierChoices } from './processing_choice.js';
 import { commitSetting, outcomeLine, paintWithRow, settingsReadMessage, settingsSnapshot } from './settings_controls.js';
 import { deploymentOf, safetyExitsNote } from './settings_policy.js';
+import { fmt } from './i18n.js';
 import { rowById } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 
@@ -33,8 +34,8 @@ export function effectiveSupervisorWords(settings = {}) {
     const localLight = isChecked(settings?.USE_LOCAL_LIGHT);
     const localMain = isChecked(settings?.USE_LOCAL_MAIN);
     const main = String(settings?.OUROBOROS_MODEL ?? '').trim();
-    if (light) return `Uses Light: ${modelName(light)}${localLight ? ' (local)' : ''}`;
-    if (main) return `Uses Main (via Light): ${modelName(main)}${(localLight || localMain) ? ' (local)' : ''}`;
+    if (light) return fmt(localLight ? 'Uses Light: {model} (local)' : 'Uses Light: {model}', { model: modelName(light) });
+    if (main) return fmt(localLight || localMain ? 'Uses Main (via Light): {model} (local)' : 'Uses Main (via Light): {model}', { model: modelName(main) });
     return 'The Light model';
 }
 
@@ -60,15 +61,14 @@ export function secondCheckWords(recheck, settings = {}) {
     if (dedicated) {
         const account = String(settings?.[SAFETY_RECHECK_ACCOUNT_KEY] ?? '').trim();
         const tier = String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '').trim();
-        const parts = [modelName(dedicated), account && `account ${account}`, tier].filter(Boolean);
-        return parts.join(' · ');
+        return fmt(['{model}', account && 'account {account}', tier].filter(Boolean).join(' · '), { model: modelName(dedicated), account });
     }
     if (!recheck?.rowId) return 'Off';
     if (recheck.offReason === 'row_disabled') return 'Off: the legacy marked agent is disabled';
     if (recheck.offReason === 'delegation_off') return 'Off: Delegation is off in Agents';
     if (recheck.offReason === 'remote_engine') return 'Off: the legacy marked agent runs on a remote engine';
     if (recheck.offReason === 'placement_unreadable') return 'Off: engine placement map is unreadable';
-    return `${agentRowHandle(recheck.rowId, settings)} (from Agents)`;
+    return fmt('{agent} (from Agents)', { agent: agentRowHandle(recheck.rowId, settings) });
 }
 
 /**
@@ -78,7 +78,7 @@ export function secondCheckWords(recheck, settings = {}) {
 export function safetyFacts(settings = {}) {
     const deployment = deploymentOf(settings?._meta);
     if (deployment?.checker) {
-        return { fixed: true, supervisor: `${modelName(deployment.checker.model)} · Set by your organization`,
+        return { fixed: true, supervisor: fmt('{model} · Set by your organization', { model: modelName(deployment.checker.model) }),
             secondCheck: 'None. Your organization’s Supervisor decides alone.', secondCheckMore: '',
             exits: safetyExitsNote(deployment), organizationRules: Boolean(deployment.organization_rules) };
     }
@@ -139,12 +139,12 @@ export function spareWords(walks, verdicts, span) {
     }
     const answered = [...byModel.values()].reduce((sum, count) => sum + count, 0);
     const missed = walks.length - answered;
-    return [
-        answered ? `${answered} safety ${answered === 1 ? 'check was' : 'checks were'} answered by a spare model ${span}, because`
-            + ` the Supervisor's own model gave no answer: ${[...byModel].map(([name, count]) => `${name} ×${count}`).join(', ')}.` : '',
-        missed ? `${missed} ${missed === 1 ? 'check' : 'checks'} went to the spare models ${answered ? 'and' : span + ' and'} got no answer.` : '',
-        checked,
-    ].filter(Boolean).join(' ');
+    const unanswered = missed === 1 ? 'check went to the spare models' : 'checks went to the spare models';
+    if (!answered) return `${missed} ${unanswered} ${span} and got no answer. ${checked}`;
+    // A line that names models is one phrase: its names, counts and span are values.
+    return fmt([`{answered} safety ${answered === 1 ? 'check was' : 'checks were'} answered by a spare model {span}, because the Supervisor's own model gave no answer: {models}.`,
+        missed ? `{missed} ${unanswered} and got no answer.` : '', '{checked}'].filter(Boolean).join(' '),
+    { answered, span: { own: span }, models: [...byModel].map(([name, count]) => `${name} ×${count}`).join(', '), missed, checked: { own: checked } });
 }
 
 const RULES_SAVED = 'Saved · applies from the next task or turn';
@@ -154,7 +154,7 @@ let unsavedRules = null;  // text typed and not saved survives leaving the page,
  *  a failed after-step); `{ text, tone, details }`. */
 export function rulesSaveWords(outcome, row = rowById(SAFETY_RULES_KEY)) {
     if (outcome?.state === 'saved' || outcome?.state === 'unchanged') {
-        return { text: outcome.message ? `${RULES_SAVED}. ${outcome.message}` : RULES_SAVED, tone: outcome.message ? 'warn' : 'ok', details: '' };
+        return { text: outcome.message ? fmt('{line}. {message}', { line: { own: RULES_SAVED }, message: outcome.message }) : RULES_SAVED, tone: outcome.message ? 'warn' : 'ok', details: '' };
     }
     const line = outcomeLine(row, outcome);
     return { text: line?.text || 'Not saved.', tone: line?.tone || 'danger', details: line?.details || '' };
@@ -354,6 +354,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             const opt = globalThis.document.createElement('option');
             opt.value = value;
             opt.textContent = value;
+            opt.setAttribute('data-i18n-authored', '');  // a key someone named
             sourceSelect.appendChild(opt);
         }
     };
@@ -384,17 +385,17 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         const legacyActive = Boolean(legacyRow && !recheck.offReason);
         legacyNote.hidden = !legacyRow;
         if (legacyRow) {
-            const handle = agentRowHandle(recheck.rowId, settings);
+            const agent = agentRowHandle(recheck.rowId, settings);
             const eff = String(legacyRow.effort || '').trim() || 'low';  // as the host runs the mark: no effort is low (safety_evidence)
             // A level the model's name carries is the one sent, now and after Save; the route grammar reads `@default` as `claudexor::`.
             const { source, model } = splitSecondCheckRoute(legacyRow.route?.target_id);
             const named = source.startsWith('subscription:') && compoundSessionEffort(`claudexor::${source.slice(13)}=${model}`);
             if (legacyActive && !named && eff !== 'high') {
-                legacyNote.textContent = `Currently using legacy Agents mark (${handle}, ${eff} effort). Saving here switches to High effort; leave unsaved to keep your current Agents mark, or choose Turn off.`;
+                legacyNote.textContent = fmt('Currently using legacy Agents mark ({agent}, {effort} effort). Saving here switches to High effort; leave unsaved to keep your current Agents mark, or choose Turn off.', { agent, effort: { own: eff } });
             } else if (legacyActive) {
-                legacyNote.textContent = `Currently using legacy Agents mark (${handle}). ${named ? `The model name sets ${named} effort. ` : ''}Save here to manage it directly, or choose Turn off.`;
+                legacyNote.textContent = fmt(`Currently using legacy Agents mark ({agent}). ${named ? 'The model name sets {effort} effort. ' : ''}Save here to manage it directly, or choose Turn off.`, { agent, effort: { own: named } });
             } else {
-                legacyNote.textContent = `Legacy Agents mark (${handle}) is currently off (${secondCheckWords(recheck, settings)}). Save a model here to turn Second check on, or choose Turn off to clear the mark.`;
+                legacyNote.textContent = fmt('Legacy Agents mark ({agent}) is currently off ({why}). Save a model here to turn Second check on, or choose Turn off to clear the mark.', { agent, why: { own: secondCheckWords(recheck, settings) } });
             }
         }
         if (!dirty) {
@@ -464,12 +465,12 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
                 dirty = false;
                 await read();
                 if (gone) return;
-                say({ text: `Saved, with a follow-up error: ${msg}`, tone: 'warn' });
+                say({ text: fmt('Saved, with a follow-up error: {message}', { message: msg }), tone: 'warn' });
             } else if (err?.status === 409 && code === 'settings_changed_elsewhere') {
                 dirty = false;
                 await read();
                 if (gone) return;
-                say({ text: `Changed elsewhere. ${msg}`, tone: 'danger' });
+                say({ text: fmt('Changed elsewhere. {message}', { message: msg }), tone: 'danger' });
             } else if (!err?.status && !body.error && !saved) {
                 say({ text: 'Outcome unknown — checking saved settings…', tone: 'warn' });
                 const latest = await read();
@@ -489,7 +490,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
                         : 'Outcome unknown — could not confirm saved settings; review and retry if needed.', tone: 'warn' });
                 }
             } else {
-                say({ text: `Not saved. ${msg}`, tone: 'danger' });
+                say({ text: fmt('Not saved. {message}', { message: msg }), tone: 'danger' });
             }
         } finally {
             saving = false;

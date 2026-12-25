@@ -14,6 +14,7 @@
 
 import { escapeHtmlAttr as escapeHtml, escapeHtmlText } from './utils.js';
 import { fmt, tx } from './i18n.js';
+import { errorWords } from './ui_primitives.js';
 
 export const HARNESS_MARKS = Object.freeze({
     codex: Object.freeze({
@@ -156,6 +157,28 @@ export const META_PART_SEPARATOR = ' \u00b7 ';
 
 export function joinMetaParts(parts) {
     return parts.filter(Boolean).join(META_PART_SEPARATOR);
+}
+
+/** Why something failed, as a value of a phrase (`fmt`): the server's sentence as it said it, the page's own as its words.
+ *  A line that holds nothing else is `errorWords` with its `authored` mark. */
+export const failureValue = (error) => {
+    const { text, authored } = errorWords(error, { authored: true });
+    return authored ? text : { own: text };
+};
+/** The same said now, for an outcome that carries its `message` as a plain string (settings_controls.js). */
+export const failureSentence = (error) => {
+    const said = failureValue(error);
+    return said.own ? tx(said.own) : said;
+};
+
+/** `joinMetaParts` for a line where a part names an account, a key, an address or a model (`{ raw }`, shown as written):
+ *  one phrase, so the translation memory is asked for the page's words one by one and never for the names. A line of one
+ *  name alone is no phrase: the element that holds it is marked. `separator`: a space joins whole sentences the same way. */
+export function saidMetaParts(parts, separator = META_PART_SEPARATOR) {
+    const said = parts.filter((part) => (typeof part === 'string' ? part : part?.raw));
+    if (said.length < 2) return typeof said[0] === 'string' ? tx(said[0]) : said[0]?.raw || '';
+    return fmt(said.map((_, at) => `{part${at}}`).join(separator),
+        Object.fromEntries(said.map((part, at) => [`part${at}`, typeof part === 'string' ? { own: part } : part.raw])));
 }
 
 /** The source identity as elements: a static word stays translatable chrome, an owner's or product's

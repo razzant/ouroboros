@@ -268,7 +268,7 @@ def _run_prediction_rows(
                 result = subprocess.run(
                     cmd,
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8", errors="replace",  # `run --patch` prints the files' own bytes, in any encoding
                     timeout=int(args.timeout) + get_finalization_grace_sec() + 60,
                 )
             except subprocess.TimeoutExpired as exc:

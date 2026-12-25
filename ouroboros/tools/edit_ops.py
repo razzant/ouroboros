@@ -111,7 +111,7 @@ _FILE_ROOT_DESCRIPTION = (
     "physical root (including user_files for home paths). Explicit roots remain explicit."
 )
 # Reference for sibling file tools co-resident with read_file (standing in every mode, Nano included).
-_FILE_ROOT_REF = "Resource root (same rules when omitted as read_file.root)."
+_FILE_ROOT_REF = "Omitted: as read_file.root."
 
 
 # ---------------------------------------------------------------------------
@@ -844,7 +844,7 @@ def _commit_edits(
 
     previous, refused = keep(ctx, [(bindings[rel], text) for rel, text in contents.items()])
     if refused:
-        return refuse(f"{refused} Nothing was written.")
+        return refuse(refused)
     # Every explicit deletion first stores the file's exact current bytes as an
     # immutable task artifact. A failed capture refuses the whole patch.
     recovery: List[str] = []

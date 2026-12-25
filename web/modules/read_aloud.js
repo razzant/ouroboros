@@ -4,6 +4,7 @@
 // page stops it. The row menu's Read aloud voice… lists the engine's voices, each "On this device" only when the
 // browser marks it local, otherwise "Online voice". The words are the reply's plain text: code blocks are announced
 // as "code" and skipped, links read as their words, a formula once as its TeX source.
+import { saidMetaParts } from './harness_presentation.js';
 import { tr } from './i18n.js';
 import { bindMenu } from './ui_interactions.js';
 import { askedWords, getMessageActions } from './message_actions.js';
@@ -105,7 +106,7 @@ export function registerReadAloud({ speech = getSpeech(), registry = getMessageA
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', tr('read_aloud.voice_menu', 'Read aloud voice'));
         let binding = null;
-        const item = (label, line, checked, onSelect) => {
+        const item = (label, line, checked, onSelect, named = false) => {
             const node = doc.createElement('button');
             node.type = 'button';
             node.className = 'voice-menu-item';
@@ -115,6 +116,7 @@ export function registerReadAloud({ speech = getSpeech(), registry = getMessageA
                 const part = doc.createElement('span');
                 part.className = className;
                 part.textContent = text;
+                if (named && text === label) part.setAttribute('data-i18n-authored', '');  // a person names a voice of their own
                 node.append(part);
             }
             node.addEventListener('click', () => {
@@ -134,8 +136,8 @@ export function registerReadAloud({ speech = getSpeech(), registry = getMessageA
         item(tr('read_aloud.automatic', 'Automatic'), tr('read_aloud.automatic_line', 'A voice on this device'),
             !chosen, () => speech.chooseVoice(''));
         for (const voice of voices) {
-            item(voice.label, [voiceDestination(voice), voice.lang].filter(Boolean).join(' · '), voice.id === chosen,
-                () => speech.chooseVoice(voice.id));
+            item(voice.label, saidMetaParts([voiceDestination(voice), { raw: voice.lang }]), voice.id === chosen,
+                () => speech.chooseVoice(voice.id), true);
         }
         if (!voices.length) {
             const note = doc.createElement('div');

@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { taskTerminalSummary } from '../modules/log_events.js';
 import { ElementStub, installDom, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
 
@@ -133,6 +134,15 @@ test('control: a Stop the server refuses raises the Cancel failed toast in the s
     assert.ok(seen.calls.includes('POST /api/tasks/refused-root/cancel'), seen.calls);
     assert.equal(seen.toasts.filter((text) => /^Cancel failed: durable cancel intent could not be recorded/.test(text)).length, 1,
         seen.toasts);
+});
+
+test('on another interface language that toast asks for its words, never for the server\'s reason', async (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const seen = await stopNowAnsweredWith('quill-root', 503, { error: 'Quill 7 holds this task', task_id: 'quill-root' });
+    assert.deepEqual(seen.toasts.filter((text) => /Quill/.test(text)).map((text) => tx(text)), ['Cancel failed: Quill 7 holds this task']);
+    assert.deepEqual(pendingMisses().filter((key) => /quill|^cancel failed/i.test(key)), ['Cancel failed: {reason}']);
 });
 
 // Each answer a Stop can get: accepted while task_done publication is lost, already

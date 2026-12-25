@@ -10,6 +10,7 @@ import {
 } from '../modules/skill_sign_in.js';
 import { renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { shortDate } from '../modules/skill_presentation.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
 
 const EVENTS = 'https://www.googleapis.com/auth/calendar.events';
@@ -221,4 +222,20 @@ test('an account whose renewal the provider refused says so on its row and keeps
     assert.ok(rows.includes('The sign-in is kept; ask whoever manages this account or client to allow it, then sign in again.'), rows);
     const unreachable = account({ last_error: { reason: 'provider_unreachable', at: new Date().toISOString() } });
     assert.ok(text(signInRowsHtml(service({ accounts: [unreachable] }))).includes('couldn’t reach accounts.google.com'));
+});
+
+test('a sign-in’s account, provider, client and refusal stand as written, in a result line too; a sentence is asked for by its code', (t) => {
+    const page = overlayPage(t);
+    const quill = service({ skill: 'quill_skill', label: 'Settings', issuer: 'https://quill.example', scope_labels: { [EVENTS]: 'Quill events' }, notes: {},
+        clients: [client({ label: 'Quill client', client_id_tail: 'q7f3', source: 'handover:quill_old', used_by: [{ skill: 'quill_b', account: 'quill@private.test' }] })],
+        accounts: [account({ label: 'quill@private.test', client: { id: 'c-1', label: 'Quill client' } }), account({ key: 'a-2', label: 'Quill two', state: 'expired', reason: 'expired' })] });
+    const refused = failureWords(quill, { reason: 'denied', error: 'quill denied it' });
+    assert.equal(refused, 'Settings refused the sign-in (quill denied it). Start again.', 'a provider may be called Settings');
+    const root = page.draw(signInMetaHtml('quill_skill', { services: [quill] }) + signInTray('quill_skill', { services: [quill] })
+        + signInRowsHtml(quill, { results: new Map([['a-1', { text: refused, tone: 'danger' }]]), confirm: { key: 'a-1', what: 'revoke' } })
+        + clientsEditorHtml(quill, { confirm: 'c-1', form: { id: 'c-1', label: 'Quill client', tail: 'q7f3', return: 'loopback', source: 'owner' } }, RETURN));
+    assert.match(root.querySelector('[data-skill-sign-ins]').textContent, /^Signed in to Settings: quill@private\.test$/);
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|q7f3|private/i.test(key)), []);
+    for (const key of ['code:skills.sign_in.meta_signed', 'code:skills.sign_in.exchange', 'code:skills.sign_in.more', 'code:skills.sign_in.refused_on', 'Copy']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

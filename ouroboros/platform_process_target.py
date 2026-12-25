@@ -9,7 +9,6 @@ Signal operations stay in platform_layer; these witnesses own their lifetime.
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
 from pathlib import Path
 from time import monotonic
@@ -74,7 +73,7 @@ def end_measured(births: dict[int, str], *, force: bool = False) -> None:
     from ouroboros import platform_layer as platform
 
     for pid in still_running(births):
-        platform.force_kill_pid(pid) if force else platform.signal_pid(pid, signal.SIGTERM)
+        platform.deliver_signal(pid, graceful=not force)
 
 
 def process_start_date(pid: int) -> str:

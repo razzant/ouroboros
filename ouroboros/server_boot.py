@@ -28,7 +28,7 @@ from ouroboros import store_switch
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.host_notice import SAVED_QUEUE_WORDS as _SAVED_QUEUE_WORDS
 from ouroboros.server_entrypoint import bound_service_socket, finish_admitted_start
-from ouroboros.server_liveness import BOOT, BootDocument
+from ouroboros.server_liveness import BOOT, HELD_WORDS, BootDocument
 from ouroboros.server_process import _embedded_uvicorn_server, log
 
 
@@ -543,8 +543,7 @@ def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
 
     if reset_status(root)["status"] != "interrupted":
         return False
-    return hold_boot(root, document, "reset",
-                     "Reset was interrupted. Open Settings → Host computer → About and confirm Reset all data again.")
+    return hold_boot(root, document, "reset", HELD_WORDS["reset"])
 
 
 def hold_boot(root: pathlib.Path, document: BootDocument, step: str, reason: str) -> bool:

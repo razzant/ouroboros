@@ -6,6 +6,8 @@ import hmac
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -534,10 +536,14 @@ def test_fixed_session_expiry_and_public_url_rotation_invalidate_cookie() -> Non
             gateway.set_public_url(PUBLIC_URL)
             assert (await browser.get("/api/state")).status_code == 200
 
+            signed_in = await browser.get("/auth/login?next=%2F")
+            assert signed_in.text == "ok" and sidecar_module.GATEWAY_MARKER_HEADER not in signed_in.headers
+
             now[0] += 3
             assert (await browser.get("/api/state")).status_code == 401
-            expired_root = await browser.get("/")
-            assert expired_root.headers[sidecar_module.GATEWAY_MARKER_HEADER] == "1"
+            for address in ("/", "/auth/login?next=%2F"):  # where the open interface then goes (web/modules/api_client.js)
+                expired = await browser.get(address)
+                assert expired.status_code == 200 and expired.headers[sidecar_module.GATEWAY_MARKER_HEADER] == "1"
 
             now[0] += 1
             assert (await _authenticate(browser, auth_date=int(now[0]))).status_code == 204
@@ -556,6 +562,53 @@ def test_fixed_session_expiry_and_public_url_rotation_invalidate_cookie() -> Non
         await upstream_client.aclose()
 
     asyncio.run(scenario())
+
+
+def test_a_window_works_for_a_day_on_one_sign_in() -> None:
+    """The owner works in it from morning to night, or comes back to it after hours in a pocket."""
+    async def scenario() -> None:
+        now = [1_750_000_000.0]
+
+        async def upstream_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_ChunkStream(b"ok"), request=request)
+
+        upstream_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
+        gateway = sidecar_module.TelegramProxySidecar(
+            BOT_TOKEN, OWNER_ID, 8765,  # the shipped limits
+            seams=sidecar_module.SidecarSeams(http_client=upstream_client, clock=lambda: now[0]))
+        gateway.set_public_url(PUBLIC_URL)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway), base_url=PUBLIC_ORIGIN) as browser:
+            signed = await _authenticate(browser, auth_date=int(now[0]))
+            assert "max-age=86400" in signed.headers["set-cookie"].lower()
+            opened, answers = now[0], []
+            for passed in (3 * 3600, 24 * 3600 - 1, 24 * 3600 + 1):
+                now[0] = opened + passed
+                answers.append((await browser.get("/api/state")).status_code)
+            assert answers == [200, 200, 401]
+        await upstream_client.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("address,init_data,says", [
+    ("/", "", "Open this app from its Telegram bot menu."),
+    ("/auth/login", "the launch of this window, long refused", "Close it and open Ouroboros again from its Telegram bot."),
+])
+def test_a_window_without_a_session_says_what_to_do(address, init_data, says) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node on PATH")
+    page = """
+        const [source, pathname, initData] = process.argv.slice(1), status = { textContent: '' };
+        globalThis.window = { location: { pathname }, Telegram: { WebApp: { initData, colorScheme: 'dark', ready() {}, expand() {} } } };
+        globalThis.document = { documentElement: { dataset: {} }, readyState: 'complete', getElementById: () => status };
+        globalThis.fetch = async () => ({ ok: false });
+        (0, eval)(source);
+        setTimeout(() => process.stdout.write(status.textContent), 20);
+    """
+    said = subprocess.run([node, "-e", page, sidecar_module._BOOTSTRAP_JS, address, init_data], capture_output=True,
+                          encoding="utf-8", timeout=60)
+    assert said.returncode == 0 and said.stdout.endswith(says), said
 
 
 def test_session_expiry_uses_monotonic_time_across_wall_clock_rollback() -> None:

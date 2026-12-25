@@ -277,7 +277,7 @@ def test_interrupted_reset_serves_recovery_without_opening_the_old_profile(boot_
         assert not (root / "settings.json").exists(), "a held boot authored no replacement profile"
         assert client.get("/api/reset").json()["status"] == "interrupted"
         text, said = boot_notice(srv.app.app.state)
-        assert reason in text and "not saved" in text and said == {}
+        assert reason in text and "not saved" in text and said["notice"]["code"] == "boot_held_reset"
         # The held boot applies exactly one read-only UI choice, even a disabled or custom main interface.
         assert loads == [{}], "the held boot requests no settings migration"
         assert applied == [{"OUROBOROS_UI_DIR": selected}]
@@ -863,14 +863,26 @@ def test_the_dialogue_cutover_runs_before_the_dialogue_opens_and_a_failure_stays
     BOOT.reset()
 
 
-@pytest.mark.parametrize("busy", [True, False])
-def test_a_busy_dialogue_store_is_named_instead_of_initialization(busy):
-    """A refused acceptance caused by a busy dialogue store says so; any other failure keeps the generic notice."""
+@pytest.mark.parametrize("failure", ["busy", "full disk", "full store", "upgrade", "broken change"])
+def test_a_message_that_was_not_confirmed_says_why(failure, caplog):
+    """A server that has run for days never answers that it is still starting: the sender reads the cause, without a
+    path or a value of it, and the log keeps the failure."""
     import asyncio
+    import errno
     import json as _json
+    import os
+    import sqlite3
 
-    from ouroboros.gateway.ws import _accept_chat_after
-    from ouroboros.store import StoreBusy
+    from ouroboros.gateway import ws
+    from ouroboros.store import StoreBusy, StoreMigrating
+
+    cause, said = {
+        "busy": (StoreBusy("dialogue store busy", reason="contention"), "the dialogue store is busy"),
+        "full disk": (OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "/private/owner/dialog.sqlite"), os.strerror(errno.ENOSPC)),
+        "full store": (sqlite3.OperationalError("database or disk is full"), "database or disk is full"),
+        "upgrade": (StoreMigrating("not published: /private/owner"), "the upgrade of the chat history has not finished"),
+        "broken change": (KeyError("a private value"), "KeyError"),
+    }[failure]
 
     sent = []
 
@@ -879,14 +891,21 @@ def test_a_busy_dialogue_store_is_named_instead_of_initialization(busy):
             sent.append(_json.loads(text))
 
     def accept():
-        cause = StoreBusy("dialogue store busy", reason="contention") if busy else OSError("disk")
         raise RuntimeError("canonical message acceptance could not be persisted") from cause
 
-    asyncio.run(_accept_chat_after(Socket(), None, accept, client_message_id="cm-1", chat_id=3))
-    assert sent and sent[0]["client_message_id"] == "cm-1" and sent[0]["system_type"] == "initialization_notice"
-    assert sent[0]["notice"]["code"] == ("ws_store_busy" if busy else "ws_initializing")
-    assert ("dialogue store is busy" in sent[0]["content"]) is busy
-    assert ("still initializing" in sent[0]["content"]) is (not busy)
+    asyncio.run(ws._accept_chat_after(Socket(), None, accept, client_message_id="cm-1", chat_id=3))
+    asyncio.run(ws._accept_chat_after(Socket(), None, accept))  # a control's command: it has no id a repeat could join
+    frame, command = sent
+    if failure != "busy":
+        assert ("will not double" in frame["content"], "double" in command["content"]) == (True, False)
+        assert command["notice"]["code"] == "ws_unconfirmed_send" and said in command["content"]
+    assert frame["client_message_id"] == "cm-1" and frame["system_type"] == "initialization_notice"
+    assert frame["notice"]["code"] == ("ws_store_busy" if failure == "busy" else "ws_unconfirmed")
+    assert said in frame["content"] and "initializing" not in frame["content"] and "private" not in _json.dumps(frame)
+    if (writer := ws._LIFECYCLE_LOG.thread) is not None:
+        writer.join(10)
+    logged = [row for row in caplog.records if "was not confirmed" in row.getMessage()]
+    assert [bool(row.exc_text or row.exc_info) for row in logged] == ([] if failure == "busy" else [True, True])
 
 
 # --- the event bus's head start overlaps registration, never recovery ----------------------------
@@ -1168,7 +1187,7 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     no setup is offered over the file. The chat, a command and the log say the same, for whoever has no screen."""
     from starlette.testclient import TestClient
 
-    from ouroboros import config, server_liveness
+    from ouroboros import config, server_liveness, server_runtime
 
     srv, root = boot_app
     document = server_liveness.BootDocument()  # a failed boot stays out of later fixtures that start no lifespan
@@ -1181,28 +1200,33 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     else:
         config.SETTINGS_PATH.mkdir()
     owed = []
+    monkeypatch.setattr(server_runtime, "_SETTINGS_PATIENCE_SEC", 0)  # its waiting has its own test
     monkeypatch.setattr(srv.server_boot, "_retry_previous_stops", owed.append)
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
     monkeypatch.setattr(srv.store_switch, "start", lambda *_a, **_kw: pytest.fail("a store opened on settings nobody read"))
     monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: pytest.fail("work began on limits nobody chose"))
     with TestClient(srv.app) as client:
         boot = _health(client)["boot"]
-        cause = {"damaged": "Expecting property name", "emptied": "it is empty"}.get(
-            left, os.strerror(errno.EACCES if os.name == "nt" else errno.EISDIR))
-        assert boot["phase"] == "failed" and f"could not read settings.json ({cause}" in boot["error"]
-        assert ("delete the file" in boot["error"]) is (left == "emptied"), "only a file with nothing in it may be given up"
-        assert ("anybody can enter until a password is set" in boot["error"]) is (left == "emptied"), "what goes with it is said there"
+        kind, cause = {"damaged": ("settings_damaged", "Expecting property name"), "emptied": ("settings_empty", "")}.get(
+            left, ("settings_unreadable", os.strerror(errno.EACCES if os.name == "nt" else errno.EISDIR)))
+        words, _, why = boot["error"].partition("\n")
+        assert boot["phase"] == "failed" and words == server_liveness.HELD_WORDS[kind], "plain words first, the same for everybody"
+        assert cause in why and bool(cause) is bool(why), "the technical cause stands apart"
+        assert ("delete the file" in words) is (left == "emptied"), "only a file with nothing in it may be given up"
+        assert ("anybody can enter until a password is set" in words) is (left == "emptied"), "what goes with it is said there"
         assert str(tmp_path) not in boot["error"], "this answer is open to anybody: the path stays in the log"
         assert client.get("/api/state").json()["supervisor_ready"] is False
         assert client.get("/api/onboarding").status_code == 204
         assert client.get("/onboarding", follow_redirects=False).headers["location"] == "/"
         refused = client.get("/api/onboarding/bootstrap")
         assert (refused.status_code, refused.json()["reason_code"]) == (409, "settings_unreadable")
-        assert server_liveness.boot_notice(srv.app.app.state)[0] == f"⚠️ {boot['error']} This message was not saved."
+        text, said = server_liveness.boot_notice(srv.app.app.state)
+        assert text == f"⚠️ {words} This message was not saved."
+        assert (said["notice"]["code"], said["notice"].get("details", "")) == (f"boot_held_{kind}", why)
         command = client.post("/api/command", json={"cmd": "hello"})
         assert (command.status_code, command.json()["error"]) == (409, boot["error"]), "it named a setup nobody has to do"
     assert [row.getMessage() for row in caplog.records if "settings.json" in row.getMessage() and row.levelname == "ERROR"] == [
-        f"{boot['error']} ({config.SETTINGS_PATH})"], "one line of the log says it all"
+        f"{' '.join(filter(None, (words, why)))} ({config.SETTINGS_PATH})"], "one line of the log says it all"
     _wait(lambda: owed == [root])  # what every start owes the one before it
 
 

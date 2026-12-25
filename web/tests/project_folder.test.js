@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openNewProjectDialog } from '../modules/project_create.js';
+import { openNewProjectDialog, openProjectRowMenu } from '../modules/project_create.js';
 import { folderEffects, mountFolderBrowser, openProjectFolderDialog } from '../modules/project_folder.js';
 import { installDomDouble } from './dom_double.js';
 
@@ -469,3 +469,27 @@ for (const status of [409, 0]) {
         assert.equal(h.writes.length, 1);
     });
 }
+
+test('a refused deletion says the server\'s sentence and the raw error as written; the page\'s own words stay words of the page', async (t) => {
+    const dom = installDomDouble();
+    dom.doc.parseHtml = true;
+    t.after(() => dom.restore());
+    const { body } = dom.doc, anchor = dom.doc.createElement('button');
+    body.append(anchor);
+    const dialog = () => body.querySelector('.confirm-dialog'), press = (selector) => dialog().parentElement.emit('click', { target: dialog().querySelector(selector) });
+    const refused = Object.assign(new Error('x'), { status: 409, body: { error: 'quill/keep is still open' } });
+    for (const [failure, words, marked] of [[refused, 'Quill/keep is still open.', '{reason}'], [new TypeError('Failed to fetch'), "Couldn't reach Ouroboros.", undefined]]) {
+        openProjectRowMenu({ id: 'p1', name: 'Quill room' }, { apiClient: { projectDelete: async () => { throw failure; } }, anchorEl: anchor });
+        const menu = body.querySelector('.project-row-menu');
+        menu.emit('click', { target: menu.querySelector('[data-prm="delete"]') });
+        await turn();
+        press('[data-confirm-ok]');
+        await turn();
+        const said = dialog().querySelector('[data-confirm-body]'), row = dialog().querySelector('.confirm-dialog-detail-row');
+        assert.deepEqual([dialog().querySelector('h3').textContent.trim(), said.textContent.trim(), said.dataset.i18nFmt], ['Delete did not finish', words, marked]);
+        assert.deepEqual([row.querySelector('dt').textContent, row.querySelector('dt').hasAttribute('data-i18n-fmt'), row.querySelector('dd').hasAttribute('data-i18n-authored')],
+            ['Error', false, true]);
+        press('[data-confirm-ok]');
+        await turn();
+    }
+});

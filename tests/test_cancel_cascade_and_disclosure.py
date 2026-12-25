@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import types
 from ouroboros import cancel_intents as ci, delegate_custody as dc
+from ouroboros.headless_status import CAPTURE_GAP_NOT_SAVED_AT_STOP
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -116,8 +117,7 @@ def test_cancel_of_a_task_with_no_durable_result_never_fabricates_completed(qenv
     # AR2-9 (§8-A4: провал capture = failed, не missing): the capture was OWED —
     # a RUNNING workspace task was killed — and could not run; that is a capture
     # FAILURE, never an honest "nothing was ever due".
-    assert stored["artifact_status"] == "failed"
-    assert "owed" in str(stored.get("artifact_error") or "")
+    assert (stored["artifact_status"], stored["workspace_capture_gap"]) == ("failed", CAPTURE_GAP_NOT_SAVED_AT_STOP)
 
 def test_cascade_over_a_settled_root_with_live_children_still_delivers(qenv, monkeypatch):
     """A-F6, the incident's exact ending: root dead on budget, children live,

@@ -103,6 +103,8 @@ export function createPlusMenu({ button, hostItems = [] }) {
         node.setAttribute('role', 'menuitem');
         node.dataset.plusItem = String(spec.key || '');
         if (spec.title) node.title = String(spec.title);
+        // A chip listed here (composer_chips.js) is described by its skill's answer, or in words it said itself.
+        if (node.dataset.plusItem.startsWith('chip:')) node.setAttribute('data-i18n-skip-attrs', '');
         node.disabled = Boolean(spec.disabled);
         if (spec.icon) {
             const icon = doc.createElement('span');
@@ -134,6 +136,10 @@ export function createPlusMenu({ button, hostItems = [] }) {
             heading.className = 'chat-plus-label';
             heading.setAttribute('aria-hidden', 'true');
             heading.textContent = String(section.label);
+            if (node.dataset.plusSection.startsWith('skill:')) {  // under a skill's name (composer_plus.js), never a word of the page
+                node.setAttribute('data-i18n-skip-attrs', '');
+                heading.setAttribute('data-i18n-authored', '');
+            }
             node.append(heading);
         }
         node.append(...section.items.filter(Boolean).map(item));
@@ -449,7 +455,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
                 uploadedAttachments = await attachments.upload(() => !stopped() && ws.ws?.readyState === WebSocket.OPEN, files);
             } catch (e) {
                 await cleanupUploadedAttachments(e.uploaded || []);
-                if (!stopped()) sendFailed('Upload error: ' + e.message, { felt: true });
+                // What a server answered stays as it said it; the page's own sentence translates.
+                if (!stopped()) sendFailed(fmt('Upload error: {reason}', { reason: e.status === undefined ? { own: e.message } : e.message }), { felt: true });
                 return;  // staged files and their previews remain so the user can retry
             } finally {
                 setSendBusy(false);

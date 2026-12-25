@@ -21,6 +21,24 @@ TASK = {"model_role": ROLE, "task_metadata": {
 SETTINGS = {"OUROBOROS_MODEL": CODEX, MODEL_ACCOUNTS_KEY: {"main": "live-account"}}
 
 
+def _frozen(route: dict, cognition: dict | None = None) -> dict:
+    """An explicitly assigned executor: its row, or the supervisor its parent froze, carries the pin."""
+    metadata = {"configured_subagent": {"selected_subagent_id": "leaf", "route": route}}
+    if cognition is not None:
+        metadata["parent_cognitive_route"] = {**TASK["task_metadata"]["parent_cognitive_route"], **cognition}
+    return {"model_role": ROLE, "task_metadata": metadata}
+
+
+EXECUTORS = {
+    "followed": (TASK, "live-account"),
+    "frozen-row": (_frozen({"kind": "api_model", "target_id": CODEX, "credential_profile_id": "frozen-account"}),
+                   "frozen-account"),
+    "frozen-supervisor": (_frozen({"kind": "agent_session"}, {"follows_role": "", "chosen_by": "parent_switch",
+                                                              "credential_profile_id": "frozen-account"}),
+                          "frozen-account"),
+}
+
+
 @pytest.mark.parametrize(("model", "override", "expected"), [
     (CODEX, None, "live-account"),
     ("claudexor@default::codex=other", None, "live-account"),
@@ -29,12 +47,15 @@ SETTINGS = {"OUROBOROS_MODEL": CODEX, MODEL_ACCOUNTS_KEY: {"main": "live-account
     (CLAUDE, "", ""),
     (CLAUDE, "chosen-by-owner", "chosen-by-owner"),
 ])
-def test_supervisor_route_wrapup_and_reprepare(model, override, expected):
+@pytest.mark.parametrize("executor", list(EXECUTORS))
+def test_supervisor_route_wrapup_and_reprepare(executor, model, override, expected):
     from ouroboros.failure_classification import replacement_account
     from ouroboros.model_wait import TaskModelWait, operation_wait_scope
     from ouroboros.task_pacing import wrapup_model_options
 
-    owner = SimpleNamespace(task_metadata=TASK["task_metadata"])
+    task, account = EXECUTORS[executor]
+    expected = account if expected == "live-account" else expected
+    owner = SimpleNamespace(task_metadata=task["task_metadata"])
     call = SimpleNamespace(model_role=ROLE, active_model=model, active_use_local=False,
         tools=SimpleNamespace(_ctx=owner), accumulated_usage={}, round_idx=1, checked_account="previous-live")
     # This scope needs only the wait's existing override and role; no dispatch or status writes.
@@ -51,7 +72,8 @@ def test_supervisor_route_wrapup_and_reprepare(model, override, expected):
                 assert resolve() == expected
 
 
-def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch):
+@pytest.mark.parametrize("executor", list(EXECUTORS))
+def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch, executor):
     from ouroboros.llm import LLMClient
     from ouroboros.llm_substitution import send_account
     from ouroboros.model_wait import operation_wait_scope
@@ -73,8 +95,10 @@ def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch):
     monkeypatch.setattr(vision_media, "bind_for_target", lambda rows, _model, target: (rows, target))
     client = LLMClient()
 
+    task, account = EXECUTORS[executor]
+
     def send(model):
-        role, pin = task_model_binding(TASK, send_route=(model, False))
+        role, pin = task_model_binding(task, send_route=(model, False))
         return client.chat(messages=[{"role": "user", "content": "toy"}], model=model, model_role=role,
                            model_account_override=pin)
 
@@ -82,11 +106,11 @@ def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch):
     with route_choice.live_route_scope(read_only_settings=SETTINGS), operation_wait_scope(wait):
         _, usage = send(CODEX)
         assert usage["model_role_route"] == {"role": ROLE, "model": CODEX, "use_local": False,
-                                              "credential_profile_id": "live-account"}
+                                              "credential_profile_id": account}
         with pytest.raises(ConnectionUnavailable) as refused:
             send(CLAUDE)
         assert refused.value.reason == "account_pinned_on_another_source"
-    assert transport_accounts == [{"mode": "pin", "profileId": "live-account"}]
+    assert transport_accounts == [{"mode": "pin", "profileId": account}]
 
 
 def test_main_review_row_does_not_mix_live_generations_and_keeps_explicit_plane(monkeypatch):

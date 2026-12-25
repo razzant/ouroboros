@@ -747,3 +747,16 @@ test('a list held for one data profile keeps nothing of it for another, a newer 
     await settle();
     assert.deepEqual([reads, pending.length], [5, 0], 'one read for the find and one for each announced change, none more');
 });
+
+test('a deletion that failed names its reason as the server wrote it; one under way is said in the page\'s own words', (t) => {
+    const { nav, list, feed } = listOf(t);
+    feed.splice(0, feed.length, { id: 'd', name: 'Draft room', chat_id: 32, lifecycle: 'deleting' },
+        { id: 'q', name: 'Quill room', chat_id: 33, lifecycle: 'deleting', delete_error: '/Users/quill/keep is busy' });
+    nav.paint();
+    const said = (id) => {
+        const status = list.children.find((node) => node.dataset.navProjectId === id).querySelector('.nav-project-deleting-status');
+        return [status.textContent, status.title, status.hasAttribute('data-i18n-skip-attrs')];
+    };
+    assert.deepEqual(said('d'), ['Deleting…', 'Cancellation and cleanup are in progress', false]);
+    assert.deepEqual(said('q'), ['Deleting…', '/Users/quill/keep is busy', true]);
+});

@@ -160,6 +160,31 @@ def test_a_spent_send_budget_ends_rotation(setup):
     assert len(gateway.accepted_operations) == 1
 
 
+@pytest.mark.parametrize("refused_at", [2, 3], ids=["the re-ask", "its repair"])
+def test_a_re_ask_its_own_check_refuses_ends_as_the_first_refusal(setup, refused_at):
+    """A forced last answer may leave only as it was admitted, and without its account it is another request. A re-ask
+    that the next account sent back for its foreign sealed reasoning is repaired and judged anew: that verdict (its size)
+    is the round's own to mend, and hides behind no earlier refusal."""
+    from tests.test_subscription_main_wait import _failed
+
+    _root, gateway, client = setup
+    gateway.results = [_vendor_quota(), *([_failed("invalid_continuation", ROUTE_B)] if refused_at == 3 else []), result(route=ROUTE_B)]
+    gateway.dispatch = ["response_received", *["not_started"] * (refused_at == 3), "response_received"]
+    judged = []
+
+    def check(request):
+        judged.append(request.candidate_raw_sha256)
+        return len(judged) < refused_at
+
+    expected = transport.ClaudexorModelError if refused_at == 2 else ua.PhysicalAttemptPreconditionFailed
+    with ua.bind_physical_attempt_context(None, check), pytest.raises(expected) as refused:
+        client.chat(_history(), MODEL, model_role="main", cache_affinity=f"refused-at-{refused_at}")
+    assert len(gateway.accepted_operations) == refused_at - 1 and len(set(judged)) == refused_at
+    if refused_at == 2:
+        assert refused.value.code == "subscription_window_exhausted" and refused.value.account_rotation == {
+            "refused_accounts": ["account-a"], "stop": "admitted_candidate", "pool_exhausted": False}
+
+
 # -- the round: configured fallback before the owner, and the owner from the retained refusal ------
 
 
@@ -189,6 +214,24 @@ def _api_fallback(ctx, monkeypatch, *, answer):
 def _run(ctx, tools, events):
     return loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda *_args, **_kwargs: None,
                              queue.Queue(), task_id="task-one", drive_root=ctx.drive_root, event_queue=events)
+
+
+@pytest.mark.parametrize("second", ["answers", "is spent too"])
+def test_a_round_asks_every_own_account_before_the_fallback(main_call, one_fallback, monkeypatch, second):
+    """Several accounts of a subscription on Auto, a paid model in Fallbacks: one account's limit ended in the middle of
+    a work, the next one was free, and the paid model carried the work to its end. Every round binds a check to its
+    sends, and that alone was taken for a ban on asking again."""
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    answers = second == "answers"
+    gateway.results = [_vendor_quota(), {**_final("Finished by the second account"), "route": ROUTE_B}] if answers else [
+        _vendor_quota(), _vendor_quota(ROUTE_B), _pool_quota()]
+    gateway.dispatch = ["response_received"] * 2 + ["not_started"] * (not answers)
+    api_calls = _api_fallback(ctx, monkeypatch, answer=True)
+    text, _usage, _trace = _run(ctx, _loop_tools(ctx, owner), events)
+    assert (text, api_calls) == (("Finished by the second account", []) if answers else ("Finished by the fallback", ["openai"]))
+    assert [(row["account"], row["disposition"]) for row in _rows(ctx.drive_root, "model_account_rotation")] == [
+        ("account-a", "reask")] + [("account-b", "reask"), ("", "pool_exhausted")] * (not answers)
+    assert not _waits(events)
 
 
 def test_after_the_fallback_fails_the_owner_wait_opens_from_the_retained_refusal(main_call, one_fallback, monkeypatch):

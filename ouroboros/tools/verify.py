@@ -1190,11 +1190,11 @@ def get_tools() -> List[ToolEntry]:
                 "bucket": {
                     "type": "string",
                     "enum": ["external", "clawhub", "ouroboroshub", "user_repo"],
-                    "description": "Physical skill location for cwd=skill_payload[/subdir].",
+                    "description": "With cwd=skill_payload.",
                 },
                 "skill_name": {
                     "type": "string",
-                    "description": "Exact skill identity for cwd=skill_payload[/subdir].",
+                    "description": "With cwd=skill_payload.",
                 },
                 "timeout_sec": {"type": "integer", "description": "Optional check timeout override; one this platform cannot wait on is refused."},
             }, "required": ["contract_kind"]},

@@ -1,5 +1,5 @@
 import { escapeHtmlAttr, isoMicros } from './utils.js';
-import { tr, withPassiveLookups } from './i18n.js';
+import { fmt, tr, withPassiveLookups } from './i18n.js';
 import { bindCompactMarkdown, destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown, resayMarkdownChrome } from './chat_markdown.js';
 import { clearReloadParams } from './layers.js';
 import { fluentIcon } from './page_icons.js';
@@ -936,7 +936,7 @@ export function createChatInstance({
         try {
             await requestStop(taskId, action);
         } catch (exc) {
-            if (exc?.status !== 404) showToast(`Cancel failed: ${exc?.message || exc}`, 'error');
+            if (exc?.status !== 404) showToast(fmt('Cancel failed: {reason}', { reason: exc?.message || exc }), 'error');
             restore = exc?.status !== 404 && !record.finished;
             if (!restore && !newer()) revokeManagedTaskCancelAuthority(taskId);
         }

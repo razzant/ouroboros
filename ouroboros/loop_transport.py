@@ -60,6 +60,7 @@ from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.physical_attempt_context import LinkedRowsWithheld
 from ouroboros.model_slots import local_lane_label
+from ouroboros.net_transport import through_proxy
 from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.transport_custody import (_unsent_call, ended_provider_failure, last_call_id, legacy_transport_round,
                                          lost_answer_words, mixed_call, received_terminal_failure, round_lost_answers,
@@ -502,8 +503,9 @@ def reconcile_transport_wait(
                                        "work keeps its model, tries no other route and retries automatically within its existing "
                                        "limits.", mixed) if episode.engine_unanswered else
                            _paid_words(CONSENT_WAIT_WORDS, mixed) if episode.consent_unconfirmed else
-                           _paid_words("🌐 The request did not reach the provider — waiting and redialing automatically (failed "
-                                       "attempts are $0).", mixed or sent_in_round(usage, round_idx)))
+                           _paid_words("🌐 The request did not reach the provider"
+                                       + through_proxy(model, getattr(ctx, "active_use_local", False)) + " — waiting and redialing "
+                                       "automatically (failed attempts are $0).", mixed or sent_in_round(usage, round_idx)))
                           + " Stop cancels.", incident=None)
     was_unconfirmed = episode.consent_unconfirmed
     old_cause, granted = episode.wait_cause, episode.continuation_granted
@@ -720,7 +722,8 @@ def transport_wait_step(
     waiting_for = ("the model queue" if capacity else "the local Claudexor engine" if episode.engine_unanswered
                    else "a confirmation to send to its server engine" if episode.consent_unconfirmed
                    else "the provider Retry-After window" if episode.vendor_paced
-                   else "the primary provider" if episode.wait_cause in PRIMARY_REFUSAL_KINDS else "a provider connection")
+                   else "the primary provider" if episode.wait_cause in PRIMARY_REFUSAL_KINDS
+                   else "a provider connection" + through_proxy(model, getattr(ctx, "active_use_local", False)))
 
     def _condition() -> str:  # beside the loss count: what the latest request met when that is no further loss
         left = (episode.vendor_retry_after_until or 0.0) - time.monotonic()

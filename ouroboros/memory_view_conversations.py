@@ -35,8 +35,10 @@ sizes come from stored ``text_chars``.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
-from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+import logging
+from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
@@ -98,14 +100,46 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
             "pos": first[2], "last_pos": last[2], "chars": sum(int(e[1].get("text_chars") or 0) for e, _c in group)}
 
 
+@contextlib.contextmanager
+def named_in(lost: Optional[Dict[str, Any]], what: str) -> Iterator[None]:
+    """A read beside my conversations: its failure is named in ``lost`` by its error type, and they stay."""
+    import sqlite3
+
+    from ouroboros.store import StoreError
+
+    try:
+        yield
+    except (sqlite3.Error, OSError, ValueError, AttributeError, StoreError) as exc:
+        if lost is None:
+            raise
+        lost[what] = type(exc).__name__
+        logging.getLogger(__name__).warning("memory view: %s unavailable (%s)", what, lost[what])
+
+
+def capture(*args: Any, lost: Optional[Dict[str, Any]] = None, **facts: Any) -> List[Dict[str, Any]]:
+    """The other conversations, by key (``_capture``). A dialogue that fails under them leaves none and is named in ``lost``:
+    this room, my story and my marks were read before them. Without ``lost`` the failure is raised."""
+    from ouroboros.memory_view_marks import unread_dialogue
+    from ouroboros.store import StoreError
+
+    try:
+        return _capture(*args, lost=lost, **facts)
+    except StoreError as exc:
+        if lost is None:
+            raise
+        lost.update(unread_dialogue(exc, "marks", "story", "room"))
+        return []
+
+
 @timed_section("memory_view.conversations")
-def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room: Mapping[str, List[Entry]],
+def _capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room: Mapping[str, List[Entry]],
             notes: Mapping[str, List[Dict[str, Any]]], lineage: Mapping[str, Any], *, quiet: Mapping[str, List[Entry]],
             sealed: Mapping[str, List[Entry]], gaps: Mapping[str, set], projects: Any,
             summaries: Optional[Mapping[str, Any]] = None,
-            ordered_seals: AbstractSet[str] = frozenset()) -> List[Dict[str, Any]]:
+            ordered_seals: AbstractSet[str] = frozenset(), lost: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """The other conversations, by key. The full catalogue includes the focus room when calculating event readers;
-    the visible groups then exclude it (``spec.room_id``). From the rows ``memory_inventory.open_rows_by_room`` read for this capture."""
+    the visible groups then exclude it (``spec.room_id``). From the rows ``memory_inventory.open_rows_by_room`` read for this capture.
+    ``lost`` takes the error type of a task store that did not say which works run; without it the failure is raised."""
     from ouroboros import memory_view as mv
     from ouroboros import memory_reading as reading
     from ouroboros.memory_room_activity import quiet_finishes, running_by_room
@@ -114,7 +148,9 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
 
     summaries = gists(by_room, chat_chain.format_address, quiet, sealed)[0] if summaries is None else summaries
     membership = memory_inventory.membership_facts(root)
-    running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
+    running: Dict[str, List[str]] = {}
+    with named_in(lost, "running_works"):
+        running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
     rooms = sorted(set(by_room) | set(notes) | {room for room, kinds in gaps.items() if kinds}
                    | {room for room, tasks in running.items() if tasks})
     linked = linked_rows(root, store, by_room, projects or ())
@@ -288,7 +324,9 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
             if cls["lane"] == 2 and task:
                 tasks.setdefault(task, []).append((entry, cls))
         item["tasks"] = sorted((_task_line(task, rows, summaries) for task, rows in tasks.items()), key=lambda line: line["pos"])
-    focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
+    focus: Dict[str, str] = {}
+    with named_in(lost, "running_works"):
+        focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
     for group in groups.values():
         group["running"] = [f"get_task_result(task_id='{task}')" + (f": {focus[task]}" if task in focus else "")
                             for task in group["running"]]

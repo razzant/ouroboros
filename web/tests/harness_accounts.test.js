@@ -27,6 +27,7 @@ import {
     normalizeProfileName,
     promptProfileName,
     quotaSummary,
+    removeAccountConfirmBody,
     refreshActionKind,
     refreshActionLabel,
     runtimeActionLabel,
@@ -36,6 +37,7 @@ import {
     unreadFacets,
     harnessFamilyMarkup,
     refreshHarnessStatus,
+    vendorCredentialRetainedNotice,
     verificationBadge,
     wakeDaemon,
 } from '../modules/harness_accounts.js';
@@ -64,8 +66,10 @@ import {
     submitLoginInput,
 } from '../modules/harness_login_cards.js';
 import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
+import { escapeHtmlAttr } from '../modules/utils.js';
 import { setup } from './dashboard_dom_fixture.js';
 import { Stub, settle } from './helpers/settings_dom.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 test('account actions stack at the app shell compact breakpoint', () => {
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8')
@@ -408,6 +412,7 @@ test('stale quota does not become a current percentage beside its typed gap', ()
         exhausted: false,
         resetsAt: '',
         tone: 'muted',
+        quoted: 'next poll is paced',
     });
 });
 
@@ -2041,6 +2046,22 @@ test('the server says where the engine stands after going back, in place of the 
     assert.equal(runtimeActionLabel({ daemon: { runtime: { state: 'update_available' } } }), 'Update & connect');
 });
 
+test('a live agent daemon that does not answer is not called stopped; a stopped one keeps its words', () => {
+    const line = (daemon) => {
+        const snapshot = { daemon: { state: 'stale', runtime: { state: 'ready', version: '4.3.0' }, ...daemon } };
+        const { tone, text } = serviceBannerLine({ snapshot, reads: { catalog: 'not_read', accounts: 'not_read', quota: 'not_read' },
+            error: '', loading: false, everSettled: true, unavailableNote: () => ({ tone: 'muted', text: 'a general gap' }) });
+        return [tone, text];
+    };
+    const silent = 'Claudexor 4.3.0 is installed; the agent daemon is running but not answering yet.';
+    const stopped = 'Claudexor 4.3.0 is installed; the agent daemon is not running.';
+    assert.deepEqual(line({ self_started: true }), ['muted', `${silent} Ouroboros checks again by itself.`]);
+    assert.deepEqual(line({ self_started: true, engine_standing: 'It stands.' }), ['muted', `${silent} It stands.`]);
+    for (const daemon of [{ self_started: false }, {}]) {
+        assert.deepEqual(line(daemon), ['muted', `${stopped} It starts automatically on the next login or delegated run.`]);
+    }
+});
+
 test('every stopped line says the server standing in place of its local guess, and keeps its words without one', () => {
     // A missing descriptor (a partial restore) and a failed lower-pin preparation
     // still carry the standing; first-install copy and "Connect retries automatically" are said only without it.
@@ -2150,6 +2171,48 @@ test('a facet that failed without the aggregate hearing it is still reported', (
     const neverAsked = { daemon: { state: 'running', engine_version: '3.3.13', runtime: {} },
                          reads: { catalog: 'not_read', accounts: 'not_read', quota: 'not_read' } };
     assert.equal(daemonStatusLine(neverAsked, {}).tone, 'ok');
+});
+
+test('an account keeps its name, its e-mail and the engine\'s words as written, and none is asked of the translator', () => {
+    const wrapper = (profile_id, display_name) => ({ profile: { harness_id: 'codex', profile_id, display_name },
+        identity: { email: 'quill@private.test', plan: 'pro' }, status: { verification: 'passed', verification_source: 'vendor',
+            last_verified_at: new Date(Date.now() - 5 * 60_000).toISOString() } });
+    const payload = { quota: [], quota_absences: [{ subject: { harness: 'codex', subject_id: 'first' }, reason: 'refresh_failed', detail: 'Settings' },
+        { subject: { harness: 'codex', subject_id: 'second' }, reason: 'rate_limited', detail: 'Quill: HTTP 429' }],
+    profiles: { profiles: [wrapper('first', 'Settings'), wrapper('second', 'Quill')],
+        accountPools: [{ harness_id: 'codex', next_up: { kind: 'profile', profileId: 'quill-second' } }] } };
+    const rows = accountRows(payload);
+    const { page, asked } = overlaid(() => harnessFamilyMarkup({ harness: 'codex', label: 'Codex', rows, status: familyStatus(rows) }, payload));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(page.querySelectorAll('strong').map((node) => node.textContent), ['Settings', 'Quill']);
+    assert.equal(page.querySelector('[data-harness-toggle]').getAttribute('aria-label'), 'Use Settings in rotation');
+    assert.deepEqual(page.querySelectorAll('.meta-fact').slice(0, 4).map((node) => node.textContent),
+        ['Usage refresh failed · Settings', 'Pro', 'quill@private.test', 'checked 5m ago'], 'the English line is as it was');
+    for (const key of ['Use {name} in rotation', 'Next up: {name}', 'Usage refresh failed', 'Usage check rate-limited', 'Pro', 'checked {n}m ago']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
+});
+
+test('an error the engine gives rides in the service line and the account notices as a value: only their own words are asked for', () => {
+    const reads = { catalog: 'failed', accounts: 'ok', quota: 'ok' }, error = 'quill: /Users/quill/broken';
+    const daemon = (state, extra = {}) => daemonStatusLine({ daemon: { state, ...extra }, reads }).text;
+    const said = () => [
+        daemon('running', { last_error: error }), daemon('unreachable', { last_error: error }), daemon('running', { ownership_problem: error }),
+        daemon('stale', { runtime: { state: 'error', last_error: error } }),
+        daemon('unreachable', { last_error: error, runtime: { state: 'update_staged', staged_version: '6.10.0' } }),
+        daemon('unreachable', { last_error: error, engine_version: '6.10.0', runtime: { state: 'newer_serving', target_version: '6.9.0' } }),
+        serviceBannerLine({}, { wakeError: error }).text,
+        daemon('running', { store: { migration: { phase: 'copying', currentPartition: 'quill-room' } } }),
+        removeAccountConfirmBody('Quill', 'Codex'),
+        vendorCredentialRetainedNotice({ vendorCredentialDisposition: { owner: 'vendor', state: 'left_unchanged', scope: 'os_user' } }, 'Quill', 'Codex'),
+    ];
+    const { page, asked } = overlaid(() => said().map((line) => `<p>${escapeHtmlAttr(line)}</p>`).join(''));
+    assert.deepEqual(page.children.map((node) => node.textContent), said(), 'each sentence reads as it did');
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Claudexor is running, but {names} were not read{failure}. What those cover is unknown.', 'agents',
+        'This daemon home is not managed from here: {problem}', 'Claudexor needs repair: {error}. {next}',
+        'Connect retries automatically. Agents were not read.', 'Could not start the agent daemon: {error}',
+        'Import {phase}: {done}/{all} partitions, {read}/{size} MiB{partition}']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
 
 test('a partial refusal is not announced as a dead daemon', () => {

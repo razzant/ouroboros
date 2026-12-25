@@ -768,10 +768,10 @@ def get_tools() -> List[ToolEntry]:
                             "first: who wrote each, when, in which mode, why, and what left. version=<revision> reads that "
                             "earlier version exactly (verified by its sha256), or its outline."),
             "parameters": {"type": "object", "properties": {"topic": topic, "scope": scope,
-                "start_char": {"type": "integer", "description": "Optional half-open character range start in the exact complete note (omitted = 0). Use ranges to read a large source in parts."},
+                "start_char": {"type": "integer", "description": "Half-open character range start in the exact complete note (omitted = 0)."},
                 "end_char": {"type": "integer", "description": "Exclusive range end (omitted = the end; a value past the end is lowered to it); complete_chars and revision are returned with every view. Omit both bounds, or pass 0 and 0, for the full note."},
-                "view": {"type": "string", "enum": ["note", "outline", "history"], "description": "note (default): the note itself; outline: its headings with section ranges, to read one section with start_char/end_char; history: its versions, newest first. start_char/end_char page the outline and history text like a note's."},
-                "version": {"type": "string", "description": "The revision of an earlier version of this note (view='history' or a write receipt names it): read that version instead of the current note."},
+                "view": {"type": "string", "enum": ["note", "outline", "history"], "description": "Default: note. A section range of the outline goes into start_char/end_char, which also page the outline and history text."},
+                "version": {"type": "string", "description": "Revision, as view='history' or a write receipt names it."},
                 "fingerprint": {"type": "string", "description": "view='history', a later page: the fingerprint its first page's header names; a changed list is refused."}},
                 "required": ["topic"]},
         }, _knowledge_read),

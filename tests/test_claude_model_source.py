@@ -591,6 +591,131 @@ def test_a_start_sizes_by_the_roles_own_window_and_an_unknown_one_keeps_max(tmp_
     assert (plan.initial_mode == "max") is (mode == "max") and plan.window_tokens == tokens
 
 
+# --- A model chosen for one work (its lead) on Main's own Claude Code route -------------------------------------------
+
+NAMED = "claudexor@work::claude=claude-opus-5-6[1m]"  # the same request on a named engine
+
+
+def _mains_size(main=CLAUDE, accounts=None):
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY
+
+    return {"OUROBOROS_MODEL": main, MODEL_CONTEXT_WINDOWS_KEY: {"main": 820_000}, MODEL_ACCOUNTS_KEY: accounts or {}}
+
+
+@pytest.mark.parametrize("main,model,role,accounts,declared", [
+    pytest.param(CLAUDE, CLAUDE, "lead", {}, (820_000, "main", ""), id="same-route-both-auto"),
+    pytest.param(NAMED, NAMED, "lead", {}, (820_000, "main", ""), id="same-named-engine"),
+    pytest.param(CLAUDE, CLAUDE, "main", {}, (820_000, "main", ""), id="control-main-itself"),
+    pytest.param(CLAUDE, CLAUDE, "lead", {"main": "claude-login"}, (0, "lead", ""), id="main-pinned"),
+    pytest.param(CLAUDE, NAMED, "lead", {}, (0, "lead", ""), id="another-engine"),
+    pytest.param(CLAUDE, "claudexor::claude=claude-sonnet-5-6", "lead", {}, (0, "lead", ""), id="another-model"),
+    pytest.param(CLAUDE, "claudexor::claude=opus", "lead", {}, (0, "lead", ""), id="an-alias-is-another-request"),
+    pytest.param(MODEL, CLAUDE, "lead", {}, (0, "lead", ""), id="main-on-another-source"),
+    pytest.param(MODEL, MODEL, "lead", {}, (0, "lead", ""), id="another-source-as-before"),
+    pytest.param(CLAUDE, CLAUDE, "fallback:0", {}, (0, "fallback:0", ""), id="a-fallback-keeps-its-own"),
+    pytest.param(CLAUDE, CLAUDE, "subagent:worker", {}, (0, "subagent:worker", ""), id="a-helper-keeps-its-own"),
+])
+def test_only_a_lead_on_mains_own_claude_route_starts_from_mains_size(main, model, role, accounts, declared):
+    from ouroboros.response_limits import role_window_declaration
+
+    assert role_window_declaration(model, role, use_local=False, settings=_mains_size(main, accounts)) == declared
+
+
+@pytest.mark.parametrize("stated,stale,pin,window", [
+    pytest.param(0, False, "", 820_000, id="no-window-stated"),
+    pytest.param(1_000_000, False, "", 820_000, id="a-larger-one-stated"),
+    pytest.param(200_000, True, "", 820_000, id="a-stale-smaller-one"),
+    pytest.param(200_000, False, "", 200_000, id="a-fresh-smaller-one-stands"),
+    pytest.param(0, False, "claude-login", 0, id="a-pinned-lead-takes-none"),
+])
+def test_a_leads_inherited_size_yields_to_a_smaller_fresh_window_and_to_its_own_account(stated, stale, pin, window):
+    from ouroboros import capability_evidence as ce
+    from ouroboros.response_limits import resolve_role_window
+
+    evidence = ce.CapabilityEvidence(stated, "confirmed" if stated else "unprobeable", "metadata", "fixture-route",
+                                     model=CLAUDE, provider="claudexor", stale=stale)
+    sized, inherited = resolve_role_window(evidence, model=CLAUDE, role="lead", use_local=False,
+                                           settings=_mains_size(), account_pin=pin)
+    assert sized.window_tokens == window
+    if window == 820_000:  # an owner's sizing assertion, no evidence of capacity
+        assert inherited == {"role": "main", "tokens": 820_000, "limited_by_account": False}
+        assert (sized.source, sized.detail) == ("user_setting", "Window inherited from main")
+    else:
+        assert inherited is None and sized is evidence
+
+
+def test_the_size_pins_no_send_and_a_pinned_lead_is_not_sized_by_main(tmp_path, monkeypatch):
+    from ouroboros import context_fit as cf
+
+    _claude_settings(monkeypatch, tmp_path, 820_000)
+    lead = {"model": CLAUDE, "use_local_model": False, "model_role": "lead"}
+    answers = [cf.resolve_context_fit_route({**lead, **pin}, allow_fetch=True)
+               for pin in ({}, {"credential_profile_id": "claude-login"})]
+    assert [(route["account_pin"], evidence.window_tokens) for route, evidence in answers] == [
+        ("", 820_000), ("claude-login", 0)]
+
+
+def _wide_core():
+    """A small core beside about 500,000 tokens of memory in live shape; every page and conversation has a telling."""
+    from ouroboros import context_fit as cf
+    from ouroboros.memory_view_job import canonical_view
+    from tests import _memory_view_synthetic as syn
+
+    memory = syn.snapshot(story=syn.placed_pages(540, 2_500), conversations=[
+        syn.conversation(i, words=6, word_chars=800) for i in range(120)], room_facts=syn.room(
+            "1", lane2=12, lane1=[syn.spoken(i, "human", 2_000) for i in range(4)]))
+    return cf.ContextCore("Core governance. " * 1_500, "BIBLE text. " * 300, "ARCH text. " * 800, "DEV text. " * 300,
+                          "Semi stable.", "Dynamic.", '"Assignment"', memory_view=canonical_view(memory))
+
+
+def _unstated(monkeypatch, core, model):
+    """A Max start on a route that states no window."""
+    from ouroboros import capability_evidence as ce, context_fit as cf
+
+    monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    return cf.build_context_fit_plan(None, core, {"id": "tlead", "chat_id": 1}, preferred_mode="max",
+        route_resolver=lambda *_a, **_kw: ({"model": model, "provider": "claudexor", "model_role": "lead"},
+                                           ce.CapabilityEvidence(0, "unprobeable", "none", "fixture-route")))
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["first-dispatch", "cold-resume"])
+def test_a_lead_on_mains_claude_route_is_fitted_to_mains_size_at_its_start_and_its_return(tmp_path, monkeypatch, resumed):
+    from ouroboros import context_fit as cf, held_notes, owner_wait
+
+    _claude_settings(monkeypatch, tmp_path, 300_000)
+    monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    core, task = _wide_core(), {"id": "tlead", "chat_id": 1, "task_metadata": {
+        "lead": {"source": "room", "model": CLAUDE, "use_local": False}}}
+    if resumed:  # the saved work's own route and role, in a new process
+        core = dataclasses.replace(core, held_note_resume=held_notes.restored_capture(
+            {"messages": [{"role": "assistant", "content": "Continue."}]}))
+        ask, _effort = owner_wait.context_start_route(SimpleNamespace(task_metadata={}), task, {
+            "route": {"active_model": CLAUDE, "active_use_local": False, "active_effort": "none",
+                      "route_choice": {"kind": "explicit", "source": "switch_model"}},
+            "messages": [], "context_model_role": "lead"}, "high")
+    else:
+        ask = cf.RouteQuestion(task, cf.resolve_context_fit_route)
+    plan = cf.build_context_fit_plan(None, core, task, preferred_mode="max", route_resolver=ask)
+    shown = plan.projection(plan.initial_mode)
+    assert (plan.model, plan.model_role, plan.window_tokens, plan.account_pin) == (CLAUDE, "lead", 300_000, "")
+    assert shown.calibrated_tokens + plan.output_reserve_tokens <= 300_000  # the request its first send makes
+
+
+def test_a_restored_leads_rebind_narrows_the_view_to_mains_size(tmp_path, monkeypatch):
+    from ouroboros import context, context_fit as cf, loop
+    from ouroboros.tools.registry import ToolRegistry
+
+    whole = dataclasses.replace(_unstated(monkeypatch, _wide_core(), MODEL), model=CLAUDE)  # saved before any size was known
+    _claude_settings(monkeypatch, tmp_path, 300_000)
+    monkeypatch.setattr(context, "_context_fit_route", cf.resolve_context_fit_route)
+    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    tools._ctx.task_id = "tlead"
+    rebound, mode = loop._rebind_context_fit_plan(whole, tools, whole.messages_for("max"), model=CLAUDE, use_local=False,
+                                                  tool_schemas=[], model_role="lead")
+    assert whole.projection("max").calibrated_tokens > 400_000 and rebound.window_tokens == 300_000
+    assert rebound.projection(mode).calibrated_tokens <= rebound.window_record.admitted
+
+
 # --- A real Main loop on the source: its role window 1,000,000 and no fallback model ----------------------------------
 
 OVERFLOW = _refused("context_overflow", "The conversation exceeds the model's context window.", {
@@ -764,9 +889,9 @@ def main_work(main_call, monkeypatch, tmp_path):  # noqa: F811
         assert len(sent) == len(results), text
         return text, sent, usage
 
-    def resume(plan):
+    def resume(plan, usage=None):
         saved = json.loads(json.dumps(owner_wait.continuation_state(
-            work.tools._ctx, list(ctx.messages), {"reasoning_notes": [], "tool_calls": []}, {}, 3,
+            work.tools._ctx, list(ctx.messages), {"reasoning_notes": [], "tool_calls": []}, usage or {}, 3,
             initial_tool_schemas(work.tools, context_mode="max"), set())))
         saved.update(wait_id="w-door", quiz_id="", reason="owner")
         registry()
@@ -802,13 +927,58 @@ def test_main_works_on_claude_code_runs_its_tool_once_and_answers(main_work):
     said, shown = second["messages"][kept:kept + 2]
     assert said["content"] == "Reading." and said["tool_calls"][0]["function"]["arguments"] == json.dumps(call[1])
     assert shown["tool_call_id"] == said["tool_calls"][0]["id"] and shown["content"].endswith("3\tthree\n")
-    same = ("source", "model", "account", "tools", "options")  # the same tools and limits in both requests
+    assert first["account"] == {"mode": "auto"}
+    assert second["account"] == {"mode": "auto", "preferredProfileId": ANSWERED["credentialProfileId"]}
+    same = ("source", "model", "tools", "options")  # the same tools and limits in both requests
     assert [first[key] for key in same] == [second[key] for key in same] and first["model"] == "claude-opus-5-6[1m]"
     assert not any("nativeContinuation" in row for payload in (first, second) for row in payload["messages"])
     assert first["nativeContinuation"] is second["nativeContinuation"] is None  # no active turn of any route either
     assert not main_work.tools._ctx.context_fit_plan.model_route["accountFingerprint"]  # and no name in its place
     spent = [(row["cost_usd"], row["cost_evidence"]["valuationUsd"]) for row in main_work.rows()]
     assert spent == [(None, 0.0123)] * 2  # the price stays unknown beside its list-price valuation, never 0
+
+
+def test_stateless_auto_keeps_the_answering_profile_across_resume_only(main_work):
+    plan = main_work.start("task-one")
+    answered = {**ANSWERED, "credentialProfileId": "rotated"}
+    _, _, usage = main_work.run(plan, _answered("Saved.", route=answered))
+    main_work.resume(plan, usage)
+    text, (resumed,), _ = main_work.run(main_work.start("task-one"), _answered("Back."), resumed=True)
+    assert text == "Back." and resumed["account"] == {"mode": "auto", "preferredProfileId": "rotated"}
+    _, (fresh,), _ = main_work.run(main_work.start("tnext"), _answered())
+    assert fresh["account"] == {"mode": "auto"}
+
+
+def test_auto_advice_tracks_a_usable_response_and_never_creates_a_binding(monkeypatch):
+    from ouroboros.llm_substitution import _FAILED_PROFILE, send_account
+
+    request = "claudexor@work::claude=opus"
+    target = {"source": "claude", "connection": "work", "resolved_model": "opus", "usage_model": request,
+              "_density_engine": "engine-a"}
+    receipt = {"stateless_auto": ["this", "lead", "engine-a"], "usable_reply": True, "requested_profile": "",
+               "provider": "claudexor", "observed_route": ANSWERED, "resolved_model": request}
+    work = SimpleNamespace(task_id="this", _accumulated_usage={"_last_llm_call_meta": receipt})
+    monkeypatch.setattr(transport, "current_model_wait", lambda: SimpleNamespace(tool_context=work))
+    params = {"model_role": "lead", "model_account_override": "", "cache_affinity": "scope"}
+    prefer = {"mode": "auto", "preferredProfileId": ANSWERED["credentialProfileId"]}
+    bare = {"mode": "auto"}
+    assert send_account(target, [], params, work=work) == (prefer, {})
+    for changed in ({"usable_reply": False}, {"requested_profile": "pinned"}, {"failure_code": "refused"},
+                    {"resolved_model": CLAUDE}, {"observed_route": ROUTE}, {"stateless_auto": ["other", "lead", "engine-a"]}):
+        work._accumulated_usage["_last_llm_call_meta"] = {**receipt, **changed}
+        assert send_account(target, [], params, work=work) == (bare, {})
+    work._accumulated_usage["_last_llm_call_meta"] = receipt
+    assert send_account({**target, "_density_engine": "repointed"}, [], params, work=work) == (bare, {})
+    assert send_account(target, [], {**params, "model_role": "main"}, work=work) == (bare, {})
+    assert send_account(target, [], {**params, "_no_account_preference": True}, work=work) == (bare, {})
+    assert send_account(target, [], {**params, "model_account_override": "chosen"}, work=work)[0] == {
+        "mode": "pin", "profileId": "chosen"}
+    token = _FAILED_PROFILE.set(("scope", "claude", "opus", ANSWERED["credentialProfileId"]))
+    try:
+        assert [transport._request(dict(target), [], None, {**params, "prospective": priced})["account"]
+                for priced in (True, False, False)] == [bare, bare, prefer]
+    finally:
+        _FAILED_PROFILE.reset(token)
 
 
 def _tool_answers(payload):
