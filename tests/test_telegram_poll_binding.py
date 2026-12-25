@@ -80,14 +80,19 @@ def _in_memory(monkeypatch, servers: dict[str, _BotServer]) -> list[str]:
     return hosts
 
 
-async def _poll(plugin, api, condition) -> None:
+async def _poll(plugin, api, condition, *, pause: float = 0.01) -> None:
+    """The poller until ``condition``, looked at every ``pause`` (0: at each turn of the loop, as Windows does anyway:
+    its clock is coarser than a hundredth of a second). One that lives on after its stop fails here, and hangs no run."""
     poller = asyncio.create_task(plugin._poller(api))
     try:
-        await _until(condition)
+        await _until(condition, pause=pause)
     finally:
         poller.cancel()
+        ended, _ = await asyncio.wait({poller}, timeout=10)
+        poller.cancel()  # a second one ends it: the first was lost
         with contextlib.suppress(asyncio.CancelledError):
             await poller
+        assert ended, "the poller lived on after its stop"
 
 
 def _cursor(state) -> dict:
@@ -1005,7 +1010,7 @@ def test_a_panic_sent_now_does_not_wait_for_the_line_an_earlier_one_gets(tmp_pat
                     server.push(_owner_message("/panic"))
                 return bool(posts)
 
-            await _poll(plugin, api, asked)
+            await _poll(plugin, api, asked, pause=0)  # the app may end this reader the moment the host has answered
 
     asyncio.run(scenario())
     assert told == [plugin._LOCALIZED_TEXTS["en"]["panic_earlier"]] and [post["text"] for post in posts] == ["/panic"]
