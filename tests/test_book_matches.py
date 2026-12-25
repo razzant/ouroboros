@@ -31,7 +31,7 @@ BESIDE RULE, no file named.
 """),
     "03-names.md": ("Names", "What it is for.", """## Listed
 
-These words name `ouroboros/loop.py` and announce the list below:
+These words name `ouroboros/loop.py` and announce the list below, unlike "Beside" of another chapter:
 
 ### First
 
@@ -99,6 +99,7 @@ def test_the_rest_of_the_matched_chapters_is_offered_and_never_missed(body):
     whole = with_rest(context, 10**9, _size)
     assert _units(whole) == [*_units(context), *(path + REST_OF_A_CHAPTER for path in REST)]
     assert all(whole.selected_inline.count(words) == 1 for words in ("PLAIN FIRST", "PLAIN LAST", "INTRODUCED RULE", "SMALL RULE", "BESIDE RULE"))
+    assert f"{INTRODUCED}#opening block 1" in _units(context.fallback)  # the ladder's last resort sends the introduction itself
     about = next(row["reason"] for row in context.manifest if row["path"] == INTRODUCED)
     assert about == "its introduction, in this index, names a touched file"
 

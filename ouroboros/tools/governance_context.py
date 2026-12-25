@@ -19,9 +19,10 @@ carry inline and which it reaches through a navigation map. Three tiers:
    principles alone where the share cannot hold the whole bible. Body packets with frozen frames also
    fit the whole screen-building section, since a packet seat cannot open its source while judging pixels;
    the review-and-commit protocol chapter always; and
-   the DEVELOPMENT sections that name a touched file, with those they refer to by
-   title (``book_matches``); for a packet, also the rest of those chapters while the
-   share has room, because a rule that names no file has no match. Bounded by
+   the DEVELOPMENT chapters that name a touched file. A packet gets only their
+   sections that name one, with those they refer to by title (``book_matches``), and
+   last, into room nothing else needs, the rest of these chapters (``with_rest``),
+   because a rule that names no file has no match. Bounded by
    :data:`~ouroboros.runtime_limits.REVIEW_GOVERNANCE_INLINE_SHARE` of the
    reviewer's usable window, largest-relevance-first. Whenever DESIGN is not
    inlined, every body reviewer receives its generated heading map.
@@ -557,6 +558,31 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
         layer=SKILL_LAYER)
 
 
+def _handbook_rules(chapters: Iterable[Any], names: tuple, *, packet: bool, resident_selectable: bool) -> tuple:
+    """What of the handbook a change is offered: ``(candidates, units, introduced, matched, rows)``, a candidate being
+    ``(order, path, title, reason)`` and the others as ``book_matches.book_units`` gives them; ``matched`` holds the paths
+    of a packet's chapters that name a touched file anywhere.
+
+    A packet's seat can open nothing, so it is sent the parts that concern its change; one with tools gets each chapter
+    that names a touched file whole."""
+    chapters = list(chapters)
+    units, introduced = book_units([chapter for chapter in chapters if packet and chapter.source_path != REVIEW_PROTOCOL_CHAPTER],
+                                   names, resident_selectable=resident_selectable, parts=True)
+    candidates = [((2, *order), address, address, reason) for order, address, _text, reason in units]
+    in_parts, rows = {path for (listing, _rank, path, _start), _address, _text, _reason in units if not listing}, []
+    for chapter in chapters:
+        path, (files, count) = chapter.source_path, (0, 0) if packet else mentions(chapter.text, names)
+        if path == REVIEW_PROTOCOL_CHAPTER:
+            candidates.append(((0, 0, path), path, path, "the review protocol this reviewer executes"))
+        elif files:
+            candidates.append(((2, -files * 1000 - count, path), path, path, f"mentions {files} touched file(s), {count} time(s)"))
+        else:
+            rows.append(_row(path, 2, "navigation", len(chapter.text), "its sections that name a touched file are selected below"
+                             if path in in_parts else "its introduction, in this index, names a touched file"
+                             if path in introduced else "no touched file mentioned"))
+    return candidates, units, introduced, in_parts | introduced, rows
+
+
 def governance_context(
     repo_dir: Any,
     *,
@@ -719,23 +745,9 @@ def governance_context(
                      "book navigation; its chapters are selected by change class" if dev_chapters
                      else dev_problem or "no chaptered membership: navigation only"))
 
-    candidates: list[tuple[tuple, str, str, str]] = []  # (order, path, title, reason)
-    # A packet's seat can open nothing, so it is sent the parts that concern its change; one with tools gets each chapter
-    # that names a touched file whole.
-    dev_parts = [chapter for chapter in dev_chapters if packet and chapter.source_path != REVIEW_PROTOCOL_CHAPTER]
-    dev_units, dev_introduced = book_units(dev_parts, names, resident_selectable=resident_openings_selectable, parts=True)
-    candidates += [((2, *order), address, address, reason) for order, address, _text, reason in dev_units]
-    in_parts = {path for (listing, _rank, path, _start), _address, _text, _reason in dev_units if not listing}
-    for chapter in dev_chapters:
-        path, (files, count) = chapter.source_path, (0, 0) if packet else mentions(chapter.text, names)
-        if path == REVIEW_PROTOCOL_CHAPTER:
-            candidates.append(((0, 0, path), path, path, "the review protocol this reviewer executes"))
-        elif files:
-            candidates.append(((2, -files * 1000 - count, path), path, path, f"mentions {files} touched file(s), {count} time(s)"))
-        else:
-            rows.append(_row(path, 2, "navigation", len(chapter.text), "its sections that name a touched file are selected below"
-                             if path in in_parts else "its introduction, in this index, names a touched file"
-                             if path in dev_introduced else "no touched file mentioned"))
+    candidates, dev_units, dev_introduced, matched_chapters, dev_rows = _handbook_rules(
+        dev_chapters, names, packet=packet, resident_selectable=resident_openings_selectable)
+    rows += dev_rows
 
     web_touched = any(path.startswith("web/") for path in touched)
     has_words = review_words is not None and bool(review_words.changes or review_words.gaps)
@@ -809,12 +821,12 @@ def governance_context(
     units, arch_introduced = book_units(arch_parts, names, resident_selectable=resident_openings_selectable)
     skipped_resident = bool(arch_introduced or dev_introduced)
     chapter_text.update((chapter.source_path, chapter.text) for chapter in arch_chapters)  # a section's document
-    for _order, path, body, reason in [*units, *cited_units([*dev_parts, *arch_parts], [*dev_units, *units])]:
+    for _order, path, body, reason in [*units, *cited_units([*dev_chapters, *arch_parts], [*dev_units, *units])]:
         _admit(path, path, body, 2 if path.startswith(DEVELOPMENT_FOLDER) else 3, reason, prefer_full_file=True)
     # A rule of the handbook that names no file has no match: what a matched chapter says beside its matched sections is
     # offered here and taken last (``with_rest``). It is never named as left out.
-    rest, matched_chapters = [], [path for path in {*in_parts, *dev_introduced} if not _rides(path)]
-    for path, body in rest_units(dev_parts, matched_chapters, {row["path"] for row in rows}):
+    rest = []
+    for path, body in rest_units(dev_chapters, [path for path in matched_chapters if not _rides(path)], {row["path"] for row in rows}):
         title = path + REST_OF_A_CHAPTER
         if settled.get(path):
             _admit(path, title, body, 2, "the rest of a matched chapter, for the room that was left")
