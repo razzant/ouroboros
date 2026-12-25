@@ -54,7 +54,7 @@ Whoever changes the interface needs the section "Design bible" of DESIGN before 
 - Work without a folder gets the installed text too, unless it is known to belong to another project.
 - Other work in a folder has only the address in the Body Map.
 
-In a tight request the headings stand in for the section, and where the task cannot open files, only the title of the section with a note. So look at what you really hold before you change the interface (ARCHITECTURE §6.6 "Context fitting, retry, and compaction").
+In a tight request the headings stand in for the section, and where the task cannot open files, only the title of the section with a note. So look at what you really hold before you change the interface (ARCHITECTURE §6.6 "What yields first at a start").
 
 A delegated run, a session of an outside coding agent, gets this view for the folder of the work in its start instructions, beside the work order and not in it. The text, its path and its SHA-256 come from one reading after the folder is prepared, so the digest belongs to the text that was sent (`session_design_navigation`). Of `BIBLE.md` a run on the body gets only the path and the digest, with the order to read Principle 1 before its first proposal. Reviewers judge by the installed DESIGN. The council on a body plan gets its headings, so attach the sections your plan rests on, because not every member can open them. The reviewers of a change get what ARCHITECTURE §6.4 selects, with a note on what is missing.
 
