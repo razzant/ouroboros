@@ -1037,10 +1037,17 @@ def command_attribute(args) -> int:
     unresolved = [{"id": row["id"], "verdict": "unattributed", "why": f"retry: {row.get('retry', 'unknown')}"}
                   for row in failed if row.get("retry") != "failed"]
     sized = classification.get("size") or {}  # each probe measures as the check did: same base, same mode
-    record = {"format": 1, "base": args.base, "head": args.head, "max_probes": args.max_probes, "notes": [],
-              "probes": [], "verdicts": unresolved + [{"id": nodeid, "verdict": "unattributed",
-                                          "why": "the attribution did not finish"} for nodeid in ids]}
-    _write_json(evidence / "attribution.json", record)  # what a killed step leaves behind
+    record = {"format": 1, "base": args.base, "head": args.head, "max_probes": args.max_probes, "probes": []}
+    found = {nodeid: {"id": nodeid, "verdict": "unattributed", "why": "the attribution did not finish"} for nodeid in ids}
+
+    def save(rows=()):  # what a killed step leaves behind
+        found.update((row["id"], row) for row in rows)
+        differ = [probe["sha"][:12] for probe in record["probes"] if probe["dependencies_differ"]]
+        record["notes"] = [f"dependencies differ (uv.lock) at {', '.join(differ)}: those probes ran the head's environment, "
+                           "so their attribution is approximate"] if differ else []
+        _write_json(evidence / "attribution.json", {**record, "verdicts": unresolved + list(found.values())})
+
+    save()
     if not ids:
         return 0
     chain = first_parent_chain(args.base, args.head)
@@ -1049,16 +1056,13 @@ def command_attribute(args) -> int:
     prober = Prober(evidence, work, args.head, size=lambda tree, directory, modules: size_session(
         directory, base=sized.get("base") or args.base, mode=sized.get("mode") or "block", cwd=tree,
         modules=modules))
+    record["probes"] = prober.records
     try:
-        record["verdicts"] = unresolved + bisect(chain, ids, prober, max_probes=args.max_probes)
+        save(bisect(chain, ids, prober, max_probes=args.max_probes, checkpoint=save))
     finally:
-        record["probes"] = prober.records
         shutil.rmtree(work, ignore_errors=True)
-        if differ := [probe["sha"][:12] for probe in prober.records if probe["dependencies_differ"]]:
-            record["notes"].append(f"dependencies differ (uv.lock) at {', '.join(differ)}: those probes ran the "
-                                   "head's environment, so their attribution is approximate")
-        _write_json(evidence / "attribution.json", record)
-    for verdict in record["verdicts"]:
+        save()
+    for verdict in (*unresolved, *found.values()):
         print(f"post-merge: {verdict['id']}: {verdict['verdict']} {verdict.get('culprit', '')}".rstrip())
     return 0
 

@@ -248,8 +248,8 @@ jobs:
         if: ${{ !cancelled() && steps.classify.outcome == 'success' }}
         timeout-minutes: 20
         run: python scripts/post_merge_check.py attribute --evidence-dir "$RUNNER_TEMP/$EVIDENCE_NAME" --base "$BASE" --head "$GITHUB_SHA"
-      # Also after a retry or bisection cut short by its timeout: what they recorded is handed over,
-      # and only a finished bisection ever names a pull request.
+      # Also after a retry or bisection cut short by its timeout: what they recorded is handed over, and
+      # only a red whose own bisection came to its end ever names a pull request.
       - name: Hand each red to Ouroboros; retire settled failures for this system
         id: route
         if: ${{ !cancelled() && steps.base.outcome == 'success' }}

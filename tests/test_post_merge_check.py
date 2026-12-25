@@ -2385,6 +2385,32 @@ def test_the_probe_budget_leaves_the_rest_unattributed():
     assert "probe budget (2)" in verdicts[0]["why"]
 
 
+def test_a_search_cut_at_its_limit_leaves_what_it_found(tmp_path, monkeypatch):
+    """The step's limit once lost what 15 probes had told of 42 reds: it was written down only at the end (#6252)."""
+    early, late, cut = "tests/t.py::test_early", "tests/t.py::test_late", []
+    (tmp_path / "classification.json").write_text(json.dumps({"failed": [{"id": n, "retry": "failed"} for n in (early, late)]}), encoding="utf-8")
+    probe, calls = _prober({early: "m3", late: "m6"})
+
+    class Limited:
+        def __init__(self, *_args, **_options):
+            self.records = []
+
+        def __call__(self, sha, ids):
+            if len(calls) == 5:  # a killed step runs nothing more: what counts is on disk by now
+                cut.append(json.loads((tmp_path / "attribution.json").read_text(encoding="utf-8")))
+                raise KeyboardInterrupt
+            self.records.append({"sha": sha, "dependencies_differ": sha == "m2"})
+            return probe(sha, ids)
+
+    monkeypatch.setattr(pmc, "Prober", Limited)
+    monkeypatch.setattr(pmc, "first_parent_chain", lambda *_: CHAIN)
+    with pytest.raises(KeyboardInterrupt):
+        pmc.main(["attribute", "--evidence-dir", str(tmp_path), "--base", "base", "--head", "m8", "--work-dir", str(tmp_path)])
+    assert [(row["id"], row.get("culprit"), row.get("why")) for row in cut[0]["verdicts"]] == [
+        (early, "m3", None), (late, None, "the attribution did not finish; first bad after m4, at or before m6")]
+    assert [row["sha"] for row in cut[0]["probes"]] == [sha for sha, _ids in calls] and "at m2:" in cut[0]["notes"][0]
+
+
 def test_a_probe_that_could_not_run_attributes_nothing():
     probe, _ = _prober({"a": "m6"}, errors={"m4"})
     assert pmc.bisect(CHAIN, ["a"], probe)[0]["verdict"] == "unattributed"
