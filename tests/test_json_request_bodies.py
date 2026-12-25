@@ -147,7 +147,7 @@ def _source_change(monkeypatch, seen):
     async def settings_write(request, write):
         return write(request)
 
-    def write_sources(_request, _change, audit, *, folder_edits):
+    def write_sources(_request, audit, _change, *, folder_edits):
         assert folder_edits == ()  # src1 is not My folder
         seen.append(("edit", audit))
         return JSONResponse({"ok": True})
