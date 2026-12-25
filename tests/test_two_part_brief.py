@@ -200,39 +200,41 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 
 # What a reviewer without tools is delivered. The packet has a fixed cost: chapter 10, the checklist, chapter 5, the
 # design bible and the index of the books. When it grows, a change loses first its whole files, then a selected unit,
-# at last its review. Measured 25 Dec 2026 on 6ea32764938, with 100,000 tokens and 150 touched lines: the whole design
-# section holds through about 242 added test lines, its principles through about 309, the protocol chapter through
-# about 431 and a review at all through about 544; the whole source holds through about 246 touched lines, and at
-# 131,072 through about 920. Longer books move every edge down. Each row stands about 50 lines or more clear of the
-# edge that would reach it first, so a few words more in a book need no new measure. Whoever has to measure again
-# writes the new edges here, and the commit says what moved them.
+# at last its review. Longer books move every edge down, so each row stands clear of the edge that would reach it
+# first, by about 30 lines even when the chapters still on their way are in (25 Dec 2026), and a few words more in a
+# book need no new measure. Where the edges stood then, with 100,000 tokens and 150 touched lines: the whole design
+# section through about EDGE_DESIGN added test lines, its principles through about EDGE_PRINC, the protocol chapter
+# through about EDGE_PROTO and a review at all through about EDGE_REVIEW; the whole source through about EDGE_SOURCE
+# touched lines, and at 131,072 through about EDGE_131. A row that turns red says that the books took more from a
+# change than that: shorten what every packet carries, or move the row and say in the commit what moved it.
 # The packet's own room settles what the inline share selected (``governance_context.settled_by_fit``): a packet too large
 # gives its units up in the share's order before it is refused. ``SELECTED`` holds the units each such size carries.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
-    (850, 0, 131_072, "full"),
+    (800, 0, 131_072, "full"),
     (150, 100, 100_000, "diff"),
-    (150, 180, 100_000, "diff"),     # the whole design section
-    (150, 260, 100_000, "diff"),     # the design bible gave way to its principles, nothing is refused
-    (150, 365, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 490, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
+    (150, 130, 100_000, "diff"),     # the whole design section; what it gives way to is searched for (DESIGN_STEPS)
+    (150, 325, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
+    (150, 460, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
     (150, 615, 100_000, "refused"),  # even the irreducible packet does not fit
-    (190, 0, 100_000, "full"),       # the whole source
+    (135, 0, 100_000, "full"),       # the whole source
     (320, 0, 100_000, "diff"),       # the staged diff still fits
     (900, 0, 256_000, "full"),       # roomy control
 ]
 _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-key-invariants.md"]
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
+DESIGN_WHOLE = "docs/DESIGN.md#Design bible (excerpt: the whole section)"
+DESIGN_PRINCIPLES = "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"
 SELECTED = {
-    (150, 180): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 260): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
-    (150, 365): [*_RULES, _PROTOCOL],
-    (150, 490): _RULES,
+    (150, 130): [*_RULES, _PROTOCOL, DESIGN_WHOLE],
+    (150, 325): [*_RULES, _PROTOCOL],
+    (150, 460): _RULES,
 }
+DESIGN_STEPS = (169, 208, 247, 286)  # added lines between the first two; the principles hold for about 67 lines somewhere there
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 180): None, (150, 365): None, (150, 490): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 130): None, (150, 325): None, (150, 460): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -262,6 +264,35 @@ FIXTURE_SENTINEL = "// fixture line 00007: "  # inside the source, outside the d
 RANK = {"refused": 0, "diff": 1, "full": 2}
 
 
+def _measured_packet(tmp_path, monkeypatch, root, touched, added, window):
+    """The subject, its frozen form and the packet of one seat without tools for a source file of ``touched`` lines with
+    one comment more and, beside it, a new test file of ``added`` lines; ``None`` for the packet that the gate refuses."""
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.registry import ToolContext
+
+    _installed, subject = _installed_and_subject(tmp_path)
+    (subject / "web" / "modules").mkdir(parents=True)
+    (subject / "web" / "modules" / "fixture.js").write_bytes(_fixture_js(touched))
+    _git(subject, "add", "-A")
+    _git(subject, "commit", "-qm", "fixture source")
+    with (subject / "web" / "modules" / "fixture.js").open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("// Review one trailing comment.\n")
+    if added:
+        (subject / "web" / "tests").mkdir(parents=True)
+        (subject / "web" / "tests" / "fixture.test.js").write_bytes(_fixture_js(added, "testing"))
+    _git(subject, "add", "-A")
+    ctx = ToolContext(repo_dir=subject, drive_root=tmp_path / "drive")
+    ctx._review_iteration_count = 0
+    frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
+                                                   governance_root=str(root), layer="body"))
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: window)
+    try:
+        return subject, frozen, seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
+    except ValueError as refusal:
+        assert "REVIEW_BLOCKED" in str(refusal)
+        return subject, frozen, None
+
+
 def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, monkeypatch):
     """The expectations in ``MEASURED_DELIVERY`` are what a packet seat is delivered for exactly these bytes ("full" =
     the touched file's whole source, "diff" = the diff with the snapshot omitted, "refused" = no packet), measured
@@ -270,32 +301,12 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
     what this guards. A failure means the packet's fixed cost (navigation, tier-1 governance, the selected sections)
     grew past what was measured, so a change now loses its snapshot, a selected unit or its review. A legitimate
     re-measure follows only a deliberate change of that fixed cost, with its cause stated by source."""
-    from ouroboros.tools import review as review_tool
-    from ouroboros.tools.registry import ToolContext
-
     root = pathlib.Path(__file__).resolve().parents[1]
     for index, (touched, added, window, delivered) in enumerate(MEASURED_DELIVERY):
-        _installed, subject = _installed_and_subject(tmp_path / str(index))
-        (subject / "web" / "modules").mkdir(parents=True)
-        (subject / "web" / "modules" / "fixture.js").write_bytes(_fixture_js(touched))
-        _git(subject, "add", "-A")
-        _git(subject, "commit", "-qm", "fixture source")
-        with (subject / "web" / "modules" / "fixture.js").open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write("// Review one trailing comment.\n")
-        if added:
-            (subject / "web" / "tests").mkdir(parents=True)
-            (subject / "web" / "tests" / "fixture.test.js").write_bytes(_fixture_js(added, "testing"))
-        _git(subject, "add", "-A")
-        ctx = ToolContext(repo_dir=subject, drive_root=tmp_path / "drive")
-        ctx._review_iteration_count = 0
-        frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
-                                                       governance_root=str(root), layer="body"))
-        monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: window)
+        subject, frozen, text = _measured_packet(tmp_path / str(index), monkeypatch, root, touched, added, window)
         where = f"packet fixed cost grew past the measured delivery: {(touched, added, window)}"
-        try:
-            text = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
-        except ValueError as refusal:
-            assert delivered == "refused" and "REVIEW_BLOCKED" in str(refusal), where
+        if text is None:
+            assert delivered == "refused", where
             continue
         # The irreducible control is refused, not merely "no better than refused": a rendering that delivers it has
         # either passed the seat's bound or moved the boundary, and a moved boundary is re-measured clear of it.
@@ -323,6 +334,22 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
             bodies = [(subject / "web" / "modules" / "fixture.js").read_text(encoding="utf-8")]
             bodies += [(subject / "web" / "tests" / "fixture.test.js").read_text(encoding="utf-8")] if added else []
             assert all(body.rstrip("\n") in text for body in bodies), where
+
+
+def test_the_design_bible_gives_way_to_its_principles_before_it_goes(tmp_path, monkeypatch):
+    """As a change grows, the packet gives up the whole design section for its nine principles, and only then those too.
+    At which size moves with every longer book, so the sizes between two rows of ``MEASURED_DELIVERY`` are walked, and
+    what is held is the order."""
+    import re
+
+    root, forms = pathlib.Path(__file__).resolve().parents[1], []
+    for added in DESIGN_STEPS:
+        _subject, _frozen, text = _measured_packet(tmp_path / str(added), monkeypatch, root, 150, added, 100_000)
+        [form] = re.findall(r"(?m)^## (docs/DESIGN\.md#[^\n]*)$", text) or [None]
+        assert form is None or _unit_holds_its_source(root, text, form), (added, form)
+        forms.append(form)
+    order = list(dict.fromkeys(forms))
+    assert DESIGN_PRINCIPLES in order and order == [form for form in (DESIGN_WHOLE, DESIGN_PRINCIPLES, None) if form in order], forms
 
 
 def test_every_gate_variant_reads_one_structured_path_set_for_file_bodies(tmp_path, monkeypatch):
