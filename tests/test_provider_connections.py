@@ -266,6 +266,7 @@ def test_removal_references_read_the_roles_local_box_instead_of_model_text(setti
     ([{"kind": "bedrock", "name": "x"}], "unknown kind"),
     ([{"kind": "minimax", "name": "m", "region": "mars"}], "region must be global_en or cn_zh"),
     ([{"kind": "openrouter", "name": "byok", "provider_routing": "fastest"}], "provider_routing must be"),
+    ([{"kind": "openrouter", "name": "byok", "provider_routing": []}], "provider_routing must be"),
     ([{"kind": "openrouter", "name": "byok", "enabled": "yes"}], "enabled must be"),
 ])
 def test_save_validation_refuses_a_malformed_row(raw, fragment):

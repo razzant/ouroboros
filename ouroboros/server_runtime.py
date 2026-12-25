@@ -125,6 +125,9 @@ def needs_local_model_autostart(settings: dict) -> bool:
         return False
 
 
+_SETTINGS_PATIENCE_SEC = 10.0  # a start holds for its owner only over a file the system does not open for this long
+
+
 def start_settings(reader) -> tuple[dict, str]:
     """The settings a start goes by, and why no work may begin on them (``""``: it may), from one read. What a person
     chose in a document that is there and cannot be read (access, budget, model, rules, sources of messages) is unknown,
@@ -134,7 +137,11 @@ def start_settings(reader) -> tuple[dict, str]:
     from ouroboros.server_liveness import HELD_WORDS
     from ouroboros.settings_integrity import SettingsDocumentUnknown, skill_settings
 
-    for _ in range(2):  # a passing refusal (a scanner, a full table of open files) is asked once more
+    until, cause, looks = time.monotonic() + _SETTINGS_PATIENCE_SEC, None, 0
+    while looks < 2 or isinstance(cause, OSError) and time.monotonic() < until:
+        if isinstance(cause, OSError):  # a passing refusal (a scanner, a volume that wakes) is asked again
+            time.sleep(0.2)
+        looks += 1
         try:
             return skill_settings(reader, strict=True), ""
         except SettingsDocumentUnknown as exc:
@@ -222,7 +229,8 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
     A proposal never replaces a saved value (DEVELOPMENT: Provider Independence).
     """
     from ouroboros.provider_connections import direct_provider_defaults
-    from ouroboros.provider_models import configured_kinds, direct_only_kinds, route_on_connection
+    from ouroboros.provider_models import (
+        any_api_connection_configured, configured_kinds, direct_only_kinds, route_on_connection)
 
     provider, kind, name = _proposal_connection(settings)
     def on_connection(value: str) -> str:  # Fallbacks is a chain: each entry on the connection
@@ -236,7 +244,9 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
         defaults = direct_provider_defaults(provider, settings, name)
         return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults} | off | subscription
     proposals = {key: on_connection(_setting_text(SETTINGS_DEFAULTS, key)) for key in _ALL_MODEL_SLOT_KEYS}
-    local_only = not has_remote_provider(settings) and bool(_setting_text(settings, "LOCAL_MODEL_SOURCE"))
+    # Under a local Main the subscription its unused text still names is no access for Light: only a key is.
+    remote = (any_api_connection_configured if local_main else has_remote_provider)(settings)
+    local_only = not remote and bool(_setting_text(settings, "LOCAL_MODEL_SOURCE"))
     kinds = configured_kinds(settings)  # the shipped Light and Fallbacks are OpenRouter ids: none serves, they reach no key
     unrouted = "openrouter" not in kinds and ("openai-compatible" in kinds or len(direct_only_kinds(settings, kinds=kinds)) > 1)
     if local_only or unrouted:

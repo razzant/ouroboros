@@ -298,9 +298,39 @@ def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "")
     tid = str(getattr(ctx, "task_id", "") or "")
     root = canonical_data_root(ctx) if getattr(ctx, "drive_root", None) else None
     rtid = str(getattr(ctx, "root_task_id", "") or meta.get("root_task_id") or "")
-    return work_choice_refusal(root, tid, model, use_local, str(meta.get("usage_category") or ""), own=True,
-                               role=check_role, waiter=getattr(ctx, "model_wait_context", None), use_rules=bool(role),
-                               task={"id": tid, "root_task_id": rtid, "metadata": meta} if tid or meta else None)
+    refusal = work_choice_refusal(root, tid, model, use_local, str(meta.get("usage_category") or ""), own=True,
+                                  role=check_role, waiter=getattr(ctx, "model_wait_context", None), use_rules=bool(role),
+                                  task={"id": tid, "root_task_id": rtid, "metadata": meta} if tid or meta else None)
+    return refusal or _subscription_switch_refusal(ctx, model, use_local, check_role)
+
+
+def _subscription_switch_refusal(ctx, model: str, use_local: bool, role: str) -> str:
+    """Check the proposed fit's account, without probing or dispatching the model."""
+    from ouroboros.capability_evidence import model_account_options
+    from ouroboros.config import runtime_settings
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import task_model_binding
+    from ouroboros.provider_models import provider_for_model
+    from ouroboros.server_runtime import apply_runtime_provider_defaults
+
+    if provider_for_model(model, use_local=use_local) != "claudexor":
+        return ""
+    settings, _, _ = apply_runtime_provider_defaults(runtime_settings())
+    task = {"model_role": role, "task_metadata": ctx.task_metadata}
+    plan = getattr(ctx, "context_fit_plan", None)
+    overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}
+    card = overrides.get(role or task_model_binding(task, context_fit_plan=plan)[0]) or {}
+    hint = " Check the model and account in Settings → Models. Nothing was switched."
+    if card.get("model_account_override") is not None and (
+            card.get("model"), bool(card.get("use_local"))) != (model, use_local):
+        return "The explicit subscription account choice belongs to a different route." + hint
+    try:
+        role, account = task_model_binding(task, context_fit_plan=plan, overrides=overrides,
+                                           send_route=(model, use_local), settings=settings)
+        model_account_options(model, role=role, credential_profile_id=account, settings=settings)
+    except ConnectionUnavailable as exc:
+        return f"The selected subscription route cannot use this role's account ({exc.reason.replace('_', ' ')})." + hint
+    return ""
 
 
 def request_work_model(ctx, choice: dict) -> SwitchOutcome:

@@ -6,8 +6,8 @@ import { apiClient } from './api_client.js';
 import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnanswered, familyLabel } from './claudexor_status_store.js';
 import { LOGIN_CARD_FULL, SIGN_IN_SCOPE_NOTE, createLoginCardController } from './harness_login_cards.js';
 import { BOOTSTRAP_HARNESSES, familyStatus } from './harness_accounts.js';
-import { harnessIdentityMarkup } from './harness_presentation.js';
-import { fmt } from './i18n.js';
+import { harnessIdentityMarkup, saidMetaParts } from './harness_presentation.js';
+import { fmt, tx } from './i18n.js';
 import { bindFamilyPrograms } from './model_program.js';
 import {
     ALLOW_EMPTY_REVIEW_POOL,
@@ -16,6 +16,7 @@ import {
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY, kindServesModels } from './route_editor_primitives.js';
 import { tierMapKey } from './model_role_values.js';
+import { PROVIDER_CARDS } from './settings_provider_cards.js';
 
 // Every supported task harness in the linear Available-subagents compiler; reviewer policy stays a separate core-only projection (Agy is task-only, never omitted here).
 export const AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }));
@@ -96,13 +97,13 @@ const READ_WORDS = { not_read: 'is not available yet', partial: 'is incomplete',
 export function accessRowState({ connected = [], models = connected, sources = [], read = 'ok', checking = false, readErrors = '',
     previewError = '', configured = false, continueBlocked = false } = {}) {
     const agentsOnly = !configured && agentsOnlyAccess(connected, sources, models);
+    const list = `The model list ${READ_WORDS[read] || 'could not be read'}. ${readErrors && '{errors}'} Your choices are kept.`;
     const note = [checking ? 'Checking model sources…' : '',
-        !checking && read !== 'ok' && connected.length
-            ? `The model list ${READ_WORDS[read] || 'could not be read'}. ${readErrors} Your choices are kept.` : '',
-        previewError ? `Automatic assignments could not be prepared: ${previewError} `
-            + (continueBlocked ? 'Retry.' : 'Retry, or Continue to choose models yourself.') : ''];
+        !checking && read !== 'ok' && connected.length ? (readErrors ? fmt(list, { errors: readErrors }) : list) : '',
+        previewError ? fmt(`Automatic assignments could not be prepared: {error} ${continueBlocked ? 'Retry.'
+            : 'Retry, or Continue to choose models yourself.'}`, { error: previewError }) : ''];
     return {
-        note: note.filter(Boolean).join(' '),
+        note: saidMetaParts(note, ' '),
         // A healthy read that names the connected accounts agents only leaves discovery nothing to retry.
         retryHidden: (!connected.length || (agentsOnly && read === 'ok')) && !previewError,
         // Accounts the engine names agents only leave this section the way forward, not "Optional"; while the list is
@@ -161,6 +162,16 @@ export function onboardingSettingsDraft({
         ...(state.modelProcessingPreferences !== undefined ? { [MODEL_PROCESSING_PREFERENCES_KEY]: state.modelProcessingPreferences } : {}),
         OUROBOROS_RUNTIME_MODE: clean(state.runtimeMode) || 'advanced',
     };
+}
+
+/** The draft as setup sends it. The blank fields of a provider that neither it nor an earlier Start of this page changed
+ *  from the form as it `opened` are left out: they say nothing of a key saved meanwhile in another window, and the
+ *  server keeps what is saved for a field the body does not name. */
+export function withoutUntouchedBlanks(draft, opened, starts) {
+    const text = (form, key) => String(form[key] ?? '').trim();
+    const untouched = PROVIDER_CARDS.map((card) => [...card.fields, card.consent].flatMap((field) => field?.settingKey ?? []))
+        .filter((keys) => keys.every((key) => [draft, ...starts].every((form) => text(form, key) === text(opened, key)))).flat();
+    return Object.fromEntries(Object.entries(draft).filter(([key]) => text(draft, key) || !untouched.includes(key)));
 }
 
 /** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:
@@ -265,7 +276,7 @@ export function readCompletionAnswer({ status = 0, ok = false, parsed = false, d
         || typeof body.restart_required !== 'boolean') {
         return {
             failure: {
-                message: UNCONFIRMED_COMPLETION_TEXT,
+                message: tx(UNCONFIRMED_COMPLETION_TEXT),
                 status,
                 code: MALFORMED_RECEIPT_CODE,
                 detail: '',
@@ -292,7 +303,7 @@ export async function postCompletion(endpoint, payload, fetchImpl = fetch) {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
         });
     } catch (error) {
-        return { failure: { message: `The answer to this save did not arrive (${String(error?.message || error)}).`,
+        return { failure: { message: fmt('The answer to this save did not arrive ({error}).', { error: String(error?.message || error) }),
             status: 0, code: COMPLETION_REPLY_LOST_CODE, detail: '', canSkip: false, saved: null, stage: '' } };
     }
     let data = null;
@@ -312,7 +323,7 @@ export function completionAttemptOutcome(data) {
         ? readCompletionAnswer({ status: 200, ok: true, parsed: true, data: body.receipt }).receipt : null;
     if (receipt) return { state: 'completed', receipt };
     if (body.saved === false || (body.saved === true && body.post_commit_failed)) {
-        return { state: 'failed', failure: { message: String(body.error || 'The save did not complete.'), status: 200,
+        return { state: 'failed', failure: { message: String(body.error || tx('The save did not complete.')), status: 200,
             code: String(body.code || ''), detail: '', canSkip: false, saved: body.saved, stage: String(body.post_commit_failed || '') } };
     }
     return body.saved === true ? { state: 'stored', text: SAVE_STORED_TEXT } : { state: 'unconfirmed', text: SAVE_NOT_CONFIRMED_TEXT };
@@ -320,17 +331,17 @@ export function completionAttemptOutcome(data) {
 
 /** Read back one attempt by its id; an unreadable answer stays unknown and claims nothing. */
 export async function readCompletionAttempt(attemptId, fetchImpl = fetch) {
-    let response;
-    let data = null;
+    const unread = (error) => ({ state: 'unreadable', text: fmt('Could not check the save status: {error}. Try again in a moment.', { error: String(error) }) });
+    let response, data = null;
     try {
         response = await fetchImpl(`/api/onboarding/complete?attempt=${encodeURIComponent(attemptId)}`,
             { cache: 'no-store', headers: { Accept: 'application/json' } });
         data = await response.json();
     } catch (error) {
-        if (!response) return { state: 'unreadable', text: `Could not check the save status: ${String(error?.message || error)}. Try again in a moment.` };
+        if (!response) return unread(error?.message || error);
     }
     if (!response.ok || !data || typeof data !== 'object') {
-        return { state: 'unreadable', text: `Could not check the save status: ${String(data?.error || `HTTP ${response.status}`)}. Try again in a moment.` };
+        return unread(data?.error || `HTTP ${response.status}`);
     }
     return completionAttemptOutcome(data);
 }
@@ -344,15 +355,13 @@ export function completionFailureNotice(error) {
     // `saved` is read HONESTLY: a refusal persisted nothing and a post-commit failure did persist, so the escape hatch
     // is offered only when nothing is on disk. `saved === null` is the third state (503 `settings_save_timeout`, or an
     // answer that never arrived or was not the endpoint's): the wizard offers "Check status" there rather than a retry — a second write over an unknown first is what it forbids.
-    const message = String(error?.message || error || 'Failed to save onboarding settings.');
+    const message = String(error?.message || error || tx('Failed to save onboarding settings.'));
     const detail = String(error?.detail || '').trim();
     const saved = error?.saved === null ? null : Boolean(error?.saved);
-    const parts = [message];
-    if (detail) parts.push(detail);
+    const parts = [{ raw: message }, { raw: detail }];  // the server's words, beside the page's own below
     if (saved) {
-        parts.push('Your settings WERE written'
-            + `${error?.stage ? ` — the step that failed afterwards was ${String(error.stage)}` : ''}`
-            + '. Restart Ouroboros to pick them up rather than filling this in again.');
+        parts.push(fmt(`Your settings WERE written${error?.stage ? ' — the step that failed afterwards was {stage}' : ''}`
+            + '. Restart Ouroboros to pick them up rather than filling this in again.', { stage: error?.stage }));
     } else if (saved === null) {
         parts.push('The save result is unknown. Your draft has not been discarded. '
             + 'Use "Check status" to read the result of this save.');
@@ -362,7 +371,8 @@ export function completionFailureNotice(error) {
         saved,
         saveUnknown: saved === null,
         canSkip: Boolean(error?.canSkip) && saved === false,
-        text: parts.join(' — '),
+        text: saidMetaParts(parts, ' — '),
+        authored: parts.filter((part) => typeof part === 'string' || part.raw).length < 2,  // the server's sentence alone
     };
 }
 
@@ -459,7 +469,7 @@ export function familyRowHtml(family, { status, connected = false, connectable =
     const pick = choices?.some((choice) => choice.id === picked && !choice.disabled) ? picked : '';
     const accountSelect = choices?.length ? `<select class="ui-control agent-account-choice" data-agent-account aria-label="Account">`
         + `${pick ? '' : '<option value="" disabled selected>Account…</option>'}`
-        + `${choices.map((choice) => `<option value="${escapeHtml(choice.id)}"${choice.disabled ? ' disabled' : ''}${choice.id === pick ? ' selected' : ''}>${escapeHtml(choice.away ? `${choice.id} · unavailable in this location` : choice.id)}</option>`).join('')}</select>` : '';
+        + `${choices.map((choice) => `<option value="${escapeHtml(choice.id)}"${choice.disabled ? ' disabled' : ''}${choice.id === pick ? ' selected' : ''}${choice.away ? '' : ' data-i18n-authored'}>${escapeHtml(choice.away ? fmt('{account} · unavailable in this location', { account: choice.id }) : choice.id)}</option>`).join('')}</select>` : '';
     return `
         <div class="agent-family-row" data-agent-family="${escapeHtml(family.harness)}">
             <span class="agent-family-identity">
@@ -699,14 +709,14 @@ export function createAgentsStep({
                 const final = await previewTransport(held);
                 if (state.disposed || generation !== state.previewGeneration) return false;
                 if (Object.entries(final.model_settings || {}).some(([key, value]) => key in held && held[key] !== value)) {
-                    throw new Error('Setup suggestions no longer match the models shown. Try again.');
+                    throw new Error(tx('Setup suggestions no longer match the models shown. Try again.'));
                 }
                 response = { ...final, model_settings: response.model_settings };
             }
             const result = replaceReviewers ? subagents.applyOwnerPreview(response)
                 : subagents.dirty ? { applied: true } : subagents.applyGeneratedPreview(response);
             if (!result.applied) {
-                state.previewFailure = { detail: result.error || 'Available subagents preview was not applied.' };
+                state.previewFailure = { detail: result.error || tx('Available subagents preview was not applied.') };
                 return false;
             }
             state.previewAppliedSignature = signature;
@@ -986,6 +996,7 @@ export function createAgentsStep({
         },
         get previewPending() { return state.previewPending; },
         get previewError() { return state.previewFailure?.detail || ''; },
+        get previewSaid() { return this.previewError && { raw: this.previewError }; },  // for a line that shows it as it came
         get previewFailure() { return state.previewFailure; },
         validateSubagents() { return subagents.validate(); },
         // Finish is the wizard's commit: the roster then shows its own errors

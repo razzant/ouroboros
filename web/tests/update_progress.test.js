@@ -238,7 +238,7 @@ test('a refused stop is told once: its own sentence says what became of the work
     const view = updateAttemptView(refused);
     assert.equal(view.text, error);
     assert.deepEqual(view.details.find((row) => row.label === 'Blocked by'),
-        { label: 'Blocked by', value: 'custody_service:4242 (service:web): did not end' });
+        { label: 'Blocked by', value: 'custody_service:4242 (service:web): did not end', authored: true });
     // Without that sentence the general words are all the person has.
     assert.equal(updateAttemptView({ ...refused, error: '' }).text,
         'Running work may have been interrupted. Ouroboros needs a restart before updates can continue.');

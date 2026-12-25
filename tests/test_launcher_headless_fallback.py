@@ -7,6 +7,7 @@ test_launcher_sync.py / test_packaged_runtime_and_lifecycle.py which import
 ``monkeypatch`` so the tests are parallel-safe and leave no residue.
 """
 
+import itertools
 import json
 from pathlib import Path
 import shlex
@@ -43,6 +44,51 @@ def test_external_ui_reopen_attaches_without_browser(external_launcher, monkeypa
     monkeypatch.setattr(launcher, "_wait_for_server", lambda *args, **kwargs: True)
     launcher.main(["--no-ui"])
     assert launcher._headless
+
+
+@pytest.mark.parametrize("ends", [2, 20, 0])
+def test_a_start_beside_a_launcher_that_a_stop_is_ending_goes_on_once_it_has_ended(external_launcher, monkeypatch, ends, capsys):
+    """That launcher keeps the lock until its stop is over, up to a dozen seconds. A Start pressed meanwhile is the owner's
+    newer word: it asks for the lock about every second, and only beside one that lives on does it say so and leave."""
+    launcher, tries, clock = external_launcher, [], itertools.count(0, 4)
+
+    class ReachedBootstrap(Exception):
+        pass
+
+    def bootstrap():
+        raise ReachedBootstrap()
+
+    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: tries.append(1) or len(tries) == ends)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda *_a, **_kw: False)
+    monkeypatch.setattr(launcher, "time", types.SimpleNamespace(time=lambda: next(clock), sleep=lambda _seconds: None))
+    monkeypatch.setattr(launcher, "check_git", lambda: True)
+    monkeypatch.setattr(launcher, "bootstrap_repo", bootstrap)
+    if ends:
+        with pytest.raises(ReachedBootstrap):
+            launcher.main(["--no-ui"])
+    else:
+        launcher.main(["--no-ui"])
+    assert len(tries) == (ends or 21) and ("already running" in capsys.readouterr().err) is (not ends)
+
+
+@pytest.mark.parametrize("presentation,watches", [("android_app", True), ("web", False), ("", False)])
+def test_a_saved_stop_is_watched_for_on_android_alone(external_launcher, monkeypatch, presentation, watches):
+    """By every launcher there: one that an update re-executed keeps an environment naming no Stop its Start answered."""
+    launcher, armed = external_launcher, []
+
+    class ReachedBootstrap(Exception):
+        pass
+
+    def bootstrap():
+        raise ReachedBootstrap()
+
+    monkeypatch.setenv("OUROBOROS_PRESENTATION", presentation)
+    monkeypatch.setattr(launcher, "watch_saved_panic", lambda *args: armed.append(args))
+    monkeypatch.setattr(launcher, "check_git", lambda: True)
+    monkeypatch.setattr(launcher, "bootstrap_repo", bootstrap)
+    with pytest.raises(ReachedBootstrap):
+        launcher.main(["--no-ui"])
+    assert bool(armed) is watches
 
 
 @pytest.mark.parametrize("intent,marker,launches", [

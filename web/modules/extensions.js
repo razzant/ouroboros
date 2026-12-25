@@ -223,7 +223,11 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     /* ---- Painting ------------------------------------------------------------------------------------------------ */
     function paintLead() {
         const level = top();
-        if (leadName) leadName.textContent = level ? extensionsTitle(level.path) : label;
+        if (leadName) {  // a page named after a server is named literally, as in settings.js
+            const literal = level?.literalTitle;
+            leadName.toggleAttribute('data-i18n-authored', literal !== undefined);
+            leadName.textContent = literal ?? (level ? extensionsTitle(level.path) : label);
+        }
         page.dataset.extensionsDepth = String(levels.length);
         // The band's end holds the open skill view's own actions; MCP servers and an entry's page keep theirs inside.
         if (toolbar) toolbar.hidden = !level?.own;

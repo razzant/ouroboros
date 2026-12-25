@@ -220,7 +220,7 @@ def _write_file(
     former, refused = keep(ctx, () if append else [(binding, item["content"]) for item, binding, shrink
                                                    in zip(items, binding_items, refusals) if not shrink])
     if refused:
-        return publish_no_effect(ctx, f"{refused} Nothing was written.", tool_name="write_file")
+        return publish_no_effect(ctx, refused, tool_name="write_file")
     begun = new_skill_targets(binding_items)
     tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
     results, faults, written = [], [], 0
@@ -310,8 +310,8 @@ from ouroboros.code_search_rg import (  # noqa: E402
     MAX_SEARCH_FILES_SCANNED as _MAX_SEARCH_FILES_SCANNED,
     _search_wall_clock_sec,
     is_search_skippable as _is_search_skippable,  # noqa: F401 — re-exported for tests/call sites
-    search_skip_reason as _search_skip_reason, matches_include,
-    MATCH_WINDOW_CHARS, format_file_cap_note, match_window, search_text,
+    search_file_facts as _search_file_facts, Admitted, matches_include,
+    DEADLINE_NOTE, MATCH_WINDOW_CHARS, UNWRITABLE_NAME, format_file_cap_note, match_window, search_text,
 )
 
 
@@ -356,8 +356,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     root_path = binding.base_path
     search_root = binding.target_path
     outside_home_search = normalized == "user_files" and not path_is_relative_to(search_root, root_path)
-    display_path = binding.target_path.relative_to(root_path).as_posix() if normalized in {"active_workspace", "system_repo"} else path
-    display_search_path = f"{normalized}:{search_root}" if outside_home_search else _root_display_path(normalized, display_path)
+    display_search_path = _root_display_path(normalized, search_root, binding)
     if normalized != "user_files":
         # Reject a search ROOT that escapes its resource root (e.g. the requested path is an
         # in-tree symlink pointing outside — untrusted child project/deliverable trees) BEFORE
@@ -378,17 +377,23 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     # (parity with list_files/read_file), never a denial or an invalid query.
     from ouroboros import work_domain
     from ouroboros.task_source_views import (
-        append_fallback_virtual_matches, has_virtual_source, logical_virtual_path, merge_virtual_search,
+        append_fallback_virtual_matches, archive_index_drives, has_virtual_source, logical_virtual_path, merge_virtual_search,
     )
 
     # A work root is searched by held descriptors only (``work_domain``): no service process opens its paths, so the
     # ripgrep path is the service's own roots' and a link is named, never followed.
     work = work_domain.is_work(search_root)
     search_kind = work_domain.kind(search_root) if work else ""
-    # Where saved sources are looked up.
+    import time as _time
+    _search_t0 = _time.monotonic()  # start the wall-clock budget BEFORE the archive probe and rg, so a
+    # subsequent fallback degradation shares ONE budget (not a fresh 2nd one).
+    # Where saved sources are looked up; a path that is on disk needs no probe of them to be found.
     vroot = search_root if work else logical_virtual_path(ctx, binding, search_root)
-    virtual = (not work) and has_virtual_source(vroot)
-    if not (search_kind not in ("", "missing") if work else (search_root.exists() or virtual)):
+    on_disk = not work and search_root.exists()
+    index_drives = archive_index_drives(ctx, binding)
+    virtual = not (work or on_disk) and has_virtual_source(
+        vroot, index_drives=index_drives, deadline=_search_t0 + _search_wall_clock_sec())
+    if not (search_kind not in ("", "missing") if work else (on_disk or virtual)):
         return f"⚠️ SEARCH_NOT_FOUND: path not found: {display_search_path}"
     protected_root_read_block = block_reason_for_path(
         ctx, search_root, "read_bytes", binding
@@ -406,7 +411,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         search_drops[reason] = search_drops.get(reason, 0) + 1
         return False
 
-    def _path_allowed_for_rg(fp: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> bool:
+    def _path_allowed_for_rg(fp: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> bool | Admitted:
         # Resolve, then CONFINE to the resource root: a path whose resolved target
         # escapes it (e.g. an in-root symlink to outside) is rejected — no leak.
         try:
@@ -423,14 +428,9 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             return _drop("runtime_data_policy")
         if block_reason_for_path(ctx, fp, "read_bytes", binding):
             return _drop("protected_artifact")
-        skip = _search_skip_reason(fp, virtual=virtual, size=size)
-        if skip:
-            return _drop(skip)
-        return True
+        skip, held = _search_file_facts(fp, virtual=virtual, size=size)
+        return _drop(skip) if skip else Admitted(held)
 
-    import time as _time
-    _search_t0 = _time.monotonic()  # start the wall-clock budget BEFORE rg, so a
-    # subsequent fallback degradation shares ONE budget (not a fresh 2nd one).
     try:
         from ouroboros.code_search_rg import RgSearchResult, format_search_result, search_with_rg
 
@@ -438,23 +438,23 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             rg_res = (
                 search_with_rg(
                     search_root, query, regex=bool(regex), include=include,
-                    max_results=max_results, path_allowed=_path_allowed_for_rg,
+                    max_results=max_results, path_allowed=_path_allowed_for_rg, dropped=search_drops,
                 )
                 if search_root.is_dir() else RgSearchResult([], False, False, False, 0)
             )
             rg_res = merge_virtual_search(
                 rg_res, search_root, query, regex=bool(regex), include=include, max_results=max_results,
                 path_allowed=_path_allowed_for_rg, deadline=_search_t0 + _search_wall_clock_sec(),
-                dropped=search_drops, logical_root=vroot,
+                dropped=search_drops, logical_root=vroot, index_drives=index_drives,
             )
             return format_search_result(
                 display_path=display_search_path, root_name=normalized,
-                root_path=root_path, query=query, regex=bool(regex),
+                root_path=binding.logical_base_path or root_path, query=query, regex=bool(regex),
                 max_results=max_results, result=rg_res, dropped=search_drops,
             )
     except (FileNotFoundError, RuntimeError, subprocess.SubprocessError, OSError) as e:
-        # Degrade to the policy-aware Python scanner for rg absent/failed/timeout
-        # AND OSError (wrong-arch/non-executable bundled rg -> 'Exec format
+        # Degrade to the policy-aware Python scanner for rg absent, or failed with no
+        # match held (OSError: wrong-arch/non-executable bundled rg -> 'Exec format
         # error'). MemoryError etc. still propagate rather than silently degrade.
         logging.getLogger(__name__).debug("search_code: ripgrep unavailable, using fallback: %s", e)
 
@@ -469,6 +469,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     matches: List[str] = []
     files_searched = 0
     search_drops.clear()  # the fallback re-walks the tree; drop any partial rg counts
+    unlisted: List[str] = []  # the folders this walk could not list: the search of archives counts none of them again
     truncated = False
     files_capped = False
     deadline_hit = False
@@ -477,7 +478,8 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     if (search_kind == "file") if work else search_root.is_file():
         _walker = [(str(search_root.parent), [], [search_root.name])]
     else:
-        _walker = work_domain.walk(search_root) if work else os.walk(str(search_root))
+        _walker = () if virtual else (work_domain.walk if work else os.walk)(
+            search_root, onerror=lambda error: unlisted.append(str(error.filename)) or _drop("unlisted_directories"))
     # Bound TOTAL (rg attempt + this fallback walk) to one budget, but always grant
     # the fallback a small floor so an rg that ate the budget still makes some progress.
     _search_deadline = max(_search_t0 + _search_wall_clock_sec(), _time.monotonic() + 5.0)
@@ -510,6 +512,9 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                     kept_dirs.append(d)
             dirnames[:] = kept_dirs
         for fname in sorted(filenames):
+            if _time.monotonic() > _search_deadline:  # one folder can hold the whole tree
+                deadline_hit = True
+                break
             fp = pathlib.Path(dirpath) / fname
 
             if not matches_include(fname, include):
@@ -525,7 +530,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 _drop("protected_artifact")
                 continue
 
-            if _skip := _search_skip_reason(fp):
+            if _skip := _search_file_facts(fp)[0]:
                 _drop(_skip)
                 continue
 
@@ -549,11 +554,14 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 continue
 
             files_searched += 1
-            shown_path = f"{normalized}:{fp}" if outside_home_search else _root_display_path(normalized, fp.relative_to(root_path).as_posix())
+            shown_path = _root_display_path(normalized, fp, binding)
 
             # These lines are read_file's own (universal newlines, splitlines, code points).
             for lineno, line in enumerate(text.splitlines(), 1):
                 if found := pattern.search(line):
+                    if UNWRITABLE_NAME.search(shown_path):  # a real match, but the answer cannot hold its file's name
+                        _drop("unwritable_names")
+                        break
                     shown = line.rstrip() if len(line) <= MATCH_WINDOW_CHARS else match_window(
                         line, found.start(), found.end(), count=sum(1 for _ in pattern.finditer(line)),
                         read_line=lineno if decodable else 0)
@@ -568,20 +576,16 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     virtual_file_capped = False
     if not work and not truncated and not files_capped and not deadline_hit:
         vf, truncated, virtual_file_capped, deadline_hit = append_fallback_virtual_matches(
-            matches, search_root, root_path, lambda r: _root_display_path(normalized, r), query,
+            matches, search_root, root_path, lambda r: _root_display_path(normalized, root_path / r, binding), query,
             regex=bool(regex), include=include, max_results=max_results,
             path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops,
-            logical_root=vroot,
+            logical_root=vroot, index_drives=index_drives, unlisted=unlisted,
         )
         files_searched += vf
 
     # A deadline cutoff means even a "no matches" may be INCOMPLETE (parity with the rg
     # path's deadline signal) — never let a timed-out fallback read as authoritative empty.
-    deadline_note = (
-        " Search stopped at the time budget before the whole tree was scanned — results "
-        "may be incomplete; narrow the path or glob, or raise OUROBOROS_SEARCH_CODE_WALL_SEC."
-        if deadline_hit else ""
-    )
+    deadline_note = DEADLINE_NOTE if deadline_hit else ""
     protected_omitted = search_drops.get("protected_artifact", 0)
     # Filter receipt for the remaining ordinary exclusions (D3): oversized,
     # symlinks, excluded names, unreadable, policy-scoped — never silent.
@@ -615,19 +619,15 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("read_file", {
             "name": "read_file",
             "description": (
-                "Read a UTF-8 text file from a declared resource root (use max_lines/start_line for large files). "
+                "Read a UTF-8 text file from a declared resource root. "
                 "The result header shows root:path and 'lines X\u2013Y of Z'; each displayed source line has a cat -n style number and tab. "
-                "Line numbers are display guides, not file content: exclude them when copying edit context. "
-                "Prefer this over cat/head/sed-as-reader in run_command; to locate code first use query_code "
-                "(symbols/definitions/callers) or search_code (text/regex), then read_file the hit."
+                "Line numbers are display guides, not file content: exclude them when copying edit context."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
-                "max_lines": {"type": "integer", "default": 2000,
-                              "description": "Maximum number of lines to return (default 2000)."},
-                "start_line": {"type": "integer", "default": 1,
-                               "description": "1-indexed line to start reading from (default 1 = beginning)."},
+                "max_lines": {"type": "integer", "default": 2000, "description": "Default 2000."},
+                "start_line": {"type": "integer", "default": 1, "description": "1-indexed first line."},
                 "start_char": {"type": "integer", "default": 0,
                                "description": "Source-character cursor: skip this many characters (Unicode code points) "
                                               "of the selected source window before adding display line numbers. Use it "
@@ -636,8 +636,7 @@ def get_tools() -> List[ToolEntry]:
                 "max_chars": {"type": "integer", "minimum": 1,
                               "description": "Exact source-character budget for THIS view of the selected window, counted "
                                              "after start_char; display line numbers are not counted. Choose the piece instead "
-                                             "of having the result cut from outside; the header names the next start_char. "
-                                             "Omit for the whole window."},
+                                             "of having the result cut from outside. Omit for the whole window."},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
             }, "required": ["path"]},
@@ -651,7 +650,7 @@ def get_tools() -> List[ToolEntry]:
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_REF},
                 "max_entries": {"type": "integer", "default": 500},
                 "depth": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1, "description": "Tree levels; depth=1 with no include preserves the ordinary one-directory listing."},
-                "include": {"type": "string", "description": "Optional basename glob, including braces such as *.{py,js}; directories are traversed but not returned as matches."},
+                "include": {"type": "string", "description": "Basename glob, including braces such as *.{py,js}; directories are traversed but not returned as matches."},
                 "max_scan": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 2000, "description": "Opt-in tree's examined-entry bound, not just match count; one additional lookahead detects a cut directory. Packed checkpoints are omitted with a direct listing recipe."},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
@@ -662,9 +661,8 @@ def get_tools() -> List[ToolEntry]:
             "description": (
                 "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
                 "Canonical output uses root=artifact_store, created lazily. "
-                "Repo overwrites return a diff; check it. Invalid Python/JSON is blocked unless force=true. "
-                "Use mode='append' for chunks. A person's own file keeps its former version when a task first changes it; "
-                "the result names the copy (source_handles/previous_versions)."
+                "On repo roots an overwrite returns a diff to check. Before replacing a person's own bytes every file tool "
+                "keeps them, unless Git has them; the result names the copy."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -674,15 +672,9 @@ def get_tools() -> List[ToolEntry]:
                     "required": list(_WRITE_FILE_ITEM_KEYS)}},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
                 "mode": {"type": "string", "enum": ["overwrite", "append"], "default": "overwrite"},
-                "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller) or invalid Python/JSON."},
-                "bucket": {
-                    "type": "string",
-                    "description": "Skill payload bucket — set ONLY when root=skill_payload (skill authoring); leave empty for normal file edits.",
-                },
-                "skill_name": {
-                    "type": "string",
-                    "description": "Skill slug — set ONLY when root=skill_payload; leave empty otherwise.",
-                },
+                "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller) or, on repo roots, invalid Python/JSON."},
+                "bucket": {"type": "string", "description": "Set only for root=skill_payload."},
+                "skill_name": {"type": "string", "description": "Set only for root=skill_payload."},
             }, "required": []},
         }, _write_file, is_code_tool=True),
         ToolEntry("edit_text", {
@@ -701,8 +693,8 @@ def get_tools() -> List[ToolEntry]:
                           "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items() if k != "path"},
                           "required": [k for k in _EDIT_BATCH_ITEM_REQUIRED if k != "path"]}},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
-                "bucket": {"type": "string", "description": "Skill payload bucket — set ONLY when root=skill_payload; leave empty otherwise."},
-                "skill_name": {"type": "string", "description": "Skill slug — set ONLY when root=skill_payload; leave empty otherwise."},
+                "bucket": {"type": "string", "description": "Set only for root=skill_payload."},
+                "skill_name": {"type": "string", "description": "Set only for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},
             }, "required": ["path"]},
         }, _edit_text, is_code_tool=True),
@@ -768,14 +760,14 @@ def get_tools() -> List[ToolEntry]:
             )
             ),
             "parameters": {"type": "object", "properties": {
-                "query": {"type": "string", "description": "Search pattern (literal or regex)"},
-                "path": {"type": "string", "default": ".", "description": "Subdirectory to search, relative to the selected root"},
+                "query": {"type": "string"},
+                "path": {"type": "string", "default": ".", "description": "Relative to root"},
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
-                "regex": {"type": "boolean", "default": False, "description": "Treat query as a regular expression"},
-                "max_results": {"type": "integer", "default": 200, "description": "Maximum number of matches to return (max 200)"},
-                "include": {"type": "string", "default": "", "description": "Basename glob, including brace alternatives (e.g. '*.py', '*.{js,css}'); applies on every backend"},
+                "regex": {"type": "boolean", "default": False},
+                "max_results": {"type": "integer", "default": 200, "description": "At most 200"},
+                "include": {"type": "string", "default": "", "description": "Basename glob, including brace alternatives (e.g. '*.py', '*.{js,css}')"},
             }, "required": ["query"]},
         }, _code_search),
         # A fresh copy per catalog, as the inline literals are.

@@ -436,7 +436,7 @@ def test_text_and_flag_undo_across_launcher_server_restart_and_worker_entry(docu
 @pytest.mark.parametrize("key,original,replacement", [
     (OBJECTIVE, "synthetic launch direction\n" + "keep this whole\n" * 64, "synthetic saved direction"),
     ("GIGACHAT_USER", "synthetic-operator-name", "synthetic-saved-name"),
-    ("OUROBOROS_OR_PROVIDER", "fixture-before", "fixture-after"),
+    ("OUROBOROS_OR_PROVIDER", "resilience", "repro"),
 ])
 def test_undo_recovers_text_through_private_worker_and_successor_carriers(document, monkeypatch, key, original, replacement):
     from ouroboros import config, settings_integrity as si

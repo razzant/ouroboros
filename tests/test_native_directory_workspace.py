@@ -355,6 +355,30 @@ def test_native_directory_capture_fails_when_it_cannot_hold_an_output(tmp_path, 
     assert not load_effective_task_result(drive, "child").get("child_result_disposition")
 
 
+@pytest.mark.parametrize("fault", ["unreadable", "damaged"])
+def test_native_directory_capture_fails_when_the_list_of_its_outputs_does_not_read(tmp_path, monkeypatch, fault):
+    """A list that did not read says nothing of what was made: no ``ready`` result without the files, and why."""
+    from ouroboros import utils
+
+    workspace, drive, task, _parent, output_ctx = _setup(tmp_path, monkeypatch)
+    (workspace / "out.txt").write_text("made", encoding="utf-8")
+    copy_file_to_task_artifacts(output_ctx, workspace / "out.txt")
+    if fault == "damaged":
+        (task_artifacts_dir(drive, "child") / ".artifact_manifest.json").write_text("{", encoding="utf-8")
+    else:
+        read = utils.read_json_strict
+
+        def unread(path, **kwargs):
+            if path.name == ".artifact_manifest.json":
+                raise PermissionError("fixture: the list is unreadable")
+            return read(path, **kwargs)
+
+        monkeypatch.setattr(utils, "read_json_strict", unread)
+    finalize_task_artifacts(drive, task)
+    row = load_task_result(drive, "child")
+    assert row["artifact_status"] == "failed" and fault in row["artifact_error"], row
+
+
 def test_native_directory_bundle_verifies_members(tmp_path, monkeypatch):
     workspace, drive, task, parent, output_ctx = _setup(tmp_path, monkeypatch)
     output = workspace / "rendered"

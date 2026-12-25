@@ -13,7 +13,7 @@ import { createComposerFold } from './composer_fold.js';
 import { onPageActivated } from './layout.js';
 import { createModelControl } from './composer_model.js';
 import { createSubagentsControl } from './composer_subagents.js';
-import { CONTEXT_LABELS, CONTEXT_MODES, UNKNOWN_CONTEXT, contextShown, lowMissedOf, observeContext } from './context_observation.js';
+import { CONTEXT_LABELS, CONTEXT_MODES, UNKNOWN_CONTEXT, contextShown, lineOf, lowMissedOf, observeContext } from './context_observation.js';
 
 const N = OWNER_TIERS.length - 1;
 const HANDLES = ['min', 'rec', 'max'];
@@ -209,7 +209,7 @@ export function createEffortRangeControl({
         const s = snapRange(state.view || state.shown);
         const level = (i) => effortText(OWNER_TIERS[i]);
         const text = fmt('Primary effort; subagents between {min} and {max}.', { min: level(s.min), max: level(s.max) });
-        return { word: level(s.rec), text: [effortHint(OWNER_TIERS[s.rec]), text].filter(Boolean).join(' ') };
+        return { word: level(s.rec), text: lineOf(effortHint(OWNER_TIERS[s.rec]), text) };
     };
 
     /* --- the model: drag preview, commit on gesture end, serialized saves --- */
@@ -275,7 +275,7 @@ export function createEffortRangeControl({
                 if (state.destroyed) return false;
                 ok = false;
                 state.queued = null;  // later edits were built on the refused draft
-                showToast(error?.message || 'Could not change the effort range.', 'error');
+                showToast(error?.message || 'Could not change the effort range.', 'error', { translate: error?.status === undefined });
                 applyServer(state.stored);  // the server's value, never the unsaved preview
             }
         }
@@ -472,7 +472,7 @@ function createContextModeControl({ el, row, chatId, saveContextMode, showToast,
             } catch (e) {
                 if (destroyed) return false;
                 lastOk = false;
-                showToast(e.message || 'Could not change context mode.', 'error');
+                showToast(e.message || 'Could not change context mode.', 'error', { translate: e.status === undefined });
             } finally {
                 saving = null;
                 if (!destroyed) {
@@ -583,7 +583,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             method: 'POST', headers: { 'Content-Type': 'application/json', ...APP_SETTINGS_ORIGIN }, body: JSON.stringify(scoped({ mode })),
         });
         const reply = await response.json();
-        if (!response.ok) throw new Error(reply?.error || 'Could not change context mode.');
+        if (!response.ok) throw Object.assign(new Error(reply?.error || 'Could not change context mode.'), { status: response.status });
         return readback(reply);
     };
     const saveRoomEffort = async range => readback(await saveEffortRange(scoped(range)));

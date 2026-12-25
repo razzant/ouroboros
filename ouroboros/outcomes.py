@@ -700,14 +700,14 @@ def _objective_axis(review: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def selected_final_answer(text: str, trace: Dict[str, Any]) -> str:
-    """The exact answer protocol selection shared by retention and final consumers."""
-    if any(line.strip().startswith(FINAL_ANSWER_MARKER) for line in str(text or "").splitlines()):
+    """The exact answer protocol selection shared by retention and final consumers. An answer that goes out although newer
+    words overtook it (``delivery_candidate`` marks exactly these bytes) answers none of them: its own line is no result."""
+    gone = _trace_mapping(trace, "delivery_candidate")
+    unread = gone.get("overtaken") is True and gone.get("content_sha256") == sha256(str(text).encode("utf-8")).hexdigest()
+    if not unread and any(line.strip().startswith(FINAL_ANSWER_MARKER) for line in str(text or "").splitlines()):
         return extract_final_answer(text)  # an explicit empty selection withdraws the old answer
-    return (
-        str(trace.get("best_valid_final_answer") or "")
-        if len(trace.get("tool_calls") or []) <= int(trace.get("best_valid_final_answer_tools") or 0)
-        else ""
-    )
+    grounded_since = len(trace.get("tool_calls") or []) > int(trace.get("best_valid_final_answer_tools") or 0)
+    return "" if grounded_since else str(trace.get("best_valid_final_answer") or "")
 
 
 def extract_final_answer(text: str) -> str:

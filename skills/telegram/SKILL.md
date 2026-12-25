@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.20
+version: 1.6.21
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -386,7 +386,10 @@ upstream response closes however delivery ends; a stream stops
 once its phone leaves, which uvicorn tells only `receive()`. A request whose phone
 left while waiting still reaches the core when a socket frees, and reading its body ends
 it; closing the HTTP client alone cancels no queued wait. It is on
-by default after owner binding; turning it off keeps the text bridge. Disabling it destroys process-memory Mini App
+by default after owner binding; turning it off keeps the text bridge. A window stays signed in for a day, and
+then says to close it and open Ouroboros again from the bot. A restart gives the Mini App a new address: a window
+left open at the old one keeps waiting for it, so it too has to be closed and opened again from the bot.
+Disabling the Mini App destroys its process-memory
 sessions, stops public exposure and best-effort restores Telegram's prior
 menu button. While it is on, a token saved, replaced or cleared applies within
 seconds without Disable/Enable: nothing new goes out with the old token, a long send stops

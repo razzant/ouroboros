@@ -309,7 +309,22 @@ test('an unreadable execution budget reads as unknown, never as a spent one or t
         assert.doesNotMatch(note.textContent, /exhaust|used up|spent|zero/i);
         assert.notEqual(note.textContent, `Continue unavailable. ${taskReasonPhrase('provider_unavailable')}`);
         assert.equal(card.root.querySelector('[data-continue-task]'), null);
+        const undated = settledRootCard('unknown-deadline-root');
+        syncContinueAction(undated, { continuation_offer: { eligible: false, refusal: 'deadline_unknown', cause: 'author_stop' } });
+        assert.equal(undated.root.querySelector('[data-continue-refusal]').textContent, "Continue unavailable. This task's saved deadline could not be read, so no new task starts.");
     } finally { restoreDom(prior); }
+});
+
+test('a refusal the host names says its own reason on a press too', async () => {
+    const said = async (reason_code) => {
+        const notices = [];
+        await continueTaskAction(`refused-${reason_code}`, { storage: memoryStorage(), toast: (...row) => notices.push(row),
+            request: async () => { throw Object.assign(new Error(`continue refused: ${reason_code}`), { status: 409, body: { reason_code, error: `continue refused: ${reason_code}` } }); } });
+        return notices[0][0];
+    };
+    assert.match(await said('execution_budget_unknown'), /^Continue not confirmed: The time left in this task's execution budget could not be read/);
+    assert.equal(await said('owner_source_missing'), 'Continue not confirmed: Some of your earlier words to this task could not be read in full, so no new task starts without them.');
+    assert.equal(await said('something_newer'), 'Continue not confirmed. Ouroboros refused this.');
 });
 
 test('missing offers, other refusals and converted Main pointers gain no hard-bound claim', () => {

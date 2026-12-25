@@ -288,6 +288,24 @@ test('a question over a sheet mounts in its host, holds the rest of the host ine
     assert.equal(await plain, false);
 });
 
+// Nobody has to say so: a question asked while a native modal holds the page (Skip review or Update pressed in Browse's
+// detail sheet) mounts in the last one opened. In the page's body it lay under that sheet and took no press.
+test('a question asked while a sheet is open mounts in that sheet by itself, and a sheet that closes takes it along', async (t) => {
+    setup(t);
+    const [under, sheet] = [0, 1].map(() => document.createElement('dialog'));
+    for (const modal of [under, sheet]) document.body.appendChild(Object.assign(modal, { matches: (selector) => ['dialog[open]', ':modal'].includes(selector) }));
+    document.querySelectorAll = (selector) => document.body.querySelectorAll(selector);
+    const answer = openConfirmDialog({ title: 'Skip review?' });
+    assert.equal(opened().parentElement.parentElement, sheet);
+    sheet.dispatchEvent({ type: 'close', target: sheet });
+    assert.deepEqual([await answer, opened()], [false, null], 'as a cancel');
+    for (const gone of [under, sheet]) gone.remove();
+    const plain = openConfirmDialog({ title: 'Skip review?' });
+    assert.equal(opened().parentElement.parentElement, document.body);
+    await press(opened(), '[data-confirm-cancel]');
+    assert.equal(await plain, false);
+});
+
 // Over a sheet the question is one layer more of the shell's stack, over its sheet's (layers.js), so Back takes it first
 // and Telegram keeps its Back while either is open (review A1); over the page it is no layer, as before: Back finds it as
 // the dialog on top.

@@ -424,7 +424,7 @@ test('Delete names the row pressed, letter for letter, and the kind its question
     const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
     const sent = [], done = [];
     const context = vm.createContext({
-        openConfirmDialog: async () => true, finishFileOperation: async (_view, { message }) => { done.push(factText(message)); }, say, viewRequest: 0, draftRevision: 0,
+        openConfirmDialog: async () => true, finishFileOperation: async (_view, { message }) => { done.push(factText(message)); }, showStatus() {}, say, viewRequest: 0, draftRevision: 0,
         jsonPost: async (url, body) => { sent.push([url, { ...body }]); return {}; },
         state: { editorDirty: false, path: '.', selectedPath: 'note ', entries: [{ path: 'note ', name: 'note ', type: 'file' }] },
     });

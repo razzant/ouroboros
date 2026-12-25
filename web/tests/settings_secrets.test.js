@@ -4,6 +4,7 @@ import { apiClient } from '../modules/api_client.js';
 import { applyPayload, flushMisses, setMissTransport, translateNow } from '../modules/i18n.js';
 import { bindSecretReveal, bindSecretRows, mountCustomKeyPage, resetSecretReveals, secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
 import { setup } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { Stub } from './helpers/settings_dom.js';
 
 class Node {
@@ -253,4 +254,34 @@ test('a shown value stays out of the page translation in every form that reveals
         assert.ok(reported.includes('An unknown word'), 'the overlay did read the page');
         assert.deepEqual(reported.splice(0).filter((key) => key.includes(value)), [], form);
     }
+});
+
+test('a stored key\'s name, an organization\'s program and a refusal are never asked of the translator; the sentences that hold them are', async (t) => {
+    const { document } = setup(t);
+    const page = overlayPage(t, { doc: document });
+    t.mock.method(apiClient, 'revealSettingsSecret', async () => { throw new Error('quill@private.test refused'); });
+    const stored = new Stub('div'), fresh = new Stub('div');
+    stored.innerHTML = secretRowHtml(storedKeyRow('QUILL_TOKEN', ''));
+    const rows = bindSecretRows(stored);
+    rows.paint({ QUILL_TOKEN: '***', _meta: { policy_state: { deployment: { extensions: { required: [{ name: 'Quill guard', settings: ['QUILL_TOKEN'] }] } } } } });
+    assert.equal(stored.querySelector('[data-secret-state]').textContent, 'Set by your organization for Quill guard');
+    await stored.querySelector('[data-secret-show]').fire('click');
+    const left = [];
+    const form = mountCustomKeyPage(fresh, { ctx: { readSettings: async () => ({ _meta: { custom_secret_keys: ['QUILL_HOOK'] } }) }, left: (note) => left.push(note) });
+    const said = async (name) => {
+        fresh.querySelector('[data-custom-secret-key]').value = name;
+        fresh.querySelector('[data-custom-secret-value]').value = 'x';
+        await fresh.querySelector('[data-editor-save]').fire('click');
+        page.read(fresh);
+        return fresh.querySelector('[data-editor-result]').textContent;
+    };
+    page.read(stored);
+    assert.equal(await said('quill_hook'), 'Not saved. Duplicate key QUILL_HOOK. Keep one row for this key.');
+    assert.equal(await said('q'), 'Not saved. Use at least three letters, numbers or underscores, starting with a letter.');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Set by your organization for {name}', 'Could not show this value: {error}', 'Not saved. Duplicate key {name}. Keep one row for this key.',
+        'Not saved. Use at least three letters, numbers or underscores, starting with a letter.']) assert.ok(asked.includes(key), `${key} is asked for`);
+    form.unmount();
+    rows.dispose();
 });

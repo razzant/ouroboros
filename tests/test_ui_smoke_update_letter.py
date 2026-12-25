@@ -1,5 +1,4 @@
-"""Dashboard -> Updates description acceptance (docs/ARCHITECTURE.md "Visual verification
-policy"): the description on the real consumer flow, real UI, real browser.
+"""Dashboard -> Updates description acceptance: the description on the real consumer flow, real UI, real browser.
 
 Sibling of ``test_ui_smoke_playwright.py`` (which carries the shared server fixture and
 sits at its byte gate); marker-gated the same way, runs in the same CI job.

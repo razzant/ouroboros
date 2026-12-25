@@ -112,7 +112,8 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     # a folder's own name is a common word, so ``touched_names`` has none for it
     beyond = [chapter for chapter in architecture.chapters if chapter.source_path not in CONTRACT_CHAPTERS]
     units, _introduced = book_units(beyond, touched_names(paths), resident_selectable=False)
-    sections = [source(path, text, why, section="" if title.startswith("opening block") else title, excerpt=bool(listing))
+    sections = [source(path, text, why, section="" if title.startswith("opening block") else title,
+                       excerpt=bool(listing) or path.endswith(LISTING))  # the words before a list's rows are no chapter either
                 for (listing, *_order), address, text, why in [*units, *cited_units(beyond, units)]
                 for path, title in [address.split("#", 1)]]
     first = Counter(found[0] for found in owners.values() if found)
@@ -196,7 +197,7 @@ class BodyPack:
                 + ("On this engine each book is one file, and a chapter begins at its title: "
                    + ", ".join(f"`{path}`" for path in copies.values()) + ". The other documents the map names are not here: "
                    "name the one you lack, and the author can attach it to the next ask."
-                   if copies else f"Its paths lie under `{self.root}`.")
+                   if copies else f"Its paths lie under `{self.root}`, a listed name in place of `<name>`.")
                 + f"\n\n{books}\n\n---\n\n"
                 + design_navigation(self.design, source=copies.get("DESIGN.md", "docs/DESIGN.md") if copies
                                     else str(self.root / "docs/DESIGN.md"))
@@ -236,7 +237,8 @@ class BodyPack:
                                              for book in (self.architecture, self.handbook) if book is not None)])
         return (f"## BIBLE.md (constitution — this plan touches Ouroboros's own body)\n\n{self.bible}\n\n---\n{carried}"
                 f"## The reference books: what is where\n\n{index}\n\n---\n"
-                + design_navigation(self.design, source="docs/DESIGN.md", disclosure="Navigation only." if managed else "")
+                # as in the packet of a change: no path it could open, the document named as its other addresses are
+                + design_navigation(self.design, source="docs/DESIGN.md", disclosure="Navigation only.")
                 + ("\n\nThe work engine cannot read the serving checkout. Use attached DESIGN sections and name any gaps.\n"
                    if managed else
                    "\n\nThis participant has no repository tools: relevant DESIGN text must be attached as evidence; "

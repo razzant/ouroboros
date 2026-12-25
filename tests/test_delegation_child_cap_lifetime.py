@@ -40,7 +40,7 @@ def test_the_schema_names_the_lifetime_count_not_a_soft_active_cap():
     from ouroboros.tools.control_subagent_spec import schedule_subagent_properties
 
     properties = schedule_subagent_properties()
-    for name in ("max_children", "may_fan_out"):
+    for name, ever in (("max_children", "may ever start"), ("may_fan_out", "in its whole lifetime")):
         text = properties[name]["description"]
-        assert "whole lifetime" in text and "finished one" in text, name
+        assert ever in text and "finished one" in text, name
         assert "soft" not in text, name

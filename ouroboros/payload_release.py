@@ -547,10 +547,10 @@ def free_group(root: Any, live: Callable[[str], Any], group: Dict[str, Any], mak
 
 def _hold_line(root: Any, task_id: str, reads: Any, held: contextlib.ExitStack) -> str:
     """Hold, beside the task's own custody (Keep's lock, ``gate``), the custody of every other row its line proof
-    read before the queue (``tree_hold``'s signed reads: root, retries, Continue successors), the lock
+    read before the queue (``tree_hold``'s signed reads: root, retries, Continue successors), with the lock
     ``owner_continue.claim_on_predecessor`` takes, each without waiting; then those reads must be unchanged.
     An unsigned or unreadable row proves nothing. A refusal records and moves nothing."""
-    from ouroboros.task_custody import task_custody_lock
+    from ouroboros.owner_keep import hold_ended
     from supervisor.task_ownership import BUSY, UNCHANGED
 
     rows = set(reads.rows)
@@ -559,7 +559,7 @@ def _hold_line(root: Any, task_id: str, reads: Any, held: contextlib.ExitStack) 
         return "continuation_unverified"
     try:
         for member in sorted(rows - {task_id}):
-            if not held.enter_context(task_custody_lock(root, member, timeout_sec=0)):
+            if not hold_ended(held, root, member):
                 return "custody_busy"
     except ValueError:
         return "continuation_unverified"

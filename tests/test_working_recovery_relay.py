@@ -71,12 +71,16 @@ def test_real_crash_retry_carries_original_source_across_two_lost_receivers(
     assert load_task_result(host.root, target_id)["admitted_dispatch_attempt"] == 3
 
 
-@pytest.mark.parametrize("restart", [False, True], ids=["quit", "acknowledged-restart"])
+@pytest.mark.parametrize(("restart", "later_body"), [(False, False), (True, False), (False, True)],
+                         ids=["quit", "acknowledged-restart", "after-a-rollback"])
 def test_real_stop_restores_a_dispatched_receiver_without_its_first_checkpoint(
-    host, tmp_path, monkeypatch, restart,  # noqa: F811
+    host, tmp_path, monkeypatch, restart, later_body,  # noqa: F811
 ):
     from supervisor.restart_retention import prepare_restart_returns
+    from tests.test_working_checkpoint_shared import freezes_the_file_itself
 
+    if later_body:  # the source a rolled-back body froze: its receiver has no save of its own yet (#4507)
+        freezes_the_file_itself(monkeypatch)
     receiver, original = _first_receiver(host, tmp_path, monkeypatch, "project")
     monkeypatch.setattr(workers, "WORKERS", {})
     if restart:
@@ -95,6 +99,8 @@ def test_real_stop_restores_a_dispatched_receiver_without_its_first_checkpoint(
         assert queue.resume_budget_paused_task("held")["ok"]
     workers.assign_tasks()
     assert len(sent) == 1 and sent[0]["_attempt"] == 3
+    third = SimpleNamespace(task_id="held", drive_root=host.root, working_recovery=sent[0]["_working_recovery"])
+    assert wc.load_recovery(third)["messages"][-1]["content"] == "done a"
 
 
 @pytest.mark.parametrize("damage", ["missing_mark", "later_mark", "newer_torn"])
@@ -121,3 +127,7 @@ def test_a_relay_never_guesses_missing_prior_dispatch_or_replaces_a_newer_source
                                   cause="worker_crash", prior_task=prior)
     assert next_task["_working_recovery"] == prior["_working_recovery"]
     assert not wc.recovery_source_for_task(host.root, next_task)
+    # A conversation's retry meets no queue: its own start refuses the older source, and says that work was lost.
+    start = SimpleNamespace(task_id="held", task_attempt=3, drive_root=host.root, working_recovery=next_task["_working_recovery"])
+    with pytest.raises(ValueError, match="earlier attempt"):
+        wc.load_recovery(start)

@@ -199,40 +199,40 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 
 
 # What a reviewer without tools is delivered. The packet has a fixed cost: chapter 10, the checklist, chapter 5, the
-# design bible and the index of the books. When it grows, a change loses first its whole files, then a selected unit,
-# at last its review. Measured 25 Dec 2026 on 6ea32764938, with 100,000 tokens and 150 touched lines: the whole design
-# section holds through about 242 added test lines, its principles through about 309, the protocol chapter through
-# about 431 and a review at all through about 544; the whole source holds through about 246 touched lines, and at
-# 131,072 through about 920. Longer books move every edge down. Each row stands about 50 lines or more clear of the
-# edge that would reach it first, so a few words more in a book need no new measure. Whoever has to measure again
-# writes the new edges here, and the commit says what moved them.
+# design bible and the names of the books' chapters. When it grows, a change loses first its whole files, then a
+# selected unit, at last its review. Measured 25 Dec 2026, with 100,000 tokens and 150 touched lines: the whole design
+# section holds through about 446 added test lines, its principles through about 513, the protocol chapter through
+# about 639 and a review at all through about 787; the whole source holds through about 453 touched lines, and at
+# 131,072 through about 1,128. Longer texts move every edge down, so each row stands about 60 lines clear of the edge
+# that would reach it first. A row that turns red says that what every packet carries took more from a change than
+# that: shorten it, or move the row and say in the commit what moved it.
 # The packet's own room settles what the inline share selected (``governance_context.settled_by_fit``): a packet too large
 # gives its units up in the share's order before it is refused. ``SELECTED`` holds the units each such size carries.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
-    (850, 0, 131_072, "full"),
-    (150, 100, 100_000, "diff"),
-    (150, 180, 100_000, "diff"),     # the whole design section
-    (150, 260, 100_000, "diff"),     # the design bible gave way to its principles, nothing is refused
-    (150, 365, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 490, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
-    (150, 615, 100_000, "refused"),  # even the irreducible packet does not fit
-    (190, 0, 100_000, "full"),       # the whole source
-    (320, 0, 100_000, "diff"),       # the staged diff still fits
+    (1060, 0, 131_072, "full"),
+    (150, 385, 100_000, "diff"),     # the whole design section; what it gives way to is searched for (DESIGN_STEPS)
+    (150, 575, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
+    (150, 720, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
+    (150, 850, 100_000, "refused"),  # even the irreducible packet does not fit
+    (390, 0, 100_000, "full"),       # the whole source
+    (520, 0, 100_000, "diff"),       # the staged diff still fits
     (900, 0, 256_000, "full"),       # roomy control
 ]
 _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-key-invariants.md"]
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
+DESIGN_WHOLE = "docs/DESIGN.md#Design bible (excerpt: the whole section)"
+DESIGN_PRINCIPLES = "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"
 SELECTED = {
-    (150, 180): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 260): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
-    (150, 365): [*_RULES, _PROTOCOL],
-    (150, 490): _RULES,
+    (150, 385): [*_RULES, _PROTOCOL, DESIGN_WHOLE],
+    (150, 575): [*_RULES, _PROTOCOL],
+    (150, 720): _RULES,
 }
+DESIGN_STEPS = (424, 463, 502, 541)  # added lines between the first two; the principles hold for about 67 lines somewhere there
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 180): None, (150, 365): None, (150, 490): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 385): None, (150, 575): None, (150, 720): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -262,6 +262,35 @@ FIXTURE_SENTINEL = "// fixture line 00007: "  # inside the source, outside the d
 RANK = {"refused": 0, "diff": 1, "full": 2}
 
 
+def _measured_packet(tmp_path, monkeypatch, root, touched, added, window):
+    """The subject, its frozen form and the packet of one seat without tools for a source file of ``touched`` lines with
+    one comment more and, beside it, a new test file of ``added`` lines; ``None`` for the packet that the gate refuses."""
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.registry import ToolContext
+
+    _installed, subject = _installed_and_subject(tmp_path)
+    (subject / "web" / "modules").mkdir(parents=True)
+    (subject / "web" / "modules" / "fixture.js").write_bytes(_fixture_js(touched))
+    _git(subject, "add", "-A")
+    _git(subject, "commit", "-qm", "fixture source")
+    with (subject / "web" / "modules" / "fixture.js").open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("// Review one trailing comment.\n")
+    if added:
+        (subject / "web" / "tests").mkdir(parents=True)
+        (subject / "web" / "tests" / "fixture.test.js").write_bytes(_fixture_js(added, "testing"))
+    _git(subject, "add", "-A")
+    ctx = ToolContext(repo_dir=subject, drive_root=tmp_path / "drive")
+    ctx._review_iteration_count = 0
+    frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
+                                                   governance_root=str(root), layer="body"))
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: window)
+    try:
+        return subject, frozen, seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
+    except ValueError as refusal:
+        assert "REVIEW_BLOCKED" in str(refusal)
+        return subject, frozen, None
+
+
 def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, monkeypatch):
     """The expectations in ``MEASURED_DELIVERY`` are what a packet seat is delivered for exactly these bytes ("full" =
     the touched file's whole source, "diff" = the diff with the snapshot omitted, "refused" = no packet), measured
@@ -270,32 +299,12 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
     what this guards. A failure means the packet's fixed cost (navigation, tier-1 governance, the selected sections)
     grew past what was measured, so a change now loses its snapshot, a selected unit or its review. A legitimate
     re-measure follows only a deliberate change of that fixed cost, with its cause stated by source."""
-    from ouroboros.tools import review as review_tool
-    from ouroboros.tools.registry import ToolContext
-
     root = pathlib.Path(__file__).resolve().parents[1]
     for index, (touched, added, window, delivered) in enumerate(MEASURED_DELIVERY):
-        _installed, subject = _installed_and_subject(tmp_path / str(index))
-        (subject / "web" / "modules").mkdir(parents=True)
-        (subject / "web" / "modules" / "fixture.js").write_bytes(_fixture_js(touched))
-        _git(subject, "add", "-A")
-        _git(subject, "commit", "-qm", "fixture source")
-        with (subject / "web" / "modules" / "fixture.js").open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write("// Review one trailing comment.\n")
-        if added:
-            (subject / "web" / "tests").mkdir(parents=True)
-            (subject / "web" / "tests" / "fixture.test.js").write_bytes(_fixture_js(added, "testing"))
-        _git(subject, "add", "-A")
-        ctx = ToolContext(repo_dir=subject, drive_root=tmp_path / "drive")
-        ctx._review_iteration_count = 0
-        frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
-                                                       governance_root=str(root), layer="body"))
-        monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: window)
+        subject, frozen, text = _measured_packet(tmp_path / str(index), monkeypatch, root, touched, added, window)
         where = f"packet fixed cost grew past the measured delivery: {(touched, added, window)}"
-        try:
-            text = seat_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
-        except ValueError as refusal:
-            assert delivered == "refused" and "REVIEW_BLOCKED" in str(refusal), where
+        if text is None:
+            assert delivered == "refused", where
             continue
         # The irreducible control is refused, not merely "no better than refused": a rendering that delivers it has
         # either passed the seat's bound or moved the boundary, and a moved boundary is re-measured clear of it.
@@ -323,6 +332,22 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
             bodies = [(subject / "web" / "modules" / "fixture.js").read_text(encoding="utf-8")]
             bodies += [(subject / "web" / "tests" / "fixture.test.js").read_text(encoding="utf-8")] if added else []
             assert all(body.rstrip("\n") in text for body in bodies), where
+
+
+def test_the_design_bible_gives_way_to_its_principles_before_it_goes(tmp_path, monkeypatch):
+    """As a change grows, the packet gives up the whole design section for its nine principles, and only then those too.
+    At which size moves with every longer book, so the sizes between two rows of ``MEASURED_DELIVERY`` are walked, and
+    what is held is the order."""
+    import re
+
+    root, forms = pathlib.Path(__file__).resolve().parents[1], []
+    for added in DESIGN_STEPS:
+        _subject, _frozen, text = _measured_packet(tmp_path / str(added), monkeypatch, root, 150, added, 100_000)
+        [form] = re.findall(r"(?m)^## (docs/DESIGN\.md#[^\n]*)$", text) or [None]
+        assert form is None or _unit_holds_its_source(root, text, form), (added, form)
+        forms.append(form)
+    order = list(dict.fromkeys(forms))
+    assert DESIGN_PRINCIPLES in order and order == [form for form in (DESIGN_WHOLE, DESIGN_PRINCIPLES, None) if form in order], forms
 
 
 def test_every_gate_variant_reads_one_structured_path_set_for_file_bodies(tmp_path, monkeypatch):
@@ -368,36 +393,36 @@ def test_every_gate_variant_reads_one_structured_path_set_for_file_bodies(tmp_pa
 
 
 
-TARGET_ROWS = [  # (touched path, its row in the target's chapter-1 tree, verbatim) — reviewers' samples, rev-pr2h
-    ('supervisor/workers.py', 'workers.py — pool: forkserver Linux, spawn elsewhere, never fork (why: its comment)'),
-    ('supervisor/worker_owner_wait.py', 'worker_owner_wait.py — required owner wait lends active slot; task stays RUNNING, custodied (§5)'),
-    ('supervisor/schedule_notes.py', 'schedule_notes.py — due `notify` → signed `reminder` System row (no model/retry)'),
-    ('supervisor/task_reaper.py', 'task_reaper.py — off-loop reaper (timeout never retries, crash, idle, unready; unconfirmed death keeps reaping; mints no cancel intents) (§5)'),
-    ('supervisor/steering.py', 'steering.py — host-minted `issuer` mailbox steering (refused during pending cancel; §6)'),
-    ('ouroboros/owner_hurry.py', 'owner_hurry.py — task-local `kind=hurry` latch, one line for running work, never a chat message (§5)'),
-    ('ouroboros/outcome_receipt_store.py', 'outcome_receipt_store.py — verification-receipt store; zero-run writes `incomplete`/`unknown` only (zero-run "complete" is unverifiable self-report)'),
-    ('ouroboros/cost_projection.py', 'cost_projection.py — sole task-cost projection (`accounted_upper_bound_usd`, null ≠ $0.00; §6.2)'),
-    ('ouroboros/delegate_start_claims.py', 'delegate_start_claims.py — serializes custody recheck/`START_REQUESTED`, releasing root/store locks before waits (§6.9)'),
-    ('ouroboros/workspace_admission.py', 'workspace_admission.py — disjoint roots, Project binding, never system-repo fallback (§6 Owner routing verbs; CLI / Headless Boundary)'),
-    ('ouroboros/review_slot_cancel.py', 'review_slot_cancel.py — typed cancel outcomes reporting only proof (`ReviewSessionSucceededResultUnavailable`, never "may still be live")'),
-    ('web/modules/settings_language.js', 'i18n.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names'),
+TARGET_ROWS = [  # (touched path, the words of its row in the module directory, without the address at the end) — reviewers' samples, rev-pr2h
+    ('supervisor/workers.py', 'supervisor/workers.py — starts the workers by `forkserver` on Linux, else by `spawn`, by `fork` only if `OUROBOROS_WORKER_START_METHOD` asks for it; owns their event bus'),
+    ('supervisor/worker_owner_wait.py', 'supervisor/worker_owner_wait.py — lets a task that sleeps or waits for my human keep its worker'),
+    ('supervisor/schedule_notes.py', 'supervisor/schedule_notes.py — shows a due note (`notify`) once as a signed System row (`reminder`), without a model'),
+    ('supervisor/task_reaper.py', 'supervisor/task_reaper.py — ends workers after a time limit or a crash and frees a slot only on proof of death; never repeats a timed-out task and asks for no Stop'),
+    ('supervisor/steering.py', "supervisor/steering.py — puts a `tell_task` note into a running task's mailbox under its recorded sender"),
+    ('ouroboros/owner_hurry.py', "ouroboros/owner_hurry.py — keeps my human's press of Hurry for one attempt of a task"),
+    ('ouroboros/outcome_receipt_store.py', "ouroboros/outcome_receipt_store.py — stores a task's `verification_receipts.jsonl`; a decision to start no delegated run is `incomplete` or `unknown`"),
+    ('ouroboros/cost_projection.py', 'ouroboros/cost_projection.py — turns ledger sums into the cost that cards show (`accounted_upper_bound_usd`); unknown is null, not $0.00'),
+    ('ouroboros/delegate_start_claims.py', 'ouroboros/delegate_start_claims.py — saves a delegated start (`START_REQUESTED`) before it is sent, sets its time limit, has my human confirm a named computer'),
+    ('ouroboros/workspace_admission.py', "ouroboros/workspace_admission.py — admits a task's folder, apart from my body and data; never replaces an unusable one by my checkout"),
+    ('ouroboros/review_slot_cancel.py', 'ouroboros/review_slot_cancel.py — says whether a stopped delegated reviewer ended, may still run or is unreadable (`ReviewSessionSucceededResultUnavailable`)'),
+    ('web/modules/settings_language.js', 'i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names'),
     ('web/modules/project_reference.js', 'project_reference.js, task_reference.js — the one way to a Project from anywhere on the page, and from a page to the card of a task (DESIGN)'),
     ('web/modules/model_chooser.js', 'settings_models.js, model_roles.js, model_role_values.js, model_chooser.js — models, roles and web search'),
-    ('supervisor/task_admission.py', 'task_admission.py — duplicate-ingress reservation fences before effects (§5)'),
-    ('supervisor/schedule_occurrence.py', "schedule_time.py, schedule_occurrence.py — cron/tz, a series' end; at most one root per occurrence"),
-    ('supervisor/direct_roots.py', 'direct_roots.py — retired: old file folded/removed at boot (§5)'),
-    ('ouroboros/agent_startup_checks.py', 'agent_startup_checks.py — boot health (warning-only) and self-restart host adoption (§2)'),
-    ('ouroboros/evolution_checkpoints.py', 'evolution_checkpoints.py, evolution_fingerprint.py — append-only campaign checkpoints; canonical objective repeat fingerprint'),
-    ('ouroboros/cancel_intents.py', 'cancel_intents.py, cancel_retry_lineage.py — ingress, fenced claims and reciprocal retry proof (§5; §10.14–15)'),
-    ('ouroboros/local_custody_repair.py', 'local_custody_repair.py, custody_owed.py — ended claims retire on proof; unwritten facts stay owed (§6 Owner Continue)'),
-    ('ouroboros/custody_owed.py', 'local_custody_repair.py, custody_owed.py — ended claims retire on proof; unwritten facts stay owed (§6 Owner Continue)'),
-    ('ouroboros/_usage_settlement.py', '_usage_settlement.py, video_order_receipts.py — settlement evidence outside the ledger transaction (§6.2)'),
-    ('ouroboros/argv_budget.py', 'argv_budget.py — ARG_MAX byte admission (argv + env; checked by `skill_exec`)'),
-    ('ouroboros/tools/media.py', 'media.py — `extract_pdf_text` (`ocr_pdf`; text layer, not OCR), `youtube_transcript`, `extract_video_frames`, `read_archive` (`archive_reader.py`; nothing extracted)'),
-    ('ouroboros/tools/subagent_integration.py', 'subagent_integration.py — `integrate_subagent_patch` (protected-path gated, genesis refused), `compare_subagent_patches`'),
-    ('ouroboros/desktop_media.py', 'desktop_media.py — GTK display probe, own-loopback audio grant (other shells keep native prompts; §8)'),
-    ('ouroboros/tools/commit_gate.py', 'commit_gate.py — block classification, paid cycle cap, contract fingerprint'),
-    ('ouroboros/force_remove.py', 'force_remove.py, unindexed.py — permission-granting `force_rmtree`; `.noindex` names'),
+    ('supervisor/task_admission.py', 'supervisor/task_admission.py — reserves a task id first, so that a repeated request starts no second task'),
+    ('supervisor/schedule_occurrence.py', 'supervisor/schedule_occurrence.py — makes at most one root of each due time and holds it while it cannot start'),
+    ('supervisor/direct_roots.py', 'supervisor/direct_roots.py — takes over `state/direct_roots.json`, where older versions kept conversation turns'),
+    ('ouroboros/agent_startup_checks.py', 'ouroboros/agent_startup_checks.py — reports unsaved edits, a wrong version or missing memory at the start; checks the running commit after an Evolution restart'),
+    ('ouroboros/evolution_checkpoints.py', "ouroboros/evolution_checkpoints.py — appends each Evolution cycle's cost, rounds and outcome to `state/evolution_checkpoints.jsonl`"),
+    ('ouroboros/cancel_intents.py', 'ouroboros/cancel_intents.py — saves every request to cancel a task in `state/cancel_intents.json` before anything is ended'),
+    ('ouroboros/local_custody_repair.py', 'ouroboros/local_custody_repair.py — releases the open tool and model calls of an ended process'),
+    ('ouroboros/custody_owed.py', 'ouroboros/custody_owed.py — writes again what a busy store did not take about ended calls'),
+    ('ouroboros/_usage_settlement.py', "ouroboros/_usage_settlement.py — works out what an ended attempt cost: the provider's own amount first, then a price known for the route, else unknown"),
+    ('ouroboros/argv_budget.py', "ouroboros/argv_budget.py — counts the bytes of a command line with its environment against the system's limit (`ARG_MAX`) before a start (`skill_exec`, long Git reads)"),
+    ('ouroboros/tools/media.py', 'ouroboros/tools/media.py — registers `extract_pdf_text` (old name `ocr_pdf`; reads no scans), `youtube_transcript`, `extract_video_frames` and `read_archive`'),
+    ('ouroboros/tools/subagent_integration.py', 'ouroboros/tools/subagent_integration.py — registers `integrate_subagent_patch`, `compare_subagent_patches` and `integrate_delegated_patch`; applying stages, never commits'),
+    ('ouroboros/desktop_media.py', "ouroboros/desktop_media.py — lets only the app's own page use the microphone in the Linux window"),
+    ('ouroboros/tools/commit_gate.py', 'ouroboros/tools/commit_gate.py — runs the free checks before a review, refuses a paid round once the allowance is spent'),
+    ('ouroboros/force_remove.py', 'ouroboros/force_remove.py — deletes a folder tree even if its files are read-only (`force_rmtree`)'),
 ]
 
 
@@ -424,8 +449,9 @@ def _single_file_subject(tmp_path, path: str, source: bytes):
 @pytest.mark.parametrize("path, row", TARGET_ROWS)
 def test_a_tool_less_reviewer_without_the_snapshot_gets_the_target_row_of_the_touched_file(tmp_path, monkeypatch,
                                                                                          path, row):
-    """A touched file's original directory row (frozen here verbatim) reaches a tool-less reviewer even when its
-    snapshot is omitted. Browser rows now open chapter 3. A rule lost from either list turns this red."""
+    """A touched file's directory row reaches a tool-less reviewer even when its snapshot is omitted. Its words are
+    frozen here, its address is not, since chapters move. Browser rows open chapter 3. A rule lost from either list
+    turns this red."""
     from ouroboros.tools import review as review_tool
 
     root = pathlib.Path(__file__).resolve().parents[1]
@@ -460,7 +486,7 @@ def test_the_gate_reviews_a_conflict_anchor_outside_the_delta(tmp_path, monkeypa
 
 def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypatch):
     """A chapter's first paragraph that names a file (chapter 12.1's names ``ouroboros/places.py``) is picked by
-    the selector for a change to it, and the packet navigation (which carries every introduction) then skips it, so the
+    the selector for a change to it, and the packet's index, which then carries that introduction, skips it, so the
     reviewer reads it once and its bytes are not paid twice (the gate assembles through the same governance selector)."""
     from ouroboros.reference_books import _preamble, load_reference_book
     from ouroboros.tools import review as review_tool

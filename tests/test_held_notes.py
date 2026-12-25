@@ -1174,7 +1174,7 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
                                                 "parameters": {"type": "object"}}}]
     sent = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK["id"])
     core = booked(replace(_core(world, TASK, sent), development_required=True), world[0].repo_dir.parent,
-                  headings=600, body="Its practice. " * 10)
+                  headings=600, body="Its practice. " * 10, development_title="Habits")  # as long as the later title
     first = _plan(world, 65_000 if mismatch == "outlined_index" else window, mode="low", ctx=sent, core=core,
                   tool_schemas=saved)
     accepted = first
@@ -1192,7 +1192,7 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     reader = original["reader"]
     source = read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode()
     old_block = state["context_observations"]["_last_context_observation"]["messages"][0]["content"][0]["text"]
-    assert reader in old_block and "`docs/development/<name>.md`:\nchange: Change" in old_block  # the parts: folder, name, title
+    assert reader in old_block and "`docs/development/<name>.md`:\nchange: Habits" in old_block  # the parts: folder, name, title
     assert "Mechanism 599: its facts" in source
     assert source.startswith("## Body map\n") and PARTS in old_block
 
@@ -1246,15 +1246,15 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
         assert reader not in block and updated["reader"] in block
         assert "`docs/development/<name>.md`:\nchange: Rework" in block  # the current parts, still short
         current_map = read_actor_source_bytes(core.section_root, core.section_task_id, updated["source_ref"]).decode()
-        assert current_map.startswith("## Body map\n") and "- Rework: `docs/development/change.md`" in current_map
+        assert current_map.startswith("## Body map\n") and "`docs/development/<name>.md`:\nchange: Rework" in current_map
         assert ("Mechanism 611: its facts" in current_map) is (mismatch == "changed_chapter")
         tool_registry = ToolRegistry(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root)
         tool_registry._ctx.task_id = TASK["id"]
-        assert "- Rework: `docs/development/change.md`" in tool_registry.execute(
+        assert "\tchange: Rework" in tool_registry.execute(  # behind the reader's line number
             "read_file", {"root": "artifact_store", "path": updated["source_ref"]["path"]})
         assert read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode() == source
     else:
-        assert map_rows(plan) == originals and reader in block and "`docs/development/<name>.md`:\nchange: Change" in block
+        assert map_rows(plan) == originals and reader in block and "`docs/development/<name>.md`:\nchange: Habits" in block
     payload = "\n".join(part["text"] for part in resumed[0]["content"])  # the restored request's whole system row
     assert "A held note. " * 1_500 in payload and "Another held note. " * 1_500 in payload  # both heads, whole
     notices = [row["content"] for row in resumed if "The tool set changed since this task's last request" in str(

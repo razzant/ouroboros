@@ -15,7 +15,6 @@ import copy
 import dataclasses
 import json
 import math
-import queue
 from types import SimpleNamespace
 
 import pytest

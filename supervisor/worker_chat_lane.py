@@ -968,7 +968,7 @@ def attempt_lost(task: Dict[str, Any], error: BaseException) -> bool:
 
     if getattr(error, "stopped", False):
         return True
-    return bool(getattr(error, "attempt_lost", False)) and int(task.get("_attempt") or 1) <= workers.QUEUE_MAX_RETRIES
+    return bool(getattr(error, "attempt_lost", False)) and int(task.get("_worker_crashes") or 0) < workers.QUEUE_MAX_RETRIES
 
 
 def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseException, event_queue: Any,
