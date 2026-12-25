@@ -87,6 +87,17 @@ def place_clock(row) -> dict:
     return {key: when for key, when in clock.items() if when}
 
 
+def ways_back(parts) -> set:
+    """Which parts of a relayed note, its quotes in order and then the note itself, came from a room my human reads (one
+    with no room, from a hidden work, too). Only those open a way back: nobody in a place or a skill's call reads a
+    message to them."""
+    from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
+    return {at for at, part in enumerate(parts) if HIDDEN_CHAT_ID <= int(
+        (part.get("source") or {}).get("chat_id") or HIDDEN_CHAT_ID) <= OWNER_ROOMS[1]}
+
+
 def owner_source_row(row) -> dict:
     """The held row before local carriage, Reply annotations or corpus reconstruction facts."""
     from ouroboros.answer_facts import REBUILT_ANSWER_STAMP

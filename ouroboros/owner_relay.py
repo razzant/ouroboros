@@ -667,8 +667,6 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
     from ouroboros import loop, reply_source
     from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, mark_press_arrival, row_source
-    from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
-    from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.note_signature import note_head
     from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
     from ouroboros.safety_evidence import verified_chat_mail_kind
@@ -753,9 +751,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         relays = getattr(ctx, "_open_relays", None)
         if not isinstance(relays, dict):
             ctx._open_relays = relays = {}
-        # Only my human's own rooms are a way back: nobody in a place or a skill's call reads a message to them.
-        theirs = {at for at, part in enumerate([*_relay_quotes(relay), relay]) if HIDDEN_CHAT_ID <= int(
-            (part.get("source") or {}).get("chat_id") or HIDDEN_CHAT_ID) <= OWNER_ROOMS[1]}
+        theirs = owner_held_state.ways_back([*_relay_quotes(relay), relay])
         back = entry["_relay_delivery"] if addressed else retained_relay(entry, delivered & theirs)
         if back and (theirs or addressed):
             relays[relay["relay_id"]] = copy.deepcopy(back)
