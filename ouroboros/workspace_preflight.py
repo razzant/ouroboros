@@ -794,10 +794,11 @@ def git_head_basis(root: pathlib.Path, *, work_probe=None) -> Tuple[str, str]:
 
 def _git_status(root: pathlib.Path) -> Dict[str, Any]:
     """What is uncommitted; nothing where Git did not answer: nobody looked, which is not "clean"."""
-    status = _git_stdout(root, ["git", "status", "--porcelain=v1", "--untracked-files=all"], timeout=8)
+    status = _git_stdout(root, ["git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "--untracked-files=all"],
+                         timeout=8)
     if status is None:
         return {}
-    entries = [line for line in status.splitlines() if line.strip()]
+    entries = [line for line in status.split("\n") if line.strip()]
     return {
         "dirty": bool(entries),
         "status_count": len(entries),
@@ -982,7 +983,7 @@ def _git_stdout(root: pathlib.Path, cmd: List[str], *, timeout: int) -> Optional
             cmd,
             cwd=str(root),
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="backslashreplace",  # as Git writes a name on every system
             timeout=timeout,
             check=False,
             env=host_git_env(),

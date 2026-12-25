@@ -959,9 +959,7 @@ def _revert_commit(
         commit_msg = "(unknown)"
     if not confirm:
         try:
-            diff_stat = _git().run_cmd(
-                ["git", "diff", f"{full_sha}^..{full_sha}", "--stat"], cwd=repo_dir,
-            ).strip()
+            diff_stat, _note = _git_display_text(["git", "diff", f"{full_sha}^..{full_sha}", "--stat"], repo_dir)
         except Exception:
             diff_stat = "(could not generate diff)"
         return _vcs_result(
