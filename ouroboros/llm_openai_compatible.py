@@ -19,8 +19,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
 from ouroboros.llm_attempt import (
-    _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
-    gemini_family_route, openai_family_route, sent_openrouter_routing, supports_message_cache_control,
+    ROUTING_REFUSED, RoutingRefusal, _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt,
+    body_error_facts, gemini_family_route, openai_family_route, sent_openrouter_routing, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, STRING_ROLE_JOIN, alternating_turns, close_declared_system_prefix,
@@ -44,7 +44,8 @@ from ouroboros.llm_capability_policy import (
     _OPTIONAL_DROPPABLE_PARAMS,
     normalize_reasoning_effort,
 )
-from ouroboros.llm_routing import _resolve_or_provider, local_server_route
+from ouroboros.llm_route_options import _resolve_or_provider, unusable_owner_rule
+from ouroboros.llm_routing import local_server_route
 from ouroboros.openrouter_attribution import (
     apply_chat_compression_policy,
     apply_pdf_engine_policy,
@@ -961,6 +962,8 @@ def openrouter_web_search_server_tool(
             },
         }],
     )
+    if unusable := unusable_owner_rule():
+        raise RoutingRefusal(ROUTING_REFUSED, unusable)
     routing = _resolve_or_provider(target.get("provider_routing"))
     if routing:
         payload["extra_body"] = {"provider": routing}

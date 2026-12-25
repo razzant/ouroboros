@@ -469,7 +469,7 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
     """``(rows, error)`` for a saved ``OUROBOROS_CONNECTIONS``: the shape every reader
     relies on, or the first problem as one owner-facing sentence (nothing saved)."""
     from ouroboros.llm_ollama_guard import CONSENT_FIELD, consent_token
-    from ouroboros.llm_routing import _OR_PROVIDER_PRESETS
+    from ouroboros.llm_route_options import ROUTING_RULE_SHAPE, routing_rule
 
     if isinstance(raw, str):
         try:
@@ -507,24 +507,14 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
                 return [], f"{where}: {field} must be text."
             if error := choice_error(kind, field, row.get(field)):
                 return [], f"{where}: {field} {error}."
-        routing = row.get("provider_routing")
-        if routing not in (None, "") and not isinstance(routing, dict) and not (
-                isinstance(routing, str) and (routing.strip().lower() in _OR_PROVIDER_PRESETS
-                                              or isinstance(_json_object(routing), dict))):
-            return [], f"{where}: provider_routing must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}) or a JSON object."
+        if routing_rule(row.get("provider_routing")) is None:
+            return [], f"{where}: provider_routing {ROUTING_RULE_SHAPE}"
         if "profile" in row and (error := row_error({**row, "kind": kind})):
             return [], f"{where}: {error}."
         # A consent is saved as the id of the endpoint it names, never that URL.
         consent = {CONSENT_FIELD: consent_token(row[CONSENT_FIELD])} if _text(row.get(CONSENT_FIELD)) else {}
         rows.append(canonical_row({**row, **consent, "kind": kind, "name": name}))
     return rows, ""
-
-
-def _json_object(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except ValueError:
-        return None
 
 
 # --- the saved connection an attempt dispatched on -----------------------------------------------------------------

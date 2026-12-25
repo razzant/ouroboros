@@ -1351,6 +1351,9 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 )
             if raw_cycles:
                 body[REVIEW_MAX_CYCLES_KEY] = normalize_review_max_cycles(raw_cycles)
+        from ouroboros.llm_route_options import ROUTING_RULE_SHAPE, routing_rule
+        if routing_rule(body.get("OUROBOROS_OR_PROVIDER")) is None:  # saved, it would be no rule and nobody would say so
+            return unsaved_error(f"OUROBOROS_OR_PROVIDER {ROUTING_RULE_SHAPE}", 400)
         # Optional task bounds (round limit, absolute lifetime): the same vocabulary, but a
         # blank, zero or malformed value is refused rather than read as "no limit" or as a
         # silent default; a valid value persists as an int or the canonical "unlimited".

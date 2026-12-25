@@ -146,7 +146,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MAIN_WEB_SEARCH | off | Inline web search (§6) |
 | OUROBOROS_MAIN_WEB_SEARCH_ENGINE | auto | Inline-search engine |
 | OUROBOROS_MAIN_WEB_SEARCH_MAX_TOTAL_RESULTS | 10 | Inline-search result cap |
-| OUROBOROS_OR_PROVIDER | "" | OpenRouter provider-routing preference |
+| OUROBOROS_OR_PROVIDER | "" | OpenRouter provider-routing preference: `resilience`, `repro` or a JSON object. Another value is not saved; brought by a launch variable or an edited file, it stops sends to OpenRouter. |
 | OUROBOROS_SEARCH_CODE_WALL_SEC | 45 | `search_code` wall budget |
 | OUROBOROS_PRESENTATION | unset | `desktop_window`/`browser_fallback`/`android_app` (absent = `web`) |
 | OUROBOROS_DESKTOP_BACKGROUND | unset | `1` when desktop launcher can run hidden |
@@ -242,7 +242,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_DESKTOP_KEEP_RUNNING | false | Closing desktop window keeps running (`launcher_background.py`; disk-authored consent) |
 | OUROBOROS_PRESENCE_MAX_ACTIVE | 2 | Cross-process Presence turn cap (UI 1-20) |
 | LOCAL_MODEL_CHAT_FORMAT | "" | Chat template override; Save empty lets the model file choose |
-| GITHUB_TOKEN | "" | GitHub tools; updates or removes the app's Git credential, never connects a copy. |
+| GITHUB_TOKEN | "" | GitHub tools; updates or removes the app's Git credential, never connects a copy. A running task acts with the saved one from its next call on. |
 | GITHUB_REPO | "" | An absent key or old default blank inherits the environment. An explicit stop records a revision and keeps code local (§8). |
 | OUROBOROS_FILE_BROWSER_DEFAULT | "" | File Browser root (required on Docker/non-localhost) |
 

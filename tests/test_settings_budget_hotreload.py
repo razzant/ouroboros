@@ -123,6 +123,22 @@ def test_settings_post_rejects_malformed_evolution_cadence(monkeypatch, tmp_path
         assert current[key] == "llm", bad  # not persisted
 
 
+def test_settings_post_refuses_a_provider_rule_nobody_can_use(monkeypatch, tmp_path):
+    """With a brace lost, "never to hosts that keep my texts" was saved with an ordinary answer and was no rule at all."""
+    from ouroboros.config import SETTINGS_DEFAULTS
+
+    key = "OUROBOROS_OR_PROVIDER"
+    current = dict(SETTINGS_DEFAULTS)
+    client = _settings_client(monkeypatch, tmp_path, current)
+    for good in ("repro", '{"data_collection": "deny"}'):
+        assert client.post("/api/settings", json={key: good}).status_code == 200 and current[key] == good
+    for bad in ('{"data_collection": "deny"', "{'data_collection': 'deny'}", "resiliance", "[1]"):
+        resp = client.post("/api/settings", json={key: bad})
+        assert resp.status_code == 400 and resp.json()["error"].startswith(f"{key} must be a preset"), (bad, resp.text)
+        assert current[key] == '{"data_collection": "deny"}'
+    assert client.post("/api/settings", json={key: ""}).status_code == 200 and not current[key]
+
+
 def test_settings_post_validates_and_applies_update_channel(monkeypatch, tmp_path):
     from ouroboros.config import SETTINGS_DEFAULTS as _defaults
 
