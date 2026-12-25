@@ -88,14 +88,14 @@ ouroboros/tools/review_change_binding.py — settles whether a review reads my r
 ouroboros/tools/review_change_custody.py — finds a round left open by a crash, so that a repeated call joins it instead of paying again (§6.4 "Subject operation")
 ouroboros/tools/parallel_review.py — runs one round for a commit or a change: briefs and money are settled before the first reviewer is asked
 ouroboros/tools/review.py — prepares and sends the review before a commit and sorts its findings into critical and advisory
-ouroboros/tools/review_admission.py — fits the change into the window of reviewers without tools and checks the money limits (§6.4 "Guaranteed-fit ladder")
+ouroboros/tools/review_admission.py — fits the change into the window of reviewers without tools and checks the money limits (§6.10 "Guaranteed-fit ladder")
 ouroboros/tools/review_multi_model.py — asks all reviewers of a round, each with its own model, effort and access
 ouroboros/tools/review_subject.py — freezes what is reviewed: a change with its base commit or, of an official update, only what my merge added (§6.4 "Subject operation")
 ouroboros/tools/review_checkout.py — makes the separate copy that reviewers read (`state/review_checkouts/`), removes it when its writer has provably ended
 ouroboros/review_body_fact.py — decides from Git and the install manifest, never from a name, whether a repository is my own body
 ouroboros/tools/review_checklist.py — cuts the sections a review needs out of `docs/CHECKLISTS.md` and hashes them (`checklist_fingerprint`)
-ouroboros/tools/governance_context.py — decides which rule books a reviewer gets whole, in part or as a map (§6.4 "Governance delivery")
-ouroboros/tools/book_matches.py — finds the sections of ARCHITECTURE and DEVELOPMENT that speak about given files (§6.4 "Governance delivery")
+ouroboros/tools/governance_context.py — decides which rule books a reviewer gets whole, in part or as a map (§6.10 "Governance delivery")
+ouroboros/tools/book_matches.py — finds the sections of ARCHITECTURE and DEVELOPMENT that speak about given files (§6.10 "Governance delivery")
 ouroboros/tools/review_prompt_text.py — holds the fixed wording of review prompts and the sections on earlier rounds, my answers and my questions
 ouroboros/tools/review_brief_coupling.py — builds the brief of a reviewer that reads files itself: part 1 on the change, part 2 (`coupling`) on its effect elsewhere
 ouroboros/tools/scope_required_sources.py — lists the files a reviewer must read whole; a new `SCOPE_REQUIRED_SOURCES_POLICY` stops the reuse of old answers
@@ -111,7 +111,7 @@ ouroboros/tools/review_helpers.py — holds what all reviews share: loading rule
 ouroboros/tools/preflight_review.py — registers `preflight_review` (old name `advisory_review`), one reviewer's early look, free with `deterministic_only`, and `review_status` (§6.4)
 ouroboros/tools/review_collection.py — reads a paid review again by its `review_reference`; records my word on what became of the change
 ouroboros/reviewer_slot_config.py — builds the list of reviewers (`review_pool_slots`): catalog rows marked `review_eligible`, Main if none is, or rows I name (§7 "Review pool")
-ouroboros/reviewer_window.py — finds a reviewer's context window, only to size prompts; unknown counts as 1,000,000 tokens (§6.4 "Prompt size, density and windows")
+ouroboros/reviewer_window.py — finds a reviewer's context window, only to size prompts; unknown counts as 1,000,000 tokens (§6.10 "Prompt size, density and windows")
 ouroboros/review_pool_migration.py — turns the retired setting `OUROBOROS_REVIEWER_SLOTS` into marked catalog rows (§11.4)
 ouroboros/review_pool_receipts.py — keeps in `state/review_migrations/` the settings from before reviewers became catalog rows (§11.4)
 ouroboros/review_cycles.py — counts the paid rounds of a work against `OUROBOROS_REVIEW_MAX_CYCLES`; plan questions do not count (§10 invariant 17)
@@ -119,17 +119,17 @@ ouroboros/review_price.py — measures what one review by one reviewer costs: th
 ouroboros/review_overrides.py — counts reviews without a PASS and the commits and skills that went on regardless (`state/advisory_overrides.json`)
 ouroboros/review_substrate.py — runs the reviewers of one request side by side: sends, retries, reads the answers, counts the quorum
 ouroboros/review_execution.py — delivers one review by API call or delegated run and never switches; tells if a reviewer reads files itself (`delivery_retrieves`, §6.10 "Review delivery")
-ouroboros/review_native_episode.py — lets an API reviewer read the repository with read-only tools, without a limit on rounds (§6.4 "Native tool-round episode")
+ouroboros/review_native_episode.py — lets an API reviewer read the repository with read-only tools, without a limit on rounds (§6.10 "Native tool-round episode")
 ouroboros/review_native_images.py — gives an API reviewer the images it opened as pixels, if its route can take them
 ouroboros/review_frames.py — stores the pictures an author chose for a review and hands them to each reviewer (§6.4 "Commit review evidence")
-ouroboros/review_checking.py — makes the private copy in which a reviewer with write access works; nothing goes back from it (§6.4 "Review delivery")
+ouroboros/review_checking.py — makes the private copy in which a reviewer with write access works; nothing goes back from it (§6.10 "Review delivery")
 ouroboros/review_checking_prune.py — removes reviewers' private copies and old checkouts once it is proven that nobody needs them (PERSISTENCE)
 ouroboros/review_session_preparation.py — prepares the request for a reviewer that works through the engine
 ouroboros/review_session_custody.py — saves a delegated reviewer's start before it is sent and finds its run again after a crash
 ouroboros/review_session_reads.py — reads from the engine's journal which files a delegated reviewer opened (`harness_observed`)
 ouroboros/review_session_usage.py — books a delegated reviewer's cost to its round; keeps unknown and estimated amounts apart from zero
 ouroboros/review_thread_continuity.py — opens or continues the engine conversation of a reviewer or a plan; records if account and thread stayed the same
-ouroboros/review_dispatch.py — marks a round as paid just before its first request; without the mark a commit, change, result or skill review sends nothing (§6.4)
+ouroboros/review_dispatch.py — marks a round as paid just before its first request; without the mark a commit, change, result or skill review sends nothing (§6.10)
 ouroboros/review_custody.py — runs the threads that ask reviewers; a repeated call joins the same thread (§6.10 "Physical custody")
 ouroboros/review_operation.py — owns a paid review from first request to last answer: who may stop it, how long it waits
 ouroboros/review_owner_custody.py — settles paid reviews nobody waits for: their process (server session, pid) is proven dead, or the task and its Continues have ended
@@ -142,10 +142,10 @@ ouroboros/review_continuation.py — continues a stopped delegated reviewer that
 ouroboros/review_source_closure.py — copies every source a review request names into the task's store before a reviewer is paid
 ouroboros/triad_review.py — sets the form of each review's answer (`review_output_shape`: array, two parts, report, plan reply); reads an array (`REVIEW_JSON_ARRAY_CONTRACT`), `[]` if clean, or two parts
 ouroboros/review_verdict_extraction.py — brings the answer of a reviewer that reads files itself into form; the Light model may copy it out, never judge
-ouroboros/review_seat_outcome.py — settles once what a reviewer answered: any FAIL fails it, PASS needs every part (§6.4 "Late completion and typed refusals")
+ouroboros/review_seat_outcome.py — settles once what a reviewer answered: any FAIL fails it, PASS needs every part (§6.10 "Late completion and typed refusals")
 ouroboros/review_verdict.py — picks the worst rating among the reviewers that count and the one line that names what blocks
 ouroboros/review_doctrine.py — checks what an author claims beside the verdict, such as a landed commit; none of it can become a PASS
-ouroboros/review_ledger.py — writes one record per round to `state/review_ledger/`; `reduce_verdict` settles quorum and verdict (§6.4 "Review ledger record")
+ouroboros/review_ledger.py — writes one record per round to `state/review_ledger/`; `reduce_verdict` settles quorum and verdict (§6.10 "Review ledger record")
 ouroboros/review_records.py — defines the shared shapes of a review: a reviewer's row, request, answer, result, kinds of failure
 ouroboros/review_state.py — reads and writes `state/advisory_review.json`, the list of review attempts
 ouroboros/review_state_model.py — holds the review attempts in memory and defines every step they may take
@@ -325,7 +325,7 @@ ouroboros/gateways/claudexor_run_events.py — receives a run's journal from the
 ouroboros/gateways/claudexor_start_claims.py — carries the five `/v2/start-claims` operations by which a start is reserved at the engine
 ouroboros/gateways/claudexor_threads.py — carries the engine's conversations: create, add a turn, read, export and retire
 ouroboros/gateways/claudexor_uploads.py — carries documents into the engine's store and releases them, as `delegate_documents.py` decides
-ouroboros/gateways/claudexor_identity.py — reads which model, account and effort a run really had (`--model` for Antigravity and Cursor, §6.4 "Session identity")
+ouroboros/gateways/claudexor_identity.py — reads which model, account and effort a run really had (`--model` for Antigravity and Cursor, §6.10 "Session identity")
 ouroboros/gateways/claudexor_images.py — carries image requests to the engine (`requestKind=image`) and checks each image (IMAGE_GENERATION "Subscription contract")
 ouroboros/gateways/claudexor_live_runs.py — lists the runs an engine holds, whoever started them, for Restart Claudexor (§3.2 "Agent accounts")
 ouroboros/gateways/claudexor_route_health.py — reads how many runs of each route failed in the last seven days (§9 "Owned daemon stop and startup failure")
