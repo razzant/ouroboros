@@ -109,11 +109,11 @@ def test_docker_popen_no_start_is_positive_no_effect(tmp_path, monkeypatch, serv
 
 def _fake_vcs_git(monkeypatch, run):
     """Answer every Git dispatch of the VCS tools with ``run(cmd)``: the facade's run_cmd, and the
-    byte read behind diff's displayed text."""
+    byte read behind what diff and status show."""
     from ouroboros.tools import git, git_vcs_ops
 
     monkeypatch.setattr(git, "run_cmd", lambda cmd, **_kw: run(cmd))
-    monkeypatch.setattr(git_vcs_ops, "_git_display_text", lambda cmd, _repo: (run(cmd), ""))
+    monkeypatch.setattr(git_vcs_ops, "_git_bytes", lambda cmd, _repo: run(cmd).encode())
 
 
 @pytest.mark.parametrize("name,args", [
