@@ -634,14 +634,10 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         try:
             row = accepted_chat_message(root, chat_id, message_id)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         try:
             reply = ingress_reply(root, task_metadata, accepted=row, strict_transient=exact)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         if row is None:
             if reply and exact:

@@ -110,8 +110,7 @@ def _owner_message_seen(api, bot: str, chat_id: int, message_id: int) -> None:
 def _owner_ingress_fields(api, bot: str, chat_id: int, message: dict, update_id: int, target=None) -> dict:
     """The owner message's identity at the host, under the bot that polled it: in a private
     chat the chat id is the owner's for every bot, and each bot numbers its own messages.
-    ``reply_to`` is the address of what it replies to: its ``_reply_target``, or, for Panic's own
-    door, which never waits on the store, what this bot's map alone names (``_reply_reference``)."""
+    ``reply_to`` is the address of what it replies to (``target``: its ``_reply_target``)."""
     message_id = int(message.get("message_id") or 0)
     client_id = owner_client_id(bot, chat_id, message_id or update_id)
     if message_id:
@@ -119,9 +118,7 @@ def _owner_ingress_fields(api, bot: str, chat_id: int, message: dict, update_id:
             **_message_ref(api, bot, chat_id, message_id), "direction": "in", "chat_id": chat_id,
             "kind": "message", "client_message_id": client_id,
         })
-    reply = message.get("reply_to_message") if target is None else None
-    address = target["address"] if target is not None else (
-        _reply_reference(api, bot, chat_id, int(reply.get("message_id") or 0)) if isinstance(reply, dict) else "")
+    address = target["address"] if target else ""
     return {"client_message_id": client_id, **({"reply_to": address} if address else {})}
 
 
@@ -614,8 +611,11 @@ def _clear_silent_msg(api, chat_id: int) -> None:
     tracked = [key for key in messages if key == str(chat_id) or key.endswith(f":{chat_id}")]
     for key in tracked:
         messages.pop(key)
-    if tracked:
-        _save_editable_state(api, _SILENT_STATE, messages, episodes)
+    try:
+        if tracked:
+            _save_editable_state(api, _SILENT_STATE, messages, episodes)
+    except OSError as exc:  # the next progress may edit an ended run; what was sent or accepted meanwhile stands
+        api.log("warning", f"Telegram progress index was not saved ({type(exc).__name__}); its edit position may be stale.")
 
 
 def _subagent_key(bot: str, chat_id: int, child_id: str) -> str:

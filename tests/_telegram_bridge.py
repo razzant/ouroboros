@@ -33,6 +33,8 @@ def _load():
     sys.modules[spec.name] = plugin
     assert spec.loader is not None
     spec.loader.exec_module(plugin)
+    # Tests count the polls of a batch: on a slow machine the look for a Panic beside it would be one more.
+    sys.modules[f"{_PACKAGE}.lib.telegram_poll_binding"]._PANIC_PEEK_SEC = 60.0
     return plugin, sys.modules[f"{_PACKAGE}.lib.telegram_api"], sys.modules[f"{_PACKAGE}.lib.telegram_notifier"]
 
 
