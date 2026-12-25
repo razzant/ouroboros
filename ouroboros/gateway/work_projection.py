@@ -1050,9 +1050,12 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
 
         if not (unproven or presence_turn or home.get("place_turn")) and (routed := result_view(current_row, durable)):
             work["model_routing_result"] = routed
-        cmid = str(room_row.get("client_message_id") or "")
+        # The owner's message it answers: a direct turn's census row names it, a queue row's own origin does.
+        cmid = room_row.get("client_message_id")
+        if not cmid and isinstance(origin := (facts or {}).get("origin_message_ref"), Mapping):
+            cmid = origin.get("client_message_id")
         if cmid:
-            work["client_message_id"] = cmid
+            work["client_message_id"] = str(cmid)
         works.append(work)
     works.sort(key=lambda work: (str(work.get("room") or ""), ws._rank(work["activity"]),
                                  -float(work.get("since") or 0.0), work["work_id"]))
