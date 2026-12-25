@@ -289,6 +289,7 @@ function planRows(view, attempt, format, live) {
         return seatRow({
             key: `${attempt.id}:${seatId}`, identity: format.executions?.(participant, { showModel: false }) || '', name, note,
             role: tx(participant.owner_marked ? 'counts' : 'added — never holds'), state, said,
+            meta: list(participant.capability_delta).some(delta => delta?.author_wrote_to_it) ? tx('Ouroboros wrote to it during the review') : '',
             read: readButtons(text(ref?.sha256) ? [{ role: 'response', part: '', status: 'retained', sha256: text(ref.sha256) }] : [],
                 { owner: view.presentationOwnerTaskId, recordId: text(attempt.id).replace(/^ask:/, ''), seatId,
                     name: note ? `${name} (${note})` : name, domain: 'plan' }),

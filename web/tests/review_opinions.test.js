@@ -296,7 +296,8 @@ test('a plan participant contributes and objects; nobody votes and the host fold
         revisions: [{ n: 1, goal: 'Plan reader', done_when: [] }], asks: [{ ask_id: 'ask-a', revision: 1, host_added: ['critic-two'], participants: [
             { seat_id: 'critic', model: 'same/model', status: 'answered', owner_marked: true,
                 reply: { prose: 'The plan needs one concrete check.', objections: [{ id: 'o1', text: 'Missing check' }], withdrawn: ['o0'] }, reply_ref: { ref: { sha256: 'b'.repeat(64) } } },
-            { seat_id: 'critic-two', model: 'other/model', status: 'answered', owner_marked: false, reply: { prose: 'Fine.', objections: [{ id: 'o2', text: 'Naming' }] } },
+            { seat_id: 'critic-two', model: 'other/model', status: 'answered', owner_marked: false, reply: { prose: 'Fine.', objections: [{ id: 'o2', text: 'Naming' }] },
+                capability_delta: [{ kind: 'capability_delta', author_wrote_to_it: 1 }] },
         ] }] },
         plan_objections: { open_objections: {
             critic: [{ id: 'o1', text: 'Missing check', ask_id: 'ask-a', revision: 1, holds: true, not_adjudicated: true }],
@@ -312,6 +313,8 @@ test('a plan participant contributes and objects; nobody votes and the host fold
     assert.match(seat(html, 'critic'), /review-seat-name">critic<\/span><span class="review-seat-note">model not reported<\/span>/);
     assert.match(seat(html, 'critic'), /data-review-read-name="critic \(model not reported\) · answer"/);
     assert.match(seat(html, 'critic'), /domain=plan/);
+    assert.match(seat(html, 'critic-two'), /<span class="review-seat-meta">Ouroboros wrote to it during the review<\/span>/);
+    assert.doesNotMatch(seat(html, 'critic'), /wrote to it/);
     assert.ok(states(html).every((word) => !/PASS|FAIL/.test(word)));
     // The host's own facts stay whole in Record facts: who it added, the fold's standing, the withdrawal.
     assert.match(facts(html), /<dt>first ask on a body plan<\/dt><dd>the host added critic-two<\/dd>/);

@@ -193,10 +193,10 @@ def test_a_reviewer_its_author_wrote_to_while_it_worked_is_named_beside_its_verd
     assert sent == ([outcome] if outcome else [])
     assert record["verdict"]["per_row"]["seat"] == _card(record)["semantic_verdict"] == "PASS"
     assert _card(record).get("author_wrote_to_it", False) is known
-    assert [("This work wrote to the reviewer while it was checking" in text or '"author_wrote_to_it": true' in text)
+    assert [("The work under review wrote to this reviewer while it was checking" in text or '"author_wrote_to_it": true' in text)
             for text in _told(tmp_path, record)] == [known] * 4
     late = {**actor, "slot_id": "seat", "raw_text": "I found nothing."}  # an ended task's room line, before and beside its row
-    said = "result PASS" + ("; this work wrote to it while it was checking" if known else "")
+    said = "result PASS" + ("; the work under review wrote to it meanwhile" if known else "")
     assert room_seat_words(late) == room_seat_words(late, record["rows"][0]) == said
 
 

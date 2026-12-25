@@ -845,7 +845,7 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
         return "answered without a verdict read here; its full answer is in the retained source"
     marks = seat_marks(saved or {"effective": usage, "status": "responded", "capability_delta": usage.get("capability_delta")})
     told = "".join(said for mark, said in (("read_by_light", "; read by the Light model from its story"),
-                                           ("author_wrote_to_it", "; this work wrote to it while it was checking")) if mark in marks)
+                                           ("author_wrote_to_it", "; the work under review wrote to it meanwhile")) if mark in marks)
     return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
                      + (f" ({answer['critical']} critical)" if answer.get("critical") else "")
                      for part, answer in answers.items()) + told + (f"; {kept}" if paired and kept else "")  # a final blocker's pair

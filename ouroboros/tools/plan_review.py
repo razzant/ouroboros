@@ -604,7 +604,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
                 tag = "pending — dispatch not confirmed" + (f" ({p['error']})" if p.get("error") else "")
             elif p.get("settlement_deferred"):
                 tag = "returned — settlement deferred; plan_task() collects at $0"
-            tag += p.get("earlier_report_hint") or ""
+            tag += (p.get("earlier_report_hint") or "") + ("; the work under review wrote to it meanwhile" if p.get("author_wrote_to_it") else "")
             parts.append(f"{plan_reply_name(p)}{'' if p.get('owner_marked') else ' [added]'}: {tag}{_room_facts(p)}{_books_facts(p)}")
         lines.append(f"- ask {ask['ask_id']} on {plan_record.ask_subject(ask['revision'])}"
                      + (f" — «{ask['message']}»" if ask.get("message") else "") + ": " + "; ".join(parts))

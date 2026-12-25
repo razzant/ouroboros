@@ -368,7 +368,7 @@ def seat_marks_said(seats: Any) -> List[str]:
     seats = [{**seat, **seat_marks(seat)} for seat in seats]
     return [f"{said}: {names}." for mark, said in (
         ("read_by_light", "Verdict read by the Light model from the reviewer's own story, kept in the review record"),
-        ("author_wrote_to_it", "This work wrote to the reviewer while it was checking, so its answer is not independent of those words"),
+        ("author_wrote_to_it", "The work under review wrote to this reviewer while it was checking, so its answer may not be independent of those words"),
     ) if (names := ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats if seat.get(mark)))]
 
 
