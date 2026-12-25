@@ -360,6 +360,47 @@ def test_a_connected_folder_loads_its_standard_folder_and_keeps_the_first_name(d
 
 @pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
                     reason="POSIX folder permissions; root reads any folder")
+def test_an_unreadable_folder_is_a_named_problem_and_costs_no_other_skill_or_source(drive, tmp_path, monkeypatch):
+    """A folder the server may not read, at each level the walk reads, behind a link, or above a whole connected folder:
+    its readable neighbours stay offered and installed, the other sources stay, and the folder is named instead of
+    reading as empty."""
+    from ouroboros import server_maintenance, skill_loader as loader
+
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", drive)
+    folder, other, vault = tmp_path / "project", tmp_path / "other", tmp_path / "vault"
+    write_skill(folder, "alpha", "1.0.0")
+    write_skill(folder / "pack", "beta", "1.0.0")
+    write_skill(other, "gamma", "1.0.0")
+    write_skill(vault / "inside", "delta", "1.0.0")
+    (folder / "link").symlink_to(vault / "inside")
+    (folder / "round").symlink_to(folder / "round")  # leads nowhere: nothing is there, so nothing is said of it
+    rows, row = sources.with_added_source([], kind="local", path=str(folder), name="Project", trust="review")
+    rows, _other = sources.with_added_source(rows, kind="local", path=str(other), name="Other", trust="review")
+    rows, behind = sources.with_added_source(rows, kind="local", path=str(vault / "inside"), name="Behind", trust="review")
+    monkeypatch.setenv(sources.SOURCES_SETTING, json.dumps(rows))
+    closed = [folder / "private", folder / "pack" / "closed", folder / ".agents" / "skills" / "shut", vault]
+    for path in closed:
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0)
+    try:
+        view = catalog.catalog_view(drive, rows=rows)
+        assert {i["name"]: i["installed"]["state"] for i in view["items"]} == dict.fromkeys(("alpha", "beta", "gamma"), "installed")
+        assert sorted(skill.name for skill in loader.discover_skills(drive)) == ["alpha", "beta", "gamma"]
+        assert server_maintenance._installed_skill_names() is None, "not known, so no companion counts as orphaned"
+        problems = {s["id"]: [p.split(" (")[0] for p in s.get("problems", [])] for s in view["sources"]}
+        assert sorted(problems.pop(row["id"])) == [
+            ".agents/skills/shut: could not be read", "link: could not be read", "pack/closed: could not be read",
+            "private: could not be read"]
+        assert problems.pop(behind["id"]) == ["this folder: could not be read"]
+        assert not any(problems.values())
+    finally:
+        for path in closed:
+            path.chmod(0o755)
+    assert server_maintenance._installed_skill_names() == {"alpha", "beta", "gamma", "delta"}
+
+
+@pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="POSIX folder permissions; root reads any folder")
 def test_an_unreadable_standard_folder_follows_the_reader_and_an_absent_one_is_normal(drive, tmp_path, monkeypatch):
     from ouroboros import skill_loader as loader
 

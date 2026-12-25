@@ -377,7 +377,7 @@ class TestGitWiring:
         from ouroboros.review_ledger import CouplingOutcome
         pr_mod = _get_module("ouroboros.tools.parallel_review")
 
-        review_err = "⚠️ REVIEW_BLOCKED: Only 1 of 3 review models responded successfully"
+        review_err = "⚠️ REVIEW_BLOCKED: Only 1 of 3 review models gave a readable verdict"
         coupling = CouplingOutcome(
             verdict="FAIL", blocked=True, status="responded",
             critical_findings=[{"verdict": "FAIL", "item": "intent_alignment",

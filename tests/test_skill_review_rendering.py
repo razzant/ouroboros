@@ -213,3 +213,23 @@ def test_render_skill_review_block_names_the_record_and_marks_advisers():
     assert "Review record: rl-20261021-abc (reused, $0)" in markdown
     assert "### Reviewer: scout (adviser, not counted)" in markdown
     assert "[FAIL advisory] error_handling: swallows" in markdown
+
+
+def test_the_author_reads_the_whole_words_of_a_reviewer_whose_answer_is_no_verdict(tmp_path):
+    """Until 24.12.2026 the block named such a reviewer above an empty quote: the record had its words, the author did
+    not get them. A seat that sent nothing adds no empty quote."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.skill_review import SkillReviewOutcome, render_skill_review_block
+    from tests.test_review_ledger import _facts, _raw
+
+    words = "The manifest asks for the network and never says why.\n\nI would not run it."
+    raws = [_raw("s1", "m1", "parse_failure", parts=("skill",), raw_text=words, answers={}),
+            _raw("s2", "m2", "error", parts=("skill",), raw_text="", answers={}, error="")]
+    record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts(raws, surface="skill"), drive_root=tmp_path))
+    outcome = SkillReviewOutcome(skill_name="demo", status="pending", content_hash="abc12345", record_id=record["record_id"],
+                                 raw_actor_records=[{"slot_id": "s1", "model_id": "m1", "status": "parse_failure"},
+                                                    {"slot_id": "s2", "model_id": "m2", "status": "error"}])
+    markdown = render_skill_review_block(outcome, ledger=tmp_path)
+    assert words in markdown and "Reviewer seat s1 answered, but no verdict could be read from its answer" in markdown
+    assert "### Reviewer: m2 (error)" in markdown and "```text\n\n```" not in markdown
+    assert words not in render_skill_review_block(outcome)  # a chat card's detail, which withholds the raw words

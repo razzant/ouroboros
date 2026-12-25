@@ -18,7 +18,7 @@ import pathlib
 import time
 from typing import Any
 from ouroboros.observability import stamp_finalization_enqueue
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import error_fields, utc_now_iso
 from supervisor.log_addressing import task_event_queue
 
 log = logging.getLogger(__name__)
@@ -926,8 +926,7 @@ def _log_worker_crash(wid: int, drive_root: pathlib.Path, phase: str, exc: Excep
         "worker_id": wid,
         "pid": _os.getpid(),
         "phase": phase,
-        "error": repr(exc),
-        "traceback": str(tb)[:3000],
+        **error_fields(exc, str(tb), 3000),
     }
     try:
         if exc is not None:

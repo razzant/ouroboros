@@ -197,14 +197,14 @@ def private_review_paths(area, trees, env):
 def _private_evidence_paths(root, paths):
     """Only named evidence returning through the patch fallback still needs the evidence floor."""
     from ouroboros import work_domain
-    from ouroboros.workspace_patch_rules import _patch_exclude_reason
+    from ouroboros.workspace_patch_rules import _patch_exclude_reason, standing_environments
     from ouroboros.review_checking import _open_regular
     from ouroboros.secret_masking import SecretScan, installation_secret_bytes
 
-    values = installation_secret_bytes()
+    values, environments = installation_secret_bytes(), standing_environments(root, paths)
     private = {}
     for rel in sorted(paths) if values else ():
-        if _patch_exclude_reason(rel):
+        if _patch_exclude_reason(rel, environments):
             continue
         path = root / rel
         scan = SecretScan(values)

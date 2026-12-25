@@ -3,7 +3,7 @@
 // unsupported are said as such, never as zero or done.
 
 import { fmt } from './i18n.js';
-import { holdsPhrase } from './storage_free.js';
+import { causeWords } from './storage_free.js';
 import { formatBytes, isSize, number, plural, whenLabel } from './storage_format.js';
 
 const JOB_WORDS = {
@@ -54,6 +54,27 @@ function compressionLine(fact, job) {
     const line = isSize(fact.saved_bytes) ? fmt('{job}: {files}, {size} saved', { job, files, size: formatBytes(fact.saved_bytes) })
         : fmt('{job}: {files}', { job, files });
     return fact.state === 'pending' ? fmt('{line}, in progress', { line }) : line;
+}
+
+/** A retirer pass's holds in one phrase, in the one map's words: "holding 3 since …: 2 the task has a live owner,
+ *  1 you asked to keep it"; a class without words is shown by its name. */
+export function holdsPhrase(fact, now) {
+    const holds = Array.isArray(fact.holds) ? fact.holds.filter((hold) => hold && hold.count > 0) : [];
+    // A hold whose count is unknown (`null`: what it keeps was never listed) is said by its reason alone, never a number.
+    const unknown = Array.isArray(fact.holds) ? fact.holds.filter((hold) => hold && hold.class && hold.count === null) : [];
+    const held = holds.length ? holds.reduce((sum, hold) => sum + hold.count, 0) : (fact.held > 0 ? fact.held : 0);
+    const said = (hold) => (causeWords(hold.class) ? fmt(causeWords(hold.class)) : String(hold.class || '').replace(/_/g, ' '));
+    // Neither age nor another "not found" ends this hold. What may be done about it is judged by its age, so its date is said.
+    const words = (hold) => (hold.class === 'run_fate_unknown' && hold.since
+        ? fmt('{reason} (the oldest from {when})', { reason: said(hold), when: whenLabel(hold.since, now) }) : said(hold));
+    const parts = unknown.map((hold) => (hold.since ? fmt('held since {when}: {reason}', { when: whenLabel(hold.since, now), reason: words(hold) })
+        : fmt('held: {reason}', { reason: words(hold) })));
+    if (held > 0) {
+        const head = fact.held_since ? fmt('holding {n} since {when}', { n: number(held), when: whenLabel(fact.held_since, now) })
+            : fmt('holding {n}', { n: number(held) });
+        parts.unshift(holds.length ? `${head}: ${holds.map((hold) => `${number(hold.count)} ${words(hold)}`).join(', ')}` : head);
+    }
+    return parts.join(' · ');
 }
 
 function jobPhrase(fact, now) {
