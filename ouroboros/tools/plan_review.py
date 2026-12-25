@@ -120,12 +120,12 @@ _SCHEMA = {
             "ask": {
                 "anyOf": [{"type": "string", "enum": ["council"]}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
                 "description": ("Whom to ask now: 'council' = the review pool; or participant ids (pool seat ids, catalog row ids/handles; "
-                                "unticked rows are heard, not counted). Nothing is sent unless you ask."),
+                                "unticked rows are heard, not counted). Nothing is sent unless you ask. Outside Cyber Pro the first ask "
+                                "about a body plan, or the first reading of declared body work, names at least one ticked reviewer."),
             },
             "reason": {"type": "string", "description": (
-                "Why these reviewers. Outside Cyber Pro the first ask about a body plan, and the first reading of declared body "
-                "work, names at least one ticked reviewer, with a reason when it names fewer than all; later asks go to any "
-                "enabled rows you name.")},
+                "Why these reviewers: required outside Cyber Pro when a first ask about your own code names fewer than all "
+                "ticked reviewers. Later asks go to any enabled rows you name.")},
             "message": {"type": "string", "description": "What you want from the asked participants now (what changed, what you decided and why, what to look at)."},
             "attach": {"type": "array", "items": {"type": "string"},
                        "description": ("Evidence locators for the asked participants: a file path (relative to the subject "

@@ -1497,7 +1497,8 @@ _DESCRIPTION = (
     "wave. A message that reaches you while the reviewers read returns the call as pending: they go on, and a saved wait "
     "can notify this task. A verdict never locks anything. subject=result asks whether this task's result does what was "
     "asked: with Task review on Auto you ask for it yourself, when another mind's check could change what you deliver or "
-    "your human asks for one. surface=preflight is an early look by one row, subject=system is /review."
+    "your human asks for one. surface=preflight is an early look by one row. subject=system is /review: the call waits "
+    "for its report, and every call pays anew."
 )
 
 
@@ -1557,10 +1558,11 @@ def get_tools() -> List[ToolEntry]:
                             "heard, not counted), by id or handle. Omitted = the whole pool. Outside Cyber Pro a review "
                             "of Ouroboros's own body, or of a result on a Required root, names at least one ticked "
                             "reviewer, with a reason when it names fewer than all; otherwise it is refused at $0. Other "
-                            "repositories, other results and Cyber Pro compose freely. Added critics alone, in Cyber "
-                            "Pro only, give no verdict (NOT_PERFORMED, reused for free once all have answered) and no "
-                            "Required review."),
-        "reason": _string("Why this panel; required for a narrowed panel outside Cyber Pro, recorded with it."),
+                            "repositories, other results and Cyber Pro compose freely. Only Cyber Pro seats added "
+                            "critics alone: they give no verdict (NOT_PERFORMED, reused for free once all have "
+                            "answered) and no Required review."),
+        "reason": _string("Why this panel, recorded with it. Required outside Cyber Pro when you name fewer than all ticked "
+                          "reviewers for Ouroboros's own body or a result on a Required root."),
         "coupling_only": _names("Extra critics for the coupling question only; outside the quorum."),
         "reviewer_effort": {"type": "string", "enum": list(EFFORT_SCALE), "description": (
             "Panel strength for THIS wave; outranks each seat's effort (a compound route keeps its own). "
