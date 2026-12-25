@@ -231,7 +231,7 @@ class CompanionSupervisor:
             if existing is not None and existing.running and (  # a child whose stop is under way gives way to the new start
                     not existing.lingers or not existing.retiring and existing.left_work()):
                 if existing.retiring:
-                    raise CompanionRefused(f"The process {descriptor.name} that this skill started before has not ended yet. "
+                    raise CompanionRefused(f"The process {descriptor.name} that this skill started before had not ended yet. "
                                            "Turn the skill on again once it has.")
                 return True
             if existing is not None:
@@ -639,7 +639,7 @@ class CompanionSupervisor:
                 log.debug("Failed to journal a companion exit", exc_info=True)
         while runtime.lingers:  # once the work it left behind ends too, this was an ordinary clean exit
             time.sleep(_LINGER_LOOK_SEC)
-            if self._runtimes.get(key) is not runtime or not runtime.left_work():
+            if self._runtimes.get(key) is not runtime or not _tree_remains(runtime.process, wait=1.0):  # a second failed look lets go
                 runtime.lingers = not self._settle_runtime(key, runtime)
 
     def _record_failure(self, key: str, runtime: CompanionRuntime, returncode: int, observed_at: str,
@@ -744,7 +744,7 @@ class CompanionSupervisor:
         if not _await_exit(proc, deadline):
             _force_tree(proc)
             _await_exit(proc, time.monotonic() + 1.0)  # observe the forced death instead of assuming it
-        while time.monotonic() < deadline and (_tree_remains(proc) or still_running(runtime.serving)):
+        while time.monotonic() < deadline and (runtime.left_work() or still_running(runtime.serving)):
             time.sleep(0.25)
         if left := still_running(apart):
             self._left_apart.setdefault(runtime.descriptor.skill_name, {}).update(left)

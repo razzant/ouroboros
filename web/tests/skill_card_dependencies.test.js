@@ -44,7 +44,7 @@ test('a port another program holds, or an earlier process still ending, leaves t
     assert.equal(installedSkillModel(off(taken)).lockReason, '');
     const card = traysOf(renderInstalledSkillCard(off(taken)));
     assert.ok(card.includes('process 812') && card.includes('then start this skill again.') && !card.includes('data-skill-action="repair"'));
-    const earlier = 'The process daemon that this skill started before has not ended yet. Turn the skill on again once it has.';
+    const earlier = 'The process daemon that this skill started before had not ended yet. Turn the skill on again once it has.';
     assert.equal(installedSkillModel(off(earlier)).lockReason, '');
     assert.equal(installedSkillModel(off('skill \'demo\' load failure: ImportError: boom')).lockReason, 'Ask Ouroboros to fix it first.');
 });

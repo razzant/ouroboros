@@ -204,13 +204,23 @@ def test_the_servers_end_gives_every_helper_its_grace_at_once(helper, tmp_path):
     assert all(_gone(root.pid) and _gone(child) for root, child in roots) and supervisor.snapshot() == {}
 
 
-def test_a_child_that_is_still_finishing_is_not_cut_at_its_roots_exit(helper):
+def _failed_look(monkeypatch, *, always=False):
+    """The first look at the helper's group, or every one, cannot tell. Returns what it was asked about."""
+    read, looks = extension_companion._tree_remains, []
+    monkeypatch.setattr(extension_companion, "_tree_remains",
+                        lambda proc, **kw: looks.append(proc) if always or not looks else read(proc, **kw))
+    return looks
+
+
+@pytest.mark.parametrize("first_look_failed", [False, True])
+def test_a_child_that_is_still_finishing_is_not_cut_at_its_roots_exit(helper, monkeypatch, first_look_failed):
     if sys.platform == "win32":
         pytest.skip("a Windows Job has no gentler request than its end")
     supervisor = helper.supervisor()
     _root, child = helper.start(supervisor, "slow")
+    looks = _failed_look(monkeypatch) if first_look_failed else [True]
     supervisor.stop("skill", "bridge", timeout_sec=20)
-    assert _gone(child) and (helper.path / "finished").read_text() == "saved"
+    assert _gone(child) and (helper.path / "finished").read_text() == "saved" and looks
 
 
 @pytest.mark.parametrize(("root", "door"), [("runs", "off"), ("left_its_work_to_a_child", "off"), ("runs", "forced_exit"),
@@ -304,17 +314,20 @@ def test_a_crash_ends_the_leftover_child_before_the_helper_starts_again(helper):
     assert _gone(successor)
 
 
-@pytest.mark.parametrize("end", ["turned_off", "turned_off_and_on", "by_itself", "first_look_failed"])
+@pytest.mark.parametrize("end", ["turned_off", "turned_off_and_on", "by_itself", "first_look_failed", "no_look_tells"])
 def test_a_helper_that_left_its_work_to_a_child_runs_while_that_child_does(helper, monkeypatch, end):
     """A command that starts a daemon and exits cleanly: its daemon goes on, turning the skill off ends it, and one that
-    ended by itself is not called running. A look at the group that could not tell once ends nobody."""
+    ended by itself is not called running. A look at the group that could not tell once ends nobody; a group that no
+    look can tell about is let go, never signalled."""
     supervisor = helper.supervisor()
     _root, child = helper.start(supervisor)
-    if end == "first_look_failed":
-        read, looks = extension_companion._tree_remains, []
-        monkeypatch.setattr(extension_companion, "_tree_remains",
-                            lambda proc, **kw: looks.append(proc) if not looks else read(proc, **kw))
+    if end in ("first_look_failed", "no_look_tells"):
+        looks = _failed_look(monkeypatch, always=end == "no_look_tells")
     helper.end_root(0)
+    if end == "no_look_tells":
+        _until(lambda: supervisor.companion_ownership("skill", ["bridge"]) == (["bridge"], {}), "it was watched for ever")
+        assert not _gone(child) and len(looks) > 1
+        return
     _until(lambda: supervisor._runtimes["skill:bridge"].lingers, "the child's work was not seen to go on")
     assert not _gone(child) and supervisor.companion_ownership("skill", ["bridge"]) == ([], {})
     if end == "turned_off":

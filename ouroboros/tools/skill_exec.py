@@ -603,7 +603,7 @@ def _render_skill_exec_result(
             header = (
                 f"⚠️ SKILL_EXEC_OVERFLOW: skill {skill_name!r} script {script_rel!r} "
                 f"exceeded stdout/stderr byte caps (stdout<={_MAX_STDOUT_BYTES}B, "
-                f"stderr<={_MAX_STDERR_BYTES}B). The rest of its output is lost; one that still ran was killed."
+                f"stderr<={_MAX_STDERR_BYTES}B). The output past them is lost, and a script still at work then was stopped."
             )
         else:
             header = (
