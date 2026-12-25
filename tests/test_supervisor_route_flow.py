@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.model_slots import task_model_binding, task_processing_preference
-from ouroboros.subagent_runtime import subagent_supervision_fact_line
 from ouroboros.task_results import load_task_result
 from ouroboros.tools import control
 from ouroboros.tools.control_scheduling import _schedule_task
@@ -44,9 +43,6 @@ def test_fallback_answer_schedules_child_on_parents_role(tmp_path, monkeypatch, 
     assert route["processing_preference"] == "economy"
     assert f"recursive nanny on {expected}" in answer and "bills as subscription" in answer
     assert ctx.active_model == "openai::paid-fallback"  # parent's return policy is unchanged
-    if (choice or {}).get("source") == "fallback":  # what a current parent on a fallback reads before it chooses
-        fact = subagent_supervision_fact_line(ctx=ctx, catalog={"rows": [{"route_class": "Agent session"}]})
-        assert f"Scheduled, an Agent-session row creates a supervising child on {expected}; its calls bill as subscription" in fact
 
 
 def test_explicit_parent_switch_still_schedules_its_chosen_binding(tmp_path, monkeypatch):

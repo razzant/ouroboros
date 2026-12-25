@@ -495,19 +495,22 @@ def current_cognitive_route_and_billing(
     task: Optional[Mapping[str, Any]] = None, *, ctx: Any = None,
 ) -> tuple[str, str]:
     """Resolve the caller's current cognitive route and billing basis for nanny supervision."""
+    from ouroboros.route_choice import following_route, opening_role
     from ouroboros.supervisor_route import cognitive_parent_context
     ctx = cognitive_parent_context(ctx, task)
     task_map = task if isinstance(task, Mapping) else {}
     meta = task_map.get("task_metadata") if isinstance(task_map.get("task_metadata"), Mapping) else (
         getattr(ctx, "task_metadata", None) if isinstance(getattr(ctx, "task_metadata", None), Mapping) else {}
     )
+    # Before a work's route is open (its first context is built then) its role names it: a wake's is Consciousness.
+    role_model, role_local = following_route(opening_role(ctx))
     model = str(
         getattr(ctx, "active_model_override", "")
         or getattr(ctx, "active_model", "")
         or getattr(ctx, "task_model_override", "")
         or task_map.get("model")
         or meta.get("model")
-        or runtime_setting("OUROBOROS_MODEL", "")
+        or role_model
         or ""
     ).strip()
     for candidate in (
@@ -521,7 +524,7 @@ def current_cognitive_route_and_billing(
             use_local = bool(candidate)
             break
     else:
-        use_local = str(runtime_setting("USE_LOCAL_MAIN", "") or "").strip().lower() in ("true", "1")
+        use_local = role_local
     return cognitive_route_billing_basis(model, use_local=use_local, ctx=ctx)
 
 
@@ -529,14 +532,13 @@ def subagent_supervision_fact_line(
     task: Optional[Mapping[str, Any]] = None, *, ctx: Any = None, catalog: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Dynamic-tier fact for nanny supervision when the visible catalog has an Agent-session row."""
-    from ouroboros.supervisor_route import supervision_route_and_billing
     try:
         visible = current_model_visible_subagent_catalog() if catalog is None else catalog
-        if not any(row.get("route_class") == "Agent session" for row in visible["rows"]):
+        if not any(row.get("route_class") == "Agent session" for row in visible.get("rows") or ()):
             return ""
-        route_label, billing = supervision_route_and_billing(task, ctx)
+        route_label, billing = current_cognitive_route_and_billing(task, ctx=ctx)
         return (
-            f"Scheduled, an Agent-session row creates a supervising child on {route_label}; "
+            f"schedule_subagent on an Agent-session row creates a supervising child on {route_label}; "
             f"its calls bill as {billing}; the row named as supervisor replaces that route."
         )
     except Exception:

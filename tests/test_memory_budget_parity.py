@@ -210,7 +210,7 @@ def test_meter_prices_main_runtime_under_an_old_task_snapshot(profile, monkeypat
 
     assert result["status"] == "measured", result
     assert len(rendered) == 3
-    supervision = "Scheduled, an Agent-session row creates a supervising child on openai-compatible::example; its calls bill as unknown;"
+    supervision = "schedule_subagent on an Agent-session row creates a supervising child on openai-compatible::example; its calls bill as unknown;"
     for runtime, text in rendered:
         assert runtime["effort_range"]["recommended"] == "none"
         assert runtime["capabilities"]["web_search_route"]["source"] == "ddgs"
