@@ -221,6 +221,11 @@ def _first_import_binders_bind_the_real_names():
     for name in binders:
         importlib.import_module(name)
     _work_gateway_class()
+    # A process keeps its own birth from the first answer (on Windows its first lock asks): the real system's answer,
+    # before a guard that denies process calls or a fake reader stands in its place.
+    from ouroboros.process_identity import own_kernel_birth
+
+    own_kernel_birth()
     yield binders
 
 
