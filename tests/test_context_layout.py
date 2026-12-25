@@ -119,6 +119,7 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
 
     assert "## 6.1 Agent Core — Loop, Tools & Safety (navigation map)" in m
     assert "Source: `docs/architecture/06-1-loop-tools-and-safety.md`" in m
+    assert "Source: `docs/architecture/06-13-my-own-life.md`" in m
     assert "Source: `docs/architecture/06-5-planning-memory-and-skills.md`" in m
     assert "Source: `docs/architecture/06-6-context-fitting-and-caching.md`" in m
     # A composed-book offset is never a locator; the read instruction is stated
@@ -126,20 +127,19 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
     assert 'read_file(root="system_repo", path=...)' in m
     assert m.count("Full text is NOT inlined") == 0
 
-    tool_children = (
+    core_sections = (
         "Web access mechanisms (three distinct paths — do not conflate)",
         "Vision and local image evidence",
         "Background consciousness and Evolution",
     )
-    planning_children = (
+    planning_sections = (
         "Plan construction and review",
         "Deep self-review",
         "Post-task work",
-        "Durable memory and project focus",
     )
-    context_children = ("Context fitting, retry, and compaction", "Prompt caching")
-    for title in (*tool_children, *planning_children, *context_children):
-        assert f"    - {title} — lines " in m, title
+    context_sections = ("What stands in view at a start", "Prompt caching", "The memory view")
+    for title in (*core_sections, *planning_sections, *context_sections):
+        assert f"  - {title} — lines " in m, title
 
     def _range(indent: str, title: str) -> tuple[int, int]:
         prefix = f"{indent}- {title} — lines "
@@ -148,8 +148,8 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
         return int(start), int(end)
 
     for parent_title, children in (
-        ("Tool capability and execution", tool_children),
-        ("Planning, deep review, post-task work, memory", planning_children),
+        ("The three context modes", ("Temporary Low", "The two kinds of Nano")),
+        ("MCP and browser-facing external tools", ("MCP servers", "My own browser")),
     ):
         parent_start, parent_end = _range("  ", parent_title)
         child_ranges = [_range("    ", title) for title in children]

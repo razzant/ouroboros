@@ -503,8 +503,8 @@ def test_the_built_in_model_counts_the_copy_it_sends(tmp_path, monkeypatch, data
     ({"provider": "openrouter", "base_url": "http://127.0.0.1:8080/v1"}, False),
 ])
 def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target, local):
-    """``local_server_route`` also counts the built-in model and a tailnet node, for the layout alone: discovery
-    and the root readers keep ``server_window.private_host``, which a tailnet address does not pass. The person's
+    """``local_server_route`` counts the built-in model and the person's own addresses, a tailnet node's among them
+    (``server_window.private_host``, by which its program is asked and its window read). The person's
     own server alone is sent the system message as one string here; the built-in model's sender folds its copy
     itself, and every other route keeps its canonical system message, its blocks and cache hints included."""
     from ouroboros.llm_openai_compatible import local_server_route, project_route_system
@@ -521,7 +521,54 @@ def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target,
     assert projected[0] == ({"role": "system", "content": "governance"} if own
                             else {"role": "system", "content": [stable]} if local else rows[0])
     assert (routed.get("wire_layout") or {}).get("system_spans") == ([[0, 10]] if own else None)
-    assert not private_host("http://100.100.10.20:8080/v1") and not private_host("https://gpu-box.tail1234.ts.net/v1")
+    assert private_host(target.get("base_url")) is own or target["provider"] != "openai-compatible"
+
+
+@pytest.mark.parametrize("address", ["http://litellm:4000/v1", "http://127.0.0.1:4000/v1", "http://100.101.2.3:4000/v1"])
+def test_claude_behind_the_persons_own_gateway_keeps_the_marks_it_caches_by(monkeypatch, data_root, address):
+    """LiteLLM at home passing on to Claude was taken for a model of this computer: the system text went as one string
+    and the newest tool result without its mark, so every round of a work paid for the whole conversation anew. A Claude
+    model gets there what it gets at a public address. Another model, and one that only carries the name on a server that
+    stated itself llama.cpp, keep the local copy: their templates may print the first part of a list alone."""
+    from ouroboros import llm_ollama_guard, llm_routing, local_role_order
+    from ouroboros.context_fit import seal_task_transcript
+
+    marked = {"cache_control": {"type": "ephemeral"}}
+    rows = [{"role": "system", "content": [{"type": "text", "text": "governance " * 3000, **marked},
+                                           {"type": "text", "text": "## This room\n\nrow"}], STABLE_PREFIX_BLOCKS_KEY: 1},
+            {"role": "user", "content": "task"}, {"role": "assistant", "content": "", "tool_calls": [CALL]},
+            {"role": "tool", "tool_call_id": CALL["id"], "name": "get_value", "content": "42 " * 9000}]
+    seal_task_transcript(rows)
+
+    def sent(model, base_url):
+        settings = {"OPENAI_COMPATIBLE_BASE_URL": base_url, "OPENAI_COMPATIBLE_API_KEY": "test-only"}
+        target = llm_routing.resolve_target(f"openai-compatible::{model}", settings=settings)
+        target["requested_reasoning_effort"] = "medium"
+        return target, LLMClient(api_key="unused")._build_remote_kwargs(
+            target, copy.deepcopy(rows), "medium", 1024, "auto", None, copy.deepcopy(TOOLS))["messages"]
+
+    def marks(messages):
+        return [row["role"] for row in messages if isinstance(row["content"], list) for part in row["content"]
+                if "cache_control" in part]
+
+    public = sent("claude-sonnet-5", "https://llm.example.com/v1")[1]
+    target, home = sent("claude-sonnet-5", address)
+    assert home == public and marks(home) == ["system", "tool"]
+    # A gateway that once refused two turns in a row hears them joined from the first request on, its marks kept.
+    monkeypatch.setattr(local_role_order, "_records", {})
+    rows.append({"role": "user", "content": "a word more"})
+    rows.append({"role": "user", "content": "and another"})
+    assert [row["role"] for row in sent("claude-sonnet-5", address)[1]][-2:] == ["user", "user"]
+    local_role_order.remember_alternating(target, "/v1", SimpleNamespace(status_code=400))
+    joined = sent("claude-sonnet-5", address)[1]
+    assert [part["text"] for part in joined[-1]["content"]][::2] == ["a word more", "and another"]
+    assert marks(joined) == ["system", "tool"]
+    local_role_order._records.clear()
+    del rows[-2:]
+    local = sent("qwen3.5-9b", address)[1]
+    assert isinstance(local[0]["content"], str) and "tool" not in marks(local)
+    llm_ollama_guard.note_check(target, "llama.cpp")
+    assert [row["content"] for row in sent("claude-sonnet-5", address)[1]] == [row["content"] for row in local]
 
 
 def test_the_persons_own_server_is_sent_one_string_when_nothing_moves():
