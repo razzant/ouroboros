@@ -151,7 +151,7 @@ export function countPropertyWrites(target, key) {
 export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite, fetchDetail, isMain = false,
     frameNode = (_msg, node) => node, insertMessageNode = null, removeMessageNode = null, focusAfterRemoval = null,
     onQuestionsChanged, rawDetail = false, storage = null, events = null, projectId = '', chatId = 1, reading, stampReply = null,
-    mountMarkdown = null } = {}) {
+    mountMarkdown = null, foreignProfile } = {}) {
     const prior = { document: globalThis.document, crypto: globalThis.crypto, window: globalThis.window, localStorage: globalThis.localStorage };
     const saved = new Map();
     globalThis.localStorage = storage || { getItem: key => saved.get(key) || null,
@@ -188,7 +188,7 @@ export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite
                     : { state: 'unknown' };
             return { ...detail, question_rooms: Object.fromEntries(Object.keys(detail.owner_quiz || {}).map(id => [id, room])) };
         },
-        isMain, projectId, chatId,
+        isMain, projectId, chatId, foreignProfile,
         insertMessageNode,
         removeMessageNode,
         focusAfterRemoval,

@@ -618,6 +618,7 @@ def test_answer_history_retry_keeps_the_same_physical_row_after_a_lost_receipt(r
 
 
 def test_answer_history_uses_canonical_root_and_project_binding(runtime):
+    from ouroboros.dialogue_evidence import read_room_source
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
     project = create_project(runtime.root, "quiz-room", name="Quiz room")
@@ -631,6 +632,18 @@ def test_answer_history_uses_canonical_root_and_project_binding(runtime):
     assert not dialogue_test.log_rows(child / "logs" / "chat.jsonl")
     [mailbox] = drain_owner_entries(child, runtime.task["id"], include_acknowledged=True)
     assert mailbox["text"] == _letter(fact) and MAILBOX_ROUTE_FACT not in fact["text"]
+
+    # A council's source of either room: the letter in the task's own store rides under the Project's one answer; Main
+    # keeps no row of it and reads the same answer as the host's word about the task that asked.
+    def told(chat):
+        source = read_room_source(runtime.root, chat, task_id=runtime.task["id"], mailbox_root=child)
+        return [row for row in source["rows"] if "Keep the room" in json.dumps(row)]
+
+    [answer], [letter] = told(project["chat_id"]), told(1)
+    assert answer["type"] == "quiz_answer"
+    assert [sent["msg_id"] for sent in answer["mailbox_deliveries"]] == [mailbox["msg_id"]]
+    assert letter["author"] == "host" and "Task task-quiz did not wait for this answer" in letter["text"]
+    assert "You continued" not in letter["text"] and MAILBOX_ROUTE_FACT not in letter["text"]
 
 
 def test_history_recovers_evicted_answer_without_an_extra_bubble(healthy_main, runtime):

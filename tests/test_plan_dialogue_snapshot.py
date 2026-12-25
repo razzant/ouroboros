@@ -135,6 +135,55 @@ def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
     assert "Run once — On this computer" in shown and "the option's words are the host's" in shown
 
 
+def test_an_answers_letter_reaches_the_council_as_the_hosts_word_about_the_task_that_asked(harness):
+    """A Continue asks its council while it holds the answer to its predecessor's card. That letter told its one reader
+    "You continued under the assumption…", and the council read the whole frame as my human's words to it. It reads
+    whose question this was and which task went on. Where the room keeps the answer's own row, the decision is read there
+    once, with the asking task, its question and what it went on under beside it and nothing of the letter's envelope; a
+    snapshot captured before letters were joined to that row keeps its view."""
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, write_owner_message
+    from ouroboros.owner_quiz import recorded_answer_frame
+    from ouroboros.tools.plan_dialogue import _quiz_text, attach_own_dialogue, dialogue_view
+
+    ctx = harness.make_ctx()
+    ctx.current_chat_id = 1
+
+    def council():
+        return dialogue_view(attach_own_dialogue(ctx, harness.drive, {}, _ASK)["own_dialogue"])[0]
+
+    answer = {"quiz_id": "q1", "question": "Five or six slides?", "options": ["five", "six"], "assumption": "Keep to five",
+              "asked_at": "2026-12-01T10:00:00Z", "request_id": "slides", "state": "answered",
+              "answered_at": "2026-12-01T10:05:00Z", "answered_index": 1, "comment": ""}
+    assert write_owner_message(
+        harness.drive, recorded_answer_frame(answer, asker="discussion", reader=ctx.task_id), ctx.task_id,
+        msg_id="quiz_answer:discussion:q1", kind=KIND_QUIZ_ANSWER,
+        quiz_delivery={"task_id": "discussion", "quiz_id": "q1", "canonical_root": str(harness.drive),
+                       "answer_snapshot": answer})
+    view = council()
+    assert (f" · host · [Host letter to task {ctx.task_id} about quiz q1 of task discussion]\n"
+            "  [Owner quiz answer] quiz q1 of task discussion — ") in view and " · Owner · " not in view
+    assert "Task discussion did not wait for this answer" in view and "You continued" not in view
+    dialogue_store.append(harness.drive, "chat", {"direction": "system", "chat_id": 1, "ts": answer["answered_at"],
+                          "type": "quiz_answer", "source": "owner_quiz_answer", "task_id": "discussion",
+                          "client_message_id": "quiz_answer:discussion:q1", "quiz": answer,
+                          "text": recorded_answer_frame(answer, asker="discussion")})
+    own = attach_own_dialogue(ctx, harness.drive, {}, _ASK)["own_dialogue"]
+    view = dialogue_view(own)[0]
+    assert view.count("[answer q1] chose (2) six") == 1 and "[Owner quiz answer]" not in view
+    assert view.count("Five or six slides?") == view.count("Keep to five") == 1
+    [question] = [line for line in view.splitlines() if "Five or six slides?" in line]
+    [went_on] = [line for line in view.splitlines() if "Keep to five" in line]
+    assert "task discussion" in question and "Task discussion" in went_on and "You continued" not in view
+    assert "Host letter" not in view and str(harness.drive) not in view and "quiz_answer:discussion" not in view
+    rows = [json.loads(line) for line in own["text"].split("\n")[1:] if line]
+    [kept] = [row for row in rows if row.get("type") == "quiz_answer"]
+    assert [sent["msg_id"] for sent in kept["mailbox_deliveries"]] == ["quiz_answer:discussion:q1"]
+    before = {key: value for key, value in kept.items() if key != "mailbox_deliveries"}
+    assert _quiz_text(before, provenance=True) == (
+        "[answer q1] chose (2) six (the choice is my human's; the option's words are the asking task's)")
+    assert _quiz_text(kept) == _quiz_text(before) == "[answer q1] chose (2) six"  # a room's own view adds nothing
+
+
 def test_every_view_names_files_sent_alone_and_the_council_who_wrote_a_question():
     """Files sent alone carry no words of my human: the answer row's text is then the host's frame, which the council
     read as their own answer, naming the files itself — a file this work received by its name, a declaration whose
@@ -154,8 +203,12 @@ def test_every_view_names_files_sent_alone_and_the_council_who_wrote_a_question(
     assert council == "[answer q3] answered with files only, no words and no offered option: deck.pdf, notes.md"
     assert "uploads/" not in council  # a host path never rides the council's view
     assert _quiz_text(answer) == council
-    # The stored row by its address: the same fact, then the host's whole record, never as my human's words.
-    assert _quiz_text(answer, addressed=True) == f"{council}\n[recorded by the host as] {frame}"
+    # The stored row by its address: the same fact, then the host's whole record, never as my human's words: whose
+    # record it is and the task it was written to stand before its bytes.
+    for asked, reader in (({"task_id": "deck-maker"}, "task deck-maker"), ({}, "the task that asked")):
+        fact, _, record = _quiz_text({**answer, **asked}, addressed=True).partition("\n")
+        label = record.removesuffix(frame)
+        assert (fact, record) == (council, label + frame) and "host" in label and reader in label, record
     worded = {**answer, "quiz": {**files, "comment": "See the deck."}}
     assert _quiz_text(worded) == '[answer q3] own answer: "See the deck."'
     assert _quiz_text(worded, provenance=True) == ('[answer q3] own answer: "See the deck."\n'

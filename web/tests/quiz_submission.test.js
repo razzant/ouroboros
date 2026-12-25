@@ -201,11 +201,13 @@ test('the feedback follows the answer it describes: Forget first and quiet, the 
         assert.equal(box.nextElementSibling, feedback);
         assert.equal(feedback.hidden, true, 'nothing to say takes no line');
         assert.deepEqual(feedback.children.map((node) => node.className), ['chat-quiz-submission-note', 'chat-quiz-storage-note',
-            'chat-quiz-forget btn btn-sm btn-ghost', 'chat-quiz-check btn btn-sm btn-default', 'chat-quiz-retry btn btn-sm btn-default']);
+            'chat-quiz-forget btn btn-sm btn-ghost', 'chat-quiz-check btn btn-sm btn-default', 'chat-quiz-cancel btn btn-sm btn-default',
+            'chat-quiz-retry btn btn-sm btn-default']);
         choose(card); await turn(); await turn();
         assert.equal(card.dataset.submission, 'unknown');
         assert.equal(feedback.hidden, false);
-        assert.deepEqual(['forget', 'check', 'retry'].map((name) => card.querySelector(`.chat-quiz-${name}`).hidden), [false, false, false]);
+        assert.deepEqual(['forget', 'check', 'cancel', 'retry'].map((name) => card.querySelector(`.chat-quiz-${name}`).hidden),
+            [false, false, true, false]);
     } finally { fx.restore(); }
 });
 
@@ -254,6 +256,171 @@ test('failed or wrong-room canonical read cannot authorize a retry', async () =>
         assert.equal(fx.calls.length, 1); assert.equal(card.dataset.submission, 'unknown');
         assert.match(card.querySelector('.chat-quiz-submission-note').textContent, /could not be confirmed/);
     } finally { fx.restore(); }
+});
+
+// An answer saved before its window closed and never confirmed, its card back in a new one: the mount's read finds the
+// question answerable and sends nothing. Every read is held until the test lands it, aborted or not.
+const ATTEMPT = `ouro_quiz_reply_v1:${JSON.stringify(['t-1', 'qz-1'])}:attempt`;
+async function unconfirmed({ answer = { option_index: 1, comment: 'Keep these\nwords.' }, state = 'open', ...options } = {}) {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const storage = store(), events = new EventTarget(), profile = { foreign: false }, reads = [], question = detail({ ...WS_MSG, state });
+    const frozen = { request_id: 'original', decision_id: 'quiz:t-1:qz-1', ...answer };
+    const record = (attempt = frozen, dispatch) => JSON.stringify({ v: 1, draft: attempt.comment || '', reason: '', attempt, dispatch });
+    storage.setItem(ATTEMPT, record());
+    const fx = fixture({ storage, events, foreignProfile: () => profile.foreign, ...options, fetchDetail: (taskId, { quizId, signal }) => new Promise((resolve, reject) => {
+        reads.push({ taskId, quizId, signal, land: async body => { resolve(body); await turn(); },
+            fail: async () => { reject(new Error('busy')); await turn(); } });
+    }) });
+    const card = fx.decision.buildQuizCard(question.owner_quiz['qz-1']);
+    const control = name => card.querySelector(`.chat-quiz-${name}`);
+    const landAll = async () => { for (const read of reads) await read.land(question); };
+    await turn(); await landAll();
+    return { fx, card, storage, events, profile, reads, frozen, record, question, landAll,
+        retry: control('retry'), note: () => control('submission-note').textContent,
+        press: async name => { control(name).click(); await turn(); },
+        slow: async () => { mock.timers.tick(15001); await turn(); },
+        shown: () => ['forget', 'check', 'cancel', 'retry'].filter(name => !control(name).hidden),
+        posts: () => fx.calls.map(({ url, init }) => [url, init.method, init.body]),
+        once: [['/api/decisions', 'POST', JSON.stringify(frozen)]],
+        end: () => { fx.restore(); mock.timers.reset(); } };
+}
+
+for (const [task, state] of [['live', 'open'], ['finished', 'expired_terminal']]) for (const [kind, answer] of [
+    ['a choice', { option_index: 1 }], ['own words', { comment: 'Keep these\nwords.' }],
+    ['a choice with words', { option_index: 1, comment: 'Keep these\nwords.' }],
+]) test(`one Retry sends ${kind} as saved once a slow check finds a ${task} task's question answerable`, async () => {
+    const w = await unconfirmed({ answer, state });
+    try {
+        assert.deepEqual([w.posts(), w.shown()], [[], ['forget', 'check', 'retry']]);
+        await w.press('retry'); await w.press('retry');
+        assert.deepEqual(w.reads.map(read => [read.taskId, read.quizId]), [['t-1', 'qz-1'], ['t-1', 'qz-1']],
+            'one fresh read of this question alone');
+        assert.deepEqual([w.shown(), w.retry.disabled], [['forget', 'cancel', 'retry'], true], 'Cancel stands where Check was');
+        assert.match(w.note(), /^Checking that the question can still be answered/);
+        await w.slow();
+        assert.deepEqual([w.posts(), w.shown(), w.retry.disabled], [[], ['forget', 'cancel', 'retry'], false]);
+        assert.match(w.note(), /^Still checking the question\./, 'a slow check is not announced as a failure');
+        mock.timers.tick(3000); await w.landAll();
+        assert.deepEqual(w.posts(), w.once, 'the same bytes under the same request, once');
+        assert.deepEqual([w.card.dataset.state, w.storage.rows.size], ['answered', 0]);
+    } finally { w.end(); }
+});
+
+test('a check that never returns can be started again: only the new one sends, once', async () => {
+    const w = await unconfirmed();
+    try {
+        await w.press('retry'); await w.slow(); await w.press('retry');
+        assert.deepEqual(w.reads.map(read => read.signal?.aborted), [undefined, true, false]);
+        await w.reads[1].land(w.question);
+        assert.deepEqual(w.posts(), []);
+        await w.reads[2].land(w.question);
+        assert.deepEqual(w.posts(), w.once);
+    } finally { w.end(); }
+});
+
+// What ends a waiting Retry, before its bound or past it, whatever its check brings later. `note`: the same saved
+// answer stays here under it, and the next Retry sends it. Another window's write counts before its storage event is
+// delivered. The window's own events give a look away and its return (chat_reconnect_history.test.js: the whole room).
+const elsewhere = (row, delivered) => w => {
+    if (row) w.storage.setItem(ATTEMPT, row(w)); else w.storage.rows.clear();
+    if (delivered) w.events.dispatchEvent(Object.assign(new Event('storage'), { key: ATTEMPT }));
+};
+const theirs = w => w.record(w.frozen, { id: 'their-send' });
+const newer = w => w.record({ ...w.frozen, request_id: 'newer', option_index: 0 });
+for (const past of [false, true]) for (const [what, happens, note] of [
+    ['Cancel', w => w.press('cancel'), /^Retry cancelled\. Your original answer is kept\.$/],
+    ['a look away and back', w => { w.fx.decision.look(); w.fx.decision.look(); }, /^Not sent again: you switched away /],
+    ['a broken socket', w => w.fx.decision.look(true), /^Not sent again: question status could not be confirmed\. /],
+    ['another profile', w => { w.profile.foreign = true; }],
+    ['another window sending it', elsewhere(theirs, true), /still unanswered/],
+    ['another window sending it, not yet announced', elsewhere(theirs), /still unanswered/],
+    ['a newer answer from another window', elsewhere(newer, true)],
+    ['a newer answer from another window, not yet announced', elsewhere(newer)],
+    ['another window forgetting it', elsewhere(null, true)],
+    ['another window forgetting it, not yet announced', elsewhere(null)],
+    ['the question closing', w => w.fx.decision.applyQuizStateFrame({}, { task_id: 't-1', quiz_id: 'qz-1', state: 'closed' })],
+    ['its card leaving', w => w.fx.decision.destroy()],
+]) test(`${what} ends a Retry ${past ? 'past' : 'within'} its bound: its late open record sends nothing`, async () => {
+    const w = await unconfirmed();
+    try {
+        await w.press('retry'); if (past) await w.slow();
+        await happens(w); await w.landAll();
+        assert.deepEqual(w.posts(), []);
+        if (!note) return;
+        assert.match(w.note(), note);
+        assert.deepEqual(JSON.parse(w.storage.getItem(ATTEMPT)).attempt, w.frozen);
+        assert.deepEqual(w.shown(), ['forget', 'check', 'retry']);
+        await w.press('retry'); await w.landAll();
+        assert.deepEqual(w.posts(), w.once, 'a new Retry sends the same answer');
+    } finally { w.end(); }
+});
+
+test('a Retry whose slow check cannot confirm the question in this room says so and keeps the answer', async () => {
+    const w = await unconfirmed();
+    const moved = { ...w.question, project_id: 'p1' }, unplaced = { ...w.question, question_rooms: { 'qz-1': { state: 'unknown' } } };
+    try {
+        for (const [what, lands] of [['moved', read => read.land(moved)], ['no known room', read => read.land(unplaced)],
+            ['absent', read => read.land(null)], ['failed', read => read.fail()]]) {
+            await w.press('retry'); await w.slow(); await lands(w.reads.at(-1));
+            assert.deepEqual([what, w.posts(), w.card.dataset.submission], [what, [], 'unknown']);
+            assert.match(w.note(), /^Not sent again: /, what);
+        }
+        await w.press('retry'); await w.landAll();
+        assert.deepEqual(w.posts(), w.once);
+    } finally { w.end(); }
+});
+
+for (const cancelled of [false, true]) for (const [what, final] of [
+    ['the same answer', { state: 'answered', answered_index: 1, comment: 'Keep these\nwords.' }],
+    ['another answer', { state: 'answered', answered_index: 0 }], ['a closure', { state: 'closed', closed_reason: 'Not needed.' }],
+]) test(`a slow check${cancelled ? ', even cancelled,' : ''} that finds ${what} recorded settles the card without a send`, async () => {
+    const w = await unconfirmed();
+    try {
+        await w.press('retry'); await w.slow(); if (cancelled) await w.press('cancel');
+        await w.reads[1].land(detail({ ...WS_MSG, ...final }));
+        assert.deepEqual([w.posts(), w.card.dataset.state, w.storage.rows.size], [[], final.state, 0]);
+    } finally { w.end(); }
+});
+
+test('a status check sends nothing, slow or after a cancelled Retry', async () => {
+    const w = await unconfirmed();
+    try {
+        await w.press('check'); await w.slow(); await w.landAll();
+        await w.press('retry'); await w.press('cancel'); await w.press('check'); await w.landAll();
+        assert.deepEqual([w.posts(), w.shown()], [[], ['forget', 'check', 'retry']]);
+        assert.match(w.note(), /You can explicitly retry the same answer/);
+    } finally { w.end(); }
+});
+
+test('two mounted forms waiting on one saved answer send it once', async () => {
+    const w = await unconfirmed({ fetchImpl: () => new Promise(() => {}) });
+    const reads = [], b = baseFixture({ storage: w.storage, events: w.events, isMain: true,
+        fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const landB = async () => { for (const land of reads) land(w.question); await turn(); };
+    try {
+        const sibling = b.decision.buildQuizCard(WS_MSG); await turn(); await landB();
+        await w.press('retry'); sibling.querySelector('.chat-quiz-retry').click(); await turn();
+        await w.landAll();
+        assert.equal(sibling.dataset.submission, 'sending', 'the other form shows the send in flight');
+        await landB();
+        assert.deepEqual([w.posts(), b.calls], [w.once, []]);
+    } finally { b.restore(); w.end(); }
+});
+
+for (const lost of ['save', 'read back']) test(`an answer this window could not ${lost} is sent again after a slow check, unchanged`, async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const storage = store(), reads = [], denied = () => { throw Error('denied'); };
+    if (lost === 'save') storage.setItem = denied;
+    const fx = fixture({ storage, fetchImpl: async () => { throw new Error('lost'); }, fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    try {
+        const card = fx.decision.buildQuizCard(WS_MSG); edit(card, '  only here  '); choose(card); await turn();
+        reads[0](detail()); await turn();
+        if (lost !== 'save') storage.getItem = denied;
+        card.querySelector('.chat-quiz-retry').click(); await turn();
+        mock.timers.tick(18001); await turn();
+        reads[1](detail()); await turn();
+        assert.deepEqual([fx.calls.length, fx.calls[1].init.body], [2, fx.calls[0].init.body]);
+    } finally { fx.restore(); mock.timers.reset(); }
 });
 
 test('local storage failure never blocks immediate feedback or overrides a later server answer', async () => {
@@ -336,6 +503,30 @@ test('a private Main question its Project also shows recovers there; another Pro
             card = fx.decision.buildQuizCard(WS_MSG); await turn();
             card.querySelector('.chat-quiz-retry').click(); await turn();
             assert.equal(fx.calls.length, posts, also.join());
+        } finally { fx.restore(); }
+    }
+});
+
+// A private Presence question is Main's own: its row names the Project of its work only as a reference. A copy of a Project's
+// question and the Project's room still need the server's word that the question is shown there.
+test('a question answers for the place its card stands in, not for the Project its row refers to', async () => {
+    const row = { ...WS_MSG, project_id: 'p1', project_name: 'Storage',
+        presence_contact: { task_id: 't-1', binding_id: 'place', source_event_id: 'event' } };
+    const fetchDetail = async () => ({ task_id: 't-1', owner_quiz: { 'qz-1': WS_MSG },
+        question_rooms: { 'qz-1': { state: 'known', chat_id: 1, project_id: '' } } });
+    const native = fx => fx.decision.buildQuizCard(row);
+    for (const [place, options, proven, draw] of [
+        ['Main', { isMain: true }, true, native],
+        ["Main's copy", { isMain: true }, false, fx => fx.decision.buildQuestionPointer({ ...row, quiz_state: 'open', project_chat_id: 23 })],
+        ['the Project', { projectId: 'p1', chatId: 23 }, false, native],
+    ]) for (const again of [false, true]) {
+        const fx = baseFixture({ ...options, rawDetail: true, fetchDetail, fetchImpl: async () => { throw new Error('lost'); } });
+        try {
+            const card = draw(fx);
+            if (!again) fx.decision.look();  // the first press after a look away reads its question before it is sent
+            choose(card); await turn(); await turn();
+            if (again) { card.querySelector('.chat-quiz-retry').click(); await turn(); await turn(); }
+            assert.equal(fx.calls.length, Number(again) + Number(proven), `${place}, ${again ? 'Retry' : 'first press after a look'}`);
         } finally { fx.restore(); }
     }
 });
