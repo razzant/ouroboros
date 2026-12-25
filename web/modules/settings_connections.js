@@ -10,6 +10,8 @@
 import { apiClient } from './api_client.js';
 import { adoptConnectionLabels, connectionLabel } from './connection_labels.js';
 import { connectionTestChoices, connectionUsage } from './connection_usage.js';
+import { saidMetaParts } from './harness_presentation.js';
+import { fmt, tx } from './i18n.js';
 import { API_PROVIDER_ORDER, apiConnections, apiProviderLabel, compatibleEndpoint, connectionReferencesText, connectionRows, fixedKeyPreset } from './route_editor_primitives.js';
 import { QWENCLOUD, QWENCLOUD_NOTE, QWENCLOUD_TEST_NOTE, isQwenCloudRow, qwenCloudAddress, qwenCloudDraftProblem, qwenCloudTestHint, withQwenCloudChoice } from './qwencloud_preset.js';
 import { KIMI, KIMI_PLANS, kimiDraftProblem, kimiFormCard, kimiPlan, kimiRowPlan } from './kimi_code_preset.js';
@@ -58,21 +60,19 @@ export function connectionNameFor(label, taken = [], suffix = '') {
     }
 }
 
-/** A row's status word and meta line: what is true of this key now (docs/DESIGN.md §6). `legacyAddress`:
- * the built-in compatible row is served by the legacy OPENAI_BASE_URL pair, which only Settings edits. */
+/** A row's status word and meta line: what is true of this key now (docs/DESIGN.md §6). `legacyAddress`: the built-in compatible
+ * row is served by the legacy OPENAI_BASE_URL pair, which only Settings edits. An address and a provider's words are never translated. */
 export function connectionRowFacts({ draft = false, enabled = true, configured = false, source = '', usedBy = [], legacyAddress = '', fixed = false, refusalEpisode = null } = {}) {
     if (draft) return { tone: 'neutral', label: 'Not saved', meta: '' };
     const users = usedBy.join(', ');
     if (!enabled) return { tone: 'neutral', label: 'Disabled', meta: `${users ? `Named by ${users}` : 'Not used by any role'} · nothing is sent through it` };
     const use = users ? `used by ${users}` : 'not used by any role';
-    const legacy = legacyAddress ? `Legacy OpenAI Base URL ${legacyAddress} with the OpenAI API key${fixed ? '' : ' · change the address in Settings → Accounts and keys'}` : '';
+    const legacy = legacyAddress ? fmt(`Legacy OpenAI Base URL {address} with the OpenAI API key${fixed ? '' : ' · change the address in Settings → Accounts and keys'}`, { address: legacyAddress }) : '';
     if (!configured) return { tone: 'neutral', label: 'No key', meta: legacy ? `${legacy} · ${use}` : `${use[0].toUpperCase()}${use.slice(1)}` };
-    if (refusalEpisode && typeof refusalEpisode === 'object') {
-        const tag = Number.isInteger(refusalEpisode.status_code) ? ` · HTTP ${refusalEpisode.status_code}` : '';
-        const words = String(refusalEpisode.words || '').trim();
-        return { tone: 'warn', label: `Refusing${tag}`, meta: [words, source === 'environment' ? 'Provided by environment' : legacy || 'Enabled', use].filter(Boolean).join(' · ') };
-    }
-    return { tone: 'ok', label: 'Ready', meta: `${source === 'environment' ? 'Provided by environment' : legacy || 'Enabled'} · ${use}` };
+    const state = source === 'environment' ? 'Provided by environment' : legacy || 'Enabled', words = String(refusalEpisode?.words || '').trim();
+    const meta = words ? saidMetaParts([{ raw: words }, state, use]) : `${state} · ${use}`;
+    if (!refusalEpisode || typeof refusalEpisode !== 'object') return { tone: 'ok', label: 'Ready', meta };
+    return { tone: 'warn', label: `Refusing${Number.isInteger(refusalEpisode.status_code) ? ` · HTTP ${refusalEpisode.status_code}` : ''}`, meta };
 }
 
 /** The legacy address a document's built-in compatible connection reads, or '' while it has its own. */
@@ -613,10 +613,10 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
                     if (lacking && !(lacking.field === 'api_key' && parkedHopscotch(row, originals.get(row.dataset.uid)))) errors.push(lacking);
                     for (const field of card.fields.filter((item) => item.required)) {
                         const input = fieldInput(row, field);
-                        if (!input.value.trim()) errors.push({ input, message: `${title} · ${named || 'new key'}: enter the ${field.label}.` });
+                        if (!input.value.trim()) errors.push({ input, message: fmt(`${title} · ${named ? '{name}' : 'new key'}: enter the ${field.label}.`, { name: named }) });
                     }
                     if (named && seen.has(named.toLowerCase())) errors.push({ input: labelInput,
-                        message: `${title}: two keys are named ${named}. Give each its own name.` });
+                        message: fmt(`${title}: two keys are named {name}. Give each its own name.`, { name: named }) });
                     seen.add(named.toLowerCase());
                 }
             }
@@ -694,15 +694,15 @@ export function keyHeads(settings = {}, { tests = TESTS } = {}) {
         if (entry.builtin && !entry.configured && entry.enabled) { more.push(card); continue; }
         const fixed = checkerUses(deployment, entry.id);
         const revision = keyFacts(settings, entry.id)?.edit_revision;
+        const address = entry.source !== 'environment' && entry.builtin && entry.kind === 'openai-compatible' ? legacy : '';
         const lastTest = tests.get(entry.id);
         const test = lastTest?.revision === revision ? lastTest : null;
         const chip = keyHeadChip({ fixed, test, configured: entry.configured, refused: entry.refusal_episode || null });
         // Put the exact dispatched model first in the head's meta text so it travels with the verdict without widening its chip.
-        const tested = test?.model && chip?.text === test.text ? `Last Test model: ${test.model}` : '';
-        const from = entry.source === 'environment' ? 'From the environment'
-            : entry.builtin && entry.kind === 'openai-compatible' && legacy ? `Legacy address ${legacy}` : '';
+        const tested = test?.model && chip?.text === test.text ? fmt('Last Test model: {model}', { model: test.model }) : '';
         const stored = entry.builtin ? settings : rows.find((row) => row.kind === entry.kind && row.name === entry.name);
         const chosen = choiceWords(card, (field) => stored?.[entry.builtin ? field.settingKey : field.rowField]);
+        const from = entry.source === 'environment' ? 'From the environment' : address && fmt('Legacy address {address}', { address });
         keys.push({
             id: entry.id, kind: entry.kind, name: entry.builtin ? '' : entry.name, card, enabled: entry.enabled, fixed, revision,
             path: keyPath(entry.kind, entry.builtin ? '' : entry.name),
@@ -722,9 +722,9 @@ export function editorLine(outcome, saved = 'Saved', connections = []) {
     const line = outcomeLine({ keys: [], control: { kind: 'secret' } }, { ...outcome, old: undefined, withheld: outcome.withheld || 'structure' });
     if (!line) return {};
     const text = outcome.state === 'saved' ? line.text.replace(/^Saved/, saved) : line.text;
-    const words = { text: line.note ? `${text}. ${line.note}` : text, tone: line.tone, details: line.details };
-    const references = referencesLine(outcome, connections);
-    return references.text ? { ...words, text: `${words.text}. ${references.text}`, tone: 'warn' } : words;
+    const and = (said, message) => fmt('{line}. {message}', { line: { own: said }, message });
+    const words = { text: line.note ? and(text, line.note) : text, tone: line.tone, details: line.details }, references = referencesLine(outcome, connections);
+    return references.text ? { ...words, text: and(words.text, references.text), tone: 'warn' } : words;
 }
 
 /** A key saved, turned off or removed: the rows that still name a key which cannot send, as the save's answer lists
@@ -744,7 +744,7 @@ function writeKeyList(change, { ask, switchOnly = false } = {}) {
         const next = change(connectionRows(fresh[CONNECTIONS_KEY]), fresh, conditions);
         if (!next) return { state: 'changed_elsewhere', effect: 'now', withheld: '', message: '', code: '' };
         const token = fresh._meta?.tokens?.[CONNECTIONS_KEY];
-        if (!token) return { state: 'refused', effect: 'now', withheld: '', message: 'Read Settings again before writing this list.', code: 'settings_unread' };
+        if (!token) return { state: 'refused', effect: 'now', withheld: '', message: tx('Read Settings again before writing this list.'), code: 'settings_unread' };
         return commitSetting({ ...LIST_ROW, readBack: !switchOnly }, next,
             { confirmed: true, ifUnchanged: { ...conditions, [CONNECTIONS_KEY]: token }, ask });
     };
@@ -755,7 +755,7 @@ function writeKeyList(change, { ask, switchOnly = false } = {}) {
 
 /** Turn on only the binding the control displayed. Off still follows identity; a matching editor can get its own receipt. */
 export function setKeyEnabled({ kind, name = '' }, enabled, { ask, revision, editor = false } = {}) {
-    if (enabled && !revision) return { state: 'refused', message: KEY_UNREAD.text, code: 'settings_unread' };
+    if (enabled && !revision) return { state: 'refused', message: tx(KEY_UNREAD.text), code: 'settings_unread' };
     const stored = name || 'default';
     return writeKeyList((rows, fresh, conditions) => {
         const at = rows.findIndex((row) => row.kind === kind && row.name === stored);
@@ -858,7 +858,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     const binding = () => switchRevision || revisionIn(settings);
     function writeFlat(fields, values) {
         const revision = binding();
-        if (!revision) return { state: 'refused', message: KEY_UNREAD.text, code: 'settings_unread' };
+        if (!revision) return { state: 'refused', message: tx(KEY_UNREAD.text), code: 'settings_unread' };
         const tokens = Object.fromEntries(fields.flatMap(({ settingKey }) => readTokens()[settingKey] ? [[settingKey, readTokens()[settingKey]]] : []));
         return commitSetting(flatRow(fields), fields.length > 1 ? values : values[0],
             { confirmed: true, ifUnchanged: { ...tokens, connection_edit: revision }, ask: ctx.ask, coalesce: false });
@@ -1084,8 +1084,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         } catch (error) {
             verdict = error?.status === 409 && error.body?.code === 'settings_changed_elsewhere'
                 ? { text: `Not tested. ${KEY_REREAD}`, tone: 'warn', code: 'settings_changed_elsewhere' }
-                : { text: ['settings_unreadable', 'draft_connection_occupied'].includes(error?.body?.code)
-                    ? error.body.error : providerTestNetworkErrorStatus(error), tone: 'danger', code: '' };
+                : { ...(['settings_unreadable', 'draft_connection_occupied'].includes(error?.body?.code)
+                    ? { text: error.body.error, authored: true } : { text: providerTestNetworkErrorStatus(error) }), tone: 'danger', code: '' };
         }
         if (gone || testing !== request) return;
         testing = null;
@@ -1123,7 +1123,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         return said ? { input: fieldInput(fieldOf(said.field)), message: said.message } : null;
     }
 
-    /** What a save would refuse here, as `{ input, message }`; null when it may go. */
+    /** What a save would refuse here, as `{ input, message }` (`text`: the whole line, where it names a key); null when it may go. */
     function refusal() {
         const label = find('[data-connection-label]');
         if (key.fresh && !label.value.trim()) return { input: label, message: `${card().title}: name the new key.` };
@@ -1135,7 +1135,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         const named = label?.value.trim().toLowerCase();
         const twin = named && connectionRows(settings?.[CONNECTIONS_KEY]).some((row) => row.kind === kind && row.name !== key.name
             && String(row.label || row.name || '').trim().toLowerCase() === named);
-        return twin ? { input: label, message: `${card().title}: two keys are named ${label.value.trim()}. Give each its own name.` } : null;
+        return twin ? { input: label, text: fmt(`Not saved. ${card().title}: two keys are named {name}. Give each its own name.`, { name: label.value.trim() }) } : null;
     }
 
     function draftInputs() {
@@ -1224,7 +1224,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (refused) {
             refused.input?.setAttribute('aria-invalid', 'true');
             refused.input?.focus?.();
-            say({ text: `Not saved. ${refused.message}`, tone: 'danger' });
+            say({ text: refused.text || `Not saved. ${refused.message}`, tone: 'danger' });
             return;
         }
         const pressed = generation, sent = new Map(draftInputs().map((input) => [input, draftValue(input)]));
@@ -1263,12 +1263,12 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         }
         if (gone) return;
         if (landed(outcome) && key.fresh) {
-            const note = `Added ${cardOf(pressedKind).title} · ${label}.`;
+            const note = fmt('Added {provider} · {name}.', { provider: cardOf(pressedKind).title, name: label });
             retireAdd(sent);
             if (!dirty && shown()) {
                 pending = '';  // the section must see a clean page when navigation closes it
                 left(note, keyId(pressedKind, name), referencesLine(outcome, keys()).text || '');
-            } else say(dirty ? { text: `${note} The new draft is not saved.`, tone: 'warn' } : { text: note, tone: 'ok' });
+            } else say(dirty ? { text: fmt('{note} The new draft is not saved.', { note }), tone: 'warn' } : { text: note, tone: 'ok' });
             return;
         }
         if (outcome.state === 'changed_elsewhere' || (key.fresh && outcome.state === 'unknown') || (builtin && outcome.code === 'settings_unread')) {
@@ -1330,13 +1330,12 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         const line = outcome.state === 'saved' ? references : outcome.state === 'changed_elsewhere'
             ? { text: `The key was not switched. Its settings no longer matched the last read.${next ? '' : ' Its current state could not be read.'}`, tone: 'warn' } : editorLine(outcome, 'Saved', keys());
         if (conflicted) {
-            if (line.text && said?.text) say({ ...line, text: `${said.text} ${line.text}` });
+            if (line.text && said?.text) say({ ...line, text: fmt('{said} {line}', { said: { own: said.text }, line: { own: line.text } }) });
         } else if (line.text || !dirty) say(line);
     }
 
     async function remove() {
-        const title = keyTitle(path);
-        const comparison = asRead, revision = binding(), pressed = generation;
+        const title = key.name ? keyTitle(path) : tx(keyTitle(path)), comparison = asRead, revision = binding(), pressed = generation;
         const ask = (words) => (ctx.ask || openConfirmDialog)({ ...words, signal: lifetime.signal });
         if (!(await CONFIRMS.removeEntry({ name: title }, null, null, ask)) || !shown() || generation !== pressed) return;
         let outcome;
@@ -1377,7 +1376,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
             resetSecretReveals(container);
             if (shown()) {
                 pending = '';
-                left(`Removed ${title}.`, '', referencesLine(outcome, keys()).text || '');
+                left(fmt('Removed {name}.', { name: title }), '', referencesLine(outcome, keys()).text || '');
             } else container.textContent = 'This key is no longer saved.';
             return;
         }

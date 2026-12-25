@@ -349,6 +349,22 @@ def test_a_first_send_its_server_refuses_goes_out_again_with_the_count(routes, m
     assert not by_count(planned) and by_count(sent) == [250]
 
 
+def test_a_refusals_own_number_reaches_the_count_where_the_estimate_still_fits(tmp_path):
+    """The smallest window whose estimate holds the refused request with every address: only the server's number asks more."""
+    rooms = install(tmp_path)
+    said(tmp_path, [rooms["alpha"], rooms["beta"]], 450)
+    captured, windows = _view(tmp_path, MAIN_TASK)[0], range(84_000, 92_000)
+
+    def counted(window, refused):
+        plan = start(tmp_path, "1", window, captured=captured)[1]
+        rows = plan.messages_for("nano")
+        moved = plan.reproject_for_route(window_tokens=plan.window_tokens, known_window=True, admitted=True, ratio=1.0, start_mode="nano",
+            output_reserve=plan.output_reserve_tokens, tool_schemas=scale.tools(), current_messages=rows, refused_tokens=refused, last_forms=True)
+        return by_count(_flat(moved.reproject_transcript(rows, moved.initial_mode)))
+    least = windows[bisect.bisect_left(windows, True, key=lambda window: not counted(window, 0))]
+    assert counted(least, 3_000) == [450]
+
+
 def test_a_work_captured_again_after_a_restart_goes_on_with_the_count(routes, monkeypatch, tmp_path):  # noqa: F811
     """No estimate refuses its capture (``held_note_resume``), so it stands over the window until the request is refused."""
     planned, [sent] = turn(routes, monkeypatch, tmp_path, 450, _uniform([], 1.0), held_note_resume={"entries": []})

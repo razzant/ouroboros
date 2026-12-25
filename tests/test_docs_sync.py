@@ -128,9 +128,9 @@ def test_architecture_subject_map_row_resolves_its_owner_section():
     from ouroboros.reference_books import load_reference_book, read_book_section
 
     arch = _read("docs/ARCHITECTURE.md")
-    rows = [line for line in arch.splitlines() if line.strip().startswith("review_subject.py ")]
+    rows = [line for line in arch.splitlines() if line.startswith("ouroboros/tools/review_subject.py — ")]
     assert len(rows) == 1, rows
-    assert "§6 Subject operation" in rows[0]
+    assert '§6.4 "Subject operation"' in rows[0]
     section = read_book_section(load_reference_book(REPO, "architecture"), "Subject operation")
     assert section.sources[0].path == "docs/architecture/06-4-self-change-and-review.md"  # chapter 6's split
 

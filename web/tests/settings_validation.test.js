@@ -143,7 +143,7 @@ test('a DeepSeek key is chosen from the keys of Accounts and spelled only by the
     const label = () => ({ hidden: false });
     const page = (saved, source = 'deepseek') => ({ source: { value: source }, field: { value: saved, labels: [label()] },
         select: { innerHTML: '', value: '', labels: [label()] } });
-    const shown = (select) => [...select.innerHTML.matchAll(/<option value="([^"]*)"( selected)?( disabled)?>([^<]*)</g)]
+    const shown = (select) => [...select.innerHTML.matchAll(/<option(?: data-i18n-authored)? value="([^"]*)"( selected)?( disabled)?>([^<]*)</g)]
         .map(([, value, selected, disabled, text]) => `${text}${selected ? ' *' : ''}${disabled ? ' -' : ''}`);
     for (const [saved, expected] of [
         ['', ['DeepSeek *', 'DeepSeek · Work', 'Add a key in Accounts for more -']],

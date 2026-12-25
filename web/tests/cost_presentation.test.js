@@ -14,6 +14,7 @@ import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
 import { setup } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import {
     accountedUpperBound,
     accountedUpperBoundWithChildren,
@@ -1114,4 +1115,43 @@ test('a Costs breakdown row keeps its nodes and place when a neighbour passes it
     await settle();
     assert.deepEqual(shown(), ['Neighbor $1.00', 'Reader $1.00'], 'the neighbour whose raw cost rose is put first');
     assert.deepEqual(touched(), [], 'the row whose bucket did not change is neither taken out nor written');
+});
+
+test('Costs never asks the translator for a model, a provider, a route or its author\'s words; the labels beside them are', async (t) => {
+    const { mount, routes, window, document } = setup(t);
+    const page = overlayPage(t, { doc: document });
+    const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const row = { cost: 1, calls: 2 };
+    routes.set('/api/cost-breakdown', response({ total_calls: 4, by_model: { 'quill/private-1': row, Settings: row }, by_api_key: { 'quill-host': row },
+        by_model_category: { main: row }, by_task_category: { subagent: row },
+        route_preferences: [{ route: 'openrouter::quill/private-1', by: 'owner_words', why: 'Quill asked for it', updated_at: '2026-12-05T21:00:00Z',
+            options: { only: ['quill-host'] }, observed_refusal: { status: 404, words: 'Settings of Quill refuse it' } }],
+        accounting: { available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0, confirmed_usd: 2, estimated_usd: 0,
+            reserved_usd: 0, unresolved_upper_bound_usd: 0, settled_usd: 2, limit_usd: 100 } }));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 100 }));
+    routes.set('/api/consciousness', response({ enabled: true, status: 'sleeping', spent_24h_usd: 1, daily_usd: 20, allowance_status: 'available',
+        model_route: { value: 'quill/private-1', layer: 'consciousness', local: false } }));
+    routes.set('/api/claudexor/status?view=quota', response({ profiles: [{ harness: 'codex', profile_id: 'work', enabled: true }], quota: [], reads: {} }));
+    initCosts({ mount, state: { activePage: 'dashboard' }, openDashboardTab: async () => {} });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    page.read(mount);
+    const model = mount.querySelector('#cost-by-model').querySelector('tbody').children[1].children[0];
+    assert.deepEqual([model.textContent, model.getAttribute('title')], ['Settings', 'Settings'], 'a model may be called Settings');
+    assert.equal(mount.querySelector('.costs-pref-refusal').textContent, 'Yielding · HTTP 404 · Settings of Quill refuse it');
+    assert.match(mount.querySelector('#costs-allowance-state').textContent, /Model: quill\/private-1\./);
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|settings of/i.test(key)), []);
+    for (const label of ['By model', 'Main', 'Subagents', 'From your instruction', 'Yielding', 'HTTP {n}', 'Clear', 'Model: {model}.']) assert.ok(asked.includes(label), label);
+    // A clear the server refuses keeps its words too; the page's own sentence about it is asked for.
+    const clear = mount.querySelector('[data-clear-route]'), error = mount.querySelector('.costs-pref-error');
+    for (const [body, words, keyed] of [[{ error: 'Quill pins this route' }, 'Quill pins this route', false],
+        [{}, 'Could not clear preference (HTTP 409).', true]]) {
+        routes.set(`/api/route-preferences?route=${encodeURIComponent('openrouter::quill/private-1')}`, response(body, 409));
+        await mount.querySelector('#costs-route-prefs').fire('click', { target: clear });
+        page.read(mount);
+        assert.equal(error.textContent, words);
+        assert.equal(page.asked().includes(words.replace('409', '{n}')), keyed, words);
+    }
 });

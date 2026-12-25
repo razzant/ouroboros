@@ -192,7 +192,7 @@ def test_a_plain_read_of_a_staged_answer_past_its_share_keeps_it_and_stays_unrea
     import math
 
     from ouroboros import loop
-    from ouroboros.tools.core_file_tools import _render_line_slice, _root_display_path
+    from ouroboros.tools.core_file_tools import _render_line_slice
 
     def measure(plan, messages, schemas, mode, effort, round_id, usage=None):
         chars = sum(len(str(row.get("content") or "")) for row in messages if row.get("role") == "tool")
@@ -208,7 +208,7 @@ def test_a_plain_read_of_a_staged_answer_past_its_share_keeps_it_and_stays_unrea
 
     def over_share(root, path, extra, share=15_000):
         # Just beyond a share (half of 30k in the joint case), above the old 1,383-char envelope.
-        header = len(_render_line_slice(_root_display_path(root, path), "a\n")) - 2
+        header = len(_render_line_slice(f"{root}:{path}", "a\n")) - 2
         return b"a" * (share + 1_383 + extra - header - 1) + b"\n"
 
     f = main_loop

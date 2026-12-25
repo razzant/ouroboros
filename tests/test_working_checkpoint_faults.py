@@ -111,6 +111,7 @@ def test_a_reused_loop_context_cannot_acknowledge_an_unsaved_previous_turn(tmp_p
 
 @pytest.mark.parametrize("receipt", ["owed", "delivered_without_source", "corrupt"])
 def test_final_delivery_ownership_prevents_recovery_without_losing_checkpoint(tmp_path, receipt):
+    from ouroboros.utils import JsonDamaged
     from supervisor import terminal_delivery as td
 
     write_task_result(tmp_path, "pause-task", "running")
@@ -131,7 +132,11 @@ def test_final_delivery_ownership_prevents_recovery_without_losing_checkpoint(tm
     else:
         assert td.register_delivery(tmp_path, did, emitted=event if receipt == "delivered" else None)
 
-    assert wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="app_stop") == {}
+    if receipt == "corrupt":  # whether an answer is owed is unknown then, never "nothing to continue"
+        with pytest.raises(JsonDamaged):
+            wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="app_stop")
+    else:
+        assert wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="app_stop") == {}
     assert path.read_bytes() == exact, "refused recovery keeps its source intact"
 
 

@@ -821,12 +821,12 @@ export function manualConfirmCopy(list, picked, notYet = false) {
         body: `${goes.filter(Boolean).join(' ')} ${fmt(said.kept)}`,
         details: {
             summary: fmt(said.show),
-            rows: facts.rows.map((item) => ({ label: item.name, value: retainedOf(item)
+            rows: facts.rows.map((item) => ({ label: item.name, authored: true, value: retainedOf(item)
                 ? `${sizeWords(item, notYet)} · ${fmt('marked to keep: {words}', { words: item.manual.loss })}` : `${sizeWords(item, notYet)} · ${item.manual.not_proven_saved_count > 0
                     ? fmt('{files} not verified saved', { files: lossWords(lossParts(item.manual)) }) : fmt('no file unsaved')}` })),
         },
         confirmLabel: discardLabel(facts),
-        danger: true,
+        danger: true, composed: true,
     };
 }
 
@@ -974,9 +974,9 @@ export function confirmCopy(free, checked, pooled = []) {
         details: {
             summary: fmt('Show details'),
             rows: [...groups.map((group) => ({ label: fmt(words(group).label), value: `${sizeWords(group, uncounted(free))} · ${unitOf(group, group.count)}` })),
-                ...also.map((item) => ({ label: item.name, value: `${fmt('Temporary environment of the ordinary list')} · ${item.path}` }))],
+                ...also.map((item) => ({ label: item.name, authored: true, value: `${fmt('Temporary environment of the ordinary list')} · ${item.path}` }))],
         },
         confirmLabel: goLabel(free, checked),
-        danger: true,
+        danger: true, composed: true,
     };
 }

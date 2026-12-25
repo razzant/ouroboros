@@ -411,6 +411,15 @@ def _patch(*files):
 
 
 _POST = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "message", "target": "channel"}}
+_SAVE_OR_SEND = {**_POST, "tool": {"name": "post", "effect": "write", "target": "channel",
+                                   "sends": {"when": {"context": "send"}, "target": "channel"}}}
+_ROUTED = {**_POST, "tool": {**_POST["tool"], "target": "route.to"}}
+_BESIDE = {**_POST, "plugin_api": "2.5", "tool": {**_POST["tool"], "conversation": "channel", "touches": [
+    {"conversation": "body.to", "thread": "body.thread", "effect": "message"}]}}
+_PUSH = {**_POST, "tool": {**_POST["tool"], "target": "token"}}
+_ODD_NAME = {**_SAVE_OR_SEND, "tool": {**_SAVE_OR_SEND["tool"], "target": "effect", "sends": {"when": {"context": "send"}, "target": "effect"}}}
+_CUT_INSIDE = {"mentions": [*range(50), {"_truncated": "... 1 more items"}]}
+_TO_MANY = [*(f"C{number}" for number in range(50)), {"_truncated": "... 1 more items"}]
 _LOOK = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "read"}}
 _WROTE_A = {"changed_paths": ["a.py"], "resolved_root": "/work"}
 _ABC = [{"path": "a.py"}, {"path": "b.py"}, {"path": "c.py"}]
@@ -466,6 +475,24 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                  [_call("ext_7_r_slack_post", declared=_POST, channel="C2", text="x")], "loud", id="skill-another-channel"),
     pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", text="x"),
                  [_call("ext_7_r_slack_post", declared=_POST, channel="C1", text="y")], "recovered", id="skill-same-channel"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel=_TO_MANY),
+                 [_call("ext_7_r_slack_post", declared=_POST, channel=_TO_MANY)], "details", id="skill-recipients-the-log-cut"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_ROUTED, route={"to": _TO_MANY}, text="x"),
+                 [_call("ext_7_r_slack_post", declared=_ROUTED, route={"to": _TO_MANY}, text="x")], "details", id="skill-nested-recipients-the-log-cut"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1"),
+                 [_call("ext_7_r_slack_post", declared=_SAVE_OR_SEND, channel="C1")], "loud", id="skill-declared-anew-in-between"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_BESIDE, channel="C1", body={"to": "a", "text": "x"}),
+                 [_call("ext_7_r_slack_post", declared=_BESIDE, channel="C1", body={"to": "b", "text": "x"})], "loud", id="skill-somebody-else-beside"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_BESIDE, channel="C1", body={"to": "a", "text": "x"}),
+                 [_call("ext_7_r_slack_post", declared=_BESIDE, channel="C1", body={"to": "a", "text": "y"})], "recovered", id="skill-the-same-beside"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_PUSH, token="*** REDACTED ***", text="x"),
+                 [_call("ext_7_r_slack_post", declared=_PUSH, token="*** REDACTED ***", text="x")], "details", id="skill-recipient-the-log-masked"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", options=_CUT_INSIDE),
+                 [_call("ext_7_r_slack_post", declared=_POST, channel="C1", options=_CUT_INSIDE)], "details", id="skill-a-list-cut-inside"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_ODD_NAME, effect="C1", context="send"),
+                 [_call("ext_7_r_slack_post", declared=_ODD_NAME, effect="C1", context="save")], "loud", id="skill-target-called-effect"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_SAVE_OR_SEND, channel="C1", context="send"),
+                 [_call("ext_7_r_slack_post", declared=_SAVE_OR_SEND, channel="C1", context="save")], "loud", id="skill-saved-is-not-sent"),
     pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", outputs=["r.pdf"]),
                  [_call("write_file", path="r.pdf")], "loud", id="skill-whose-own-argument-is-called-outputs"),
     pytest.param(_call("send_file", "error", file_path="a.pdf"), [_call("send_file", file_path="b.pdf")], "loud", id="another-file-sent"),
