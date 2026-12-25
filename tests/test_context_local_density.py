@@ -755,15 +755,17 @@ def test_an_estimate_refusing_the_minimum_nano_view_by_a_little_leaves_it_to_one
     assert "[Exact task input source]" not in _flat(plan.messages_for("nano"))
 
 
-@pytest.mark.parametrize("role,switch,start", [("subagent:reader", {}, "whole"),
+@pytest.mark.parametrize("role,switch,start", [("light", {}, "whole"),
+                                               ("subagent:reader", {"enable_thinking": True}, "pointer"),
                                                ("main", {"enable_thinking": True}, "pointer")])
 def test_a_local_start_is_counted_with_the_template_switch_of_the_work_it_sends(
         routes, monkeypatch, tmp_path, role, switch, start):
     """Astra r30: since the merge of #4711 both planning counts rendered Main's switch (``enable_thinking``) for every
-    start, while a configured local API subagent's send at effort medium hands its template ``{}`` (``llm_local``). On
-    her test template, whose reasoning line adds 2 048 tokens, the planner counted 73 009 where the send's own arguments
-    give 70 963, and the work the development branch sends whole went out as its pointer (on the stock Gemma 4
-    template: 71 807 admitted where the sender's arguments give 71 809). Both counts take the role of the work sent."""
+    start, while a send without the switch hands its template ``{}`` (``llm_local``: a helper's then, a service call's
+    now, ``work_of_the_mind``). On her test template, whose reasoning line adds 2 048 tokens, the planner counted 73 009
+    where the send's own arguments give 70 963, and the work the development branch sends whole went out as its pointer
+    (on the stock Gemma 4 template: 71 807 admitted where the sender's arguments give 71 809). Both counts take the
+    role of the work sent."""
     from ouroboros.local_model_server import template_arguments
 
     _local, _remote, _foreign = routes
@@ -789,9 +791,10 @@ def test_a_local_start_is_counted_with_the_template_switch_of_the_work_it_sends(
 @pytest.mark.parametrize("restored", [False, True], ids=["fresh", "restored"])
 def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restored_one_not_at_all(
         routes, monkeypatch, tmp_path, restored):
-    """Astra r31: a Consciousness focus on a local ``fallback:0`` row. The queue record holds its facts under
+    """Astra r31: a focus on a local ``fallback:0`` row whose work sends no reasoning switch (Consciousness then, a
+    service role now: ``llm_local.work_of_the_mind``). The queue record holds its facts under
     ``metadata``, and the send resolves the fallback row's work role from that same object (``ToolContext.task_metadata``
-    through ``send_processing_options``): ``consciousness``, no reasoning switch. r31 resolved the plan's role from the
+    through ``send_processing_options``). r31 resolved the plan's role from the
     record's absent ``task_metadata`` (``main``): the count rendered Main's switch, 71 807 admitted where the send gives
     71 809 on the stock Gemma 4 template, and a later focus got the pointer where the target sends the whole task. Her
     focus was a restored one, whose route question carries the work's metadata (``owner_wait._continuation_fit_route``):
@@ -805,7 +808,7 @@ def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restore
 
     local, _remote, _foreign = routes
     env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
-    task = {**task, "metadata": {**(task.get("metadata") or {}), "model_role": "consciousness"}}  # an ordinary record
+    task = {**task, "metadata": {**(task.get("metadata") or {}), "model_role": "light"}}  # an ordinary record
     counted, density = [], (usable + 100) / view
     under, asked = _dense_first(counted, density, density * 0.98), []
 
@@ -827,7 +830,7 @@ def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restore
     work = send_processing_options(sent_metadata, MODEL, True, "fallback:0")["work_role"]
     payload = {}
     carry_template_effort(payload, "medium", keeps_reasoning=work_of_the_mind(work))
-    assert work == "consciousness"
+    assert work == "light"
     assert asked == ([] if restored else [template_arguments(payload)] * 2)  # the cold sample and the view, or none
     assert (plan.cold_sample is None) == restored
     assert plan.projection("nano").user_content_json is None  # the whole task, as the development branch sends it

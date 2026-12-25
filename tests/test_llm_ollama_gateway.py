@@ -276,6 +276,36 @@ def test_ollama_in_the_persons_tailnet_is_recognised_and_an_unnamed_server_there
     assert [post["truncate"] for post in ollama.posts] == [False] and facts()["checked"]["type"] == "ollama"
 
 
+class KoboldHTTP(LlamaCppHTTP):
+    """KoboldCpp 1.127: Ollama's own paths answered beside its ``/props`` (its public ``koboldcpp.py``, 25.12.2026)."""
+
+    def __call__(self, request):
+        listed = {"name": "mock-model", "model": "mock-model:latest", "digest": "b5dc5e784f2a"}
+        answers = {"/api/version": {"version": "0.7.0"}, "/api/ps": {"models": [listed]},
+                   "/api/show": {"license": "Ollama Emulation. Running on KoboldCpp", "modelfile": "KoboldCpp",
+                                 "capabilities": ["completion"], "details": {}, "model_info": {}}}
+        if request.url.path in answers:
+            self.paths.append((request.method, request.url.path))
+            return httpx.Response(200, json=answers[request.url.path])
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize("address", [GATEWAY, "http://gpu-box.tail1234.ts.net:5001/v1"])
+def test_a_program_that_speaks_ollamas_protocol_and_names_itself_is_no_old_ollama(install_http, world, address):
+    """KoboldCpp answers Ollama's version path with 0.7.0: it was refused as an Ollama to be updated, with no way out.
+    It names itself by its own document, so its talk goes by ``/v1``, also where Ollama stood before."""
+    world.settings["OPENAI_COMPATIBLE_BASE_URL"] = address
+    kobold = install_http(KoboldHTTP())
+    message, usage = world()
+    assert message["content"] == "from llama.cpp" and "route_caution" not in usage and "route_notice" not in usage
+    assert ("POST", "/api/chat") not in kobold.paths
+    ollama = install_http(OllamaHTTP())
+    assert world()[0]["content"] == "391" and len(ollama.posts) == 1
+    install_http(KoboldHTTP())
+    message, usage = world()
+    assert message["content"] == "from llama.cpp" and "no longer answers as Ollama" in usage["route_notice"]
+
+
 def test_a_tailnet_server_keeps_its_redirect_and_a_seen_ollama_keeps_its_hold(install_http, world):
     """What worked there goes on: a server that sends plain http on to its own certificate is followed (at a home
     address a redirect is an error). What protected goes on too: where another connection read Ollama, a server that

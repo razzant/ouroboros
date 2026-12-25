@@ -326,6 +326,13 @@ def _other_program(target):
     return ""
 
 
+def _changed(target, program):
+    """Another program names itself where this connection read Ollama: that read admits its ``/v1`` send."""
+    _note_check(target, program)
+    _set_verdict(target, ("", ""))
+    return OllamaProgramChanged(_retire(target))
+
+
 def _current_version(target):
     _, doc = yield from _metadata(target, "/api/version")
     version = _version_number(doc)
@@ -333,6 +340,11 @@ def _current_version(target):
         # A semver alone is not a program identity. /show also identifies an
         # older installation whose /ps endpoint is missing or unavailable.
         recognized, _ = yield from _show(target)
+        if recognized and (program := (yield from _other_program(target))):
+            # It speaks Ollama's protocol too and names itself by its own document (KoboldCpp says version 0.7.0).
+            if target.get("ollama_record"):
+                raise _changed(target, program)
+            return ""
         if recognized:
             guard.note_ollama(target, version, "/api/version+/api/show")
             _note_check(target, "ollama", version=version)
@@ -348,9 +360,7 @@ def _current_version(target):
             if ps is None:
                 # Silence is no replacement: only another program's own answer retires the native route.
                 if program := (yield from _other_program(target)):
-                    _note_check(target, program)
-                    _set_verdict(target, ("", ""))  # the replacement's own read admits its /v1 send
-                    raise OllamaProgramChanged(_retire(target))
+                    raise _changed(target, program)
                 _note_check(target, "")
                 raise guard.held(_address(target))  # this connection read Ollama here
         raise OllamaRouteUnsettledError("Could not confirm the current Ollama version; request not sent")
