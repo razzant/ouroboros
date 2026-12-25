@@ -140,8 +140,9 @@ def deliver_cascade_summary(
                 or root_result
             )
         pressed_by = {intent.get("source"), (intent.get("followup_stop") or intent).get("source")}
-        if root_result.get("delegation_role") == "subagent" and pressed_by == {"agent_tool"}:
-            return True  # a helper its parent stopped: the parent hears of the end itself, my human's chat of none
+        if pressed_by <= {"agent_tool", "cascade_descendant"} and (
+                root_result.get("delegation_role") == "subagent" or not root_result.get("started_at")):
+            return True  # I stopped a helper, whose parent hears of its end, or a task that never began: no news for the chat
         root_status = str(root_result.get("status") or "")
         # The same attempt owns both its words and whether they can be previewed.
         completed_result = root_result if root_status == "completed" else None

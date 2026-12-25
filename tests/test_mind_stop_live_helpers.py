@@ -102,6 +102,25 @@ def test_stopping_a_running_helper_stops_the_helpers_it_started(qenv, monkeypatc
     assert said == ([] if who == "its_parent" else ["helper-b"])
 
 
+@pytest.mark.parametrize("ran", [False, True])
+def test_a_queued_work_i_stop_is_news_for_the_chat_only_if_it_had_begun(qenv, monkeypatch, ran):
+    from supervisor import terminal_delivery
+
+    said = []
+    monkeypatch.setattr(terminal_delivery, "deliver_unreviewed_salvage", lambda _root, _task, tid, **_k: said.append(tid))
+    monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *_a, **_k: None)
+    _emitted(monkeypatch)
+    write_task_result(qenv.drive, "work-q", "scheduled", chat_id=5, root_task_id="work-q", delegation_role="root",
+                      **({"started_at": "2026-12-25T06:00:00+00:00"} if ran else {}))
+    qenv.q.PENDING[:] = [{"id": "work-q", "chat_id": 5, "root_task_id": "work-q", "_attempt": 1,
+                          "admitted_dispatch": "possible" if ran else "none"}]
+    _snapshot(qenv.drive, pending=[{"id": "work-q", "task": qenv.q.PENDING[0]}])
+    _cancel_task(_caller(qenv.drive), "work-q", reason="not needed")
+    assert qenv.q.drive_cancel_intent_scope("work-q") == qenv.tl.CANCEL_CANCELLED
+    assert load_task_result(qenv.drive, "work-q")["status"] == STATUS_CANCELLED and qenv.q.PENDING == []
+    assert said == (["work-q"] if ran else [])
+
+
 @pytest.mark.parametrize("driver", ["control_event", "intent_sweep"])
 def test_a_settled_roots_live_helper_is_stopped_by_the_supervisors_custody(qenv, monkeypatch, driver):
     _settled_root_with_a_live_helper(qenv.drive)
@@ -163,6 +182,10 @@ def test_the_snapshot_twin_reads_only_the_roots_other_members_and_fails_open(tmp
     assert live(tmp_path, ROOT) is True
     _snapshot(tmp_path, pending=[_row(HELPER, ROOT)])
     assert live(tmp_path, ROOT) is True
+    grandchild = {"id": "helper-c", "task": {"id": "helper-c", "root_task_id": ROOT, "parent_task_id": HELPER}}
+    _snapshot(tmp_path, running=[grandchild])
+    assert live(tmp_path, HELPER) is True, "an ended helper's own helper names it as its parent, never as its root"
+    assert live(tmp_path, "helper-c") is False
     _snapshot(tmp_path, stale=True)
     assert live(tmp_path, ROOT) is True, "a stale snapshot proves nothing"
 

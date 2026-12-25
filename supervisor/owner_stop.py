@@ -291,6 +291,15 @@ def _task_hard_bound_reached(q: Any, task_id: str, *, now: float) -> bool:
         return True
 
 
+def kick_graceful_stop(task_id: str) -> None:
+    """``begin_graceful_stop`` on a thread of its own: no door waits for it. One that cannot start leaves the durable
+    intent to the watchdog."""
+    try:
+        threading.Thread(target=begin_graceful_stop, args=(task_id,), name=f"owner-stop-{task_id[:8]}", daemon=True).start()
+    except Exception:
+        log.debug("owner-stop thread failed for %s", task_id, exc_info=True)
+
+
 def begin_graceful_stop(task_id: str) -> None:
     """Ingress kick-off: run one orchestration pass off the HTTP thread.
 

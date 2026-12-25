@@ -186,12 +186,15 @@ def autonomous_work_enabled(task: dict, drive_root) -> bool:
 def stop_pooled_wake(task_id: str) -> None:
     from ouroboros.cancel_intents import request_cancel, STOP_POLICY_FINALIZE
     from supervisor import queue as q
+    from supervisor.owner_stop import kick_graceful_stop
 
-    # The ordinary cancellation sweep owns the actual stop, including a row
-    # still queued and the transition from inline park to a pooled attempt.
-    request_cancel(q.DRIVE_ROOT, task_id, reason="background_consciousness_stopped",
-                   source="owner", requested_by="owner", scope="cascade",
-                   requested_stop_policy=STOP_POLICY_FINALIZE)
+    # The ordinary cancellation sweep owns the actual stop, including the
+    # transition from inline park to a pooled attempt; a queued wake ends now.
+    intent = request_cancel(q.DRIVE_ROOT, task_id, reason="background_consciousness_stopped",
+                            source="owner", requested_by="owner", scope="cascade",
+                            requested_stop_policy=STOP_POLICY_FINALIZE)
+    if not intent.get("already_settled"):
+        kick_graceful_stop(str(intent.get("task_id") or task_id))
 
 
 def pooled_terminal_ok(result: dict):

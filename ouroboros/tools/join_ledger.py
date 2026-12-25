@@ -803,8 +803,7 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
     # live RUNNING row means a worker still spending — the mint must not
     # no-op as ``already_settled`` over it. Worker-side, the queue snapshot is
     # the ownership projection (the live maps belong to the supervisor).
-    live_ownership = False
-    live_helpers = False
+    live_ownership, live_helpers, retry_hint = False, False, tid
     try:
         from ouroboros.cancel_intents import _validated_single_cancel_target, settled_status
         from ouroboros.task_status import task_has_live_queue_ownership, task_subtree_has_live_queue_rows
@@ -839,7 +838,9 @@ def _cancel_task(ctx: ToolContext, task_id: str, reason: str = "", stop_action_i
             reason=reason_text,
             source="agent_tool",
             requested_by=str(getattr(ctx, "task_id", "") or "") if own else "",
-            scope=SCOPE_CASCADE,  # the helpers and runs below it too, as the owner's Stop: nobody else would read them
+            # The helpers and runs below it too, as the owner's Stop: nobody else would read them. A retry under an id
+            # of its own, which only older releases made, keeps its single Stop on the attempt that runs.
+            scope=SCOPE_CASCADE if retry_hint == tid else "",
             allow_settled_target=live_ownership,
             observation=observation,
             stop_action_id=stop_action_id,

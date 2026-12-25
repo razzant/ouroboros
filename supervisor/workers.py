@@ -1061,8 +1061,7 @@ def _attach_retry_event_state(task: Dict[str, Any], event_published: Optional[bo
 
 def _make_terminalization_retry_task(
     task: Dict[str, Any], task_id: str, *, reason: str, status: str, trigger: str,
-    reconcile_delegate_custody: bool = True, claim: Optional[Dict[str, Any]] = None,
-    event_published: Optional[bool] = None, stop_source: str = "",
+    reconcile_delegate_custody: bool = True, stop_source: str = "",
 ) -> Dict[str, Any]:
     """Copy a killed task into durable, non-dispatchable terminalization custody."""
     retry = dict(task) if isinstance(task, dict) else {}
@@ -1084,22 +1083,19 @@ def _make_terminalization_retry_task(
         "trigger": str(trigger or "terminalization_retry").strip() or "terminalization_retry",
         "reconcile_delegate_custody": bool(reconcile_delegate_custody),
     }
-    if event_published:
-        retry_spec["event_published"] = True
     if stop_source:
         retry_spec["stop_source"] = str(stop_source)
     retry[_TERMINALIZATION_RETRY_FIELD] = retry_spec
-    return _attach_retry_event_state(_attach_retry_claim(retry, claim), event_published)
+    return retry
 
 
 def _retain_terminalization_retry_task(
     task: Dict[str, Any], task_id: str, *, reason: str, status: str, trigger: str,
-    reconcile_delegate_custody: bool = True, claim: Optional[Dict[str, Any]] = None,
-    event_published: Optional[bool] = None, stop_source: str = "",
+    reconcile_delegate_custody: bool = True, stop_source: str = "",
 ) -> Dict[str, Any]:
     """Return retry custody without replacing an existing stronger marker."""
     if isinstance(task, dict) and isinstance(task.get(_TERMINALIZATION_RETRY_FIELD), dict):
-        return _attach_retry_event_state(_attach_retry_claim(task, claim), event_published)
+        return dict(task)
     return _make_terminalization_retry_task(
         task,
         task_id,
@@ -1107,8 +1103,6 @@ def _retain_terminalization_retry_task(
         status=status,
         trigger=trigger,
         reconcile_delegate_custody=reconcile_delegate_custody,
-        claim=claim,
-        event_published=event_published,
         stop_source=stop_source,
     )
 
@@ -1882,10 +1876,7 @@ def _drop_cancelled_pending() -> bool:
             isinstance(t, dict)
             and isinstance(t.get(_CANCEL_INTENT_AUTHORITY_HOLD_FIELD), dict)
         )
-        marker = _terminalization_retry_spec(t)
-        marker_trigger = str((t.get(_TERMINALIZATION_RETRY_FIELD) or {}).get("trigger") or "") if isinstance(t, dict) else ""
-        # Existing shutdown custody owns its outcome.
-        if marker is not None and not marker_trigger.startswith("pending_cancel"):
+        if _terminalization_retry_spec(t) is not None:  # the retry behind this pass owns what is left of its ending
             survivors.append(t)
             continue
         answer = stored_status.get(tid) if tid else None
@@ -1906,7 +1897,7 @@ def _drop_cancelled_pending() -> bool:
                 )
                 survivors.extend(pending_rows[index:])
                 break
-            if marker is not None or not tid or t.get(ADMISSION_RECEIPT_HOLD) or conserve_unreadable_pending(t):
+            if not tid or t.get(ADMISSION_RECEIPT_HOLD) or conserve_unreadable_pending(t):
                 # Saved pauses and accepted Project work keep their same row;
                 # each continuation's existing hold remains its authority. An
                 # admission held for its receipt stays unknown, never failed here.
@@ -1934,9 +1925,6 @@ def _drop_cancelled_pending() -> bool:
             # falls through into the ordinary cancellation-custody path below.
             t = dict(t)
             t.pop(_CANCEL_INTENT_AUTHORITY_HOLD_FIELD, None)
-        if marker is not None:  # the retry behind this pass owns what is left of its ending, its claim included
-            survivors.append(t)
-            continue
         if tid in current_intents or tid and status == STATUS_CANCEL_REQUESTED:
             survivors.append(t)
             STOP_OWED.add(tid)
