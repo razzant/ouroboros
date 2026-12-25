@@ -709,7 +709,7 @@ def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
                               for _kind, head, start, count in named)]
 
 
-def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
+def opening_owner_turn(env: Any, view: Any, task: Dict[str, Any]) -> bool:
     """Require a first physical row and no earlier history in its captured logical room, not the Main fallback."""
     from ouroboros import dialogue_store
     from ouroboros.owner_relay import owner_row_source
@@ -718,7 +718,6 @@ def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
     origin = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
     if not owner_message_ref_is_valid(origin) or origin["chat_id"] != task.get("chat_id") or origin["chat_id"] <= 0:
         return False
-    view = core.memory_view
     room = view.room or {}
     facts = room.get("facts", {})
     if not view.active or view.frontier.get("status") != "exact" or (room.get("room_id") == str(origin["chat_id"]) and (

@@ -242,7 +242,8 @@ def wire(monkeypatch, request):
     return attach
 
 
-@pytest.mark.parametrize("paid,async_call", [(True, False), (False, True)], ids=["credit-sync", "included-async"])
+@pytest.mark.parametrize("paid,async_call", [(True, False), (False, False), (False, True)],
+                         ids=["credit-sync", "included-sync", "included-async"])
 def test_lost_create_reply_rejoins_exact_operation_even_after_grant_is_revoked(
     setup, grants, wire, monkeypatch, paid, async_call,
 ):
@@ -628,8 +629,11 @@ def test_budget_closed_during_credit_identity_persistence_reprepares_included_on
         assert not control.paths and len(gateway.uploads) == 1
 
 
-@pytest.mark.parametrize("case", ["first-create-unknown", "strict-write-refused", "sibling-stamped", "included-create-refused"])
-def test_raw_review_stamp_is_write_ahead_at_create_and_shared_only_once(setup, grants, wire, monkeypatch, case):
+@pytest.mark.parametrize(("case", "asynchronous"), [
+    ("first-create-unknown", False), ("first-create-unknown", True), ("strict-write-refused", False),
+    ("strict-write-refused", True), ("sibling-stamped", False), ("included-create-refused", False)])
+def test_raw_review_stamp_is_write_ahead_at_create_and_shared_only_once(setup, grants, wire, monkeypatch, case,
+                                                                        asynchronous):
     from ouroboros.review_dispatch import ReviewPaidStamp, bind_api_review_paid_stamp
 
     root, gateway, client = setup
@@ -680,7 +684,7 @@ def test_raw_review_stamp_is_write_ahead_at_create_and_shared_only_once(setup, g
         else:
             error_type = ClaudexorModelError if control.lose else ClaudexorModelNotDispatched
             with pytest.raises(error_type) as error:
-                asyncio.run(client.chat_async(ASK, MODEL))
+                asyncio.run(client.chat_async(ASK, MODEL)) if asynchronous else client.chat(ASK, MODEL)
             [row] = attempt_rows_in_start_order(root)
             assert writes == [row["attempt_id"]] and stamp.fired
             if control.lose:

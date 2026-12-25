@@ -108,6 +108,20 @@ def test_a_record_whose_date_cannot_be_compared_is_judged_by_the_data_folders_lo
             "ours" if lock == "held by it" else "foreign")
 
 
+@pytest.mark.parametrize("record", ["unreadable", "damaged", "damaged_number"])
+def test_a_server_record_that_cannot_be_read_stays_and_a_damaged_one_goes(launcher_root, record):
+    """An unreadable record may name a live server: it is kept, and it stands in no start's way, since the data folder's
+    lock admits one server. One that holds no record names nobody."""
+    launcher, data = launcher_root
+    path = data / "state" / "server_process.json"
+    if record == "unreadable":
+        path.mkdir()
+    else:
+        path.write_text("{" if record == "damaged" else '{"pid": "4x2"}', encoding="utf-8")
+    assert launcher._cleanup_recorded_server_process("test") == []
+    assert path.exists() is (record == "unreadable")
+
+
 def test_a_proven_predecessor_is_stopped_and_its_record_retired(launcher_root, sentinel):
     launcher, data = launcher_root
     path = _record(launcher, data, sentinel)
@@ -354,7 +368,7 @@ def _lifecycle(launcher, monkeypatch, generations, events, *, intent="owner"):
     monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: events.append("scope"))
     monkeypatch.setattr(launcher, "request_tray_cleanup", lambda: events.append("tray"))
     monkeypatch.setattr(launcher, "_kill_orphaned_children", lambda **kw: events.append(
-        ("orphans", kw["reason"], *(() if kw.get("ports", True) else ("no ports",)))))
+        ("orphans", kw["reason"], *(("bounded",) if kw.get("bounded") else ()))))
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: events.append(("own", reason)))
     monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: events.append("lock"))
     monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
@@ -377,15 +391,14 @@ def test_panic_saved_by_a_generation_that_died_before_99_is_classified_before_an
     assert events == ["cleanup", "start", ("retire", True), *_PANIC_EXIT]
 
 
-_UNKNOWN_CLOSE = ["tray", ("orphans", "panic_input_unreadable", "no ports"), "lock"]
+_UNKNOWN_CLOSE = ["tray", ("orphans", "panic_input_unreadable", "bounded"), "lock"]
 
 
 @pytest.mark.parametrize("unreadable", ["input", "receipt"])
 def test_an_unreadable_input_closes_the_launcher_without_an_installation_sweep(launcher_root, monkeypatch, unreadable):
     """#5015 R1(c), O5, R1/A3, R3: an input, or the receipt that would name it, that no re-read can read is fail
     closed (no restart), but it is no evidence of a Panic: the launcher closes with a window close's finalizer for
-    its own recorded processes, no installation census and no listener on a recorded port. An unreadable receipt is
-    unknown, never "not received" (that took the installation sweep)."""
+    its own recorded processes, bounded, and no installation census. An unreadable receipt is unknown, never "not received" (that took the installation sweep)."""
     from ouroboros.installation_stop import write_panic_input
 
     launcher, data = launcher_root
@@ -406,11 +419,11 @@ def test_an_unreadable_input_closes_the_launcher_without_an_installation_sweep(l
     assert events == ["cleanup", "start", ("sleep", 0.25), ("retire", False), *_UNKNOWN_CLOSE]
 
 
-def test_the_unknown_close_signals_no_unproven_companion_and_sweeps_no_port(launcher_root, monkeypatch):
+def test_the_unknown_close_signals_no_unproven_companion(launcher_root, monkeypatch):
     """#5015 R3, r4 F1(a): the close over an input or receipt it cannot read runs a window close's finalizer for this
     installation's own processes (its server record, its own children, a companion its custody row proves), not
-    only the record ``_retire_agent`` already unlinked; no census, no listener on a recorded port, and a recorded
-    companion PID no custody row proves (424242 here) is never signalled."""
+    only the record ``_retire_agent`` already unlinked; no census, and a companion PID an older release's file names
+    with no custody row (424242 here) is never signalled."""
     import multiprocessing
 
     from ouroboros import platform_layer
@@ -425,7 +438,6 @@ def test_the_unknown_close_signals_no_unproven_companion_and_sweeps_no_port(laun
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_process",
                         lambda reason, bounded=False: events.append(("own", reason)))
     monkeypatch.setattr(platform_layer, "force_kill_pid", lambda pid: events.append(("pid", pid)))  # nothing signalled
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: events.append(("port", port)))
     monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
     monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: events.append("lock"))
     monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
@@ -468,7 +480,6 @@ def test_the_panic_exit_ends_the_process_whatever_its_cleanup_raises(launcher_ro
     monkeypatch.setattr(launcher, "request_tray_cleanup", tray)
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", record)
     monkeypatch.setattr(platform_layer, "force_kill_pid", lambda pid: events.append(("pid", pid)))  # nothing signalled
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: events.append(("port", port)))
     monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
     def release_lock(release, **kwargs):
         events.append("lock")
@@ -502,37 +513,13 @@ def _end(procs):
         proc.wait(timeout=10)
 
 
-def _companion_close(launcher, monkeypatch, procs, ports, pinned=True):
-    """``_kill_orphaned_children`` as the limited (``ports=False``) or the ordinary close runs it; only this test's
-    processes are ever signalled. Returns the PIDs and ports it asked to end: a PID (``force_kill_pid``) or
-    ``("pinned", pid)``, a target pinned before the stop (r5 A-R5-1). ``pinned=False`` leaves that request as it is."""
+def _companion_close(launcher, monkeypatch, **door):
+    """``_kill_orphaned_children`` as a close runs it, over no recorded server and no child of this process."""
     import multiprocessing
 
-    from ouroboros import platform_layer
-
-    signalled, swept, real = [], [], platform_layer.force_kill_pid
-    ours = {proc.pid for proc in procs.values()}
-
-    def kill(pid):
-        signalled.append(pid)
-        if pid in ours:
-            real(pid)
-
-    def request(target, **_kwargs):  # this test's own child, not yet reaped: its PID is still its own
-        assert isinstance(target, dict) and "handle" in target, "only a pinned target"
-        signalled.append(("pinned", target["pid"]))
-        if target["pid"] in ours:
-            real(target["pid"])
-        return {"pid": target["pid"], "requested": True, "scope": "process"}
-
-    monkeypatch.setattr(platform_layer, "force_kill_pid", kill)
-    if pinned:
-        monkeypatch.setattr(platform_layer, "request_process_tree_kill", request)
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", swept.append)
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason, bounded=False: [])
     monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
-    launcher._kill_orphaned_children(reason="panic_input_unreadable", ports=ports)
-    return signalled, swept
+    launcher._kill_orphaned_children(**door)
 
 
 def _settled(procs, gone):
@@ -543,174 +530,94 @@ def _settled(procs, gone):
     return sorted(name for name, proc in procs.items() if proc.poll() is None)
 
 
-_LEFT = "left running, not stopped as this installation's own"  # the limited close's one line (r5 A-R5-1)
+_LEFT = "left running, not proven this installation's own"  # a close's one line about them
 
 
-@pytest.mark.parametrize("ports", [False, True])
-def test_the_limited_close_signals_only_companions_their_custody_row_proves(launcher_root, monkeypatch, caplog, ports):
-    """#5015 r4 F1(a), r5 A-R5-1: ``extension_companions.json`` names a PID and no birth (as at 07c90605). The limited
-    close (``ports=False``: an input or receipt it cannot read) signals a companion only while the custody ledger's row
-    of its start, the same PID and purpose, still matches its measured birth and command, and only through the target
-    it pinned between two such proofs, never by its PID. One with no row, another birth or another companion's row is
-    named in one log line and left running. The ordinary close is unchanged: every recorded PID and port (control)."""
+@pytest.mark.parametrize("door", [{}, {"reason": "panic_stop"}, {"reason": "panic_input_unreadable", "bounded": True}],
+                         ids=["window_close", "panic", "limited"])
+def test_every_close_ends_only_the_companions_their_custody_row_proves(launcher_root, monkeypatch, caplog, door):
+    """A companion ends by its ledger row, proven by birth, with the group it leads: a child that ignores TERM too. A
+    PID with no row, one another process holds now, and the numbers and ports an older release's file still names are
+    nobody's proof; a row that cannot be compared is named in one line. The port's real owner here is a stranger."""
     import logging
 
     from ouroboros.process_custody import ledger_path, process_fingerprint
 
     launcher, data = launcher_root
-    procs = _sentinels("proven", "no_row", "wrong_birth", "other_row")
+    procs = _sentinels("no_row", "another_birth", "unreadable")
+    script = ("import signal, socket, subprocess, sys, time; child = subprocess.Popen([sys.executable, '-c', "
+              "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(flush=True); time.sleep(120)'], "
+              "stdout=subprocess.PIPE); child.stdout.readline(); print(child.pid, flush=True); time.sleep(120)")
+    proven = subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdout=subprocess.PIPE, text=True)
+    stranger = subprocess.Popen([sys.executable, "-c", (
+        "import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); "
+        "print(s.getsockname()[1], flush=True); time.sleep(120)")], stdout=subprocess.PIPE, text=True)
     try:
-        companions = {name: {"skill_name": "skill", "name": name, "pid": proc.pid, "ports": [45000 + index]}
-                      for index, (name, proc) in enumerate(procs.items())}
-        (data / "state/extension_companions.json").write_text(json.dumps(companions), encoding="utf-8")
+        child, port = int(proven.stdout.readline()), int(stranger.stdout.readline())
+        procs.update(proven=proven, stranger=stranger)
+        (data / "state/extension_companions.json").write_text(json.dumps({
+            name: {"skill_name": "skill", "name": name, "pid": proc.pid, "ports": [port]} for name, proc in procs.items()}),
+            encoding="utf-8")
         born = {name: process_fingerprint(proc.pid, proc.args) for name, proc in procs.items()}
-        rows = [{"pid": procs["proven"].pid, "purpose": "companion:skill:proven", "fingerprint": born["proven"]},
-                {"pid": procs["wrong_birth"].pid, "purpose": "companion:skill:wrong_birth", "fingerprint": {
-                    **born["wrong_birth"], "start_time_boot": _ANOTHER_BIRTH}},
-                {"pid": procs["other_row"].pid, "purpose": "companion:skill:proven", "fingerprint": born["other_row"]}]
-        ledger_path(data).write_text("".join(json.dumps({**row, "scope": "daemon"}) + "\n" for row in rows),
-                                     encoding="utf-8")
+        rows = {"proven": born["proven"], "another_birth": {**born["another_birth"], "start_time_boot": _ANOTHER_BIRTH},
+                "unreadable": {"start_time": "четверг, 24 декабря 2026 г. 07:41:59",
+                               "cmd_sha256": born["unreadable"]["cmd_sha256"]}}
+        ledger_path(data).write_text("".join(json.dumps({
+            "pid": procs[name].pid, "pgid": procs[name].pid, "purpose": f"companion:skill:{name}", "scope": "daemon",
+            "fingerprint": row}) + "\n" for name, row in rows.items()), encoding="utf-8")
         with caplog.at_level(logging.WARNING):
-            signalled, swept = _companion_close(launcher, monkeypatch, procs, ports)
-        if ports:
-            assert signalled == [proc.pid for proc in procs.values()] and swept == [45000, 45001, 45002, 45003]
-            assert _settled(procs, gone=procs) == []
-            return
-        assert signalled == [("pinned", procs["proven"].pid)], "no unproven companion, and no PID, is signalled"
-        assert swept == [] and _settled(procs, gone={"proven"}) == ["no_row", "other_row", "wrong_birth"]
+            _companion_close(launcher, monkeypatch, **door)
+        assert _settled(procs, gone={"proven"}) == ["another_birth", "no_row", "stranger", "unreadable"]
+        assert _gone(child, 5), "the companion's own child, deaf to TERM, ends with its group"
         named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
-        assert len(named) == 1 and all(f"companion:skill:{name} pid={procs[name].pid} (no matching custody row)"
-                                       in named[0] for name in ("no_row", "wrong_birth", "other_row")), named
+        assert len(named) == 1 and named[0].endswith(f"companion:skill:unreadable pid={procs['unreadable'].pid}"), named
     finally:
         _end(procs)
+        proven.stdout.close()
+        stranger.stdout.close()
 
 
-@pytest.mark.parametrize("unreadable", ["ledger", "record"])
-def test_the_limited_close_signals_no_companion_whose_proof_it_cannot_read(launcher_root, monkeypatch, caplog,
-                                                                         sentinel, unreadable):
-    """#5015 r4 F1(a): a custody ledger it cannot read proves no companion; a companions record it cannot read names
-    none. Either way the limited close signals none and says so in one line; it never guesses."""
-    import logging
-
-    from ouroboros.process_custody import ledger_path
-
-    launcher, data = launcher_root
-    record = data / "state/extension_companions.json"
-    record.write_text(json.dumps({"bridge": {"skill_name": "skill", "name": "bridge", "pid": sentinel.pid}}),
-                      encoding="utf-8")
-    if unreadable == "ledger":
-        ledger_path(data).mkdir()
-    else:
-        record.unlink()
-        record.mkdir()
-    with caplog.at_level(logging.WARNING):
-        signalled, _ = _companion_close(launcher, monkeypatch, {"bridge": sentinel}, False)
-    time.sleep(0.3)
-    assert signalled == [] and sentinel.poll() is None
-    said = f"{_LEFT}: companion:skill:bridge pid={sentinel.pid} (process ledger not read: " if unreadable == "ledger" \
-        else "cannot be read"
-    assert len([record for record in caplog.records if said in record.getMessage()]) == 1, caplog.text
-
-
-def _companion_rows(launcher_root, procs, proving=("proven",)):
-    """The companions record names each of this test's processes; the custody ledger proves those in ``proving``."""
-    from ouroboros.process_custody import ledger_path, process_fingerprint
-
-    _, data = launcher_root
-    companions = {name: {"skill_name": "skill", "name": name, "pid": proc.pid} for name, proc in procs.items()}
-    (data / "state/extension_companions.json").write_text(json.dumps(companions), encoding="utf-8")
-    ledger_path(data).write_text("".join(json.dumps({
-        "pid": procs[name].pid, "purpose": f"companion:skill:{name}", "scope": "daemon",
-        "fingerprint": process_fingerprint(procs[name].pid, procs[name].args)}) + "\n" for name in proving),
-        encoding="utf-8")
-
-
-def test_the_limited_close_stops_a_proven_companion_through_its_pin_never_its_pid(launcher_root, monkeypatch, caplog,
-                                                                                sentinel):
-    """#5015 r5 A-R5-1, real native targets: a companion its custody row proves is pinned
-    (``capture_process_stop_target``) and only that pin is signalled: its pidfd on Linux; on macOS, where no handle
-    signals, its PID once the birth captured with it is read again."""
-    import logging
-
-    launcher, _ = launcher_root
-    _companion_rows(launcher_root, {"proven": sentinel})
-    with caplog.at_level(logging.WARNING):
-        signalled, _ = _companion_close(launcher, monkeypatch, {"proven": sentinel}, False, pinned=False)
-    assert signalled == [], "no companion PID is ever signalled"
-    sentinel.wait(timeout=10)
-    assert [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()] == [], caplog.text
-
-
-@pytest.mark.parametrize("fault", ["identity", "pin", "unsignalable"])
-def test_the_limited_close_leaves_a_companion_whose_pin_is_not_proven_and_signalled(launcher_root, monkeypatch,
-                                                                                  caplog, sentinel, fault):
-    """#5015 r5 A-R5-1: proof, then the pin, then the same proof again, and only then a stop through the pin. Another
-    identity once pinned, a pin that fails or one that cannot be signalled: nothing is signalled, by pin or by PID;
-    the companion is named in the one line with its reason and left running."""
-    import logging
-
-    from ouroboros import platform_layer, process_custody
-
-    launcher, _ = launcher_root
-    _companion_rows(launcher_root, {"proven": sentinel})
-    requested, answers = [], iter([True, False])
-    if fault == "identity":  # the same row proves the process before its pin, not after
-        monkeypatch.setattr(process_custody, "process_fingerprint_matches", lambda row, **kw: next(answers))
-    if fault == "pin":
-        monkeypatch.setattr(platform_layer, "capture_process_stop_target",
-                            lambda pid: (_ for _ in ()).throw(OSError(5, "no pin")))
-    monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda target, **kw: requested.append(
-        target["pid"]) or {"pid": target["pid"], "requested": False, "error": "RuntimeError: no signal"})
-    with caplog.at_level(logging.WARNING):
-        signalled, _ = _companion_close(launcher, monkeypatch, {"proven": sentinel}, False, pinned=False)
-    time.sleep(0.3)
-    assert signalled == [] and sentinel.poll() is None
-    assert requested == ([sentinel.pid] if fault == "unsignalable" else [])
-    why = {"identity": "another identity once pinned", "pin": "its pin failed: OSError",
-           "unsignalable": "its pin cannot be signalled: RuntimeError: no signal"}[fault]
-    named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
-    assert len(named) == 1 and f"companion:skill:proven pid={sentinel.pid} ({why})" in named[0], caplog.text
-
-
-def test_the_limited_close_without_companions_never_opens_the_ledger(launcher_root, monkeypatch, caplog):
-    """#5015 r5 A-R5-3: no recorded companion, nothing to prove: the custody ledger is not even looked up."""
-    import logging
-
+def test_a_companion_no_signal_reached_is_not_called_stopped(launcher_root, monkeypatch, caplog, sentinel):
+    """A close waits for nothing. The one it could not end, or did not yet see end, is said to have been asked only."""
     from ouroboros import process_custody
 
     launcher, data = launcher_root
-    (data / "state/extension_companions.json").write_text("{}", encoding="utf-8")
-    looked = []
-    monkeypatch.setattr(process_custody, "ledger_path", lambda root: looked.append(root) or root / "nowhere")
-    with caplog.at_level(logging.WARNING):
-        signalled, _ = _companion_close(launcher, monkeypatch, {}, False)
-    assert signalled == [] and looked == [] and _LEFT not in caplog.text
+    process_custody.ledger_path(data).write_text(json.dumps({
+        "pid": sentinel.pid, "pgid": sentinel.pid, "purpose": "companion:skill:held", "scope": "daemon",
+        "fingerprint": process_custody.process_fingerprint(sentinel.pid, sentinel.args)}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(process_custody, "kill_process_group_id", lambda *_a, **_kw: False)  # the system refuses it
+    _companion_close(launcher, monkeypatch)
+    [said] = [record.getMessage() for record in caplog.records if "Companions" in record.getMessage()]
+    assert said == f"Companions asked to end, not seen to: companion:skill:held pid={sentinel.pid}" and sentinel.poll() is None
 
 
-@pytest.mark.parametrize("ledger", ["fifo", "oversize"])
+@pytest.mark.parametrize("ledger", ["folder", "fifo", "oversize"])
 def test_the_limited_close_reads_the_ledger_without_waiting_and_within_its_cap(launcher_root, monkeypatch, caplog,
                                                                               sentinel, ledger):
     """#5015 r5 A-R5-3: a handed launcher can enter the limited close before its lifecycle thread (and its bounded
-    fallback) exists. A FIFO at the ledger's name with no writer is refused at once, not waited on; a ledger larger
-    than its stated cap is not read, even one whose row would prove the companion. Either way the companion is
-    unconfirmed: named in the one line, nothing signalled, and the close finishes."""
+    fallback) exists. What is no regular file is refused at once, a FIFO with no writer never waited on; a ledger
+    larger than its stated cap is not read, even one whose row would prove the companion. Either way nothing is
+    signalled, one line says so, and the close finishes."""
     import logging
 
     from ouroboros import process_custody
 
     launcher, data = launcher_root
-    _companion_rows(launcher_root, {"proven": sentinel})
     path = process_custody.ledger_path(data)
-    if ledger == "fifo":
-        path.unlink()
+    row = {"pid": sentinel.pid, "pgid": sentinel.pid, "purpose": "companion:skill:proven", "scope": "daemon",
+           "fingerprint": process_custody.process_fingerprint(sentinel.pid, sentinel.args)}
+    if ledger == "folder":
+        path.mkdir()
+    elif ledger == "fifo":
         os.mkfifo(path)
     else:
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
         monkeypatch.setattr(process_custody, "LIMITED_LEDGER_CAP", 64, raising=False)
-    done, result = threading.Event(), []
+    done = threading.Event()
 
     def close():
         try:
-            result.append(_companion_close(launcher, monkeypatch, {"proven": sentinel}, False))
+            _companion_close(launcher, monkeypatch, reason="panic_input_unreadable", bounded=True)
         finally:
             done.set()
 
@@ -725,10 +632,8 @@ def test_the_limited_close_reads_the_ledger_without_waiting_and_within_its_cap(l
             done.wait(10)
     assert finished, "the limited close waited on the ledger"
     time.sleep(0.3)
-    assert result and result[0][0] == [] and sentinel.poll() is None
-    named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
-    assert len(named) == 1 and f"companion:skill:proven pid={sentinel.pid} (process ledger not read: OSError" \
-        in named[0], caplog.text
+    assert sentinel.poll() is None
+    assert len([record for record in caplog.records if "ledger that names them cannot be read" in record.getMessage()]) == 1
 
 
 def test_the_limited_close_stops_the_recorded_server_over_a_ledger_it_cannot_wait_on(monkeypatch, tmp_path, caplog,
@@ -749,14 +654,13 @@ def test_the_limited_close_stops_the_recorded_server_over_a_ledger_it_cannot_wai
     monkeypatch.setattr(launcher, "PORT_FILE", data / "state" / "server_port")
     monkeypatch.setattr(multiprocessing, "active_children", lambda: [])
     record = _record(launcher, data, sentinel)
-    (data / "state/extension_companions.json").write_text("{}", encoding="utf-8")
     ledger = process_custody.ledger_path(data)
     os.mkfifo(ledger)
     done = threading.Event()
 
     def close():
         try:
-            launcher._kill_orphaned_children(reason="panic_input_unreadable", ports=False)
+            launcher._kill_orphaned_children(reason="panic_input_unreadable", bounded=True)
         finally:
             done.set()
 
@@ -830,7 +734,7 @@ def _gone(pid, within):
 @pytest.mark.parametrize("close", ["startup", "close", "limited"])
 def test_only_the_limited_close_caps_the_recorded_servers_ledger_read(monkeypatch, tmp_path, caplog, server_with_child,
                                                                       close):
-    """#5015 r6 B: the ledger cap is the limited close's (``ports=False``: an input or receipt it cannot read). The
+    """#5015 r6 B: the ledger cap is the limited close's (``bounded``: an input or receipt it cannot read). The
     ordinary start (``_pre_generation_cleanup``'s first step) and close read a valid ledger of any size, as before r5b,
     so the recorded server's stop ends its group and tree. Over the cap only the limited close stops the recorded
     server alone and says so; its child is left running (guard). The real cleanup and lookup run, neither stubbed."""
@@ -854,7 +758,7 @@ def test_only_the_limited_close_caps_the_recorded_servers_ledger_read(monkeypatc
         if close == "startup":
             assert launcher._cleanup_recorded_server_process("startup") == []
         else:
-            launcher._kill_orphaned_children(**({"reason": "panic_input_unreadable", "ports": False}
+            launcher._kill_orphaned_children(**({"reason": "panic_input_unreadable", "bounded": True}
                                                 if close == "limited" else {}))
     assert child > 0 and not record.exists(), "the recorded server's stop is confirmed and its record retired"
     root_only = "Shared daemon custody unavailable; stopping only the recorded server" in caplog.text
@@ -1555,6 +1459,7 @@ def test_the_panic_exit_stops_nothing_a_repointed_data_folder_link_now_names(lau
     processes they name (this test's own children) are never signalled."""
     from ouroboros.installation_stop import write_panic_input
     from ouroboros.launcher_bootstrap import PANIC_CARRIED_ENV
+    from ouroboros.process_custody import ledger_path, process_fingerprint
 
     launcher, _data = launcher_root
     pinned, other, link, sweeps = tmp_path / "pinned", tmp_path / "other", tmp_path / "link", []
@@ -1569,8 +1474,9 @@ def test_the_panic_exit_stops_nothing_a_repointed_data_folder_link_now_names(lau
                                           start_new_session=True) for _ in range(2))
     try:
         _record(launcher, other, server)
-        (other / "state/extension_companions.json").write_text(json.dumps({"bridge": {"pid": companion.pid}}),
-                                                                encoding="utf-8")
+        ledger_path(other).write_text(json.dumps({
+            "pid": companion.pid, "pgid": companion.pid, "purpose": "companion:skill:bridge", "scope": "daemon",
+            "fingerprint": process_fingerprint(companion.pid, companion.args)}) + "\n", encoding="utf-8")
         untouched = {path: path.read_bytes() for path in other.rglob("*") if path.is_file()}
         gate = launcher.standing_panic
 

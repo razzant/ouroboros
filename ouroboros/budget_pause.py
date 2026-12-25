@@ -620,7 +620,7 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
                                       "_best_effort_extracted", "budget_pause_hold", "_llm_round_started")}
     state = {
         **continuation_state(ctx, messages, trace, usage_for_state, pause_round(limit_ctx),
-                             list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()), context_view=context_view),
+                             list((getattr(limit_ctx, "own_view", None) or (limit_ctx.tool_schemas,))[-1] or []), set(limit_ctx.owner_msg_seen or ()), context_view=context_view),
         "pause_id": pause_id, "reason": reason, "rail": rail, "scope": scope,
         "resume_point": point, "external_runs": external, "local_producers": local,
     }

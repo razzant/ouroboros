@@ -269,7 +269,6 @@ def custody_sweep(monkeypatch, tmp_path):
         clear_start_failure_latch=lambda *, cleared_by: False))
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **k: [])
     monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a, **k: None)
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda *a, **k: calls.append("delegated_runs"))
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda *a, **k: None)
     monkeypatch.setattr(facts, "refresh_route_health", lambda *a, **k: calls.append("route_health"))

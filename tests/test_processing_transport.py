@@ -77,7 +77,9 @@ def test_anthropic_restricted_send_stops_at_the_first_redirect(transport, monkey
 
 @pytest.mark.parametrize(("preference", "provider", "asynchronous"), [
     ("standard", "openai", False),
+    ("fast", "openrouter", False),
     ("fast", "openrouter", True),
+    ("ultrafast", "openrouter", False),
     ("ultrafast", "openrouter", True),
     ("economy", "anthropic", False),
 ])
@@ -399,7 +401,8 @@ def test_quota_reentry_keeps_captured_preference_and_same_owner(transport, monke
     assert result[1]["ledger_attempt_ids"] == ["attempt-one"]
 
 
-@pytest.mark.parametrize(("refusal", "asynchronous"), [("typed", False), ("capacity", True), ("unsupported", True)])
+@pytest.mark.parametrize(("refusal", "asynchronous"), [
+    ("typed", False), ("capacity", False), ("capacity", True), ("unsupported", False), ("unsupported", True)])
 def test_typed_no_start_reprices_standard_without_changing_custom_tools(transport, monkeypatch, asynchronous, refusal):
     from ouroboros import send_clock
     from ouroboros._usage_money import cash_contribution

@@ -102,7 +102,8 @@ _PROGRESS_META_FIELDS = (
     "result_truncated",
     "trace_summary",
     "trace_summary_truncated",
-    "error",
+    "error", "error_truncated",
+    "copied_final_delivery_id",  # the child's own final its ``result`` repeats (``subagent_messages``)
     "artifact_status",
     "outcome_axes",
     "reason_code",
@@ -902,6 +903,8 @@ def _collect_chat_rows(
                 rec["task_terminal_status"] = str(entry.get("task_terminal_status") or "")
             if (attempt := recorded_attempt(entry)) is not None:
                 rec["task_attempt"] = attempt
+            if role == "assistant" and entry.get("terminal_origin"):  # a child's own report, as its ending's notice names it
+                rec.update(delivery_id=str(entry.get("delivery_id") or ""), terminal_origin=str(entry["terminal_origin"]))
             _copy_task_summary_metadata(rec, entry)
             # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence (#1369),
             # a call's spoken provenance (its caption identity) and the row it is a later version of replay verbatim, or are absent.

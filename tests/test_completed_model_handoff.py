@@ -91,6 +91,7 @@ def _failed_send(root, *, asynchronous=False, owner=None, error=None, while_send
 
 @pytest.mark.parametrize(("bound", "asynchronous", "panic"), [
     pytest.param(False, False, False, id='unbound-sync'),
+    pytest.param(True, False, False, id='bound-sync'),
     pytest.param(True, True, False, id='bound-async'),
     pytest.param(False, False, True, id='panic-stays'),
 ])
@@ -164,6 +165,7 @@ def _paused_root(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("terminal_http", "asynchronous"), [
     pytest.param(False, False, id='transport-unknown-sync'),
+    pytest.param(True, False, id='http-finished-sync'),
     pytest.param(True, True, id='http-finished-async'),
 ])
 def test_actual_paused_task_resume_observes_completion(tmp_path, monkeypatch, asynchronous, terminal_http):
@@ -415,8 +417,9 @@ class RealtimeSetupError(RuntimeError):
     """A realtime provider's setup refusal: neither an HTTP response nor a transport cause."""
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("failure", ["TimeoutError", "RealtimeSetupError"])
-def test_probe_shaped_send_holds_the_pause_only_while_it_runs(tmp_path, monkeypatch, failure):
+def test_probe_shaped_send_holds_the_pause_only_while_it_runs(tmp_path, monkeypatch, failure, asynchronous):
     """A standalone realtime probe attributed to a paused root, with no receiver bound.
 
     While its send runs, the owner Pause stays requested and Resume names the
@@ -449,7 +452,11 @@ def test_probe_shaped_send_holds_the_pause_only_while_it_runs(tmp_path, monkeypa
                               source="voice.protocol_probe")
         try:
             with ua.usage_scope(scope):
-                asyncio.run(ua.execute_physical_attempt_async(request, send, before_dispatch=reservations.append))
+                if asynchronous:
+                    asyncio.run(ua.execute_physical_attempt_async(request, send, before_dispatch=reservations.append))
+                else:  # the session keeps its own loop inside the ordinary sender
+                    ua.execute_physical_attempt(request, lambda: asyncio.run(send()),
+                                                before_dispatch=reservations.append)
         except BaseException as exc:
             errors.append(exc)
 

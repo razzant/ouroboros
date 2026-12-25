@@ -381,7 +381,7 @@ def _revision_keys(keys, events, originals):
     return positions
 
 
-def message_now(root, row, seq, cache=None):
+def message_now(root, row, seq, cache=None, linked=None):
     """What its chat stored of this place row's message since it was sent: ``(now, words, original, names)``. ``now``: the event
     that wrote the words standing now (a copy of them after it did not); ``words``: those words, None once deleted;
     ``original``: the event of the message as it was sent, None where only later ones were stored (whoever changes a message
@@ -390,13 +390,13 @@ def message_now(root, row, seq, cache=None):
     Its events name it by the provider's id, or each other by ``previous_source_event_id``. A deletion stands; otherwise,
     revisions follow their predecessors, then clocks rank unrelated versions. No version: a
     gesture, a change of state without words, and an undated change to words the original or a dated change had, unless it
-    names the event it revises (a link's preview). A thread is not part of a message's provider identity."""
-    here, _, _ = _told(row)
-    if not here:
+    names the event it revises (a link's preview). A thread is not part of a message's provider identity. ``linked``: these, read."""
+    if not _told(row)[0]:
         return None
-    _address_indexes(root)
+    if linked is None:
+        _address_indexes(root)
     with dialogue_store.transaction(root, write=False) as conn:
-        events, names, whole = _linked_versions(conn, row, seq, {} if cache is None else cache)
+        events, names, whole = linked or _linked_versions(conn, row, seq, {} if cache is None else cache)
     if not whole:
         raise RevisionReadBound('The linked message revisions exceed the addressed read bound')
     first, original = _original(events)
@@ -577,15 +577,16 @@ def _receipt_names(event, linked):
     return name, ids
 
 
-def another_hand(root, events):
+def another_hand(root, events, posts=None):
     """One answer per ``(event, linked names)``: True a proved other writer, False no such evidence, or the reason it is unknown.
 
     Receipt identity is provider/chat/message, account too unless the provider shares numbering in this chat. A row older
-    than its declared ``transport.facts`` can take ``from_bot`` only from a settlement that names this same event."""
+    than its declared ``transport.facts`` can take ``from_bot`` only from a settlement that names this same event. ``posts``: those receipts, read."""
     from ouroboros.presence_message_facts import posted_via_app
     if not events:
         return []
-    _address_indexes(root)
+    if posts is None:
+        _address_indexes(root)
     provider, account, room = (str(events[0][0]['transport'].get(key) or '') for key in ('provider', 'account_id', 'conversation_id'))
     provider = provider.lower()
     names = [_receipt_names(event, linked) for event, linked in events]
@@ -594,7 +595,7 @@ def another_hand(root, events):
              and event.get('presence_event_identity')]
     receipts = {}
     with dialogue_store.transaction(root, write=False) as conn:
-        found = conn.execute(_MY_POSTS, (provider, room, json.dumps(lookup), CHAT_SCAN_CAP + 1)).fetchall()
+        found = conn.execute(_MY_POSTS, (provider, room, json.dumps(lookup), CHAT_SCAN_CAP + 1)).fetchall() if posts is None else posts
         # As in require_imported: a permanently skipped line never becomes a row; pending segments can.
         incomplete = dialogue_store._unimported(conn, root, 'chat', 0, dialogue_store._bound(None))
         gap = ('retained chat history is incomplete; absence of a send receipt is unverified' if incomplete else

@@ -25,6 +25,7 @@ main_call = main_fixture
 # Main dispatch is synchronous; the async transport also uses the native-repair callback.
 @pytest.mark.parametrize(("route", "asynchronous", "quota_wait"), [
     pytest.param(ROUTE, True, False, id='same-account-async-repair'),
+    pytest.param(ROUTE, False, False, id='same-account-sync-repair'),
     pytest.param(ROUTE_B, False, False, id='changed-account-sync-repair'),
     pytest.param(ROUTE_B, False, True, id='changed-account-sync-quota-wait'),
 ])

@@ -641,8 +641,9 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             scheduled_tasks_digest_out.update(schedule_digest)
     # Surface running tasks so a busy-chat turn can steer instead of duplicating it.
     if ctx is not None and _meta.get("delegation_role") != "subagent":  # a helper has no verb that takes a handle
+        from ouroboros.owner_citation import opening_address
         from ouroboros.owner_relay import held_owner_messages
-        runtime_data["owner_quote_handles"] = list(held_owner_messages(ctx))
+        runtime_data["owner_quote_handles"] = list(dict.fromkeys([*held_owner_messages(ctx), *opening_address(ctx)]))
     runtime_data.update(_owner_message_facts(_meta, program_source=target.get("program_source", "")))
     _current_chat = _meta.get("current_chat") if isinstance(_meta.get("current_chat"), dict) else None
     if not declared:
@@ -1104,6 +1105,7 @@ def _capture_context_core(
     # only where the view holds it; a child or nanny starts with its outline (every note by address
     # and title) and meets the whole index with its first accepted delegation (delegation_knowledge_index).
     # A helper holds the heads its carried situation names claim (none without them); a declared one holds none.
+    from ouroboros import held_notes
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
     from ouroboros.memory_view_events import carried_names, situation_names
 
@@ -1111,7 +1113,8 @@ def _capture_context_core(
     held_resume = getattr(ctx, "_held_note_capture", None)
     helper = view_spec.role in DELEGATED_FOCUS_ROLES
     names = (carried_names(task) or ()) if helper else situation_names(task, view_spec.room_id)
-    global_knowledge = {"bodies": {}, "names": names} if held_resume is None and not declared else {}
+    global_knowledge = ({"bodies": {}, "names": names, "gaps": [], "opens": held_notes.room_opening(env, view, task)}
+                        if held_resume is None and not declared else {})
     if budget_capture is not None:
         global_knowledge.update(publication=budget_capture["knowledge_stamp"], read_only=True)
     head_parts = (build_knowledge_sections(context_env, project_id=project_id, global_capture=global_knowledge,
@@ -1142,8 +1145,6 @@ def _capture_context_core(
     attempt_key = _attempt_key(ctx if ctx is not None else SimpleNamespace(task_attempt=task.get("_attempt")))
     health_section = "" if declared else build_health_invariants(
         context_env, task_id=str(task.get("id") or ""), active_root=active_root, attempt_key=attempt_key)
-    from ouroboros import held_notes
-
     # A shelf that could not be listed names no omission (its outline names the gap); it is never listed twice.
     omitted = held_notes.claimed_topics(canonical_root, names, global_knowledge.get("inventory", ())) if declared else ()
     dynamic_parts = [*world]  # WORLD rides the changing block after its declared head, never the local system message
@@ -1555,6 +1556,9 @@ def build_llm_messages(
         from ouroboros.loop_messages import _emit_checkpoint_event
         _emit_checkpoint_event(getattr(ctx, "event_queue", None), str(task.get("id") or ""),
                                pathlib.Path(env.drive_root) / "logs", checkpoint)
-    if refusal := required_book_unavailable(plan.core):  # the task's own requirement, not its view, decides
+    from ouroboros.held_notes import chosen_note_unheld
+
+    # The task's own requirement, not its view, decides; so does the note its opener chose for this room.
+    if refusal := required_book_unavailable(plan.core) or chosen_note_unheld(task, plan.core):
         cap_info["authority_source_unavailable"] = refusal
     return messages, cap_info
