@@ -746,6 +746,28 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
         return path
 
 
+def writer_folder_refusal(ctx: Any, folder: Any, *, copy: bool) -> str:
+    """The call's own answer for a writing child whose folder lies inside a Git worktree, "" for any other. Admission asks
+    the same check (``workspace_admission.inspect_workspace_root``) again when the child starts and decides everything else,
+    a Git that cannot be asked now included; this one refusal nothing later lifts, and its repair is known here: said by
+    the call, it costs no failed child."""
+    from ouroboros.body_candidate import serving_repo_dir_for
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.tool_access import resource_root_path
+    from ouroboros.workspace_admission import child_source_hint, inspect_workspace_root
+
+    if ctx is None or not folder:
+        return ""
+    try:
+        inspect_workspace_root(folder, system_repo_dir=serving_repo_dir_for(ctx), drive_root=custody_root(ctx),
+                               copy_source_area=resource_root_path(ctx, "task_drive") if copy else None)
+    except Exception as exc:  # noqa: BLE001 -- only the one definite geometry answers here; admission meets the rest
+        if git_root := getattr(exc, "git_root", ""):
+            return (f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {folder} lies inside the Git worktree {git_root}, so no writing "
+                    f"child can take it and none was scheduled{child_source_hint(exc, operation='copy' if copy else 'in_place')}")
+    return ""
+
+
 def resolve_cooperative_write_root(
     ctx: Any, requested_surface: str, write_root: str, workspace_root: str, metadata: Dict[str, Any],
     admit: Any = None,
