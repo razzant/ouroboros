@@ -15,11 +15,11 @@ Scopes:
   - ``daemon``:  installation-owned processes (e.g. the shared Claudexor daemon)
                  outlive generations — never killed. Skill COMPANIONS also record
                  daemon scope but are the exception: ``reap_orphaned_processes``
-                 reaps them on owner-uninstall or a foreign generation.
+                 ends those of an earlier generation.
 
 This module deliberately lives OUTSIDE platform_layer (primitives-only) and
 adds no policy to the panic layers it complements (``_active_subprocesses``,
-port sweeps, Windows Job Objects all stay).
+Windows Job Objects).
 """
 
 from __future__ import annotations
