@@ -113,7 +113,8 @@ def chapter_parts(chapter) -> list:
 
 
 def _introduction(chapter) -> str:
-    """The paragraph under a chapter's title, which a packet's navigation carries anyway."""
+    """The paragraph under a chapter's title: no unit of its own, because the packet's index carries it where it names a
+    touched file (``governance_context``)."""
     from ouroboros.reference_books import _preamble
 
     return chapter.text_at(_preamble(chapter)).strip()

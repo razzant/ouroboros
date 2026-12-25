@@ -6,6 +6,7 @@
 // (`pageModuleCases`): one per contribution and revision, followed by the facts listeners as it comes and goes.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { applyPayload, pendingMisses, tx } from '../modules/i18n.js';
 import { createContributionsStore } from '../modules/contributions.js';
 import { createHolds, HOLDS_KEY } from '../modules/holds.js';
 import { createHostModules, originFacts, pageModuleCases } from '../modules/host_modules.js';
@@ -478,4 +479,14 @@ test('origin facts', () => {
     assert.deepEqual(originFacts({ location: { hostname: 'ouro.localhost' }, isSecureContext: true }), { secure: true, loopback: true });
     assert.deepEqual(originFacts({ location: { hostname: '192.168.1.20' }, isSecureContext: false }), { secure: false, loopback: false });
     assert.deepEqual(originFacts({ location: { hostname: '[::1]' } }), { secure: false, loopback: true });
+});
+
+test('a module’s own words in a notice stand as written beside its skill’s name, and neither is asked of the translator', async (t) => {
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { Settings: { text: 'Настройки' } } });
+    t.after(() => applyPayload({ language: '', english: true, revision: 0, entries: {} }));
+    const item = hostItem('quill:look', { skill_label: 'Settings', label: 'Settings' });
+    const h = await setup({ items: [item], modules: { [item.render.url]: { mount(ctx) { ctx.notice('quill has no voices'); throw new Error('quill broke'); } } } });
+    await tick();
+    assert.deepEqual(h.notices.map(({ text }) => tx(text)), ['Settings: quill has no voices', 'Settings stopped working: quill broke. It stays off until you reload or update the skill.']);
+    assert.deepEqual(pendingMisses(), ['{name} stopped working: {reason}. It stays off until you reload or update the skill.']);
 });

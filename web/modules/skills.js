@@ -9,6 +9,7 @@ import { createExtensions } from './extensions.js';
 import { bindMenu } from './ui_interactions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
+import { fmt, tx } from './i18n.js';
 import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifetime } from './api_client.js';
 import {
     continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillCardElement, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere,
@@ -315,24 +316,24 @@ export function publishDestinations(skill, sources = []) {
     const folderHub = originKind === 'hub' && Boolean(originRow?.path);
     if (origin?.id && ['hub', 'git'].includes(originKind) && (authorRepo || !folderHub)) {
         out.push(authorRepo
-            ? { value: `origin:${origin.id}`, repository: repoLabel(authorRepo), label: `Back to ${repoLabel(authorRepo)} — its author’s repository`,
+            ? { value: `origin:${origin.id}`, repository: repoLabel(authorRepo), label: fmt('Back to {repository} — its author’s repository', { repository: repoLabel(authorRepo) }),
                 detail: 'Suggest your changes to its author as a new version. The author decides.' }
-            : { value: `origin:${origin.id}`, repository: repoLabel(originRow?.url || origin.url), label: `Back to ${origin.name || originRow?.name} — where it came from`,
+            : { value: `origin:${origin.id}`, repository: repoLabel(originRow?.url || origin.url), label: fmt('Back to {source} — where it came from', { source: origin.name || originRow?.name }),
                 detail: 'Suggest your changes as a new version. The maintainers decide.' });
     }
     // A view pinned to a commit, or to a tag named in full, never reads a publication (the host refuses both).
     for (const source of sources.filter((row) => row.kind === 'git' && !row.commit && !String(row.ref || '').startsWith('refs/tags/'))) {
         if (source.id === origin?.id) continue;
-        out.push({ value: `source:${source.id}`, repository: repoLabel(source.url), label: `${source.name} — your own source`,
-            detail: origin ? 'Publish your version now, under the same name, for your own installs.' : `Publish now. Every Ouroboros that reads ${source.name} gets it at once.` });
+        out.push({ value: `source:${source.id}`, repository: repoLabel(source.url), label: fmt('{source} — your own source', { source: source.name }),
+            detail: origin ? 'Publish your version now, under the same name, for your own installs.' : fmt('Publish now. Every Ouroboros that reads {source} gets it at once.', { source: source.name }) });
     }
     // The hub's two rows are one repository: a skill from it goes back as its origin, or beside it as a new skill.
     const community = sources.find((row) => row.kind === 'hub' && row.part === 'community');
     if (community && originKind === 'hub' && !folderHub) {
-        out.push({ value: `new:${community.id}`, repository: repoLabel(community.url), label: `${community.name} — as a new skill`,
+        out.push({ value: `new:${community.id}`, repository: repoLabel(community.url), label: fmt('{source} — as a new skill', { source: community.name }),
             detail: 'Ask to list it next to the original under another name.' });
     } else if (community) {
-        out.push({ value: `source:${community.id}`, repository: repoLabel(community.url), label: `${community.name} — share with everyone`,
+        out.push({ value: `source:${community.id}`, repository: repoLabel(community.url), label: fmt('{source} — share with everyone', { source: community.name }),
             detail: 'Ask to list it in the shared catalog. New skills and new authors are read by the maintainer first.' });
     }
     return out;
@@ -382,7 +383,7 @@ async function postWithFeedback(url, body) {
 
 async function fetchSkills(signal) {
     const extResp = await apiClient.extensions({ signal });
-    if (!Array.isArray(extResp?.skills)) throw new Error('Installed skills response is unavailable.');
+    if (!Array.isArray(extResp?.skills)) throw new Error(tx('Installed skills response is unavailable.'));
     return { skills: extResp.skills, live: extResp.live || {}, deployment: extResp.deployment || null };
 }
 
@@ -461,7 +462,7 @@ export function initSkills(ctx = {}) {
             const current = () => cache.sources === read && !destroyed;
             const read = skillSourcesApi.list().then((data) => {
                 const list = Array.isArray(data) ? data : data?.sources;
-                if (!Array.isArray(list)) throw new Error('Skill sources response is unavailable.');
+                if (!Array.isArray(list)) throw new Error(tx('Skill sources response is unavailable.'));
                 return { list, data };
             }).then(({ list, data }) => {
                 if (current()) {
@@ -791,9 +792,9 @@ export function initSkills(ctx = {}) {
             installedFailed = true;
             section.paintAnswers();
             emptyEl.hidden = true;
-            const reason = err?.name === 'StateReadEnded' && err.reason === 'expired' ? 'the request took too long' : err.message || err;
+            const reason = err?.name === 'StateReadEnded' && err.reason === 'expired' ? tx('the request took too long') : err.message || err;
             status.dataset.tone = 'danger';
-            status.textContent = `Couldn’t refresh installed skills: ${reason}.${snapshot ? ' Showing the previous list. Refresh to try again.' : ' Refresh to try again.'}`;
+            status.textContent = fmt(snapshot ? 'Couldn’t refresh installed skills: {reason}. Showing the previous list. Refresh to try again.' : 'Couldn’t refresh installed skills: {reason}. Refresh to try again.', { reason });
             // New hints get their one trailing read even if the primary stalled. An old, unanswered hint
             // still retries at the slower failure cadence, not in a tight loop.
             if (pendingListingHint !== hint) scheduleHintRead();
@@ -880,7 +881,7 @@ export function initSkills(ctx = {}) {
     async function currentSkill(name, browseItem = null) {
         const { skills } = await fetchSkills();
         const skill = skills.find((item) => item.name === name);
-        if (!skill || (browseItem && !installedHere(browseItem, skill) && !authorUnknown(browseItem, skill))) throw new Error('Skill not found in the current list. Refresh and try again.');
+        if (!skill || (browseItem && !installedHere(browseItem, skill) && !authorUnknown(browseItem, skill))) throw new Error(tx('Skill not found in the current list. Refresh and try again.'));
         return skill;
     }
 
@@ -888,13 +889,13 @@ export function initSkills(ctx = {}) {
         const cleanItems = (items || []).map((k) => String(k || '').trim()).filter(Boolean);
         if (!cleanItems.length) return null;
         const revision = expectedContentHash || (await currentSkill(name)).content_hash;
-        if (!revision) throw new Error('Skill revision is unavailable. Refresh and retry.');
+        if (!revision) throw new Error(tx('Skill revision is unavailable. Refresh and retry.'));
         const ok = await openConfirmDialog({
-            title: `Grant access to ${name}`,
-            body: `Let ${name} use these keys and permissions?\n\n${cleanItems.map(grantItemLabel).join('\n')}\n\nOnly grant access to skills you trust.`,
-            confirmLabel: 'Grant access',
+            title: fmt('Grant access to {name}', { name }), composed: true,
+            body: [fmt('Let {name} use these keys and permissions?', { name }), cleanItems.map(grantItemLabel).join('\n'), tx('Only grant access to skills you trust.')].join('\n\n'),
+            confirmLabel: tx('Grant access'),
         });
-        if (!ok) throw Object.assign(new Error('Skill grant cancelled.'), { cancelled: true });
+        if (!ok) throw Object.assign(new Error(tx('Skill grant cancelled.')), { cancelled: true });
         // The desktop shell asks once more in a native dialog it owns.
         const nativeApi = window.pywebview?.api;
         // A named bridge capability opts in; older UI calling the old method still gets a terminal result.
@@ -903,7 +904,7 @@ export function initSkills(ctx = {}) {
             : nativeApi?.request_skill_key_grant
                 ? await nativeApi.request_skill_key_grant(name, cleanItems)
                 : await apiClient.skillGrants(name, cleanItems, revision, enableAfterGrant);
-        if (!result?.ok) throw new Error(result?.error || 'Skill grant was cancelled.');
+        if (!result?.ok) throw new Error(result?.error || tx('Skill grant was cancelled.'));
         return result;
     }
 
@@ -911,7 +912,7 @@ export function initSkills(ctx = {}) {
     // `say` is the press's own notice (toast.js `modalNotice`): a press in Browse's detail sheet is answered in the sheet.
     function stillWorking(name, result, say = showToast) {
         if (!result?.pending) return false;
-        say(`${name}: ${result.message || 'still working…'} It finishes in the background; you can leave this page.`, 'muted');
+        say(fmt('{name}: {state} It finishes in the background; you can leave this page.', { name, state: result.message || { own: 'still working…' } }), 'muted');
         readInstalled({ quiet: true });
         return true;
     }
@@ -922,7 +923,7 @@ export function initSkills(ctx = {}) {
         const result = await postWithFeedback(`/api/skills/${encodeURIComponent(name)}/toggle`, { enabled: wantsEnabled });
         if (stillWorking(name, result, say)) return result;
         const failed = result.extension_action === 'extension_load_error';
-        say(`${name} ${wantsEnabled ? 'is on' : 'is off'}${failed ? ' — it couldn’t start' : ''}`, failed ? 'warn' : 'ok');
+        say(fmt(`{name} ${wantsEnabled ? 'is on' : 'is off'}${failed ? ' — it couldn’t start' : ''}`, { name }), failed ? 'warn' : 'ok');
         emitSkillLifecycle(wantsEnabled ? 'enable' : 'disable', name, result);
         return result;
     }
@@ -933,9 +934,9 @@ export function initSkills(ctx = {}) {
         if (grantBlocks(skill)) {  // only access the host says stops it asks for a grant first
             const granted = await requestMissingKeyGrants(name, blockingGrantItems(skill.grants || {}), skill.content_hash, true);
             if (stillWorking(name, granted, say)) return granted;  // its single job also owns the requested Enable
-            if (granted?.setup_error) throw new Error(`Access granted, but ${granted.setup_error}`);
+            if (granted?.setup_error) throw new Error(fmt('Access granted, but {problem}', { problem: granted.setup_error }));
             if (granted?.enabled === true) {
-                say(`${name} is on`, 'ok');
+                say(fmt('{name} is on', { name }), 'ok');
                 emitSkillLifecycle('enable', name, granted);
                 return granted;
             }
@@ -950,11 +951,11 @@ export function initSkills(ctx = {}) {
         reviewingSkills.add(key);
         paintInstalled();
         try {
-            showToast(`Requesting a review of ${name}…`, 'muted');
+            showToast(fmt('Requesting a review of {name}…', { name }), 'muted');
             const result = await postWithFeedback(`/api/skills/${encodeURIComponent(name)}/review`, body);
             const findings = result.findings?.length ?? 0;
-            showToast(`${name}: review ${result.status}${findings ? ` (${plural(findings, 'finding')})` : ''}${result.error ? ` — ${result.error}` : ''}`,
-                reviewTone(result.status, result.error));
+            showToast(fmt(`{name}: review ${result.status}${findings ? ` ({n} ${findings === 1 ? 'finding' : 'findings'})` : ''}${result.error ? ' — {error}' : ''}`,
+                { name, n: findings, error: result.error }), reviewTone(result.status, result.error));
             emitSkillLifecycle('review', name, result);
             return result;
         } finally {
@@ -964,7 +965,7 @@ export function initSkills(ctx = {}) {
 
     async function attest(name, browseItem = null, say = showToast) {
         const skill = await currentSkill(name, browseItem);
-        if (!skill.content_hash) throw new Error('Skill revision is unavailable. Refresh and retry.');
+        if (!skill.content_hash) throw new Error(tx('Skill revision is unavailable. Refresh and retry.'));
         const blocked = skill.review_status === 'blockers' && !reviewReady(skill);
         // The author is the catalog entry's (the host's cache, never the network).
         if (skill.install?.source?.id && !catalogEntry(skill)) await store.catalog().catch(() => null);
@@ -977,7 +978,7 @@ export function initSkills(ctx = {}) {
         // Skip review skips only the model review: the deterministic file check still runs server-side.
         const result = await postWithFeedback(`/api/owner/skills/${encodeURIComponent(name)}/attest-review`, { expected_content_hash: skill.content_hash });
         if (stillWorking(name, result, say)) return true;
-        say(`${name}: ${blocked ? 'turned on anyway' : 'review skipped'}. Your choice is recorded.`, 'warn');
+        say(fmt(blocked ? '{name}: turned on anyway. Your choice is recorded.' : '{name}: review skipped. Your choice is recorded.', { name }), 'warn');
         emitSkillLifecycle('attest_review', name, result);
         return true;
     }
@@ -986,8 +987,8 @@ export function initSkills(ctx = {}) {
         if (repairingSkills.has(name)) return false;
         const skill = await currentSkill(name);
         const ok = await openConfirmDialog({
-            title: `Ask Ouroboros to fix ${name}?`,
-            body: `Ouroboros starts a task to fix ${name}, reviews the result, turns it on when it is ready and tests it. The fixed skill counts as changed here. If the task cannot start, chat says why.`,
+            title: fmt('Ask Ouroboros to fix {name}?', { name }),
+            body: fmt('Ouroboros starts a task to fix {name}, reviews the result, turns it on when it is ready and tests it. The fixed skill counts as changed here. If the task cannot start, chat says why.', { name }),
             confirmLabel: 'Ask Ouroboros',
         });
         if (!ok) return false;
@@ -1001,7 +1002,7 @@ export function initSkills(ctx = {}) {
                 // The press is my human's request; the prompt above is the host's words, not theirs (#2778).
                 ui_control: { name: 'skill_repair' },
             });
-            showToast(`${name}: Ouroboros is on it — see chat`, 'ok');
+            showToast(fmt('{name}: Ouroboros is on it — see chat', { name }), 'ok');
             emitSkillLifecycle('repair', name);
             if (typeof ctx.showPage === 'function') ctx.showPage('chat');
         } finally {
@@ -1015,12 +1016,12 @@ export function initSkills(ctx = {}) {
         if (skipReview) {
             const result = await updateWithoutReview(skill);
             if (!result) return false;
-            say(`${name}: updating to ${skill.install.update_rejected.version} without review`, 'warn');
+            say(fmt('{name}: updating to {version} without review', { name, version: skill.install.update_rejected.version }), 'warn');
             emitSkillLifecycle('update', name, result);
             return true;
         }
         const update = browseItem ? offeredUpdate(browseItem, skill) : skill.install?.update_available;
-        if (update?.digest === undefined) throw new Error('No update is waiting for this skill.');  // a registry's is ''
+        if (update?.digest === undefined) throw new Error(tx('No update is waiting for this skill.'));  // a registry's is ''
         let mode = 'replace';
         // A copy changed here, or one whose original is unknown, asks what to keep (SPEC §7, A03).
         if (skill.install?.modified || skill.install?.base_known === false) {
@@ -1033,17 +1034,16 @@ export function initSkills(ctx = {}) {
             if (browseItem) {
                 const latest = await currentSkill(name, browseItem);
                 if (!offeredUpdate(browseItem, latest)) {
-                    throw new Error('No update is waiting for this skill.');
+                    throw new Error(tx('No update is waiting for this skill.'));
                 }
             }
         }
         // The host refuses when the candidate or the local files changed since this card was read.
         const result = await skillSourcesApi.updateSkill(name, mode, update.digest, skill.content_hash || '', { author: update.author, version: update.digest ? '' : update.version, sourceKey: update.source_key });
-        const merge = result?.base_available === false
-            ? 'Ouroboros is merging your changes into the update without the original version — see chat'
-            : 'Ouroboros is updating it and keeping your changes — see chat';
-        const words = { replace: `updating to ${versionText(update.version) || 'the newest version'}`, merge, keep: `you keep your version; ${versionText(update.version) || 'this version'} isn’t offered again` };
-        say(`${name}: ${words[mode] || 'updated'}`, 'ok');
+        const version = versionText(update.version);
+        const words = { replace: version ? '{name}: updating to {version}' : '{name}: updating to the newest version', keep: version ? '{name}: you keep your version; {version} isn’t offered again' : '{name}: you keep your version; this version isn’t offered again',
+            merge: result?.base_available === false ? '{name}: Ouroboros is merging your changes into the update without the original version — see chat' : '{name}: Ouroboros is updating it and keeping your changes — see chat' };
+        say(fmt(words[mode] || '{name}: updated', { name, version }), 'ok');
         emitSkillLifecycle('update', name, result);
         return true;
     }
@@ -1051,31 +1051,31 @@ export function initSkills(ctx = {}) {
     async function uninstall(name) {
         const skill = installedByName()?.get(name);
         const ok = await openConfirmDialog({
-            title: `Uninstall ${name}?`,
-            body: `Ouroboros loses ${name} and what it adds. Its settings and the keys you allowed are kept, so installing it again restores them.`,
+            title: fmt('Uninstall {name}?', { name }),
+            body: fmt('Ouroboros loses {name} and what it adds. Its settings and the keys you allowed are kept, so installing it again restores them.', { name }),
             confirmLabel: 'Uninstall', danger: true,
         });
         if (!ok) return false;
         const result = await skillSourcesApi.uninstallSkill(name);
-        if (result?.ok === false) throw new Error(result.error || 'Uninstall was refused.');
-        showToast(`${name} uninstalled${skill?.install?.source?.name ? `; it is still in ${skill.install.source.name}` : ''}`, 'ok');
+        if (result?.ok === false) throw new Error(result.error || tx('Uninstall was refused.'));
+        showToast(fmt(skill?.install?.source?.name ? '{name} uninstalled; it is still in {source}' : '{name} uninstalled', { name, source: skill?.install?.source?.name }), 'ok');
         emitSkillLifecycle('uninstall', name, result);
         return true;
     }
 
     async function deleteLocal(name, payloadRoot) {
         const skill = await currentSkill(name);
-        if (!skill.content_hash) throw new Error('Skill revision is unavailable. Refresh and retry.');
+        if (!skill.content_hash) throw new Error(tx('Skill revision is unavailable. Refresh and retry.'));
         const ok = await openConfirmDialog({
-            title: `Delete ${name}?`,
-            body: `${name} was made on this computer${skill.published ? '' : ' and isn’t published anywhere'}, so deleting it can’t be undone.`,
-            details: { summary: 'Show the folder', rows: [{ label: 'Folder', value: `data/${payloadRoot || skill.payload_root}` }] },
+            title: fmt('Delete {name}?', { name }),
+            body: fmt(skill.published ? '{name} was made on this computer, so deleting it can’t be undone.' : '{name} was made on this computer and isn’t published anywhere, so deleting it can’t be undone.', { name }),
+            details: { summary: 'Show the folder', rows: [{ label: 'Folder', value: `data/${payloadRoot || skill.payload_root}`, authored: true }] },
             confirmLabel: 'Delete', danger: true,
         });
         if (!ok) return false;
         const result = await apiClient.deleteSkill(name, payloadRoot || skill.payload_root, skill.content_hash);
         if (stillWorking(name, result)) return true;
-        showToast(result.ok ? `${name} deleted` : `${name}: delete failed — ${result.error}`, result.ok ? 'ok' : 'danger');
+        showToast(fmt(result.ok ? '{name} deleted' : '{name}: delete failed — {error}', { name, error: result.error }), result.ok ? 'ok' : 'danger');
         if (result.ok) emitSkillLifecycle('delete', name, result);
         return true;
     }
@@ -1089,7 +1089,7 @@ export function initSkills(ctx = {}) {
         const destination = destinationFromChoice(choice.value);
         const outcome = await runSkillPublishFlow(name, { destination, privateRepository: choice.private });
         if (!outcome.started) return false;
-        showToast(`${name}: publication task ${outcome.task?.task_id || ''} started — see chat`, 'ok');
+        showToast(fmt('{name}: publication task {task} started — see chat', { name, task: outcome.task?.task_id || '' }), 'ok');
         emitSkillLifecycle('submit_hub', name);
         if (typeof ctx.showPage === 'function') ctx.showPage('chat');
         return true;
@@ -1101,13 +1101,13 @@ export function initSkills(ctx = {}) {
     async function forgetPublication(name) {
         const skill = shownSkill(name) || await currentSkill(name);
         const ok = await openConfirmDialog({
-            title: `Forget the publication record of ${name}?`,
+            title: fmt('Forget the publication record of {name}?', { name }),
             body: 'This forgets only this computer’s note of what was sent; the request stays on GitHub.',
             confirmLabel: 'Forget the record',
         });
         if (!ok) return false;
         await postWithFeedback(`/api/skills/${encodeURIComponent(name)}/publication/clear`, { expected_published: skill.published || {} });
-        showToast(`${name}: publication record forgotten`, 'ok');
+        showToast(fmt('{name}: publication record forgotten', { name }), 'ok');
         return true;
     }
 
@@ -1172,10 +1172,10 @@ export function initSkills(ctx = {}) {
     async function runInstalledAction(name, action, options = {}) {
         if (action === 'toggle_contribution') {
             const key = String(options.contributionKey || '');
-            if (!key || !contributions?.setHidden) throw new Error('Composer control is unavailable.');
+            if (!key || !contributions?.setHidden) throw new Error(tx('Composer control is unavailable.'));
             const hidden = options.contributionHidden !== 'true';
             await contributions.setHidden(key, hidden);
-            showToast(`${contributions.byKey(key)?.label || 'Composer control'} ${hidden ? 'hidden' : 'shown'}`, 'ok');
+            showToast(fmt(hidden ? '{control} hidden' : '{control} shown', { control: contributions.byKey(key)?.label || { own: 'Composer control' } }), 'ok');
             return false;
         }
         if (action === 'open_detail') { openInstalledSheet(name, options.node); return false; }
@@ -1209,8 +1209,8 @@ export function initSkills(ctx = {}) {
         }
         if (action === 'review' || action === 'rereview') {
             const ok = await openConfirmDialog({
-                title: `Review ${name}?`,
-                body: `Ouroboros reviews ${name} on this computer: its files go to your review models. It can take a while and runs in the background.`,
+                title: fmt('Review {name}?', { name }),
+                body: fmt('Ouroboros reviews {name} on this computer: its files go to your review models. It can take a while and runs in the background.', { name }),
                 confirmLabel: 'Review',
             });
             if (!ok) return false;
@@ -1219,9 +1219,9 @@ export function initSkills(ctx = {}) {
         }
         if (action === 'continue_review') {
             const saved = continuableReview(await currentSkill(name));
-            if (!saved) { showToast(`${name}: no stopped review of these files is left to continue.`, 'warn'); return false; }
+            if (!saved) { showToast(fmt('{name}: no stopped review of these files is left to continue.', { name }), 'warn'); return false; }
             const ok = await openConfirmDialog({
-                title: `Continue the review of ${name}?`,
+                title: fmt('Continue the review of {name}?', { name }),
                 body: 'The reviewer that stopped continues its saved work on the files it was reviewing. It uses your review models again and runs in the background.',
                 confirmLabel: 'Continue review',
             });
@@ -1246,7 +1246,7 @@ export function initSkills(ctx = {}) {
             if (stillWorking(name, result)) return true;  // not confirmed yet: the card follows its job
             if (result?.ok) {
                 readConnectedServers();
-                showToast(`${name}: ${result.changed === false ? 'tools already configured' : 'tools configured'}. Its own instructions say what else they need.`, 'ok');
+                showToast(fmt(result.changed === false ? '{name}: tools already configured. Its own instructions say what else they need.' : '{name}: tools configured. Its own instructions say what else they need.', { name }), 'ok');
             }
             return Boolean(result);
         }
@@ -1257,7 +1257,7 @@ export function initSkills(ctx = {}) {
             if (result && !stillWorking(name, result)) {
                 const loaded = result.extension_action === 'extension_loaded';
                 const problem = result.setup_error || result.load_error;
-                showToast(`${name}: access granted${loaded ? ' and it started' : ''}${problem ? `, but it couldn’t start: ${problem}` : ''}`, problem ? 'warn' : 'ok');
+                showToast(fmt(`{name}: access granted${loaded ? ' and it started' : ''}${problem ? ', but it couldn’t start: {problem}' : ''}`, { name, problem }), problem ? 'warn' : 'ok');
                 emitSkillLifecycle('grant', name, result);
             }
             return true;
@@ -1271,14 +1271,14 @@ export function initSkills(ctx = {}) {
         const lines = candidates.map((skill) => `${skill.name} ${versionText(skill.install.release?.version || skill.version)} → ${versionText(skill.install.update_available.version)}`);
         const ok = await openConfirmDialog({
             title: `Update ${plural(candidates.length, 'skill')}?`,
-            body: `${lines.join(', ')}. Not included: skills you changed here and updates from sources that review each skill; each of those updates from its own card.`,
+            body: fmt('{updates}. Not included: skills you changed here and updates from sources that review each skill; each of those updates from its own card.', { updates: lines.join(', ') }),
             confirmLabel: `Update ${candidates.length}`,
         });
         if (!ok) return;
         let failed = 0;
         for (const skill of candidates) {
             try { await skillSourcesApi.updateSkill(skill.name, 'replace', skill.install.update_available.digest, skill.content_hash || ''); }
-            catch (err) { failed += 1; showToast(`${skill.name}: ${err.message || err}`, 'danger'); }
+            catch (err) { failed += 1; showToast(fmt('{name}: {error}', { name: skill.name, error: err.message || err }), 'danger'); }
         }
         showToast(failed ? `${candidates.length - failed} of ${candidates.length} updates started` : `${plural(candidates.length, 'update')} started`, failed ? 'warn' : 'ok');
         emitSkillLifecycle('update_all', '');
@@ -1327,7 +1327,7 @@ export function initSkills(ctx = {}) {
             }
         } catch (err) {
             if (err.cancelled) refresh = false;
-            showToast(`${name}: ${err.message || err}`, err.cancelled ? 'warn' : 'danger');
+            showToast(fmt('{name}: {error}', { name, error: err.message || err }), err.cancelled ? 'warn' : 'danger');
         } finally {
             actionTarget.disabled = false;
             if (hadFocus && actionTarget.isConnected && (!document.activeElement || document.activeElement === document.body)) {
@@ -1359,7 +1359,7 @@ export function initSkills(ctx = {}) {
             if (err.cancelled) refresh = false;
             target.checked = !wantsEnabled;
             target.setAttribute('aria-checked', (!wantsEnabled).toString());
-            showToast(`${name}: ${err.message || err}`, err.cancelled ? 'warn' : 'danger');
+            showToast(fmt('{name}: {error}', { name, error: err.message || err }), err.cancelled ? 'warn' : 'danger');
         } finally {
             target.disabled = false;
             delete target.dataset.skillPending;
@@ -1424,7 +1424,7 @@ export function initSkills(ctx = {}) {
                 const changed = await runInstalledAction(name, action, options);
                 if (changed !== false) await readInstalled({ quiet: true });
             } catch (err) {
-                if (!err.cancelled) (options?.notice || showToast)(`${name}: ${err.message || err}`, 'danger');
+                if (!err.cancelled) (options?.notice || showToast)(fmt('{name}: {error}', { name, error: err.message || err }), 'danger');
             }
         },
         confirmFirstStart: async (sourceId, canOpen = () => true) => {
@@ -1444,7 +1444,7 @@ export function initSkills(ctx = {}) {
             other: { name: item.name, official: item.official, source: item.source_name, owner: item.owner, version: item.version,
                 popularity: popularityText(item), description: item.description },
         }),
-        toast: (message, tone) => showToast(message, tone),
+        toast: (message, tone, options) => showToast(message, tone, options),
         pageModuleFacts,
         showInstalled: async (name, opener) => {
             const beforeOpen = listingReadController;
@@ -1511,7 +1511,7 @@ export function initSkills(ctx = {}) {
             // Browse and Sources say facts of the installed list too (an entry's installed state, Built in's count).
             else await Promise.all([activeTab === 'browse' ? browse.refresh() : sourcesView.refresh(), readInstalled({ quiet: true })]);
         } catch (err) {
-            if (!destroyed) showToast(`Skills view failed: ${err.message || err}`, 'danger');
+            if (!destroyed) showToast(fmt('Skills view failed: {error}', { error: err.message || err }), 'danger');
         } finally {
             if (!destroyed) {
                 refreshBtn.disabled = false;

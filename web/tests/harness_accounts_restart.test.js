@@ -12,6 +12,8 @@ import {
     restartOffered,
     restartOutcomeNote,
 } from '../modules/claudexor_restart.js';
+import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
+import { overlaid } from './helpers/overlay_page.js';
 import { RESTART_ENDPOINT, STATUS_ENDPOINT, STATUS_READ_LIFETIME_MS, WAKE_ENDPOINT, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
 import {
     destroyHarnessAccounts,
@@ -626,4 +628,19 @@ test('a press previews, asks in the in-app dialog and restarts only on confirm',
         store.dispose();
         Object.assign(globalThis, prior);
     }
+});
+
+test('a run\'s project and ids and the engine\'s errors are never asked of the translator; the question\'s own words are', () => {
+    const asks = preview({ status: 'known', total: 1, ouroboros: 1, other: 0 });
+    asks.runs.items = [item('run-quill', 'ouroboros', { project: 'Settings', task_id: 'task-quill' })];
+    asks.runs.error = 'quill: socket closed';
+    const { page, asked } = overlaid(() => {
+        const copy = restartConfirmCopy(asks);
+        const notes = [{ stop: 'stopped', serving: false, error: 'quill: exit 1' }, { stop: 'none', serving: false }].map((receipt) => restartOutcomeNote(receipt).text);
+        return renderConfirmDialogDetails(copy.details) + [copy.body, ...notes].map((line) => `<p>${line}</p>`).join('');
+    });
+    assert.deepEqual(asked.filter((key) => /quill|bbbb/i.test(key)), []);
+    assert.match(page.querySelectorAll('dd').find((value) => value.textContent.includes('run-quill')).textContent, /^codex · Settings · running since .* · subagent · task task-quill · run-quill$/);
+    for (const key of ['Ouroboros run', 'Serving engine', 'Why the runs are not counted', '{state} since {time}', 'running', 'task {id}',
+        'Claudexor stopped and did not start again: {error}.', 'Claudexor did not start.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

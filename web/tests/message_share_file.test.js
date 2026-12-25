@@ -82,7 +82,7 @@ test('a chart’s data table keeps every value: points by series, x, y and r; a 
     assert.equal(renderChartDataTable({ data: { labels: ['Museum', 'Cafe'], datasets: [{ label: 'Euro', data: [24, null] }] } }, 'Budget', true),
         '<details class="widget-chart-data" open><summary>View Budget data</summary>'
         + '<div class="widget-table-wrap scroll-fade-x" data-widget-scroll-region="Budget"><table class="widget-table">'
-        + '<thead><tr><th>Label</th><th>Euro</th></tr></thead><tbody><tr><th scope="row">Museum</th><td data-label="Euro">24</td></tr>'
+        + '<thead><tr><th>Label</th><th data-i18n-authored>Euro</th></tr></thead><tbody data-i18n-authored><tr><th scope="row">Museum</th><td data-label="Euro">24</td></tr>'
         + '<tr><th scope="row">Cafe</th><td data-label="Euro">—</td></tr></tbody></table></div></details>', 'labelled numbers read as before');
     assert.doesNotMatch(renderChartDataTable({ data: { labels: [], datasets: [] } }, 'chart', false), /Series/, 'an empty chart keeps its labelled head');
 });
@@ -120,7 +120,7 @@ const drawnFacts = (chart) => chart.data.datasets.map((dataset, index) => {
             parsed._custom ? `${parsed._custom.start} – ${parsed._custom.end}` : parsed[vScale.axis]];
     });
 });
-const tableHead = (html) => [...html.match(/<thead><tr>(.*?)<\/tr><\/thead>/)[1].matchAll(/<th>(.*?)<\/th>/g)].map(([, cell]) => cell);
+const tableHead = (html) => [...html.match(/<thead><tr>(.*?)<\/tr><\/thead>/)[1].matchAll(/<th(?: data-i18n-authored)?>(.*?)<\/th>/g)].map(([, cell]) => cell);
 const bars = (options, data, datasets = [{ label: 'Hours', data: [[8, 12], [13, 17]] }]) => ({ type: 'bar', options, data: { ...data, datasets } });
 const lines = (options, data, datasets) => ({ type: 'line', options, data: { ...data, datasets } });
 

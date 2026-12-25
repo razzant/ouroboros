@@ -471,15 +471,19 @@ def _completion(content):
     ("high", "light", "", None), ("none", "main", "", {"enable_thinking": False}),
     ("low", "main", "", {"enable_thinking": True}), ("high", "lead", "", {"enable_thinking": True}),
     ("medium", "fallback:0", "main", {"enable_thinking": True}), ("none", "fallback:0", "lead", {"enable_thinking": False}),
-    ("low", "fallback:0", "", None), ("medium", "fallback:1", "subagent:reader", None),
+    ("low", "fallback:0", "", None), ("medium", "fallback:1", "subagent:reader", {"enable_thinking": True}),
+    ("high", "consciousness", "", {"enable_thinking": True}), ("none", "consciousness", "", {"enable_thinking": False}),
+    ("medium", "subagent:reader", "", {"enable_thinking": True}), ("high", "reviewer:own", "", {"enable_thinking": True}),
 ], ids=["none", "low-unnamed", "low-safety", "high-light", "none-main", "low-main", "high-lead", "medium-mains-fallback",
-        "none-leads-fallback", "low-safetys-fallback", "medium-a-childs-fallback"])
+        "none-leads-fallback", "low-safetys-fallback", "medium-a-childs-fallback", "high-wake-up", "none-wake-up",
+        "medium-child", "high-reviewer"])
 def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkeypatch, tmp_path, effort, model_role,
                                                                  work_role, switch):
     """The count (``/extras/measure_chat``) and the generation the SDK sends carry the same switch, and the
-    count's fingerprint names it: off for ``none``; on for any other effort of Main's own work, on its fallback rows
-    too (the loop names the work a ``fallback:N`` send serves; Safety's own chain names none); for any other call no
-    switch, the template's own default (Safety's 60 s and 2,000 tokens assume it)."""
+    count's fingerprint names it: off for ``none``; on for any other effort of the mind's own work (Main's, a wake-up's,
+    a helper's, a reviewer's: the same model thought in the chat and answered them without a thought), on its fallback
+    rows too (the loop names the work a ``fallback:N`` send serves; Safety's own chain names none); for a service call
+    no switch, the template's own default (Safety's 60 s and 2,000 tokens assume it)."""
     from ouroboros import usage_accounting
     from ouroboros.local_model_server import input_fingerprint
 

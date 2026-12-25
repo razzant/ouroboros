@@ -91,13 +91,17 @@ def test_assignment_tick_already_folds_lost_consumption(host, monkeypatch, clock
     assert execution_elapsed_seconds(workers.RUNNING['held'], clock[0]) == pytest.approx(90)
 
 
-def test_consumed_worker_death_obeys_the_ordinary_crash_retry_limit(host, monkeypatch, clock):  # noqa: F811
+@pytest.mark.parametrize("crashes", [0, 1], ids=["first-crash", "second-crash"])
+def test_a_consumed_resume_leaves_the_one_crash_retry(host, monkeypatch, clock, crashes):  # noqa: F811
+    """The attempt was raised by a return, and no process had died: the first death is retried, the second is not."""
     from supervisor import worker_health
     from ouroboros.task_results import load_task_result
     from tests.test_worker_crash_retry import _make_worker
 
     _consumed(host, monkeypatch, clock)
     meta = workers.RUNNING['held']
+    meta['task']['_worker_crashes'] = crashes
+    monkeypatch.setattr(workers, 'QUEUE_MAX_RETRIES', 1)
     worker = _make_worker(busy_task_id='held', exitcode=1)
     worker.reaping = True
     workers.WORKERS[0] = worker
@@ -115,6 +119,9 @@ def test_consumed_worker_death_obeys_the_ordinary_crash_retry_limit(host, monkey
                         lambda *_a, **_k: {'terminal_source_present': False})
     worker_health.recover_confirmed_dead_worker(job)
     result = load_task_result(host.root, 'held')
+    if not crashes:
+        assert result['status'] == 'interrupted' and [row['_worker_crashes'] for row in host.pending] == [1]
+        return
     assert result['status'] == 'failed' and result['reason_code'] == 'worker_crash_retry_exhausted'
     assert not host.pending
 

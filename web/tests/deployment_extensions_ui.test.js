@@ -65,7 +65,7 @@ test('the list says every unmet requirement, a missing package included, and not
         detail: 'No package named audit_log is installed.' }] };
     const notice = renderRequirementNotice(deployment);
     assert.match(notice, /Your organization requires an extension skill that isn’t ready here\./);
-    assert.match(notice, /<li data-required-name="audit_log"><code data-i18n-authored>audit_log<\/code> · No package named audit_log is installed\.<\/li>/);
+    assert.match(notice, /<li data-required-name="audit_log"><code data-i18n-authored>audit_log<\/code> · <span data-i18n-authored>No package named audit_log is installed\.<\/span><\/li>/);
     assert.doesNotMatch(notice, /data-required-name="error_tracker"/, 'a running one is not listed');
     assert.match(notice, /Seen by the server process; each worker checks its own before it starts work\./);
     assert.equal(renderRequirementNotice({ when_unmet: 'hold', required: [MET] }), '');

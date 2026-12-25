@@ -183,7 +183,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "9d53b584afe27c16ff4bac7dd10fe6bf821f616b78e358a36c4f86e46f07d1b2",
               "accepted_profile_fingerprint": "9d53b584afe27c16ff4bac7dd10fe6bf821f616b78e358a36c4f86e46f07d1b2",
-              "candidate_sha256": "44929d2f06ad18158164c1a1d4d58a867ecef72c11a8828fe06201769ef72e09",
+              "candidate_sha256": "bfcdf3d3804a4657b9bf53a2ee9b4046463d2244449629be6f966121f04730a9",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -220,6 +220,7 @@
               "output_config": {
                 "effort": "high"
               },
+              "stream": true,
               "system": [
                 {
                   "cache_control": {
@@ -259,7 +260,7 @@
                 }
               ]
             },
-            "payload_sha256": "44929d2f06ad18158164c1a1d4d58a867ecef72c11a8828fe06201769ef72e09"
+            "payload_sha256": "bfcdf3d3804a4657b9bf53a2ee9b4046463d2244449629be6f966121f04730a9"
           }
         ],
         "pricing_calls": [
@@ -284,8 +285,8 @@
             "source": "llm.anthropic",
             "model": "anthropic/claude-sonnet-4-6",
             "provider": "anthropic",
-            "candidate_raw_sha256": "44929d2f06ad18158164c1a1d4d58a867ecef72c11a8828fe06201769ef72e09",
-            "candidate_raw_size_bytes": 544,
+            "candidate_raw_sha256": "bfcdf3d3804a4657b9bf53a2ee9b4046463d2244449629be6f966121f04730a9",
+            "candidate_raw_size_bytes": 558,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 3,
@@ -467,7 +468,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "9d53b584afe27c16ff4bac7dd10fe6bf821f616b78e358a36c4f86e46f07d1b2",
               "accepted_profile_fingerprint": "9d53b584afe27c16ff4bac7dd10fe6bf821f616b78e358a36c4f86e46f07d1b2",
-              "candidate_sha256": "bb80cf8dd4d0832b251bcec5536a529890d79c3cb90a0f5b2c1378bf1af8026e",
+              "candidate_sha256": "30862e80ea87e30a749eb216deb62b8d3761f63f0da11b674b8a6e15b471a7dc",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -552,6 +553,7 @@
               "output_config": {
                 "effort": "medium"
               },
+              "stream": true,
               "thinking": {
                 "type": "adaptive"
               },
@@ -581,7 +583,7 @@
                 }
               ]
             },
-            "payload_sha256": "bb80cf8dd4d0832b251bcec5536a529890d79c3cb90a0f5b2c1378bf1af8026e"
+            "payload_sha256": "30862e80ea87e30a749eb216deb62b8d3761f63f0da11b674b8a6e15b471a7dc"
           }
         ],
         "pricing_calls": [
@@ -603,8 +605,8 @@
             "source": "llm.anthropic",
             "model": "anthropic/claude-sonnet-4-6",
             "provider": "anthropic",
-            "candidate_raw_sha256": "bb80cf8dd4d0832b251bcec5536a529890d79c3cb90a0f5b2c1378bf1af8026e",
-            "candidate_raw_size_bytes": 932,
+            "candidate_raw_sha256": "30862e80ea87e30a749eb216deb62b8d3761f63f0da11b674b8a6e15b471a7dc",
+            "candidate_raw_size_bytes": 946,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 3,
@@ -744,7 +746,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "36c065e9a49329030370c7af0ca91254c3023880b51959e4a73b8cad720c3922",
               "accepted_profile_fingerprint": "36c065e9a49329030370c7af0ca91254c3023880b51959e4a73b8cad720c3922",
-              "candidate_sha256": "030a6e3116f8715594966ed1f90da0ce0ee9d5c5ecae1501aa22219e96c73d89",
+              "candidate_sha256": "2355d23da6a6e1312bc6dd98630fd28041e05212b66bb95d930021754a2986d7",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -781,6 +783,7 @@
               "output_config": {
                 "effort": "low"
               },
+              "stream": true,
               "system": [
                 {
                   "text": "stable policy prefix",
@@ -819,7 +822,7 @@
                 }
               ]
             },
-            "payload_sha256": "030a6e3116f8715594966ed1f90da0ce0ee9d5c5ecae1501aa22219e96c73d89"
+            "payload_sha256": "2355d23da6a6e1312bc6dd98630fd28041e05212b66bb95d930021754a2986d7"
           }
         ],
         "pricing_calls": [
@@ -841,8 +844,8 @@
             "source": "llm.anthropic",
             "model": "anthropic/claude-sonnet-4-6",
             "provider": "anthropic",
-            "candidate_raw_sha256": "030a6e3116f8715594966ed1f90da0ce0ee9d5c5ecae1501aa22219e96c73d89",
-            "candidate_raw_size_bytes": 525,
+            "candidate_raw_sha256": "2355d23da6a6e1312bc6dd98630fd28041e05212b66bb95d930021754a2986d7",
+            "candidate_raw_size_bytes": 539,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 3,
@@ -1139,7 +1142,7 @@
               "reason_code": "provider_unsupported_field",
               "source_profile_fingerprint": "e9d3d30e6fd740d183ba689ac500895f5c141295a130a3c7c3d83b1f348c47c4",
               "accepted_profile_fingerprint": "e9d3d30e6fd740d183ba689ac500895f5c141295a130a3c7c3d83b1f348c47c4",
-              "candidate_sha256": "122186b8777e106bedf3ddee1d15886b19321dfd2686e98a83746d90d693a791",
+              "candidate_sha256": "916f2ae75151a799b11e42246abb1fa7a3211b5d156c1f354c91f9de9a2597ca",
               "ladder_ordinal": 2,
               "applied_actions": [
                 {
@@ -1188,6 +1191,7 @@
               "output_config": {
                 "effort": "medium"
               },
+              "stream": true,
               "system": [
                 {
                   "text": "stable policy prefix",
@@ -1199,7 +1203,7 @@
                 "type": "adaptive"
               }
             },
-            "payload_sha256": "989eefbe3959f85c4340acb5e913519f9d72e64d0c5bc1583dd7e82ab97b21cf"
+            "payload_sha256": "4c85eda224e93b2698baadf5773e8f3446d36a32b74455aff2c672f560be66dc"
           },
           {
             "transport": "requests.post",
@@ -1228,6 +1232,7 @@
               "output_config": {
                 "effort": "medium"
               },
+              "stream": true,
               "system": [
                 {
                   "text": "stable policy prefix",
@@ -1238,7 +1243,7 @@
                 "type": "adaptive"
               }
             },
-            "payload_sha256": "122186b8777e106bedf3ddee1d15886b19321dfd2686e98a83746d90d693a791"
+            "payload_sha256": "916f2ae75151a799b11e42246abb1fa7a3211b5d156c1f354c91f9de9a2597ca"
           }
         ],
         "pricing_calls": [
@@ -1260,8 +1265,8 @@
             "source": "llm.anthropic",
             "model": "anthropic/claude-sonnet-4-6",
             "provider": "anthropic",
-            "candidate_raw_sha256": "989eefbe3959f85c4340acb5e913519f9d72e64d0c5bc1583dd7e82ab97b21cf",
-            "candidate_raw_size_bytes": 262,
+            "candidate_raw_sha256": "4c85eda224e93b2698baadf5773e8f3446d36a32b74455aff2c672f560be66dc",
+            "candidate_raw_size_bytes": 276,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "unresolved",
             "transitions": 4
@@ -1270,8 +1275,8 @@
             "source": "llm.anthropic",
             "model": "anthropic/claude-sonnet-4-6",
             "provider": "anthropic",
-            "candidate_raw_sha256": "122186b8777e106bedf3ddee1d15886b19321dfd2686e98a83746d90d693a791",
-            "candidate_raw_size_bytes": 244,
+            "candidate_raw_sha256": "916f2ae75151a799b11e42246abb1fa7a3211b5d156c1f354c91f9de9a2597ca",
+            "candidate_raw_size_bytes": 258,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 3,
@@ -1348,6 +1353,7 @@
               "output_config": {
                 "effort": "medium"
               },
+              "stream": true,
               "system": [
                 {
                   "text": "stable policy prefix",
@@ -1358,7 +1364,7 @@
                 "type": "adaptive"
               }
             },
-            "payload_sha256": "122186b8777e106bedf3ddee1d15886b19321dfd2686e98a83746d90d693a791"
+            "payload_sha256": "916f2ae75151a799b11e42246abb1fa7a3211b5d156c1f354c91f9de9a2597ca"
           }
         ],
         "physical_attempts": [
@@ -1366,8 +1372,8 @@
             "source": "llm.anthropic",
             "model": "anthropic/claude-sonnet-4-6",
             "provider": "anthropic",
-            "candidate_raw_sha256": "122186b8777e106bedf3ddee1d15886b19321dfd2686e98a83746d90d693a791",
-            "candidate_raw_size_bytes": 244,
+            "candidate_raw_sha256": "916f2ae75151a799b11e42246abb1fa7a3211b5d156c1f354c91f9de9a2597ca",
+            "candidate_raw_size_bytes": 258,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "unresolved",
             "transitions": 4
@@ -1500,7 +1506,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "9d53b584afe27c16ff4bac7dd10fe6bf821f616b78e358a36c4f86e46f07d1b2",
               "accepted_profile_fingerprint": "9d53b584afe27c16ff4bac7dd10fe6bf821f616b78e358a36c4f86e46f07d1b2",
-              "candidate_sha256": "175144b3f159dfa852e98364b13d88a0561ce82382d4265ac49adf61ccba7a78",
+              "candidate_sha256": "4ea8e45abcfde008a76dc98c4d763b38b35a2d059910393eab0cdbd99ba20499",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -1537,6 +1543,7 @@
               "output_config": {
                 "effort": "medium"
               },
+              "stream": true,
               "system": [
                 {
                   "cache_control": {
@@ -1569,7 +1576,7 @@
                 }
               ]
             },
-            "payload_sha256": "175144b3f159dfa852e98364b13d88a0561ce82382d4265ac49adf61ccba7a78"
+            "payload_sha256": "4ea8e45abcfde008a76dc98c4d763b38b35a2d059910393eab0cdbd99ba20499"
           }
         ],
         "pricing_calls": [
@@ -1591,8 +1598,8 @@
             "source": "llm.anthropic",
             "model": "anthropic/claude-sonnet-4-6",
             "provider": "anthropic",
-            "candidate_raw_sha256": "175144b3f159dfa852e98364b13d88a0561ce82382d4265ac49adf61ccba7a78",
-            "candidate_raw_size_bytes": 448,
+            "candidate_raw_sha256": "4ea8e45abcfde008a76dc98c4d763b38b35a2d059910393eab0cdbd99ba20499",
+            "candidate_raw_size_bytes": 462,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 3,

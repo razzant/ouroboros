@@ -197,7 +197,7 @@ class BodyPack:
                 + ("On this engine each book is one file, and a chapter begins at its title: "
                    + ", ".join(f"`{path}`" for path in copies.values()) + ". The other documents the map names are not here: "
                    "name the one you lack, and the author can attach it to the next ask."
-                   if copies else f"Its paths lie under `{self.root}`.")
+                   if copies else f"Its paths lie under `{self.root}`, a listed name in place of `<name>`.")
                 + f"\n\n{books}\n\n---\n\n"
                 + design_navigation(self.design, source=copies.get("DESIGN.md", "docs/DESIGN.md") if copies
                                     else str(self.root / "docs/DESIGN.md"))

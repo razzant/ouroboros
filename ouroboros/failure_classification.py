@@ -1438,7 +1438,8 @@ def confirmed_api_key_refusal(error: Exception, *, model: str, use_local: bool) 
                                   answer=answer, kimi_kind=(getattr(error, "kimi_code_refusal", None) or ("",))[0])
 
 
-def provider_code_kind(provider_code: str, non_retryable_markers: Mapping[str, Tuple[str, ...]]) -> str:
+def provider_code_kind(provider_code: str, non_retryable_markers: Mapping[str, Tuple[str, ...]], bare: Any = ()) -> str:
+    """The kind a code names, by a marker that is the code or stands in it (a ``bare`` one: only as the whole code)."""
     code = str(provider_code or "").strip().lower()
     if not code:
         return ""
@@ -1447,7 +1448,7 @@ def provider_code_kind(provider_code: str, non_retryable_markers: Mapping[str, T
             return kind
         for marker in markers:
             normalized = str(marker).lower()
-            if code == normalized or (not normalized.isdigit() and normalized in code):
+            if code == normalized or (not normalized.isdigit() and normalized not in bare and normalized in code):
                 return kind
     return ""
 

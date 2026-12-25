@@ -3,7 +3,11 @@
  * what its preflight read (address, machine, system user, what it would install), the one explicit Install press for
  * an empty server, "installed, not running", and an install that did not finish said only as far as Claudexor knows
  * it, with a read-only Check again. Pure rendering; mountEnginePage (settings_engine_connections.js) owns the page. */
+import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
+
+/** A computer's name or a folder inside a sentence that also holds a command: shown as written, never translated. */
+const own = (words) => `<span data-i18n-authored>${escapeHtml(words)}</span>`;
 
 /** The default data home in remote_engines.DEFAULT_ENGINE_HOME, not the install folder. */
 const DEFAULT_ENGINE_HOME = '~/.claudexor/v3';
@@ -22,11 +26,11 @@ const START_MORE = '<details class="ui-disclosure"><summary>On logout and restar
     + 'It assumes the standard Claudexor environment, with no CLAUDEXOR_CONFIG_DIR; with a custom one, start it the way that '
     + 'setup does. The server setting for keeping this user’s services running after logout is called linger. Ouroboros does not change it.</p></details>';
 
-/** The caller has escaped the label; the custom data home remains display text only. */
+/** The caller has made the label markup (`own`); the custom data home remains display text only. */
 function startHtml(preflight, label, engineHome) {
     const target = String(preflight?.server?.target || '');
     if (namesStart(preflight, engineHome)) return `Start it there as that user: <code>${escapeHtml(ENGINE_START_COMMAND)}</code>. ${KEEP_FIRST} ${CHECK_FIRST}`;
-    if (target.startsWith('linux-')) return `Start the engine Ouroboros reads there (${escapeHtml(String(engineHome).trim())}) the way its own setup does, as that user, in a service with Delegate=yes. ${CHECK_FIRST}`;
+    if (target.startsWith('linux-')) return `Start the engine Ouroboros reads there (${own(String(engineHome).trim())}) the way its own setup does, as that user, in a service with Delegate=yes. ${CHECK_FIRST}`;
     if (target.startsWith('darwin-')) return `Remote sessions need a Linux server in this version, so no start is named for ${label}.`;
     return `Ouroboros could not tell which system ${label} runs; remote sessions need a Linux server, so no start is named.`;
 }
@@ -48,16 +52,17 @@ export function installFacts(preflight, beforePress = false) {
         ['System user', server.user ? `${server.user}${server.uid !== undefined ? ` (uid ${server.uid})` : ''}${server.home ? ` · home ${server.home}` : ''}` : ''],
     ];
     if (preflight?.state === 'empty') {
-        rows.push(['Installs', install.version ? `Claudexor ${install.version}${build(install.buildSha)}, signed release` : 'Claudexor']);
-        rows.push(['Into', `${install.root || 'its own folder'}, as that user, without administrator rights (no sudo)`]);
+        rows.push(['Installs', install.version ? fmt('Claudexor {version}, signed release', { version: `${install.version}${build(install.buildSha)}` }) : 'Claudexor']);
+        rows.push(['Into', fmt('{folder}, as that user, without administrator rights (no sudo)', { folder: install.root || { own: 'its own folder' } })]);
     } else if (preflight?.state === 'installed') {
-        rows.push(['Installed', runtime.version ? `Claudexor ${runtime.version}${build(runtime.buildSha)}` : 'Claudexor']);
+        rows.push(['Installed', runtime.version ? fmt('Claudexor {version}', { version: `${runtime.version}${build(runtime.buildSha)}` }) : 'Claudexor']);
     }
     return rows.filter(([, value]) => value).map(([title, value]) => ({ title, value }));
 }
 
+const THEIR_WORDS = new Set(['Address', 'Machine', 'Host key', 'Host keys', 'System user']);  // names and keys, never translated
 const factsHtml = (rows) => rows.map((row) => `<div class="ui-row settings-row" data-kind="custom" data-install-fact>
-        <p class="ui-row-title">${escapeHtml(row.title)}</p><div class="ui-row-meta">${escapeHtml(row.value)}</div></div>`).join('');
+        <p class="ui-row-title">${escapeHtml(row.title)}</p><div class="ui-row-meta"${THEIR_WORDS.has(row.title) ? ' data-i18n-authored' : ''}>${escapeHtml(row.value)}</div></div>`).join('');
 
 /** What an install that did not finish leaves known, from Claudexor's own answer only (`code`, `context.activated`:
  *  true or false only where Claudexor proved it): a title and the sentences, never more than it said. A lost answer
@@ -70,17 +75,17 @@ export function installOutcomeWords(answer, label) {
     let title = 'The install did not finish';
     if (unknown) {
         title = 'Outcome unknown';
-        lines.push(context.activated === true
-            ? `Claudexor says this install activated its runtime on ${label}; the read-only check after that did not confirm it.`
-            : `Whether the install changed ${label} is unknown.`);
+        lines.push(fmt(context.activated === true
+            ? 'Claudexor says this install activated its runtime on {name}; the read-only check after that did not confirm it.'
+            : 'Whether the install changed {name} is unknown.', { name: label }));
     } else if (answer?.code === 'preflight_changed') {
         title = 'The server changed';
-        lines.push(`${label} no longer matches the check you were shown.`);
+        lines.push(fmt('{name} no longer matches the check you were shown.', { name: label }));
     }
-    if (context.activated === false) lines.push('Claudexor says it was not activated.');
+    if (context.activated === false) lines.push(tx('Claudexor says it was not activated.'));
     if (said) lines.push(said);
-    if (unknown) lines.push('Only a read that finds exactly the runtime this install was activating, on the same server and account, counts as this install.');
-    lines.push('Check again reads the server without changing it; nothing is installed again unless you press Install again.');
+    if (unknown) lines.push(tx('Only a read that finds exactly the runtime this install was activating, on the same server and account, counts as this install.'));
+    lines.push(tx('Check again reads the server without changing it; nothing is installed again unless you press Install again.'));
     return { title, lines };
 }
 
@@ -106,33 +111,36 @@ export function installHtml(preflight, label, last = null, engineHome = '') {
         const { title, lines } = installOutcomeWords(last, label);
         const facts = installFacts(preflight);
         return `<h3 class="settings-card-title">${escapeHtml(title)}</h3>
-        <p class="settings-card-lead" data-install-outcome data-tone="warn">${lines.map(escapeHtml).join(' ')}</p>
+        <p class="settings-card-lead" data-install-outcome data-tone="warn">${escapeHtml(lines.reduce((text, line) => fmt('{text} {line}', { text, line })))}</p>
         ${facts.length ? `<div class="settings-rows">${factsHtml(facts)}</div>` : ''}
         <div class="ui-action-row"><button type="button" class="btn btn-default" data-engine-preflight>Check again</button>
             <span class="ui-result" data-install-result role="status" aria-live="polite"></span></div>`;
     }
     if (!preflight) return '';
     if (preflight.ok === false) {
-        return `<h3 class="settings-card-title">The install check did not answer</h3><p class="settings-card-lead">${escapeHtml(
-            preflight.message || preflight.code || 'Claudexor could not check an install there.')}</p>${earlierNote(preflight)}`;
+        const why = preflight.message || preflight.code;
+        return `<h3 class="settings-card-title">The install check did not answer</h3><p class="settings-card-lead"${why ? ' data-i18n-authored' : ''}>${
+            escapeHtml(why || 'Claudexor could not check an install there.')}</p>${earlierNote(preflight)}`;
     }
     const facts = installFacts(preflight, preflight.state === 'empty');
     const rows = facts.length ? `<div class="settings-rows">${factsHtml(facts)}</div>` : '';
     if (preflight.state === 'blocked') {
-        return `<h3 class="settings-card-title">Claudexor cannot be installed there</h3><p class="settings-card-lead">${escapeHtml(
-            preflight.problem?.message || preflight.problem?.code || 'Claudexor named no reason.')}</p>${rows}${earlierNote(preflight)}`;
+        const why = preflight.problem?.message || preflight.problem?.code;
+        return `<h3 class="settings-card-title">Claudexor cannot be installed there</h3><p class="settings-card-lead"${why ? ' data-i18n-authored' : ''}>${
+            escapeHtml(why || 'Claudexor named no reason.')}</p>${rows}${earlierNote(preflight)}`;
     }
     if (preflight.state === 'installed') {
-        const earlier = preflight.after_unknown ? ` ${readBackWords(preflight)}` : '';
+        const earlier = preflight.after_unknown ? ` ${tx(readBackWords(preflight))}` : '';
         if (preflight.engine !== 'not_running') {
             // Installed is known; whether its engine runs is not, until an ordinary Check reads it. Nothing installs again.
-            const why = preflight.why ? ` The last read did not tell: ${preflight.why}.` : '';
+            const why = preflight.why ? ` ${fmt('The last read did not tell: {reason}.', { reason: preflight.why })}` : '';
             return `<h3 class="settings-card-title">Installed</h3>
-        <p class="settings-card-lead" data-install-installed>Claudexor is installed on ${escapeHtml(label)}. Whether its engine runs there is not known yet.${escapeHtml(why)} Check reads it; nothing is installed again.${earlier}</p>${rows}
+        <p class="settings-card-lead" data-install-installed>${escapeHtml(fmt('Claudexor is installed on {name}. Whether its engine runs there is not known yet.{why} Check reads it; nothing is installed again.{earlier}',
+        { name: label, why, earlier }))}</p>${rows}
         <div class="ui-action-row"><button type="button" class="btn btn-default" data-engine-recheck>Check</button></div>`;
         }
         return `<h3 class="settings-card-title">Installed, not running</h3>
-        <p class="settings-card-lead" data-install-installed>Claudexor is installed on ${escapeHtml(label)}. Check found no running engine at the selected home for this SSH user. ${startHtml(preflight, escapeHtml(label), engineHome)} Nothing is installed again.${earlier}</p>${rows}${namesStart(preflight, engineHome) ? START_MORE : ''}
+        <p class="settings-card-lead" data-install-installed>Claudexor is installed on ${own(label)}. Check found no running engine at the selected home for this SSH user. ${startHtml(preflight, own(label), engineHome)} Nothing is installed again.${earlier}</p>${rows}${namesStart(preflight, engineHome) ? START_MORE : ''}
         <div class="ui-action-row"><button type="button" class="btn btn-default" data-engine-recheck>Check</button></div>`;
     }
     if (preflight.state !== 'empty') return '';

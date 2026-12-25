@@ -1916,12 +1916,12 @@ def test_a_work_tree_status_and_diff_run_their_filters_in_the_work_container(env
     diff = git_vcs_ops._git_diff(registry._ctx, _resolved_binding=binding)
     assert "two" in diff  # the worktree change is seen
     assert witness.exists() and set(witness.read_text(encoding="utf-8").split()) == {"1"}  # the filter ran, and only in the container
-    ran = attached(docker, "git diff")
+    ran = attached(docker, " diff --no-ext-diff")
     assert ran and all(str(repo) in call[-1] for call in ran)  # entered by the container, in the repository
     # status reports M from the stat cache without cleaning, but it too runs in the container, so any filter it
     # does invoke runs there and never on the service.
     status = git_vcs_ops._git_status(registry._ctx, _resolved_binding=binding)
-    assert "note.txt" in status and attached(docker, "git status")
+    assert "note.txt" in status and attached(docker, " status --porcelain")
     assert not docker.records()  # every launch's group confirmed ended and its record retired
 
 

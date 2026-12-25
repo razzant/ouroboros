@@ -188,6 +188,7 @@ def new_memory(tag: str, *, profile: Optional[Dict[str, Any]] = None,
         "glossary_hash": "",
         "entries": {},
         "shadow": {},
+        "cleaned": {"at": utc_now_iso(), "removed": 0, "revision": 0},  # nothing from before (i18n_cleanup)
     }
     return doc
 
@@ -453,7 +454,7 @@ def update_memory(drive_root: pathlib.Path, tag: str,
                              plural_categories=plural_categories)
         if expected_revision is not None and doc["revision"] != expected_revision:
             raise RevisionConflict(f"memory revision is {doc['revision']}, expected {expected_revision}")
-        proposed = mutate(doc)
+        before, proposed = doc["revision"], mutate(doc)
         if proposed is None:
             if not created:
                 return doc
@@ -462,6 +463,9 @@ def update_memory(drive_root: pathlib.Path, tag: str,
         else:
             proposed = validate_memory(proposed)
             proposed["revision"] = doc["revision"] + 1
+        mark = proposed.get("cleaned")
+        if isinstance(mark, dict) and mark.get("revision") == before:
+            mark["revision"] = proposed["revision"]  # i18n_cleanup.settled
         proposed["updated_at"] = utc_now_iso()
         atomic_write_json(path, proposed, trailing_newline=True)
         _cache_forget(path)
@@ -802,12 +806,10 @@ def looks_volatile(text: object) -> bool:
     """Shape, not meaning: strings that can never translate (ids, paths, timestamps,
     bare numbers) are refused before the queue so they cannot buy a model call."""
     value = str(text or "").strip()
-    if not value or len(value) > MAX_KEY_CHARS:
+    if not value or len(value) > MAX_KEY_CHARS or _VOLATILE_RE.search(value):
         return True
-    if _VOLATILE_RE.search(value):
-        return True
-    letters = sum(1 for ch in value if ch.isalpha())
-    return letters < 2
+    words = _BRACE_RE.sub("", value)  # as looksVolatile in i18n_keys.js: a slot's name is no word, and English has a Latin letter
+    return not re.search("[A-Za-z]", words) or sum(ch.isalpha() for ch in words) < (2 if words == value else 1)
 
 
 def _subject(key: str, row: Dict[str, Any]) -> str:
@@ -858,8 +860,8 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
             if not key or len(key) > MAX_KEY_CHARS or key in _FORBIDDEN_KEYS or key in refused:
                 dropped += 1
                 continue
-            source_text = split_scope(key)[0] if not is_code_key(key) else key
-            if not is_code_key(key) and looks_volatile(source_text):
+            # A code names a row of a closed table; one with a space is a finished sentence (an older page), never bought.
+            if " " in key if is_code_key(key) else looks_volatile(split_scope(key)[0]):
                 dropped += 1
                 continue
             existing = entries.get(key)
@@ -870,7 +872,7 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
                 if len(entries) >= MAX_PENDING:
                     dropped += 1
                     continue
-                entries[key] = {"context": context, "first_seen": utc_now_iso(), "count": 1,
+                entries[key] = {"context": context, "first_seen": utc_now_iso(), "count": 1, "label": True,  # i18n_cleanup
                                 **({"panel": True} if panel else {}),
                                 **({"host_template": True} if trusted else {})}
             else:
@@ -886,7 +888,7 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
                 if panel and other and ordinary_row(key, existing):
                     dropped += 1  # a window's request for its own English stays as it is, attempts and all
                     continue
-                existing["count"] = int(existing.get("count") or 0) + 1
+                existing.update(count=int(existing.get("count") or 0) + 1, label=True)
                 if not ordinary_row(key, existing):
                     # Nobody else waits for this row: it is the asker's, and other English starts with no attempts.
                     if other:

@@ -40,7 +40,7 @@ export function createDictation({ capture = pageCapture, env = globalThis, readD
     function failed(run, error) {
         if (active !== run) return;
         cancel(error.code || 'failed');
-        notice(error.message || String(error));
+        notice(error.message || String(error), error);
     }
     function start(provider, { lang, owner = 'dictation' } = {}) {
         if (active) return Promise.resolve({ code: 'in_use' });

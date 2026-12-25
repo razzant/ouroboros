@@ -26,6 +26,7 @@ MESSAGES = [{"role": "user", "content": "hello"}]
 GIGA = "gigachat::GigaChat-2"
 CREDENTIALS = "Y3JlZGVudGlhbHM="  # base64, so the library logs no format warning
 PHASES = ("connect", "read", "write", "pool")
+DEFAULT = 2700.0  # OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC, as on every other route
 
 
 def phases(value):
@@ -177,15 +178,16 @@ def test_gigachat_one_send_keeps_first_401(env, monkeypatch, stale_token, window
     assert row["state"] == "unresolved" and row.get("cost_usd") is None
 
 
-def test_without_a_bound_the_callers_timeout_and_the_library_default_are_unchanged(env, monkeypatch):
-    """The caller's timeout replaces the library's 30 s at construction, as before; async used to drop it."""
+def test_a_caller_without_its_own_time_waits_as_on_every_other_route_not_the_librarys_thirty_seconds(env, monkeypatch):
+    """The helper's draft of a memory page names no time of its own: after the library's own 30 s nobody read the answer,
+    which was paid for, and the page stayed unfolded. The caller's timeout replaces the default, as before."""
     seen = gigachat_network(monkeypatch, env)
     client = gigachat_client(monkeypatch)
     for timeout in (45.0, None):
         call(client, timeout=timeout)
 
     assert [(item.kind, item.timeout) for item in seen] == [
-        ("auth", phases(45.0)), ("chat", phases(45.0)), ("auth", phases(30.0)), ("chat", phases(30.0))]
+        ("auth", phases(45.0)), ("chat", phases(45.0)), ("auth", phases(DEFAULT)), ("chat", phases(DEFAULT))]
     assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 2
 
 
@@ -195,7 +197,7 @@ def test_library_requests_outside_an_accounted_send_keep_their_timeout(env, monk
         {"api_key": CREDENTIALS, "base_url": "https://giga.test/api/v1"})
     with model_wait.calendar_scope(datetime.fromtimestamp(102, timezone.utc).isoformat()):
         library.get_token()
-    assert [(item.kind, item.timeout) for item in seen] == [("auth", phases(30.0))]
+    assert [(item.kind, item.timeout) for item in seen] == [("auth", phases(DEFAULT))]
 
 
 def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, monkeypatch):
@@ -240,8 +242,8 @@ def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, m
         thread.join(30)
 
     assert answers == {"bounded": "ok", "unbounded": "ok"}
-    assert seen[:2] == [("auth", phases(30.0)), ("warm-up", phases(30.0))]
-    assert sorted(seen[2:4], key=lambda item: item[0]) == [("bounded", phases(10)), ("unbounded", phases(30.0))]
+    assert seen[:2] == [("auth", phases(DEFAULT)), ("warm-up", phases(DEFAULT))]
+    assert sorted(seen[2:4], key=lambda item: item[0]) == [("bounded", phases(10)), ("unbounded", phases(DEFAULT))]
     assert seen[4:] == [("auth", phases(10)), ("bounded", phases(8))]  # re-auth and re-send see what is left
     assert len(client._gigachat_clients) == 1
     assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 3
@@ -400,7 +402,7 @@ class _SlowChat(BaseHTTPRequestHandler):
 
 
 def test_a_real_loopback_socket_wait_ends_at_the_callers_deadline(tmp_path, monkeypatch):
-    """The library's own 30 s socket would wait out the slow answer; the caller's bound does not."""
+    """The route's own long wait would sit out the slow answer; the caller's bound does not."""
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("TOTAL_BUDGET", "100")
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **k: 0.0)

@@ -124,7 +124,7 @@ def _body_view(system_text, *, flag, required, handbooks):
     task declares mine from a foreign folder; the whole handbook only as the contract's own requirement."""
     from ouroboros.context_layout import INSTALLED_DESIGN
 
-    assert "## Body map" in system_text and "- Review: `docs/development/01-review.md`" in system_text
+    assert "## Body map" in system_text and "`docs/development/<name>.md`:\n01-review: Review" in system_text
     assert (INSTALLED_DESIGN in system_text, DESIGN_BIBLE in system_text) == (flag is True, flag is True)
     assert handbooks == int(required), "only the contract's own requirement sends the whole handbook"
 
