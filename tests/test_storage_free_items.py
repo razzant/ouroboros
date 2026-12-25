@@ -20,12 +20,13 @@ from ouroboros.gateway.storage import storage_routes
 from ouroboros.gateway.task_owner_keep import api_task_owner_keep
 from ouroboros.storage_free import FreeSpace
 from ouroboros.task_results import load_task_result, write_task_result
+from ouroboros.test_evidence import EVIDENCE_RUN_MARKER
 from starlette.routing import Route
 from tests._shared import retire_synthetic_retention
 from tests._store_shared import seed_result
 from tests.test_body_candidate_retention import candidate, owe  # noqa: F401 -- the body fixture
-from tests.test_storage_free import _drives, _fake_sizer, _group, _join, _owner, _preview, _run, OLD
-from tests.test_storage_free_safety import copies, _copy  # noqa: F401 -- the plain copies fixture
+from tests.test_storage_free import _drives, _fake_sizer, _group, _init_repo, _join, _owner, _preview, _run, OLD
+from tests.test_storage_free_safety import copies, _copy, _git  # noqa: F401 -- the plain copies fixture
 from tests.test_store import document
 
 KEEP = {"basis": "test", "route": "test"}
@@ -540,6 +541,90 @@ def test_keep_names_a_lost_copy_the_saved_group_would_remove_for_that_task(copie
     assert _run(owner, root, root.parent, groups=("lost_copies",))["run"]["removed"] == 1 and not lost.exists()
 
 
+def _worked_in(root, task_id, surface, folder):
+    seed_result(root, task_id, document(task_id, "completed", workspace_root=str(folder), task_constraint={
+        "mode": "acting_subagent", "surface": surface, "write_root": str(folder)}))
+
+
+def _folders(folders, words):
+    for folder in folders:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "f.bin").write_bytes(words)
+    return folders
+
+
+def _ouroboros_folders(fixture):
+    """What is left of copies, environments and a test run once no record names them, each with the sign it still bears:
+    in the copies folder, and at the root, where copies were made until October 2026 and most ids had 8 digits."""
+    root, repo, wtroot = fixture
+    new, run = wtroot / "copies.noindex", wtroot / ".test-evidence" / "run-done"
+    for task_id in ("0a1b2c3d", "1b2c3d4e"):
+        _worked_in(root, task_id, "self_worktree", wtroot / task_id)
+    for task_id in ("4d5e6f70", "4d5e6f71"):
+        seed_result(root, task_id, document(task_id, "completed"))
+    for name, branch in (("00112233aabbccdd", "subagent/00112233aabbccdd"), ("body_8a9b0c1d", "candidate/8a9b0c1d-2")):
+        _git(repo, "worktree", "add", "-q", "-b", branch, str(wtroot / name))
+    folders = _folders([run, new / "1feb2024", new / "kit", new / "5dec2024.env", *(wtroot / name for name in (
+        "0a1b2c3d", "1b2c3d4e.env", "00112233aabbccdd", "ffeeddccbbaa9988.env", "dlg_task_0123456789abcdef",
+        "dlgp_task_0123456789abcdef", "body_0123456789abcdef", "body_fedcba9876543210.env", "body_8a9b0c1d",
+        "body_4d5e6f70", "body_4d5e6f71.env"))], b"ours")
+    environment.declare_scratch(wtroot / "ffeeddccbbaa9988.env", "body-process")
+    (run / EVIDENCE_RUN_MARKER).write_text("test evidence output\n", encoding="utf-8")
+    (run / "result.json").write_text("{}", encoding="utf-8")
+    return folders
+
+
+def _a_persons_folders(fixture):
+    """What a person keeps where they pointed the Worktrees folder: names like a task's id, a clone, a worktree of their
+    own project, a project made for them from scratch, a folder a task of theirs worked in, their own test results."""
+    root, _repo, wtroot = fixture
+    wtroot.mkdir()
+    _init_repo(wtroot / "my-project")
+    _git(wtroot / "my-project", "worktree", "add", "-q", "-b", "drafts", str(wtroot / "2dec2024"))
+    seed_result(root, "demo", document("demo", "completed"))
+    _worked_in(root, "0f0f0f0f", "genesis", wtroot / "0f0f0f0f")
+    _worked_in(root, "facade00", "external_workspace", wtroot / "facade00")
+    suite = wtroot / ".test-evidence" / "my-suite"
+    folders = _folders([suite, *(wtroot / name for name in (
+        "my-project", "2dec2024", "Manuscripts", "20240115", "1feb2024", "body_tracking", "body_20240115", "demo",
+        "0f0f0f0f", "facade00", "notes.env", "20240115.env", ".env"))], b"theirs")
+    (suite / "result.json").write_text("{}", encoding="utf-8")
+    return folders
+
+
+def test_free_lists_and_removes_only_what_ouroboros_made(copies):  # noqa: F811
+    """The Worktrees folder may be one with the owner's own work: a missing record does not say whose a folder is. A sign
+    does, in both layouts; what bears none is not offered, not named among what stays, and no keep claims it."""
+    root, _repo, wtroot = copies
+    theirs, ours = _a_persons_folders(copies), _ouroboros_folders(copies)
+    owner = _owner({}, offered=("lost_copies", "service_folders"))
+    view = _preview(owner, root, root.parent)
+    listed = {row["id"] for name in ("lost_copies", "service_folders") for row in _group(view, name)["items"]}
+    kind = lambda folder: {".test-evidence": "test_run"}.get(folder.parent.name) or ("env" if folder.suffix == ".env" else "lost")  # noqa: E731
+    assert listed == {f"{kind(folder)}:{sw._record_name(folder)}" for folder in ours}
+    assert not {row["path"] for row in _page(owner, copies, "excluded")["items"]} & {str(folder) for folder in theirs}
+    assert owner_keep.set_owner_keep(root, "demo", keep=True, source=KEEP)["retained"] == []
+    assert _run(owner, root, root.parent, groups=("lost_copies", "service_folders"))["run"]["removed"] == len(ours)
+    assert [folder for folder in ours if folder.exists()] == []
+    assert {(folder / "f.bin").read_bytes() for folder in theirs} == {b"theirs"}
+
+
+@pytest.mark.parametrize("name", ["dlg_task_0123456789abcdef", "0a1b2c3d", "ffeeddccbbaa9988.env", "run-done"])
+def test_a_folder_that_took_the_place_of_a_listed_one_stays(copies, name):  # noqa: F811
+    """The list names a folder, not a path: the sign and the very folder are asked for again right before the removal."""
+    root, _repo, wtroot = copies
+    listed = next(folder for folder in _ouroboros_folders(copies) if folder.name == name)
+    owner = _owner({}, offered=("lost_copies", "service_folders"))
+    _preview(owner, root, root.parent)
+    listed.rename(root / "moved-away")
+    _folders([listed], b"theirs")
+    (listed / "result.json").write_text("{}", encoding="utf-8")
+    _run(owner, root, root.parent, groups=("lost_copies", "service_folders"))
+    [kept] = [row for row in _page(owner, copies, "outcomes")["items"] if row["outcome"] == "kept"]
+    assert (kept["path"], kept["reason"]) == (str(listed), "changed")
+    assert (listed / "f.bin").read_bytes() == b"theirs"
+
+
 @pytest.mark.parametrize("fault", ["readable", "unreadable", "unlistable"])
 def test_keep_never_claims_by_name_a_folder_a_record_gives_another_task(copies, monkeypatch, fault):  # noqa: F811
     import os
@@ -668,6 +753,7 @@ def test_lost_copies_and_test_runs_of_one_name_in_both_roots_are_named_and_settl
         folder.mkdir(parents=True)
         (folder / "f.bin").write_bytes(b"f" * 64)
     for run in runs.values():
+        (run / EVIDENCE_RUN_MARKER).write_text("test evidence output\n", encoding="utf-8")
         (run / "result.json").write_text("{}", encoding="utf-8")
     owner = _owner({"lost-task": False}, offered=("lost_copies", "service_folders"))
     _preview(owner, root, root.parent)

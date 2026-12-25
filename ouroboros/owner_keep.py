@@ -217,7 +217,7 @@ def inventory(root: pathlib.Path, task_id: str, row: Dict[str, Any]) -> Tuple[Li
     start that cannot be read names its class in ``unknown``."""
     from ouroboros.copy_environments import ENV_SUFFIX, scratch_owner
     from ouroboros.headless import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR
-    from ouroboros.private_copy_read import _copy_owner, read_records
+    from ouroboros.private_copy_read import _copy_owner, made_here, read_records
     from ouroboros.record_compression import WIRE_JOURNAL
     from ouroboros.review_thread_retention import seat_threads
     from ouroboros.subagent_worktrees import _record_file, _resolve_root
@@ -287,7 +287,7 @@ def inventory(root: pathlib.Path, task_id: str, row: Dict[str, Any]) -> Tuple[Li
                     continue
                 else:
                     named = _copy_owner(entry.name)
-                if named == task_id:
+                if named == task_id and made_here(entry, root):  # Free offers no other folder: the root may be the owner's
                     places.append(str(entry))
         drive = root / TASK_DRIVES_DIR / task_id / SESSION_SCRATCH_DIRNAME
         for owner in (sorted(drive.iterdir()) if drive.is_dir() else ()):
