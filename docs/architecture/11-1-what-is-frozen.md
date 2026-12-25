@@ -63,7 +63,7 @@ If a helper could not start, the chip reads `{harness} · blocked`, and `reason_
 
 `executor_observation` names the task, the run and their attempts, the agent, the phase, a `revision` and at most one model, marked `requested` or `observed`. It proves neither that the run is alive nor how it ended. The host drops an observation of another task or attempt. On a card the later one wins, but within one run the higher `revision`.
 
-`delegated_activity` holds the run's words, not mine, and proves no ending either (§6.3 "Supervision, activity and recovery"). Records can overlap, so a client shows each pair of `run_id` and `seq` once.
+`delegated_activity` holds the run's words, not mine, and proves no ending either (§6.9 "Supervision, activity and recovery"). Records can overlap, so a client shows each pair of `run_id` and `seq` once.
 
 `execution_evidence` comes with the end of a helper whose record has an `executor_route`. It counts runs and failures and names the models and the access that the engine reported. `subscription_cost_usd` is the sum that the runs disclosed, or null; `subscription_cost_estimated` and `subscription_cost_partial` mark an estimate and gaps. If `evidence_read_failed` is true, or an older record has no evidence, nobody knows what ran. The stored result also has `actual_substrate`, what ran in one word, and `native_contribution="unknown"`, because the helper's own share is not measured (`subagents.py`, `delegate_evidence.py`).
 

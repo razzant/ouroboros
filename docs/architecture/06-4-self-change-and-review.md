@@ -260,6 +260,10 @@ A refused round records each seat as `not_dispatched` at $0, while a refused que
 
 A hosted seat, the run of an outside agent, lives on my human's subscription and has no price here; the credits that Codex, one of these agents, can buy beyond it are checked apart (§6.10 "The bill of a review"). If the limit of the root or of the whole work is used up, such a seat is refused only for a plan, or when I let a stopped reviewer go on. Elsewhere the check leaves these seats out and never stops a round of them alone. The review of my whole body and a skill review from the Skills page have no such check; only their paid requests reserve money.
 
+**An assisted update** is refused at a spent limit if its merging task or one of its API reviewers must be paid. If a reviewer's transport cannot carry the chosen tier, the panel and the assisted update price the ordinary request that is really sent. The estimate of the update's review is only logged (`managed_update_wave_estimate` in `logs/supervisor.jsonl`), from the cached price list even while money is left, and refuses nothing.
+
+**A contributor's review** that runs apart (`scripts/run_external_review.py --contributor`) has a limit of its own (`OUROBOROS_REVIEW_RUN_CAP_USD`) and a ledger that starts empty; a continuation of that run keeps both the limit and the recorded spend. A value there that is not a positive number is an allowance of zero.
+
 ### Review stack
 
 **How often I may buy a review.** One setting, `OUROBOROS_REVIEW_MAX_CYCLES` (§7, `ouroboros/review_cycles.py`), gives three separate allowances of paid reviews, by default of two rounds each. A round counts once, however many reviewers sit in it (§6.10 "Paid stamp and owner custody"). Questions about a plan and the review of my whole body count nowhere.

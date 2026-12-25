@@ -8,6 +8,8 @@ This book keeps three layers current. **Structural**: the components, modules, e
 
 - [1. High-Level Architecture](architecture/01-high-level-architecture.md)
 - [1.1 Module Directory](architecture/01-module-directory.md)
+- [1.2 Module Directory: Mind](architecture/01-2-mind-module-directory.md)
+- [1.3 Module Directory: Work](architecture/01-3-work-module-directory.md)
 - [2. Startup / Onboarding Flow](architecture/02-startup-onboarding-flow.md)
 - [3. Web UI Pages & Buttons](architecture/03-web-ui-pages-and-buttons.md)
 - [3.1 Chat and Projects](architecture/03-web-ui-rooms-and-chat.md)
@@ -15,6 +17,7 @@ This book keeps three layers current. **Structural**: the components, modules, e
 - [4. Server API Endpoints](architecture/04-server-api-endpoints.md)
 - [4.1 Live Connection of a Page](architecture/04-socket.md)
 - [5. Supervisor Loop](architecture/05-supervisor-loop.md)
+- [5.1 Holding, Stopping & Finishing Work](architecture/05-1-holding-stopping-finishing.md)
 - [6.1 Agent Core — Loop, Tools & Safety](architecture/06-1-loop-tools-and-safety.md)
 - [6.2 Agent Core — Model Calls, Usage & Budget](architecture/06-2-model-calls-and-budget.md)
 - [6.3 Agent Core — Delegated Subagents & Vendor Maintenance](architecture/06-3-delegation-and-subagents.md)

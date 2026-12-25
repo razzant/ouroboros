@@ -179,8 +179,8 @@ def work(tmp_path, monkeypatch, request):
         replies, first = iter(replies), len(f.sent)
 
         class Provider:
-            def default_model(self):
-                return registry._ctx.context_fit_plan.model
+            def default_model(self):  # Main as Settings name it, whatever model acts
+                return "primary"
 
             def chat(self, **kwargs):
                 ua.adopt_physical_attempt_capture(None)

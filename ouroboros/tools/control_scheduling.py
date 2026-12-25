@@ -1282,7 +1282,7 @@ def _child_constraint(ctx, params, requested_surface, workspace, metadata, named
 
     FR2: a flat parent requesting external_workspace with no write_root builds cooperatively in ONE host-minted
     shared tree. The caller's own check of the notes comes first, so a refused choice creates no tree; the child's
-    check in a fresh tree comes before the tree is registered (``ensure_cooperative_shared_root``)."""
+    check in a fresh tree comes before its address is kept (``ensure_cooperative_shared_root``)."""
     fields, child, session = named
     workspace_root, workspace_mode = workspace
     from ouroboros.workspace_executor_paths import (

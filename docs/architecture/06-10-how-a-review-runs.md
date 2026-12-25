@@ -216,6 +216,8 @@ The commit gate passes over an earlier round as unsent, so that it hides no earl
 
 **Silence is neither a PASS nor an objection.** An open, a lost and an unsent seat all stay on the panel, so no fewer answers are needed ("The coupling question"), and none is made up for them. A review of a result that ends without PASS or FAIL, refused or not, shows on its task as `DEGRADED`. The record of a result's review belongs to the delivered answer (§6.1), that of a skill's to the gate that lets the skill run (§13).
 
+**The `llm_usage` event of a reviewer** names the round (`review_records.resolve_review_wave`) and, except in a deep self-review, the seat. For a delegated reviewer it names only the provider and model that were observed. Where the token counts cover a whole run, `model` is left empty on purpose, and what was observed is in `usage.claudexor.observed_attempt` (§6.3). The bill of a skill review is read from the ledger and not added up from events.
+
 ### Physical custody
 
 A reviewer that was sent may already have been paid, so the host must be able to say at any time what became of its request; that is its custody. The request belongs to the review and not to the call that waits for it, and a later call finds it again by its id and does not buy it twice (`ouroboros/review_custody.py`, `ouroboros/review_operation.py`).
