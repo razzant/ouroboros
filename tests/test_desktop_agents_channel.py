@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import http.client
 import importlib
+import io
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -2419,6 +2421,83 @@ def test_the_hosts_placement_of_the_calling_work_decides_its_room_and_a_hidden_o
     assert service._origin(_ctx(task_id=""))["return_to"] == {"local": ""} and asked == []
 
 
+@pytest.mark.parametrize("windows", [False, True])
+def test_the_command_printed_in_a_letter_reaches_the_room_that_asked_and_no_other(skill, seam, masker, monkeypatch,
+                                                                                  tmp_path, windows):
+    """Real letters: the command each prints is run by this installation's CLI in the folder where the chat works,
+    through the command door into real rooms; the transport and the way to the server are doubles. That folder is
+    another Project's, or two Projects share it, and the one that asked may have none."""
+    from ouroboros import cli, dialogue_store, packaged_cli, projects_registry
+    from ouroboros.gateway import control
+    from supervisor import message_bus
+
+    root, theirs, shared = tmp_path / "data", tmp_path / "their repo", tmp_path / "shared repo"
+    for folder in (root, theirs, shared):
+        folder.mkdir()
+    rooms = {None: 1}
+    for name, folder in (("loose", ""), ("theirs", theirs), ("pair-a", shared), ("pair-b", shared)):
+        rooms[name] = projects_registry.create_project(root, name, working_dir=str(folder))["chat_id"]
+    bridge = message_bus.LocalChatBridge()
+    bridge._broadcast_fn = lambda frame: None
+    monkeypatch.setattr(message_bus, "DATA_DIR", root)
+    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
+    monkeypatch.setattr(packaged_cli, "installed_command", lambda: ["ouroboros"])
+    monkeypatch.setattr(skill.common, "windows", lambda: windows)
+    place, receipts, letters = {}, [], _codex_chat(skill, monkeypatch)
+    service = _service(skill, room=lambda task_id: place, installation=str(root))
+
+    def ask(asking, folder, ctx=None):
+        """The signature of a letter that the room ``asking`` sends to a new chat working in ``folder``."""
+        place.clear()
+        place.update(asking)
+        monkeypatch.setattr(skill.codex, "target", lambda session_id: (
+            {"cwd": str(folder), "name": "Example chat", "watermark": {"thread": session_id}}, "", ""))
+        out = service.send(ctx or _ctx(), "codex", f"{SID[:-4]}{len(letters):04}", ASK, 0, delivery="next_turn")
+        assert out["status"] == skill.common.DELIVERED_WAITING and letters[-1].endswith(ASK), out
+        return letters[-1].splitlines()[1]
+
+    def post(method, path, body):
+        async def read():
+            return body
+
+        app = SimpleNamespace(state=SimpleNamespace(drive_root=root))
+        answer = asyncio.run(control.api_command(SimpleNamespace(app=app, json=read)))
+        if answer.status_code != 200:
+            raise cli.CLIError(json.loads(answer.body)["reason_code"])
+        return json.loads(answer.body)
+
+    def run(signature, folder):
+        words = (signature.split("standard input: ", 1)[1].split(" (or --text-file", 1)[0] if windows else
+                 signature.split("run: ", 1)[1].rsplit(")", 1)[0].replace("<message>", ANSWER))
+        monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(ANSWER.encode("utf-8"))))
+        monkeypatch.chdir(folder)
+        args = cli.build_parser().parse_args(shlex.split(words)[1:])
+        assert args.func(args) == 0
+        return receipts.pop()
+
+    monkeypatch.setattr(cli, "_print_json", receipts.append)
+    monkeypatch.setattr(cli, "_note_destination",
+                        lambda args, named: SimpleNamespace(request=post) if named[0] == str(root) else None)
+    for asking, folder, project in (({"project_id": "loose", "incarnation": "i1"}, theirs, "loose"),
+                                    ({"project_id": "pair-b", "incarnation": "i1"}, shared, "pair-b"),
+                                    ({"chat_id": 1}, theirs, None)):
+        receipt = run(ask(asking, folder), folder)
+        assert (receipt["project_id"], receipt["chat_id"]) == (project, rooms[project])
+    saved = dialogue_store.rooms(root)
+    assert {room["chat_id"] for room in saved} == {rooms["loose"], rooms["pair-b"], 1}
+
+    late = [ask({"project_id": name, "incarnation": "i1"}, theirs) for name in ("loose", "pair-a")]
+    projects_registry.update_project(root, "loose", closed={"at": PAST, "by": "owner", "note": "done"})
+    projects_registry.begin_project_deletion(root, "pair-a")
+    assert projects_registry.delete_project(root, "pair-a")
+    for signature in late:  # one room closed since, one deleted: refused, and no row is saved there or in Main
+        with pytest.raises(cli.CLIError, match="project_closed"):
+            run(signature, theirs)
+    assert dialogue_store.rooms(root) == saved
+    for elsewhere in (_ctx(), _ctx(chat_id=5550001)):  # work without a room, another conversation: no note gets there
+        assert "chat send" not in ask({}, theirs, elsewhere)
+
+
 def test_a_letter_is_read_only_in_the_room_that_sent_it(skill, seam, masker, monkeypatch):
     project = {"project_id": "p1", "incarnation": "i1"}
     places = {"abcd1234": project, "ef567890": dict(project), "main0000": {"chat_id": 1},
@@ -2614,7 +2693,7 @@ def test_the_watchers_reads_use_the_state_index(skill, seam):
                           (store._STEER_SCAN, ("codex", SID, "new-body", skill.codex._LOOKS)),
                           (store._CODEX_HOLDER_SQL, {"sid": SID, "body": "new-body", "turn": "turn-2",
                               "lifecycle": "busy", "boundary": 100, "path": "rollout.jsonl",
-                              "workspace": "/example/project", "source": "vscode", "dev": 1, "ino": 2,
+                              "workspace": "/example/project", "source": "vscode", "file_id": "[1,2]",
                               "now": store.now_iso(), "steer": True, "successor": True, "defer": False})):
             plan = " ".join(str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, args))
             assert "SEARCH corr USING INDEX corr_holders" in plan and "TEMP B-TREE" not in plan, plan
@@ -4645,3 +4724,68 @@ def test_explicit_deferral_still_works_without_native_turn_proof(codex_now, monk
     result = send(LETTER, delivery="next_turn")
     assert result["status"] == "queued_next_turn" and len(queued) == 1
     assert service.outbox.get(result["correlation_id"])["initial_thread_state"] == "unknown"
+
+
+def _file_numbers(skill, monkeypatch, dev, ino):
+    """The rollout's device and inode as another system would number them, its size and time as they are."""
+    def look(real):
+        def stat(target):
+            info = real(target)
+            return SimpleNamespace(st_dev=dev, st_ino=ino, st_size=info.st_size, st_mtime_ns=info.st_mtime_ns)
+        return stat
+
+    there = {**vars(os), "fstat": look(os.fstat), "stat": look(os.stat)}
+    monkeypatch.setattr(skill.codex, "os", SimpleNamespace(**there))
+
+
+@pytest.mark.parametrize("dev, ino", [(2 ** 63, 5), (2 ** 64 - 1, 2 ** 64 - 1), (1, 2 ** 127 + 3)])
+def test_a_deferred_codex_letter_is_saved_once_and_answered_whatever_numbers_its_file_has(codex_now, monkeypatch,
+                                                                                          dev, ino):
+    """Python 3.12 on Windows gives devices of up to 64 bits and inodes of up to 128, past SQLite's own integer."""
+    skill = codex_now
+    service, send = _registered_send(skill, monkeypatch)
+    _file_numbers(skill, monkeypatch, dev, ino)
+    _append(skill.log, _row("task_started", turn_id=TURN, thread_id=SID),
+            _row("task_complete", turn_id=TURN, thread_id=SID))
+    queued = []
+
+    def native_queue(argv, **kwargs):
+        queued.append(argv)
+        return subprocess.CompletedProcess(argv, 0, f"Queued message m-new for thread {SID}.\n", "")
+
+    monkeypatch.setattr(skill.codex, "send",
+                        lambda row, text, **kw: skill.native_send(row, text, run=native_queue, **kw))
+    result = send(LETTER, delivery="next_turn")
+    assert result["status"] == "queued_next_turn", result
+    [saved] = service.outbox.active()  # one record, every digit kept
+    assert saved["corr_id"] == result["correlation_id"] and saved["pre_send_watermark"]["file"][:2] == [dev, ino]
+    assert send(LETTER, delivery="next_turn")["ok"] is False and len(queued) == 1  # it holds its thread meanwhile
+    _append(skill.log, _row("task_started", turn_id="turn-b", thread_id=SID),
+            _row("user_message", message=queued[0][-1], turn_id="turn-b", thread_id=SID),
+            _row("task_complete", turn_id="turn-b", thread_id=SID, last_agent_message=ANSWER))
+    assert service.read(correlation_id=saved["corr_id"], ctx=_ctx())["correlation"]["observed_reply"] == ANSWER
+
+
+@pytest.mark.parametrize("before, now, same", [
+    ([2 ** 64 - 1, 2 ** 128 - 1], (2 ** 64 - 1, 2 ** 128 - 1), True),
+    ([2 ** 64 - 1, 2 ** 128 - 1], (2 ** 64 - 1, 2 ** 128 - 2), False),  # neighbours that one REAL would make equal
+    ([2 ** 64 - 1, 7], (2 ** 64 - 2, 7), False), ([2 ** 63 - 1, 7], (2 ** 63, 7), False),
+    ([16777234, 4242], (16777234, 4242), True), ([16777234, 4242], (16777234, 4243), False),  # as every row was before
+    (None, (7, 7), False), (["7", "7"], (7, 7), False),  # an identity that is missing or no pair of whole numbers
+    ([None, None], (None, None), False), ([1.5, 7], (1.5, 7), False)])
+def test_an_unconfirmed_codex_letter_gives_way_only_on_the_same_file(codex_now, monkeypatch, before, now, same):
+    from desktop_agents.lib.store import Outbox
+
+    skill = codex_now
+    box = Outbox(skill.state)
+    _file_numbers(skill, monkeypatch, *now)
+    _append(skill.log, _row("task_started", turn_id=TURN, thread_id=SID))
+    ref, _, _ = _reserve(skill, box, "An earlier letter.", offer=True)
+    mark = box.get(ref)["pre_send_watermark"]
+    mark["file"] = before and [*before, mark["file"][2]]
+    earlier = box.transition(ref, state="unknown", transport_status="sent_unconfirmed", pre_send_watermark=mark)
+    _append(skill.log, _row("task_started", turn_id="turn-b", thread_id=SID))
+    new, _, saved = _reserve(skill, box, "A wholly different letter.")
+    assert saved["corr_id"] == (new if same else ref) and box.get(ref) == earlier
+    if same:  # the file grew, so its tail digest moved; its numbers did not
+        assert saved["pre_send_watermark"]["file"][:2] == before and saved["pre_send_watermark"]["file"] != mark["file"]

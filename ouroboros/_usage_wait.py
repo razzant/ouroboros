@@ -231,6 +231,18 @@ def bounded_cleanup():
         _CLEANUP.reset(token)
 
 
+def once_more(step):
+    """A paid answer's own bookkeeping, tried once more after any failure: the answer cannot be asked for again, and what
+    a caller falls back to cannot carry the bill. ``step`` keeps the values already computed, and the row decides what
+    the second try finds: a write that landed unseen returns as stored, a rolled-back one is written now, another
+    receipt that won still refuses. The second failure is the caller's."""
+    try:
+        return step()
+    except Exception as exc:
+        log.warning("The money store failed after a paid answer (%s); trying once more", type(exc).__name__)
+        return step()
+
+
 def transition_acquisition(state, check=None):
     return cleanup_acquisition if _CLEANUP.get() else send_acquisition(check) if state == "dispatched" else None
 

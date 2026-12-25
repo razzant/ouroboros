@@ -222,7 +222,7 @@ def test_settled_quiz_drops_only_required_wait_copy(tmp_path, monkeypatch, requi
     assert _LAST_CLIENT[-1].edits[0][3] == []
 
 
-@pytest.mark.parametrize("answer_text", ["Use mysql instead", "2", "The command is /panic"])
+@pytest.mark.parametrize("answer_text", ["Use mysql instead", "2", "The command is /panic", "/home/me/data", "/status page"])
 def test_reply_to_the_card_is_the_owners_own_answer(tmp_path, monkeypatch, answer_text):
     plugin = _load_plugin()
     api = _send_card(plugin, tmp_path, monkeypatch)
@@ -1215,12 +1215,13 @@ def test_unknown_initial_lookup_does_not_strand_subsequent_ordinary_updates(tmp_
         assert api.logs == [("warning", "Telegram quiz notice failed (TelegramTransportError).")]
 
 
-def test_a_throttled_first_lookup_is_unconfirmed_and_never_asks_to_answer_again(tmp_path, monkeypatch):
+@pytest.mark.parametrize("says", [{}, {"code": "not_accepted"}], ids=["older-host", "asked-again"])
+def test_a_throttled_first_lookup_is_unconfirmed_and_never_asks_to_answer_again(tmp_path, monkeypatch, says):
     """The host's own throttle answers ``429 rate limit exceeded`` before it reads the request
     (``gateway/host_service.py``), so this first lookup of an already recorded answer settles nothing: the file
-    is never downloaded, nothing is submitted, the card is not edited, one notice says the receipt is
-    unconfirmed without asking to answer again, and the message is not deferred — the ordinary turn behind it
-    goes through."""
+    is never downloaded, nothing is submitted, the card is not edited. An older host leaves it there: one notice
+    says the receipt is unconfirmed without asking to answer again, and the ordinary turn behind it goes through.
+    Today's says nothing was taken, and the update waits to be asked again."""
     plugin = _load_plugin()
     api = _send_card(plugin, tmp_path, monkeypatch)
     fetched, quiz_update = _media_reply(monkeypatch, {"caption": "this one", "document": {
@@ -1232,7 +1233,7 @@ def test_a_throttled_first_lookup_is_unconfirmed_and_never_asks_to_answer_again(
 
     async def fake_post(_api, path, body, method="POST"):
         posts.append((path, dict(body)))
-        return 429, {"ok": False, "error": "rate limit exceeded"}
+        return 429, {"ok": False, "error": "rate limit exceeded", **says}
 
     async def fake_inject(_api, payload):
         injected.append(payload)
@@ -1252,6 +1253,10 @@ def test_a_throttled_first_lookup_is_unconfirmed_and_never_asks_to_answer_again(
         on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback,
     ))
 
+    if says:
+        assert deferred == quiz_update and cursor.offset < 31 and injected == [] and client.edits == client.sent == []
+        assert fetched == [] and posts == [("/chat/decision", _REJOIN)]
+        return
     assert deferred is False and cursor.offset == 32, "the message is not deferred and is not replayed later"
     assert fetched == [] and posts == [("/chat/decision", _REJOIN)], "no download, nothing submitted"
     assert [row["text"] for row in injected] == ["follow-up"]

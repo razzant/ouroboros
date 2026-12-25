@@ -297,7 +297,7 @@ _generation_binding = None  # (child handle, exact main binding), absent for an 
 
 def _recorded_server_identity(record: dict) -> str:
     """``"ours"``, ``"foreign"`` (gone, reused, another process) or ``"unknown"`` (unmeasurable, so no
-    signal and no retirement). A measured fingerprint decides alone; older records keep their path/group/command proof."""
+    signal and no retirement). A birth decides, else the data folder's lock; a record without any: path/group/command."""
     try:
         pid = int(record.get("pid") or 0)
     except (TypeError, ValueError):
@@ -306,10 +306,10 @@ def _recorded_server_identity(record: dict) -> str:
         return "foreign"
     if isinstance(record.get("fingerprint"), dict):
         from ouroboros.process_custody import process_fingerprint_matches
-
-        if process_fingerprint_matches(record, require_measured=True):
-            return "ours"
-        return "unknown" if process_fingerprint_matches(record) else "foreign"
+        from ouroboros.server_entrypoint import root_is_served_by
+        ours = process_fingerprint_matches(record, require_measured=True) or (  # a birth nobody can compare: the lock's word
+            process_fingerprint_matches(record) and root_is_served_by(_data_root(), pid))
+        return "ours" if ours else "foreign"
     expected_server = str((REPO_DIR / "server.py").resolve())
     expected_repo = str(REPO_DIR.resolve())
     if record.get("server_path") not in (None, "", expected_server) or record.get("repo_dir") not in (None, "", expected_repo):

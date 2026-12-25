@@ -13962,6 +13962,7 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
 }
 .chat-relay-from { min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); font-weight: 600; }
+.chat-relay-opener { min-width: 0; overflow-wrap: anywhere; }
 .chat-relay-rooms[hidden] { display: none; }
 /* The sender's Project reference at the address line's size (the voice line's 28px, meta); a long name ellipsizes at its cap. */
 .chat-relay-card-head > .chat-quiz-project.chat-live-project-card-btn {

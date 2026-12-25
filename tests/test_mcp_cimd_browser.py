@@ -166,7 +166,7 @@ def _flow(tmp_path, monkeypatch, *, hosted):
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setenv("OUROBOROS_NETWORK_PASSWORD", PASSWORD if hosted else "")
     monkeypatch.delenv("OUROBOROS_MCP_PUBLIC_BASE", raising=False)
-    monkeypatch.setattr(server_auth, "load_settings", lambda: {})
+    monkeypatch.setattr(server_auth, "_saved_password", lambda: {})
     monkeypatch.setattr(server_auth, "_auth_secret_cache", b"\x02" * 32)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         monkeypatch.delenv(name, raising=False)

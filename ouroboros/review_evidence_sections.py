@@ -4,7 +4,7 @@ in force at a result ask (the readings, and the room's late reviews kept apart).
 
 Each section carries its sources' own text and discloses omissions. Readers: result
 review (``tools.review_result``), delivery criteria (``loop_delivery``), owner
-words, post-task synthesis and plan facts; ``review_evidence`` re-exports them.
+words, post-task synthesis and plan facts.
 The retired task-acceptance packet's budget and content revision stay below only
 while other modules' acceptance branches still name them.
 """
@@ -422,6 +422,7 @@ def renders_exactly(entry: Any, content: Any, drive_roots: Any, task_id: str) ->
         return False
     from ouroboros.artifacts import resolve_attachment_manifest
     from ouroboros.context import build_incoming_user_content
+    from ouroboros.context_budget import MAX_LIVE_IMAGE_BLOCKS
 
     for drive in drive_roots:
         try:
@@ -429,6 +430,8 @@ def renders_exactly(entry: Any, content: Any, drive_roots: Any, task_id: str) ->
             rendered = build_incoming_user_content(entry, drive, task_id)
         except Exception:  # noqa: BLE001 - a source this store cannot compose proves nothing
             continue
+        if isinstance(rendered, list):  # the drain of that time wrote nothing for a picture past the limit
+            rendered = rendered[:1 + 2 * MAX_LIVE_IMAGE_BLOCKS]
         images = rendered[1:] if isinstance(rendered, list) else []
         paired = len(images) >= 2 and len(images) % 2 == 0 and all(
             text.get("type") == "text" and image.get("type") == "image_url" and image.get("_caption") == text.get("text")

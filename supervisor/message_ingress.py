@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import dialogue_retry, dialogue_store, host_notice
 from ouroboros.chat_uploads import attachment_placeholder, attachment_views, local_message_words, same_message, stored_refs
 from ouroboros.dialogue_provenance import agent_note_text, author_words, declared_author
+from ouroboros.owner_commands import read_command
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
 from ouroboros.subagent_messages import CARD_ROW_PLACEMENTS, SUBAGENT_MESSAGE_FIELDS
 from ouroboros.utils import read_json_dict, utc_now_iso
@@ -206,7 +207,7 @@ def ui_control_fact(raw: Any, *, pressed_at: str = "", command: str = "", owner_
     Stamped only by the producer that composed the text (a Web button, a Telegram inline button), so typed
     chat and CLI commands keep being my human's words. ``name`` says which control; ``owner_text`` is what
     my human typed into it, exactly (an Evolution objective): the press and those words are theirs, the
-    command around them is the host's, so they ride only a slash ``command`` the host executes, and only through a
+    command around them is the host's, so they ride only a ``command`` the host executes, and only through a
     door that allows them (``owner_text=False``: a skill's control speaks for no one). A malformed mark raises
     ``ValueError``: a producer's bug is refused, never logged as typed words.
     """
@@ -218,8 +219,8 @@ def ui_control_fact(raw: Any, *, pressed_at: str = "", command: str = "", owner_
         raise ValueError("ui_control must be {name: <control, at most 64 characters>, owner_text?: <string>}")
     if text.strip() and not owner_text:
         raise ValueError("ui_control.owner_text is not accepted here: a control's press carries no owner words")
-    if text.strip() and not str(command or "").lstrip().startswith("/"):
-        raise ValueError("ui_control.owner_text rides only a slash command the host executes")
+    if text.strip() and not read_command(command).name:
+        raise ValueError("ui_control.owner_text rides only a command the host executes")
     return {"name": name.strip(), **({"owner_text": text} if text.strip() else {}),
             **({"pressed_at": pressed_at} if pressed_at else {})}
 
@@ -633,14 +634,10 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         try:
             row = accepted_chat_message(root, chat_id, message_id)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         try:
             reply = ingress_reply(root, task_metadata, accepted=row, strict_transient=exact)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         if row is None:
             if reply and exact:
@@ -934,7 +931,6 @@ def handle_web_message(
     if not clean_text and not image_base64 and not (task_metadata or {}).get("chat_attachment_uploads"):
         return
     from ouroboros.owner_relay import owner_row_source
-    from ouroboros.server_control import owner_chat_command
 
     ts = utc_now_iso()
     message_id = client_message_id or f"web-{uuid.uuid4().hex}"
@@ -967,7 +963,7 @@ def handle_web_message(
         row = accepted_chat_message(bus.DATA_DIR, thread_id, client_message_id) if client_message_id else None
         reply = ingress_reply(bus.DATA_DIR, metadata, accepted=row, route_work=True,
                               web_chat_id=chat_id if dispatch is None and not call_open and not (
-                                  metadata.get("ui_control") or owner_chat_command(clean_text)) else None)
+                                  metadata.get("ui_control") or read_command(clean_text).name) else None)
         if reply:  # the obligation of a fresh acceptance replays the same reference
             metadata["reply_reference"] = reply
         fresh = False

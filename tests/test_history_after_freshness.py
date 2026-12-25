@@ -14,6 +14,8 @@ import base64
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from ouroboros import dialogue_import, dialogue_store as ds
 from ouroboros.gateway import history, history_paging
 from ouroboros.gateway.history import make_chat_history_endpoint
@@ -231,6 +233,48 @@ def test_a_page_whose_read_failed_part_way_carries_no_after_cursor(tmp_path, mon
     switch["on"] = False  # the store answers again
     status, page = _read(tmp_path)
     assert status == 200 and page["after_cursor"]
+
+
+def test_a_project_page_says_when_its_opening_request_was_not_read(tmp_path, monkeypatch):
+    """The words that opened the Project stand outside its rows. A store that answers later is asked again (503); any
+    other failure is a gap, never a page that calls itself complete without them."""
+    from ouroboros import store_bindings
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.store import StoreBusy
+
+    project, words = create_project(tmp_path, "garden", name="Garden"), "build the garden plan"
+    ref = build_owner_message_ref(chat_id=1, client_message_id="m1", ts=TS.format(1), text=words)
+    bind_task_to_project(tmp_path, "work", project["id"],
+                         origin={"ref": ref, "text": words, "snapshot": {"projectable": True}})
+    _append(tmp_path, "chat", [{"ts": TS.format(3), "direction": "out", "chat_id": project["chat_id"],
+                                "text": "here it is", "task_id": "work"}])
+    status, page = _read(tmp_path, chat=project["chat_id"])
+    assert status == 200 and page["window"]["complete"] and words in [row["text"] for row in page["messages"]]
+    for failure, answer in ((StoreBusy("busy"), 503), (OSError("injected"), 200)):
+        with monkeypatch.context() as patch:
+            patch.setattr(store_bindings, "room_rows", lambda *_a, **_k: (_ for _ in ()).throw(failure))
+            status, page = _read(tmp_path, chat=project["chat_id"])
+        assert status == answer
+    assert not page["window"]["complete"] and "after_cursor" not in page
+
+
+def test_a_search_and_a_settled_question_never_take_a_failed_read_for_nothing(tmp_path, monkeypatch):
+    from ouroboros import projects_registry
+    from ouroboros.chat_references import saved_decisions
+    from ouroboros.gateway.chat_search import search_room
+    from ouroboros.store import StoreBusy
+
+    project = projects_registry.create_project(tmp_path, "garden", name="Garden")
+    projects_registry.bind_task_to_project(tmp_path, "moved", project["id"], origin={"absent": "system"})
+    _append(tmp_path, "chat", [{"ts": TS.format(1), "direction": "out", "chat_id": 1, "task_id": "moved", "text": "heron"}])
+    real = projects_registry._load
+    monkeypatch.setattr(projects_registry, "_load", lambda root, *a, **k: real(root, *a, **k) if k.get("strict")
+                        else (_ for _ in ()).throw(OSError("the names alone were not read")))
+    assert [row["text"] for row in search_room(tmp_path, project["chat_id"], "heron")["candidates"]] == ["heron"]
+    monkeypatch.setattr(ds, "iter_probes", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    with pytest.raises(StoreBusy):
+        saved_decisions(tmp_path, {("asker", "q1")})
 
 
 def test_a_page_that_could_not_read_a_shown_task_carries_no_after_cursor(tmp_path, monkeypatch):

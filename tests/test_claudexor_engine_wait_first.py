@@ -222,6 +222,7 @@ def test_an_inline_presence_turn_waits_too(env, tmp_path, monkeypatch):
     _receipt,  # the engine answered with its not-delivered receipt: it is alive, the configured routes stay open
     lambda: _receipt(code="credential_pool_exhausted"),  # a live engine's undated pool refusal
     lambda: _receipt(code="daemon_unreachable"),  # an accepted operation is not prepare
+    lambda: _prepare_failure(code="daemon_spawn_failed"),  # an engine whose start died is not a silent one
     _typed_transport_exc,  # another provider's host connect failure
 ])
 def test_a_live_engine_or_another_providers_failure_still_walks(env, tmp_path, monkeypatch, failure):

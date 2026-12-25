@@ -72,7 +72,8 @@ D20 = "Presence"
 # `module_map` lookup (a seat with tools) and for the addresses the host names where
 # the body is read or changed (`body_candidate.read_contact`, the diff pulse's
 # ownership rows); `scripts/check_domains.py` requires a row per domain and existing
-# files. `--write` leaves it untouched. A path with no row gets no address.
+# files. `--write` leaves it untouched. A row that names one module replaces its domain's row; a folder's
+# row never does. A path with no row gets no address.
 D01 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-6-context-fitting-and-caching.md"]
 D02 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md", "docs/VIDEO_GENERATION.md"]
 D03 = ["docs/architecture/06-6-context-fitting-and-caching.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
@@ -93,6 +94,11 @@ D17 = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architectur
 D18 = ["docs/architecture/01-high-level-architecture.md", "docs/architecture/02-startup-onboarding-flow.md", "docs/DEPLOYMENT.md"]
 D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
 D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
+# A folder's row speaks for a file that has no domain yet: a plan can name one before it is written.
+"supervisor/" = ["docs/architecture/05-supervisor-loop.md"]
+"ouroboros/contracts/" = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
+"ouroboros/gateway/" = ["docs/architecture/04-server-api-endpoints.md", "docs/CLIENT_CONTRACT.md"]
+"ouroboros/gateways/" = ["docs/architecture/06-3-delegation-and-subagents.md"]
 "web/" = ["docs/architecture/03-web-ui-pages-and-buttons.md", "docs/DESIGN.md", "docs/CLIENT_CONTRACT.md"]
 "prompts/" = ["docs/development/02-naming-and-boundaries.md", "docs/development/04-core-governance-artifacts.md"]
 "skills/" = ["docs/architecture/13-external-skills-layer.md", "docs/CREATING_SKILLS.md"]
@@ -108,6 +114,21 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/claudexor_credit_dispatch.py" = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/architecture/06-3-delegation-and-subagents.md"]
 "ouroboros/route_rules.py" = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/architecture/05-supervisor-loop.md"]
 "ouroboros/work_sources.py" = ["docs/architecture/13-external-skills-layer.md", "docs/architecture/10-key-invariants.md"]
+# The council on a plan is told in the planning chapter, though its modules belong to the review domain.
+"ouroboros/plan_intention_ledger.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/plan_record.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_ask.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_body_pack.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_delivery.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_dialogue.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_evidence.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_packet.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_review.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_author_history.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_review_artifacts.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_review_references.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_review_runtime.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
+"ouroboros/tools/plan_spec.py" = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
 
 [modules]
 "ouroboros/_usage_settlement.py" = "D16"
@@ -167,6 +188,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/reference_contracts.py" = "D19"
 "ouroboros/owner_held_state.py" = "D01"
 "ouroboros/owner_relay.py" = "D01"
+"ouroboros/note_signature.py" = "D01"  # who writes a note, for both note tools and the owner's card
 "ouroboros/question_answers.py" = "D11"
 "ouroboros/room_reader.py" = "D11"
 "ouroboros/work_reply.py" = "D11"
@@ -258,6 +280,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/archive_reader.py" = "D05"
 "ouroboros/artifact_directories.py" = "D05"
 "ouroboros/artifact_storage.py" = "D05"
+"ouroboros/previous_versions.py" = "D05"  # what a person's file held before a file tool changed it
 "ouroboros/artifacts.py" = "D05"
 "ouroboros/chat_uploads.py" = "D05"
 "ouroboros/betterleaks_runtime.py" = "D14"
@@ -640,6 +663,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/git_observation.py" = "D18"
 "ouroboros/headless.py" = "D17"
 "ouroboros/headless_status.py" = "D17"
+"ouroboros/drive_pass.py" = "D17"
 "ouroboros/drive_pruning.py" = "D17"
 "ouroboros/drive_use.py" = "D17"
 "ouroboros/history_retention.py" = "D17"
@@ -970,6 +994,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/server_auth.py" = "D11"
 "ouroboros/browser_boundary.py" = "D11"
 "ouroboros/server_control.py" = "D09"
+"ouroboros/owner_commands.py" = "D09"  # which host command an owner's message is; every door asks it
 "ouroboros/server_entrypoint.py" = "D11"
 "ouroboros/server_runtime.py" = "D11"
 "ouroboros/asgi_beat.py" = "D11"
@@ -1180,6 +1205,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/memory_tools.py" = "D15"
 "ouroboros/tools/parallel_review.py" = "D06"
 "ouroboros/tools/plan_ask.py" = "D06"
+"ouroboros/tools/plan_body_pack.py" = "D06"  # what governs a plan that changes the body, as its council reads it
 "ouroboros/tools/plan_delivery.py" = "D06"
 "ouroboros/tools/plan_dialogue.py" = "D06"
 "ouroboros/tools/plan_evidence.py" = "D06"
@@ -1589,7 +1615,6 @@ allowed = [
   "D09->D17",
   "D09->D18",
   "D10->D04",
-  "D10->D05",
   "D10->D06",
   "D10->D08",
   "D10->D12",
@@ -1597,7 +1622,6 @@ allowed = [
   "D10->D16",
   "D10->D17",
   "D10->D18",
-  "D10->D19",
   "D11->D01",
   "D11->D02",
   "D11->D03",
@@ -1765,11 +1789,13 @@ lazy_only = [
   "D09->D20",
   "D10->D01",
   "D10->D03",
+  "D10->D05",
   "D10->D07",
   "D10->D09",
   "D10->D11",
   "D10->D14",
   "D10->D15",
+  "D10->D19",
   "D12->D01",
   "D12->D04",
   "D12->D05",

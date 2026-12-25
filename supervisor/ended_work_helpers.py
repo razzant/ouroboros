@@ -23,9 +23,10 @@ under the queue lock. A live worker a Resume dispatched first withdraws it and k
 the ordinary miss lane, so nothing is stranded. Every withdrawal reads the CURRENT intent under its lock: a Stop or
 cascade that joined it made it an ordinary cancel, owed to a dispatched row as well. A restart is no custody either:
 restore revives the parked row and fences a dispatched one like any other (``restore_custody_owns``).
-``prepare_closure`` readies the settlement of the captured queue row for ``_finish_captured_pending``, the one writer of
-a queued cancel. The row never saw a kill, so the saved output and workspace patch are taken here, before the cancelled
-write; a failure gives the row and the intent back to the watchdog. The pause it ended stays on the result
+``prepare_closure`` readies the settlement of the captured queue row for ``_finish_captured_pending``, which writes it.
+The row never saw a kill, so the saved output and workspace patch are taken here, before the cancelled
+write; a failure gives the row and the intent back to the watchdog. An ordinary Stop of a row that may have run owes the
+same (``prepare_stop``) and lands even when the look at its folder failed. The pause a closure ended stays on the result
 (``pause_at_close``). Discovery's verdict is rechecked after that work, and the records it rests on inside the cancelled
 write's own transaction, so a Pause, grant, retry or a sleeper's recorded readiness landing first withdraws the closure. The helper's delegated runs are
 stopped only after that write committed (``stop_closed_runs``) and before the intent settles: a restart in between
@@ -37,6 +38,7 @@ from __future__ import annotations
 import copy
 import logging
 import pathlib
+import time
 from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.cancel_intents import SCOPE_CASCADE
@@ -422,23 +424,179 @@ def _still_abandoned(q: Any, root: pathlib.Path, task: Dict[str, Any]) -> bool:
         return False
 
 
-def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str) -> str:
-    """The workspace patch of a helper that ran, before its cancelled write; raises when the capture is unresolved."""
-    from ouroboros.headless import _workspace_root_from_task, finalize_task_artifacts, task_is_readonly_subagent
-    from ouroboros.task_results import load_task_result
-    from ouroboros.task_status import ARTIFACT_TERMINAL_STATUSES
+def _may_have_run(task: Dict[str, Any]) -> bool:
+    """Whether this row owes a look at what its task left. A queue row proves the opposite (``never_started``); a stored
+    result found without one (``cancel_publication._finalize_cancel_intent_on_miss``) only by carrying no trace of a
+    start or a launch. Anything unproven owes the look, which itself says ``ready_no_changes`` of an untouched folder. A
+    body that called no model (``restart_returns.returned_uncalled``) is no such proof: a session it sent left files."""
     from supervisor.restart_retention import never_started
 
-    if never_started(task) or _workspace_root_from_task(task) is None or task_is_readonly_subagent(task):
+    if "id" in task:
+        return not never_started(task)
+    return task.get("status") == "running" or any(
+        task.get(key) for key in ("started_at", "execution_owner", "admitted_dispatch_attempt"))
+
+
+_SESSION_END_POLLS = (1.0, 2.0, 4.0)  # the engine gives a stopped session a second to end, then kills its process
+
+
+def sessions_ending(answer: Dict[str, Any]) -> bool:
+    """Whether the engine took a Stop's order to end a session that has not ended yet (``terminal_reconcile_task``).
+    Only that is worth a wait: a session that ended, was refused or cannot be reached is not."""
+    from ouroboros.delegate_custody import CANCEL_REQUESTED
+
+    return any(row.get("outcome") == CANCEL_REQUESTED for row in answer.get("outcomes") or ())
+
+
+def _session_still_writes(root: pathlib.Path, task: Dict[str, Any], task_id: str, *, told: bool) -> bool:
+    """Whether a session of this task may still write in its folder: a capture would read half of an edit. One that is
+    ending (``told``, ``sessions_ending``) gets a few seconds while its engine says so: its last edits are the work."""
+    from ouroboros.delegate_directory import live_direct_writers
+    from ouroboros.delegate_terminal import terminal_reconcile_task
+    from ouroboros.headless import _workspace_root_from_task
+
+    folder = _workspace_root_from_task(task) if _may_have_run(task) else None
+    for pause in _SESSION_END_POLLS if folder is not None and told else ():
+        if not live_direct_writers(root, task_id, folder):
+            return False
+        time.sleep(pause)
+        if not any(row.get("action") == "left_live" for row in terminal_reconcile_task(root, task_id, audit=False)["outcomes"]):
+            break
+    return folder is not None and bool(live_direct_writers(root, task_id, folder))
+
+
+def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str, *, running: bool = False) -> str:
+    """The workspace patch of a task that ran, before its cancelled write; raises when the capture is unresolved.
+
+    Where the end of a session in the task's own copy is not observed nothing is captured (``session_at_work``): the
+    capture would only record a debt, no cancelled task ever pays it, and it would hold that copy on disk for good. The
+    copy's own pass saves its work and frees it. A body stopped at work (``running``) keeps its failed capture (A4)."""
+    from ouroboros.delegate_directory import in_place_writers
+    from ouroboros.headless import (
+        _native_capture_blockers, _workspace_root_from_task, finalize_task_artifacts, task_is_readonly_subagent,
+    )
+    from ouroboros.task_results import load_task_result
+    from ouroboros.task_status import ARTIFACT_TERMINAL_STATUSES
+
+    if not _may_have_run(task) or _workspace_root_from_task(task) is None or task_is_readonly_subagent(task):
         return "never_started"
     root = pathlib.Path(q.DRIVE_ROOT)
     if not load_task_result(root, task_id, strict=True):
         return "owed_no_result"
-    finalize_task_artifacts(root, task)
+    writers = {} if running else in_place_writers(root, {**task, "id": task_id})
+    if writers and _native_capture_blockers(root, {**task, "task_id": task_id, "native_capture_pending": writers}):
+        return "session_at_work"
+    finalize_task_artifacts(root, {**task, "id": task_id})
     state = str((load_task_result(root, task_id, strict=True) or {}).get("artifact_status") or "").strip().lower()
     if state not in ARTIFACT_TERMINAL_STATUSES:
         raise RuntimeError(f"workspace capture left artifact status {state!r}")
     return "attempted"
+
+
+def save_before_stop(q: Any, task: Dict[str, Any], task_id: str, *, running: bool = False,
+                     told: bool = False) -> tuple[str, str, str, str]:
+    """What a stopped task left, saved before its cancelled write wherever the Stop finds it: ``(note, text, path,
+    captured)``. Its last text (a helper's parent reads it only on that row), then its folder's changes
+    (``_capture_workspace``). The Stop lands whatever the look came to: a failed one leaves the capture's own recorded
+    error, or ``attempted`` (files ``failed``, never ``missing``) without one. A row whose capture is ready ran nothing
+    since (``headless.reopen_capture_at_entry``) and owes no second look; a body stopped at work always does (``running``).
+    A Stop has told the task's own sessions to end first (``told``: one is ending); no folder is read while one of them
+    still writes there."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.cancel_publication import _salvage_cancelled_output
+
+    saved = _salvage_cancelled_output(q, task, task_id)
+    try:
+        stored = {} if running else load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
+        if str(stored.get("artifact_status") or "").startswith("ready"):
+            return (*saved, "attempted")
+        if _session_still_writes(pathlib.Path(q.DRIVE_ROOT), task, task_id, told=told) and not running:
+            return (*saved, "session_at_work")
+        return (*saved, _capture_workspace(q, task, task_id, running=running))
+    except Exception:
+        log.warning("The folder of stopped task %s was not saved", task_id, exc_info=True)
+        return (*saved, "attempted")
+
+
+def cancelled_after_look(q: Any, task: Dict[str, Any], task_id: str, *, result: str) -> Dict[str, Any]:
+    """The cancelled write's fields for a queued row its restore refuses."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.cancel_publication import _cancel_result_fields
+
+    note, _text, _path, captured = save_before_stop(q, task, task_id)  # a start asks no engine and waits for none
+    return _cancel_result_fields(task, existing=load_task_result(q.DRIVE_ROOT, task_id) or {}, result=result + note,
+                                 artifact_capture=captured)
+
+
+def _ended_by_itself(q: Any, root: pathlib.Path, task: Dict[str, Any], task_id: str, cost_fields: Dict[str, Any],
+                     settle: Any) -> str:
+    """The verdict of a queued row whose own attempt had already ended: that result and its event stand, its files
+    published first. "" when nothing of its own ended; raises while that publication is unresolved. ``settle`` closes the
+    request over the kept status and says whether its requester heard it."""
+    from ouroboros.headless import (
+        _child_drive_from_task, prepare_terminal_task_files, terminal_source_present, terminal_task_files_ready,
+    )
+    from ouroboros.task_results import load_task_result
+    from supervisor.cancel_publication import CANCEL_ALREADY_SETTLED, CANCEL_FAILED, with_terminal_parent
+
+    stored = load_task_result(root, task_id, strict=True) or {}
+    child = _child_drive_from_task(task)
+    # Another attempt's or a withdrawn capture's settled replica is no end of this live one.
+    if (child is not None and not terminal_task_files_ready(root, task, stored)
+            and terminal_source_present(stored, load_task_result(child, task_id, strict=True),
+                                        root=root, task_id=task_id, producer=child)):
+        if prepare_terminal_task_files(root, task).get("terminal_source_present") is not True:
+            raise RuntimeError("terminal file publication is unresolved")
+        stored = load_task_result(root, task_id, strict=True) or {}
+        if not terminal_task_files_ready(root, task, stored):
+            # Its own settled end is confirmed; a publication still held by another publisher (a temporary
+            # ``CustodyBusy``) is no ending to replace with this cancel. The row and the intent go back to
+            # the watchdog, whose next pass completes the same publication.
+            raise RuntimeError("terminal file publication is still pending")
+    if not terminal_task_files_ready(root, task, stored):
+        return ""
+    told = settle(str(stored["status"]))
+    q._emit_cancel_task_done(with_terminal_parent(task, stored), task_id,
+                             cost_fields=cost_fields, status=str(stored["status"]))
+    q.persist_queue_snapshot(reason="cancel_pending")
+    return CANCEL_ALREADY_SETTLED if told else CANCEL_FAILED
+
+
+def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Dict[str, Any]],
+                 cost_fields: Dict[str, Any], *, settles: bool = True) -> Union[str, Dict[str, Any]]:
+    """What an ordinary Stop of a queued row owes before its one cancelled write, as a closure of the row does: its own
+    ending stands (the verdict), else its saved text and its folder's changes are kept (``note``, ``captured``). A row
+    that never ran (``ran``) owes nothing. ``settles`` False: a covering cascade settles its own claim."""
+    from ouroboros.cancel_intents import claim_still_owned
+    from ouroboros.delegate_terminal import terminal_reconcile_task
+    from ouroboros.task_results import STATUS_CANCELLED
+    from supervisor.cancel_publication import CANCEL_FAILED
+    from supervisor.task_lifecycle import SETTLED_ALREADY, _release_intent_claim, _restore_custody, _settle_intent
+
+    if not _may_have_run(task):
+        return {"note": "", "captured": "never_started", "ran": False}
+
+    def settle(status: str) -> bool:
+        if settles:
+            _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=status, intent=intent)
+        return True
+
+    error = "terminal file publication unresolved"
+    try:
+        if verdict := _ended_by_itself(q, pathlib.Path(q.DRIVE_ROOT), task, task_id, cost_fields, settle):
+            return verdict
+        # Its sessions end first, as a running task's do: one may be writing in this very folder.
+        answer = terminal_reconcile_task(pathlib.Path(q.DRIVE_ROOT), task_id, trigger="cancel_publication",
+                                         deliberate_terminal=STATUS_CANCELLED, audit=False)
+        note, _text, _path, captured = save_before_stop(q, task, task_id, told=sessions_ending(answer))
+        error = "claim lost before terminal write"  # that look takes time
+        if not (intent or {}).get("request_id") or claim_still_owned(pathlib.Path(q.DRIVE_ROOT), task_id, intent):
+            return {"note": note, "captured": captured, "ran": True}
+    except Exception:
+        log.warning("Stopping parked %s did not finish; it stays queued", task_id, exc_info=True)
+    _restore_custody(task_id, pending=task)
+    _release_intent_claim(q, task_id, error=error, intent=intent)
+    return CANCEL_FAILED
 
 
 def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Dict[str, Any]], awaiting: Any,
@@ -449,10 +607,6 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
         return None
     from ouroboros.budget_pause import STATE_PAUSED, STATE_RESUME_GRANTED
     from ouroboros.cancel_intents import _validated_single_cancel_target, claim_still_owned
-    from ouroboros.headless import (
-        _child_drive_from_task, prepare_terminal_task_files, terminal_source_present, terminal_task_files_ready,
-    )
-    from ouroboros.task_results import load_task_result
     from supervisor.cancel_publication import (
         CANCEL_ALREADY_SETTLED,
         CANCEL_FAILED,
@@ -484,33 +638,18 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
 
     if not verify():  # a Resume, the work's Pause or retry, or a stop that is not ours got here first
         return withdraw()
-    try:
-        stored = load_task_result(root, task_id, strict=True) or {}
-        child = _child_drive_from_task(task)
-        # Another attempt's or a withdrawn capture's settled replica is no end of this live one.
-        if (child is not None and not terminal_task_files_ready(root, task, stored)
-                and terminal_source_present(stored, load_task_result(child, task_id, strict=True),
-                                            root=root, task_id=task_id, producer=child)):
-            if prepare_terminal_task_files(root, task).get("terminal_source_present") is not True:
-                raise RuntimeError("terminal file publication is unresolved")
-            stored = load_task_result(root, task_id, strict=True) or {}
-            if not terminal_task_files_ready(root, task, stored):
-                # Its own settled end is confirmed; a publication still held by another publisher (a temporary
-                # ``CustodyBusy``) is no ending to replace with this cancel. The row and the intent go back to
-                # the watchdog, whose next pass completes the same publication.
-                raise RuntimeError("terminal file publication is still pending")
-        if terminal_task_files_ready(root, task, stored):  # it finished by itself: that result and its event stand
-            from supervisor.cancel_publication import with_terminal_parent
 
-            # An exact park Close tells its requester before the intent retires; unconfirmed keeps the request,
-            # whose replay reads the same kept result (``expired_park_close._kept_alone``).
-            told = exact is None or exact.get("announce", lambda _outcome: True)(CANCEL_ALREADY_SETTLED)
-            if told:
-                _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=str(stored["status"]), intent=intent)
-            q._emit_cancel_task_done(with_terminal_parent(task, stored), task_id,
-                                     cost_fields=cost_fields, status=str(stored["status"]))
-            q.persist_queue_snapshot(reason="cancel_pending")
-            return CANCEL_ALREADY_SETTLED if told else CANCEL_FAILED
+    def settle(status: str) -> bool:
+        # An exact park Close tells its requester before the intent retires; unconfirmed keeps the request,
+        # whose replay reads the same kept result (``expired_park_close._kept_alone``).
+        told = exact is None or exact.get("announce", lambda _outcome: True)(CANCEL_ALREADY_SETTLED)
+        if told:
+            _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=status, intent=intent)
+        return bool(told)
+
+    try:
+        if verdict := _ended_by_itself(q, root, task, task_id, cost_fields, settle):
+            return verdict
         note, _text, _path = _salvage_cancelled_output(q, task, task_id)
         captured = _capture_workspace(q, task, task_id)
     except Exception:

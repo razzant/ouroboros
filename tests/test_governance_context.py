@@ -443,8 +443,8 @@ def test_retrieving_triad_receives_shared_tiers_in_its_actual_task(repo, monkeyp
         [ReviewSlot(slot_id="triad_1", model="openai/native")], delivery="retrieving")
     # The builder the two-part brief calls (review_brief_coupling.build_retrieving_brief).
     task = build_triad_session_task(
-        governance_repo_dir=repo, goal_section="goal", scope_section="scope", checklist_section=checklist,
-        rebuttal_section="", review_history_section="", governance=context)
+        goal_section="goal", scope_section="scope", checklist_section=checklist,
+        rebuttal_section="", review_history_section="", governance=context, subject_section="(subject)")
 
     assert task.count("P1 Continuity.") == 1
     assert task.count("A standing disclosure.") == 1
@@ -541,9 +541,8 @@ def test_the_real_tree_gives_a_packet_body_reviewer_every_key_invariant():
 
     real = pathlib.Path(__file__).resolve().parents[1]
     text = (real / BODY_INVARIANTS_CHAPTER).read_bytes().decode("utf-8")
-    first_subheading = text.index("\n#", 1)
-    numbered = [line for line in text[:first_subheading].splitlines() if line[:1].isdigit()]
-    assert len(numbered) > 10  # the invariants live before the first subheading
+    numbered = [line for line in text.splitlines() if line.removeprefix("**").partition(". ")[0].isdigit()]
+    assert len(numbered) > 10  # every rule opens with its number, whichever heading it stands under
     context = governance_context(real, surface="commit", touched_paths=["ouroboros/review.py"],
                                  usable_window_tokens=200_000, delivery="packet")
     assert context.inline_whole_documents[BODY_INVARIANTS_CHAPTER] == text

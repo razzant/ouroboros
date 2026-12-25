@@ -182,10 +182,11 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
     # which is all a custom projection without parameter prose shows of that choice.
     "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
-    "workspace_root: existing (default yours; omit for genesis). "
+    "workspace_root: existing (default mine; omit for genesis). "
     f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
-    "ACTING write_surface: self_worktree (Git root) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
-    "external_workspace shares write_root or workspace_root (match if both), else new Git tree; "
+    "ACTING write_surface: self_worktree (Git only) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
+    "external_workspace shares write_root or workspace_root (match if both), else my folder, else a new Git tree; "
+    "in Git both take the worktree root, never a subfolder; "
     "genesis: own empty durable Git repo. Harness copies: integrate_delegated_patch. "
     "Non-acting sessions: private evidence-only copies, configured access or access='readonly'. "
     # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
@@ -194,8 +195,7 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     "First session start: persistent=owner's verbatim opt-in; whole knowledge_notes even declared. "
     "API: knowledge_read addresses. Reselect; []/omit for none. "
     "Cyber: bounded review/skill/runtime. Same-round starts overlap. Either input risks a full cold prefix write. "
-    "Native: message any task in-tree; set interim reports, recipients, when to stop. "
-    "delegate_start(subagent_id=id,continue_from=run,prompt='') may redo work."
+    "Native: message any task in-tree; set interim reports, recipients, when to stop."
 )
 
 
@@ -496,8 +496,8 @@ def get_tools() -> List[ToolEntry]:
                            "It is queued at once; the work reads it at its next checkpoint, and paused work keeps the mail without "
                            "resuming. No reply is owed. A refusal comes back to you. "
                            "The owner sees it in that work's room as a note card: your summary first, the note on request. "
-                           "Use forward_to_worker for messages inside your task tree. "
-                           "Presence can address work of its own binding only.",
+                           "The host signs it: your work, room, who began it. "
+                           "Use forward_to_worker for messages inside your task tree.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string", "description": "Work to receive the message."},
                 "note": {"type": "string", "default": "", "description": "Your own words and context."},

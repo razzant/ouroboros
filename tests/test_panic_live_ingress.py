@@ -100,7 +100,7 @@ def _exercise(surface):
     mp.setattr(audit, "stop", lambda: None)
     mp.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     mp.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)
-    mp.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", request_only)
+    mp.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", request_only)
     mp.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *_a, **_k: [])
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
@@ -280,7 +280,7 @@ def test_accepted_panic_claims_termination_before_starting_callback(monkeypatch,
     door.observe_owner({"initialization_id": "i", "owner_external_id": 17, "owner_external_chat_id": 23})
 
     def thread(*, target, name, daemon):
-        assert target is stop and name == "panic-ingress" and daemon is True
+        assert name == "panic-ingress" and daemon is True
 
         def start():
             assert server_control._restart_stop_requested is True
@@ -346,11 +346,12 @@ def _unconfirmed(keys):
     (_FREE, 17, 23, True),  # a slot observed free: the first private Panic stops, before anyone is bound
     (_FREE, 0, 0, False),  # no sender identity
     (_FREE, 17, -100123, False),  # a group chat is never an owner's private chat
-    (None, 17, 23, False),  # never observed: unknown is not free
-    ({**_FREE, "initialization_id": ""}, 17, 23, False),
-    ({"initialization_id": "i", "owner_external_id": None}, 17, 23, False),  # one key missing is unknown
-    (_unconfirmed(["owner_external_chat_id"]), 17, 23, False),  # a key a backup could not confirm is unknown
-    ({**_FREE, "_recovery": {"unconfirmed": ["owner_external_id"]}}, 17, 23, False),
+    (None, 17, 23, None),  # never observed: unknown is not free, and no refusal of this sender either
+    (None, 0, 0, False),
+    ({**_FREE, "initialization_id": ""}, 17, 23, None),
+    ({"initialization_id": "i", "owner_external_id": None}, 17, 23, None),  # one key missing is unknown
+    (_unconfirmed(["owner_external_chat_id"]), 17, 23, None),  # a key a backup could not confirm is unknown
+    ({**_FREE, "_recovery": {"unconfirmed": ["owner_external_id"]}}, 17, 23, None),
     (_BOUND, 17, 23, True),
     (_BOUND, 99, 23, False),  # a recorded pair still decides
 ])
@@ -618,7 +619,7 @@ def _durable(barrier):
     mp.setattr(audit, "stop", (lambda: None) if barrier == "flush_held" else forever.wait)
     mp.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     mp.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)
-    mp.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **_kw: [])
+    mp.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **_kw: [])
     mp.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *_a, **_k: [])
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])

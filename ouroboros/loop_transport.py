@@ -336,17 +336,17 @@ def _paid_words(text: str, sent: bool) -> str:
 
 
 def slot_wait_note(emit_progress: Optional[Callable[[str], Any]], usage: Any = None) -> Callable[[float, bool], None]:
-    """What a send waiting in the install's own queue gives its work (``model_concurrency.slot_wait_notes``): the
-    words that nothing was sent or charged and the work keeps its model; and, when the send gets its slot, the
-    seconds it stood in line, added to the work's own count for its next facts line."""
-    def note(waited_sec: float, admitted: bool = False) -> None:
+    """What a send waiting in the install's own queue, or for its Claudexor engine (``why``), gives its work
+    (``model_concurrency.note_wait``): the words that nothing was sent or charged and the work keeps its model; and,
+    when the send gets its slot, the seconds it stood in line, added to the work's own count for its next facts line."""
+    def note(waited_sec: float, admitted: bool = False,
+             why: str = "This request is waiting in the model queue under Requests at once per model") -> None:
         if admitted:
             if isinstance(usage, dict):
                 usage[SLOT_WAITED_KEY] = float(usage.get(SLOT_WAITED_KEY) or 0.0) + waited_sec
         elif emit_progress is not None:
             waited = f"{waited_sec / 60.0:.0f} min so far; " if waited_sec >= 60 else ""
-            emit_progress("🌐 This request is waiting in the model queue under Requests at once per model "
-                          f"({waited}nothing sent, $0) and keeps its model.")
+            emit_progress(f"🌐 {why} ({waited}nothing sent, $0) and keeps its model.")
     return note
 
 

@@ -266,19 +266,22 @@ def test_the_index_is_byte_identical_for_one_tree_and_one_change(tmp_path):
 
 
 def test_the_index_walks_git_when_the_caller_names_no_tracked_paths(tmp_path):
+    """Under the names Git holds: a touched Cyrillic path is the tracked file it is, never an untracked neighbour."""
     import subprocess
 
     _write(tmp_path / "tracked.py", "x = 1\n")
+    _write(tmp_path / "заметка один.py", "import tracked\n")
     _write(tmp_path / "untracked.py", "y = 2\n")
     env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
     import os
 
-    for args in (["init", "-q"], ["add", "tracked.py"], ["commit", "-qm", "base"]):
+    for args in (["init", "-q"], ["config", "core.quotepath", "true"], ["add", "tracked.py", "заметка один.py"],
+                 ["commit", "-qm", "base"]):
         subprocess.run(["git", *args], cwd=str(tmp_path), check=True,
                        capture_output=True, env={**os.environ, **env})
 
-    text, manifest = repository_index(tmp_path, touched_paths=["tracked.py"])
+    text, manifest = repository_index(tmp_path, touched_paths=["заметка один.py"])
 
-    assert manifest["tracked_count"] == 1
-    assert set(_index_rows(text)) == {"tracked.py"}
+    assert manifest["tracked_count"] == 2
+    assert _index_rows(text) == {"tracked.py": "indexed", "заметка один.py": "indexed"}

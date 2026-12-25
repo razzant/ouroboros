@@ -137,6 +137,7 @@ class OverloadWatch:
         self._done = threading.Event()
         self._thread = None
         self.diagnostic = ""
+        self.peak_bytes = 0  # the most the tree held at a sample
 
     def start(self) -> None:
         thread = threading.Thread(target=self._run, name="test-overload-watch", daemon=True)
@@ -164,6 +165,7 @@ class OverloadWatch:
                     print(self.degraded, file=sys.stderr, flush=True)
             else:
                 total = sum(member.rss_bytes for member in members)
+                self.peak_bytes = max(self.peak_bytes, total)
                 why = stop_reason(total, memory, floor=self.floor_bytes)
                 if members and why:
                     largest = max(members, key=lambda member: member.rss_bytes)

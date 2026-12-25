@@ -25,6 +25,9 @@ from ouroboros.dialogue_provenance import quote_parts, row_author
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 from ouroboros.utils import utc_now_iso
 
+HIDES_UNTOLD = ("Nothing was written: an offer taken here would hide messages of my human's it does not hold whole; the integrating "
+                "mind tells the same rows and records itself, with told")  # ``memory_coverage.untold``
+
 # --- the store, the room, the reply --------------------------------------------------------------
 
 def _root(ctx: Any) -> Path:

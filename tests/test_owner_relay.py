@@ -296,7 +296,8 @@ def test_quoted_file_is_staged_on_the_recipient_drive_with_its_original_hash(tmp
 def test_note_carries_the_tellers_summary_and_the_card_names_its_rooms(tmp_path, monkeypatch):
     """The teller writes one line for the owner; the saved row names the room the note came from and the work it was
     written for, by the title it had then (Main's note card reads the receiver from it)."""
-    from ouroboros.owner_relay import publish_relay, relay_sender_facts
+    from ouroboros.note_signature import card_sender
+    from ouroboros.owner_relay import publish_relay
     from ouroboros.task_results import write_task_result
     from ouroboros.tools.control_relay import _tell_task
     events = []
@@ -321,7 +322,7 @@ def test_note_carries_the_tellers_summary_and_the_card_names_its_rooms(tmp_path,
     saved = next(found.row for found in dialogue_store.rows_by_client_id(tmp_path, entry["msg_id"]))
     assert saved["relay"]["sender"]["name"] == "Main", "history draws the same card as the live frame"
     assert saved["relay"]["target"] == relay["target"]
-    assert relay_sender_facts(tmp_path, "ghost") == {} and relay_sender_facts(tmp_path, "") == {}
+    assert card_sender(tmp_path, "ghost") == {} and card_sender(tmp_path, "") == {}
     # A row saved before the stamp (or by an older install) publishes as it is: no backfill, no invented receiver.
     older, _ = write_relay(tmp_path, "receiver", relay_id="s3", note="older", quotes=[], chat_id=1, teller_task_id="teller")
     log_chat = __import__("supervisor.message_bus", fromlist=["log_chat"]).log_chat
@@ -3735,3 +3736,66 @@ def test_forced_work_reply_safety_stop_disabled_single_encoding_and_audience_gat
     for bad_source_chat in (None, 0):
         reg6._ctx._open_relays = {rid: {"relay_id": rid, "work_reply": True, "source": {"chat_id": bad_source_chat, "address": addr}}}
         assert open_work_reply_ids(reg6) == ()
+
+
+@pytest.mark.parametrize("came", ["room", "relay"])
+@pytest.mark.parametrize("spoken", [False, True], ids=["typed", "spoken-in-a-call"])
+def test_a_room_row_in_the_starting_words_addressed_later_is_told_once_whoever_wrote_it_down(tmp_path, spoken, came):
+    """A room's row stands in a work's starting words as context, typed or as speech a program recognized. When it is
+    addressed to the work later, the host says so; its words are not printed a second time. A row that reached the work
+    as addressed is not told again."""
+    from ouroboros import owner_words
+    from ouroboros.owner_relay import owner_quote, owner_row_address
+
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-10-04T06:00:00+00:00", "text": "Leave the prices out.",
+           "client_message_id": "call:c1:i1" if spoken else "typed-1", "source": "live_call" if spoken else "web"}
+    dialogue_store.append(tmp_path, "chat", row)
+    address = owner_row_address(row)
+    said = owner_words._chat_words(row, key=address, carrier=came, root=tmp_path,
+                                   source="room_message" if came == "room" else "owner_mailbox")
+    work = _helper(tmp_path)
+    work.task_metadata = {}  # a root or a peer work: its starting words are told by their stamps
+    messages = [{"role": "user", "content": owner_words.render_owner_words(said, audience="child")}]
+    assert _carried_entry(tmp_path, tmp_path, "helper", owner_quote(tmp_path, row, address=address))[1]
+    controls = _drain_incoming_messages(messages, queue.Queue(), tmp_path, "helper", None, set(), owner_ctx=work)
+    told = f"[Host fact: the row {address} in your starting words was addressed to this work]"
+    assert (controls.get("owner_carried_addressed") or []) == ([address] if came == "room" else [])
+    assert (told in str(messages[1:])) is (came == "room"), messages[1:]
+    assert str(messages).count(row["text"]) == 1
+
+
+def test_a_relayed_utterance_keeps_its_authority_and_says_everywhere_that_a_program_recognized_it(tmp_path):
+    """My human's spoken instruction is relayed to a running work. The work may stand on it as on any words of theirs,
+    and each reader of its words, the work itself, its helper and a reader of its record, sees under one stamp that a
+    program recognized them, never a verbatim message."""
+    from ouroboros import owner_words as ow
+    from ouroboros.owner_relay import inject_relay, owner_quote, owner_row_address, owner_row_source
+    from ouroboros.task_results import write_task_result
+
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-10-04T06:00:00+00:00", "text": "Leave the prices out.",
+           "client_message_id": "call:c1:i1", "source": "live_call"}
+    dialogue_store.append(tmp_path, "chat", row)
+    write_task_result(tmp_path, "receiver", "running", origin_message_text="Write the page")
+    entry, created = write_relay(tmp_path, "receiver", relay_id="r", note="From the call.", chat_id=1, teller_task_id="teller",
+                                 quotes=[owner_quote(tmp_path, row, address=owner_row_address(row))], canonical_root=tmp_path)
+    assert created
+    ctx = context(tmp_path)
+    ctx.task_id = "receiver"
+    messages = []
+    inject_relay(ctx, entry, messages)
+    said = "owner's speech in a live call as a program recognized it, not verbatim"
+    frame = f"[Owner words quoted verbatim; {row['ts']}; Main; as a program recognized their speech in a live call; "
+    assert frame + f"handle {owner_row_address(row)}]" in str(messages)
+    basis, error = ow.cited_owner_basis(ctx, "Leave the prices out.")
+    assert not error and (basis["source"], basis["content"]) == ("owner_mailbox", row["text"])
+    own = [one for one in ow.work_words(ctx)[0] if one["text"] == row["text"]]
+    helper = ow.task_governing_words({ow.FIELD: json.loads(json.dumps(own))})[0]
+    record = [one for one in ow.task_owner_words(tmp_path, "receiver")[0] if one["text"] == row["text"]]
+    stamp = f"[{row['ts']} · {said} · owner_mailbox of task receiver · chat 1 / call:c1:i1]"
+    assert [[ow.words_stamp(one) for one in rows] for rows in (own, helper, record)] == [[stamp]] * 3
+    # Carried on by value into a follow-up, or opening a work itself, it says the same.
+    for corpus in (ow.carried_owner_corpus(ctx), ow.carried_owner_corpus(ctx, source=row)):
+        carried = ow._corpus_carrier(tmp_path, "next", {"metadata": {"owner_corpus": json.loads(json.dumps(corpus))}}, None)
+        assert [said in ow.words_stamp(one) for one in carried if one["text"] == row["text"]] == [True], carried
+    opened = ow._message_rows(tmp_path, "next", row["text"], owner_row_source(row)[0], "origin_message", None)
+    assert [said in ow.words_stamp(one) for one in opened] == [True]

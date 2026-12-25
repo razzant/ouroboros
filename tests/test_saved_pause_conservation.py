@@ -290,6 +290,8 @@ def test_saved_pause_does_not_override_known_terminal_or_stop(tmp_path, monkeypa
     else:
         with queue._queue_lock:
             assert workers._drop_cancelled_pending()
+        assert [row["id"] for row in workers.PENDING] == ["saved"], "it ran: its Stop saves what it left, off this lock"
+        assert queue.drive_cancel_intent_scope("saved")
     assert workers.PENDING == []
     if outcome == "completed":
         row = task_results.load_task_result(tmp_path, "saved")

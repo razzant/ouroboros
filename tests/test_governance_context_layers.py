@@ -26,7 +26,7 @@ from ouroboros.tools.governance_context import (
 from ouroboros.tools.review_helpers import (
     REVIEW_PREAMBLE,
     REVIEW_PREAMBLE_CORE,
-    anti_pattern_lock_guard,
+    REPO_ANTI_PATTERN_LOCK_GUARD,
     load_checklist_layers,
 )
 from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
@@ -113,7 +113,7 @@ def _packet_prompt(governance_root, *, layer: str, subject_root=None, explicit: 
     stable = review._REVIEW_PROMPT_TEMPLATE_STABLE.format(
         preamble=REVIEW_PREAMBLE_CORE if layer == "core" else REVIEW_PREAMBLE,
         json_contract=REVIEW_JSON_ARRAY_CONTRACT,
-        anti_pattern_lock_guard=anti_pattern_lock_guard(layer),
+        anti_pattern_lock_guard=REPO_ANTI_PATTERN_LOCK_GUARD,
         checklist_section=checklist,
     ) + (f"\n{governance.stable_inline}\n" if governance.stable_inline.strip() else "")
     tail = "\n\n".join(part for part in (governance.selected_inline, governance.navigation) if part.strip())
@@ -128,12 +128,15 @@ def _packet_prompt(governance_root, *, layer: str, subject_root=None, explicit: 
 
 
 def _session_prompt(governance_root, *, layer: str, subject_root=None, explicit: bool = True) -> str:
+    """A hosted session's Part 1: the governance tiers as `build_retrieving_brief` asks for them, no touched path."""
     layer_kwargs = {"layer": layer, "subject_root": subject_root} if explicit else {}
+    checklist = load_checklist_layers(layer, governance_root / "docs" / "CHECKLISTS.md")
     return build_triad_session_task(
-        goal_section="## Goal\n\ngoal", scope_section="## Scope\n\nscope",
-        checklist_section=load_checklist_layers(layer, governance_root / "docs" / "CHECKLISTS.md"),
-        rebuttal_section="", review_history_section="",
-        governance_repo_dir=governance_root, **layer_kwargs)
+        goal_section="## Goal\n\ngoal", scope_section="## Scope\n\nscope", checklist_section=checklist,
+        rebuttal_section="", review_history_section="", subject_section="(subject)",
+        governance=governance_context(governance_root, surface="triad", delivery="retrieving",
+                                      checklist_section_text=checklist, **layer_kwargs),
+        **({"layer": layer} if explicit else {}))
 
 
 def _native_prompt(governance_root, *, layer: str, subject_root=None, explicit: bool = True) -> str:
@@ -147,8 +150,7 @@ def _native_prompt(governance_root, *, layer: str, subject_root=None, explicit: 
     return build_triad_session_task(
         goal_section="## Goal\n\ngoal", scope_section="## Scope\n\nscope",
         checklist_section=checklist, rebuttal_section="", review_history_section="",
-        governance_repo_dir=governance_root, governance=governance,
-        **({"layer": layer} if explicit else {}))
+        subject_section="(subject)", governance=governance, **({"layer": layer} if explicit else {}))
 
 
 DELIVERIES = {"packet": _packet_prompt, "session": _session_prompt, "native": _native_prompt}
@@ -381,7 +383,7 @@ def test_a_selection_without_the_files_is_handed_the_fallback_already_built(gove
 def test_countercheck_reaches_each_layer_and_delivery_once(delivery, layer, governance_root, subject_root):
     prompt = DELIVERIES[delivery](governance_root, layer=layer, subject_root=subject_root)
 
-    assert prompt.count(anti_pattern_lock_guard(layer).strip()) == 1
+    assert prompt.count(REPO_ANTI_PATTERN_LOCK_GUARD.strip()) == 1
     assert "deliberate SECOND pass" not in prompt
 
 

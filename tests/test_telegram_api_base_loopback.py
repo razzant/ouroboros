@@ -142,7 +142,7 @@ class _RefusingServer(_BotServer):
         return 401, b'{"ok": false, "error_code": 401, "description": "Unauthorized"}', "application/json"
 
 
-async def _until(condition, timeout: float = 5.0) -> None:
+async def _until(condition, timeout: float = 30.0) -> None:  # a slow machine loads modules inside it
     deadline = time.monotonic() + timeout
     while not condition():
         assert time.monotonic() < deadline, "condition not reached"

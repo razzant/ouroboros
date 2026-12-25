@@ -15,7 +15,7 @@ from ouroboros import memory_view as mv, memory_view_telling as tellings
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _chronicle_write
 from tests import _memory_inventory_shared as shared
-from tests.test_chronicle_telling import ctx_for, mind_page, read_rows, say, tell
+from tests.test_chronicle_telling import ctx_for, mind_page, read_rows, say, tag, tell
 from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _section, _view
 
 
@@ -66,7 +66,7 @@ def test_a_telling_stands_whole_in_my_story_where_it_was_written_and_the_old_rec
     ctx = ctx_for(tmp_path, "close001")
     read_rows(ctx, 1, rows[4], rows[5])
     words = "The matter as it stands.\n\nIts second paragraph, kept whole: nothing of it is a lead or an address."
-    told = tell(ctx, text=words, over=[span(rows[4], rows[5])])["node_id"]
+    told = tell(ctx, text=words, over=[span(rows[4], rows[5])], told=tag(rows[4]))["node_id"]
     snapshot, text, _room = story_of(tmp_path)
     entry = entry_of(snapshot, told)
     assert (entry["kind"], entry["scope"], entry["text"]) == ("telling", "conversation", words)
@@ -100,7 +100,8 @@ def test_a_telling_over_several_rooms_and_records_names_how_much_it_stands_in_pl
     ctx = ctx_for(tmp_path, "wide0001")
     read_rows(ctx, 1, main[1], main[2], "r1")
     read_rows(ctx, alpha, a[0], a[1], "ra")
-    told = tell(ctx, text="Main and alpha, told once.", over=[page, span(main[1], main[2]), span(a[0], a[1], alpha)])
+    told = tell(ctx, text="Main and alpha, told once.", over=[page, span(main[1], main[2]), span(a[0], a[1], alpha)],
+                told=tag(main[1], main[2], *a))
     assert told["ok"] and told["left"]["unread"] == [{"id": page, "kind": "page", "reader": f"memory_read(node_id='{page}')"}]
     snapshot, text, _room = story_of(tmp_path)
     entry = entry_of(snapshot, told["node_id"])
@@ -159,7 +160,8 @@ def test_a_continuing_close_takes_its_page_and_rows_out_of_the_view_and_the_top_
 
     read(ctx, call_id="n1", node_id=earlier)
     read_rows(ctx, 1, rows[3], rows[4])
-    told = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[5])}], quotes=[quote])
+    told = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[5])}], quotes=[quote],
+                told=tag(rows[4]))
     assert told["ok"] and told["records"] == 1 and told["rows"] == 2
     snapshot, text, room = story_of(tmp_path)
     ident = told["node_id"]
@@ -204,7 +206,7 @@ def test_a_telling_homed_elsewhere_is_named_by_the_rooms_whose_rows_and_records_
         read(ctx, call_id=f"p{n}", node_id=page)
     read_rows(ctx, alpha, a[2], a[3], "ra")
     read_rows(ctx, beta, b[2], b[2], "rb")
-    told = tell(ctx, text="Alpha and beta, told once.", room_id="1",
+    told = tell(ctx, text="Alpha and beta, told once.", room_id="1", told=tag(a[2], a[3], b[2]),
                 over=[*pages, span(a[2], a[3], alpha), span(b[2], b[2], beta)])["node_id"]
     main, text, _room = story_of(tmp_path)
     entry = entry_of(main, told)
@@ -372,7 +374,7 @@ def test_a_storyless_nanny_keeps_a_held_record_and_its_rooms_telling_on_its_page
     ctx = ctx_for(tmp_path, "close001")
     read(ctx, call_id="n1", node_id=page)
     read_rows(ctx, 1, rows[2], rows[3])
-    told = tell(ctx, text="The telling over that page.", over=[page, span(rows[2], rows[3])])["node_id"]
+    told = tell(ctx, text="The telling over that page.", over=[page, span(rows[2], rows[3])], told=tag(rows[2], rows[3]))["node_id"]
     snapshot, story, room = story_of(tmp_path, nanny, **_role("nanny"))
     assert story == "" and snapshot.room["told"] == []  # no story: nothing is told elsewhere for this view
     ids = [item["id"] for item in snapshot.room["under_parts"]]
@@ -399,8 +401,10 @@ def two_scopes(root):
     ctx = ctx_for(root, "tight001")
     read_rows(ctx, 1, rows[2], rows[5])
     read_rows(ctx, alpha, a[0], a[1], "ra")
-    inside = tell(ctx, text="Inside one conversation. " + LEFT_OUT * 6, over=[span(rows[2], rows[3])])["node_id"]
+    inside = tell(ctx, text="Inside one conversation. " + LEFT_OUT * 6, over=[span(rows[2], rows[3])],
+                  told=tag(rows[2], rows[3]))["node_id"]
     wide = tell(ctx, text="Across two conversations. " + WIDE_REST * 6, over=[span(rows[4], rows[5]), span(a[0], a[1], alpha)],
+                told=tag(rows[5], *a),
                 quotes=[{"address": _addr(rows[4]), "text": "word 4", "speaker": "human"}])["node_id"]
     return page, inside, wide
 
@@ -629,8 +633,8 @@ def test_a_helpers_undecided_telling_across_conversations_steps_down_as_a_page_u
 
     rooms, _rows = _install(tmp_path)
     alpha = rooms["alpha"]
-    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
-    a = [say(tmp_path, 40 + n, f"alpha {n}", room=alpha) for n in range(2)]
+    rows = [say(tmp_path, 30 + n, f"word {n}", direction="in" if n < 3 else "out") for n in range(4)]
+    a = [say(tmp_path, 40 + n, f"alpha {n}", room=alpha, direction="out") for n in range(2)]
     page = mind_page(tmp_path, 1, rows[0], rows[1], "A page beside it. " + LEFT_OUT * 6)
     kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
     read_rows(kid, 1, rows[2], rows[3])
@@ -762,10 +766,12 @@ def test_the_longest_untouched_steps_first_so_a_matter_i_carry_on_outlasts_one_c
         def over(n):
             return [span(m[at + n], m[at + n]), *([span(a[at + n], a[at + n], alpha)] if scope == "across" else [])]
 
-        begun = tell(ctx, text="The long matter, begun. " + LEFT_OUT * 6, over=over(0))["node_id"]
-        closed = tell(ctx, text="The short matter, closed. " + LEFT_OUT * 6, over=over(1))["node_id"]
+        told = [tag(m[at + n], a[at + n]) for n in range(3)]
+        begun = tell(ctx, text="The long matter, begun. " + LEFT_OUT * 6, over=over(0), told=told[0])["node_id"]
+        closed = tell(ctx, text="The short matter, closed. " + LEFT_OUT * 6, over=over(1), told=told[1])["node_id"]
         read(ctx, call_id=f"t{at}", node_id=begun)
-        pairs[scope] = closed, tell(ctx, text="The long matter as it stands now. " + LEFT_OUT * 6, over=[begun, *over(2)])["node_id"]
+        pairs[scope] = closed, tell(ctx, text="The long matter as it stands now. " + LEFT_OUT * 6, over=[begun, *over(2)],
+                                    told=told[2])["node_id"]
     snapshot, _story, _room = story_of(tmp_path)
     order = [ident for step, ident in mf._elements(snapshot).listed if step == "F5l"]
     for name, (untouched, carried) in pairs.items():
@@ -1249,7 +1255,7 @@ def test_the_readers_list_a_telling_what_stands_under_it_and_who_holds_a_record(
     read_rows(ctx, 1, main[3], main[4], "r1")
     read_rows(ctx, alpha, a[0], a[1], "ra")
     told = tell(ctx, text="Main and alpha, told once.", over=[held, span(main[3], main[4]), span(a[0], a[1], alpha)],
-                cite=[cited])["node_id"]
+                cite=[cited], told=tag(main[3], main[4], *a))["node_id"]
     # story=true lists it among the story's records and counts what it holds as not drawn.
     listing = _memory_read(reader, story=True)
     assert " pages, parts, accounts and tellings; " in listing and "1 records told by accounts or held by tellings, not drawn" in listing
