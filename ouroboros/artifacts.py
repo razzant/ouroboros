@@ -697,8 +697,10 @@ def artifact_store_path_block_reason(
     path: pathlib.Path,
     *,
     base_path: pathlib.Path | None = None,
+    runtime_mode: str = "",
 ) -> str:
-    """Return a block reason for task-artifact control/provenance paths; a returned file keeps its bytes in any mode."""
+    """Return a block reason for task-artifact control/provenance paths; a returned file keeps its bytes in any mode.
+    ``runtime_mode`` is the mode the writing work acts under, else the install's."""
 
     from ouroboros.config import get_runtime_mode
     from ouroboros.delegate_folder_results import returned_file_block
@@ -718,7 +720,7 @@ def artifact_store_path_block_reason(
         parts = (str(path),)
     if base_path is not None and len(parts) == 1 and (held := returned_file_block(pathlib.Path(base_path), parts[0])):
         return held
-    if mode_has_unrestricted_agency(get_runtime_mode()):
+    if mode_has_unrestricted_agency(runtime_mode or get_runtime_mode()):
         return ""
 
     if any(part in {_ARTIFACT_MANIFEST, _ARTIFACT_MANIFEST + ".lock", SCRATCH_MANIFEST_NAME}
@@ -1318,6 +1320,11 @@ def _archive_previous_artifact_version(drive_root: pathlib.Path, task_id: str, d
         safe_name = "artifact"
     version_dir = pathlib.Path(drive_root) / "task_results" / _ARTIFACT_VERSIONS_DIR / validate_task_id(task_id) / safe_name
     version_dir.mkdir(parents=True, exist_ok=True)
+    kept = sorted((p for p in version_dir.iterdir() if p.is_file()), key=lambda p: p.name)
+    # A replacement that failed after its backup is tried again: these very bytes are the newest version already, and
+    # a second copy would push a different one out. An older equal version is history (A, B, A) and proves nothing.
+    if kept and kept[-1].name.split(".")[2:3] == [previous["sha256"][:12]] and stream_artifact_file(kept[-1]) == previous:
+        return
     suffix = dest.suffix
     stem = dest.name[: -len(suffix)] if suffix else dest.name
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")

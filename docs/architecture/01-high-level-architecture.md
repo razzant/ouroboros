@@ -79,8 +79,8 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   └── prompts/ ← SYSTEM.md, SAFETY.md, CONSCIOUSNESS.md
 ├── data/ ← runtime data root
 │   ├── settings.json ← (§7)
-│   ├── task_results/ ← `<id>.json` import/export (store-authoritative); artifacts/<task_id>/.artifact_manifest.json, source_handles/delegated_readonly_inputs/ (§6)
-│   │   └── artifact_versions/<task_id>/ ← recovery history
+│   ├── task_results/ ← `<id>.json` import/export (store-authoritative); artifacts/<task_id>/.artifact_manifest.json, source_handles/delegated_readonly_inputs/, source_handles/previous_versions/ (a person's file before a file tool changed it) (§6)
+│   │   └── artifact_versions/<task_id>/ ← a result's own earlier versions
 │   ├── task_drives/<task_id>/ ← scratch/manifests
 │   ├── task_trees/<root>/blackboard.jsonl ← pruned at root end
 │   ├── state/
