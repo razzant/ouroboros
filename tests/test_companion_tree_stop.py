@@ -458,8 +458,9 @@ def test_the_port_sentence_is_whole_without_the_programs_name_and_is_one_its_car
     assert unnamed.startswith(f"Port {port} is in use by another program. Ouroboros can't tell whether it started that")
     assert "by a-rather-long-program-name (process 4194304). " in named and card_says(named) and card_says(unnamed)
     assert refusal(port) == ""
+    monkeypatch.setattr(extension_companion, "port_listeners", lambda _port: {})
     monkeypatch.setattr(extension_companion, "_port_error", lambda _port: PermissionError(errno.EACCES, "Permission denied"))
-    assert card_says(refusal(port)) and "Permission denied" in refusal(port)
+    assert refusal(port) == f"Port {port} can't be opened: Permission denied." and card_says(refusal(port))
 
 
 def test_a_helper_that_died_beside_a_listener_on_its_port_names_that_listener(helper, tmp_path, monkeypatch):
