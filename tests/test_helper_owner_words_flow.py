@@ -550,15 +550,17 @@ def _carried_mail(tmp_path, task_id, row, address, *, went_to="", **passive):
                        canonical_root=tmp_path, host_carried={"went_to": went_to, **passive})
 
 
-@pytest.mark.parametrize("standing", ["addressed", "one_read_failed", "no_read_works", "reply", "context", "answered"])
+@pytest.mark.parametrize("standing", ["addressed", "one_read_failed", "no_read_works", "one_look_failed", "no_look_works",
+                                      "reply", "context", "answered"])
 def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_a_context_row(tmp_path, monkeypatch, standing):
     """The delivery close reads a carried row: addressed, the final is held once and one round reads it, with the
     corpus, its hash and the seal untouched; so it is for my human's Reply to the helper's work, which the work's own
     drain mails to its tree as any row that reached it. Context (a row that went to another work, or one the source
     room answered), nothing holds. A sealed close leaves the row unread mail. A read of the mailbox that fails is tried
-    again before the answer leaves; where none works, the answer goes with that said."""
+    again before the answer leaves, and so is a look at whose accounts are my human's in the place where they said it;
+    where none works, the answer goes with that said and the row stays unread mail."""
     import threading
-    from ouroboros import owner_mailbox
+    from ouroboros import owner_mailbox, places
     from ouroboros.loop_messages import owner_source_sha256
     from ouroboros.owner_relay import ROUTED_BY_HEAD
     from ouroboros.task_results import write_task_result
@@ -579,6 +581,11 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
                           root_task_id="root")
         write_relay(tmp_path, "root", relay_id=f"work-reply:{address}", note="", chat_id=1, teller_task_id="",
                     quotes=[owner_quote(tmp_path, row, address=address)], canonical_root=tmp_path, work_reply=True)
+    elif "look" in standing:
+        row = {"chat_id": 2 ** 41 + 7, "direction": "in", "source": "presence:chat", "ts": "2026-10-04T06:00:00+00:00",
+               "text": LATEST, "client_message_id": "event-1", "place_id": "team", "presence_provenance": {"place_id": "team"},
+               "transport": {"provider": "chat", "account_id": "bot", "conversation_id": "team", "actor": {"platform_actor_id": "11"}}}
+        address = format_address(row_address(row))
     else:
         row, address = _late_row(tmp_path)
     fact = {"context": {"went_to": "sibling"},
@@ -590,6 +597,11 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
             raise OSError("the disk is busy")
         return read_mail(path)
 
+    def accounts(root):
+        if reads.append(root) or standing == "no_look_works" or len(reads) == 1:
+            raise places.PlaceError("places_unreadable")
+        return places.OwnerAccounts({"team": (places.OwnerAccount("11", account_id="bot"),)})
+
     def first():
         hashes.append(owner_source_sha256(turn.registry._ctx))
         if standing == "reply":  # the real producer: the root reads its Reply and carries it (``member_carriage``)
@@ -598,22 +610,25 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
             _carried_mail(tmp_path, "helper", row, address, **fact)
         if "read" in standing:
             monkeypatch.setattr(owner_mailbox, "_mail_text", unreadable)
+        if "look" in standing:
+            monkeypatch.setattr(places, "place_owner_accounts", accounts)
         return {"role": "assistant", "content": "Initial draft"}
 
     text, usage, _trace = turn.run([first, {"role": "assistant", "content": "Draft after reading"}])
     monkeypatch.setattr(owner_mailbox, "_mail_text", read_mail)
     assert owner_source_sha256(turn.registry._ctx) == hashes[0]  # the acknowledgement hash never moved
-    assert ("mailbox could not be read" in str(usage.get("terminal_host_notice"))) is (standing == "no_read_works")
-    if standing == "no_read_works":
+    assert ("mailbox could not be read" in str(usage.get("terminal_host_notice"))) is standing.startswith("no_")
+    if standing.startswith("no_"):
         assert text == "Initial draft" and len(turn.calls) == 1 and len(reads) > 1
         assert [entry["kind"] for entry in drain_owner_entries(tmp_path, "helper")] == ["relay_entry"]  # still unread mail
         return
-    if standing in ("addressed", "one_read_failed", "reply"):
+    if standing in ("addressed", "one_read_failed", "one_look_failed", "reply"):
         assert text == "Draft after reading" and len(turn.calls) == 2
         [row_held] = holds(tmp_path)
         assert (row_held["reason"], row_held["subreason"], row_held["answer_sha256"]) == (
             "owner_followup", "owner_carried", sha("Initial draft"))
-        assert any(_carried_line(row, address) in str(m.get("content")) for m in turn.calls[1])
+        line = _carried_line(row, address) if "look" not in standing else f"handle {address}]\n{LATEST}"
+        assert any(line in str(m.get("content")) for m in turn.calls[1])
         assert "The answer was not sent." in str(turn.calls[1])
     else:
         assert text == "Initial draft" and len(turn.calls) == 1 and not holds(tmp_path)
