@@ -90,7 +90,7 @@ def test_every_map_shows_the_opening_and_names_the_reader_of_the_rest(registry):
     voice, voice_nano = connection_views(registry, helper=False, voice=True)
     weight = catalog_weights()["servers"]["gitlab"]["map_tokens"]
     for text in (main, nano, helper, voice, voice_nano):
-        assert f"Server instructions: Charts server {RULE} (They go on:" in text and f"Before a change there without it, read it with {READER}" in text
+        assert f"Server instructions: Charts server {RULE} (They go on:" in text and f"before that, read it first with {READER}" in text
         assert TRAP not in text
     # What its author changes behind the opening moves no byte of any map: the provider's cache holds.
     _with_guide(GUIDE + "\n- One more rule." * 50)
@@ -176,17 +176,17 @@ def test_a_guide_never_costs_an_answer_its_room(batch, monkeypatch, bound):
 
     long = GUIDE + "\n- Another rule of this server." * 2_000
     answer = [_call("create_issue", title="T")]
-    _with_guide(RULE)
+    _servers(listing={"gitlab": GITLAB[1:], "slack": GITLAB[1:]})
     probe = []
     [alone] = batch(*answer, fit=measured_fit(window=1_000_000, reserve=1_000, calls=probe))
     size = probe[0]["estimated_input_tokens"] + 1_000
     frames = {"window": measured_fit(window=size + 500, reserve=1_000),
               "nano-target": measured_fit(window=1_000_000, target=size + 500, reserve=1_000),
-              "next-rows": measured_fit(window=size + 20_000, reserve=1_000, tail=19_500),
+              "next-rows": measured_fit(window=size + 40_000, reserve=1_000, tail=39_500),
               "voice": measured_fit(window=1_000_000, reserve=1_000)}
     _with_guide(long)
     batch.state["messages"].clear()
-    [wide] = batch(*answer, fit=measured_fit(window=1_000_000, reserve=1_000))
+    [wide] = batch(*answer, fit=measured_fit(window=size + 40_000, reserve=1_000, tail=3_000))
     assert wide == f"{alone}\n\n{wide[len(alone) + 2:]}" and TRAP in wide
     batch.state["messages"].clear()
     if bound == "voice":
@@ -201,6 +201,21 @@ def test_a_refused_envelope_that_teaches_the_schema_brings_the_guide_too(batch, 
     _with_guide(GUIDE)
     [refused] = batch(("call_tool", {"name": "mcp_gitlab__create_issue", "arguments": arguments}))
     assert batch.state["sent"] == [] and "Issue title" in refused and refused.count(TRAP) == 1
+
+
+def test_a_misspelt_first_tool_does_not_cost_the_reply_its_guide(batch):
+    _with_guide(GUIDE)
+    wrong, right = batch(_call("get_mr"), _call("create_issue", title="T"))
+    assert TRAP not in wrong and right.count(TRAP) == 1
+
+
+def test_a_server_connected_after_the_work_began_brings_even_a_short_guide(registry, batch):  # noqa: F811
+    """A running work keeps the map it began with. A server that is not in it cannot count as shown there."""
+    _servers(listing={"gitlab": GITLAB[1:], "slack": GITLAB[1:]})
+    batch.state["messages"].append({"role": "system", "content": connection_views(registry, helper=False)[0]})
+    _with_guide(RULE)
+    first, second = batch(_call("create_issue", title="T")), batch(_call("create_issue", title="U"))
+    assert first[0].count(RULE) == 1 and RULE not in second[0]
 
 
 def test_a_twin_whose_guide_stands_whole_in_the_map_does_not_stand_for_this_server(registry, batch):  # noqa: F811

@@ -1543,7 +1543,7 @@ def process_tool_results(
             **({"completion_control": True} if completion_control_call(fn_name) else {}),
             "tool_call_id": exec_result["tool_call_id"],
             "args": trace_args,
-            # Review sees the same complete/bounded tool view that Main saw.
+            # Review sees the same complete/bounded tool view that Main saw, without a server's guide beside it.
             "result": shown_result,
             "is_error": is_error,
             "trace_ref": exec_result.get("trace_ref"), **({"round_id": exec_result["round_id"]} if exec_result.get("round_id") else {}),
