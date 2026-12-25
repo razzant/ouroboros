@@ -870,8 +870,9 @@ def test_project_census_keeps_the_exact_observed_private_main_question(transport
         ("POST", "/api/decisions", {"decision_id": f"quiz:{key[0]}:{key[1]}", "request_id": "request-1", "option_index": 1}),
     ]
 
-@pytest.mark.parametrize("older", [True, False], ids=["observed-older-card", "identity-only"])
-def test_secret_can_find_a_native_form_outside_the_newest_history_page(older):
+@pytest.mark.parametrize(("older", "worded"), [(True, False), (False, False), (False, True)],
+                         ids=["observed-older-card", "identity-only", "worded-by-the-census"])
+def test_secret_can_find_a_native_form_outside_the_newest_history_page(older, worded):
     with Gateway() as gateway:
         block = {"quiz_id": "q-secret", "question": "The integration needs a key", "options": [], "state": "open",
                  "secret_request": {"plugin_name": "Example integration",
@@ -882,7 +883,8 @@ def test_secret_can_find_a_native_form_outside_the_newest_history_page(older):
                                          "question_rooms": {"q-secret": {"state": "known", "chat_id": 1}}}
         gateway.state.update(current_questions_complete=True, current_questions=[{
             "task_id": "example-work", "quiz_id": "q-secret", "chat_id": 1, "native": True, "quiz_state": "open",
-            "question": block["question"],  # the census says the words of Main's own question, never its form
+            # A host that words Main's own questions says which one is a secret request; an older one says neither.
+            **({key: block[key] for key in ("question", "secret_request")} if worded else {}),
         }])
 
         async def run():
@@ -916,7 +918,6 @@ def test_secret_lookup_does_not_bind_an_unshown_ordinary_form():
                                          "question_rooms": {"q": {"state": "known", "chat_id": 1}}}
         gateway.state.update(current_questions_complete=True, current_questions=[{
             "task_id": "unknown-kind", "quiz_id": "q", "chat_id": 1, "native": True, "quiz_state": "open",
-            "question": block["question"],
         }])
         gateway.replies["POST", "/api/decisions"] = (200, {"ok": True, "state": "answered", "answered_index": 0})
 

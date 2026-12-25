@@ -261,6 +261,17 @@ def test_mains_own_unanswered_questions_are_named_by_identity_and_other_rooms_st
     assert [row["quiz_id"] for row in main_decisions_snapshot(tmp_path, [], {})["current_questions"]] == ["waited"]
 
 
+def test_mains_own_secret_request_says_so_in_the_census(tmp_path):
+    """A reader that has not read the card (the terminal's `/secret`) knows it from the row, as from a Project's."""
+    request = {"plugin_name": "Example integration", "fields": [{"id": "token", "setting_key": "EXAMPLE_TOKEN"}]}
+    write_task_result(tmp_path, "author", "running", chat_id=1)
+    record_asked(tmp_path, "author", quiz_id="q", question="Secret needed", options=[], chat_id=1, secret_request=request)
+    record_publication(tmp_path, "author", "q", 1)
+    [row] = main_decisions_snapshot(tmp_path, [], {})["current_questions"]
+    assert (row["native"], row["question"], row["secret_request"]) == (True, "Secret needed", request)
+    assert "options" not in row
+
+
 def test_unavailable_index_or_member_is_not_complete_empty(tmp_path, monkeypatch):
     project_task(tmp_path)
     assert main_decisions_snapshot(tmp_path, [], {})["current_questions_complete"] is True
