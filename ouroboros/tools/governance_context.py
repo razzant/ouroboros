@@ -688,8 +688,8 @@ def governance_context(
         holds it. A refused unit whose document (a section's chapter) the pack carries whole with the installed
         text rides in that file instead (``full_files``); ``prefer_full_file`` avoids sending it twice even if both fit."""
         nonlocal remaining
-        cost, document = estimate_tokens(_render(title, text)), path.split("#", 1)[0]
-        if prefer_full_file and _rides(document):
+        cost, in_its_file = estimate_tokens(_render(title, text)), _rides(path.split("#", 1)[0])
+        if prefer_full_file and in_its_file:
             rows.append(_row(path, tier, "inline", len(text), f"{reason}; carried in the full touched file"))
             return True
         why = (f"left out for fit: this packet does not hold it ({cost} tokens) within its reviewer's input "
@@ -698,7 +698,7 @@ def governance_context(
                if cost > remaining and settled.get(path) is not True else "")
         if why:
             rows.append(_row(path, tier, "navigation", len(text), f"{reason}; {why}"))
-            if not _rides(document):  # else that file carries it, and the diff its change
+            if not in_its_file:  # else that file carries it, and the diff its change
                 left_out.append((path, cost))
             return False
         if cost > remaining:
@@ -733,7 +733,7 @@ def governance_context(
         elif files:
             candidates.append(((2, -files * 1000 - count, path), path, path, f"mentions {files} touched file(s), {count} time(s)"))
         else:
-            rows.append(_row(path, 2, "navigation", 0, "its sections that name a touched file are selected below"
+            rows.append(_row(path, 2, "navigation", len(chapter.text), "its sections that name a touched file are selected below"
                              if path in in_parts else "its introduction, in this index, names a touched file"
                              if path in dev_introduced else "no touched file mentioned"))
 

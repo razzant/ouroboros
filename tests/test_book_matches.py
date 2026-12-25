@@ -108,15 +108,46 @@ def test_the_rest_takes_only_what_the_packet_has_left(body):
     assert with_rest(context, _size(context), _size) is context  # a full packet stays as it is
     some = with_rest(context, _size(context) + context.rest[0][1], _size)
     assert _units(some) == [*_units(context), REST[0] + REST_OF_A_CHAPTER] and some.left_out == []
+    joined = lambda held: _size(held) + len(_units(held))  # noqa: E731 - units together cost more than their own prices
+    room = joined(context) + context.rest[0][1] + context.rest[1][1]
+    assert _units(with_rest(context, room, joined)) == [*_units(context), REST[0] + REST_OF_A_CHAPTER]
     needed = sum(cost for _path, cost in context.share_admitted)
     tight = body(window=5 * (needed + 1))  # the share is a fifth of the window and used up: the packet's own room decides
     assert _units(tight) == _units(context) and _units(with_rest(tight, 10**9, _size)) == _units(with_rest(context, 10**9, _size))
+
+
+def test_the_rest_costs_neither_a_file_nor_a_seat_that_holds_the_packet(body):
+    """The gate's ladder takes the rest into a packet whose files already fit, and the seat with the least room to spare
+    bounds it; one that cannot hold the packet anyway does not."""
+    from ouroboros.tools.review_admission import fit_triad_prompt
+    from ouroboros.utils import estimate_tokens
+
+    context, files = body(), "/* a line of the changed file */\n" * 200
+    price = estimate_tokens(context.selected_inline + context.navigation + files + "+one line")
+
+    def send(limit, narrow):
+        held = [context]
+
+        def assemble(files_section, diff):
+            return held[0].selected_inline + held[0].navigation + files_section + diff, 0
+        assemble.governance, assemble.settle = (lambda: held[0]), (lambda chosen: held.__setitem__(0, chosen))
+        prompt, _stable, error = fit_triad_prompt(["m/wide", "m/narrow"], assemble, files, "+one line", "a.py", ".", calibrated=limit,
+                                                  compact_diff=lambda: "+one line", limits={"m/wide": 10**9, "m/narrow": narrow})
+        assert not error and files in prompt and _units(held[0])[:len(_units(context))] == _units(context)
+        return len(_units(held[0])) - len(_units(context)), estimate_tokens(prompt)
+
+    assert send(price, price) == (0, price)
+    room = price + context.rest[0][1] + 2
+    assert send(10**9, room) == send(room, 10**9) == (1, send(room, room)[1]) and send(room, room)[1] <= room
+    assert send(10**9, price - 1)[0] == len(REST)
 
 
 def test_a_reader_with_tools_gets_the_matched_chapters_whole(body):
     context = body(delivery="retrieving")
     assert set(_units(context)) == {"docs/development/05-review-and-commit-protocol.md", TURNS, NAMES, PLAIN, INTRODUCED, LONG}
     assert "BESIDE RULE" in context.selected_inline and context.rest == []
+    untouched = next(row for row in context.manifest if row["path"].endswith("04-other.md"))
+    assert (untouched["disposition"], untouched["reason"]) == ("navigation", "no touched file mentioned") and untouched["chars"] > 0
 
 
 def test_a_name_counts_only_for_its_own_file():

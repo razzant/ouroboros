@@ -651,8 +651,8 @@ def _delivered_unit(text: str, address: str) -> str:
 
 
 def _source_section(root: pathlib.Path, address: str) -> str:
-    """That section's own text as its chapter's file holds it: its heading through the line before the next heading. An
-    address gives the headings above it too ("Ending › Who ends it")."""
+    """That section as its file holds it, from its heading: in a chapter of a book its own text, up to the next heading
+    (an address gives the headings above it too, "Ending › Who ends it"), in any other document with its subsections."""
     import re
 
     chapter, title = address.split("#", 1)
@@ -660,7 +660,8 @@ def _source_section(root: pathlib.Path, address: str) -> str:
     for step in title.split(" › "):
         head = re.compile(rf"(?m)^(#+) {re.escape(step)}$").search(source, start)
         start = head.start()
-    following = re.search(r"(?m)^#+ ", source[head.end():])
+    level = "+" if chapter.startswith(("docs/architecture/", "docs/development/")) else f"{{1,{len(head[1])}}}"
+    following = re.search(rf"(?m)^#{level} ", source[head.end():])
     return source[head.start():head.end() + following.start() if following else len(source)].strip()
 
 
@@ -867,6 +868,7 @@ TOUCHED_CHAPTER = [
     ("rewritten", 1, "note", {"named"}),
     ("installed", 1, "full", {"pack"}),
     ("installed", 1, "roomy", {"pack"}),
+    ("installed", 10**7, "roomy", {"pack"}),
     ("installed", 1, "note", {"named"}),
     ("rewritten", 10**7, "bare", {"named"}),
 ]
@@ -894,10 +896,11 @@ def test_a_touched_chapter_rides_in_its_full_file_only_while_it_holds_the_instal
         limits = {**_limits(state), "roomy": 10**9}
         for mode, carried in [(row[2], row[3]) for row in TOUCHED_CHAPTER if row[:2] == (candidate, window)]:
             text = _brief(state, frozen, tmp_path / "drive", limits[mode])
-            places = {place for place, held in (("pack", _whole_file_under_its_heading(text, repo, DESIGN_CHAPTER)),
-                                                *((place, _place(text, units) == place) for place in ("inline", "named"))) if held}
+            pack = {"pack"} if _whole_file_under_its_heading(text, repo, DESIGN_CHAPTER) else set()
+            places = {address: pack | place for address, place in _places(text, units).items()}
             where = (candidate, window, mode, places)
-            assert places == carried, where
+            assert all(place == carried for place in places.values()), where
+            assert carried != {"pack"} or f"\n## {DESIGN_CHAPTER}" not in text, where  # nor its rest beside the file
             assert ("Full post-change snapshots were omitted" in text) == (mode in ("note", "bare")), where
             assert state["settles"][-1][0] == (mode == "bare"), where
 
@@ -933,6 +936,11 @@ def test_a_section_of_a_touched_architecture_chapter_rides_with_its_file_only_wh
             if rides:  # once, and inside the chapter's own body
                 assert text.count(section) == 1 and section in text.split(f"\n### {SHUTDOWN}\n", 1)[1], where
             assert (marker in text) == (candidate == "rewritten"), where
+        if candidate == "installed":  # nor twice where the share alone would hold it
+            state["window"] = 10**7
+            text = _brief(state, frozen, tmp_path / "drive", 10**9)
+            assert text.count(section) == 1 and f"\n## {PANIC_PATH}\n" not in text
+            state["window"] = 1
 
 
 def test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails(tmp_path, monkeypatch):
@@ -976,7 +984,7 @@ def test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails(tmp
         text = prepared["prompt"]
         assert "(touched file pack unavailable: web/ui.css: unreadable)" in text, limit
         assert not _whole_file_under_its_heading(text, repo, DESIGN_CHAPTER), limit
-        assert _place(text, units) == place, limit
+        assert all(got == {place} for got in _places(text, units).values()), limit
 
 
 @functools.lru_cache(maxsize=None)
@@ -1010,14 +1018,14 @@ def _matched_units(root: pathlib.Path, path: str, touched) -> dict:
     return {address: text for _order, address, text, _reason in [*units, *cited_units(chapters, units)]}
 
 
-def _place(text: str, units: dict) -> str | None:
-    """Where a packet has every one of ``units``: "inline" under its own heading, "named" on the left-out line; None for
-    any other mixture."""
+def _places(text: str, units: dict) -> dict:
+    """``{address: {"inline"}}`` for each of ``units`` a packet has under its own heading, ``{"named"}`` for one on its
+    left-out line, both or neither where that is so."""
     from ouroboros.tools.governance_context import PACKET_LEFT_OUT
 
     told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
-    places = {(f"## {address}\n\n{body}" in text, f"`{address}`" in told) for address, body in units.items()}
-    return {(True, False): "inline", (False, True): "named"}.get(places.pop()) if len(places) == 1 else None
+    return {address: {place for place, held in (("inline", f"## {address}\n\n{body}" in text), ("named", f"`{address}`" in told)) if held}
+            for address, body in units.items()}
 
 
 def _holds(root: pathlib.Path, text: str, head: str, touched) -> bool:
@@ -1173,11 +1181,10 @@ def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, mon
             if exact:  # every unit the share admitted, each read by its text under its own heading
                 assert not share - {_unit_path(head) for head in heads}, (where, sorted(
                     share - {_unit_path(head) for head in heads}))
-            for address, body in governing.items():  # inline or named: never neither, never both
-                place = _place(text, {address: body})
+            for address, place in _places(text, governing).items():  # inline or named: never neither, never both
                 if exact or limit == bare:  # at the irreducible packet every matched unit is taken out
-                    assert place == ("inline" if exact and address in share else "named"), (where, address)
-                assert place, (where, address)
+                    assert place == {"inline" if exact and address in share else "named"}, (where, address)
+                assert len(place) == 1, (where, address)
             rest = {head for head in heads if head.endswith(REST_OF_A_CHAPTER)}  # offered, never promised: no larger packet owes it
             assert not (rest and exact), where  # and it takes only room that nothing else needs
             seen.append((rank, set(heads) - rest, text))
