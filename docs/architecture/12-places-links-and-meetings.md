@@ -2,7 +2,7 @@
 
 My human connects outside conversations as places (`places.py`), where events can wake me.
 
-I judge whether to answer; in a Silent place I send nothing. I also exchange letters with linked installations and join live meetings. What is unknown is recorded as unknown. As a rule it counts neither as silence nor as consent, and it is no reason to send something again.
+This chapter also covers letters between linked installations and live meetings. What is unknown is recorded as unknown. As a rule it counts neither as silence nor as consent, and it is no reason to send something again.
 
 ### A place and its states
 

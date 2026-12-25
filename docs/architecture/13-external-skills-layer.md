@@ -2,7 +2,7 @@
 
 Skills give me new tools, scripts and screens. I find them with `skill_search`, add them with `skill_install` and have them checked with `skill_review`.
 
-Switching a skill on does not by itself let it run ("Skill gates"). Telegram, desktop actions, letters to other agents and live calls stand in §13.1.
+"Skill gates" below says what a skill needs before it runs. Telegram, desktop actions, letters to other agents and live calls stand in §13.1.
 
 ### Finding and using a skill
 
