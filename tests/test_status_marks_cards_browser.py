@@ -118,7 +118,7 @@ SHEET = {
 }
 # The token each body tone's text and each mark hue resolves to (ui.css, style.css "Status marks").
 TONE_INK = {"live": "--accent-light", "owner": "--status-warn-fg", "ok": "--status-ok-fg",
-            "failed": "--status-error-fg", "neutral": "--text-secondary"}
+            "failed": "--tone-failed-ink", "neutral": "--text-secondary"}
 HUE_INK = {"owner": "--amber", "ok": "--green", "failed": "--red", "neutral": "--text-meta"}
 
 PROBE_JS = """() => {
@@ -126,14 +126,15 @@ PROBE_JS = """() => {
     document.body.append(probe);
     const ink = (token) => { probe.style.color = `var(${token})`; return getComputedStyle(probe).color; };
     const tokens = Object.fromEntries(['--accent-light', '--status-warn-fg', '--status-ok-fg', '--status-error-fg',
-        '--text-secondary', '--text-meta', '--amber', '--green', '--red', '--tone-red', '--status-warn-bg'].map((t) => [t, ink(t)]));
+        '--tone-failed-ink', '--text-secondary', '--text-meta', '--amber', '--green', '--red', '--tone-red', '--status-warn-bg',
+        '--status-error-bg'].map((t) => [t, ink(t)]));
     probe.remove();
     const chips = Object.fromEntries([...document.querySelectorAll('#sheet [data-row]')].map((chip) => {
         const mark = chip.querySelector(':scope > .status-mark');
         const dots = [...mark.querySelectorAll('i')].map((dot) => getComputedStyle(dot).animationName);
         return [chip.dataset.row, { text: chip.textContent, tone: chip.dataset.chipTone, shape: mark.dataset.shape,
             hue: mark.dataset.hue, hidden: mark.hidden, first: chip.firstElementChild === mark,
-            color: getComputedStyle(chip).color, markColor: getComputedStyle(mark).color,
+            color: getComputedStyle(chip).color, body: getComputedStyle(chip).backgroundColor, markColor: getComputedStyle(mark).color,
             width: mark.getBoundingClientRect().width, opacity: getComputedStyle(mark).opacity,
             before: getComputedStyle(chip, '::before').content, animation: dots.find((name) => name !== 'none') || 'none' }];
     }));
@@ -236,6 +237,11 @@ def test_cards_activity_logs_and_budget_speak_the_status_marks(tmp_path, engine)
                         assert chip["markColor"] == (chip["color"] if hue == "ink" else tokens[HUE_INK[hue]]), (name, chip)
                         moving = shape == "moving" and motion != "reduce"
                         assert (chip["animation"] != "none") == moving, (name, motion, chip)
+                    # On dark a failure is the one white plate among the chips; light keeps its red pair.
+                    white = {name for name, chip in chips.items() if chip["body"] == "rgb(255, 255, 255)"}
+                    assert white == ({"failed"} if theme == "dark" else set()), chips
+                    assert theme == "dark" or (chips["failed"]["color"], chips["failed"]["body"]) == (
+                        tokens["--status-error-fg"], tokens["--status-error-bg"]), chips["failed"]
                     # A live chip keeps the moving dots' width in the owner's hue too: Working stays put.
                     assert abs(chips["parent"]["width"] - chips["working"]["width"]) <= 0.5, (chips["parent"], chips["working"])
                     # The unconfirmed ring is faint.

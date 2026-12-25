@@ -136,6 +136,13 @@
        ink on light. */
     --status-live-fg: var(--accent-light);
     --status-live-bg: var(--accent-10);
+    /* A failed work's chip: on dark the one white plate, so a failure is no red among the reds; light keeps its triple. */
+    --tone-failed: #ffffff;
+    --tone-failed-ink: #511425;
+    /* A reached limit's bar and the sentence under it (Costs): on dark light and plain, so amber stays with the mark and
+       the words `Limit reached`. */
+    --limit-reached: rgba(var(--neutral-rgb), 0.82);
+    --limit-reached-ink: var(--text-primary);
     --panic-ink: var(--accent-light);
     /* Panic's body (style.css .chat-header-btn.danger): on dark the red tone is already the capsule's neutral veil, and
        stacking it would wash out Panic's ink, so the capsule's own fill; light lays the red tone over it. */
@@ -505,6 +512,10 @@
     --status-ok-bg: var(--green-dim);
     --status-warn-word: initial;
     --status-error-word: initial;
+    --tone-failed: var(--status-error-bg);
+    --tone-failed-ink: var(--status-error-fg);
+    --limit-reached: var(--amber);
+    --limit-reached-ink: var(--status-warn-fg);
     --project-08: rgba(232, 121, 249, 0.08);
     --project-12: rgba(232, 121, 249, 0.12);
     --project-18: rgba(232, 121, 249, 0.18);
@@ -574,6 +585,11 @@
     --project-12: var(--surface-capsule-hover);
     --project-18: var(--surface-capsule-hover);
     --status-info-fg: #c0e0ff;
+    /* A failure's red sinks into the garnet, so its mark is a white dot with a red middle, wide enough to show both,
+       and a map's bud, too small for that, stands in a white ring. */
+    --mark-failed: radial-gradient(circle closest-side, var(--tone-crimson) 33%, var(--tone-crimson-ink) 47%);
+    --mark-failed-size: 9px;
+    --mark-failed-ring: 0 0 0 1px var(--tone-crimson-ink);
 }
 :root:not([data-theme="light"]) .chat-bubble.user {
     --accent-light: var(--user-sender);
@@ -2770,6 +2786,11 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
 .status-mark[data-hue="owner"] { color: var(--mark-owner); }
 .status-mark[data-hue="ok"] { color: var(--mark-ok); }
 .status-mark[data-hue="failed"] { color: var(--red); }
+.status-mark[data-hue="failed"] > i {
+    width: var(--mark-failed-size, var(--mark-fact));
+    height: var(--mark-failed-size, var(--mark-fact));
+    background: var(--mark-failed, currentColor);
+}
 .status-mark[data-hue="neutral"] { color: var(--text-meta); }
 @keyframes status-mark-bounce {
     0%, 100% { transform: translateY(0) scale(1); opacity: 0.55; }

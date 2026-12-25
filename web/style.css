@@ -3408,8 +3408,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 /* The task status chip (DESIGN "Status marks"): a flat tint with the shared status mark first and the chip's words,
    in its explicit pair. Its body tone is the view's (task_phase_chip.js writes data-chip-tone): the live word crimson
    (white on the garnet), the owner's move amber, a known outcome in its tone (Done with warnings succeeds, Stopped is
-   neutral), anything else the neutral chip above. The mark takes the chip's ink, a live one Ouroboros's; only its
-   moving dots loop. */
+   neutral, Failed on dark the one white plate), anything else the neutral chip above. The mark takes the chip's ink, a
+   live one Ouroboros's; only its moving dots loop. */
 .chat-live-phase {
     gap: calc(var(--space-1) * 1.5);
     padding-block: calc(var(--space-1) / 2);
@@ -3440,8 +3440,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 .chat-live-phase[data-chip-tone="failed"] {
-    color: var(--status-error-fg);
-    background: var(--status-error-bg);
+    color: var(--tone-failed-ink);
+    background: var(--tone-failed);
 }
 
 .chat-live-title {
@@ -4577,7 +4577,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .task-map-bud[data-shape="still"] { opacity: 0.4; }
 .task-map-bud[data-shape="pause"] { opacity: 0.7; }
 .task-map-bud[data-hue="ok"] { background: var(--mark-ok); }
-.task-map-bud[data-hue="failed"] { background: var(--red); }
+.task-map-bud[data-hue="failed"] { background: var(--red); box-shadow: var(--mark-failed-ring, none); }
 .task-map-bud[data-hue="neutral"] { background: var(--text-meta); }
 .task-map-bud[data-hue="owner"] { background: var(--mark-owner); }
 .task-map-bud[data-hue="unread"] { background: var(--mark-unread); }
@@ -7742,12 +7742,13 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-empty-line { margin: 0; max-width: 62ch; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
 
 /* Dashboard › Costs (costs.js) on the Dashboard tab body: the known spend of the limit leads with its share as a thin
-   bar under it (amber only when the limit is reached, the owner's move); the limits card's rows save themselves; the
-   four breakdowns are cards of their own, two side by side where they fit, each a short list with "Show all (N)". */
+   bar under it; the limits card's rows save themselves; the four breakdowns are cards of their own, two side by side
+   where they fit, each a short list with "Show all (N)". */
 /* Costs leads with two meters of one anatomy, side by side where they fit and one under the
    other where they do not: the total budget and consciousness's 24 hours. Each says what the limit is, the spend of it
    (whole dollars) with what is left on the same line, the share as a bar in the product's crimson on its own tint
-   (amber only when the limit is reached, the owner's move), and one quiet line of what the number leaves out. */
+   (when the limit is reached, the owner's move: amber on white, light on dark, where the words `Limit reached` and
+   their dot are the amber), and one quiet line of what the number leaves out. */
 .costs-meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: var(--space-4); align-items: start; }
 .costs-meter { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 /* Refresh reads the whole page again, so it ends the page column's band (dashboard.js setControls), as Logs' Clear
@@ -7809,7 +7810,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 /* Any spend shows at least a sliver of fill; a zero share (as the figure rounds it) draws none. */
 .costs-spend-bar > i { display: block; width: var(--spend-share, 0%); min-width: min(8px, calc(var(--spend-share, 0%) * 1000)); height: 100%; border-radius: inherit; background: var(--meter-fill); transition: width var(--motion-fade, 180ms) var(--ease-sheet, ease); }
-.costs-spend-bar[data-reached="1"] > i { background: var(--amber); }
+.costs-spend-bar[data-reached="1"] > i { background: var(--limit-reached); }
 .costs-budget, .costs-table-card { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 /* A table's one-line scope note under its title: what it groups by (costs.js TABLES). */
 .costs-table-note { margin: calc(-1 * var(--space-2)) 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
@@ -7820,6 +7821,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-allowance-state { display: grid; gap: var(--space-2); }
 .costs-allowance-state:empty { display: none; }
 .costs-allowance-line { margin: 0; max-width: 72ch; min-width: 0; overflow-wrap: anywhere; }
+.costs-allowance-line[data-tone="warn"] { color: var(--limit-reached-ink); }
 .costs-allowance-note { color: var(--text-meta); }
 /* Reserve each sentence link's touch overshoot before the next status or disclosure (ui.css "Touch reach"). */
 @media (pointer: coarse) {

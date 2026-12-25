@@ -41,6 +41,7 @@ owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar-f
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text | color
 owner | web/style.css | .chat-capsule[data-attention="true"] .chat-capsule-value | color
 owner | web/style.css | .costs-spend-bar[data-reached="1"] > i | background
+owner | web/style.css | .costs-allowance-line[data-tone="warn"] | color
 owner | web/style.css | .chat-live-phase[data-chip-tone="owner"] | background, color
 owner | web/style.css | .task-map-bud[data-hue="owner"] | background
 owner | web/style.css | .chat-question-nav | background, color
@@ -137,6 +138,7 @@ data | web/ui.css | :root[data-theme="light"] | --chart-series-4
 # The palette that defines the amber tokens and their aliases.
 palette | web/ui.css | :root | --amber, --mark-owner, --status-warn-fg, --status-warn-word, --system-sender
 palette | web/ui.css | :root[data-theme="light"] | --amber, --amber-dim, --status-warn-bg, --status-warn-border, --status-warn-fg
+palette | web/ui.css | :root[data-theme="light"] | --limit-reached, --limit-reached-ink
 palette | web/ui.css | :root[data-theme="light"] | --system-bubble-bg, --system-sender, --system-text, --tone-amber
 palette | web/ui.css | :root[data-theme="light"] | --tone-amber-hover
 """

@@ -6,11 +6,13 @@ questions, a reply quote, the shared tones, a Done chip, an app card's frame and
 added by the product's own renderers into that page. Every word is measured as painted: its colour composited over each backing under it (alpha
 and group opacity; a press as the control's own --press brightness over its hovered state; a note's words over the
 face that carries the card's material), against WCAG's 4.5:1 for text, at rest, hovered and pressed. The approved
-seeds are checked as values too, so an old palette fails here on identity as well.
+seeds are checked as values too, so an old palette fails here on identity as well. A failure stands out on the garnet
+by its own white: the Failed chip, and a white dot with a red middle where a mark stands alone.
 """
 from __future__ import annotations
 
 import json
+import re
 import time
 from urllib.parse import urlparse
 
@@ -176,8 +178,17 @@ SCENE = r"""async ({ project, app, link }) => {
     card.querySelector('[data-live-foot]').after(tones);
     const done = document.createElement('span');
     done.dataset.palette = 'done';
-    card.querySelector('.chat-live-summary-main').append(done);
+    const failed = document.createElement('span');
+    failed.dataset.palette = 'failed';
+    card.querySelector('.chat-live-summary-main').append(done, failed);
     paintTaskPhase(done, taskActivityPresentation({ ended: true, outcome: 'done' }));
+    paintTaskPhase(failed, taskActivityPresentation({ ended: true, outcome: 'error' }));
+    // A failure where no chip carries it: its mark (a team's door and tally, a helper's badge) and its bud on the map.
+    const { createStatusMark, markView, paintStatusMark } = await import('/static/modules/status_mark.js');
+    const alone = mark(createStatusMark(document), 'failed-mark'), bud = mark(document.createElement('i'), 'failed-bud');
+    bud.className = 'task-map-bud';
+    for (const node of [alone, bud]) paintStatusMark(node, markView({ outcome: 'error' }));
+    tones.append(alone, bud);
     // The owner's message while its frame waits in the socket queue: the pending class and sentence chat.js writes.
     const owner = mark(feed.querySelector('.chat-bubble.user'), 'owner');
     owner.classList.add('pending');
@@ -247,6 +258,7 @@ WORDS = {
     "timeline time (muted)": ('[data-palette="work"] .chat-live-line-time', None),
     "Working": ('[data-palette="work"] [data-live-phase]', None),
     "Done": ('[data-palette="done"]', None),
+    "Failed": ('[data-palette="failed"]', None),
     "Save": ('[data-palette="save"]', '[data-palette="save"]', True),
     "danger": ('[data-palette="danger"]', '[data-palette="danger"]', True),
     "ok chip": ('[data-palette="chip-ok"]', None),
@@ -292,7 +304,13 @@ SEEDS = {
     '[data-palette="quiz-answered"] .chat-quiz-status': ("color", "rgb(184, 220, 255)"),
     '[data-palette="work"] [data-live-phase]': ("color", "rgb(255, 255, 255)"),
     '[data-palette="work"] [data-live-phase] > .status-mark': ("color", "rgb(255, 163, 168)"),
+    '[data-palette="failed"]': ("backgroundColor", "rgb(255, 255, 255)"),
+    '[data-palette="failed"] > .status-mark': ("color", "rgb(239, 68, 68)"),
+    '[data-palette="failed-mark"] > i': ("width", "9px"),
+    '[data-palette="failed-bud"]': ("boxShadow", "rgb(255, 255, 255) 0px 0px 0px 1px"),
 }
+# The mark's paint, from its middle out: the signal crimson inside white (an engine spells the gradient its own way).
+FAILED_MARK = ["rgb(211, 45, 67)", "rgb(255, 255, 255)"]
 
 
 def relay(text, minute, key, **fields):
@@ -400,14 +418,17 @@ def test_every_word_on_the_dark_voices_keeps_its_contrast_at_rest_hovered_and_pr
     measured["app error ink"] = {"rest": page.evaluate("(part) => window.__contrast.finish(document.querySelector("
                                                        "'[data-palette=\"app\"] iframe'), part)", partial)}
     cue_shown = page.locator('[data-palette="quiz-answered"] .chosen .chat-quiz-option-chosen-cue').is_visible()
+    paint = page.evaluate("() => getComputedStyle(document.querySelector('[data-palette=\"failed-mark\"] > i')).backgroundImage")
     # The note's material as painted: the reply's garnet, on a token of its own.
     face = page.evaluate("() => window.__contrast.of(document.querySelector('[data-palette=\"note\"] > .chat-relay-face'))")
-    report = {"engine": room_ui["engine"], "seeds": seeds, "measured": measured, "cue_shown": cue_shown, "note_face": face}
+    report = {"engine": room_ui["engine"], "seeds": seeds, "measured": measured, "cue_shown": cue_shown, "note_face": face,
+              "failed_mark": paint}
     print(json.dumps({"dark_voice_contrast": report}))
     rw.evidence("dark-voice-contrast", report)
     rw.setup_browser.capture(page, "dark-voice-contrast")
     assert seeds == {selector: value for selector, (_, value) in SEEDS.items()}, seeds
     assert all(abs(face["bg"][i] - [92, 23, 42][i]) <= 1 for i in range(3)) and not face["caveats"], face
+    assert re.findall(r"rgb\([^)]*\)", paint) == FAILED_MARK, paint
     assert cue_shown, "the chosen answer shows `Your choice` on dark"
     low = {f"{name} {state}": values for name, states in measured.items() for state, values in states.items()
            if values["ratio"] < 4.5 or values["caveats"]}

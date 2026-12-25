@@ -62,11 +62,11 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    hue over black turns brown or ash. Yellow, amber and orange turn olive or brown whenever
    they fill a dark surface, so there they never fill: they are the name and the
    word's ink on a neutral body (System, the owner's turn, money, a warning), and a state's
-   green or red draws the same way on dark: a row whose light body is tinted keeps a neutral
+   green or red draws the same way on dark: a row whose light body is tinted (its words in their own ink) keeps a neutral
    body there and its words take the hue (`--status-warn-word` / `-error-word`); status words retain their hue over
    the room's neutral or voice-local backing. Each theme has
    one ink polarity, dark text on every light surface and light text on every dark one;
-   a light room's one dark surface is the strong crimson. A state is a tone with its own ink, or a status mark and a word. Hue says identity and fill strength importance, so a
+   a light room's one dark surface is the strong crimson, a dark room's light one the `Failed` chip. A state is a tone with its own ink, or a status mark and a word. Hue says identity and fill strength importance, so a
    mark that only identifies stays quieter than the name it marks. Crimson is the one
    brand accent: what is chosen (principle 4), the primary action, a room's live word, and *new for
    you* on a status mark. Amber is the owner's attention (§4 Status marks). Colour lives
@@ -146,9 +146,9 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
 | Ink on every surface | dark (`#20232b`) | light (`#efeff2`) |
 | Crimson word · ink on its fill · without a fill | `#bf2f40` · `#b52b3b` · `#b52b3b` | `#ffa3a8` · white · `#ffa3a8` |
 | Crimson fill, strong · soft (hover) | solid crimson (`--tone-crimson`) with white ink · crimson `#c93545` 10 % (14 %) with ink `#b52b3b` | `#d32d43` (deeper, `#c32a3f`) · `#8b2639` with ink `#ffdfe1` |
-| A warning or failure on a row whose body cannot show it | the row's tint, its words in their own ink | a neutral row, its words in the hue's ink |
 | Green, red, amber fills (hover) | the hue at 14/22, 10/16, 18/26 % | white 16/20 % (green), 9/13.5 % (red, amber), each with its hue's ink (red `#ff9f9f`) |
 | Success word · its dot, track and switch (thumb: opaque white) | `#176b49` · `#22c55e` | mint `#9ee8b8` · `#49de78` |
+| `Failed` chip · a failure's mark in the Ouroboros voice | the red pair · red | white, ink `#511425` · white, its middle red |
 | Inside the Ouroboros voice: ink · secondary · meta · disabled | the room's inks (its prose `#35272c`) | `#ffffff` · `#eedcde` · `#f6e9ea` · `#e2c9cc` |
 | Inside the Ouroboros voice: capsule (hover) · tray, also the bodies of its tones, status chips and Project capsules | the room's | opaque `#8b2639` (`#9a3445`) · the same |
 | Inside the Ouroboros voice: crimson and failure word, link and focus · live word · Project ink · information ink | the room's | `#ffc2c6` · white · `#e2d4ff` · `#c0e0ff` |
@@ -1106,7 +1106,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   (`--accent`, its light crimson in dark) is new messages: it tints the work's
   shape, or is the dot where nothing works. An *outcome* is a dot beside its word:
   green for Done and Done with warnings (the word says the warnings), neutral for
-  Stopped (ended before a result, by a person or a cause), red for Failed.
+  Stopped, red for Failed (on garnet a 9 px white dot with a red middle).
 - **One mark per place.** A row, a bar, a chip or a head carries one mark; the
   owner's move comes first, then an outcome beside its word, then new messages,
   then the work's shape in ink. A lone dot in a list is only new messages or the
@@ -3263,14 +3263,14 @@ start or exit after Stop; the Stop request does not wait.
 
 **A limit is one card.** Its name heads it (`Total budget`, `Consciousness, last 24 hours`), then one line holds
 the spend beside the limit (`$42,088 of $42,500`) with what is left at its end (`$412 left`), then a bar of that
-share in the crimson, then at most one quiet line `Not counted: …` naming what the spend cannot include (calls
+share in the crimson (reached: amber, on dark light), then at most one quiet line `Not counted: …` naming what the spend cannot include (calls
 without a known price with their upper bound, calls still open); `Details` and a door to the limit's own page
-follow. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
-dollars, the spend rounded up and what is left rounded down, so the two add up to the limit and the room is never
+follow. Money beside a limit is written at the limit's own precision: one set in whole dollars reads in whole
+dollars, the spend rounded up, what is left down, so the two add up to the limit and the room is never
 overstated; a positive amount below a dollar is said in words (`less than $1`); a limit set with cents keeps cents;
-an amount that is not known is a dash, never `$0`. A task's or a call's cost keeps cents (Conversation activity
+an unknown amount is a dash, never `$0`. A task's or a call's cost keeps cents (Conversation activity
 block). A row that names the limit elsewhere (Settings' Costs, Dashboard's list, Main's bar) shows the same
-reading written the same way (`web/modules/costs.js`).
+reading the same way (`web/modules/costs.js`).
 
 ## 6. Account group / row anatomy
 

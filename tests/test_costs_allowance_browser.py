@@ -532,7 +532,24 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
             reached = ("Consciousness limit reached: new wake-ups, replies in places and its own tasks wait. If its charges stay "
                        f"as they are, there is room again by {_room_words(leaves, now)}.")
             exhausted = {**normal, "of": "of $10", "left": "Limit reached", "share": "100.0%", "reached": True}
-            each("reached", lambda page: (meter_says(page, **exhausted),
+
+            def paint_says(page):
+                # Amber stays with the words `Limit reached` (and their dot): on dark the full bar and the sentence are
+                # light, on light they keep the amber and the warning ink.
+                paint = page.evaluate("""() => {
+                    const of = (selector, prop) => getComputedStyle(document.querySelector(selector))[prop];
+                    const probe = document.createElement('i'); document.body.append(probe);
+                    const ink = (token) => { probe.style.color = `var(${token})`; return getComputedStyle(probe).color; };
+                    const tokens = {amber: ink('--amber'), warn: ink('--status-warn-fg'), plain: ink('--text-primary')};
+                    probe.remove();
+                    return {...tokens, dark: document.documentElement.dataset.theme === 'dark', left: of('#costs-allowance-left', 'color'),
+                        bar: of('#costs-allowance-bar > i', 'backgroundColor'), words: of('.costs-allowance-line[data-tone="warn"]', 'color')};
+                }""")
+                light = ("rgba(255, 255, 255, 0.82)", paint["plain"])
+                assert (paint["bar"], paint["words"]) == (light if paint["dark"] else (paint["amber"], paint["warn"])), paint
+                assert paint["left"] == paint["warn"], paint
+
+            each("reached", lambda page: (meter_says(page, **exhausted), paint_says(page),
                                           expect(page.locator(".costs-allowance-line")).to_have_text([reached, model])))
             # 3. Its wake held at the allowance it started with: two facts, the window and the wake, with its card's door.
             for page in pages.values():
