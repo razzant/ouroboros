@@ -294,7 +294,7 @@ An entry or a removal that cannot get the lock of the index waits as a file in `
 - a signal that the system forbids or that fails, or a process that cannot be told to be the recorded one or another;
 - a reused number that belonged to a process which did not lead its group, while that group still has living members;
 - for a folder that is to be removed, a different command alone, because a program can replace itself under the same number;
-- the record of a command that an older version wrote, because it holds the text of a command line at most.
+- the record of a command that an older version wrote, because it holds the hash of a command line at most.
 
 A port, or a number read from a file, helps to find a process and never allows its stop (§12).
 
