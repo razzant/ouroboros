@@ -140,7 +140,7 @@ function testOutcomeText(result = {}) {
     return quoted ? fmt(said, { reason }) : said;
 }
 
-/** A test's line: its outcome, then the model the server says its request named (`ProviderTestResponse.model`: a Kimi key's Test only). */
+/** A test's line: its outcome, then the model named by the server for a dispatched Kimi or Hopscotch Test (`ProviderTestResponse.model`). */
 export function providerTestStatusText(result = {}) {
     const model = typeof result?.model === 'string' ? result.model.trim() : '';
     return model ? `${testOutcomeText(result)} · ${fmt('model tested: {model}', { model })}` : testOutcomeText(result);
@@ -152,6 +152,9 @@ export const providerTestTone = (result) => (result?.ok === true ? (result.cauti
 
 /** A failed request reads "Not ready"; only the server's typed refusal adds its own controlled reason. */
 export function providerTestNetworkErrorStatus(error) {
+    if (error?.status === 409 && ['launch_rows_changed', 'settings_unreadable'].includes(error.body?.code)) {
+        return `Not tested. ${error.body.error}`;
+    }
     const body = error?.status === 400 && error?.body;
     return body?.code === 'masked_key_endpoint_changed' ? providerTestStatusText(body) : 'Not ready';
 }

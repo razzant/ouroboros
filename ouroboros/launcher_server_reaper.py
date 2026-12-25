@@ -36,7 +36,6 @@ state files that the single-instance lock exists to protect, with or without thi
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import pathlib
@@ -134,54 +133,30 @@ class PanicExit(threading.Event):
         return run
 
 
-def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, ports: bool = True,
-                         proven=None) -> None:
-    """Final cleanup shared by close/Panic, separate from the startup stray sweep.
+def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, bounded: bool = False) -> None:
+    """Final cleanup shared by every close and Panic, separate from the startup stray sweep.
 
     Journal the trigger here: stop_agent usually consumed the server row already.
-    Main/Host Service listeners die with their server; companion PIDs/ports remain
-    the disclosed legacy exception. Boot-time Quit never calls this cleanup.
-    ``ports=False`` (the stopped or recovery window's close, or a close over an unreadable
-    Panic input/receipt without evidence of Panic): the limited close. It stops only what is proven this
-    installation's own: the companions ``proven`` stops (the launcher passes
-    ``stop_proven_companions``: pinned between two proofs by measured identity, never a PID;
-    none without it), and no listener on a recorded port (#5015).
+    It ends what is proven this installation's own: the recorded server, the companions whose ledger row
+    proves them by birth, this process's own children. A listener on a port, or a number from a file, is
+    nobody's proof. Boot-time Quit never calls this cleanup. ``bounded``: the limited close (the stopped or
+    recovery window's, or one over an unreadable Panic input) reads the ledger within its cap (#5015).
     """
     log.info("Tearing down runtime orphans (%s)", reason)
     try:  # an unreadable record raises exactly when reads under state/ fail: the rest of the cleanup still runs (#5015)
-        cleanup_recorded_server(reason)
+        cleanup_recorded_server(reason, bounded)
     except Exception:
         log.error("Recorded server cleanup failed (%s); companions and children are still stopped", reason,
                   exc_info=True)
     try:
-        companions = json.loads((data_dir / "state" / "extension_companions.json").read_text(encoding="utf-8"))
-        if isinstance(companions, dict) and not ports:
-            if proven is not None:
-                proven(data_dir, companions, log)
-        elif isinstance(companions, dict):
-            for item in companions.values():
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    _pl.force_kill_pid(int(item.get("pid") or 0))
-                except (TypeError, ValueError, ProcessLookupError, PermissionError, OSError):
-                    pass
-                for companion_port in item.get("ports") or []:
-                    try:
-                        _pl.kill_process_on_port(int(companion_port))
-                    except (TypeError, ValueError, OSError):
-                        pass
-    except FileNotFoundError:
-        pass
+        from ouroboros.process_custody import stop_recorded_companions
+
+        stop_recorded_companions(data_dir, log, bounded=bounded)
     except Exception:
-        if not ports:
-            log.warning("Recorded companions cannot be read (%s): unconfirmed, none is stopped", reason, exc_info=True)
+        log.warning("Companion cleanup failed (%s); children are still stopped", reason, exc_info=True)
     for child in __import__("multiprocessing").active_children():
         try:
-            if ports:
-                _pl.force_kill_pid(child.pid)
-            else:
-                child.kill()  # the captured child handle, not a name from disk
+            child.kill()  # the captured child handle, not a name from disk
             log.info("Requested stop of orphaned child pid=%d", child.pid)
         except (ProcessLookupError, PermissionError, OSError):
             pass

@@ -123,7 +123,7 @@ export function bindCompatibleModelLoader(draftSettings, adopt) {
     button.addEventListener('click', async () => {
         const source = select.value;
         const name = source.split('@')[1] || '';
-        const row = name ? (draftSettings().OUROBOROS_CONNECTIONS || []).find((entry) => entry.kind === 'openai-compatible' && entry.name === name) : null;
+        const row = name ? connectionRows(draftSettings().OUROBOROS_CONNECTIONS).find((entry) => entry.kind === 'openai-compatible' && entry.name === name) : null;
         // The built-in source sends the one pair the draft reaches, naming whose key a kept one is.
         const { baseUrl, apiKey, apiKeySetting } = name ? { baseUrl: row?.base_url, apiKey: row?.api_key || '' }
             : compatibleEndpoint(draftSettings());

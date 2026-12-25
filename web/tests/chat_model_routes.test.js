@@ -12,6 +12,7 @@ import { mergeModelCatalog } from '../modules/settings_catalog.js';
 import { routeFacts } from '../modules/model_list.js';
 import { overlayPage } from './helpers/overlay_page.js';
 import { applyPayload } from '../modules/i18n.js';
+import { apiConnections } from '../modules/route_editor_primitives.js';
 
 const ASTRA = 'claudexor::codex=gpt-6-astra';
 const SOL = 'claudexor::codex=gpt-6.1-sol';
@@ -70,6 +71,29 @@ test('a Kimi Code membership key is named by the connection, not by the typed mo
         assert.match(routeFacts(describeRoute(index, { model: `${generic}::k3.1-pro` })), /оплата по API-ключу$/);
     } finally {
         applyPayload({ language: 'en', english: true, entries: {} });
+    }
+});
+
+test('the chat chooser names and finds the exact Hopscotch key even when another key lists the same model', () => {
+    const base = { kind: 'openai-compatible', base_url: 'https://api.hopscotchlabs.ai/v1', api_key: 'fixture' };
+    const rows = [{ ...base, name: 'project-api', label: 'Team', profile: 'hopscotch' },
+        { ...base, name: 'other', label: 'Hopscotch', profile: 'hopscotch' },
+        { ...base, name: 'hopscotch-manual', label: 'Manual' }];
+    const connections = apiConnections({ OUROBOROS_CONNECTIONS: rows });
+    const [team, other, manual] = rows.map(({ name }) => `openai-compatible@${name}`);
+    const model = 'z-ai/glm-5.3';
+    const genericLabel = 'OpenAI-compatible endpoint · Team';
+    const item = (source) => api(source, model, { provider_label: source === team ? genericLabel : '' });
+    for (const api_sources of [[], [{ id: team, label: genericLabel }, { id: manual, label: 'Manual catalog' }]]) {
+        const index = buildModelIndex({ connections, catalog: { api_sources, items: [item(team), item(other), item(manual)] } });
+        const route = { model: `${team}::${model}` };
+        assert.equal(index.source(team).label, 'Hopscotch · Team');
+        assert.equal(describeRoute(index, route).bareLabel, 'Hopscotch · Team');
+        assert.equal(describeRoute(buildModelIndex({ connections }), route).bareLabel, 'Hopscotch · Team');
+        assert.deepEqual(searchModels(index, 'Hopscotch · Team').map(({ source }) => source), [team]);
+        assert.deepEqual(searchModels(index, 'Hopscotch glm').map(({ source }) => source), [other]);
+        assert.deepEqual(searchModels(index, 'glm').map(({ source }) => source).sort(), [manual, other].sort());
+        assert.equal(index.source(manual).label, api_sources.length ? 'Manual catalog' : 'OpenAI-compatible endpoint · Manual');
     }
 });
 
@@ -163,7 +187,8 @@ test('search spans the sources, each model once per provider; a source\'s own li
     assert.deepEqual(keys(searchModels(index, 'a')).slice(0, 2), ['anthropic/claude-opus-5.5', ASTRA],
         'a name that starts with it leads, whatever its source; then a word inside a name');
     assert.deepEqual(searchModels(index, 'no-such-model'), []);
-    assert.equal(searchModels(index, '').length, index.rows.filter((row) => !row.repeat).length, 'no words: every model once');
+    assert.deepEqual(keys(searchModels(index, 'work glm')), ['openrouter@work::z-ai/glm-5.3']);
+    assert.equal(searchModels(index, '').length, 9, 'no words: three Codex, four OpenRouter, one OpenAI, one local');
     assert.deepEqual(keys(searchModels(index, '', 'local')), ['qwen3.gguf']);
 });
 

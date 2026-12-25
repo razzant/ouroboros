@@ -619,6 +619,8 @@ export const SEARCH_DOORS = [
     // One Kimi entry (kimi_code_preset.js KIMI): its page's Plan chooses membership or pay as you go.
     { id: 'door:kimi', name: 'Kimi', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
         aliases: ['Kimi Code', 'Kimi Code membership key', 'Kimi Open Platform', 'Kimi PAYG', 'Moonshot API', 'Pay as you go', 'More providers'] },
+    { id: 'door:hopscotch', name: 'Hopscotch', where: 'Accounts and keys › More providers', to: 'accounts/key/new/hopscotch', glyph: 'key',
+        aliases: ['Hopscotch key', 'Hopscotch Labs', 'More providers'] },
     { id: 'door:codex-credits', name: 'Codex credits', where: 'Accounts and keys › Codex › More on an account', to: 'accounts/codex',
         glyph: 'key', aliases: ['Allow credits', 'Turn off credits', 'Credits after included usage'] },
 ];

@@ -43,7 +43,7 @@ import { onRefit } from './text_fit.js';
 import { createChatHistoryPager, historyCoverage, historyIslandAtEdge } from './chat_history.js';
 import { createProjectReadReceipt, isAtNewestMessage, newestMessageOffset, readBand } from './project_read_state.js';
 import { createSharedReadTracker } from './read_ahead.js';
-import { createReplayKeys, findPriorBubble, holdsHistory, indexHistoryNodes, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, reconcileAuthoredHeadline, resayAuthoredHeadline, classifyHistoryStamps, retireHistoryNodes, addressedBubble, isRoutingAck } from './chat_history_replay.js';
+import { createReplayKeys, findPriorBubble, holdsHistory, indexHistoryNodes, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, reconcileAuthoredHeadline, resayAuthoredHeadline, classifyHistoryStamps, retireHistoryNodes, addressedBubble, isRoutingAck, owesFullRead } from './chat_history_replay.js';
 import { apiClient, apiFetch, fetchTaskDetailStrict, isStoreMigrating } from './api_client.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { syncHistoryRetentionItem } from './history_retention.js';
@@ -107,6 +107,7 @@ import {
     resayReviewAnchor, setReviewAnchor,
 } from './review_presentation.js';
 import {
+    applyEarlierChildLine,
     captureLiveCardProjection,
     captureReplayPresentation,
     createHistoryResyncScheduler,
@@ -452,7 +453,8 @@ export function createChatInstance({
         settleTerminalRootChildren(id);
     }
     // A stored row's ts is its creation, not its receipt.
-    const settleChildFrom = (id, d) => withStableViewport(() => routeSubagentTerminalToCard(id, { ...d, task_id: id, ts: d.updated_at || d.ts }, true));
+    const settleChildFrom = (id, d, enrichChildOutput) => isTerminalTaskDetail(d) && withStableViewport(() =>
+        routeSubagentTerminalToCard(id, { ...d, task_id: id, ts: d.updated_at || d.ts, enrichChildOutput }, true));
     function readManagedChild(id, record, take) {
         managedTaskDetailReads.add(id);
         readCardDetail(record).then(take).catch(() => {}).finally(() => managedTaskDetailReads.delete(id));
@@ -465,7 +467,7 @@ export function createChatInstance({
             const record = liveCardRecords.get(childId);
             if (!record || record.finished || record.managedDetail?.current() || managedTaskDetailReads.has(childId)) continue;
             readManagedChild(childId, record, detail => {
-                if (!destroyed && !leaving && isTerminalTaskDetail(detail)) settleChildFrom(childId, detail);
+                if (!destroyed && !leaving) settleChildFrom(childId, detail);
             });
         }
     }
@@ -495,14 +497,13 @@ export function createChatInstance({
             record.projectHoldQueued = false;
             const observation = record.childDetailRead = { updates };
             readManagedChild(childId, record, detail => {
-                if (destroyed || !wsUp() || !workState.complete
-                        || liveCardRecords.get(childId) !== record || record.finished
+                if (!record.alive() || !wsUp() || !workState.complete || record.finished
                         || workState.members.has(childId) || record.updates !== updates
                         || record.childDetailRead !== observation) return;
                 if (detail === null) {
                     observation.missing = true;
                     withStableViewport(() => settleMissingTaskRecord(record));
-                } else if (isTerminalTaskDetail(detail)) settleChildFrom(childId, detail);
+                } else settleChildFrom(childId, detail);
             });
         }
     }
@@ -1260,8 +1261,8 @@ export function createChatInstance({
             discloseLiveCard(record, nowExpanded);
             if (nowExpanded) hydrateShownDetails(record);
         });
-        record.timelineDispose = bindLiveCardTimeline(record.timelineEl, key =>
-            discloseLine(record, key, !record.expandedLineKeys.has(key)));
+        record.timelineDispose = bindLiveCardTimeline(record.timelineEl, (key, _event, read) =>
+            discloseLine(record, key, read || !record.expandedLineKeys.has(key), true));
         // While a part Details opens scrolls inside (style.css) it is a named region the keyboard reaches.
         record.regions = [[record.detailsEl, 'Scrollable task details'], [record.timelineEl, 'Scrollable task notes']]
             .map(([node, region]) => bindScrollFade(node, { region }));
@@ -1496,30 +1497,23 @@ export function createChatInstance({
         hidden: () => { rowReceipts?.suspend(); cardHide += 1; reading.land(() => 0, reading.arriving); historyResyncScheduler.cancel(); holdHidden(); },
         focused: offerExposedRead });
 
-    function discloseLine(record, key, open = true) {
-        const keys = record.expandedLineKeys;
-        if (keys.has(key) !== open) {
-            if (open) keys.add(key); else keys.delete(key);
-            renderLiveCardTimeline(record);
-        }
-        if (!open) return;
-        const item = record.items.find(row => row.lineKey === key);
-        if (item?.truncated && item.fullRef && !item.fetchedFull) return item._fetchingFull ||= fetchFullLineOutput(item, record);
+    function discloseLine(record, key, open = true, requested = false) {
+        const keys = record.expandedLineKeys, turned = keys.has(key) !== open;
+        if (open) keys.add(key); else keys.delete(key);
+        const item = open && record.items.find(row => row.lineKey === key);
+        const read = item && owesFullRead(item, record) && (requested || !(item.fullReadError || item.fetchedParts))
+            ? item._fetchingFull ||= fetchFullLineOutput(item, record) : undefined;
+        if (turned || read) renderLiveCardTimeline(record);
+        return read;
     }
 
     async function fetchFullLineOutput(item, record) {
-        let changed = false;
-        try {
-            changed = await readLineFull(item, summarizeSubagentCardFrame);
-        } finally {
-            item._fetchingFull = false;
-            // Read while closed, its action turns from Show full to Details: drawn too.
-            if (changed && !destroyed && liveCardRecords.get(record.groupId) === record
-                && (record.expandedLineKeys.has(item.lineKey) || item.fetchedFull)) {
-                (leaving ? oweTimeline : renderLiveCardTimeline)(record);
-            }
-            reading.position();
+        // Repaint a closed line when Show full becomes Details.
+        if (await readLineFull(item, summarizeSubagentCardFrame) && record.alive()
+            && (record.expandedLineKeys.has(item.lineKey) || !owesFullRead(item, record))) {
+            (leaving ? oweTimeline : renderLiveCardTimeline)(record);
         }
+        reading.position();
     }
 
     // A quiet read asked for and not landed: a room hidden or left sends none, its return asks again.
@@ -1557,12 +1551,12 @@ export function createChatInstance({
         const closedPhase = record.finished && !isTerminalTaskPhase(nextPhase, summary.terminal) ? replayTerminalPhase(record) : '';
         const initialContent = record.finished && (!record.updates || (summary.human && !record.lastHumanHeadline));
         // A closed card drops a late live row (below); saved narration joins its timeline and may name it.
-        const newest = (!closedPhase || initialContent || _historyRow?.history_id)
+        const newest = !summary.timelineOnly && (!closedPhase || initialContent || _historyRow?.history_id)
             && reconcileAuthoredHeadline(record, summary, rawTs, _historyRow?.history_position, authoredLine);
-        if (_historyRow?.history_id && record.updates > 0 && !initialContent && !summary.terminal
+        if (summary.timelineOnly || _historyRow?.history_id && record.updates > 0 && !initialContent && !summary.terminal
                 && (record.finished || _historyAppending
                     || Date.parse(rawTs) < Date.parse(record.latestSourceTs || ''))) {
-            const changed = mergeHistoricalTimelineItem(record, summary, _historyRow, ts);
+            const changed = applyEarlierChildLine(record, summary, _historyRow, ts, rawTs);  // a saved row merges by its source
             reanchorTaskCard(record, rawTs);
             if (changed) { renderLiveCardTimeline(record); updateLiveCardCount(record); }
             if (newest) syncCardHeadline(record);
@@ -1913,7 +1907,7 @@ export function createChatInstance({
     }
 
     // A child's card from its task_done or a late review's current outcome (log frames without subagent metadata).
-    function routeSubagentTerminalToCard(childId, evt, stored = false, phase = taskTerminalPhase(evt)) {
+    function routeSubagentTerminalToCard(childId, evt, stored = false, phase) {
         const info = subagentChildParents.get(childId);
         if (!info) return false;
         const record = liveCardRecords.get(childId);

@@ -188,6 +188,7 @@ def test_no_ambient_sdk_credential_reaches_the_keyless_endpoint(endpoint, monkey
 @pytest.mark.parametrize(("asynchronous", "header_name"), [
     (False, "Authorization"),
     (False, "AUTHORIZATION"),
+    (False, "authorization"),
     (True, "authorization"),
 ])
 def test_keyless_request_headers_cannot_restore_authorization(endpoint, header_name, asynchronous):
@@ -213,11 +214,11 @@ def test_keyless_request_headers_cannot_restore_authorization(endpoint, header_n
 def test_a_key_on_the_route_is_always_sent(endpoint, monkeypatch):
     monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", endpoint.base_url)
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "compat-key")
-    assert _chat(LLMClient()) == "OK" and _chat_async(LLMClient(), no_proxy=True) == "OK"
+    assert _chat(LLMClient()) == _chat(LLMClient(), no_proxy=True) == _chat_async(LLMClient(), no_proxy=True) == "OK"
     assert LLMClient().probe_provider_readiness(
         MODEL, settings={"OPENAI_COMPATIBLE_BASE_URL": endpoint.base_url, CONSENT: endpoint.base_url,
                          "OPENAI_COMPATIBLE_API_KEY": "compat-key"}, timeout=20)["ok"] is True
-    assert [r["authorization"] for r in endpoint.completions()] == ["Bearer compat-key"] * 3
+    assert [r["authorization"] for r in endpoint.completions()] == ["Bearer compat-key"] * 4
 
 
 def test_a_route_that_needs_its_key_still_refuses_before_any_http(endpoint, monkeypatch):

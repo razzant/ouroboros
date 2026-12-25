@@ -10,6 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
+import { HOPSCOTCH, isHopscotchRow } from './hopscotch_preset.js';
 import { KIMI, isKimiCodeRow, kimiCodeSource, kimiEffortRules, kimiRowPlan } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
@@ -226,10 +227,15 @@ export function apiBareLabel(id, providerProfiles = {}, connections = []) {
     return bare ? String(bare) : apiProviderLabel(id, providerProfiles, connections);
 }
 
+/** The preset of a key with one fixed address (a Kimi plan or Hopscotch), by its profile; null for any other key. */
+export const fixedKeyPreset = (row) => kimiRowPlan(row) || (isHopscotchRow(row) ? HOPSCOTCH : null);
+
+/** Whether a saved row can serve, as provider_connections.py judges it: a profile this build does not know never does. */
 export function namedConnectionConfigured(row) {
-    const plan = kimiRowPlan(row);
-    if (plan) return row.base_url?.trim() === plan.baseUrl && Boolean(row.api_key?.trim());
-    if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key }) : Boolean(row.base_url?.trim());
+    const preset = fixedKeyPreset(row);
+    if (preset) return row.base_url?.trim() === preset.baseUrl && Boolean(row.api_key?.trim());
+    if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key })
+        : !String(row.profile ?? '').trim() && Boolean(row.base_url?.trim());
     if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
     return Boolean(row.api_key?.trim());
 }
@@ -247,7 +253,7 @@ export function namedConnectionConfigured(row) {
  */
 export function apiConnections(settings = {}, providerProfiles = {}) {
     const listed = settings?._meta?.connections;
-    const rows = savedConnectionRows(settings);
+    const rows = connectionRows(settings?.OUROBOROS_CONNECTIONS);
     if (Array.isArray(listed)) {
         return listed.filter((entry) => entry && entry.id).map((entry) => {
             const id = String(entry.id);
@@ -260,7 +266,7 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
             return { id, kind, name, builtin: entry.builtin === true || !name, enabled,
                 configured: entry.configured === true, source: String(entry.source || ''),
                 ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
-                ...kimiKey(name ? stored : null, providerProfiles, String(entry.display || '') || apiProviderLabel(id, providerProfiles)) };
+                ...profiledKey(name ? stored : null, providerProfiles, String(entry.display || '') || apiProviderLabel(id, providerProfiles)) };
         });
     }
     const present = (key) => String(settings?.[key] ?? '').trim() !== '';
@@ -270,27 +276,32 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         label: apiProviderLabel(id, providerProfiles) }, ...rows.filter((row) => row?.kind === id && row.name && row.name !== 'default')
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
             enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
-            ...kimiKey(row, providerProfiles, `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}`) }))]);
+            ...profiledKey(row, providerProfiles, `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}`) }))]);
 }
 
 // A Kimi key carries its plan and the setup contract's effort rules. `label` ends with what pays; `bareLabel` leaves
 // that fact to the model list. `choiceLabel` leads with the plan so the compact Source control can clip the name last.
-function kimiKey(row, providerProfiles, label) {
+// Lead with Hopscotch in that control too, eliding the lead only for the exact default label.
+function profiledKey(row, providerProfiles, label) {
     const plan = kimiRowPlan(row), effort = plan && kimiEffortRules(providerProfiles, plan.profile);
-    return plan ? { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label,
-        choiceLabel: `${KIMI.title} ${plan.plan} · ${row.label || row.name}` } : { label };
+    if (plan) return { profile: plan.profile, ...(effort ? { effort } : {}), label: `${label} · ${plan.pay}`, bareLabel: label,
+        choiceLabel: `${KIMI.title} ${plan.plan} · ${row.label || row.name}` };
+    if (!isHopscotchRow(row)) return { label };
+    const own = String(row.label ?? '').trim() || row.name;
+    return { profile: HOPSCOTCH.profile, label, choiceLabel: own === HOPSCOTCH.title ? own : `${HOPSCOTCH.title} · ${own}` };
 }
 
-/** The document's own `OUROBOROS_CONNECTIONS` rows, saved as a list or its JSON text; [] for anything else. A QwenCloud
+/** The rows of `OUROBOROS_CONNECTIONS`: its list, or that list's JSON text; [] for anything else. A profiled
  *  key's kind and name are read without surrounding blanks, as provider_connections.find_row / connection_routes read
  *  them, so its id here is the server's (`_meta.connections`); every other row is as saved. */
-function savedConnectionRows(settings = {}) {
-    let rows = settings?.OUROBOROS_CONNECTIONS || [];
+export function connectionRows(value) {
+    let rows = value;
     if (typeof rows === 'string') {
-        try { rows = JSON.parse(rows); } catch { rows = []; }
+        try { rows = JSON.parse(rows.trim() || '[]'); } catch { rows = []; }
     }
-    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || kimiRowPlan(row)
-        ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
+    return (Array.isArray(rows) ? rows : []).filter((row) => row && typeof row === 'object' && !Array.isArray(row))
+        .map((row) => (isQwenCloudRow(row) || fixedKeyPreset(row)
+            ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
 }
 
 export function modelKeyCounts(settings) {
@@ -337,10 +348,10 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
 
 /** The setup contract's profile of a draft's access (settings_setup_contract.derive_provider_profile): OpenRouter, then
  *  a compatible endpoint, several direct kinds, the one direct kind, a local model alone, else OpenRouter's shipped
- *  defaults. Its defaults are what `connectionDefaults` places. A profiled key (QwenCloud, Kimi Code) counts only when
+ *  defaults. Its defaults are what `connectionDefaults` places. A profiled key counts only when
  *  no other key serves, as provider_models.exclusive_direct_kind counts it, so a direct provider keeps its defaults. */
 export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
-    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || kimiRowPlan(row))
+    const profiled = new Set(connectionRows(settings?.OUROBOROS_CONNECTIONS).filter((row) => isQwenCloudRow(row) || fixedKeyPreset(row))
         .map((row) => `openai-compatible@${row.name}`));
     const served = configuredApiProviders(settings, providerProfiles).map((entry) => entry.id);
     const counted = served.filter((id) => !profiled.has(id));

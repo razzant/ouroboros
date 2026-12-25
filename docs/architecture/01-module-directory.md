@@ -185,7 +185,7 @@ ouroboros/ — agent core and shared runtime (§6)
   dialogue_store.py, dialogue_read_budget.py, dialogue_history_evidence.py, dialogue_retry.py, dialogue_import.py, dialogue_unpack.py, dialogue_positions.py — `state/dialog.sqlite` `append`, ordinals, read-byte bounds, cutover/export, offline unpack, first-Project evidence (§3; PERSISTENCE.md)
   storage.py, storage_deleted.py, storage_free.py, storage_free_view.py, storage_free_receipts.py, storage_removers.py, payload_release.py, payload_release_state.py — counts, Free plans/replies, release (§3; PERSISTENCE)
   llm.py — function-shaped conversation facade across providers (§7)
-  llm_routing.py, llm_route_options.py, openrouter_routing.py, openrouter_serving_fit.py, serving_preferences.py, route_health.py, llm_attempt.py, llm_messages.py, llm_capability_policy.py, llm_fallback.py, llm_pricing.py, llm_openai_compatible.py, openai_responses.py, opencode_go.py, compatible_profiles.py, qwencloud.py, kimi_code.py, kimi_payg.py, llm_anthropic.py, llm_gigachat.py, llm_local.py, llm_ollama*.py, llm_claudexor.py, claudexor_model_recovery.py, llm_substitution.py — routes, health, attempts/cache, dialects, recovery, pricing and substitution (§6.2; compatible Chat profiles: §7)
+  llm_routing.py, llm_route_options.py, openrouter_routing.py, openrouter_serving_fit.py, serving_preferences.py, route_health.py, llm_attempt.py, llm_messages.py, llm_capability_policy.py, llm_fallback.py, llm_pricing.py, llm_openai_compatible.py, openai_responses.py, opencode_go.py, compatible_profiles.py, qwencloud.py, kimi_code.py, kimi_payg.py, hopscotch.py, llm_anthropic.py, llm_gigachat.py, llm_local.py, llm_ollama*.py, llm_claudexor.py, claudexor_model_recovery.py, llm_substitution.py — routes, health, attempts/cache, dialects, recovery, pricing and substitution (§6.2; compatible Chat profiles: §7)
   llm_helper_window.py — helper windows/replies (§6)
   local_request_pages.py — local prefix cache: one user message per closed room page, changes in the last; memory and reply room kept (§6.2 Streams and transport waits)
   local_role_order.py — strict templates: one alternating-role retry on refusal, 10-min route cache; dated route facts and server-declared tools in Settings › Models (§6.6 Prompt caching)
@@ -211,7 +211,7 @@ ouroboros/ — agent core and shared runtime (§6)
   mcp_schema.py, mcp_catalog.py — literal-safe metadata; catalogs
   mcp_oauth.py, oauth_engine.py — MCP sign-in; shared OAuth engine
   mcp_headers.py, mcp_import.py — origin-bound headers; draft import
-  mcp_task_session.py, mcp_browser_guard.py — task stdio sessions; browser policy
+  mcp_task_session.py, mcp_browser_guard.py, cancel_stop_observation.py — task stdio sessions, browser policy, in-flight Stop (§5)
   skill_mcp.py — skill-declared MCP binding
   safety.py — Safety Supervisor call/policy (§6 Safety Supervisor outcomes)
   safety_config.py — work/consciousness coverage, checker, migration (§7)

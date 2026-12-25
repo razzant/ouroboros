@@ -273,7 +273,9 @@ def test_local_candidate_is_measured_as_prepared_without_a_compactor(data_root, 
 @pytest.mark.parametrize(("measurement_supported", "timeout", "asynchronous"), [
     pytest.param(False, 33.0, False, id='estimated-33.0-sync'),
     pytest.param(False, 0.0, False, id='estimated-0.0-sync'),
+    pytest.param(True, None, False, id='measured-None-sync'),
     pytest.param(True, None, True, id='measured-None-async'),
+    pytest.param(True, -1.0, False, id='measured--1.0-sync'),
     pytest.param(True, -1.0, True, id='measured--1.0-async'),
 ])
 def test_local_transport_timeout_is_separate_from_physical_candidate(
@@ -415,14 +417,15 @@ def test_internal_retry_gets_distinct_attempt_but_stable_context_identity(data_r
     assert finals[0]["candidate_manifest_ref"] != finals[1]["candidate_manifest_ref"]
 
 
-def test_provider_exception_carries_structured_physical_attempt_facts(data_root):
+@pytest.mark.parametrize("code", ["context_length_exceeded", "context_window_exceeded"])
+def test_provider_exception_carries_structured_physical_attempt_facts(data_root, code):
     client = LLMClient(api_key="unused")
     provider_calls = 0
 
     class _Overflow(RuntimeError):
         status_code = 400
         body = {"error": {
-            "code": "context_length_exceeded",
+            "code": code,
             "type": "invalid_request_error",
             "message": "input too long; OPENAI_API_KEY=sk-provider-secret",
         }}
@@ -458,7 +461,7 @@ def test_provider_exception_carries_structured_physical_attempt_facts(data_root)
     assert capture is not None
     assert capture.state == "unresolved"
     assert capture.provider_status_code == 400
-    assert capture.provider_code == "context_length_exceeded"
+    assert capture.provider_code == code
     assert capture.provider_error_type == "invalid_request_error"
     assert capture.max_completion_tokens == 123
     assert "sk-provider-secret" not in capture.provider_error

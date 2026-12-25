@@ -24,6 +24,7 @@ import re
 import time
 from typing import Any
 
+from .ax_semantics import tracking_error, unknown_action
 from .mac_input import POSTING_METHODS, diagnostic_lines, permission_refusal, proved, time_left, with_refusal
 from .macos_native import parse_info
 
@@ -733,13 +734,16 @@ class PlaceMixin:
 
     def element_act(self, *, app: str, do: str, select: dict[str, Any] | None = None, text: str | None = None,
                     window: Any = "", max_nodes: int = 600, timeout_ms: int = 3000, include_web: bool = False,
-                    observe: bool = False, text_limit: int = 200, until_text: str = "") -> str:
-        """Act on ONE element of ``app`` through the element's own Accessibility action (macOS): ``press`` or
-        ``set_value``. The element is named by identity (the window as ``window_list`` prints it, role, exact label,
+                    observe: bool = False, text_limit: int = 200, until_text: str = "",
+                    modal_tracking: str | None = None) -> str:
+        """Act on ONE element of ``app`` using its own public Accessibility action or writable attribute (macOS).
+        The element is named by identity (the window as ``window_list`` prints it, role, exact label,
         AXIdentifier, nth), never by a mark or node id of an earlier read; the application is resolved, the element
         found and acted on inside ONE short-lived helper call (``macos_native.py element``), with no pointer and no
         switch: who is in front is reported, not changed. ``observe`` adds a read of the same window after the action
-        (``observation``) within the same ``timeout_ms``. The helper composes the receipt; this method says when the
+        (``observation``) within the same ``timeout_ms``. A standalone press keeps its usual behavior when
+        ``modal_tracking`` is omitted; 'never' refuses a known menu-opening press. Explicit show_menu needs 'allow'.
+        The helper composes the receipt; this method says when the
         helper gave no answer (an unknown outcome, never "not sent") or stopped after the receipt (the receipt stands)."""
         plat = self._plat()
         app = str(app or "").strip()
@@ -749,9 +753,11 @@ class PlaceMixin:
             return self._json_text({"ok": False, "reason": "app_required", "dispatched": False, **asked,
                                     "error": "app is required (a running application's name, bundle id or pid:<n>): "
                                              "an element action is never aimed at whatever is in front"})
-        if do not in ("press", "set_value"):
+        if error := unknown_action(do):
             return self._json_text({"ok": False, "reason": "unknown_action", "dispatched": False, **asked,
-                                    "error": f"do must be press or set_value, not {do!r}"})
+                                    "error": error})
+        if error := tracking_error(do, modal_tracking):
+            return self._json_text({"ok": False, "reason": "bad_option", "dispatched": False, **asked, "error": error})
         if self._is_remote():
             name, conn = self._active_connection()
             if conn.get("disabled"):
@@ -781,6 +787,8 @@ class PlaceMixin:
             spec["text_limit"] = text_limit
         if until_text:
             spec["until_text"] = until_text
+        if modal_tracking:
+            spec["modal_tracking"] = modal_tracking
         res = self._native("element", json.dumps(spec, ensure_ascii=False), timeout=timeout_ms // 1000 + 10)
         target = res.pop("target", None)
         if res.get("stage") == "resolve":

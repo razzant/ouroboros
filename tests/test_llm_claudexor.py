@@ -251,6 +251,7 @@ def test_same_model_roles_bind_separate_accounts_and_unlabelled_is_auto(setup, m
 @pytest.mark.parametrize(("override", "method"), [
     (None, "chat"),
     (None, "remote"),
+    ("", "chat"),
     ("", "chat_async"),
     ("account-b", "vision_query"),
 ])
@@ -380,6 +381,7 @@ def test_stop_and_pause_end_the_wait_for_a_starting_engine_after_its_turn(setup,
 @pytest.mark.parametrize(("content", "asynchronous"), [
     (None, False),
     ("Original answer\r\n", False),
+    pytest.param([{"type": "text", "text": "Original block 🐍"}], False, id='content2-False'),
     pytest.param([{"type": "text", "text": "Original block 🐍"}], True, id='content2-True'),
 ])
 def test_direct_provider_history_keeps_refusal_text_and_omits_stop_metadata(setup, content, asynchronous):
@@ -401,13 +403,17 @@ def test_direct_provider_history_keeps_refusal_text_and_omits_stop_metadata(setu
 
 
 @pytest.mark.parametrize(("phase", "code", "status", "not_sent", "asynchronous"), [
+    ("create", "model_request_invalid", 400, True, False),
     ("create", "model_request_invalid", 400, True, True),
+    ("get", "model_request_invalid", 400, False, False),
     ("get", "model_request_invalid", 400, False, True),
     ("create", "http_400", 400, False, False),
     ("create", "auth_required", 401, False, False),
+    ("get", "subscription_window_exhausted", 429, False, False),
     ("get", "subscription_window_exhausted", 429, False, True),
     # After engine retention, missing request bytes/receipts prove no old non-dispatch.
     ("create", "resource_not_found", 404, False, False),
+    ("get", "model_operation_not_found", 404, False, False),
     ("get", "model_operation_not_found", 404, False, True),
 ])
 def test_only_exact_pre_admission_create_refusal_releases_the_attempt(setup, monkeypatch, phase, code, status, not_sent, asynchronous):
@@ -601,6 +607,7 @@ def test_a_vendor_code_is_labelled_by_the_event_field_only_when_it_fills_that_fi
 
 @pytest.mark.parametrize(("code", "vendor", "asynchronous"), [
     ("invalid_request", "string_above_max_length", False),
+    ("invalid_request", "context_length_exceeded", False),
     ("invalid_request", "context_length_exceeded", True),
     ("provider_failed", "context_length_exceeded", False),
 ])
@@ -861,7 +868,7 @@ def test_native_reset_keeps_canonical_tools_and_only_claims_a_real_account_chang
                                                                   changed["credentialProfileId"])
 
 
-@pytest.mark.parametrize(("with_message_token", "asynchronous"), [(False, False), (True, True)])
+@pytest.mark.parametrize(("with_message_token", "asynchronous"), [(False, False), (True, False), (True, True)])
 def test_native_reset_clears_both_surfaces_and_adopts_the_new_turn(
     setup, turn_engine, asynchronous, with_message_token,
 ):
@@ -922,7 +929,7 @@ def test_dual_continuation_repair_is_bounded_to_one_retry(setup, turn_engine, as
     assert [row["state"] for row in ledger(root)] == ["released"] * 2
 
 
-@pytest.mark.parametrize(("dispatch", "asynchronous"), [("not_started", False), ("unknown", True)])
+@pytest.mark.parametrize(("dispatch", "asynchronous"), [("not_started", False), ("unknown", False), ("unknown", True)])
 def test_unresolved_dual_continuation_refusal_preserves_the_slot(
     setup, turn_engine, monkeypatch, asynchronous, dispatch,
 ):
@@ -1006,12 +1013,14 @@ def test_optional_response_format_is_a_transport_capability(model, expected):
     assert LLMClient.supports_response_format(model, use_local=True) is False
 
 
-def test_async_tools_and_capture_remain_in_callers_context(setup):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_async_tools_and_capture_remain_in_callers_context(setup, asynchronous):
     root, gateway, client = setup
+    asked = dict(messages=[{"role": "user", "content": "hi"}], model=MODEL,
+                 tools=[{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}])
 
     async def run():
-        answer, usage = await client.chat_async([{"role": "user", "content": "hi"}], MODEL,
-                                               tools=[{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}])
+        answer, usage = await client.chat_async(**asked) if asynchronous else client.chat(**asked)
         capture = ua.last_physical_attempt_capture()
         assert capture.state == "settled" and capture.attempt_id in usage["ledger_attempt_ids"]
         assert answer == result()["message"]
@@ -1224,7 +1233,8 @@ def test_observer_failure_does_not_lose_response_or_repeat_generation(setup):
     assert len(gateway.accepted_operations) == 1 and ledger(root)[-1]["state"] == "settled"
 
 
-def test_async_local_switch_projects_its_new_capture_to_the_caller(setup, monkeypatch):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_async_local_switch_projects_its_new_capture_to_the_caller(setup, monkeypatch, asynchronous):
     root, _gateway, client = setup
 
     def local(*_args, **_kwargs):
@@ -1237,7 +1247,8 @@ def test_async_local_switch_projects_its_new_capture_to_the_caller(setup, monkey
     monkeypatch.setattr(client, "_chat_local", local)
 
     async def run():
-        answer, usage = await client.chat_async([], MODEL, use_local=True)
+        answer, usage = (await client.chat_async([], MODEL, use_local=True) if asynchronous
+                         else client.chat([], MODEL, use_local=True))
         assert answer["content"] == "local answer"
         assert ua.last_physical_attempt_capture().provider == "local"
         assert ua.last_physical_attempt_capture().attempt_id in usage["ledger_attempt_ids"]
@@ -1362,7 +1373,9 @@ def test_model_switch_strips_native_envelope_but_not_tool_results():
     assert messages == original
 
 
-def test_caller_control_interrupts_pending_operation_without_false_success(setup):
+def test_caller_control_interrupts_pending_operation_without_false_success(setup, monkeypatch):
+    from ouroboros.route_inspection import inspect_route
+
     root, gateway, client = setup
     gateway.pending = True
     with pytest.raises(transport.ClaudexorModelError) as raised:
@@ -1370,11 +1383,25 @@ def test_caller_control_interrupts_pending_operation_without_false_success(setup
                     model_poll_control=lambda: "deadline_exceeded" if gateway.accepted_operations else None)
     assert raised.value.control_reason == "deadline_exceeded"
     assert gateway.cancels == [("op-0", "host_cancelled")]
-    assert ledger(root)[-1]["state"] == "unresolved" and not gateway.acks
+    assert ledger(root)[-1]["state"] == "unresolved" and not gateway.acks and gateway.closed == 1
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["accepted_calls"], stats["failed_calls"], stats["unresolved_calls"],
+            stats["duration_samples"]) == (0, 0, 1, 0)
 
 
-def test_control_after_response_preserves_cas_and_never_returns_success(setup):
+OVERLOADED = dict(result(outcome="failed", problem={
+    "code": "provider_failed", "message": "Codex model request was refused (HTTP 503).", "retryable": True,
+    "context": {"httpStatus": 503, "vendorCode": "server_is_overloaded", "failure": {"cause": "overload"}},
+}), message=None, usage=None)
+
+
+@pytest.mark.parametrize("answer", [result(), OVERLOADED], ids=["completed", "refused"])
+def test_control_after_response_preserves_cas_and_never_returns_success(setup, monkeypatch, answer):
+    from ouroboros.route_inspection import inspect_route
+
     root, gateway, client = setup
+    gateway.results = [answer]
     received = False
     original = gateway.get_model_result
 
@@ -1388,10 +1415,13 @@ def test_control_after_response_preserves_cas_and_never_returns_success(setup):
         client.chat([{"role": "user", "content": "hi"}], MODEL,
                     model_poll_control=lambda: "owner_cancelled" if received else None)
     assert raised.value.control_reason == "owner_cancelled"
-    assert retained(root) == result() and not gateway.acks
-    assert raised.value.model_result == result()
+    assert retained(root) == answer and not gateway.acks and gateway.closed == 1
+    assert raised.value.model_result == answer
     assert raised.value.usage["claudexor"]["result_custody"]["retained_manifest_ref"]
     assert ledger(root)[-1]["state"] == "settled"
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["accepted_calls"], stats["failed_calls"]) == ((0, 1) if answer is OVERLOADED else (1, 0))
 
 
 def test_exact_response_bytes_are_retained_before_ack(setup):
@@ -1519,13 +1549,17 @@ def test_a_failed_operation_route_names_the_model_it_requested(setup, monkeypatc
     assert bool(ce._read(root).get("main_windows")) is (served is None)
 
 
-def test_caller_control_before_create_proves_no_dispatch(setup):
+@pytest.mark.parametrize("uploaded", [False, True])
+def test_caller_control_before_create_proves_no_dispatch(setup, uploaded):
+    """The control stands from the start, or arrives while the request is being uploaded."""
     root, gateway, client = setup
     with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
-        client.chat([], MODEL, model_poll_control=lambda: "owner_cancelled")
-    assert not gateway.uploads and not gateway.creates
+        client.chat([], MODEL,
+                    model_poll_control=lambda: "owner_cancelled" if gateway.uploads or not uploaded else None)
+    assert len(gateway.uploads) == gateway.closed == uploaded and not gateway.creates
     assert raised.value.physical_attempt_capture.state == "released"
     assert [row["state"] for row in ledger(root)] == ["released"]
+    assert ua.usage_projection(root)["integrity_degraded"] is False
 
 
 @pytest.mark.parametrize("phase", ["upload", "result", "ack"])
@@ -1533,10 +1567,7 @@ def test_async_cancellation_preserves_io_ownership_outside_polling(setup, monkey
     root, gateway, client = setup
     entered, release, closed = Future(), threading.Event(), Future()
     if phase == "result":  # the caller leaves while the terminal result of a finished operation is being read
-        gateway.results = [dict(result(outcome="failed", problem={
-            "code": "provider_failed", "message": "Codex model request was refused (HTTP 503).", "retryable": True,
-            "context": {"httpStatus": 503, "vendorCode": "server_is_overloaded", "failure": {"cause": "overload"}},
-        }), message=None, usage=None)]
+        gateway.results = [OVERLOADED]
     name = {"upload": "upload_model_request", "result": "get_model_result", "ack": "acknowledge_model_result"}[phase]
     original = getattr(gateway, name)
     original_close = gateway.close
@@ -1578,7 +1609,7 @@ def test_async_cancellation_preserves_io_ownership_outside_polling(setup, monkey
         from ouroboros.route_inspection import inspect_route
 
         row, = ledger(root)
-        assert retained(root) == gateway.results[0] and not gateway.acks
+        assert retained(root) == OVERLOADED and not gateway.acks
         assert row["state"] == "unresolved" and row.get("cost_usd") is None
         assert row.get("model_response") == {"outcome": "failed", "cause": "overload", "status": 503}
         monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)

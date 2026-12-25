@@ -77,6 +77,20 @@ test('the API keys group lists one source per enabled connection that holds its 
     assert.deepEqual(apiConnections({}).filter((connection) => connection.configured), []);
 });
 
+test('Source leads with Hopscotch only for profiled keys, and no two names read alike', () => {
+    const row = { kind: 'openai-compatible', label: 'Hopscotch', base_url: 'https://api.hopscotchlabs.ai/v1', api_key: 'k' };
+    const rows = [{ ...row, name: 'own', profile: 'hopscotch' }, { ...row, name: 'work', label: 'Team', profile: 'hopscotch' },
+        { ...row, name: 'led', label: 'Hopscotch · Team', profile: 'hopscotch' }, { ...row, name: 'manual' }];
+    const draft = { OUROBOROS_CONNECTIONS: rows };
+    for (const doc of [draft, { ...draft, _meta: { connections: rows.map((r) => entry(r.kind, r.name, r)) } }]) {
+        const args = { providers: configuredApiProviders(doc), connections: apiConnections(doc) };
+        for (const groups of [routeChoiceGroups(args), modelSourceGroups(args)]) {
+            assert.deepEqual(apiGroup(groups).filter((item) => item.value).map((item) => item.label),
+                ['Hopscotch', 'Hopscotch · Team', 'Hopscotch · Hopscotch · Team', 'OpenAI-compatible endpoint · Hopscotch']);
+        }
+    }
+});
+
 test('a saved key that cannot send stays selectable, says why, and is never replaced by another key', () => {
     const connections = apiConnections(SETTINGS);
     const providers = configuredApiProviders(SETTINGS);
@@ -399,6 +413,19 @@ test('a QwenCloud key keeps the direct profile beside it and is a compatible pro
     }
     assert.equal(profile([deepseek, { ...manual, kind: ' openai-compatible ' }]), 'deepseek', 'an old generic draft row reads as before');
 });
+
+// The table the server reads too (tests/test_hopscotch_connection.py): setup and the server judge a profiled key alike.
+for (const { case: name, rows, configured, profile } of JSON.parse(readFileSync(new URL('./fixtures/profiled_keys.json', import.meta.url)))) {
+    test(`which keys serve and what they propose: ${name}`, () => {
+        const doc = { OUROBOROS_CONNECTIONS: rows };
+        assert.deepEqual(configuredApiProviders(doc).map((entry) => entry.id.split('@')[1]).filter(Boolean).sort(), configured);
+        assert.equal(setupProviderProfile(doc), profile);
+        // Every reader finds a profiled key's row by the kind and name of its id, blanks or not (its page, its switch, setup).
+        for (const { id, kind, name: own } of apiConnections(doc).filter((key) => key.profile)) {
+            assert.equal(connectionRows(rows).filter((row) => row.kind === kind && row.name === own).length, 1, id);
+        }
+    });
+}
 
 // A subscription Main, this computer's or a named engine's, proposes no paid service role (server_runtime.
 // subscription_slot_defaults): Light keeps only a Light on Main's own source, Fallback the local lane's one label.

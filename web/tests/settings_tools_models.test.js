@@ -12,7 +12,7 @@ import { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, r
 import { FALLBACK_KEYS, fallbackEntryOnly, fallbackState } from '../modules/model_role_values.js';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
-import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
+import { MODEL_PROCESSING_PREFERENCES_KEY, apiConnections } from '../modules/route_editor_primitives.js';
 import { STALE_DISCARD, forgetSettingRows, modelNeedsRead, modelWritePending, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
 import { showToast } from '../modules/toast.js';
 import { launchGpuLayers, launchPort } from '../modules/settings_local_model.js';
@@ -1978,6 +1978,15 @@ test('a route is said in the owner\'s words', () => {
     assert.deepEqual(routeWords('claudexor::codex=gpt-x'), { name: 'gpt-x', mark: 'codex', label: 'Codex',
         source: 'Codex subscription · your accounts in turn' });
     assert.equal(routeWords('anthropic@work::claude-opus').source, 'Anthropic (work) · by API key');
+    // A saved Hopscotch key goes by its label; the manual and unavailable cases keep their previous wording.
+    const main = 'openai-compatible@hopscotch-ab12cd::z-ai/glm-5.3';
+    const source = (row) => routeWords(main, { connections: apiConnections({ OUROBOROS_CONNECTIONS: row ? [{ kind: 'openai-compatible', name: 'hopscotch-ab12cd', ...row }] : [] }) }).source;
+    assert.equal(source({ label: 'Hopscotch', profile: 'hopscotch' }), 'Hopscotch · by API key');
+    assert.equal(source({ label: 'Team', profile: 'hopscotch' }), 'Hopscotch · Team · by API key');
+    assert.equal(source({ label: 'Hopscotch · Team', profile: 'hopscotch' }), 'Hopscotch · Hopscotch · Team · by API key');
+    assert.match(source({ label: 'Team' }), /^OpenAI.* \(hopscotch-ab12cd\) · by API key$/, 'a key typed by hand retains the previous wording');
+    assert.equal(source(), source({ label: 'Team' }));
+    assert.equal(routeWords('anthropic@::claude-opus').source, 'Anthropic () · by API key');
     assert.equal(routeWords('google/gemini-pro').name, 'gemini-pro');
     assert.deepEqual(routeWords('', { follows: 'Light' }), { name: 'Light model', source: '', mark: '', label: '', follows: true });
     assert.equal(routeWords('openai::x', { local: true }).name, 'Local model');

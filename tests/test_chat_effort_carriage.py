@@ -195,6 +195,7 @@ def test_a_nonspecific_400_neither_drops_effort_nor_resends(isolated, route, asy
 
 @pytest.mark.parametrize(("stream", "asynchronous"), [
     pytest.param(False, False, id='json-sync'),
+    pytest.param(True, False, id='stream-sync'),
     pytest.param(True, True, id='stream-async'),
 ])
 def test_a_model_without_thinking_is_resent_without_the_field_and_that_route_remembers(

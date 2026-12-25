@@ -135,6 +135,7 @@ export function onboardingSettingsDraft({
     const clean = (value) => trim(value);
     return {
         OUROBOROS_CONNECTIONS: state.connections || [],
+        ...(state.connections_if_unchanged !== undefined ? { connections_if_unchanged: state.connections_if_unchanged } : {}),
         ...Object.fromEntries(providerFields.map(
             (field) => [field.settingKey, clean(state[field.stateKey])],
         )),

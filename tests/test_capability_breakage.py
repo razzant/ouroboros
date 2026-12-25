@@ -148,6 +148,13 @@ def test_a_skill_not_live_or_missing_a_permission_is_dated_and_a_live_one_is_not
     assert breakage.start_notice_rows(_work(tmp_path), []) == told  # a re-observation of the open failure is no change
     extension_health.record_extension_health(tmp_path, "desk", status=extension_health.LIVE, companions=[])
     assert breakage.start_notice_rows(_work(tmp_path), []) == []  # live, no failure open: nothing to say
+    # The card sends the person to chat about a port somebody else holds: Main has the same sentence there.
+    refused = "Port 9223 is in use by Google Chrome (process 812). Close it or ask Ouroboros in chat."
+    extension_health.record_extension_health(tmp_path, "desk", status=extension_health.BROKEN, reason="load_error",
+                                             load_error=refused)
+    [row] = breakage.start_notice_rows(_work(tmp_path), [])
+    assert f"desk: not live on the server (load_error: {refused})" in row["error"]
+    extension_health.record_extension_health(tmp_path, "desk", status=extension_health.LIVE, companions=[])
     extension_health.record_permission_observation(tmp_path, "desk", refused={
         "permission": "accessibility", "code": "accessibility_untrusted", "repair": "owner"})
     since = extension_health.open_permission_refusals(
