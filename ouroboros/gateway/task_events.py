@@ -67,7 +67,7 @@ from ouroboros.store import StoreBusy, StoreError, busy
 from ouroboros.task_store import task_facts
 from ouroboros.gateway.contracts import TaskEventsRequest
 from ouroboros.gateway.schema import validate_ingress
-from ouroboros.utils import json_dumps_utf8, jsonl_archive_segments, jsonl_chain_handles
+from ouroboros.utils import json_dumps_utf8, jsonl_chain_handles
 
 
 def _tasks_namespace():
@@ -845,15 +845,16 @@ class _TaskEventCursorFollower(_TaskEventFollower):
                     continue
                 live = root.joinpath(*parts)
                 position = self.positions[str(root)][source]
-                if position == 0 and self._created_floor:
-                    # Skip the known pre-birth prefix in one metadata pass,
-                    # without opening each old archive as a separate batch.
-                    for path in jsonl_archive_segments(live, strict=True):
-                        if not _archive_stamp_predates(path.name, source, self._created_floor):
-                            break
-                        position += path.stat().st_size
-                    self.positions[str(root)][source] = position
                 snapshot: dict = {}
+                if position == 0 and self._created_floor:
+                    # Skip the known pre-birth prefix by the sizes this pass captures, not by
+                    # a walk of its own; ``sequential`` opens none of the old archives.
+                    with jsonl_chain_handles(live, strict=True, snapshot=snapshot, sequential=True):
+                        for path, stat, _was_live in snapshot["entries"]:
+                            if not _archive_stamp_predates(path.name, source, self._created_floor):
+                                break
+                            position += stat.st_size
+                    self.positions[str(root)][source] = position
                 while not snapshot or position < snapshot["total"]:
                     before = position
                     with jsonl_chain_handles(live, strict=True, start_offset=position,

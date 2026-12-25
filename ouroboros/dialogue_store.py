@@ -35,7 +35,7 @@ from ouroboros.dialogue_read_budget import ReadBudget, within_bytes
 from ouroboros.dialogue_retry import append_progress, append_quietly  # noqa: F401 -- progress/best-effort writer API
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
-from ouroboros.store_capture import can_split_capture, capture
+from ouroboros.store_capture import capture, in_halves
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -1007,17 +1007,17 @@ def _records(pages: List[bytes]) -> Iterator[Dict[str, Any]]:
 
 
 def _pages_at(conn: sqlite3.Connection, stream: str, seqs: List[int], size: int = 500) -> List[bytes]:
-    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: ONE step per ``size`` coordinates (+1 parameter).
-    A page past SQLite's length limit is taken again in halves in the same read; one row past it fails the read."""
-    pages: List[bytes] = []
-    for chunk in (seqs[start:start + size] for start in range(0, len(seqs), size)):
-        try:
-            pages.append(_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk)))
-        except sqlite3.DataError as exc:
-            if len(chunk) == 1 or not can_split_capture(conn, exc):
-                raise  # the store types it: never an answer without that row, nor from a second snapshot
-            pages += _pages_at(conn, stream, chunk, (len(chunk) + 1) // 2)
-    return pages
+    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: ONE step per ``size`` coordinates (+1 parameter)."""
+    def take(chunk: List[int]) -> bytes:
+        return _page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk))
+
+    return [page for start in range(0, len(seqs), size) for page in in_halves(conn, take, seqs[start:start + size])]
+
+
+def range_pages(conn: sqlite3.Connection, stream: str, lower: int, upper: int) -> List[bytes]:
+    """The rows with ``lower <= seq < upper`` as ``_page`` captures of ``conn``'s read, for ``_records`` after it."""
+    return in_halves(conn, lambda span: _page(conn, "WHERE seq>=? AND seq<? AND stream=?",
+                                              (span.start, span.stop, stream)), range(lower, upper))
 
 
 def rows_at(root: Any, stream: str, seqs: Iterable[int]) -> Dict[int, Row]:
