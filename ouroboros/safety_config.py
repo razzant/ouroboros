@@ -226,7 +226,7 @@ def _migrate_consciousness_safety(raw: dict, *, lock_held: bool) -> dict:
     migrated = {**raw, key: seed}
     try:
         with cfg._settings_integrity.settings_publication_boundary(cfg.DATA_DIR):
-            write_text_atomic(cfg.SETTINGS_PATH, cfg.serialize_settings(migrated))
+            write_text_atomic(cfg.SETTINGS_PATH, cfg.serialize_settings(migrated), fsync=True)
     except cfg._settings_integrity.SettingsPublicationRefused:
         # A proven unfinished Reset or an unproved profile: persist nothing and take no
         # post-save action (no event); the upgrade retries on the next locked load.

@@ -38,7 +38,7 @@ def test_ready_detach_arms_then_parks_same_id_and_sleep_grant_is_single_use(tmp_
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
     ctx, limit, result = _arm(tmp_path, monkeypatch)
     assert result["ok"] and result["status"] == "detach_armed"
-    assert "browser" in result["note"] and "REPL" in result["note"]
+    assert "browser session" in result["note"] and "task-session connections" in result["note"]
     assert ctx._model_sleep["intent"] == "continue_in_background"
     _fast_hold(monkeypatch, budget_pause)
     _quiet_external(monkeypatch, budget_pause)
@@ -109,6 +109,13 @@ def test_detach_refuses_blocker_list_without_arming(tmp_path, monkeypatch, kind)
     ctx, _limit, result = _arm(tmp_path, monkeypatch)
     assert result == {"ok": False, "error": "detach_blocked", "blockers": blockers}
     assert not getattr(ctx, "_model_sleep", None)
+    # The tool's words name what keeps the work here, and never running children: those go on by themselves.
+    from ouroboros.tools.control_mind import mind_tool_entries
+
+    words = next(entry for entry in mind_tool_entries() if entry.name == "continue_in_background").schema["description"]
+    keeps = words.split("Running children go on by themselves;")[1].split(" keeps the work here")[0]
+    assert {"service": "A live service", "delegated_run": "a run whose outcome or custody",
+            "custody_unreadable": "custody is unknown"}[kind] in keeps, words
 
 
 def test_unreadable_custody_root_is_an_explicit_detach_blocker(tmp_path, monkeypatch):

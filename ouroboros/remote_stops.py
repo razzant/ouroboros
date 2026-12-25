@@ -368,7 +368,7 @@ def _open_remote_operations(root: Any) -> List[Tuple[str, str, dict]]:
 
 def cancel_open_model_operations(root: Any, *, panic_identity: Optional[dict] = None,
                                  active: Any = lambda: True) -> Dict[str, str]:
-    """The boot after a Panic (a launcher's Panic sent none): one best-effort cancel per open remote model operation
+    """The boot after a Panic (whose own requests its exit may have cut): one best-effort cancel per open remote model operation
     on its recorded engine, attaching when needed; the attempt row stays the durable fact its recovery settles."""
     if not active() or not remote_configured(root):
         return {}

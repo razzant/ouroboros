@@ -22,10 +22,7 @@ import pytest
 
 from ouroboros import artifacts
 from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
-from ouroboros.loop_tool_execution import (
-    _truncate_tool_result,
-    handle_tool_calls,
-)
+from ouroboros.loop_tool_execution import handle_tool_calls
 from ouroboros.tool_capabilities import (
     DEFAULT_TOOL_RESULT_LIMIT,
     TOOL_RESULT_LIMITS,
@@ -598,12 +595,16 @@ def test_chat_history_delivers_exact_byte_spellings_through_the_measured_frame(
     assert any(line.endswith(literal_text) for line in lines) is has_literal
 
 
-def test_truncate_tool_result_compat_invents_no_cap_without_an_allowance():
+def test_without_a_known_frame_no_tool_name_or_path_gets_an_invented_cap(tmp_path):
     big = "q" * 400_000
-    for tool in ("run_command", "read_file", "get_task_result", "web_fetch", "unknown_tool"):
-        assert _truncate_tool_result(big, tool) == big, tool
-        assert _truncate_tool_result(big, tool, {"path": "docs/architecture/06-1-loop-tools-and-safety.md"}) == big, tool
-    view = _truncate_tool_result(big, "run_command", {"cmd": ["x"]}, allowance_chars=1_000)
+    rows = [_row(f"{tool}-{index}", tool, big, args=args)
+            for tool in ("run_command", "read_file", "get_task_result", "web_fetch", "unknown_tool")
+            for index, args in enumerate(({}, {"path": "docs/architecture/06-1-loop-tools-and-safety.md"}))]
+    for fit in (None, measured_fit()):  # no measurement at all, and one that knows neither window nor target
+        messages, trace = _deliver(_ctx(tmp_path), rows, fit)
+        assert [message["content"] == big for message in messages] == [True] * len(rows)
+        assert all("result_partial" not in row for row in trace["tool_calls"])
+    view = render_result_view(big, head_chars=500, tail_chars=500, tool_name="run_command")[0]
     assert len(view) < 3_000 and FULL_SOURCE_UNAVAILABLE in view and "omitted 500\u2013399500" in view
 
 
@@ -1266,7 +1267,8 @@ def test_mains_next_send_fits_beside_a_page_grown_to_the_window(
 
 def test_the_page_line_is_counted_in_its_view_and_changes_no_range_or_reader():
     """The line belongs to the delivered view (its length counted), says exactly what is retained and readable, and
-    leaves every range, digest and reader unchanged; voice's compat cut renders it too, with no new budget."""
+    leaves every range, digest and reader unchanged. A cut that knows only the tool's name (voice's fallback range)
+    renders it for the file reader alone."""
     text = _page("page", _scene())[0]
     ref = {"root": "artifact_store", "path": "exact/page.txt", "read": {"tool": "read_file"}}
     plain, plain_view = render_result_view(text, head_chars=900, tail_chars=300, tool_name="read_file",
@@ -1280,10 +1282,8 @@ def test_the_page_line_is_counted_in_its_view_and_changes_no_range_or_reader():
     unsaved = render_result_view(text, head_chars=900, tail_chars=300, tool_name="read_file")[0]
     assert unsaved.startswith(PAGE_CUT_UNSAVED + "\n" + text[:900]) and FULL_SOURCE_UNAVAILABLE in unsaved
     assert render_result_view(text, head_chars=len(text), tail_chars=0, tool_name="read_file") == (text, None)
-    voiced = _truncate_tool_result(text, "read_file", {"path": "scene.py"}, allowance_chars=2_000)
-    assert voiced.startswith((PAGE_CUT_NOTICE, PAGE_CUT_UNSAVED)) and RESULT_VIEW_MARKER in voiced
-    command = _truncate_tool_result(text, "run_command", {"cmd": ["cat"]}, allowance_chars=2_000)
-    assert RESULT_VIEW_MARKER in command and not command.startswith("[Partial view")
+    command = render_result_view(text, head_chars=900, tail_chars=300, tool_name="run_command")[0]
+    assert RESULT_VIEW_MARKER in unsaved and RESULT_VIEW_MARKER in command and command.startswith(text[:900])
 
 
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "unsaved"])

@@ -42,6 +42,7 @@ from ouroboros.gateway._helpers import json_error
 from ouroboros.gateway.owner_settings import (
     CommitBoundary,
     SettingsDocumentBusy,
+    SettingsDocumentUnreadable,
     _owner_settings_document,
     unsaved_error,
 )
@@ -84,13 +85,23 @@ def _live_setup(request: Request) -> tuple[dict, dict]:
     from ouroboros.gateway.onboarding import _setup_read
     from ouroboros.skill_starter import starter_choice_open
 
-    read, document = _setup_read(strict=False)
+    read, document = _setup_read()
     settings, _changed, _keys = apply_runtime_provider_defaults(read)
     enabled, first_state = _consciousness_control(request)
     return settings, build_setup_bootstrap(settings, "web", fresh_install=not SETTINGS_PATH.exists(),
                                            consciousness_enabled=enabled, consciousness_first_state=first_state,
                                            document=document,
                                            starter_choice=starter_choice_open(request_drive_root(request), settings))
+
+
+def _due_setup(request: Request) -> Optional[dict]:
+    """The wizard's bootstrap while this install still has to be set up, else None: a provider is ready, or the settings
+    are there and were not read, and nothing is set up anew over them (the main page says why no work starts)."""
+    try:
+        settings, bootstrap = _live_setup(request)
+    except SettingsDocumentUnreadable:
+        return None
+    return None if has_startup_ready_provider(settings) else bootstrap
 
 
 def _reset_interrupted_response(request: Any = None, *, settings_write: bool = False) -> Optional[JSONResponse]:
@@ -121,12 +132,15 @@ async def read_onboarding_draft(request: Request) -> Dict[str, Any] | JSONRespon
 async def onboarding_page(_request: Request) -> Response:
     if _reset_interrupted_response(_request) is not None:
         return RedirectResponse("/", status_code=303)
+    try:
+        _settings, bootstrap = _live_setup(_request)
+    except SettingsDocumentUnreadable:  # no page sets anything up over them, a selected one included
+        return RedirectResponse("/", status_code=303)
     served_ui = getattr(_request.app.state, "served_ui", None)
     if served_ui is not None and _request.query_params.get("builtin") != "1":
         page = served_ui.custom_page("onboarding.html")
         if page is not None:
             return HTMLResponse(page, headers=_NO_STORE)
-    _settings, bootstrap = _live_setup(_request)
     head = served_ui.appearance_meta(_request.headers) if served_ui is not None else ""
     return HTMLResponse(render_onboarding_html(bootstrap, head), headers=_NO_STORE)
 
@@ -135,7 +149,10 @@ async def api_onboarding_bootstrap(_request: Request) -> JSONResponse:
     """``OnboardingBootstrapResponse``: readiness plus the wizard's bootstrap, written nowhere."""
     if (refusal := _reset_interrupted_response(_request)) is not None:
         return refusal
-    settings, bootstrap = _live_setup(_request)
+    try:
+        settings, bootstrap = _live_setup(_request)
+    except SettingsDocumentUnreadable as exc:
+        return json_error(str(exc), 409, reason_code="settings_unreadable")
     return JSONResponse({"ready": has_startup_ready_provider(settings), "bootstrap": bootstrap}, headers=_NO_STORE)
 
 

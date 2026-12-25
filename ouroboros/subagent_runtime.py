@@ -1546,7 +1546,7 @@ def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = No
             if first is True:
                 params.update(inherited)
                 params["_after_initial_refusal"] = refused
-        if not prompt and not params.get("_initial_bootstrap"):
+        if not (prompt or params.get("_initial_bootstrap") or params.get("continue_from")):  # a continuation replaces nothing
             from ouroboros import delegate_custody as custody
             from ouroboros.delegate_recovery import unsettled_start_ids
 

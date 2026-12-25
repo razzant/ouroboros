@@ -264,7 +264,7 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
     monkeypatch.setattr('ouroboros.storage_free.free.stop', lambda: None)
     monkeypatch.setattr('ouroboros.process_scope.panic_scope_census', lambda *a: [])
     monkeypatch.setattr(server_control, 'stop_restart_successor', lambda: [])
-    monkeypatch.setattr('ouroboros.tools.shell.kill_all_tracked_subprocesses', lambda **kw: [])
+    monkeypatch.setattr('ouroboros.tools.shell_process.kill_all_tracked_subprocesses', lambda **kw: [])
     monkeypatch.setattr('ouroboros.workspace_executor.kill_all_foreground', lambda *a, **kw: [])
     monkeypatch.setattr('ouroboros.tools.services.kill_all_services', lambda *a, **kw: [])
     monkeypatch.setattr('ouroboros.local_model.get_manager', lambda **kw: SimpleNamespace(
@@ -274,9 +274,9 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
     monkeypatch.setattr('ouroboros.extension_companion.panic_kill_all', lambda **kw: [])
     child = SimpleNamespace(pid=4321)
     monkeypatch.setattr('multiprocessing.active_children', lambda: [child])
-    monkeypatch.setattr('supervisor.worker_pool_lifecycle.kill_worker_tree',
-                        lambda pid, panic_process=None: stops.append(('native_worker', current(), pid,
-                                                                     panic_process is child)) or {'requested': True})
+    monkeypatch.setattr('ouroboros.platform_layer.request_process_tree_kill',
+                        lambda held: stops.append(('native_worker', current(), held.pid,
+                                                   held is child)) or {'requested': True})
     monkeypatch.setattr('ouroboros.platform_layer.kill_process_on_port', lambda port: stops.append(('port', port)))
     monkeypatch.setattr('ouroboros.claudexor_daemon.get_owned_daemon',
                         lambda **kw: SimpleNamespace(

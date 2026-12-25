@@ -182,7 +182,7 @@ An inert room `task_evidence` preserves terminal results on reload even as the o
 
 ### Files
 
-Files browses, previews (image, sandboxed PDF, text; binary/unsupported said), edits, creates, uploads, downloads (one desktop/web contract), OS-opens, copies/moves and deletes recursively; a narrow page's lone file is a layer. Save needs complete writable text, guarding edits across selection, folder change and unload. They survive navigation. `files_say.js` repaints status and preview words from fixed templates and literal names and diagnostics (CLIENT_CONTRACT §10). Backend root/symlink policy (§4) alone grants path access.
+Files browses, previews (image, sandboxed PDF, text; binary/unsupported said), edits, creates, uploads, downloads (one desktop/web contract), OS-opens, copies/moves and deletes recursively; a narrow page's lone file is a layer. Save needs the file's own text, whole and readable as UTF-8; any other text is only shown, with the reason. It puts back the line breaks a text field drops (`utils.js::keepLineBreaks`) and guards edits across selection, folder change and unload; they survive navigation. A new file goes through the upload route, which refuses a taken name. `files_say.js` repaints status and preview words from fixed templates and literal names and diagnostics (CLIENT_CONTRACT §10). Backend root/symlink policy (§4) alone grants path access.
 
 ### Extensions and Widgets
 

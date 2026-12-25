@@ -218,7 +218,7 @@ def _expired_session(data_dir: Path, *, age_sec: int) -> str:
     previous = server_auth._auth_secret_cache
     server_auth._auth_secret_cache = key
     try:
-        return server_auth._session_value(PASSWORD, int(time.time()) - age_sec)
+        return server_auth._session_value(server_auth.password_digest(PASSWORD), int(time.time()) - age_sec)
     finally:
         server_auth._auth_secret_cache = previous
 

@@ -307,6 +307,17 @@ def test_a_sent_stop_receipt_recorded_later_supersedes_before_any_resend(chat, m
     assert sweep(chat) == [] and chat.sends == [did, cancel]
 
 
+@pytest.mark.parametrize("failure", [OSError("in use"), ValueError("cut")])
+def test_a_notice_is_held_while_the_record_of_deliveries_does_not_say_whether_a_stop_replaced_it(tmp_path, monkeypatch, failure):
+    """A read that was refused holds it as a damaged record does: it stays owed, and nothing is sent on a guess."""
+    from supervisor import events_chat_delivery, terminal_supersession
+
+    monkeypatch.setattr(events_chat_delivery, "stop_withdrawn", lambda *_a: False)
+    monkeypatch.setattr(terminal_supersession, "live_notice_superseded", lambda *_a, **_k: (_ for _ in ()).throw(failure))
+    assert events_chat_delivery._terminal_send_allowed(None, (tmp_path, "d"), {}, {"notice_owed_at": "then"}, fenced=True,
+                                                       first_fence=None, lineage=None, may_send=None) is False
+
+
 def test_a_notice_send_already_in_the_transport_lands_and_its_receipt_is_recorded(chat):
     first, receipt = notice(chat), stop_receipt(chat)
     did, cancel, meanwhile = first["delivery_id"], receipt["delivery_id"], []

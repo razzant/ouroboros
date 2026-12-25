@@ -1,8 +1,11 @@
 """The voice contract (PluginAPI 2.3): provider catalogs, route facts, call configuration, registration."""
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import pathlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -112,6 +115,24 @@ def test_feature_registration_takes_async_call_tools_with_unique_names(tmp_path,
         api.register_live_conversation("call", run, configure=LiveConfig, call_tools=(tool, tool))
     api.register_live_conversation("call", run, configure=LiveConfig, call_tools=(tool,))
     assert api._staged.conversation_features["sk:call"]["call_tools"] == (tool,)
+
+
+def test_two_conversations_of_one_skill_run_beside_each_other(tmp_path, monkeypatch):
+    """A session is not one of the skill's one-at-a-time handlers: the second is served while the first still talks."""
+    both = threading.Barrier(2, timeout=10)  # broken when the second waits for the first to end
+
+    async def run(room):
+        await asyncio.to_thread(both.wait)
+        return room
+
+    monkeypatch.delenv("OUROBOROS_EXTENSION_PROCESS_CHILD", raising=False)
+    api = plugin_api_impl.PluginAPIImpl(plugin_api_impl._PluginAPIConfig(
+        skill_name="sk", permissions=("live_conversation",), env_allowlist=(), state_dir=tmp_path,
+        settings_reader=lambda: {}, skill_dir=tmp_path))
+    api.register_live_conversation("call", run, configure=LiveConfig)
+    handler = api._staged.conversation_features["sk:call"]["handler"]
+    with ThreadPoolExecutor(2) as calls:
+        assert list(calls.map(lambda room: asyncio.run(handler(room)), ("kitchen", "office"))) == ["kitchen", "office"]
 
 
 def _plugin_catalog(skill):
