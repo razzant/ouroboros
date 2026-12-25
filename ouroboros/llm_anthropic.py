@@ -770,7 +770,7 @@ class _AnthropicLaneMixin:
                     if not candidate.get("stream"):
                         return sent
                     headers = getattr(sent, "headers", None) or {}
-                    if asked or "text/event-stream" in str(headers.get("content-type")):
+                    if asked or "text/event-stream" in str(headers.get("content-type")).lower():
                         return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch)
                     getattr(sent, "content", None)  # a gateway that does not stream answers whole; read inside this send
                     return sent
