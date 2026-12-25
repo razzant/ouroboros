@@ -56,13 +56,29 @@ def test_an_unreadable_ledger_is_named_unreadable_never_spent_and_never_room(dat
 
 
 def test_a_spent_start_leaves_before_it_prepares_anything(tmp_path, monkeypatch):
+    """One response asked for a file and for a session: the file's result stays, and the start says nothing was sent."""
+    from ouroboros import subagent_runtime
+    from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls
+    from tests._helper_owner_words_shared import _session_row, _settings
+
     registry, engine = _delegating(tmp_path, monkeypatch)
+    reader = _settings({**_session_row("reader", target="some-route=weak-model", effort=""), "access": "readonly"})
+    monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", lambda **_kw: reader)
     helper = str(registry._ctx.task_id)
     _work(tmp_path, helper)
     scope = _scope(tmp_path, helper, helper, helper)
     _spend(scope, 10.0)
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "note.txt").write_text("what the note says", encoding="utf-8")
+    calls = [{"id": name, "type": "function", "function": {"name": name, "arguments": arguments}} for name, arguments in (
+        ("read_file", '{"path": "note.txt"}'),
+        ("delegate_start", '{"subagent_id": "reader", "prompt": "Summarize the layout."}'))]
+    answers = []
     with ua.usage_scope(scope), pytest.raises(ua.BudgetExceeded):
-        _start(registry)
+        handle_tool_calls(calls, registry, tmp_path / "logs", helper, StatefulToolExecutor(), answers, {"tool_calls": []},
+                          lambda _text: None)
+    assert [row["tool_call_id"] for row in answers] == ["read_file", "delegate_start"]
+    assert "what the note says" in answers[0]["content"] and "nothing it owns was sent" in answers[1]["content"], answers
     assert engine.creates == [] and not list(custody.custody_rows(tmp_path))  # no copy, no request, no failed start
     assert _raise(tmp_path, helper, 15.0)["ok"]
     with ua.usage_scope(scope):
@@ -139,12 +155,16 @@ def test_a_helper_of_a_spent_work_pauses_before_its_session_and_goes_out_after_a
 
 @pytest.mark.parametrize("who,scope,restart", [
     ("root", "global", ""), ("root", "root", ""), ("helper", "root", ""),
-    ("root", "global", "while_paused"), ("helper", "root", "while_paused"), ("root", "global", "after_resume")])
+    ("root", "global", "while_paused"), ("helper", "root", "while_paused"), ("root", "global", "after_resume"),
+    ("root", "global", "unread_once")])
 def test_a_body_stopped_before_its_first_call_is_sent_out_again_by_resume(tmp_path, monkeypatch, who, scope, restart):
     """The queue's half: the body had the task (its row says ``possible``), reported no model call, and the same task
-    goes out again once the limit allows, also when the application restarted in between. A body that did call a model
-    is never replayed from its start, and the proof ends with the next launch."""
+    goes out again once the limit allows, also when the application restarted in between, or the proof did not read at one
+    pass over a limit reached again. A body that did call a model is never replayed from its start, and the proof ends
+    with the next launch."""
+    from ouroboros import usage_admission
     from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import task_admission
     from supervisor.events import _handle_budget_pause
     from supervisor.task_admission import prestart_returned_unsent
     from tests._budget_pause_exact_helpers import _idle_worker, _install_queue, _supervisor_ctx
@@ -185,6 +205,25 @@ def test_a_body_stopped_before_its_first_call_is_sent_out_again_by_resume(tmp_pa
     assert resumed["ok"] is True, resumed
     if restart == "after_resume":  # what was not sent yet waits for its human again, and can still go
         restarted()
+        resumed = queue.resume_budget_paused_task(task_id)
+        assert resumed["ok"] is True, resumed
+    if restart == "unread_once":
+        reads, stored_row = [], task_admission._stored_row
+
+        def unread_once(task):
+            reads.append(task["id"])
+            if len(reads) == 1:
+                raise OSError("fixture: the stored result did not read")
+            return stored_row(task)
+
+        monkeypatch.setattr(task_admission, "_stored_row", unread_once)
+        monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+        monkeypatch.setattr(usage_admission, "global_limit_refusals", lambda rows, **_k: dict.fromkeys(rows, True))
+        workers.assign_tasks()
+        assert reads == [task_id] and "_budget_pause" not in workers.PENDING[0]  # undecided: neither held nor failed
+        workers.assign_tasks()
+        assert workers.PENDING[0]["_budget_pause"]["replay_safe"] is True
+        monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 50.0)
         resumed = queue.resume_budget_paused_task(task_id)
         assert resumed["ok"] is True, resumed
     row, stored = workers.PENDING[0], load_task_result(tmp_path, task_id)

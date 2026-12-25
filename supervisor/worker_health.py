@@ -637,10 +637,11 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
         reason_code = "worker_crash_owner_wait"
         result_text = fixed_source(reason_code)
     else:
+        crashes = int(task.get("_worker_crashes") or 0) + 1
         log.warning("Task %s exceeded crash retry limit (%d/%d) — marking failed",
-                    task_id, attempt, _pool().QUEUE_MAX_RETRIES)
+                    task_id, crashes, _pool().QUEUE_MAX_RETRIES)
         reason_code, result_text = "worker_crash_retry_exhausted", (
-            f"❌ Task failed after {attempt} crash(es) (exit {exitcode}). "
+            f"❌ Task failed after {crashes} crash(es) (exit {exitcode}). "
             "Worker process died repeatedly — likely a platform-level issue. "
             "Please try again or use a different approach.")
     from ouroboros.task_carrier import admitted_opening
@@ -733,14 +734,14 @@ def _retry_tree_owns_stop(root: pathlib.Path, task_id: str, current: Optional[di
         return isinstance(exc.__cause__, StoreBusy)  # a broken or superseded pair never holds a crash
 
 
-_OUTBOX_RETRY_SEC = 30.0  # how long one dead work's reaper asks again for a registry the system does not open
+_OUTBOX_RETRY_SEC = 30.0  # how long one dead work's custody asks again for a registry the system does not open
 
 
-def _outbox_read(job: dict, root: pathlib.Path) -> Any:
-    """The one read of the delivery registry a dead work is judged by, as ``registered_answer`` takes it.
-
-    A read refused just now decides nothing: the reaper asks again. A registry that stays shut keeps neither the slot
-    nor its person waiting: after ``_OUTBOX_RETRY_SEC`` it counts as unreadable, as a damaged one does at once."""
+def outbox_read(job: dict, root: pathlib.Path) -> Any:
+    """The one read of the delivery registry a dead work is judged by, as ``registered_answer`` takes it; ``job`` keeps
+    the time from look to look. A read refused just now decides nothing: the caller asks again. A registry that stays
+    shut keeps neither the slot nor its person waiting: after ``_OUTBOX_RETRY_SEC`` it counts as unreadable, as a
+    damaged one does at once."""
     from ouroboros.terminal_outbox import _read_registry
     from ouroboros.utils import JsonDamaged
     from supervisor.task_reaper import TerminalFileRecoveryPending
@@ -774,6 +775,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # bound and replay-unsafe states are terminal. ``worker_crash_signal`` stays readable for old rows.
     crash_signal = -exitcode if isinstance(exitcode, int) and exitcode < 0 else None
     attempt = int(task.get("_attempt") or 1)
+    crashes = int(task.get("_worker_crashes") or 0) + 1  # a return by a Restart or a Resume raises only the attempt
     # A `pausing` row without a checkpoint yet (death during the drain), or an
     # UNREADABLE pause record, fences the ordinary retry exactly like an
     # owner-wait checkpoint: completed work is never replayed (#1196).
@@ -792,7 +794,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # Label the already-selected answer; the retry and checkpoint rails keep their queue ordinal.
     physical_attempt = captured_task_attempt(task, meta.get("attempt"))
     registry_root = pathlib.Path(task.get("budget_drive_root") or root)
-    registry = _outbox_read(job, registry_root)
+    registry = outbox_read(job, registry_root)
     try:
         adopted = adopt_registered_answer(
             root, task, task_id, attempt=attempt if physical_attempt is None else physical_attempt, cause="worker_crash",
@@ -834,7 +836,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
             return
 
     terminal_event = None
-    if attempt > _pool().QUEUE_MAX_RETRIES or replay_unsafe:
+    if crashes > _pool().QUEUE_MAX_RETRIES or replay_unsafe:
         closed = execution_close(task, meta, now=job.get("observed_dead_at"))
         terminal_event = ("failed", crash_terminal(root, task, task_id, attempt, budget_pausing=budget_pausing,
                                                    replay_unsafe=replay_unsafe, exitcode=exitcode,
@@ -861,7 +863,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
         prepared_retry = job.get("_prepared_scheduled_crash_retry")
         if prepared_retry is None:
             prior_task, task = task, dict(task)
-            task["_attempt"] = attempt + 1
+            task["_attempt"], task["_worker_crashes"] = attempt + 1, crashes
             # The existing same-ID retry continues the saved work, not the original prompt.
             from ouroboros.working_checkpoint import attach_recovery
             if working:

@@ -120,6 +120,16 @@ def test_scratch_directory_declaration_refused(tmp_path, monkeypatch):
     assert "directory" in result
 
 
+def test_a_result_that_was_not_saved_still_tells_of_the_scratch_left_behind(tmp_path, monkeypatch):
+    registry, _repo, _data, desktop = _reg(tmp_path, monkeypatch)
+    ws = _git_ws(desktop)
+    code = "open('made.txt', 'w').write('x'); open('draft.tmp', 'w').write('x')"
+    result = registry.execute_result("run_command", {
+        "cmd": [sys.executable, "-c", code], "cwd": str(ws), "outputs": ["made.txt", "never.txt"], "scratch": ["draft.tmp"]})
+    assert result.code == "ARTIFACT_OUTPUT_ERROR" and result.meta["artifact_registered"] is True, result.text
+    assert "SCRATCH_REMAINS" in result.text and "draft.tmp" in result.text, result.text
+
+
 def test_scratch_traversal_outside_cwd_is_blocked(tmp_path, monkeypatch):
     registry, _repo, _data, desktop = _reg(tmp_path, monkeypatch)
     ws = _git_ws(desktop)

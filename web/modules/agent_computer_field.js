@@ -9,6 +9,7 @@ import { APP_SETTINGS_ORIGIN } from './api_client.js';
 import { AGENT_COMPUTERS_KEY, LOCAL, ORDER_SENTENCE, THIS_COMPUTER, agentComputerOptions, computerLabel, computersFromSettings, isLocal, readRemoteEngines, withAgentComputer } from './computers.js';
 import { saveCheckerSettings } from './consciousness_api.js';
 import { apiRouteParts } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import { ROUTE_KIND_AGENT_SESSION, engineModelSources, remoteCatalogItems, routeModelFields, routeSupportsAccount, sameEngineAs, selectHtml, serializeRouteSpec, subagentEngineKey } from './route_editor_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -144,10 +145,11 @@ export function awayAccountHtml(row, computers, ordinal, field) {
     const engine = awayEngine(row, computers), where = computerLabel(engine, computers);
     const pin = String(row.route?.credential_profile_id || '');
     const rides = Boolean(accountOn(row, engine));
-    const note = !pin ? '' : rides ? `${pin} is the account ${where} was given with this agent before; a session there asks it until Agents are saved again, then its automatic account.`
-        : `${pin} stays chosen for ${THIS_COMPUTER}; on ${where} a session takes its automatic account.`;
+    const say = (template) => fmt(template, { account: pin, engine: where });  // names are values: never asked of the translator
+    const note = !pin ? '' : rides ? say('{account} is the account {engine} was given with this agent before; a session there asks it until Agents are saved again, then its automatic account.')
+        : say(`{account} stays chosen for ${THIS_COMPUTER}; on {engine} a session takes its automatic account.`);
     return field('Account', selectHtml(`data-subagent-account-away aria-label="Account for Subagent ${ordinal}" disabled`,
-        [{ label: '', options: [{ value: '', label: rides ? `${pin} on ${where}` : `automatic on ${where}` }] }], ''))
+        [{ label: '', options: [{ value: '', label: say(rides ? '{account} on {engine}' : 'automatic on {engine}') }] }], ''))
         + (note ? `<span class="ui-field-help" data-subagent-account-note>${escapeHtml(note)}</span>` : '');
 }
 
@@ -173,13 +175,14 @@ export function awayModels(row, computers, remoteEngines, { session = false, sou
     const items = descriptor ? remoteCatalogItems([entry], { source })
         .map((item) => ({ ...item, value: `claudexor::${source}=${item.id}` })) : [];
     const named = 'the named model is sent there as written';
-    const note = !remoteEngines ? `What ${where} serves is not read yet; ${named}.`
-        : !entry ? `${where} lists nothing: it is not trusted, switched off or no longer saved.`
-        : entry.state !== 'connected' ? `${where} could not be read (${entry.state}); ${named}.`
-        : session ? ((entry.harnesses || []).includes(harness) ? `${where} runs ${label} and lists no models for its sessions; ${named}.`
-            : `${where} does not list ${label} among its programs.`)
-        : !sources ? `${where}'s model sources have not been checked; ${named}.`
-        : !descriptor ? `${where} does not serve ${label}.` : items.length ? '' : `${where} lists no ${label} models; ${named}.`;
+    const template = !remoteEngines ? `What {engine} serves is not read yet; ${named}.`
+        : !entry ? '{engine} lists nothing: it is not trusted, switched off or no longer saved.'
+        : entry.state !== 'connected' ? `{engine} could not be read ({state}); ${named}.`
+        : session ? ((entry.harnesses || []).includes(harness) ? `{engine} runs {program} and lists no models for its sessions; ${named}.`
+            : '{engine} does not list {program} among its programs.')
+        : !sources ? `{engine}'s model sources have not been checked; ${named}.`
+        : !descriptor ? '{engine} does not serve {program}.' : items.length ? '' : `{engine} lists no {program} models; ${named}.`;
+    const note = template && fmt(template, { engine: where, program: label, state: entry?.state });
     return { items, sources, descriptor, noteHtml: `<span class="ui-field-help" data-subagent-model-note${note ? '' : ' hidden'}>${escapeHtml(note)}</span>` };
 }
 

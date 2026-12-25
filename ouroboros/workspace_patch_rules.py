@@ -1,9 +1,8 @@
 """Eligibility rules for workspace patches (SSOT).
 
 These are the static rules for workspace patches: env/cache directories, junk
-artifacts, incidental lockfiles and credential-shaped names. The capture supplies
-bounded pnpm ownership evidence. ``headless`` re-exports these rules and the I/O
-checks from ``workspace_patch_capture``. Result-commit snapshots do not filter
+artifacts, incidental lockfiles and the names of environment files. The capture
+supplies bounded pnpm ownership evidence. Result-commit snapshots do not filter
 incidental lockfiles. This module also owns the exact wording of the exclusion
 reasons, the projection every answer names them with, and the comparison that lets a
 manifest an earlier version saved match a fresh capture of the same copy.

@@ -14,7 +14,7 @@ import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/w
 import { installDom, modelChromeOverlay, nextFrame, restoreDom } from './chat_dom_fixture.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
-import { applyPayload, currentPayload, setMissTransport, SCOPE_SEPARATOR } from '../modules/i18n.js';
+import { applyPayload, currentPayload, pendingMisses, setMissTransport, SCOPE_SEPARATOR, tx } from '../modules/i18n.js';
 import { createTaskEpisodes, namedFacts } from '../modules/task_episodes.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
@@ -2757,8 +2757,10 @@ test('a queued row\'s details say behind which work it stands only while it is l
 
 test('an open room menu withdraws actions whose target changed under the same label while keeping unchanged commands actionable', async () => {
     const posts = [];
+    let failing = null;  // a task read that fails, by its answer or by none
     const { prior, mount } = installDom(async (url, init) => {
         if ((init?.method || 'GET') === 'POST') posts.push([String(url), init?.body ? JSON.parse(init.body) : null]);
+        else if (failing) return failing();
         return { ok: true, json: async () => ({ ok: true, status: 'completed', state: 'paused' }) };
     });
     const priorObserver = globalThis.IntersectionObserver;
@@ -2852,6 +2854,24 @@ test('an open room menu withdraws actions whose target changed under the same la
         await settle();
         assert.deepEqual(posts.map(([url]) => url), ['/api/tasks/p-2/pause'],
             'reopened menu dispatches Pause to the fresh proven target p-2');
+
+        // A read that fails says so. On another interface language the server's reason is never asked for; the page's own is.
+        const speak = (payload) => { const page = globalThis.document; globalThis.document = undefined; try { applyPayload(payload); } finally { globalThis.document = page; } };
+        const warn = console.warn; console.warn = () => {};
+        setMissTransport(() => Promise.resolve(null));
+        speak({ language: 'ru', english: false, revision: 1, entries: {} });
+        try {
+            const said = [];
+            for (const answer of [() => ({ ok: false, status: 500, json: async () => ({ error: 'Quill 7 keeps this record' }) }),
+                () => { throw new TypeError('Load failed'); }]) {
+                failing = answer;
+                press(more());
+                await settle();
+                said.push(document.body.querySelectorAll('.toast-words').map((node) => node.textContent).find((words) => words.startsWith('Task state') && !said.includes(words)));
+            }
+            assert.deepEqual(said.map((words) => tx(words)), ['Task state did not refresh. Quill 7 keeps this record.', "Task state did not refresh. Couldn't reach Ouroboros."]);
+            assert.deepEqual(pendingMisses().filter((key) => /quill|^Task state|reach/i.test(key)), ['Task state did not refresh. {reason}', "Couldn't reach Ouroboros."]);
+        } finally { console.warn = warn; speak({ language: '', english: true, entries: {} }); }
     } finally {
         shade?.destroy();
         for (const toast of document.body.querySelectorAll('.toast')) toast.dispose?.();

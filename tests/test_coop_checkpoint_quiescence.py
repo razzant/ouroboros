@@ -11,6 +11,7 @@ the supervisor event-drain thread with an in-flight latch per root.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 from types import SimpleNamespace
@@ -525,3 +526,49 @@ def test_checkpoint_keeps_a_key_named_deck_and_unstages_key_material_by_content(
     ).stdout.split()
     assert "deck.key" in committed and "paid-work.txt" in committed
     assert "notes.txt" not in committed
+
+
+def test_checkpoint_leaves_out_a_key_whose_name_git_quotes(tmp_path, monkeypatch):
+    """Git prints a name that is not plain ASCII in quotes and escapes. Read as printed, a key was committed and reported
+    as left out, or its content was looked for under a name that no file has."""
+    from ouroboros import coop_checkpoint
+
+    data, tree = _dirty_coop_tree(tmp_path, monkeypatch)
+    pem = ("ключ сервера.txt", "key[1].txt") + (() if os.name == "nt" else ("cr\r.txt",))
+    keys = ("ключ.env", "тест/.env") + pem + (() if os.name == "nt" else ("crlf\r\n.env",))
+    ordinary = {"paid-work.txt", "key1.txt", "письмо.txt", "HEAD"}  # beside a file called HEAD Git takes no such word
+    for name in (*keys, *sorted(ordinary)):
+        (tree / name).parent.mkdir(exist_ok=True)
+        (tree / name).write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n" if name in pem else "ordinary\n", encoding="utf-8")
+
+    def committed():
+        listed = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], cwd=str(tree), capture_output=True)
+        return set(listed.stdout.decode("utf-8").split("\0"))
+
+    # A list cut short, or a key that could not be taken out, stops the commit: history keeps what it once took.
+    run = coop_checkpoint._run_git
+    for broken_step, answer in (("diff", "ключ.env\0"), ("reset", "")):
+        with monkeypatch.context() as broken:
+            broken.setattr(coop_checkpoint, "_run_git", lambda cmd, root, **kwargs: (
+                subprocess.CompletedProcess(cmd, 128, answer, "index.lock: File exists") if broken_step in cmd
+                else run(cmd, root, **kwargs)))
+            [refused] = coop_checkpoint.checkpoint_commit_coop_roots(data, "root1")
+        assert not refused["committed"] and "index.lock" in refused["error"] and not refused["skipped_sensitive"], refused
+        assert "paid-work.txt" not in committed()
+
+    [receipt] = coop_checkpoint.checkpoint_commit_coop_roots(data, "root1")
+    assert receipt["committed"] and {row["path"] for row in receipt["skipped_sensitive"]} == set(keys), receipt
+    assert committed().isdisjoint(keys) and ordinary <= committed()
+    [again] = coop_checkpoint.checkpoint_commit_coop_roots(data, "root1")  # the keys alone are left: nothing went wrong
+    assert not again["committed"] and "error" not in again and len(again["skipped_sensitive"]) == len(keys), again
+
+
+def test_checkpoint_before_a_first_commit_leaves_a_key_out(tmp_path, monkeypatch):
+    from ouroboros.coop_checkpoint import checkpoint_commit_coop_roots
+
+    data, tree = _dirty_coop_tree(tmp_path, monkeypatch)
+    subprocess.run(["git", "checkout", "-q", "--orphan", "fresh"], cwd=str(tree), check=True)
+    (tree / ".env").write_text("TOKEN=1\n", encoding="utf-8")
+    [receipt] = checkpoint_commit_coop_roots(data, "root1")
+    assert receipt["committed"] and [row["path"] for row in receipt["skipped_sensitive"]] == [".env"], receipt
+    assert _porcelain(tree).split() == ["??", ".env"]

@@ -464,6 +464,7 @@ def _run_one_command(
                 + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n"
                 + f"{_format_process_output(res.stdout or '', res.stderr or '')}"
                 + artifact_note
+                + scratch_note
                 + executor_note
             )
             result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, artifact_registered=artifact_registered, meta=process_meta), cmd)

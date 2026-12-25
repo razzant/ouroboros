@@ -220,12 +220,27 @@ def host_address(host: str):
     return getattr(address, "ipv4_mapped", None) or address
 
 
-def private_host(base_url: str) -> bool:
-    """Loopback, private-network, single-label (``ollama``, a compose/LAN name) or private-suffix hosts: the servers the
-    root readers are meant for. A public gateway is never asked for another product's paths. A numeric host is judged
-    by its address in whatever spelling it was written (``host_address``), before any rule about names."""
+def tailnet_host(base_url: str) -> bool:
+    """A Tailscale or Headscale node: an address in RFC 6598's 100.64.0.0/10 or a MagicDNS name under ``ts.net``."""
+    import ipaddress
     from urllib.parse import urlsplit
 
+    try:
+        host = (urlsplit(str(base_url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    address = host_address(host)
+    return host.endswith(".ts.net") if address is None else address in ipaddress.ip_network("100.64.0.0/10")
+
+
+def private_host(base_url: str) -> bool:
+    """Loopback, private-network, tailnet, single-label (``ollama``, a compose/LAN name) or private-suffix hosts: the
+    servers the root readers are meant for. A public gateway is never asked for another product's paths. A numeric host
+    is judged by its address in whatever spelling it was written (``host_address``), before any rule about names."""
+    from urllib.parse import urlsplit
+
+    if tailnet_host(base_url):
+        return True
     try:
         host = (urlsplit(str(base_url or "").strip()).hostname or "").lower().rstrip(".")
     except ValueError:
