@@ -10,7 +10,7 @@ My launcher can recover a broken start only while it can be loaded itself (§2),
 
 The shared engine, Claudexor, runs apart from all of these. A restart of my server ends other programs' runs only when my new code asks for a newer build of the engine, and `kill_worker_tree`, the cleanup of a server or a worker, spares it and what runs under it (§6.9, §9).
 
-**A message** of my human goes from the page over the WebSocket to the gateway. The supervisor saves it in the chat (`state/dialog.sqlite`) and gives the turn to a worker. There I think, call models and tools, and start tasks, which the supervisor queues for other workers. The server saves my answer and sends it to every open page (§5, §6.1).
+**A message** of my human goes from the page over the WebSocket to the gateway. The supervisor saves it in the chat (`state/dialog.sqlite`) and gives the turn to a worker. There I think, call models and tools, and start tasks, which the supervisor queues for other workers. The server saves my answer and sends it to every open page (§5, §5.1, §6.1).
 
 **Before each attempt to start a server again** the launcher first looks whether a Panic, my human's emergency stop, has been pressed, and ends itself if so; then it makes sure that the previous server has ended. The very first start differs: it ends a previous server first, and then a start by my human lifts a standing Panic and goes on, an automatic one does not (§2, §9).
 
@@ -176,7 +176,7 @@ The launcher uses this folder unless a setting names another one (§7). So does 
 │   ├── task_trees/<root>/blackboard.jsonl ← notes a tree of tasks shares; once the root has ended, maintenance removes old ones unless a Keep or a recovery holds them
 │   ├── state/
 │   │   ├── state.json ← server state, and a copy of the costs that decides nothing
-│   │   ├── queue_snapshot.json ← waiting and running tasks, and why the pool is off (`worker_pool_disabled_reason`, §5)
+│   │   ├── queue_snapshot.json ← waiting and running tasks, and why the pool is off (`worker_pool_disabled_reason`, §5.1)
 │   │   ├── peer_links.json ← links to other installations; secret and receipts of each in peer_links/<id>/, sockets in peer/ (long paths: `/tmp/ouroboros-peer-<uid>/`), on Windows endpoint files there
 │   │   ├── current.sqlite ← what is true now of tasks, rooms and what is owed; a copy `.exported-<UTC>` is no longer used
 │   │   ├── dialog.sqlite ← chat and progress lines of all rooms

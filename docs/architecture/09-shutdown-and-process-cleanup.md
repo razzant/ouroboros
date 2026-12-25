@@ -160,7 +160,7 @@ An **owed answer** is a finished answer whose delivery is not confirmed. `finish
 2. It tries once more for what was not saved, for one short wait at most.
 3. It saves the remaining chat rows and the summaries of finished helpers, and looks at the clock before each one.
 
-An answer that could not be saved is reported as unconfirmed. The delivery duty can still rebuild a helper's summary from the stored result and from what the outbox of answers says became of the answer (§5, [PERSISTENCE](../PERSISTENCE.md)). The note of which of my human's messages an answer covers belongs only to that same answer and never creates an answer. Live frames of the old generation are not sent again, and its lifecycle lines are logged separately.
+An answer that could not be saved is reported as unconfirmed. The delivery duty can still rebuild a helper's summary from the stored result and from what the outbox of answers says became of the answer (§5.1, [PERSISTENCE](../PERSISTENCE.md)). The note of which of my human's messages an answer covers belongs only to that same answer and never creates an answer. Live frames of the old generation are not sent again, and its lifecycle lines are logged separately.
 
 A database commit under way can outlast the time for closing; whoever still uses a store then blocks its handover to another version, and the exit reports it. A fault skips the saving of these messages but still saves the work; a Panic waits for neither.
 
