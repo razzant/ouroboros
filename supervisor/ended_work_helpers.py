@@ -437,21 +437,30 @@ def _may_have_run(task: Dict[str, Any]) -> bool:
         task.get(key) for key in ("started_at", "execution_owner", "admitted_dispatch_attempt"))
 
 
-_SESSION_END_POLLS = (0.0, 1.0, 2.0, 4.0)  # the engine gives a stopped session a second to end, then kills its process
+_SESSION_END_POLLS = (1.0, 2.0, 4.0)  # the engine gives a stopped session a second to end, then kills its process
+
+
+def sessions_ending(answer: Dict[str, Any]) -> bool:
+    """Whether the engine took a Stop's order to end a session that has not ended yet (``terminal_reconcile_task``).
+    Only that is worth a wait: a session that ended, was refused or cannot be reached is not."""
+    from ouroboros.delegate_custody import CANCEL_REQUESTED
+
+    return any(row.get("outcome") == CANCEL_REQUESTED for row in answer.get("outcomes") or ())
 
 
 def _session_still_writes(root: pathlib.Path, task: Dict[str, Any], task_id: str, *, told: bool) -> bool:
-    """Whether a session of this task may still write in its folder: a capture would read half of an edit. One the Stop
-    just told to end (``told``) gets a few seconds while its engine says that it is ending: its last edits are the work."""
+    """Whether a session of this task may still write in its folder: a capture would read half of an edit. One that is
+    ending (``told``, ``sessions_ending``) gets a few seconds while its engine says so: its last edits are the work."""
     from ouroboros.delegate_directory import live_direct_writers
     from ouroboros.delegate_terminal import terminal_reconcile_task
     from ouroboros.headless import _workspace_root_from_task
 
     folder = _workspace_root_from_task(task) if _may_have_run(task) else None
     for pause in _SESSION_END_POLLS if folder is not None and told else ():
+        if not live_direct_writers(root, task_id, folder):
+            return False
         time.sleep(pause)
-        if (not live_direct_writers(root, task_id, folder) or not any(
-                row.get("action") == "left_live" for row in terminal_reconcile_task(root, task_id, audit=False)["outcomes"])):
+        if not any(row.get("action") == "left_live" for row in terminal_reconcile_task(root, task_id, audit=False)["outcomes"]):
             break
     return folder is not None and bool(live_direct_writers(root, task_id, folder))
 
@@ -485,13 +494,14 @@ def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str, *, running: b
 
 
 def save_before_stop(q: Any, task: Dict[str, Any], task_id: str, *, running: bool = False,
-                     told: bool = True) -> tuple[str, str, str, str]:
+                     told: bool = False) -> tuple[str, str, str, str]:
     """What a stopped task left, saved before its cancelled write wherever the Stop finds it: ``(note, text, path,
     captured)``. Its last text (a helper's parent reads it only on that row), then its folder's changes
     (``_capture_workspace``). The Stop lands whatever the look came to: a failed one leaves the capture's own recorded
     error, or ``attempted`` (files ``failed``, never ``missing``) without one. A row whose capture is ready ran nothing
     since (``headless.reopen_capture_at_entry``) and owes no second look; a body stopped at work always does (``running``).
-    Its caller has told the task's own sessions to end first (``told``); no folder is read while one still writes there."""
+    A Stop has told the task's own sessions to end first (``told``: one is ending); no folder is read while one of them
+    still writes there."""
     from ouroboros.task_results import load_task_result
     from supervisor.cancel_publication import _salvage_cancelled_output
 
@@ -513,7 +523,7 @@ def cancelled_after_look(q: Any, task: Dict[str, Any], task_id: str, *, result: 
     from ouroboros.task_results import load_task_result
     from supervisor.cancel_publication import _cancel_result_fields
 
-    note, _text, _path, captured = save_before_stop(q, task, task_id, told=False)  # a start waits for no engine
+    note, _text, _path, captured = save_before_stop(q, task, task_id)  # a start asks no engine and waits for none
     return _cancel_result_fields(task, existing=load_task_result(q.DRIVE_ROOT, task_id) or {}, result=result + note,
                                  artifact_capture=captured)
 
@@ -576,9 +586,9 @@ def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Di
         if verdict := _ended_by_itself(q, pathlib.Path(q.DRIVE_ROOT), task, task_id, cost_fields, settle):
             return verdict
         # Its sessions end first, as a running task's do: one may be writing in this very folder.
-        terminal_reconcile_task(pathlib.Path(q.DRIVE_ROOT), task_id, trigger="cancel_publication",
-                                deliberate_terminal=STATUS_CANCELLED, audit=False)
-        note, _text, _path, captured = save_before_stop(q, task, task_id)
+        answer = terminal_reconcile_task(pathlib.Path(q.DRIVE_ROOT), task_id, trigger="cancel_publication",
+                                         deliberate_terminal=STATUS_CANCELLED, audit=False)
+        note, _text, _path, captured = save_before_stop(q, task, task_id, told=sessions_ending(answer))
         error = "claim lost before terminal write"  # that look takes time
         if not (intent or {}).get("request_id") or claim_still_owned(pathlib.Path(q.DRIVE_ROOT), task_id, intent):
             return {"note": note, "captured": captured, "ran": True}

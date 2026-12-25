@@ -221,3 +221,29 @@ def test_a_second_pass_waits_for_a_helper_that_is_still_being_saved(env, tmp_pat
     told = load_task_result(env.root, "lead")["cancel_receipt"]["children"]
     assert [(child["task_id"], child["outcome"]) for child in told] == [(TASK, "cancelled")]
     assert "saved by the task" in _patch(env) and not ci.active_intents(env.root)
+
+
+def test_a_helper_another_pass_is_saving_is_a_named_wait(env, monkeypatch):
+    """A Stop of two sleeping helpers takes longer than the watchdog waits, and its pass takes the second one. The press
+    that was refused there wrote "the stop did nothing" in Logs, while both were being stopped."""
+    from supervisor.cancel_publication import CascadeObservation
+
+    lead = {"id": "lead", "type": "task", "chat_id": 7, "root_task_id": "lead", "admitted_dispatch": "none", "_attempt": 1}
+    helper = {**lead, "id": TASK, "parent_task_id": "lead", "delegation_role": "subagent", "depth": 1}
+    for row in (lead, helper):
+        write_task_result(env.root, row["id"], "scheduled", **{key: row[key] for key in row if key not in ("id", "_attempt")})
+    env.workers.PENDING[:] = [lead, helper]
+    ci.request_cancel(env.root, "lead", scope=ci.SCOPE_CASCADE, source="http_cascade", requested_by="owner")
+    ci.request_cancel(env.root, TASK, source="cascade_descendant", requested_by="lead")
+    assert not ci.claim_intent(env.root, TASK, owner="the watchdog's pass").get("claim_refused")
+    custody = env.q.cancel_task_custody
+
+    def refused(task_id, **kwargs):
+        if task_id != TASK:
+            return custody(task_id, **kwargs)
+        env.workers.PENDING[:] = [row for row in env.workers.PENDING if row["id"] != TASK]  # taken out to be saved
+        return env.q.CANCEL_FAILED
+
+    monkeypatch.setattr(env.q, "cancel_task_custody", refused)
+    press = CascadeObservation()
+    assert env.q.drive_cancel_intent_scope("lead", observation=press) == env.q.CANCEL_FAILED and press.episode

@@ -696,7 +696,7 @@ def test_a_stopped_parked_helpers_session_ends_before_its_folder_is_saved(world,
 
     def sleep(seconds):  # the engine accepted the cancel; the process ends a moment later, with its last edit made
         slept.append(seconds)
-        if ends and seconds:
+        if ends:
             (path / "last.txt").write_text("the session's last edit\n", encoding="utf-8")
             engine.state = "cancelled"
 
@@ -719,7 +719,7 @@ def test_a_stopped_parked_helpers_session_ends_before_its_folder_is_saved(world,
     patch = "".join(file.read_text(encoding="utf-8") for file in task_artifacts_dir(data, "acting").rglob("*.patch"))
     assert stored["status"] == "cancelled" and engine.cancels and not stored.get("native_capture_pending"), stored
     if ends:
-        assert slept == [0.0, 1.0] and stored["artifact_status"] == "ready_with_changes", stored
+        assert slept == [1.0] and stored["artifact_status"] == "ready_with_changes", stored
         assert "the session's last edit" in patch
     else:
         assert sum(slept) <= 10 and stored["artifact_status"] == "missing" and not patch, stored

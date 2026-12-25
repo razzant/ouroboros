@@ -1377,9 +1377,9 @@ def _finalize_cancel_intent_on_miss(
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                      outcome=SETTLED_ALREADY, detail=settled)
             return CANCEL_ALREADY_SETTLED
-        from supervisor.ended_work_helpers import save_before_stop
+        from supervisor.ended_work_helpers import save_before_stop, sessions_ending
 
-        note, text, path, captured = save_before_stop(q, existing, task_id)
+        note, text, path, captured = save_before_stop(q, existing, task_id, told=sessions_ending(audit))
         if captured != "never_started":  # that look wrote what it found on the row the cancelled write keeps it from
             existing = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or existing
         cost_fields = _reconstructed_cost_fields(q, task_id, existing)

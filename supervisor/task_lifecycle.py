@@ -248,7 +248,7 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
     if not task_id:
         return False
     from ouroboros.cancel_intents import (
-        INTENT_REQUESTED, SCOPE_CASCADE, SETTLED_NOT_FOUND, active_intent, active_intents, settle_intent)
+        INTENT_CLAIMED, INTENT_REQUESTED, SCOPE_CASCADE, SETTLED_NOT_FOUND, active_intent, active_intents, settle_intent)
     from supervisor.terminal_cascade import _cascade_descendant_rows
 
     # An unreadable projection is not an empty tree. Only the ingress can widen
@@ -344,10 +344,11 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
                                            **({"witnessed_carrier": observation.witnessed_carrier}
                                               if observation.carriers else {}))
         # Leaving the live maps does not resolve a refusal; a concurrent teardown
-        # must prove both ready terminal files and released custody.
+        # must prove both ready terminal files and released custody. One another pass holds right now is no refusal.
+        held = {tid for tid, stop in active_intents(q.DRIVE_ROOT).items() if stop.get("state") == INTENT_CLAIMED}
         failed = {
             tid for tid, state in all_outcomes.items()
-            if state == q.CANCEL_FAILED and not failed_cancel_is_resolved(q, tid)
+            if state == q.CANCEL_FAILED and tid not in held and not failed_cancel_is_resolved(q, tid)
         }
         if failed or waiting:
             report_unsettled_cascade(q, task_id, cascade_claim, sorted(failed), waiting,
@@ -372,7 +373,7 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
                         return False
                     outcome = SETTLED_NOT_FOUND
             stopping = set(active_intents(q.DRIVE_ROOT, strict=True)) - {task_id}
-            if stopping and stopping.intersection(_cascade_descendant_rows(pathlib.Path(q.DRIVE_ROOT), task_id)):
+            if task_id in held or stopping and stopping.intersection(_cascade_descendant_rows(pathlib.Path(q.DRIVE_ROOT), task_id)):
                 # Another pass is still stopping one of them, its work perhaps being saved: the one summary tells its end.
                 report_unsettled_cascade(q, task_id, cascade_claim, [], "helpers_still_stopping", observation=observation)
                 return False
@@ -1273,9 +1274,10 @@ def _finish_captured_running(
     # A4: so is the REAL workspace tree, never a blanket "missing" stamp (owner batch-1 9=A). A task killed before its
     # durable row existed has nothing to capture onto and says so: a capture there once wrote a fabricated ``completed``,
     # which was then delivered (F5).
-    from supervisor.ended_work_helpers import save_before_stop
+    from supervisor.ended_work_helpers import save_before_stop, sessions_ending
 
-    salvage_note, salvage_text, salvage_path, captured = save_before_stop(q, task, task_id, running=True)
+    salvage_note, salvage_text, salvage_path, captured = save_before_stop(
+        q, task, task_id, running=True, told=sessions_ending(custody_audit))
     # GR3-2 minimal write-fence: the kill/join window above is where a stale
     # takeover could have re-claimed the intent. Re-verify OUR claim (pid +
     # generation) immediately before the durable terminal write; a lost claim
