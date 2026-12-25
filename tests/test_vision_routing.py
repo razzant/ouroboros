@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import pytest
+
 
 def _image_message():
     return [{
         "role": "user",
         "content": [
             {"type": "text", "text": "look"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aaa"}, "_caption": "old caption"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aaa"}, "_caption": "[image: old.png]"},
         ],
     }]
+
+
+def _described(monkeypatch, words="a red bicycle"):
+    """A vision model that answers every picture with ``words``."""
+    from ouroboros import vision_routing
+
+    monkeypatch.setattr(vision_routing, "_caption_for_block", lambda *_a, **_k: (words, ""))
 
 
 def test_vision_config_slot_and_legacy_migration(monkeypatch):
@@ -42,13 +51,14 @@ def test_auto_mode_treats_local_route_as_blind(monkeypatch):
     from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
 
     monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "auto")
+    _described(monkeypatch)
     messages = _image_message()
     out = prepare_messages_for_send(
         messages,
         routing=VisionRoutingContext("google/gemini-3.5-flash", object(), {}, use_local=True),
     )
     assert out is not messages
-    assert out[0]["content"][1]["text"] == "[image caption: old caption]"
+    assert out[0]["content"][1]["text"] == "[image caption: a red bicycle]"
 
 
 def test_blind_route_text_only_transcript_avoids_copy(monkeypatch):
@@ -67,6 +77,7 @@ def test_caption_mode_rewrites_send_copy_without_mutating_transcript(monkeypatch
     from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
 
     monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
+    _described(monkeypatch)
     messages = _image_message()
     out = prepare_messages_for_send(
         messages,
@@ -78,7 +89,29 @@ def test_caption_mode_rewrites_send_copy_without_mutating_transcript(monkeypatch
     from ouroboros.llm_messages import project_wire_messages
 
     assert '_image_projection_fact' not in out[0]['content'][1]
-    assert project_wire_messages(out)[0]["content"][1] == {"type": "text", "text": "[image caption: old caption]"}
+    assert project_wire_messages(out)[0]["content"][1] == {"type": "text", "text": "[image caption: a red bicycle]"}
+
+
+@pytest.mark.parametrize("words", ["What plant is this?", ""])
+def test_a_photo_sent_with_a_question_is_described_and_never_by_the_question(tmp_path, monkeypatch, words):
+    """My human's words beside a photo ask about it; they are no description. A model that sees no pictures gets them
+    once, as their words, and a vision model's description of the photo, as it does for a photo without words."""
+    import base64
+
+    from ouroboros.context import build_user_content
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
+    from tests.test_attachment_staging import _PNG_BYTES
+
+    monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
+    _described(monkeypatch, "a fern in a clay pot")
+    content = build_user_content({"id": "photo", "text": words, "image_caption": words, "image_mime": "image/png",
+                                  "image_base64": base64.b64encode(_PNG_BYTES).decode("ascii"), "drive_root": str(tmp_path)})
+    [sent] = project_wire_messages(prepare_messages_for_send(
+        [{"role": "user", "content": content}], routing=VisionRoutingContext("not/vision", object(), {})))
+    texts = [part["text"] for part in sent["content"]]
+    assert texts[-1] == "[image caption: a fern in a clay pot]"
+    assert not words or [text for text in texts if words in text] == [words]
 
 
 def test_inline_mode_sends_pixels_even_when_metadata_says_no(monkeypatch):
@@ -94,14 +127,15 @@ def test_inline_mode_sends_pixels_even_when_metadata_says_no(monkeypatch):
         assert prepare_messages_for_send(
             messages, routing=VisionRoutingContext("not/vision", object(), {}),
         ) is messages
-    # The same "no" does withhold pixels in Auto (here: the block's own caption).
+    # The same "no" does withhold pixels in Auto (here: for a vision model's description).
     monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "auto")
+    _described(monkeypatch)
     monkeypatch.setattr(vision_routing, "supports_vision", lambda *_a, **_k: False)
     out = prepare_messages_for_send(_image_message(), routing=VisionRoutingContext("not/vision", object(), {}))
     from ouroboros.llm_messages import project_wire_messages
 
     assert '_image_projection_fact' not in out[0]['content'][1]
-    assert project_wire_messages(out)[0]["content"][1] == {"type": "text", "text": "[image caption: old caption]"}
+    assert project_wire_messages(out)[0]["content"][1] == {"type": "text", "text": "[image caption: a red bicycle]"}
 
 
 def test_an_unreadable_route_fact_is_unknown_not_no(monkeypatch):
@@ -140,17 +174,18 @@ def test_inline_mode_on_our_local_lane_names_the_lane(monkeypatch):
     assert out[0]["content"][1]["text"].startswith("[image omitted: our local llama.cpp transport lane")
 
 
-def test_off_mode_ignores_existing_caption(monkeypatch):
+def test_off_mode_describes_nothing(monkeypatch):
     from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
 
     monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "off")
+    _described(monkeypatch)
     out = prepare_messages_for_send(
         _image_message(),
         routing=VisionRoutingContext("google/gemini-3.5-flash", object(), {}),
     )
 
     assert out[0]["content"][1]["text"].startswith("[image omitted:")
-    assert "old caption" not in out[0]["content"][1]["text"]
+    assert "a red bicycle" not in out[0]["content"][1]["text"]
 
 
 def test_caption_call_records_observability(monkeypatch, tmp_path):
@@ -402,11 +437,11 @@ def test_legacy_round_projects_existing_captions_without_buying_one_for_main_or_
                           tool_schemas=[], deadline_ts=None, round_idx=4)
     _, prebuilt = task_pacing.prepared_wrapup_candidate(ctx, rows, allow_server_web_search=False)
     for view in (projected, prebuilt):
-        block, cached, marker = view[0]["content"][1:]
-        assert block["text"] == "[image caption: old caption]"
+        labelled, cached, marker = view[0]["content"][1:]
         assert cached["text"] == "[image caption: caption from memo]"
-        assert "no new caption" in marker["text"] and marker["_source_path"] == "fixture/fresh.png"
+        assert "no new caption" in labelled["text"] and "no new caption" in marker["text"]
+        assert marker["_source_path"] == "fixture/fresh.png"
     assert paid == [] and rows == original and usage["_vision_caption_memo"] == {key: "caption from memo"}
     normal = _prepare_main_messages(rows, **args, round_idx=5)
     assert normal[0]["content"][-1]["text"] == "[image caption: fresh caption]"
-    assert paid == ["https://fixture.invalid/fresh.png"] and rows == original
+    assert paid == ["data:image/png;base64,aaa", "https://fixture.invalid/fresh.png"] and rows == original

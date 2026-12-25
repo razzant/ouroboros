@@ -62,6 +62,21 @@ def test_protocol_facts_state_the_latch_without_marker_instructions():
     assert _final_answer_fact(protocol) == "FINAL ANSWER line latched: yes, current"
 
 
+@pytest.mark.parametrize("overtaken, later_line, reported", [
+    (True, "", ""), (True, "80", "80"), (False, "", "100"), (False, "80", "100"), (None, "", "100")])
+def test_a_program_gets_no_line_of_an_answer_that_newer_words_overtook(overtaken, later_line, reported):
+    """The answer goes out for my human to read; its number answered the question as it stood before. A line written since
+    is the result, and a trace an older version wrote says nothing about it. An empty text is no answer to compare."""
+    import hashlib
+
+    from ouroboros.outcomes import selected_final_answer
+
+    text = "The report.\nFINAL ANSWER: 100"
+    gone = {"content_sha256": hashlib.sha256(text.encode()).hexdigest(), **({} if overtaken is None else {"overtaken": overtaken})}
+    trace = {"tool_calls": [], "best_valid_final_answer": later_line, "delivery_candidate": gone}
+    assert selected_final_answer(text, trace) == reported and selected_final_answer("", trace) == later_line
+
+
 # --- 4.3 bytes_equal ---------------------------------------------------------------
 
 def _bytes_equal_ctx(tmp_path):

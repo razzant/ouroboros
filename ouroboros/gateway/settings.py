@@ -51,7 +51,7 @@ from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.platform_layer import is_container_env
 from ouroboros.provider_connections import (
     canonical_builtin_consent, connection_references, connections_meta, launch_connection_ids,
-    seed_new_api_surfaces,
+    routing_rule_error, seed_new_api_surfaces,
 )
 from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
 from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
@@ -1362,8 +1362,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(f"{bound_key} must be a positive integer or 'unlimited'.", 400)
             body[bound_key] = UNLIMITED if bound is None else bound
         body, effort_error = _effort_range_tiers(body)
-        if effort_error:
-            return unsaved_error(effort_error, 400)
+        if refused := effort_error or routing_rule_error("OUROBOROS_OR_PROVIDER", body.get("OUROBOROS_OR_PROVIDER")):
+            return unsaved_error(refused, 400)
         old_settings, document = settings_read_view(strict=True)
         if role_options:
             body = role_maps_in_force(old_settings, body, role_options)
