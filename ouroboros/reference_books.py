@@ -304,7 +304,7 @@ def overview_book(
 
 
 BODY_MAP_ATLAS = "Reference Atlas"
-BODY_MAP_READER = 'Each `Source:` path and Atlas address reads with `read_file(root="system_repo", path=...)`.'
+BODY_MAP_READER = 'Each path here reads with `read_file(root="system_repo", path=...)`, a listed name in place of `<name>`.'
 #: What stands in the reader's place for an actor whose capability ceiling cannot follow the addresses (BIBLE P1: a
 #: disclosure names a source its reader can resolve, or says that it cannot).
 BODY_MAP_NO_READER = ("This task's capability ceiling holds no reader for these addresses: they say where each "
@@ -383,7 +383,8 @@ def body_map(architecture: ReferenceBook, development: ReferenceBook | None = No
     """The resident Body Map and its parts-and-addresses form (BIBLE P1), both rendered from the book sources.
 
     The Map is the Architecture entrypoint's authored introduction, each chapter's title, physical path and
-    authored opening, the Reference Atlas and the Development chapters by title and path. It carries no line
+    authored opening, the Reference Atlas and the Development chapters by name and title under their folder
+    (``_under_folders``), since the title is all this list tells of a chapter. It carries no line
     number, count or release version, so an edit inside a chapter's body or a release leaves its bytes alone;
     the file on disk keeps its version header (``release_sync``). The second value is what stands when a
     physical window cannot hold the Map: every chapter of both books by title and every Atlas address, each
@@ -399,8 +400,8 @@ def body_map(architecture: ReferenceBook, development: ReferenceBook | None = No
     entry = architecture.entrypoint
     chapters = [chapter for book in (architecture, development) if book is not None and not book.legacy
                 for chapter in book.chapters]
-    handbook = [] if development is None or development.legacy else [
-        f"- {chapter.headings[0].title}: `{chapter.source_path}`" for chapter in development.chapters]
+    handbook = [] if development is None or development.legacy else _under_folders(
+        (chapter.source_path, chapter.headings[0].title) for chapter in development.chapters)
     atlas = _atlas_rows(entry)
     rows = ["## Body map", entry.text_at(_preamble(entry)).strip(), BODY_MAP_READER if readable else BODY_MAP_NO_READER]
     refs = [_ref(architecture, entry, _preamble(entry))]

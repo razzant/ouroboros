@@ -131,7 +131,7 @@ def test_a_subject_marker_an_explicit_no_or_absence_keeps_the_body_map_alone(tmp
     plan = _capture_plan(env, core, task, mode)
     assert not core.development_required and core.development_md == "" and not _book_blocks(plan, mode)
     assert "Full engineering discipline." not in _text(plan, mode)
-    assert core.body_map in _text(plan, mode) and "- Change: `docs/development/change.md`" in _text(plan, mode)
+    assert core.body_map in _text(plan, mode) and "\nchange: Change" in _text(plan, mode)
 
 
 def test_an_explicit_no_survives_restore_on_its_contract_in_max(tmp_path):
@@ -281,7 +281,7 @@ def test_every_mode_adds_the_whole_composed_book_as_a_block_beside_the_shared_pr
     without = _blocks(_capture_plan(env2, ordinary, task2, mode), mode)
     with_book = _blocks(plan, mode)
     # One shared cache prefix: the first block is byte-identical and keeps the Map; the book is the next stable one.
-    assert with_book[0] == without[0] and "- Change: `docs/development/change.md`" in with_book[0]["text"]
+    assert with_book[0] == without[0] and "\nchange: Change" in with_book[0]["text"]
     assert with_book[1]["text"].startswith("## DEVELOPMENT.md\n") and "cache_control" in with_book[1]
     assert _text(plan, mode).count("Full engineering discipline.") == 1
     assert plan.core_sha256 != _capture_plan(env2, ordinary, task2, mode).core_sha256
@@ -1683,7 +1683,7 @@ def test_cold_return_without_held_heads_retains_the_updated_map_behind_a_fresh_r
     original = next(row for row in accepted.low_projection.memory_facts["host_sections_addressed"]
                     if row["section_id"] == "body_map")
     old_bytes = read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode()
-    assert old_bytes == core.body_map and WHOLE in old_bytes and "- Change: `docs/development/change.md`" in old_bytes
+    assert old_bytes == core.body_map and WHOLE in old_bytes and "\nchange: Change" in old_bytes
 
     ctx = SimpleNamespace(
         task_id="t", task_attempt=1, drive_root=tmp_path, budget_drive_root=tmp_path, repo_dir=tmp_path,
@@ -1722,11 +1722,11 @@ def test_cold_return_without_held_heads_retains_the_updated_map_behind_a_fresh_r
     assert original["reader"] not in view and "Mechanism 164: its facts." not in view
     current_bytes = read_actor_source_bytes(core.section_root, core.section_task_id, current["source_ref"]).decode()
     assert current_bytes == updated_core.body_map
-    assert "- Rework: `docs/development/change.md`" in current_bytes and "Mechanism 164: its facts." in current_bytes
+    assert "\nchange: Rework" in current_bytes and "Mechanism 164: its facts." in current_bytes
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.task_id = "t"
     read_out = registry.execute("read_file", {"root": "artifact_store", "path": current["source_ref"]["path"]})
-    assert "- Rework: `docs/development/change.md`" in read_out and "Mechanism 164: its facts." in read_out
+    assert "\nchange: Rework" in read_out and "Mechanism 164: its facts." in read_out
     assert read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode() == old_bytes
 
 
