@@ -1007,16 +1007,25 @@ def two_near(model_start, monkeypatch):
     return model_start[0]
 
 
-@pytest.mark.parametrize("asked", ["", "vendor/helper-c", "helper", "Main", "nowhere/none"])
-def test_the_models_of_main_and_light_are_never_told_as_the_whole_list(two_near, asked):
+@pytest.mark.parametrize(("asked", "said"), [
+    ("", "These are not all it can run on"), ("Main", "Main and Light are roles"),
+    ("vendor/helper-c", "Route found in configured subagent row"), ("helper", "- vendor/helper-c [configured subagent row]"),
+    ("nowhere/none", "which says nothing against it")])
+def test_the_models_of_main_and_light_are_never_told_as_the_whole_list(two_near, asked, said):
     """A mind once read the two names as a ban and told its human that it could not change the model at all."""
     from ouroboros.tools.control_runtime import _switch_model
 
     told = _switch_model(two_near, model=asked)
-    assert "vendor/main-a, vendor/light-b" in told and "Available" not in told and "Unknown" not in told
-    for road in ("owner_words", "'room' for its room", "primary='set'", "That call checks whether this work may"):
+    assert said in told and "vendor/main-a, vendor/light-b" in told and "Available" not in told and "Unknown" not in told
+    for road in ("owner_words", "'room' for its room", "primary='set'", "Every call checks whether this work may"):
         assert road in told
     assert told.startswith("⚠️ Nothing was switched") is bool(asked) and two_near.active_model_override is None
-    assert {"vendor/helper-c": "Route found in configured subagent row", "helper": "- vendor/helper-c [configured subagent row]",
-            "Main": "Main and Light are roles", "nowhere/none": "says nothing against it; Settings → Accounts and keys",
-            "": "primary='return'/'wait'"}[asked] in told
+
+
+def test_a_missing_connection_is_named_only_where_none_serves(two_near, monkeypatch):
+    from ouroboros.tools.control_runtime import _switch_model
+
+    monkeypatch.setattr("ouroboros.provider_connections.configured_connections", lambda: [("openrouter", "")])
+    assert "Accounts and keys" not in _switch_model(two_near, model="vendor/helper-c")
+    assert "No openai connection serves here now: Settings → Accounts and keys adds one." in _switch_model(
+        two_near, model="openai::gpt-x")

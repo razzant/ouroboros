@@ -1622,6 +1622,6 @@ def test_switch_model_refuses_an_unknown_effort_instead_of_coercing(monkeypatch,
     # Whitespace-only effort is neither refused nor applied: it stays an empty
     # request and falls through to the listing, leaving no override behind.
     blank = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
-    assert _switch_model(blank, effort="   ").startswith("The models of Main and Light need nobody's word: ")
+    assert _switch_model(blank, effort="   ").startswith("A call without anyone's word moves this work between")
     assert blank.active_effort_override is None
     assert blank.active_model_override is None

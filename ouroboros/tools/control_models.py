@@ -178,7 +178,7 @@ def own_choice_refusal(ctx) -> str:
 
     if not cyber_pro(ctx):
         return ("primary='set' is my own choice of this work's model, and only Cyber Pro allows it. Here cite your human's "
-                "words, press or its row address in owner_words, or pass an available model without primary.")
+                "words, press or its row address in owner_words, or pass Main's or Light's model without primary.")
     picked = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}  # their picks on this work's wait cards:
     theirs = (work_choice(lead_snapshot((getattr(ctx, "task_metadata", None) or {}).get("lead")))
               or (getattr(ctx, "primary_route", None) or {}).get("role") in picked  # one for the primary, or one acting now
@@ -187,26 +187,30 @@ def own_choice_refusal(ctx) -> str:
 
 
 def beyond_main_and_light(asked: str = "") -> str:
-    """``switch_model``'s answer to a call that names no model, or one (``asked``) that is neither Main's nor Light's:
-    those two are what a bare name reaches, never the whole list. It names the roads to every other model and grants
-    none: whether this very work may take one is answered by the call that takes it."""
+    """``switch_model``'s answer to a call that names no model, or one (``asked``) that a bare call does not take: Main's
+    and Light's names are what such a call reaches, never the whole list. It names the roads to every other model and
+    grants none: whether this very work may take one is answered by the call that takes it."""
+    from ouroboros.provider_connections import configured_connections
+    from ouroboros.provider_models import parse_model_route
     from ouroboros.route_choice import following_route
 
     near = ", ".join(dict.fromkeys(local_lane_label(*following_route(role)) for role in ("main", "light")))
-    roads = ("Any other model needs your human's choice, cited in owner_words (the address of their row, their exact words or the "
-             "label they pressed): scope='work' for this work, 'room' for its room, 'new' or 'main'. In Cyber Pro primary='set' "
-             "takes one for this work by your own decision. That call checks whether this work may.")
+    roads = ("Any other model is your human's choice, cited in owner_words: scope='work' for this work, 'room' for its room, "
+             "'new' or 'main'; in Cyber Pro it can be your own, with primary='set'. Every call checks whether this work may.")
     if not asked:
-        return (f"The models of Main and Light need nobody's word: {near}. Pass model and/or effort, or primary='return'/'wait' "
-                f"for this turn's primary route. {roads} Part of a name lists the known routes that match it.")
+        return (f"A call without anyone's word moves this work between the models of Main and Light: {near}. Pass model and/or "
+                "effort to switch, or primary='return'/'wait' to go back to this turn's primary route. These are not all it can "
+                f"run on. {roads} Part of a name lists the known routes that match it.")
     try:
-        found = resolve_model(asked)[1]
+        choice, found = resolve_model(asked)
+        route = parse_model_route(choice["model"], use_local=choice["use_local"])
+        if found == UNLISTED:
+            found = "No list of this host names that id, which says nothing against it."
+        if route.kind not in ("local", "claudexor") and (route.kind, route.connection) not in configured_connections():
+            found += f" No {route.kind} connection serves here now: Settings → Accounts and keys adds one."
     except ValueError as exc:  # a role's name, or words that known routes match
         found = str(exc)
-    if found == UNLISTED:
-        found = ("Neither the settings nor the cached catalogue of this host list that id, which says nothing against it; "
-                 "Settings → Accounts and keys connects its provider.")
-    return f"⚠️ Nothing was switched: {asked} is not the model of Main or Light ({near}). {found} {roads}"
+    return f"⚠️ Nothing was switched: a call without anyone's word takes only {near}. {roads} {found}"
 
 
 def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:
