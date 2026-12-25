@@ -833,7 +833,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     }
 
     /**
-     * A host-stamped Project lifecycle row (ARCHITECTURE §3 Main rows), live and replayed alike. A start or transfer
+     * A host-stamped Project lifecycle row (ARCHITECTURE §3.1 Main rows), live and replayed alike. A start or transfer
      * row in Main only says where the work went: Main shows that work's own card (its portal), never a second entry
      * beside it; a room has no such row. A completion row is the author's folded final and also settles the portal.
      */

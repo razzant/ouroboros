@@ -994,7 +994,7 @@ def review_status_host_section(state: Any, repo_dir: pathlib.Path, drive_root: p
     if not (state.latest_attempt() or state.earlier_open_obligations(repo_key) or stale[0]):
         return ""
     operative = continuity_status_lines(state, repo_dir, stale)
-    full = [format_status_section(state, repo_dir), *_continuity_marker_lines(marker_state, stale),
+    full = ['## Review Continuity', format_status_section(state, repo_dir), *_continuity_marker_lines(marker_state, stale),
             *earlier_obligation_lines(state, repo_key, 120)]
     return HostSection('review_continuity', '\n'.join(full),
                        '\n'.join([*operative, 'Historical review ledger: review_status().']))

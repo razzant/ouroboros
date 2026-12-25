@@ -230,7 +230,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_HELPER_INPUT_RESERVE_BYTES | unset | Env-only: local helper input copy floor, bytes (0 off; DELEGATED_ADMISSION §3b) |
 | OUROBOROS_BG_WAKEUP_MIN | 900 | Min `set_next_wakeup` step (s), re-read per alarm |
 | OUROBOROS_BG_WAKEUP_MAX | "" | The owner's longest wait (s; blank: none, the mind chooses; a named time beyond it kept). A wake that did not happen is retried within `runtime_limits.WAKE_RETRY_MAX_SEC`; `WAKE_DEFAULT_SEC` warms prefix cache |
-| OUROBOROS_CONSCIOUSNESS_AUTONOMY | act | `observe`/`act`/`full`: `act` excludes own code/prompts, evolution, restart and settings; `full` adds evolution (`consciousness_authority.py`) |
+| OUROBOROS_CONSCIOUSNESS_AUTONOMY | act | `observe`/`act`/`full`: with `act` its tools change no own code, prompts or settings and start no evolution or restart (a command it runs is not bound by this); `full` adds evolution (`consciousness_authority.py`) |
 | OUROBOROS_CONSCIOUSNESS_DAILY_USD | 15.0 | Rolling-24h ceiling on wakes + started tasks (§6; `0` = no spend) |
 | OUROBOROS_CONSCIOUSNESS_MAX_TASKS | 2 | Concurrent consciousness-started tasks (`0` = none) |
 | OUROBOROS_POST_TASK_EVOLUTION | false | Post-task evolution toggle; guards block self-enablement (§6) |

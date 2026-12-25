@@ -255,7 +255,7 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
                         observe_root_call(remote_checks, remote_stops.remote_configured))
     monkeypatch.setattr(remote_stops, 'panic_stop_work', deny_remote_dispatch)
     # The deployment policy and in-process SSH handles are not scoped by DATA_DIR.
-    monkeypatch.setattr('ouroboros.execution_domain.panic_scope', lambda: False)
+    monkeypatch.setattr('ouroboros.execution_domain.panic_scope', lambda: ((), ''))
     monkeypatch.setattr(peer_ssh, '_ACTIVE_HOLDERS', frozenset())
     monkeypatch.setattr(peer_ssh_exec, '_ACTIVE_SUBPROCS', frozenset())
     monkeypatch.setattr(audit, 'stop', lambda: None)

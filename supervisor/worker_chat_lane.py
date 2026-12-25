@@ -1589,7 +1589,7 @@ def auto_resume_after_restart() -> None:
         append_jsonl(_pool().DRIVE_ROOT / "logs" / "supervisor.jsonl", {
             "ts": utc_now_iso(),
             "type": "auto_resume_error",
-            "error": repr(e),
+            **error_fields(e),
         })
 
 

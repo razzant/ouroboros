@@ -135,6 +135,13 @@ def runtime_owned_roots(ctx: Any) -> list[pathlib.Path]:
     return roots
 
 
+def ouroboros_owns(ctx: Any, target: pathlib.Path) -> bool:
+    """Whether a resolved ``target`` lies in the drives and checkouts Ouroboros itself owns, in any letter case."""
+    access = _tool_access()
+    return any(access.path_is_relative_to(target, root) or access._path_is_relative_to_casefold(target, root)
+               for root in (access.canonical_data_root(ctx), *runtime_owned_roots(ctx)))
+
+
 def user_files_path_block_reason(
     ctx: Any,
     candidate: pathlib.Path,
@@ -272,6 +279,14 @@ def expand_user_home(text: str, home: pathlib.Path) -> pathlib.Path:
         if home is None or not home.is_dir():  # Windows spells any name as a folder beside the current account's
             raise UserFilesPathBlockedError(f"~{name} names no account here: use ~/ for the home, or an absolute path")
     return (home / rest.lstrip("/")).resolve(strict=False)
+
+
+def spell_out_home(text: str) -> str:
+    """``~/…`` as the absolute path it names, no link on the way followed: a guard judges the name that was written
+    (``~/.bashrc``), the binder the file a link leads to. Any other spelling as it came: ``~$draft.docx`` is a file's
+    name."""
+    name, _slash, rest = text.strip().replace("\\", "/").partition("/")
+    return str(pathlib.Path(f"{_tool_access()._user_files_root()}/{rest}")) if name == "~" else text
 
 
 def foreign_path_reason(text: str) -> str:

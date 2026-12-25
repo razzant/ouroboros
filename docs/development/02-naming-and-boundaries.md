@@ -91,7 +91,7 @@ A check whose command could hide its exit code, for example behind a pipe, follo
 
 ### Anti-pattern: an open default behind a closed exception list
 
-Never rebuild producer classification in consumers with "on by default except these names" lists, which go stale silently. Derive presence from what the record holds (`web/modules/chat.js::blockVisible`), stamp special verbs from the owner table (`tool_capabilities.ROUTING_VERBS` → `routing_action`, `routing_tool_calls`, `typed_routing_action`) and render typed reasons verbatim (`project_dialogue.routing_refusal_cause`; ARCHITECTURE §3 "Chat and Projects"). Owner-side closed vocabularies (`tool_capabilities.OBSERVE_WORLD_MUTATION_TOOLS`) remain valid because new read tools default cleanly to Observe (ARCHITECTURE §6 "Background consciousness and Evolution").
+Never rebuild producer classification in consumers with "on by default except these names" lists, which go stale silently. Derive presence from what the record holds (`web/modules/chat.js::blockVisible`), stamp special verbs from the owner table (`tool_capabilities.ROUTING_VERBS` → `routing_action`, `routing_tool_calls`, `typed_routing_action`) and render typed reasons verbatim (`project_dialogue.routing_refusal_cause`; ARCHITECTURE §3.1 "Chat and Projects"). Owner-side closed vocabularies (`tool_capabilities.OBSERVE_WORLD_MUTATION_TOOLS`) remain valid because new read tools default cleanly to Observe (ARCHITECTURE §6 "Background consciousness and Evolution").
 
 ### Task-authored messages are never owner text
 

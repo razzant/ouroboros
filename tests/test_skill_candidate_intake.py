@@ -19,10 +19,11 @@ from ouroboros.contracts.skill_payload_policy import (
 )
 from ouroboros.skill_source_install import SkillInstallError
 from ouroboros.tool_access import resource_root_path
-from ouroboros.tools.core_file_tools import _data_read, _read_file
+from ouroboros.tools.core_file_tools import _read_file
 from ouroboros.tools.skill_preflight import _handle_skill_preflight
 from ouroboros.tools.tool_context import ToolContext
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401 (autoload fixture)
+from tests._file_tools import data_read
 from tests._skill_candidate_activation_shared import (
     NAME, SEATS, _activate, _journal, _observe, _receipt, _review, _unwind_during_landing,
     _world,  # noqa: F401 (pytest fixture registration)
@@ -526,7 +527,7 @@ def test_generic_state_read_only_exempts_the_review_projection(local, monkeypatc
     for file, text in ((projection, '"projection_fixture"'), (journal, '"journal_fixture"')):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text, encoding="utf-8")
-    for read in (_data_read, lambda ctx, path: _read_file(ctx, path, root="runtime_data")):
+    for read in (data_read, lambda ctx, path: _read_file(ctx, path, root="runtime_data")):
         assert '"projection_fixture"' in read(local.ctx, projection.relative_to(local.drive).as_posix())
         denied = read(local.ctx, journal.relative_to(local.drive).as_posix())
         assert "DATA_READ_BLOCKED" in denied and '"journal_fixture"' not in denied
