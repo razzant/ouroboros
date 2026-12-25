@@ -276,34 +276,45 @@ def test_ollama_in_the_persons_tailnet_is_recognised_and_an_unnamed_server_there
     assert [post["truncate"] for post in ollama.posts] == [False] and facts()["checked"]["type"] == "ollama"
 
 
-class KoboldHTTP(LlamaCppHTTP):
-    """KoboldCpp 1.127: Ollama's own paths answered beside its ``/props`` (its public ``koboldcpp.py``, 25.12.2026)."""
-
-    def __call__(self, request):
-        listed = {"name": "mock-model", "model": "mock-model:latest", "digest": "b5dc5e784f2a"}
-        answers = {"/api/version": {"version": "0.7.0"}, "/api/ps": {"models": [listed]},
-                   "/api/show": {"license": "Ollama Emulation. Running on KoboldCpp", "modelfile": "KoboldCpp",
-                                 "capabilities": ["completion"], "details": {}, "model_info": {}}}
-        if request.url.path in answers:
-            self.paths.append((request.method, request.url.path))
-            return httpx.Response(200, json=answers[request.url.path])
-        return super().__call__(request)
+def _speaking_ollama(base, version):
+    """A server that answers Ollama's paths beside its own, its modelfile without Ollama's signature: KoboldCpp 1.127
+    (``base``: a llama.cpp with its ``/props``) says version 0.7.0, LocalAI (nothing of its own) 0.9.0; their sources,
+    25.12.2026."""
+    listed = {"name": "mock-model", "model": "mock-model:latest", "digest": "b5dc5e784f2a"}
+    answers = {"/api/version": {"version": version}, "/api/ps": {"models": [listed]},
+               "/api/show": {"modelfile": "FROM mock-model", "capabilities": ["completion"], "details": {}, "model_info": {}}}
+    return lambda request: (httpx.Response(200, json=answers[request.url.path]) if request.url.path in answers
+                            else base(request))
 
 
 @pytest.mark.parametrize("address", [GATEWAY, "http://gpu-box.tail1234.ts.net:5001/v1"])
-def test_a_program_that_speaks_ollamas_protocol_and_names_itself_is_no_old_ollama(install_http, world, address):
-    """KoboldCpp answers Ollama's version path with 0.7.0: it was refused as an Ollama to be updated, with no way out.
-    It names itself by its own document, so its talk goes by ``/v1``, also where Ollama stood before."""
+def test_a_program_that_only_speaks_ollamas_protocol_is_no_old_ollama(install_http, world, address):
+    """KoboldCpp and LocalAI were refused as an Ollama to be updated, with no way out. They are what they show: one that
+    names itself goes by ``/v1``, also where Ollama stood before; one that does not is asked for as any unnamed server."""
+    from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
+
     world.settings["OPENAI_COMPATIBLE_BASE_URL"] = address
-    kobold = install_http(KoboldHTTP())
+    install_http(_speaking_ollama(GatewayHTTP(), "0.9.0"))
+    if address == GATEWAY:
+        with pytest.raises(UnidentifiedRouteWithheld) as asked:
+            world()
+        assert asked.value.code == "ollama_guard_consent"
+    else:
+        assert world()[0]["content"] == "from the gateway"
+    install_http(_speaking_ollama(LlamaCppHTTP(), "0.7.0"))
     message, usage = world()
     assert message["content"] == "from llama.cpp" and "route_caution" not in usage and "route_notice" not in usage
-    assert ("POST", "/api/chat") not in kobold.paths
     ollama = install_http(OllamaHTTP())
     assert world()[0]["content"] == "391" and len(ollama.posts) == 1
-    install_http(KoboldHTTP())
+    install_http(_speaking_ollama(LlamaCppHTTP(), "0.7.0"))
     message, usage = world()
     assert message["content"] == "from llama.cpp" and "no longer answers as Ollama" in usage["route_notice"]
+    install_http(OllamaHTTP())
+    world()
+    install_http(_speaking_ollama(GatewayHTTP(), "0.9.0"))
+    with pytest.raises(UnidentifiedRouteWithheld) as held:
+        world()
+    assert held.value.code == "ollama_guard_held"
 
 
 def test_a_tailnet_server_keeps_its_redirect_and_a_seen_ollama_keeps_its_hold(install_http, world):

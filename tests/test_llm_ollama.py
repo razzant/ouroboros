@@ -799,9 +799,7 @@ def test_old_version_on_an_address_without_ps_needs_program_evidence(install_htt
     from tests._ollama import _compatible_target
 
     target = _compatible_target(monkeypatch, TARGET["base_url"])
-    # An old Ollama has no document of its own; a server that has one beside Ollama's paths is KoboldCpp
-    # (``test_a_program_that_speaks_ollamas_protocol_and_names_itself_is_no_old_ollama``).
-    compatible, native = GatewayHTTP() if ollama else LlamaCppHTTP(), OllamaHTTP()
+    compatible, native = LlamaCppHTTP(), OllamaHTTP()
     def handle(request):
         if request.url.path == "/api/version":
             return httpx.Response(200, json={"version": "0.1.2"})
