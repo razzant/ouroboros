@@ -867,7 +867,7 @@ test('a registry copy of unknown origin only opens Installed, and one of unknown
         browse.repaintStates();
         assert.equal(pane.querySelector('[data-browse-action="installed"]'), null, 'another source row is no tie');
         // A copy installed before authors were recorded may be this author's: it is never offered as a second one, and
-        // the card is where its author is chosen, by updating it to this one (a changed copy is asked about first).
+        // the card is where its author is chosen, by updating it to this one (the page asks first).
         const offered = (row) => {
             listing = new Map([[row.name, row]]);
             browse.repaintStates();
@@ -876,6 +876,7 @@ test('a registry copy of unknown origin only opens Installed, and one of unknown
         const facts = { source: { id: 'clawhub', kind: 'registry' }, base_known: true, modified: false, release: { version: '2.0.0' } };
         const unsigned = { ...legacy, name: 'notes', source_key: hit.source_key, registry_slug: 'notes', install: facts };
         assert.equal(offered(unsigned), 'update');
+        assert.equal(offeredUpdate(hit, unsigned).unsigned, true, 'the offer says that taking it chooses the author');
         assert.match(pane.querySelector('.marketplace-card').textContent, /Installed · author not recorded/);
         pane.querySelector('[data-browse-action="update"]').click();
         assert.deepEqual(actions, [['notes', 'update', hit]]);
@@ -897,7 +898,7 @@ test('a registry copy of unknown origin only opens Installed, and one of unknown
         assert.equal(offered({ ...signed, registry_slug: 'someone/notes', install: { ...facts, release: { version: '1.0.0' } } }), 'install');
         assert.equal(offered({ ...signed, registry_slug: 'Acme/notes' }), 'turn_on', 'the same author in another letter case');
         assert.deepEqual(offeredUpdate({ ...hit, registry_slug: 'notes' }, { ...unsigned, install: { ...facts, release: { version: '1.0.0' } } }),
-            { version: '2.0.0', digest: '', source_key: 'registry:k', author: '' }, 'a registry without authors is asked for none');
+            { version: '2.0.0', digest: '', author: '' }, 'a registry without authors is asked for none');
     } finally { browse.destroy(); restore(); }
 });
 
