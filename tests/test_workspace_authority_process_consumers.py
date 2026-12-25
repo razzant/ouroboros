@@ -199,6 +199,56 @@ def test_a_command_folder_and_a_file_tool_read_one_spelling_alike(tmp_path, monk
             resolve_user_file_path(ctx, spelling, operation="write")
 
 
+def test_a_home_spelling_finds_the_root_that_holds_the_file(tmp_path, monkeypatch):
+    """``write_file(path="~/Desktop/x.txt")`` made a folder called ``~`` in the project and answered OK."""
+    home = tmp_path / "home"
+    (home / "Desktop").mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(home))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    asked = []
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda name, args, *a, **k: (asked.append(args) or True, ""))
+    ctx, system, active, canonical, _task = _ctx(home)  # the project lies under the home, as it mostly does
+    registry = ToolRegistry(repo_dir=system, drive_root=canonical)
+    registry.set_context(ctx)
+
+    for tool, call in (("write_file", {"path": "~/Desktop/a.txt", "content": "one\n"}),
+                       ("edit_text", {"path": "~/Desktop/a.txt", "old_str": "one", "new_str": "one two"}),
+                       ("edit_batch", {"edits": [{"path": "~/Desktop/a.txt", "old_str": "two", "new_str": "two three"}]}),
+                       ("apply_patch", {"patch": "*** Add File: ~/Desktop/b.txt\n+four\n"})):
+        assert registry.execute_result(tool, call).status == "ok", tool
+    assert [(home / "Desktop" / name).read_text(encoding="utf-8") for name in ("a.txt", "b.txt")] == ["one two three\n", "four\n"]
+    assert "one two three" in registry.execute("read_file", {"path": "~/Desktop/a.txt"})
+    assert "b.txt" in registry.execute("list_files", {"path": "~/Desktop"})
+
+    # The project's own file is the project's, checked and shown as one, whether the root is named or not.
+    for root in ({}, {"root": "active_workspace"}):
+        assert "WRITE_BLOCKED_SYNTAX" in registry.execute("write_file", {"path": "~/active/app.py", "content": "def broken(:\n", **root})
+        written = registry.execute_result("write_file", {"path": "~/active/app.py", "content": f"X = {len(root)}\n", **root})
+        assert written.status == "ok" and written.meta["changed_paths"] == ["app.py"], written.text
+    # A name that only begins with the sign is a file of the project.
+    assert registry.execute_result("write_file", {"path": "~$draft.txt", "content": "x"}).status == "ok"
+    assert sorted(path.name for path in active.iterdir()) == ["app.py", "~$draft.txt"]
+    # Under the person's root too the project's own file is asked for as the project's, like its absolute spelling.
+    named = registry.execute("write_file", {"root": "user_files", "path": "~/active/app.py", "content": "def broken(:\n"})
+    assert "ROOT_REQUIRED_ACTIVE_WORKSPACE" in named and (active / "app.py").read_text(encoding="utf-8") == "X = 1\n", named
+    assert registry.execute("write_file", {"path": "~/a\x00b.txt", "content": "x"}).startswith("⚠️ WRITE_FILE_ERROR")
+    # Safety is asked about the name that was written: a shell's start file is one wherever a link there leads.
+    if os.name != "nt":
+        (home / "plain.txt").write_text("alias\n", encoding="utf-8")
+        (home / ".bashrc").symlink_to(home / "plain.txt")
+        for root in ({}, {"root": "user_files"}):
+            assert registry.execute_result("write_file", {"path": "~/.bashrc", "content": f"alias {root}\n", **root}).status == "ok"
+            assert asked[-1]["path"] == str(home / ".bashrc")
+
+    # In a project whose commands run in a container ``~`` is the container's home: without a root this machine's is
+    # not what the call means.
+    ctx.executor_ref = {"type": "docker_exec", "container_name": "work", "path_mappings": [
+        {"host_path": str(active), "backend_path": "/workspace"}]}
+    (home / ".gitconfig").write_text("the person's\n", encoding="utf-8")
+    registry.execute("write_file", {"path": "~/.gitconfig", "content": "the container's\n"})
+    assert (home / ".gitconfig").read_text(encoding="utf-8") == "the person's\n"
+
+
 def test_exact_non_native_skill_binding_and_service_refusal(tmp_path, monkeypatch):
     ctx, _system, active, canonical, _task = _ctx(tmp_path)
     skill = _skill(canonical)
