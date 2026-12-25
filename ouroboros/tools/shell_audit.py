@@ -37,7 +37,7 @@ from ouroboros.tool_access import (
     resource_root_path,
     user_files_path_block_reason,
 )
-from ouroboros.tool_access_user_files import runtime_owned_roots
+from ouroboros.tool_access_user_files import opened_from_chat, runtime_owned_roots
 from ouroboros.tools.shell_guards import writer_target_tokens
 from ouroboros.tools.deliverables_shell import lexical_user_files_block_reason
 from ouroboros.tools.tool_result import (
@@ -220,8 +220,9 @@ def _mentioned_user_file_outputs_without_declaration(
     """Best-effort audit for fresh absolute user_files writes without outputs.
 
     A path inside a drive or checkout Ouroboros itself owns (``runtime_owned_roots``) is
-    its own data or program, never a person's file, in every runtime mode: the access
-    check below answers a different question and admits everything under unrestricted agency."""
+    its own data or program, never a person's file except what they opened from chat, in every
+    runtime mode: the access check below answers a different question and admits everything
+    under unrestricted agency."""
     if outputs:
         return []
     owned_roots = runtime_owned_roots(ctx)
@@ -345,7 +346,7 @@ def _mentioned_user_file_outputs_without_declaration(
                 if any(
                     path_is_relative_to(output_path, root) or _path_is_relative_to_casefold(output_path, root)
                     for root in owned_roots
-                ):
+                ) and not opened_from_chat(ctx, output_path):
                     continue
                 lexical_reason = lexical_user_files_block_reason(lexical_output_path)
                 if lexical_reason:
