@@ -237,7 +237,8 @@ class BodyPack:
                                              for book in (self.architecture, self.handbook) if book is not None)])
         return (f"## BIBLE.md (constitution — this plan touches Ouroboros's own body)\n\n{self.bible}\n\n---\n{carried}"
                 f"## The reference books: what is where\n\n{index}\n\n---\n"
-                + design_navigation(self.design, source="docs/DESIGN.md", disclosure="Navigation only." if managed else "")
+                # as in the packet of a change: no path it could open, the document named as its other addresses are
+                + design_navigation(self.design, source="docs/DESIGN.md", disclosure="Navigation only.")
                 + ("\n\nThe work engine cannot read the serving checkout. Use attached DESIGN sections and name any gaps.\n"
                    if managed else
                    "\n\nThis participant has no repository tools: relevant DESIGN text must be attached as evidence; "

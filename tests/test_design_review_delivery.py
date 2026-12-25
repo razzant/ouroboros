@@ -403,14 +403,22 @@ def test_native_registry_reads_installed_design_outside_home(tmp_path, monkeypat
 
 # The planning organ (``plan_task``): which subjects are Ouroboros's own body is ONE fact,
 # ``plan_ask.plan_is_body``, recorded on the revision. A body plan's stable prompt
-# (``plan_ask.stable_prompts``) carries BIBLE.md, ARCHITECTURE.md and the installed DESIGN
-# navigation map to every participant; a non-body plan carries none of them (owner 4.3=A).
+# (``plan_ask.stable_prompts``) carries BIBLE.md, the chapters its files need and the installed
+# DESIGN navigation map to every participant; a non-body plan carries none of them (owner 4.3=A).
 # The retired engine kept a separate "constitutional" gate and sent a body copy or declared
 # own-body research only the map; by the organ's design (body plan = the installed body, a
 # recognized body copy, or declared own-body research) both are body plans with the whole pack.
 
 _PACKET_SENTENCE = "This participant has no repository tools"
 _SESSION_SENTENCE = "Read relevant original DESIGN sections with your own tools"
+
+
+def _assert_design_address(source, api, session, *, body=True):
+    """As in the review of a change (``test_noninline_design_keeps_map_and_direct_source``): a participant that reads
+    gets the exact installed file; one without tools opens no path and is named the document in the repository."""
+    assert (f"Source: {source}." in session) is body and (str(source) in session) is body
+    assert ("Source: docs/DESIGN.md." in api) is body and str(source) not in api
+    assert "Use this exact source path" not in api
 
 
 def _plan_ask(harness, ctx, *, affected_paths, attach=None):
@@ -437,10 +445,11 @@ def test_plan_api_and_session_receive_same_map_without_rule_content(harness, mon
     revision, api, api_user, session = _plan_ask(
         harness, harness.make_ctx(), affected_paths=[str(harness.system / "ouroboros/loop.py")])
     assert revision["body"] is True
+    _assert_design_address(source, api, session)
     for text in (api, session):
-        assert "Interaction meaning" in text and str(source) in text
+        assert "Interaction meaning" in text
         assert "Original interaction rule." not in text and "Candidate rule." not in text
-        assert "availability is not evidence of reading or application" in text
+        assert "availability is not evidence of reading or application" in text.lower()
         assert "DESIGN.md source unavailable" not in text
     assert "Interaction meaning" not in api_user  # the map rides the stable part, not the plan's content
     # Each delivery class is told how it reaches the original text. (The retired engine also named its
@@ -481,9 +490,9 @@ def test_plan_navigation_and_pack_follow_body_identity(harness, subject, affecte
     # in the organ the candidate copy is a body plan (a recognized copy of the body at the active root).
     body = subject == "candidate"
     assert revision["body"] is body
+    _assert_design_address(source, api, session, body=body)
     for text in (api, session):
         assert ("Interaction meaning" in text) is body
-        assert (str(source) in text) is body
         assert "Workspace design" not in text  # a workspace's own DESIGN never stands in for the body's
     assert ("## BIBLE.md (constitution" in api) is body
     assert ("## Governance pack (this plan touches Ouroboros's own body)" in session) is body
@@ -534,11 +543,11 @@ def test_empty_path_plan_is_a_body_plan_only_for_a_declared_body_subject(
     # The retired engine kept `constitutional is False` here and delivered the map alone; in the organ
     # declared own-body research with a recognized body source IS a body plan, whole pack included.
     assert revision["body"] is expected
+    _assert_design_address(source, api, session, body=expected)
     for text in (api, session):
         assert ("Interaction meaning" in text) is expected
-        assert (str(source) in text) is expected
         assert "Workspace design" not in text and "Original interaction rule." not in text
-        assert ("availability is not evidence of reading or application" in text) is expected
+        assert ("availability is not evidence of reading or application" in text.lower()) is expected
     assert (_PACKET_SENTENCE in api) is expected
     assert (_SESSION_SENTENCE in session) is expected
     assert ("## BIBLE.md (constitution" in api) is expected
@@ -568,9 +577,9 @@ def test_plan_missing_design_is_explicit_without_new_refusal(harness):
     revision, api, _user, session = _plan_ask(
         harness, harness.make_ctx(), affected_paths=[str(harness.system / "ouroboros/loop.py")])
     assert revision["body"] is True  # the body plan was asked (``_plan_ask`` checks the dispatch), not refused
+    _assert_design_address(harness.system / "docs/DESIGN.md", api, session)
     for text in (api, session):
         assert "DESIGN.md source unavailable" in text
-        assert str(harness.system / "docs/DESIGN.md") in text
         assert "No DESIGN content or navigation delivered" in text and "Interaction meaning" not in text
 
 
