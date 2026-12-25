@@ -129,7 +129,7 @@ def repair_call_available(ctx: Any, tool: str) -> bool:
 _LITERAL_CALLS = frozenset({"browse_page", "browser_action", "call_mcp_tool", "call_tool", "query_data", "skill_exec", "web_search"})
 _LITERAL = frozenset({"read", "list", "search", "write", "edit", "vcs", "shell", "service"})  # of a call with such a target
 _WORDS_TO_OTHERS = frozenset({"delegate_start", "review_change"})  # save these: what I tell a delegate or reviewers of it
-_AS_WRITTEN = frozenset({"anchor", "old_str", "query", "search", "words"})  # what a call looks for, wherever it looks
+_AS_WRITTEN = frozenset({"anchor", "old_str", "query", "search", "watch", "words"})  # what a call looks or waits for
 
 
 def full_row_arguments(ctx: Any, name: str, args: dict[str, Any]) -> ToolResult | None:

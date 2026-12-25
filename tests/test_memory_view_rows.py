@@ -403,7 +403,8 @@ def test_every_door_writes_a_short_id_out_and_leaves_what_is_taken_letter_by_let
              {"edits": [{"old_str": f"see {ident}", "new_str": f"read {full}"}]}),
             ("review_change", {"goal": f"Do what {ident} asks."}, {"goal": f"Do what {full} asks."}),
             *((name, given, given) for name, given in (
-                ("query_data", {"op": "jsonl", "filter": {"value": ident}}), ("chat_history", {"search": gone}), ("chat_history", {"words": [ident]}), ("memory_mark", {"quote": gone}),
+                ("query_data", {"op": "jsonl", "filter": {"value": ident}}), ("schedule_followup", {"watch": {"equals": ident}}),
+                ("chat_history", {"search": gone}), ("chat_history", {"words": [ident]}), ("memory_mark", {"quote": gone}),
                 ("memory_mark", {"anchor": {"tool": "tell_task", "text": ident}}), ("call_mcp_tool", {"arguments": {"text": ident}}),
                 ("write_file", {"path": "a.md", "content": ident}), ("edit_text", {"path": "a.md", "old_str": ident, "new_str": gone}),
                 ("search_code", {"pattern": ident}), ("run_command", {"command": f"grep {ident} a.md"}), ("web_search", {"query": ident})))):
