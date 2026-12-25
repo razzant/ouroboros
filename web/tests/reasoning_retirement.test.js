@@ -37,7 +37,7 @@ test('Main and helper retirement checkpoints are labelled only in Logs', () => {
     }
     const ordinary = { type: 'task_checkpoint', task_id: TASK, checkpoint_kind: 'prompt_prefix_break', round: 3 };
     assert.equal(summarizeChatLiveEvent(ordinary).visible, true);
-    assert.equal(summarizeLogEvent(ordinary).headline, 'Prompt prefix rebuilt');
+    assert.equal(summarizeLogEvent(ordinary).headline, 'The request no longer continues the one before: the model reads it again from where they part');
     assert.notEqual(summarizeChatLiveEvent(checkpoint(1, false)).dedupeKey,
         summarizeChatLiveEvent({ ...checkpoint(1, false), task_id: 'another-task' }).dedupeKey);
 });

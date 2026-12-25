@@ -289,7 +289,7 @@ def tree_ledger_append(
             # This flag is used only by join_ledger after direct-lineage and
             # current-result validation. Generic tree_note cannot bypass it.
             payload_out = normalized
-        else:
+        elif not (task_id and set(payload) == {"created_by"}):  # a label alone is no content: the entry names its author
             keys = ", ".join(sorted(map(str, payload)))
             keys = keys if len(keys) <= 160 else f"{keys[:159]}…"
             return _refused(
@@ -346,7 +346,8 @@ def tree_ledger_append(
             "⚠️ TREE_LEDGER_WRITE_FAILED: the task-tree ledger append was not confirmed. "
             "Check the ledger before repeating it."
         )
-    return f"OK: task-tree ledger[{rid}] += {kind_norm} entry ({len(body)} chars)."
+    label = " Its created_by label was not kept: the entry names the task that wrote it." if payload and not payload_out else ""
+    return f"OK: task-tree ledger[{rid}] += {kind_norm} entry ({len(body)} chars).{label}"
 
 
 def record_subscription_window_exhausted(

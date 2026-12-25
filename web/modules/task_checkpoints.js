@@ -4,12 +4,12 @@ import { taskArtifactDownloadUrl } from './api_client.js';
 import { escapeHtml, escapeHtmlAttr } from './utils.js';
 import { statusMarkHtml } from './status_mark.js';
 
-// Producer census: loop_model_call/round_limits/nudges/budget, task_pacing,
-// transcript_prefix, loop_forced_finalization, owner_pause and agent budget-pause events.
+// One row per kind the host writes, in words for a person; a new `checkpoint_kind` without a row here fails
+// `web/tests/reason_detail.test.js`. Kinds that only older versions wrote stay for their saved rows.
 export const CHECKPOINT_LABELS = {
     context_fit_low_retry: 'Body map shown as its parts and addresses during context-size recovery',
     context_fit_refused: 'Context-size check found no room for results',
-    context_fit_route_rebound: 'Context fit rebound the route',
+    context_fit_route_rebound: 'Context fitted to the model now in use',
     context_fit_physical_mode: 'Context starts in a smaller mode',
     context_view: 'Context inspected',
     context_reclaim_emergency: 'Context shrunk during context-size recovery (no model)',
@@ -17,20 +17,44 @@ export const CHECKPOINT_LABELS = {
     context_view_renewed: 'Working view renewed: same task, fresh window',
     context_reclaim_manual: 'Context reclaimed on request',
     context_reclaim_automatic: 'Context reclaimed automatically',
-    prompt_prefix_break: 'Prompt prefix rebuilt',
+    prompt_prefix_break: 'The request no longer continues the one before: the model reads it again from where they part',
     cost_budget_milestone: 'Cost budget milestone',
     cost_budget_wrapup: 'Cost budget wrap-up',
     time_budget_milestone: 'Time budget milestone',
     intrinsic_pacing: 'Pacing check',
     nanny_economics_reminder: 'Economics reminder',
     nanny_finalization_nudge: 'Finalization nudge',
-    budget_scope_paused: 'Budget scope paused',
+    budget_scope_paused: 'A spending limit stopped this work',
     service_stop: 'Background service stop',
     services_stopped: 'Background services stopped',
     services_kept: 'Background services kept',
     service_finalization_error: 'Background service cleanup unconfirmed',
-    forced_candidate_drift: 'Forced candidate drifted',
+    forced_candidate_drift: 'The request for a final answer changed after its price was checked: Ouroboros tries to send it at its new price',
+    forced_candidate_unaffordable: 'Not enough budget left to ask for a final answer',
+    completion_held: 'Not finished yet: something has to be settled first',
+    budget_pause_hold: 'The state of this work cannot be saved or read yet; Ouroboros tries again',
+    continuation_tools_changed: 'Tools changed since this work last ran',
+    host_state_retired: 'Outdated status notes removed from the context',
+    image_refusal_retry: 'A request with images did not go through',
+    task_input_by_source: 'The task text did not fit whole: Ouroboros has a saved copy to read',
+    wake_input_by_source: 'The wake-up overview did not fit whole: Ouroboros has a saved copy to read',
+    wake_input_inline: 'The wake-up overview fits whole now',
 };
+
+// Why a work stands still before a pause, a sleep or a Resume (`budget_pause._publish_hold`), by its `hold_reason`.
+// Every other reason is a record that cannot be saved or read yet, which the kind's own words above say.
+const HOLD_LABELS = {
+    local_producers_unsettled: 'Waiting until nothing of this work would run unwatched',
+    cold_sleep_writers_unsettled: 'Waiting until nothing of this work would run unwatched',
+    owner_pause_warm_hold: 'Paused until Resume: its state could not be saved, so it waits as it is',
+    ended: 'A stop or a limit interrupted pausing or resuming this work',
+};
+/** What a `budget_pause_hold` says; '' for any other kind. */
+function holdWords(evt) {
+    if (evt.checkpoint_kind !== 'budget_pause_hold') return '';
+    const reason = evt.ended_by ? 'ended' : evt.hold_reason;
+    return Object.hasOwn(HOLD_LABELS, reason) ? HOLD_LABELS[reason] : CHECKPOINT_LABELS.budget_pause_hold;
+}
 
 const WAIT_LABELS = {
     usage_lock_wait: ['Waiting for accounting access', 'Accounting wait ended', 'Accounting waits'],
@@ -160,6 +184,9 @@ function budgetCrossingLabel(kind, evt) {
     return fmt(wallet ? '{bound}: {share} of starting headroom spent' : '{bound}: {share} spent', { bound, share });
 }
 
+/** Whether this page knows the kind. One it does not know reads "Task checkpoint"; Logs keep its code beside that. */
+export const checkpointHasWords = (kind) => Object.hasOwn(CHECKPOINT_LABELS, kind) || Object.hasOwn(WAIT_LABELS, kind);
+
 // Retain only what the timeline's label reads, not the original event.
 export function checkpointLabelFacts(evt) {
     return Object.fromEntries(Object.entries({
@@ -170,6 +197,7 @@ export function checkpointLabelFacts(evt) {
         milestone: evt.milestone, budget_axis: evt.budget_axis, base_usd: evt.base_usd,
         wallet_baseline_usd: evt.wallet_baseline_usd, wallet_remaining_known_usd: evt.wallet_remaining_known_usd,
         deciding_spend_usd: evt.deciding_spend_usd, spend_basis: evt.spend_basis,
+        hold_reason: evt.hold_reason, ended_by: evt.ended_by,
     }).filter(([, value]) => value !== undefined));
 }
 
@@ -208,8 +236,7 @@ export function taskCheckpointLabel(evt = {}) {
     if (kind === 'context_view' && evt.status === 'applied' && folded > 0) {
         return fmt('Ouroboros folded its context (−{count} tokens)', { count: folded.toLocaleString('en-US') });
     }
-    return budgetCrossingLabel(kind, evt) || (Object.hasOwn(CHECKPOINT_LABELS, kind) ? tx(CHECKPOINT_LABELS[kind])
-        : kind ? fmt('Checkpoint · {kind}', { kind }) : tx('Task checkpoint'));
+    return budgetCrossingLabel(kind, evt) || tx(holdWords(evt) || (checkpointHasWords(kind) ? CHECKPOINT_LABELS[kind] : 'Task checkpoint'));
 }
 
 /** Same typed receipt for Details (live and replay) and Logs. No process control or diagnostic text. */
@@ -256,9 +283,10 @@ export function serviceOutputLinksHtml(links = []) {
     return links.map(({ name, download_url: href }) => `<p class="chat-live-line-evidence service-stop-output"><a class="md-link" href="${escapeHtmlAttr(href)}" download="${escapeHtmlAttr(name)}">${escapeHtml(name)}</a></p>`).join('');
 }
 
-/** Threshold crossings key by bound; waits by episode and phase; other checkpoints by number or round. */
+/** Threshold crossings key by bound; waits by episode and phase; a pause's holds by their words; other checkpoints by number or round. */
 export function taskCheckpointIdentity(evt = {}) {
     if (Object.hasOwn(WAIT_LABELS, evt.checkpoint_kind)) return `${evt.episode_id || evt.ts || ''}:${evt.phase}`;
+    if (holdWords(evt)) return `${evt.pause_id || ''}:${holdWords(evt)}`;
     if (evt.milestone || evt.budget_axis) return `${evt.budget_axis || ''}:${evt.milestone || ''}`;
     if (evt.book_map) return `${evt.round || ''}:${evt.book_map}`;  // two maps of one round stay two rows
     return evt.checkpoint_number || evt.round || '';
@@ -267,6 +295,7 @@ export function taskCheckpointIdentity(evt = {}) {
 export function checkpointHasProgressRow(evt = {}) {
     // These exact producer paths already emit a visible host progress note.
     return (!evt.checkpoint_kind && Number(evt.checkpoint_number) > 0)
+        || (evt.checkpoint_kind === 'image_refusal_retry' && ['answered', 'failed'].includes(evt.outcome))
         || (evt.checkpoint_kind === 'context_reclaim_manual'
             && ['checkpoint_failed', 'summarizer_failed', 'binding_mismatch'].includes(evt.status));
 }
