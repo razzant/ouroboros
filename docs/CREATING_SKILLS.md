@@ -1133,10 +1133,12 @@ stays an ordinary row.
 Some settings keys are protected: the provider, GitHub and network keys of `FORBIDDEN_SKILL_SETTINGS`
 (`ouroboros/contracts/plugin_api.py`) and `TELEGRAM_BOT_TOKEN`. These keys are NEVER
 forwarded to a skill by default, even when listed in
-`env_from_settings`. Custom secret keys stored in Settings → Accounts and keys
+`env_from_settings`. Custom secret keys stored in Settings → Accounts and keys, and `MCP_SERVERS`, whose rows hold
+the owner's tokens and sign-in headers,
 are treated the same way; such a key joins a skill's request once it is saved, so a newly saved key is missing
 until the owner grants it, while the skill keeps its other approvals for the same bytes. If the current files are
-accepted, a custom key the last grant decision did not cover is not passed and does not block by itself. Readiness
+accepted, such a key the last grant decision did not cover is not passed and does not block by itself; `MCP_SERVERS`
+does not then block whatever the state of the files. Readiness
 names it in `notes`, shown in Installed Skills and `list_skills` without the value. A key the
 decision covered and did not grant still stops it, and so does a new key of a version awaiting its check (a built-in
 re-seed, an update before its review or Skip). A granted key is read as currently saved: each

@@ -840,30 +840,6 @@ def install_skill(
         restore()
         return fail(failed, sanitized_name=adapter_result.sanitized_name, **package)
 
-    # Seed grants.json for core settings so the owner-grant bridge has one file.
-    try:
-        from ouroboros.skill_loader import (
-            requested_core_setting_keys,
-            save_skill_grants,
-        )
-        # Load the payload that just landed. Global discovery would also load
-        # unrelated same-name checkouts and create their lifecycle state.
-        installed_skill = _load_clawhub_payload(target_dir, drive_root)
-        if installed_skill is not None:
-            requested = requested_core_setting_keys(
-                list(installed_skill.manifest.env_from_settings or [])
-            )
-            if requested:
-                save_skill_grants(
-                    drive_root,
-                    installed_skill.name,
-                    granted_keys=[],
-                    content_hash=installed_skill.content_hash,
-                    requested_keys=requested,
-                )
-    except Exception:
-        log.debug("requires.config -> grants.json bootstrap failed", exc_info=True)
-
     review_status = "pending"
     review_findings: List[Dict[str, Any]] = []
     review_error = ""
