@@ -447,6 +447,26 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
     assert payload["response"]["choices"][0]["message"]["content"] == "late API answer 🐍\r\n" and sends == [True]
 
 
+def test_a_late_whole_answer_of_anthropics_own_api_keeps_its_words(tmp_path):
+    """That lane hands over the HTTP response itself: the evidence of a paid answer a Pause left behind said
+    "<Response [200]>" and held no word of it."""
+    import json
+
+    import requests
+    from ouroboros._usage_wait import _retain_abandoned
+    from ouroboros.observability import read_call_payload
+
+    body = {"type": "message", "stop_reason": "end_turn", "content": [{"type": "text", "text": "late words 🐍"}],
+            "usage": {"input_tokens": 9, "output_tokens": 2}}
+    late = requests.Response()
+    late.status_code, late._content, late._content_consumed = 200, json.dumps(body).encode(), True
+    _retain_abandoned(ua.AttemptRequest("m", "anthropic", task_id="root", drive_root=tmp_path),
+                      ua.AttemptReservation("late", tmp_path, "m", "anthropic", 1), late,
+                      ua.PhysicalAttemptCapture("late", "m", "anthropic", "settled", "opaque"))
+    _manifest, payload, _ref = read_call_payload(tmp_path, task_id="root", call_id="physical_late_response")
+    assert payload["response"] == body
+
+
 @pytest.mark.parametrize("held", ["reply", "end", "ps", "prefix"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_pause_leaves_native_client_to_settle_one_late_reply(tmp_path, scope, install_http, monkeypatch, held, stream):

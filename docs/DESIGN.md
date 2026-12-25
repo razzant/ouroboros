@@ -116,7 +116,7 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    Ouroboros retries by itself once the retry is scheduled); its codes, raw errors, paths, worker slots
    and commits are its details, behind Details for the owner and beside the phrase for the mind
    (together with any literal `instruction` command). Standalone System rows stay visible to all
-   integrating foci per owner decision 1A (mechanics: `docs/architecture/06-5-planning-memory-and-skills.md`). A thing with an accepted name in the field keeps
+   integrating foci per owner decision 1A (mechanics: `docs/architecture/06-11-memory.md`). A thing with an accepted name in the field keeps
    it (subagents, MCP servers, context window, max output tokens, worktrees, fallback models), the
    product's own things keep the product's names (rooms, places, wake-ups), and a plainer paraphrase
    replaces neither. Clarity comes from placement, never from
@@ -1872,9 +1872,11 @@ reviews create child tasks or prove execution.
   tray. A reviewer is two lines: model (else the requested one, `requested · not
   reported`), counted or adviser, outcome; then its critical finding (or that it
   is only in the full answer), else a note, else the engine's own cause (a
-  reviewer's own first words, where no verdict could be read from its answer),
-  with Read. A verdict the Light model read from a reviewer's story says so, and
-  Read opens the story, then that reading. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
+  reviewer's own first words, or that its answer was empty, where no verdict
+  could be read), with Read. A verdict the Light model read from a reviewer's
+  story says so, and Read opens the story, then that reading. A reviewer
+  Ouroboros wrote to during the review says that too, in a plan's council as
+  well. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
   the review reaches the parent with its cause) says so in one line before its
   reviewers, with Read of its saved note, secrets masked; a reviewer it never
   sent, or whose outcome it lost, then adds no cause line. A narrow card (its own
@@ -4358,6 +4360,12 @@ action as it is drawn, whatever its label's length. Where that row cannot hold t
 action, the action takes the line under it and the name stays whole, ending in an ellipsis only at the host's buttons.
 The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
 
+**A window left open over a restart** never reconnects: each start of the bridge opens it at a new address, and what was
+not sent yet stays at the old one. After 25 seconds without an answer, counted only while the page is shown and the
+device is online, one notice says to copy it, close the window and open Ouroboros again from the bot. It is words alone:
+Telegram owns Close, and text is copied where it stands. The connection's return takes the notice away. Beside
+`Restarting the server…` Updates says to open it from the bot too (`web/modules/telegram_reopen.js`).
+
 Enforcement: `tests/test_design_system_gate_browser.py` visits every registered
 page and Settings' home and pages in WebKit and Chromium at 320, 360, 390, a Telegram-like
 390 × 780, 719, 720, 721, 1280 and short windows (no page scrolls sideways, coarse
@@ -4366,7 +4374,7 @@ scroll by touch); `tests/test_shell_layout_static.py`,
 `tests/test_shell_tokens_static.py`, `tests/test_pages_registry_static.py` and
 `tests/test_design_system_css_static.py` keep the one switch, the registry, the
 glyph set, the breakpoint ratchet and sentence case; `web/tests/layers.test.js`,
-`web/tests/drawer_drag.test.js` and `web/tests/host_telegram.test.js` pin the
+`web/tests/drawer_drag.test.js`, `web/tests/host_telegram.test.js` and `web/tests/telegram_reopen.test.js` pin the
 behaviour, and `tests/test_sidebar_short_window_browser.py` the rail and the short window's pinned head;
 `web/tests/page_places.test.js` and `tests/test_repaint_keeps_place_browser.py` hold the reading place through a repaint
 on every registered page, tab and Settings page.

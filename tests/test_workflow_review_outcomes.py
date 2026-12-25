@@ -268,7 +268,7 @@ def test_three_uncountable_coupling_answers_are_named_per_seat(candidate, monkey
     for seat_id, model in _SEATS:
         line = text.split(f"- {seat_id} ({model}): ", 1)
         assert len(line) == 2 and "missing reason" in line[1].split("\n- ")[0], text
-    assert "configure a retrieving reviewer seat" not in text
+    assert "No seat of this panel reads the work itself" not in text
     typed = ctx._last_review_advisory_findings
     assert [(f["item"], f["model"]) for f in typed] == [("review_coupling_unanswered", m) for _s, m in _SEATS]
     assert all("missing reason" in f["reason"] for f in typed)
@@ -277,7 +277,7 @@ def test_three_uncountable_coupling_answers_are_named_per_seat(candidate, monkey
     error = _dispatch(ctx, monkeypatch, _PACKET_PANEL, [_seat(s, m, "[]") for s, m in _SEATS])
     text = ctx._review_advisory[0]
     assert ctx._last_review_verdict["reason"] == "coupling_not_performed" and "asked of: no seat" in text
-    assert "configure a retrieving reviewer seat" in text and ctx._last_review_advisory_findings == []
+    assert "No seat of this panel reads the work itself" in text and ctx._last_review_advisory_findings == []
 
 
 def test_a_critical_in_an_uncountable_matrix_stays_visible_under_an_aggregate_pass(candidate, monkeypatch):  # noqa: F811

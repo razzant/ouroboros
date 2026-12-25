@@ -1,6 +1,6 @@
 /**
  * Dashboard → Evolution: how Ouroboros changed, on one time line (docs/DESIGN.md §5; ARCHITECTURE §3 "Dashboard").
- * Three independent reads. `/api/state` paints the campaign object (Start and Pause through `/api/command`, consciousness
+ * Three independent reads. `/api/state` paints the campaign object (Start and Stop through `/api/command`, consciousness
  * as one status sentence); it is read through the page's one state clock when there is one, whose every answer (its
  * periodic read included) reaches this page too, so a command the runtime applies late shows up without a poll of its
  * own. The cycles' settings cards read `/api/settings` (dashboard.js). `/api/evolution-data` answers at once with the
@@ -15,7 +15,7 @@ import { apiFetch, readState } from './api_client.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { chooseAndSendReview } from './review_command.js';
-import { tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { showToast } from './toast.js';
 import { statusMarkHtml } from './status_mark.js';
 import { doorSignNode, fluentIcon } from './page_icons.js';
@@ -57,7 +57,7 @@ function shortStatusLabel(status, fallback = 'off') {
 }
 
 const capital = (text) => (text ? text[0].toUpperCase() + text.slice(1) : '');
-const count = (n, one) => `${n} ${one}${Number(n) === 1 ? '' : 's'}`;
+const count = (n, one) => fmt(Number(n) === 1 ? `{n} ${one}` : `{n} ${one}s`, { n });
 
 /** What the campaign object says about one `/api/state` answer (pure; `null` before the first answer). */
 export function campaignView(runtime, now = new Date()) {
@@ -74,27 +74,34 @@ export function campaignView(runtime, now = new Date()) {
     // Evolution is self-modification work, so it is hard-blocked in light mode.
     const lightMode = String(runtime.runtime_mode || '') === 'light';
     const off = status === 'disabled';
+    // The program paused it (its own restart was refused, Access is Light): the next Start continues it. One its owner
+    // stopped is closed, and what stands of it is its last.
+    const paused = enabled === false && campaign.status === 'paused', last = off && !paused;
     const budget = evolution.budget_remaining_usd;
     const facts = off ? [] : [
-        evolution.cycle ? `Cycle ${evolution.cycle}` : '',
+        evolution.cycle ? fmt('Cycle {n}', { n: evolution.cycle }) : '',
         campaign.cycles_done ? count(campaign.cycles_done, 'attempt') : '',
-        campaign.absorbed_cycles_done ? `${campaign.absorbed_cycles_done} absorbed` : '',
-        budget !== null && budget !== undefined && Number.isFinite(Number(budget)) ? `Budget left ${formatUsd2(budget)}` : '',
+        campaign.absorbed_cycles_done ? fmt('{n} absorbed', { n: campaign.absorbed_cycles_done }) : '',
+        budget !== null && budget !== undefined && Number.isFinite(Number(budget)) ? fmt('Budget left {amount}', { amount: formatUsd2(budget) }) : '',
         evolution.consecutive_failures ? count(evolution.consecutive_failures, 'failure') : '',
-        evolution.last_task_at ? `Last cycle ${whenLabel(evolution.last_task_at, now)}` : '',
+        evolution.last_task_at ? fmt('Last cycle {when}', { when: whenLabel(evolution.last_task_at, now) }) : '',
     ].filter(Boolean);
-    const wake = bgStatus === 'sleeping' && consciousness.next_wake_at ? whenLabel(consciousness.next_wake_at, now) : '';
+    const wakeAt = new Date(bgStatus === 'sleeping' && consciousness.next_wake_at || NaN);  // today's by its clock alone
+    const wake = wakeAt.toDateString() === now.toDateString() ? wakeAt.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : whenLabel(wakeAt, now);
     return {
-        status, enabled, lightMode,
-        chip: { text: capital(shortStatusLabel(status, 'off')), tone: runtimeTone(status) },
+        status, enabled, lightMode, paused,
+        chip: { text: capital(shortStatusLabel(off && paused ? 'paused' : status, 'off')), tone: runtimeTone(status) },
         note: off ? (lightMode ? 'Campaigns need runtime mode Advanced or Pro; this install runs Light.'
-            : 'Improvement cycles run only during a campaign.') : String(evolution.detail || ''),
-        lines: [campaign.objective ? `Objective: ${campaign.objective}` : '', campaign.progress_notes ? `Progress: ${campaign.progress_notes}` : '',
-            facts.join(' · ')].filter(Boolean),
+            : paused ? 'The campaign is paused. Start campaign continues it.' : 'Improvement cycles run only during a campaign.') : String(evolution.detail || ''),
+        authored: Boolean(evolution.detail) && evolution.detail === campaign.active_transaction?.restart_guidance,  // it names a task and a commit
+        lines: [paused && campaign.pause_reason ? fmt('Paused: {reason}', { reason: campaign.pause_reason }) : '',
+            campaign.objective ? fmt(last ? 'Last objective: {text}' : 'Objective: {text}', { text: campaign.objective }) : '',
+            campaign.progress_notes ? fmt(last ? 'Last progress: {text}' : 'Progress: {text}', { text: campaign.progress_notes }) : '', facts.join(' · ')].filter(Boolean),
         // One pointer to the Consciousness tab, which says the rest (its detail and allowance are that tab's facts):
         // the neutral tone unless it works right now, or something there needs the owner or failed.
         consciousness: {
-            text: `Consciousness: ${shortStatusLabel(bgStatus, 'off')}${wake ? ` until ${wake.replace(/^today at /, '')}` : ''}`,
+            text: wake ? fmt('Consciousness: sleeping until {when}', { when: wake })
+                : Object.hasOwn(TRANSLATED, bgStatus) ? fmt('Consciousness: {state}', { state: shortStatusLabel(bgStatus) }) : `Consciousness: ${shortStatusLabel(bgStatus)}`,
             tone: runtimeTone(bgStatus) !== 'ok' || ['thinking', 'running'].includes(bgStatus) ? runtimeTone(bgStatus) : 'neutral',
         },
     };
@@ -106,15 +113,17 @@ export function campaignView(runtime, now = new Date()) {
  * PAID launch with a hidden-empty objective and no way to cancel. Semantics (owner-approved Б1-8): cancel/Escape/backdrop
  * = do NOT start; confirmed-empty = start with the default autonomous objective downstream (evolution_lifecycle.py);
  * confirmed-text = start with that objective. `running`: the same `/evolve on` gives a running campaign the typed
- * objective in place, and an empty one keeps the campaign's own.
+ * objective in place, and an empty one keeps the campaign's own; `paused`: it continues the paused one alike, whose
+ * next cycle may still wait for a restart (`waits`).
  */
-export async function promptCampaignObjective({ dialogImpl = openConfirmDialog, running = false } = {}) {
+export async function promptCampaignObjective({ dialogImpl = openConfirmDialog, running = false, paused = false, waits = false } = {}) {
     const answer = await dialogImpl(running ? {
         title: 'New campaign objective', input: true, confirmLabel: 'Set objective',
         body: 'The running campaign continues with this objective. Leave it empty to keep the current one.',
     } : {
         title: 'Start evolution campaign', input: true, confirmLabel: 'Start campaign',
-        body: 'Evolution campaign objective (optional). Leave empty to let Ouroboros pick its own autonomous objective.',
+        body: paused ? `The paused campaign continues with this objective. Leave it empty to keep the current one.${waits ? ' Its next cycle waits for a restart of Ouroboros.' : ''}`
+            : 'Evolution campaign objective (optional). Leave empty to let Ouroboros pick its own autonomous objective.',
     });
     if (!answer?.confirmed) return { confirmed: false, objective: '', entered: '' };
     // `entered` keeps the owner's words byte for byte; `objective` is the command's trimmed form.
@@ -499,7 +508,7 @@ const everyWords = (value, n = Number(String(value?.[1]).slice(8))) => (n === 1 
 export const whenName = (pair) => ({ off: 'Never', llm: 'After each task', every_n: capital(everyWords(pair)) }[whenMode(pair)]);
 // Checks the count, then writes as the generic writer does. "was" names the old pair, which rides on the name for Undo.
 WRITERS.evolutionWhen = async (row, value, options, undo = value?.pair) => {
-    if (!undo && !CADENCE.test(String(value?.[1]))) return { state: 'refused', effect: '', withheld: '', message: 'Enter a whole number of tasks, 1 or more.', code: 'invalid_value' };
+    if (!undo && !CADENCE.test(String(value?.[1]))) return { state: 'refused', effect: '', withheld: '', message: tx('Enter a whole number of tasks, 1 or more.'), code: 'invalid_value' };
     const outcome = await WRITERS.generic(row, undo ? [isOn(undo[0]), undo[1]] : value, options);
     return outcome.old === undefined ? outcome : { ...outcome, old: Object.assign([whenName(outcome.old)], { pair: outcome.old }) };
 };
@@ -554,9 +563,9 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     side.append(mind);
     const actions = element('div', 'evo-campaign-actions');
     const startBtn = element('button', 'btn btn-primary', { id: 'evo-start', type: 'button' }, 'Start campaign…');
-    // Pause keeps its place: offered while a campaign runs (or may), present and inactive while there is nothing to
-    // pause, so a state change never moves its neighbours (DESIGN principle 6).
-    const stopBtn = element('button', 'btn btn-default', { id: 'evo-stop', type: 'button' }, 'Pause');
+    // Stop closes the campaign (`/evolve off`; the next Start opens a new one). It keeps its place: offered while a
+    // campaign runs (or may), present and inactive otherwise, so a state change never moves its neighbours (DESIGN principle 6).
+    const stopBtn = element('button', 'btn btn-default', { id: 'evo-stop', type: 'button' }, 'Stop campaign');
     // A deep self-review beside the campaign (owner 25.10, 5A): the one reviewer picker `/review` uses.
     const reviewBtn = element('button', 'btn btn-default', { id: 'evo-review', type: 'button' }, 'Run review…');
     actions.append(startBtn, stopBtn, reviewBtn);
@@ -624,8 +633,8 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     let disposed = false;
     let commandPending = false;
     // A Start the gateway queued (or may have queued) that no state answer has shown applied yet: /api/command only
-    // queues it, so the answer read right after can still say off. Pause stays offered until the campaign is seen on,
-    // a Pause is queued after it, or a read taken START_WINDOW_MS after the Start still shows it off: the runtime
+    // queues it, so the answer read right after can still say off. Stop stays offered until the campaign is seen on,
+    // a Stop is queued after it, or a read taken START_WINDOW_MS after the Start still shows it off: the runtime
     // refused it (its reason is in chat), and the chip says the state again with Start offered. The time it was sent.
     const START_WINDOW_MS = 10000;
     let startUnconfirmed = 0;
@@ -641,13 +650,14 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         lines.replaceChildren();
         freshness.hidden = !(facts && runtimeError);
         freshness.textContent = facts && runtimeError
-            ? `Couldn’t read the runtime state again; this is the answer from ${whenLabel(runtimeAt)}.` : '';
-        // Off offers Start; on, Pause and a new objective (the same command re-targets a running campaign in place); an
-        // unknown control both Start and Pause: the owner may need either. So does off while a Start is unconfirmed,
-        // and then the chip says the Start, never "Off" beside an offered Pause (U072); Start stays pressable, since a
+            ? fmt('Couldn’t read the runtime state again; this is the answer from {when}.', { when: whenLabel(runtimeAt) }) : '';
+        // Off offers Start; on, Stop and a new objective (the same command re-targets a running campaign in place); an
+        // unknown control both Start and Stop: the owner may need either. So does off while a Start is unconfirmed,
+        // and then the chip says the Start, never "Off" beside an offered Stop (U072); Start stays pressable, since a
         // Start that never applies must stay retryable.
         const starting = Boolean(facts) && startUnconfirmed > 0 && facts.enabled !== true;
-        const pausable = Boolean(facts) && (facts.enabled !== false || startUnconfirmed > 0);
+        const stoppable = Boolean(facts) && (facts.enabled !== false || facts.paused || startUnconfirmed > 0);  // a paused one can be closed too
+        note.toggleAttribute('data-i18n-authored', Boolean(facts?.authored));
         if (!facts) {
             chip.hidden = true;
             note.textContent = runtimeError ? 'The runtime state could not be read. It is read again when this tab opens.' : 'Reading the runtime state…';
@@ -657,11 +667,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
             chip.textContent = starting ? 'Starting…' : facts.chip.text;
             chip.setAttribute('data-tone', starting ? 'neutral' : facts.chip.tone);
             note.textContent = facts.note;
-            for (const text of facts.lines) {
-                const line = element('p', 'evo-meta');
-                line.textContent = text;
-                lines.append(line);
-            }
+            for (const text of facts.lines) lines.append(element('p', 'evo-meta', {}, text));
             mind.hidden = false;
             mind.textContent = facts.consciousness.text;
             mind.append(doorSignNode(document));
@@ -671,7 +677,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         const lightMode = Boolean(facts?.lightMode);
         // A paid start waits for a current answer: not while the state is loading or its latest read failed.
         startBtn.disabled = lightMode || commandPending || !facts || runtimeError;
-        stopBtn.disabled = commandPending || !pausable;
+        stopBtn.disabled = commandPending || !stoppable;
         startBtn.title = lightMode ? "Evolution campaigns need runtime mode 'advanced' or 'pro' (currently 'light')." : '';
     }
 
@@ -709,7 +715,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         if (request === runtimeSeq) hydrateStateSnapshot(answer);
     }
 
-    // One command at a time: Start and Pause stay disabled until the gateway answers (the objective dialog is modal, so
+    // One command at a time: Start and Stop stay disabled until the gateway answers (the objective dialog is modal, so
     // it needs no extra gate). The command's own outcome arrives in chat: a refusal here means only that it was never sent.
     async function sendCommand(cmd, button, control) {
         commandPending = true;
@@ -727,11 +733,11 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
                 const answer = await resp.json().catch(() => ({}));
                 throw new Error(answer?.error || `HTTP ${resp.status}`);
             }
-            startUnconfirmed = start ? Date.now() : 0;  // queued: a Start waits to be seen applied; a queued Pause supersedes it
+            startUnconfirmed = start ? Date.now() : 0;  // queued: a Start waits to be seen applied; a queued Stop supersedes it
         } catch (error) {
             // A refused command was never queued; without an answer the gateway may still have queued a Start.
             if (start && !refused) startUnconfirmed = Date.now();
-            showToast(`Could not send ${cmd.split(' ', 2).join(' ')}: ${error?.message || error}`, 'error');
+            showToast(fmt('Could not send {command}: {error}', { command: cmd.split(' ', 2).join(' '), error: error?.message || error }), 'error');
         } finally {
             commandPending = false;
             paintCampaign();
@@ -748,8 +754,8 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     }
     startBtn.addEventListener('click', async () => {
         if (commandPending) return;
-        const running = campaignView(runtime)?.enabled === true;
-        const asked = await promptCampaignObjective({ dialogImpl: dialog, running });
+        const facts = campaignView(runtime), running = facts?.enabled === true;
+        const asked = await promptCampaignObjective({ dialogImpl: dialog, running, paused: facts?.paused === true, waits: facts?.status === 'waiting_for_restart_verify' });
         // Cancel = no campaign start (semantic fix, owner-approved Б1-8: the
         // old `prompt() || ''` started a paid campaign even on Cancel/null).
         // A running campaign asked for nothing new keeps its objective: nothing to send.
@@ -769,19 +775,19 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         const parts = [];
         if (model?.versions.length) parts.push(`<span class="evo-meta">${esc(`${model.versions.length} versions since ${fullDate(model.versions[0].t)}`)}</span>`);
         if (historyError) {
-            parts.push(`<span class="ui-status" data-tone="warn">${esc(model ? `Couldn’t reach the server; this is the copy saved ${whenLabel(model.savedAt)}` : 'Couldn’t reach the server')}</span>`);
+            parts.push(`<span class="ui-status" data-tone="warn">${esc(model ? fmt('Couldn’t reach the server; this is the copy saved {when}', { when: whenLabel(model.savedAt) }) : 'Couldn’t reach the server')}</span>`);
         } else if (refresh.state === 'running') {
             parts.push(`<span class="evo-progress">${statusMarkHtml('', { shape: 'moving', hue: 'ink' })}<span>${model?.versions.length ? 'Checking for new versions…' : 'Measuring every version…'}</span></span>`);
         } else if (refresh.state === 'failed') {
             parts.push(`<span class="ui-status" data-tone="warn">Couldn’t check for new versions</span>`);
         } else if (model?.savedAt) {
-            parts.push(`<span class="evo-meta">${esc(`Saved ${whenLabel(model.savedAt)}`)}</span>`);
+            parts.push(`<span class="evo-meta">${esc(fmt('Saved {when}', { when: whenLabel(model.savedAt) }))}</span>`);
         }
         // Versions whose commit could not be read keep "Not measured" and are said here; Try again re-measures just them.
         const partial = !historyError && refresh.state !== 'running' && refresh.unmeasured > 0;
         if (partial) {
-            const reason = String(refresh.unmeasured_error || '');
-            parts.push(`<span class="ui-status" data-tone="warn">${esc(`${count(refresh.unmeasured, 'version')} couldn’t be measured${reason ? `: ${reason}` : ''}`)}</span>`);
+            const said = { versions: count(refresh.unmeasured, 'version'), reason: String(refresh.unmeasured_error || '') };
+            parts.push(`<span class="ui-status" data-tone="warn">${esc(fmt(said.reason ? '{versions} couldn’t be measured: {reason}' : '{versions} couldn’t be measured', said))}</span>`);
         }
         if (historyError || refresh.state === 'failed' || partial) parts.push('<button type="button" class="evo-link ui-hit-area" data-retry>Try again</button>');
         return parts.join('<span class="evo-meta" aria-hidden="true">·</span>');
@@ -818,7 +824,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         else if (historyError || refresh.state === 'failed') {
             const reason = historyError || refresh.error || '';
             words = `<p class="evo-empty-line">The version history didn’t load, and there is no saved copy on this install yet. The campaign controls above don’t depend on it.</p>`
-                + (reason ? `<p class="evo-meta">${esc(reason)}</p>` : '');
+                + (reason ? `<p class="evo-meta"${AUTHORED}>${esc(reason)}</p>` : '');
         } else words = '<p class="evo-empty-line">No versions yet: this repository has no release tags.</p>';
         body.innerHTML = `<div class="evo-empty">${words}</div>`;
     }

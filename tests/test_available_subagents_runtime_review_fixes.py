@@ -112,10 +112,12 @@ def test_delegate_start_recipes_match_the_fresh_start_schema():
     # audit removed. Any recipe the prompt GAINS must still be schema-valid.
     # The two reference books are map-level: whether they carry a recipe at all
     # is prose, not contract, so they are tolerant too (decision 7A); any recipe
-    # they do carry must still be schema-valid.
+    # they do carry must still be schema-valid. control.py's one recipe, a
+    # continuation with an empty prompt, left with #6155.
     tolerant = {
         "docs/CHECKLISTS.md", "prompts/SYSTEM.md",
         "docs/ARCHITECTURE.md", "docs/DEVELOPMENT.md",
+        "ouroboros/tools/control.py",
     }
     for relative in (*recipe_paths, "docs/CHECKLISTS.md"):
         text = governance_doc_text(relative, repo)

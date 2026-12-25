@@ -246,9 +246,12 @@ def unidentified(target: Mapping[str, Any], address: str) -> tuple[str, str]:
     """A fresh read left no information about this connection's program.
 
     Returns the caution a permitted ``/v1`` send carries with the route it is told for (``first_telling``), or
-    raises what withholds it: the address hold first, which no admission lifts, then a missing admission. An
+    raises what withholds it: the address hold first, which no admission lifts, then a missing admission (in the
+    person's tailnet none is asked and nothing is said: such a route worked before Ollama was looked for there). An
     evidence store that cannot be read withholds the send too: its holds and permissions are unknown, never
     imagined empty."""
+    from ouroboros.server_window import tailnet_host
+
     try:
         store = store_checked()
     except OSError as exc:
@@ -257,6 +260,8 @@ def unidentified(target: Mapping[str, Any], address: str) -> tuple[str, str]:
             "request not sent") from exc
     if (store.get(HOLDS) or {}).get(scope_id(target.get("base_url"))):
         raise held(address)
+    if tailnet_host(target.get("base_url")):
+        return "", ""
     connection = _connection(target)
     admission = _admission(connection, target.get("base_url"), target.get(CONSENT_FIELD), store)
     named = str(target.get("connection") or "")
@@ -405,7 +410,7 @@ def connection_facts(connection: str, base_url: Any, consent: Any) -> dict:
     transport's own threshold). Nothing here reads the network. A store that cannot be read blocks no page:
     the consent the settings themselves prove still shows, and the stored facts are named unreadable rather
     than imagined empty."""
-    from ouroboros.server_window import private_host
+    from ouroboros.server_window import private_host, tailnet_host
 
     scope = scope_id(base_url)
     if not scope or not private_host(base_url):
@@ -422,4 +427,6 @@ def connection_facts(connection: str, base_url: Any, consent: Any) -> dict:
             facts[name] = {key: row[key] for key in ("type", "version", "observed_at") if row.get(key)}
             if row.get("type") == "ollama" and (needed := update_to(str(row.get("version") or ""))):
                 facts[name]["update_to"] = needed
+    if tailnet_host(base_url) and "ollama" not in facts and (facts.get("checked") or {}).get("type") in (None, UNIDENTIFIED):
+        return {}  # a server there that names no program is asked no consent (``unidentified``)
     return {"unidentified": facts}

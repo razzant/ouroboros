@@ -6,15 +6,15 @@ leaf answers both; it holds no model call and no checkpoint store of its own.
 
 Live view. ``ROUTE_SETTING_KEYS`` (the role model slots, the web search Source its Model belongs to,
 their local flags, accounts, windows, processing preferences, the OpenRouter routing preset, the owner's
-manual tariffs and every provider credential key) are read from the settings document as it is NOW, never from the
+manual tariffs, every provider key and the GitHub token) are read from the settings document as it is NOW, never from the
 task's entry snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
 stops every task's next send. The read has ``skill_settings()`` semantics (the full effective loader over
 ``skill_environ()``: an operator's own variable still stands in for a key the document leaves
 unset; this process tree's own mirrored values never do, so a key the owner cleared cannot come
 back from a reused worker's environment), memoised behind the document's stat and the operator
-variables. A document that exists but cannot be read makes credential keys unavailable; nothing
-answers from stale env. A process with no saved document (an operator-run one) has nothing to
-resurrect and keeps reading its environment as every other key. An absent key is not an empty one:
+variables. A document that exists but cannot be read makes provider keys unavailable, never read from stale env; the
+GitHub token stays as the task began: without one ``gh`` acts as its own sign-in, another person. A process with no
+saved document (an operator-run one) keeps reading its environment as every other key. An absent key is not an empty one:
 only a key the document holds answers for itself. A live owner choice for a role replaces its
 configured route (``model_slots.route_binding``), and a deployment policy's managed key is read last,
 as the policy lets it (``settings_integrity.runtime_setting``). Every other setting keeps the
@@ -89,7 +89,7 @@ ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
-    "OUROBOROS_MANUAL_PRICING",  # the owner's tariff a call pins as it is built: a cleared table prices no next send
+    "OUROBOROS_MANUAL_PRICING", "GITHUB_TOKEN",  # a cleared tariff prices no next send, a removed token signs none
     # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
     "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
     "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_ENGINE_SCOPES",  # remote recipients and consent for the next send

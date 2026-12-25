@@ -6,6 +6,10 @@ import { setResult } from './ui_primitives.js';
 
 export const GITHUB_CODE_PATH = 'accounts/github-code';
 
+// What went wrong: a server's or the browser's words as they came (marked), the page's own as its words.
+const failureOf = (error, otherwise) => ({ text: error?.body?.error || error?.message || otherwise,
+    authored: error?.status !== undefined || error instanceof TypeError });
+
 // Only a whole GitHubOriginStatus can distinguish an unreadable status from no code copy.
 function isWholeStatus(state) {
     return state !== null && typeof state === 'object'
@@ -52,11 +56,11 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
     let currentWords = readingWords;
     let composedResult = null;
     const paintCurrent = () => fmtInto(current, ...currentWords);
-    function showResult({ text, tone, params } = {}) {
+    function showResult({ text, tone, params, authored } = {}) {
         composedResult = params ? [text, params] : null;
         if (params) result.dataset.i18nFmt = text;
         else delete result.dataset.i18nFmt;
-        setResult(result, { tone, text: params ? fmt(text, params) : text, ends: tone === 'ok' });
+        setResult(result, { tone, text: params ? fmt(text, params) : text, ends: tone === 'ok', authored });
     }
     const repaintLanguage = () => {
         paintCurrent();
@@ -178,7 +182,7 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
                 showResult({ tone: 'error', text: 'Check {repo} on GitHub and the current code copy here before trying again.',
                     params: { repo: creationTarget } });
             } else {
-                showResult({ tone: 'error', text: error?.body?.error || error?.message || 'Could not check the code copy.' });
+                showResult({ tone: 'error', ...failureOf(error, 'Could not check the code copy.') });
             }
         } finally {
             if (!gone && !signal.aborted) {
@@ -218,7 +222,7 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
             if (result.dataset.tone !== 'danger') showResult();
             setResult(localResult, { tone: 'ok', text: 'Code changes stay on this computer.', ends: true });
         } catch (error) {
-            if (!gone && !signal.aborted) setResult(localResult, { tone: 'error', text: error?.body?.error || error?.message || 'Could not change the code copy.' });
+            if (!gone && !signal.aborted) setResult(localResult, { tone: 'error', ...failureOf(error, 'Could not change the code copy.') });
         } finally {
             if (!gone && !signal.aborted) {
                 approval = null;

@@ -105,13 +105,14 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
 
 
 def test_a_section_that_names_a_module_only_by_its_function_is_found():
-    """``owner_hurry.plan_gate_decision``: the rule that a pending answer of the council never holds the final one stands
-    in the planning chapter, which does not own that module. A one-word module (``loop.py``) is a common word."""
+    """``worker_chat_lane.admit_owner_turn``: the rule that words written while the runtime stops are saved stands in the
+    shutdown chapter, which does not own that module. A one-word module (``loop.py``) is a common word."""
     from ouroboros.tools.book_matches import mentions, touched_names
 
-    text = _prompts("ouroboros/owner_hurry.py").packet()
-    assert "owner_hurry.plan_gate_decision" in text.split("## What the books say about the files this plan declares", 1)[1]
+    text = _prompts("supervisor/worker_chat_lane.py").packet()
+    assert "worker_chat_lane.admit_owner_turn" in text.split("## What the books say about the files this plan declares", 1)[1]
     names = touched_names(["ouroboros/owner_hurry.py", "ouroboros/loop.py"])
+    assert mentions("`owner_hurry.plan_gate_decision` alone", names) == (1, 1)
     assert mentions("`owner_hurry.plan_gate_decision` and `owner_hurry.py`", names) == (1, 1)
     assert mentions("the loop. It ends; `loop.run` too, `owner_hurry.json`, and my_owner_hurry.gate", names) == (0, 0)
 
@@ -125,14 +126,15 @@ def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_i
 
 def test_a_small_packet_leaves_a_chapter_out_by_name_and_keeps_its_sections_that_name_the_files():
     prompts, planning = _prompts("ouroboros/tools/plan_packet.py"), "docs/architecture/06-5-planning-memory-and-skills.md"
+    asking = "docs/architecture/06-10-how-a-review-runs.md"  # how the reviewers of a plan are asked
     whole = prompts.packet()
-    assert {SECOND, planning} <= _carried(whole) and not prompts.pack.left_out(whole)
+    assert {asking, planning} <= _carried(whole) and not prompts.pack.left_out(whole)
     chapters = [source for source in prompts.pack.chosen if not source.section and not source.excerpt]
     room = len(prompts.packet(0)) + min(len(source.text) for source in chapters)  # too little for any chapter whole
     small = prompts.packet(room)
-    assert len(small) <= room and not {SECOND, planning} & _carried(small)
-    assert {f"`{SECOND}`", f"`{planning}`"} <= set(prompts.pack.left_out(small))
-    assert f"Left out of this packet for room: `{planning}`; `{SECOND}`" in small
+    assert len(small) <= room and not {asking, planning} & _carried(small)
+    assert {f"`{asking}`", f"`{planning}`"} <= set(prompts.pack.left_out(small))
+    assert f"Left out of this packet for room: `{planning}`; `{asking}`" in small
     assert f'## `{planning}`, section "' in small, "what its sections say of these files still rides"
     many = _prompts(*(f"ouroboros/tools/plan_{name}.py" for name in ("ask", "dialogue", "evidence", "packet", "review", "spec")),
                     "ouroboros/loop.py", "supervisor/workers.py", "web/app.js")

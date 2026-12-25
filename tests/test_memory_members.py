@@ -321,10 +321,9 @@ def test_the_schema_carries_members_and_words_and_its_lead_names_them():
     stays inside its budget with both (tests/test_nano_tool_policy.py)."""
     schema = next(entry.schema for entry in chronicle.chronicle_tools() if entry.name == "memory_read")
     properties = schema["parameters"]["properties"]
-    assert properties["members"] == {"type": "boolean", "description": "true: list what stands under room_id or node_id."}
+    assert properties["members"] == {"type": "boolean"}
     assert properties["words"]["type"] == "array" and properties["words"]["items"] == {"type": "string"}
-    assert properties["words"]["description"] == ("members: keep records whose own text or one correction matches an "
-                                                  "item (word prefixes, any order; quotes exact).")
+    assert properties["words"]["description"] == "With members; matches any item (word prefixes, any order; quotes exact)."
     assert ("members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; "
             "with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its "
             "opening and readers. words keeps records whose own text or one correction matches; runs of rows are not filtered."

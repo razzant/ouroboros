@@ -4,6 +4,7 @@
 // `connection_facts`) and a Test's own answer (`code`). Nothing here compares versions: the backend says which Ollama is
 // too old (`update_to`).
 // docs/DESIGN.md §7 Accounts; docs/CLIENT_CONTRACT.md §4.
+import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 const RISK = 'A server that does not show which program it runs may shorten a long conversation without saying so.';
@@ -127,19 +128,22 @@ export function consentEdit(box, url, against = 'applied') {
     return stood ? '' : null;
 }
 
-/** A test's outcome, then the `caution` of a request that reached `/v1` on a server which named no program, whatever the outcome. */
+/** A test's outcome, then the `caution` of a request that reached `/v1` on a server which named no program, whatever the
+ *  outcome. The server's reasons are closed sentences, translated as such; one that names an address, a file or a model (a
+ *  private server, the trust bundle, `… returned a different model: x`) is shown as it came. */
 function testOutcomeText(result = {}) {
     const caution = String(result?.caution || '').trim();
     if (result?.ok === true) return caution ? `Works. ${caution}` : 'Works';
-    const reason = String(result?.error || '').trim();
-    const failed = reason ? `Not ready — ${reason}` : 'Not ready';
-    return caution ? `${failed}${/[.!?]$/.test(failed) ? '' : '.'} ${caution}` : failed;
+    const reason = String(result?.error || '').trim(), quoted = /[\\/]|: \S+$/.test(reason);
+    const failed = reason ? `Not ready — ${quoted ? '{reason}' : reason}` : 'Not ready';
+    const said = caution ? `${failed}${/[.!?]$/.test(reason) ? '' : '.'} ${caution}` : failed;
+    return quoted ? fmt(said, { reason }) : said;
 }
 
 /** A test's line: its outcome, then the model named by the server for a dispatched Kimi or Hopscotch Test (`ProviderTestResponse.model`). */
 export function providerTestStatusText(result = {}) {
     const model = typeof result?.model === 'string' ? result.model.trim() : '';
-    return model ? `${testOutcomeText(result)} · model tested: ${model}` : testOutcomeText(result);
+    return model ? `${testOutcomeText(result)} · ${fmt('model tested: {model}', { model })}` : testOutcomeText(result);
 }
 
 /** Its tone: a passed test that reached a server which named no program is a warning, not a plain success; a request the
@@ -182,25 +186,27 @@ export function keyHeadChip({ fixed = false, test = null, configured = false, re
     return test ? { text: test.text, tone: 'ok' } : null;
 }
 
-/** Individual key page refusal banner (verbatim provider words untranslated; no edit guidance for fixed org keys). */
+/** Individual key page refusal banner (the provider's words, the route and its key are values: verbatim, never translated;
+ *  no edit guidance for fixed org keys). */
 export function keyRefusalBannerHtml(refused, fixed = false) {
     if (!refused || typeof refused !== 'object') return '';
-    const status = Number.isInteger(refused.status_code) ? ` (HTTP ${refused.status_code})` : '';
+    const status = Number.isInteger(refused.status_code) ? ' (HTTP {n})' : '';
     const words = String(refused.words || '').trim();
-    const wordsSentence = words ? (/[.!?]$/.test(words) ? ` ${words}` : ` ${words}.`) : '';
+    const wordsSentence = words ? (/[.!?]$/.test(words) ? ' {words}' : ' {words}.') : '';
     const orgNote = fixed ? ' Managed by your organization — contact your administrator.' : '';
     const clearNote = fixed
         ? ' Clears automatically once requests succeed again.'
         : ' Clears automatically on the next accepted request or key update.';
     const details = [
-        refused.failing_since ? `Failing since: ${refused.failing_since}` : '',
+        refused.failing_since ? fmt('Failing since: {time}', { time: refused.failing_since }) : '',
         Number.isInteger(refused.count) && refused.count > 0 ? `Refusals in this episode: ${refused.count}` : '',
-        refused.model ? `Route: ${refused.model}` : '',
-        Array.isArray(refused.upstream) && refused.upstream.length
-            ? `Upstream attempts: ${refused.upstream.map((pair) => Array.isArray(pair) ? `${pair[0]} (${pair[1]})` : String(pair)).join(', ')}` : '',
+        refused.model ? fmt('Route: {model}', { model: refused.model }) : '',
+        Array.isArray(refused.upstream) && refused.upstream.length ? fmt('Upstream attempts: {attempts}',
+            { attempts: refused.upstream.map((pair) => Array.isArray(pair) ? `${pair[0]} (${pair[1]})` : String(pair)).join(', ') }) : '',
     ].filter(Boolean);
     const fold = details.length
         ? `<details class="ui-disclosure" data-connection-refusal-details><summary>Details</summary><p class="settings-card-note settings-key-refusal">${escapeHtml(details.join(' · '))}</p></details>`
         : '';
-    return `<div class="settings-card-note" data-connection-refusal><p class="ui-status settings-key-refusal" data-tone="warn">Last requests refused${escapeHtml(status)}.${escapeHtml(wordsSentence)}${escapeHtml(orgNote)}${escapeHtml(clearNote)}</p>${fold}</div>`;
+    const said = fmt(`Last requests refused${status}.${wordsSentence}${orgNote}${clearNote}`, { n: refused.status_code, words });
+    return `<div class="settings-card-note" data-connection-refusal><p class="ui-status settings-key-refusal" data-tone="warn">${escapeHtml(said)}</p>${fold}</div>`;
 }

@@ -595,7 +595,7 @@ def test_setup_document_becomes_a_listed_held_server_through_import_enable_and_s
         assert facts["preview_request"] == {"text": document, "servers": []}  # the empty editor's own request
         assert facts["status"] == "1 of 1 server can be applied." and facts["apply_label"] == "Apply 1"
         shown = facts["entries"][0]
-        for fact in ("chrome_browser", "Add (off)", "Server ID chrome_browser", "Local process (stdio)", "2 arguments",
+        for fact in ("chrome_browser", "Add (off)", "Server ID", "Local process (stdio)", "2 arguments",
                      "task_session: a task’s calls share one running server process",
                      "browser_policy: that process gets a private local address and token"):
             assert fact in shown, (fact, shown)

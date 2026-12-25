@@ -7,12 +7,12 @@ I read my boot path before I change launch, onboarding or first settings, becaus
 - The **launcher** is the desktop app around the server, the **server** the process `server.py`, and the **supervisor** a thread in it.
 - **Main** is the chat with my human, the window that shows it, and the role of the model I think with; the other roles are Light, Vision, Fallbacks, Consciousness and Safety (§7).
 - **Setup** is the wizard of a first start, **Finish** its last step, the button Start Ouroboros.
-- The server puts **copies** of the settings into its own environment (§7). What reads settings at boot, in Setup (`skill_environ`) or in Colab skips them, because a copy would pass for a choice.
+- The server puts **copies** of the settings into its own environment (§7.1). What reads settings at boot, in Setup (`skill_environ`) or in Colab skips them, because a copy would pass for a choice.
 - The **seed** is the copy of a release that a packaged app carries.
 - An **update** is Smart, which joins the official version with my own commits, or Replace, which puts it in their place. A Smart update with conflicts is **assisted**: a task of mine, the **resolver**, solves them. **Restore** goes back to an earlier version (§8).
 - **Reset** empties the profile of an installation (PERSISTENCE §2), but to reset the tree is to put the files of my checkout back to a commit.
 - The task store is **published** when it is whole and every part of the server may use it.
-- In **Evolution** I change my own code in repeated cycles (§6.1). The **adoption** of a body candidate puts it in place of the running code.
+- In **Evolution** I change my own code in repeated cycles (§6.13). The **adoption** of a body candidate puts it in place of the running code.
 
 **A start belongs to my human** unless it says otherwise: `--launch-intent automatic` for the launcher, `OUROBOROS_LAUNCH_INTENT=automatic` for a server without one; a launcher ignores the variable. Whatever starts me at sign-in or as a service has to say that it is automatic, or it counts as my human and may wake me after a Panic.
 
@@ -114,7 +114,7 @@ The context mode is not part of Setup (DESIGN). Accounts uses the connection edi
 
 **Apply maximum**, the button beside Max output tokens, works at once for a role on a subscription or on another computer's engine. For an API connection the saved address, region or plan must be the one in the form, for the local model the saved file and port: a check of the running model confirms them while it is ready, the settings while it is off or has failed.
 
-**Finish.** `POST /api/onboarding/complete` (`gateway/onboarding.py`) saves in one write (§7) the checked form, the access mode for the next start, the preset and the fact that Setup is complete. Values that are in force now but were not saved may belong to this launch alone, so it does not save them. The built-in keys are the exception: what the form shows of them is stored even when it came from the launch (CLIENT_CONTRACT §4). If the settings file or the connections, checked again under the lock, are no longer those it decided on, it refuses and writes nothing (`onboarding_state_changed`). What follows the write works with the settings as installed, not with the draft, because inherited rows and roles can differ. A new settings file gets Safety's defaults (§7).
+**Finish.** `POST /api/onboarding/complete` (`gateway/onboarding.py`) saves in one write (§7.1) the checked form, the access mode for the next start, the preset and the fact that Setup is complete. Values that are in force now but were not saved may belong to this launch alone, so it does not save them. The built-in keys are the exception: what the form shows of them is stored even when it came from the launch (CLIENT_CONTRACT §4). If the settings file or the connections, checked again under the lock, are no longer those it decided on, it refuses and writes nothing (`onboarding_state_changed`). What follows the write works with the settings as installed, not with the draft, because inherited rows and roles can differ. A new settings file gets Safety's defaults (§7).
 
 **A first meeting** is owed when Finish has created the first state of an installation: I write to my human first, in Main, in a turn admitted at most once, across restarts too (`supervisor/first_meeting.py`, CLIENT_CONTRACT §4). `context_first_hour.py` adds `prompts/FIRST_MEETING.md` to my request while the state records that Finish began this installation and I am known not to have written to my human yet.
 
@@ -166,7 +166,7 @@ Main, Light and Fallbacks that nobody has set get a proposal at every read, so t
 
 **A restart picks no code of its own** and asks for no update. It only puts in place what was decided before: an approved commit of an official version (`supervisor/git_ops.checkout_and_reset`, §8), or a body candidate awaiting adoption. Only when my code cannot be imported does a start go back to the recovery point (`ouroboros-stable`) by itself. A checkout that the launcher does not manage is kept as it is; if its packages cannot be installed or its imports fail, the restart is refused before anything stops.
 
-On a restart (exit code 42) the launcher refreshes the metadata and, unless a deployment policy is set (DEPLOYMENT), installs the packages. If pip fails, `launcher.py` says so in its log, tries once more, then starts the server all the same, because a computer without a network may already have its packages.
+On a restart (exit code 42) the launcher refreshes the metadata and, unless a deployment policy is set (DEPLOYMENT), installs the packages. If the refresh fails, for example because the app was replaced on disk while it ran, it writes that to its log and starts the checkout it has. If pip fails, `launcher.py` says so in its log, tries once more, then starts the server all the same, because a computer without a network may already have its packages.
 
 **The launcher of an app or container image can hand over** to newer code of itself in the checkout. On a cold start it compares `launcher.py`, `ouroboros/` and `supervisor/` of the checkout with the seed, after exit code 42 with the modules it has loaded; a change of `server.py` alone never counts. If they differ, `exec_source_launcher` lets the newer files take over, but only after a trial has imported them; `--seed-bundle` tells them where the seed lies. In the macOS app, whose folder `Frameworks` holds links, a loaded module is matched with its file by the name it was loaded under or by the path it resolves to.
 
@@ -182,7 +182,7 @@ File names from Git stay bytes until they become names of the file system. Other
 
 If Windows has marked the libraries of pywebview 5.4 as downloaded, Edge does not load them. Then, for Edge only, the two pinned copies from the seed are used, both or neither, while marks and ordinary search stay as they are (`launcher_windows_runtime.py`). If the handover finds another copy busy, a system notice says so.
 
-The bootstrap creates `memory/WORLD.md`, my picture of the computer, when it is missing; `verify_system_state` refreshes only its measured part (§6.5).
+The bootstrap creates `memory/WORLD.md`, my picture of the computer, when it is missing; `verify_system_state` refreshes only its measured part (§6.15).
 
 ### Built-in skills at boot
 
@@ -260,7 +260,7 @@ When a tool starts a process for a task, `ouroboros/process_interpreters.py` dec
 
 ### Body switch at entry
 
-An adoption happens only at a restart that names the commit of the body candidate (§6.4 "Own-body candidates"). So every entry into my code first runs a small hook at the top of `ouroboros/__init__.py`. It uses only the standard library and, when no adoption is waiting, costs one failed attempt to open a file in Git's folder.
+An adoption happens only at a restart that names the commit of the body candidate (§6.4 "Adopting a candidate"). So every entry into my code first runs a small hook at the top of `ouroboros/__init__.py`. It uses only the standard library and, when no adoption is waiting, costs one failed attempt to open a file in Git's folder.
 
 A waiting adoption is carried out by code of the version that was running, kept in `state/body_adoption/` (`body_switch.py`). It replaces the files one by one, then the index, and moves the branch last, and only if it still points to the expected commit. An interrupted switch goes on by comparing contents. Then the packages are installed, if the change asks for that, and a new process starts with the new body: through exit code 42 under a launcher, otherwise in place on POSIX and as a child on Windows.
 

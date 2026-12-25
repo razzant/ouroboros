@@ -19,6 +19,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
+import { overlaid } from './helpers/overlay_page.js';
+
 // The SAME bootstrap the server injects into the page (`build_setup_bootstrap`
 // on an empty settings document); tests/test_onboarding_wizard.py pins the
 // fixture byte-for-byte against the live Python contract, so the wizard here
@@ -1668,7 +1670,16 @@ test('Summary says what an exhausted subscription quota does, with and without a
         }, { fetch });
         return { html, budget, mind };
     };
+    const [account] = subscription.status.profiles.profiles;
+    account.profile.display_name = 'Quill';
+    subscription.status.quota = [];
+    subscription.status.quota_absences = [{ subject: { harness: account.profile.harness_id, subject_id: account.profile.profile_id }, reason: 'refresh_failed', detail: 'quill: HTTP 500' }];
     const waits = await summary('quota-without-fallback', '');
+    // An account's own name and the engine's words beside it are never asked of the translator; the card's words are.
+    const { page, asked } = overlaid(() => waits.budget.match(/<h3>Subscription quota<\/h3>[^]*?<p/)[0].slice(0, -2));
+    assert.deepEqual([page.querySelector('strong').textContent, page.querySelector('.subscription-quota-row').textContent],
+        ['Quill', 'QuillUsage refresh failed · quill: HTTP 500']);
+    assert.deepEqual(asked, ['Subscription quota', 'Usage refresh failed', 'Usage unavailable']);
     const quotaNote = ({ budget }) => budget.match(/<h3>Subscription quota<\/h3>[^]*?<p class="field-note">([^<]+)<\/p>/)?.[1];
     const quotaSummary = ({ html }) => html.match(/<strong>When quota runs out<\/strong><span>([^<]+)<\/span>/)?.[1];
     assert.ok(quotaNote(waits), 'the Budget step shows a quota explanation');
@@ -2158,12 +2169,15 @@ for (const [query, kept, refusal] of [
         { kind: 'openai-compatible', name: 'lab', base_url: 'https://lab.invalid/v1' },
     ] }, 'Main uses Hopscotch · Team, which has no configured access in this setup.'],
     ['local-main', { mainModel: SHIPPED.main, localSource: '/models/local-test.gguf', localRoutingMode: 'all' }, ''],
+    ['local-main-in-settings', { mainModel: SHIPPED.main, localSource: '/models/local-test.gguf', localRoutingMode: 'saved' }, ''],
 ]) {
 test(`${query}: Review & start keeps Main as the owner left it, and only Start judges its access`, async () => {
     const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
     const initialState = { ...BOOTSTRAP.initialState, ...kept,
         automaticModels: BOOTSTRAP.initialState.automaticModels.filter((key) => key !== 'mainModel') };
-    await withWizard({ ...BOOTSTRAP, initialState }, `kept-${query}`, async ({ doc }) => {
+    const contract = { ...BOOTSTRAP.contract, localRoutingModes: [...BOOTSTRAP.contract.localRoutingModes,  // the row a mixture made in Settings adds
+        { value: 'saved', buttonLabel: 'As in Settings', label: 'As set in Settings', flags: [true, false, false, false] }] };
+    await withWizard({ ...BOOTSTRAP, contract, initialState }, `kept-${query}`, async ({ doc }) => {
         const el = (id) => doc.getElementById(id);
         const click = async (id) => { el(id).fire('click'); await settle(); };
         await settle();
@@ -2537,11 +2551,30 @@ test('an unsupported subscription Main is named by its record, never by its raw 
     }, { fetch });
 });
 
+test('the server\'s sentence about a failed preview is marked as written in the error line; the page\'s own is not', async () => {
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
+    const refused = { ok: false, error: 'quill is not prepared', code: 'preview_failed', detail: 'quill is not prepared' };
+    const fetch = async (url, init = {}) => (String(url) === '/api/onboarding/subagents/preview'
+        ? { ok: false, status: 503, json: async () => refused, text: async () => JSON.stringify(refused) } : setup.fetch(url, init));
+    await withWizard(BOOTSTRAP, 'marked-preview-refusal', async ({ doc }) => {
+        const line = doc.getElementById('root').querySelector('.wizard-error').firstElementChild, marks = [];
+        line.toggleAttribute = (name, on) => marks.push([name, on]);
+        await settle();
+        doc.getElementById('quick-start-btn').fire('click');
+        await settle();
+        assert.deepEqual([line.textContent, marks.at(-1)], ['quill is not prepared', ['data-i18n-authored', true]]);
+        doc.getElementById('next-btn').fire('click');
+        await settle();
+        assert.deepEqual(marks.at(-1), ['data-i18n-authored', false]);
+    }, { fetch, location: setup.location });
+});
+
 // PR #1560: walk the real wizard from Accounts to the completion POST. A fresh Z.ai-only
 // setup saves the provider's image-capable Vision; an owner's edit and an existing
 // install's saved value, blank included, are what gets saved instead.
 async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, revisit = false,
-    localMode = '', revisitInputs = {}, revisitLocalMode = '', shortcut = false, previews = [], prepare, onAccounts, tests = [], providerReply } = {}) {
+    localMode = '', revisitInputs = {}, revisitLocalMode = '', shortcut = false, previews = [], prepare, onAccounts, tests = [], providerReply, again } = {}) {
     const posted = [];
     const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
     let connected = false;
@@ -2550,6 +2583,7 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
         if (String(url) === '/api/onboarding/complete') {
             posted.push(JSON.parse(init.body));
             body = { ok: true, runtime_mode: 'advanced', restart_required: false };
+            if (again && posted.length === 1) return { ok: false, status: 500, json: async () => ({ ok: false, saved: true, post_commit_failed: 'supervisor start', error: 'late' }) };
         } else if (String(url) === '/api/providers/test') {
             const request = JSON.parse(init.body);
             tests.push(request);
@@ -2610,9 +2644,14 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
             if (shortcut) assert.match(doc.getElementById('root').innerHTML, /Start Ouroboros/, 'then Summary');
         }
         for (let step = 0; step < (shortcut ? 1 : bootstrap.stepOrder.length - 1); step += 1) await click('next-btn');   // … → Start Ouroboros.
+        if (again) {  // that Start was saved but answered an error: back to Accounts, these inputs, and Start once more
+            for (let step = 1; step < bootstrap.stepOrder.length; step += 1) await click('back-btn');
+            type(again);
+            for (let step = 0; step < bootstrap.stepOrder.length; step += 1) await click('next-btn');
+        }
     }, { fetch, location, prepare });
-    assert.equal(posted.length, 1, 'the walk reached the completion POST');
-    return posted[0];
+    assert.equal(posted.length, again ? 2 : 1, 'the walk reached the completion POST');
+    return again ? posted : posted[0];
 }
 
 const ZAI_KEY = 'zai-test-key-not-a-secret';
@@ -2642,6 +2681,18 @@ test('a reopened wizard saves an existing install\'s Vision as it was, blank or 
         const body = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, `zai-existing-${saved || 'blank'}`);
         assert.equal(body.OUROBOROS_MODEL_VISION, saved);
     }
+});
+
+test('Start leaves out the blank fields of a provider this page did not change; one cleared, or typed for an earlier Start, goes', async () => {
+    const saved = BOOTSTRAP.secretPlaceholder;
+    // The API choice an OpenAI key left behind when it was removed says nothing about a key added since in another window.
+    const initialState = { ...BOOTSTRAP.initialState, openrouterKey: saved, anthropicKey: saved, openaiApiSurface: 'responses', automaticModels: [] };
+    const bodies = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, 'untouched-blanks',
+        { inputs: { 'anthropic-key': '', 'zai-key': ZAI_KEY }, again: { 'zai-key': '' } });
+    const sent = bodies.map((body) => Object.fromEntries(BOOTSTRAP.contract.providerFields.map(({ settingKey }) => settingKey)
+        .filter((key) => key in body).map((key) => [key, body[key]])));
+    const first = { OPENROUTER_API_KEY: saved, OPENAI_API_SURFACE: 'responses', ANTHROPIC_API_KEY: '', ZAI_API_KEY: ZAI_KEY, ZAI_PLAN: '' };
+    assert.deepEqual(sent, [first, { ...first, ZAI_API_KEY: '' }]);
 });
 
 test('the Z.ai Vision default stays inside a Z.ai-only setup', async () => {
@@ -2839,11 +2890,11 @@ async function consentWalk(query, { stored = false, first, second, back = true, 
 }
 
 test('Back keeps the last visible consent choice of the built-in and a named compatible key: Start sends exactly it', async () => {
-    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
+    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED ?? 'left out', body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
     const cases = [  // [what happens, stored, before Next, after Back, the boxes ticked on return, what Start sends]
         ['given in the first setup', false, true, undefined, [], [LAB, LAB_ROW], false],
         ['given, kept across Back', false, true, undefined, [true, true], [LAB, LAB_ROW]],
-        ['given, then cleared after Back', false, true, false, [true, true], ['', '']],
+        ['given, then cleared after Back', false, true, false, [true, true], ['left out', '']],
         ['given only after Back', false, undefined, true, [false, false], [LAB, LAB_ROW]],
         ['given, then the address retyped after Back', false, true, 'address', [true, true], ['', '']],
         ['a stored one withdrawn, kept across Back', true, false, undefined, [false, false], ['', '']],
