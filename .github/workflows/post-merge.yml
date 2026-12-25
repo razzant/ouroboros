@@ -14,11 +14,11 @@
 # A lint finding or a red size test is red without a retry. A red test runs once more (passing
 # then = flaky: reported, never handed over); a red again is bisected over the first-parent merges
 # to the merge that broke it and handed to Ouroboros: a `post-merge-red` issue for that leg's system
-# links the pull request, which gets a comment only if that record failed. A worker crash of the parallel pass
-# (a timeout's kill among them) stays red though the test's retry passes: it is handed to
-# Ouroboros, unbisected since it did not repeat. The serial pass has no workers: a test still
-# running when its session ended (on Windows a timeout ends it) is unfinished, and flaky when its
-# retry passes. The same leg retires settled rows:
+# links the pull request, which gets a comment only if that record failed. A test whose worker crashed (a
+# timeout's kill among them) is red without a retry, in which it would end the answers of the others too: it
+# is handed to Ouroboros, unbisected since it did not repeat, and its pass goes on without it. The serial pass
+# has no workers: a test still running when its session ended (on Windows a timeout ends it) is unfinished,
+# and flaky when its retry passes. The same leg retires settled rows:
 # passes, eligible removals and exact expected failures that ran (not passes). The check never
 # blocks merges, reverts, or runs on a schedule. It uses only this workflow's own GITHUB_TOKEN
 # with the permissions below; see scripts/post_merge_check.py --help and ARCHITECTURE §8.
@@ -59,12 +59,17 @@ jobs:
       window: ${{ steps.base.outputs.window }}
       parts: ${{ steps.plan.outputs.parts || '[]' }}
       machines: ${{ steps.plan.outputs.machines || '0' }}
+    # A step that hangs here holds every later check (the checkout of run 51790282301 did). At its limit the run ends red without
+    # a measured range, and the next check takes that range whole. A limit of the job would end the run as `cancelled`.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 5
         with:
-          fetch-depth: 0
+          fetch-depth: 0  # the history the base is chosen from and every commit a bisection probes
       - name: Choose the selection window for both systems
         id: base
+        timeout-minutes: 20  # it reads every check since the held base: 183 s for 375 of them on 5 December
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
@@ -72,6 +77,7 @@ jobs:
         run: python3 scripts/post_merge_check.py base --evidence-dir "$RUNNER_TEMP/post-merge-window"
       - name: Upload the full replay input
         if: steps.base.outputs.handoff_file == 'yes'
+        timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: post-merge-handoff-window-${{ github.run_id }}-${{ github.run_attempt }}
@@ -127,11 +133,7 @@ jobs:
     # limit ends the whole run as `cancelled`, a tolerated `windows-part` too and whatever the legs found (run 51722502290),
     # and no reader takes a cancelled run for a measurement.
     steps: &leg_steps
-      - &checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        timeout-minutes: 5
-        with:
-          fetch-depth: 0  # the base and every commit a bisection probes
+      - *checkout
       - name: Prepare OpenSSH for the disposable local test daemon
         if: ${{ runner.os == 'Linux' }}
         run: |
@@ -222,8 +224,9 @@ jobs:
       # battery inside this limit. A Windows one does not when it is an older machine, so there a wide
       # selection is shared (`windows-part` below) and this step takes over the passes that came to their
       # end, runs the others itself, and with them all that is not shared: Node and the serial pass.
-      # On Windows a test that reaches its limit takes its worker and the rest of the pass with it, and on
-      # the slowest machine sound tests came within a minute of the usual 300 seconds: 900 there.
+      # On Windows a test that reaches its limit takes its worker with it and ends its pass, which goes on
+      # without it after the others; and on the slowest machine sound tests came within a minute of the
+      # usual 300 seconds: 900 there.
       - name: Run the affected tests (contract floor + affected modules and the complete Node lane)
         id: selected
         if: >-
@@ -247,8 +250,8 @@ jobs:
         if: ${{ !cancelled() && steps.classify.outcome == 'success' }}
         timeout-minutes: 20
         run: python scripts/post_merge_check.py attribute --evidence-dir "$RUNNER_TEMP/$EVIDENCE_NAME" --base "$BASE" --head "$GITHUB_SHA"
-      # Also after a retry or bisection cut short by its timeout: what they recorded is handed over,
-      # and only a finished bisection ever names a pull request.
+      # Also after a retry or bisection cut short by its timeout: what they recorded is handed over, and
+      # only a red whose own bisection came to its end ever names a pull request.
       - name: Hand each red to Ouroboros; retire settled failures for this system
         id: route
         if: ${{ !cancelled() && steps.base.outcome == 'success' }}

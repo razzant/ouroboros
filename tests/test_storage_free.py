@@ -2391,6 +2391,7 @@ def _legacy_review_checkouts(subject: Path, entries, *, leaf="repo"):
 
 def _leftovers(root: Path, wtroot: Path):
     """One of each leftover the new groups offer, beside the twin each must keep."""
+    from ouroboros.test_evidence import EVIDENCE_RUN_MARKER
     from tests._store_shared import seed_result
 
     for task_id in ("seat-done", "seat-live", "checkout-live"):
@@ -2403,11 +2404,13 @@ def _leftovers(root: Path, wtroot: Path):
     (checkouts["owned"] / "checkout.json").write_text(json.dumps({"schema_version": 1, "task_id": "checkout-live"}),
                                                       encoding="utf-8")
     folders = {"lost": wtroot / "dlg_lost-task_0123456789abcdef", "lost_live": wtroot / "dlg_seat-live_0123456789abcdef",
-               "env": wtroot / "gone.env", "run_done": wtroot / ".test-evidence" / "run-done",
+               "env": wtroot / "dlg_gone_0123456789abcdef.env", "run_done": wtroot / ".test-evidence" / "run-done",
                "run_live": wtroot / ".test-evidence" / "run-live"}
     for folder in folders.values():
         folder.mkdir(parents=True)
         (folder / "f.bin").write_bytes(b"f" * 4096)
+    for run in (folders["run_done"], folders["run_live"]):
+        (run / EVIDENCE_RUN_MARKER).write_text("test evidence output\n", encoding="utf-8")
     (folders["run_done"] / "result.json").write_text("{}", encoding="utf-8")
     (folders["run_live"] / "owner.json").write_text(json.dumps({"supervisor_pid": os.getpid()}), encoding="utf-8")
     return seats, checkouts, folders

@@ -396,16 +396,16 @@ test('the campaign, the clock and an error reach the translator as templates; th
         assert.deepEqual(lines().slice(0, 2), ['Цель: Settings', 'Progress: Quill is waiting · Settings'], 'an objective may be called Settings');
         runtime = { ...runtime, bg_consciousness_state: { status: 'wake_paused' },
             evolution_state: { ...runtime.evolution_state, status: 'waiting_for_restart_verify', enabled: false, detail: guidance,
-                campaign: { status: 'paused', pause_reason: 'its restart was refused: /Users/quill', active_transaction: { restart_guidance: guidance } } } };
+                campaign: { status: 'paused', pause_reason: 'restart_refused', pause_detail: '/Users/quill', active_transaction: { restart_guidance: guidance } } } };
         env.doc.getElementById('evo-stop').click();
         await flush();
         page.read(env.doc.body);
         assert.equal(env.doc.getElementById('evo-campaign-note').textContent, guidance);
-        assert.deepEqual([lines()[0], env.doc.getElementById('evo-stop').disabled], ['Paused: its restart was refused: /Users/quill', false],
+        assert.deepEqual([lines()[0], env.doc.getElementById('evo-stop').disabled], ['Paused because its restart was refused: /Users/quill', false],
             'a campaign the program paused says why and can be closed at once');
         const asked = page.asked();
         assert.deepEqual(asked.filter((key) => /quill|Settings|\d+ Jan\b/i.test(key)), []);
-        for (const words of ['Progress: {text}', 'Paused: {reason}', 'Evolution task is running now.', 'Cycle {n}', '{n} attempts', 'Last cycle {when}', 'New objective…',
+        for (const words of ['Progress: {text}', 'Paused because its restart was refused: {detail}', 'Evolution task is running now.', 'Cycle {n}', '{n} attempts', 'Last cycle {when}', 'New objective…',
             'Consciousness: sleeping until {when}', 'Consciousness: {state}', 'Could not send {command}: {error}']) assert.ok(asked.includes(words), words);
     } finally {
         dispose?.();

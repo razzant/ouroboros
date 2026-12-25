@@ -765,10 +765,10 @@ async def _call_tool_async(
     from ouroboros.store import StoreError
     from ouroboros.mcp_result_images import with_returned
     from ouroboros.work_domain import WorkDomainUnsettled
-    unsent_joined, returned, used = False, None, None
+    unsent_joined, returned, used, handed = False, None, None, False
 
     async def _do() -> ToolResult:
-        nonlocal unsent_joined, returned, used
+        nonlocal unsent_joined, returned, used, handed
         if before_transport is not None:
             before_transport()
         refusal = None
@@ -786,7 +786,8 @@ async def _call_tool_async(
                 except (OwnerPauseRefused, ModelWaitInterrupted, PhysicalDispatchInterrupted, UsageAccountingError, StoreError) as exc:
                     refusal = exc
                 else:
-                    result = await pending  # any error here may follow a send
+                    handed = True  # any error from here on may follow a send
+                    result = await pending
                     returned = with_returned(_tool_result_from_call_result(result), result, keep_raw=keep_raw)
         if refusal is not None:
             # Failed/unfinished cleanup never reaches this positive phase fact.
@@ -818,6 +819,8 @@ async def _call_tool_async(
                 # wait_for replaces CancelledError with TimeoutError; carry proof,
                 # not exception-class inference, over that conversion.
                 exc.mcp_unsent_joined = True
+            elif not handed and not getattr(exc, "mcp_unsent_joined", False):  # it never left (a server that is down); its end is not proven
+                exc.mcp_unsent_closing = True
             if returned is not None or getattr(used, "mcp_call_answered", False):  # answered; what came after ran out
                 exc.mcp_server_answered = True
             raise
@@ -1482,10 +1485,7 @@ class MCPManager:
                     f"⚠️ MCP_TOOL_TIMEOUT: server {cfg.id!r} did not respond in {timeout}s. "
                     + ("The tool call was not submitted; its session and transport have closed."
                        if not_sent else "The tool call was not submitted; its session is closing and its server's "
-                       "exit is not confirmed yet." if closing
-                       else "The remote outcome is unknown: side effects may already have happened, "
-                       "and remote cancellation is not confirmed. Use the server-specific status/read "
-                       "tool, if available, to reconcile the operation before retrying.")
+                       "exit is not confirmed yet." if closing else mcp_catalog.UNKNOWN_OUTCOME)
                 ) + server_stderr_note(exc)
                 mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)
                 return ToolResult(status="timeout", code="MCP_TIMEOUT", text=text,
@@ -1515,8 +1515,10 @@ class MCPManager:
                 return _replace_tool_result(launch_refusal_result(exc),
                                             meta_updates={"mcp_call_not_sent": True})
             mcp_catalog.note_failed_call(cfg, exc, method=tool.raw_name)  # a local refusal or interruption says nothing
-            body = f"⚠️ MCP_TOOL_ERROR: {_exception_text(exc, masks[-1])}"
-            return ToolResult(status="error", code="MCP_ERROR", text=_model_facing_result(cfg, tool.raw_name, body),
+            detail = _model_facing_result(cfg, tool.raw_name, f"⚠️ MCP_TOOL_ERROR: {_exception_text(exc, masks[-1])}")
+            note = () if not_sent or closing else (mcp_catalog.UNKNOWN_OUTCOME,)
+            return ToolResult(status="error", code="MCP_ERROR", text="\n\n".join((detail, *note)),
+                              producer_text=detail if note else None, host_annotations=note,
                               meta={"dynamic_provider": True, "mcp_call_not_sent": not_sent or closing,
                                     "operation_outcome": "completed_no_effect" if not_sent else "unknown"})
         # The remote call is complete here; projecting it never turns it into a failure.

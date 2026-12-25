@@ -496,15 +496,15 @@ def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set, exclu
 
 
 def _folder_answers(row: Dict[str, Any]) -> bool:
-    """Whether the folder ``row``'s lane reads (``project_lease.lane_folder``) still answers for the room memory admitted
+    """Whether the folder ``row``'s lane reads (``project_lease.lane_wait``) still answers for the room memory admitted
     it to: no admitted room row, an intent that keeps its own folder, that room's recorded folder, or the serving
     checkout body work edits in place, which no room changes. A move gives a queued row its new room at once
     (``mark_task_project``) and its folder facts only at the chooser's next look."""
-    from ouroboros.project_lease import lane_folder, same_folder, serving_body
+    from ouroboros.project_lease import lane_folder, moved_turn_room, same_folder, serving_body
 
     project = (row.get("_project_admission") or {}).get("project")
     intent = (row.get("metadata") or {}).get("resource_intent") if isinstance(row.get("metadata"), dict) else None
-    folder = lane_folder(row)
+    folder = lane_folder(row) or moved_turn_room(row)
     return (not isinstance(project, dict) or isinstance(intent, dict) and intent.get("kind") == "explicit_resource"
             or folder == serving_body() or same_folder(row, folder, str(project.get("working_dir") or "").strip()))
 

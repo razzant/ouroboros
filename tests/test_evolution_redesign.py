@@ -1033,7 +1033,7 @@ def test_evolution_block_reason_depends_on_runtime_mode(monkeypatch):
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
     blocked = queue.evolution_block_reason()
     assert blocked
-    assert "advanced" in blocked and "pro" in blocked
+    assert "need Access above Light" in blocked  # the setting by the name its row has
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     assert queue.evolution_block_reason() == ""
@@ -1063,7 +1063,8 @@ def test_enqueue_evolution_blocked_in_light_mode(tmp_path, monkeypatch):
 
     assert pending == []
     assert supervisor_state.load_state()["evolution_mode_enabled"] is False
-    assert queue.get_evolution_status_snapshot()["campaign"]["status"] == "paused"
+    campaign = queue.get_evolution_status_snapshot()["campaign"]
+    assert (campaign["status"], campaign["pause_reason"]) == ("paused", "access_light")
     assert any("light" in m.lower() for m in sent)
 
 
@@ -1187,7 +1188,7 @@ def test_assign_tasks_cancels_pending_evolution_in_light_mode(tmp_path, monkeypa
     from ouroboros.project_dialogue import _completion_verdict
 
     assert stored["outcome_axes"]["execution"]["cancel_policy_reason"] == "evolution_disabled_in_light_mode"
-    assert "Evolution is disabled in light runtime mode" in _completion_verdict(stored, {})
+    assert "Evolution is off while Access is Light" in _completion_verdict(stored, {})
 
 
 def test_light_mode_cancel_states_its_own_cause_over_the_pause_a_row_still_carries(tmp_path, monkeypatch):
@@ -1235,7 +1236,7 @@ def test_light_mode_cancel_states_its_own_cause_over_the_pause_a_row_still_carri
     assert stored["status"] == stored["reason_code"] == execution["reason_code"] == "cancelled"
     assert {key: stored["outcome_axes"][key] for key in independent} == independent, "its other axes stay"
     assert execution["cancel_policy_reason"] == "evolution_disabled_in_light_mode" and "earlier_stop" not in execution
-    assert _completion_verdict(stored, {}) == "Evolution is disabled in light runtime mode."
+    assert _completion_verdict(stored, {}) == "Evolution is off while Access is Light."
     assert continuation_eligibility(stored, "evo1")["refusal"] == "interruption_cause_unrecorded"
 
 

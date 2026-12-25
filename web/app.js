@@ -657,9 +657,9 @@ const ctx = {
     },
 };
 
-// Notifications: ONE notifier and ONE subscription per client. Rooms are
-// destroyed as the owner navigates (closing a Project panel destroys its chat
-// instance), so the subscription cannot live inside a room — it would go silent
+// Notifications: ONE notifier and ONE subscription per client. A room that the
+// owner left is hidden and quiet, and some are destroyed, so the subscription
+// cannot live inside a room — it would go silent
 // in exactly the case notifications exist for. app.js owns only the click
 // destination, the in-app fallback surface and which chats are the owner's;
 // every rule lives in modules/notifications.js.

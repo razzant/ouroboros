@@ -9,7 +9,7 @@ import urllib.request
 
 import pytest
 
-from ouroboros import net_transport
+from ouroboros import loopback_http
 
 PROXY = "http://proxy.invalid:3128"
 
@@ -47,7 +47,7 @@ def behind_a_proxy(monkeypatch, proxy=PROXY, *, forked=False, exceptions="", sch
 
 def windows_settings(monkeypatch, server):
     """``ProxyServer`` = ``server`` in Windows' settings, on any platform: Python's own Windows half, read from its source
-    over a pretended registry, corrected as ``net_transport`` corrects it where it finds one."""
+    over a pretended registry, corrected as ``loopback_http`` corrects it where it finds one."""
     for name in [name for name in os.environ if name.lower().endswith("_proxy")]:  # any one hides the settings
         monkeypatch.delenv(name)
     monkeypatch.setenv("OUROBOROS_PROXY_LOOKUP_FORBIDDEN", "0")
@@ -61,7 +61,7 @@ def windows_settings(monkeypatch, server):
         there.setattr(sys, "platform", "win32")
         there.setattr(os, "name", "nt")
         spec.loader.exec_module(windows)
-    net_transport._read_socks_as_socks5(windows)
+    loopback_http._read_socks_as_socks5(windows)
     for module in ("urllib.request", "httpx._utils", "requests.utils"):
         monkeypatch.setattr(f"{module}.getproxies", windows.getproxies)
     for module in ("urllib.request", "requests.utils"):

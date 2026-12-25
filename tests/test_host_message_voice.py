@@ -81,6 +81,10 @@ TEMPLATE_FRAGMENTS = {
         1, "Fixed input-limit or context-window clause; the measured limit is a slot."),
     ("ouroboros/agent_dispatch.py", "_context_capacity_terminal", "subject"): (
         1, "Closed opening for a start with or without the handbook or an input reference."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "counted"): (1, "Two fixed clauses of the spent allowance; its amounts are slots."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "limit"): (1, "Closed: its or a spending limit."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "outcome"): (1, "Closed: paused or pausing, the branch's own condition."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "then"): (1, "Closed: due or next check."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "book"): (1, "Fixed required-book suffix or empty."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "why"): (1, "Closed _LOW_START_WHY causes; model is a slot."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "why.replace('{model}', 'this route')"): (

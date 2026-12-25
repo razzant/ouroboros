@@ -382,15 +382,16 @@ PRESTART_PROOF = "returned_before_body"  # the carried copy of a pre-body return
 SEED_RETURN = "_seed_return"  # D5: a returning stop gave back a turn cut before its first save; carried by value
 
 
-def seed_returnable(root: Any, task: dict, attempt: int) -> bool:
+def seed_returnable(root: Any, task: dict, attempt: int, *, strict: bool = False) -> bool:
     """A text turn of the conversation lane cut before its first model call (D5). Every tool batch and answer
     follows a model call, which the usage ledger records apart from the working file: zero recorded calls is the positive
     proof that nothing took effect, a lost file included. No working file (a saved turn returns from it), park, owed or
     delivered final or Stop, and a non-terminal result complete it; a later attempt, continuation, wake, call,
-    child or any unreadable fact keeps the interrupted path."""
+    child or any unreadable fact keeps the interrupted path. ``strict`` raises a read that failed, for a start to ask again."""
     from ouroboros.consciousness_authority import wake_cause
+    from ouroboros.utils import JsonDamaged
     from ouroboros.working_checkpoint import checkpoint_path, final_answer_registered, live_park
-    from supervisor.restart_retention import _cancel_intent_active
+    from supervisor import queue, restart_retention as retention
 
     task_id, root = str(task.get("id") or ""), pathlib.Path(root)
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -402,13 +403,14 @@ def seed_returnable(root: Any, task: dict, attempt: int) -> bool:
         stored = load_task_result(root, task_id, strict=True) or {}
         if not stored or stored.get("status") in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED} or (
                 checkpoint_path(root, task_id, attempt).is_file() or live_park(root, task_id, attempt)
-                or final_answer_registered(root, task_id) or _cancel_intent_active(root, task_id)):
+                or final_answer_registered(root, task_id, strict=strict) or retention._cancel_intent_active(root, task_id)):
             return False
-        from supervisor import queue
-        cost = queue.reconstruct_task_cost(task_id, fields=True, drive_root=root)
+        cost = queue.reconstruct_task_cost(task_id, fields=True, drive_root=root, strict=strict)
         return (cost.get("cost_accounting_status") == "available" and not cost.get("ledger_integrity_degraded")
                 and int(cost.get("total_rounds") or 0) == 0)
-    except Exception:
+    except Exception as exc:
+        if strict and not isinstance(exc, JsonDamaged):
+            raise
         log.warning("Return of %s before its first model call is unprovable; interrupted path", task_id, exc_info=True)
         return False
 

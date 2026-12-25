@@ -1541,7 +1541,7 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
             source_cause = "restart" if selected else cause
             seed = task.pop(SEED_RETURN, None)  # the stop's own decision (``retain_saved_running``)
             if not _recovery_source(root, task, attempt, source_cause, read=read):
-                if not (auto and isinstance(seed, dict) and seed_returnable(root, task, attempt)):
+                if not (auto and isinstance(seed, dict) and read(seed_returnable, root, task, attempt, strict=selected)):
                     basis = registered_answer(root, task_id).get("basis")  # the host holds its answer, or cannot tell
                     refused[task_id] = f"answer_{basis}" if basis else "no_usable_recovery_source"
                     continue

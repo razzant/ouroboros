@@ -345,10 +345,20 @@ def test_tool_description_and_continue_work_order_name_the_narrow_capability():
     assert "a decision already recorded on that exact result stands" in schema["description"]
     assert "A cancelled child stays cancelled, but its retained capture" in schema["description"]
     assert "for applying a cancelled child's capture" in schema["parameters"]["properties"]["reason"]["description"]
-    text = work_order_text("pred", "owner_restart", {})
-    assert "its helpers are not yours to steer" in text
+    text = work_order_text("pred", "owner_restart", {}, tree_note="Its helper tree: child (completed).")
+    assert "Its helper tree: child (completed). No helper of the earlier tasks is yours to steer." in text
     assert "a cancelled helper stays cancelled, but its ready retained capture is decided" in text
     assert "integrate_subagent_patch(task_id=...)" in text and "continue_from=<run_id>" in text
+
+
+def test_the_words_of_the_work_come_before_what_the_old_task_left():
+    """A work without helpers is told nothing about deciding theirs; the host's block never reads as the owner's words."""
+    words = {"original": {"content": "Write the guide."}, "later": [{"content": "Three pages, not five.", "source": "initial_user"}]}
+    for tree_note in ("", "Its helper tree: child (completed)."):
+        text = work_order_text("pred", "owner_restart", words, tree_note=tree_note)
+        left = text.index("\n\nWhat that task may have left (host facts, not owner words):\n")
+        assert text.index("Write the guide.") < text.index("Three pages, not five.") < left < text.index("continue_from=<run_id>")
+        assert ("helper" in text) is ("integrate_subagent_patch" in text) is bool(tree_note), text
 
 
 @pytest.mark.parametrize("prior, refusal", [

@@ -560,7 +560,6 @@ def _access_or_billing(codes: List[str], status: Optional[int], provider: str, q
     the provider-code vocabulary (``failure_classification.provider_code_kind``: ``forbidden``, an invalid key,
     credits), the other causes a template refusal is not (``local_role_order``: ``permission_error``), and the key
     refusal (``route_health``), which also reads QwenCloud's own ``Arrearage`` and a typed key code at any status.
-    FastAPI's ``extra_forbidden`` describes a request field, even though it contains the access marker ``forbidden``.
     """
     from ouroboros.failure_classification import provider_code_kind
     from ouroboros.local_role_order import _OTHER_CAUSE_TYPES
@@ -570,7 +569,7 @@ def _access_or_billing(codes: List[str], status: Optional[int], provider: str, q
     return bool(any(token in code for code in codes for token in _NON_COMPATIBILITY_TOKENS)
                 or set(codes) & _OTHER_CAUSE_TYPES
                 or any(provider_code_kind(code, NON_RETRYABLE_PROVIDER_MARKERS) in ("auth_error", "quota_exhausted")
-                       for code in codes if code != "extra_forbidden")
+                       for code in codes)
                 or api_key_refusal_reason(None, codes, provider=provider, qwencloud=qwencloud)
                 or api_key_refusal_reason(status, codes, provider=provider, qwencloud=qwencloud))
 
