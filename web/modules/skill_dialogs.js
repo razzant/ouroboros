@@ -8,10 +8,12 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { apiClient, skillSourcesApi } from './api_client.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { saidMetaParts } from './harness_presentation.js';
+import { fmt, tx } from './i18n.js';
 import { SHELL_ICONS } from './page_icons.js';
 import {
-    canUpdateWithoutReview, displayAddress, officialPromise, permissionWords, plural, publicationDisclosure, sourceAddressText, statusHtml,
-    skillTitle, updateRejectionSentence, versionText,
+    canUpdateWithoutReview, displayAddress, officialPromise, permissionWords, plural, publicationDisclosure, quotingWords, repositoryName, sourceAddressText,
+    sourceWords, statusHtml, skillTitle, updateRejectionSentence, versionText,
 } from './skill_presentation.js';
 
 let activeClose = null;
@@ -55,12 +57,13 @@ function mountDialog({ title, bodyHtml = '', wide = false, onSettle }) {
     };
 }
 
-/** Offered-answer cards as one radiogroup: arrows move the choice, the chosen card takes the green tone. */
+/** Offered-answer cards as one radiogroup: arrows move the choice, the chosen card takes the green tone. `written`: the
+ *  detail already holds someone's words and stands as given. */
 export function choiceCardsHtml(choices, selected, { label = 'Choices' } = {}) {
     return `<div class="chat-quiz-options skills-choice-cards" role="radiogroup" aria-label="${escapeHtml(label)}">${choices.map((choice) => {
         const chosen = choice.value === selected;
         return `<button type="button" class="chat-quiz-option${chosen ? ' chosen' : ''}" role="radio" aria-checked="${chosen ? 'true' : 'false'}" tabindex="${chosen ? '0' : '-1'}" data-choice="${escapeHtml(choice.value)}">
-            <span class="chat-quiz-option-label">${escapeHtml(choice.label)}</span>${choice.detail ? `<span class="chat-quiz-option-detail">${escapeHtml(choice.detail)}</span>` : ''}</button>`;
+            <span class="chat-quiz-option-label">${escapeHtml(choice.label)}</span>${choice.detail ? `<span class="chat-quiz-option-detail"${choice.written ? ' data-i18n-authored' : ''}>${escapeHtml(choice.detail)}</span>` : ''}</button>`;
     }).join('')}</div>`;
 }
 
@@ -98,7 +101,7 @@ export function bindChoiceCards(group, onChange = () => {}) {
 }
 
 /**
- * A choice between consequences. choices: [{value, label, detail, confirmLabel, tone}].
+ * A choice between consequences. choices: [{value, label, detail, written, confirmLabel, tone}].
  * Resolves the chosen value, or null when cancelled in any way.
  */
 export function openChoiceDialog({ title, lead = '', choices = [], selected = choices[0]?.value, note = '', footHtml = '', cancelLabel = 'Cancel', groupLabel = title }) {
@@ -123,12 +126,13 @@ export function openChoiceDialog({ title, lead = '', choices = [], selected = ch
 
 /** Skip review: the owner's attestation of these exact files (B5). */
 export function openSkipReviewDialog({ name, sourceName = '', owner = '', permissions = [], label = 'Skip review' } = {}) {
-    const from = sourceName ? ` It comes from ${sourceName}${owner ? `, by ${owner}` : ''}.` : '';
+    const from = sourceName ? ` It comes from {source}${owner ? ', by {owner}' : ''}.` : '';
     const uses = permissionWords(permissions);
     const turnOn = label !== 'Skip review';
     return openConfirmDialog({
-        title: turnOn ? `Turn on ${name} anyway?` : `Skip review for ${name}?`,
-        body: `${turnOn ? `The review found problems in ${name}. It will run with them` : `${name} will run without a review`}.${from}${uses.length ? ` It can use: ${uses.join(', ').toLowerCase()}, the keys you allow.` : ''} ${turnOn ? 'Turn it on only' : 'Skip only'} if you trust the author. Your choice is recorded.`,
+        title: fmt(turnOn ? 'Turn on {name} anyway?' : 'Skip review for {name}?', { name }),
+        body: fmt(`${turnOn ? 'The review found problems in {name}. It will run with them' : '{name} will run without a review'}.${from}${uses.length ? ' It can use: {uses}, the keys you allow.' : ''} ${turnOn ? 'Turn it on only' : 'Skip only'} if you trust the author. Your choice is recorded.`,
+            { name, source: sourceWords(sourceName), owner, uses: uses.map((word) => tx(word)).join(', ').toLowerCase() }),
         confirmLabel: turnOn ? 'Turn on anyway' : 'Skip review',
         cancelLabel: turnOn ? 'Keep it off' : 'Keep reviewing',
         danger: true,
@@ -141,18 +145,18 @@ export function openSkipReviewDialog({ name, sourceName = '', owner = '', permis
  * owner's edit of these files. Resolves the mode or null.
  */
 export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }, { dialog = openConfirmDialog } = {}) {
-    const v = versionText(update.version) || 'the new version';
-    const differ = `differ from ${versionText(installedVersion) || 'the version'} you installed${currentVersion && currentVersion !== installedVersion ? ` (your copy says ${versionText(currentVersion)})` : ''}`;
-    const lead = !baseKnown
-        ? `The original files of ${name} aren’t known, so Ouroboros can’t tell whether this copy was changed here.`
-        : editedByOwner ? `You changed ${name} on this computer: its files ${differ}.`
-            : `${name} was changed on this computer: its files ${differ}.`;
-    const by = update.author ? ` by ${update.author}` : '';
-    const title = `Update ${name} to ${v}${by}?`;
-    const replaced = `You get ${v} exactly as published${by}${sourceName ? ` in ${sourceName}` : ''}. Your ${baseKnown ? 'changed version' : 'current copy'} is kept as a backup you can restore.`;
+    const version = versionText(update.version) || { own: 'the new version' };
+    const differ = `differ from ${installedVersion ? '{installed}' : 'the version'} you installed${currentVersion && currentVersion !== installedVersion ? ' (your copy says {current})' : ''}`;
+    const lead = fmt(!baseKnown ? 'The original files of {name} aren’t known, so Ouroboros can’t tell whether this copy was changed here.'
+        : editedByOwner ? `You changed {name} on this computer: its files ${differ}.` : `{name} was changed on this computer: its files ${differ}.`,
+        { name, installed: versionText(installedVersion), current: versionText(currentVersion) });
+    const by = update.author ? ' by {author}' : '', author = update.author || '';
+    const title = fmt(`Update {name} to {version}${by}?`, { name, version, author });
+    const replaced = fmt(`You get {version} exactly as published${by}${sourceName ? ' in {source}' : ''}. Your ${baseKnown ? 'changed version' : 'current copy'} is kept as a backup you can restore.`,
+        { version, author, source: sourceWords(sourceName) });
     // A registry's update (it names no digest) is taken whole or not at all: no merge, no release to skip.
     if (update.digest === '') {
-        return dialog({ title, body: `${lead} ${replaced}`, confirmLabel: baseKnown ? 'Replace my changes' : 'Replace this copy', danger: true }).then((ok) => (ok === true ? 'replace' : null));
+        return dialog({ title, body: saidMetaParts([lead, replaced], ' '), confirmLabel: baseKnown ? 'Replace my changes' : 'Replace this copy', danger: true }).then((ok) => (ok === true ? 'replace' : null));
     }
     return openChoiceDialog({
         title,
@@ -161,13 +165,13 @@ export function openUpdateDialog({ name, sourceName = '', update = {}, installed
         choices: [
             { value: 'merge', label: 'Ask Ouroboros to update and keep my changes', confirmLabel: 'Ask Ouroboros', tone: 'primary',
                 detail: baseKnown
-                    ? `Ouroboros installs ${v}, re-applies your changes where they still fit and reviews the result. It tells you in chat what it could not keep.`
-                    : `Ouroboros compares your copy with ${v} and carries over what it can, then reviews the result. It tells you in chat what it could not keep.` },
+                    ? fmt('Ouroboros installs {version}, re-applies your changes where they still fit and reviews the result. It tells you in chat what it could not keep.', { version })
+                    : fmt('Ouroboros compares your copy with {version} and carries over what it can, then reviews the result. It tells you in chat what it could not keep.', { version }) },
             { value: 'replace', label: 'Update and replace my changes', confirmLabel: 'Replace my changes', tone: 'danger',
                 detail: replaced },
             // The host records the skipped release: this one is not offered again, a newer one is.
             { value: 'keep', label: 'Keep my version', confirmLabel: 'Keep my version', tone: 'default',
-                detail: `Stay on your changed copy. ${versionText(update.version) || 'This version'} isn’t offered again; a newer version will be.` },
+                detail: fmt('Stay on your changed copy. {version} isn’t offered again; a newer version will be.', { version: versionText(update.version) || { own: 'This version' } }) },
         ],
     });
 }
@@ -177,8 +181,8 @@ export async function updateWithoutReview(skill, { dialog = openConfirmDialog, u
     const release = skill.install?.update_rejected;
     if (!canUpdateWithoutReview(skill.install)) return null;
     const confirmed = await dialog({
-        title: `Update ${skill.name} to ${release.version}${release.author ? ` by ${release.author}` : ''} without review?`,
-        body: `${updateRejectionSentence(release)} This replaces your current copy with that exact version and lets it run without review. Your choice is recorded.`,
+        title: fmt(`Update {name} to {version}${release.author ? ' by {author}' : ''} without review?`, { name: skill.name, version: release.version, author: release.author || '' }),
+        body: saidMetaParts([updateRejectionSentence(release), 'This replaces your current copy with that exact version and lets it run without review. Your choice is recorded.'], ' '),
         confirmLabel: 'Update without review', cancelLabel: 'Keep the previous version', danger: true,
     });
     if (confirmed !== true) return null;
@@ -197,11 +201,11 @@ export async function connectSkillTools(skill, { dialog = openConfirmDialog, api
     if (!preview.ready || conflict) {
         // The host's blockers are readiness tokens and launch diagnostics: the body says the outcome, Details keep them.
         const blockers = preview.blockers || [];
-        await dialog({ title: `${skillTitle(skill)} can’t connect its tools yet`, alert: true,
-            body: conflict ? `${conflict.conflict}. Remove or rename that server in Extensions → MCP servers.`
+        await dialog({ title: fmt('{skill} can’t connect its tools yet', { skill: skillTitle(skill) }), alert: true,
+            body: conflict ? fmt('{conflict}. Remove or rename that server in Extensions → MCP servers.', { conflict: conflict.conflict })
                 : 'It can’t run them now, so nothing was changed.',
             details: conflict ? null : { summary: 'What stops it', rows: [
-                ...(blockers.length ? [{ label: blockers.length > 1 ? 'Reasons' : 'Reason', value: blockers.join('; ') }] : []),
+                ...(blockers.length ? [{ label: blockers.length > 1 ? 'Reasons' : 'Reason', value: blockers.join('; '), authored: true }] : []),
                 ...(preview.next_action ? [{ label: 'Next step', value: preview.next_action }] : []),
             ] } });
         return null;
@@ -210,17 +214,19 @@ export async function connectSkillTools(skill, { dialog = openConfirmDialog, api
     const others = preview.other_servers || [];
     const names = (changes) => servers.filter((server) => changes.includes(server.change)).map((server) => server.title || server.id).join(', ');
     const added = names(['add']), again = names(['enable', 'repair']);
+    // Several phrases make this question, some with a server's name: each is said here (`composed`), and a command or a folder stands as written.
     const confirmed = await dialog({
-        title: `Connect the tools of ${skillTitle(skill)}?`,
-        body: [added && `Ouroboros adds ${added} to MCP servers.`, again && `Ouroboros turns ${again} on again in MCP servers.`,
-            preview.enables_mcp && 'It turns MCP on.', 'Ouroboros starts the server to list its tools, then uses it for tool calls.'].filter(Boolean).join(' ')
-            + (others.length ? ` Turning MCP on also starts ${plural(others.length, 'server')} previously enabled in Settings: ${others.map((item) => item.name || item.id).join(', ')}.` : ''),
+        title: fmt('Connect the tools of {skill}?', { skill: skillTitle(skill) }), composed: true,
+        body: [added && fmt('Ouroboros adds {servers} to MCP servers.', { servers: added }), again && fmt('Ouroboros turns {servers} on again in MCP servers.', { servers: again }),
+            preview.enables_mcp && tx('It turns MCP on.'), tx('Ouroboros starts the server to list its tools, then uses it for tool calls.'),
+            others.length && fmt(`Turning MCP on also starts {n} ${others.length === 1 ? 'server' : 'servers'} previously enabled in Settings: {names}.`,
+                { n: others.length, names: others.map((item) => item.name || item.id).join(', ') })].filter(Boolean).join(' '),
         details: { summary: 'What will run', rows: servers.flatMap((server) => [
-            { label: server.title || server.id, value: [server.executable?.command, ...(server.executable?.args || [])].filter(Boolean).join(' ') },
-            { label: 'Folder', value: server.executable?.cwd || '' },
-            { label: 'Lifetime', value: `${server.task_session ? 'one process per task' : 'one process per call'}${server.browser_policy ? '; Ouroboros checks its browser requests' : ''}` },
-        ]).concat(preview.grant_note ? [{ label: 'Access', value: preview.grant_note }] : []) },
-        confirmLabel: 'Connect tools',
+            { label: server.title || server.id, value: [server.executable?.command, ...(server.executable?.args || [])].filter(Boolean).join(' '), authored: true },
+            { label: tx('Folder'), value: server.executable?.cwd || '', authored: true },
+            { label: tx('Lifetime'), value: `${server.task_session ? 'one process per task' : 'one process per call'}${server.browser_policy ? '; Ouroboros checks its browser requests' : ''}` },
+        ]).concat(preview.grant_note ? [{ label: tx('Access'), value: preview.grant_note, authored: true }] : []) },
+        confirmLabel: tx('Connect tools'),
     });
     if (confirmed !== true) return null;
     return api.skillMcpConnect(skill.name, { expected_content_hash: preview.content_hash, settings_digest: preview.settings_digest,
@@ -229,15 +235,15 @@ export async function connectSkillTools(skill, { dialog = openConfirmDialog, api
 
 /** Two skills with one name (B5b): keep mine or use the other. Resolves 'keep' | 'replace' | null. */
 export function openCompareDialog({ mine = {}, other = {} }) {
-    const line = (skill) => [skill.name, skill.official ? 'Official' : '', skill.source, skill.owner ? `by ${skill.owner}` : '',
-        skill.version ? versionText(skill.version) : '', skill.state || '', skill.popularity || ''].filter(Boolean).join(' · ');
+    const line = (skill) => [skill.name, skill.official ? tx('Official') : '', sourceWords(skill.source), skill.owner ? fmt('by {owner}', { owner: skill.owner }) : '',
+        skill.version ? versionText(skill.version) : '', tx(skill.state || ''), tx(skill.popularity || '')].filter(Boolean).join(' · ');
     return openChoiceDialog({
-        title: `Two skills are called “${mine.name || other.name}”`,
+        title: fmt('Two skills are called “{name}”', { name: mine.name || other.name }),
         lead: 'You can have one skill with this name. Which one should Ouroboros use?',
         groupLabel: 'Which skill',
         choices: [
-            { value: 'keep', label: 'Keep yours', detail: `${line(mine)}\n${mine.description || ''}`, confirmLabel: 'Keep mine', tone: 'primary' },
-            { value: 'replace', label: 'Use this one instead', detail: `${line(other)}\n${other.description || ''}`, confirmLabel: 'Use this one', tone: 'danger' },
+            { value: 'keep', label: 'Keep yours', detail: `${line(mine)}\n${mine.description || ''}`, written: true, confirmLabel: 'Keep mine', tone: 'primary' },
+            { value: 'replace', label: 'Use this one instead', detail: `${line(other)}\n${other.description || ''}`, written: true, confirmLabel: 'Use this one', tone: 'danger' },
         ],
         // The host replaces in one install, by its source's setting as it finds it then, and keeps the replaced copy as its backup.
         note: 'Keeping yours changes nothing. Using the other one replaces yours and keeps a backup of it; its source’s setting in Sources decides whether it is reviewed first.',
@@ -247,7 +253,7 @@ export function openCompareDialog({ mine = {}, other = {} }) {
 /** Where a skill is published (B10). Resolves the selected choice, including its visibility, or null. */
 export function openPublishDestinationDialog({ name, choices = [], changed = false, createMySkills = () => skillSourcesApi.mySkills() }) {
     return new Promise((resolve) => {
-        const host = mountDialog({ title: `Publish ${name}`, wide: true, onSettle: resolve });
+        const host = mountDialog({ title: fmt('Publish {name}', { name }), wide: true, onSettle: resolve });
         const destinations = choices.length ? [...choices] : [{ value: 'default', private: false, label: 'OuroborosHub', detail: 'Share it in the public catalog.' }];
         let selected = destinations[0].value;
         let connected = null;
@@ -260,7 +266,7 @@ export function openPublishDestinationDialog({ name, choices = [], changed = fal
                 <p class="skills-dialog-note" data-publication-disclosure></p>
                 <p class="skills-dialog-note">Ouroboros first checks it for secrets and problems.</p>`;
             host.actions.innerHTML = '<button type="button" class="btn btn-default" data-dialog-cancel>Cancel</button><button type="button" class="btn" data-primary data-dialog-ok>Check and publish</button>';
-            const disclose = () => { host.body.querySelector('[data-publication-disclosure]').textContent = publicationDisclosure(current()?.private, current()?.repository); };
+            const disclose = () => { host.body.querySelector('[data-publication-disclosure]').textContent = quotingWords(publicationDisclosure(current()?.private, current()?.repository), repositoryName(current()?.repository), 'repository'); };
             bindChoiceCards(host.body.querySelector('[role="radiogroup"]'), (value) => { selected = value; disclose(); });
             disclose();
             host.actions.querySelector('[data-dialog-ok]').addEventListener('click', () => host.close(current()));
@@ -293,8 +299,8 @@ export async function createMySkillsDestination(create) {
         if (answer?.ok !== true || !answer.source?.id) throw { body: answer };
         const visibility = answer.private === true ? ' (private)' : answer.private === false ? ' (public)' : '';
         return { value: `source:${answer.source.id}`, private: typeof answer.private === 'boolean' ? answer.private : undefined,
-            repository: answer.repository, label: `${answer.source.name} — ${answer.repository}${visibility}`,
-            status: `${answer.created ? 'Created' : 'Connected'} ${answer.repository}${visibility}.`,
+            repository: answer.repository, label: fmt(`{source} — {repository}${visibility}`, { source: answer.source.name, repository: answer.repository }),
+            status: fmt(`${answer.created ? 'Created' : 'Connected'} {repository}${visibility}.`, { repository: answer.repository }),
             detail: 'Your other Ouroboros installs can read it when you connect this source.' };
     } catch (error) {
         const code = error?.body?.code;
@@ -310,7 +316,7 @@ export async function createMySkillsDestination(create) {
 export function openTrustDialog(source, { installedCount = 0 } = {}) {
     const trusted = source.trust === 'trusted';
     return openChoiceDialog({
-        title: `How should skills from ${source.name} install?`,
+        title: fmt('How should skills from {source} install?', { source: sourceWords(source.name) }),
         lead: installedCount
             ? `This applies to new installs and updates. The ${plural(installedCount, 'skill')} you already installed from it keep running as they are.`
             : 'This applies to new installs and updates.',
@@ -318,38 +324,40 @@ export function openTrustDialog(source, { installedCount = 0 } = {}) {
         selected: source.trust === 'trusted' ? 'trusted' : 'review',
         choices: trustChoices(source.name).map((choice) => ({
             ...choice,
-            confirmLabel: choice.value === source.trust ? 'Keep it' : (choice.value === 'trusted' ? `Trust ${source.name}` : 'Review from now on'),
+            confirmLabel: choice.value === source.trust ? 'Keep it' : (choice.value === 'trusted' ? fmt('Trust {source}', { source: sourceWords(source.name) }) : 'Review from now on'),
             tone: choice.value === 'trusted' && !trusted ? 'danger' : 'primary',
         })),
     });
 }
 
 /** The two trust cards shared by Add source, the trust dialog and first start (one intent, one control). */
-export function trustChoices(name = 'this source') {
+export function trustChoices(name = '') {
     return [
         { value: 'review', label: 'Review each skill before it runs',
             detail: 'Ouroboros reads each skill and records what it found before the skill runs or gets your keys. You can still skip a review. A review sends the skill’s files to your review models.' },
-        { value: 'trusted', label: `Trust ${name === 'this source' ? 'this source' : name} — install without review`,
+        { value: 'trusted', label: name ? fmt('Trust {source} — install without review', { source: sourceWords(name) }) : 'Trust this source — install without review',
             detail: 'Skills install at once and run without a review — including future updates and skills added later. Choose this only for a source you or your team control. While automatic keys are on, they get the keys they ask for.' },
     ];
 }
 
 export function openRenameSourceDialog(source) {
-    return openConfirmDialog({ title: `Rename ${source.name}`, body: 'The name is shown on its skills’ cards.',
+    return openConfirmDialog({ title: fmt('Rename {source}', { source: sourceWords(source.name) }), body: 'The name is shown on its skills’ cards.',
         input: true, initialValue: source.name, confirmLabel: 'Rename' });
 }
 
 export function openRemoveSourceDialog(source, installedNames = []) {
     const some = installedNames.length;
+    const whole = source.id === '#list';
     return openConfirmDialog({
-        title: `Remove ${source.name}?`,
+        title: whole ? 'Go back to the default sources?' : fmt('Remove {source}?', { source: sourceWords(source.name) }),
         // A saved list nobody can read, or one source of it this version cannot use: nothing of it is in Browse now.
-        body: source.id === '#list'
+        body: whole
             ? 'The default sources come back, and what the saved list says now is deleted. If you still need it, copy it from settings.json first.'
             : source.unusable ? 'It is not in use now. What your settings say about it is deleted.' : some
-            ? `You have ${plural(some, 'skill')} from it: ${installedNames.join(', ')}. They keep working without updates; uninstall any of them from Installed.${source.kind === 'hub' ? ' You can add this source back any time with Add source.' : ''}`
+            ? fmt(`You have {n} ${some === 1 ? 'skill' : 'skills'} from it: {names}. They keep working without updates; uninstall any of them from Installed.${source.kind === 'hub' ? ' You can add this source back any time with Add source.' : ''}`,
+                { n: some, names: installedNames.join(', ') })
             : `Its skills disappear from Browse.${source.kind === 'hub' ? ' You can add this source back any time with Add source.' : ''}`,
-        confirmLabel: 'Remove source', danger: true,
+        confirmLabel: whole ? 'Use the default sources' : 'Remove source', danger: true,
     });
 }
 
@@ -373,17 +381,16 @@ export function sourceTarget(address, { revision = '', subfolder = '' } = {}) {
 /** What a checked repository source will read: the revision it follows or the commit it stays at, and its folder. */
 export function sourceViewSentence({ revision = '', subfolder = '' } = {}, commit = '') {
     const short = String(commit || '').slice(0, 7);
-    const now = short ? ` (now at ${short})` : '';
-    const at = /^[0-9a-f]{40}$/i.test(revision) ? `Stays at commit ${revision.slice(0, 7)}: its skills don’t update`
-        : revision ? `Follows ${revision}${now}` : `Follows the default branch${now}`;
-    return `${at}${subfolder ? `, reading the folder ${subfolder}` : ''}.`;
+    const pinned = /^[0-9a-f]{40}$/i.test(revision);
+    const at = pinned ? 'Stays at commit {commit}: its skills don’t update' : `Follows ${revision ? '{revision}' : 'the default branch'}${short ? ' (now at {commit})' : ''}`;
+    return fmt(`${at}${subfolder ? ', reading the folder {folder}' : ''}.`, { commit: pinned ? revision.slice(0, 7) : short, revision, folder: subfolder });
 }
 
 /** What a source could not offer, one press away: a warning count that opens to the exact reasons. */
 export function sourceProblemsHtml(problems = [], { open = false } = {}) {
     if (!problems.length) return '';
     return `<details class="skills-source-problems"${open ? ' open' : ''}><summary>${statusHtml(escapeHtml(plural(problems.length, 'problem')), 'warn')}</summary>
-        <ul>${problems.map((problem) => `<li>${escapeHtml(problem)}</li>`).join('')}</ul></details>`;
+        <ul>${problems.map((problem) => `<li data-i18n-authored>${escapeHtml(problem)}</li>`).join('')}</ul></details>`;
 }
 
 /** The build's suggested repositories as offered cards; choosing one checks it, nothing is added by itself. */
@@ -391,9 +398,12 @@ function suggestionsHtml(suggestions) {
     if (!suggestions.length) return '';
     return `<p class="skills-dialog-lead">Suggested sources</p>
         <div class="chat-quiz-options skills-suggestions">${suggestions.map((item, index) => `<button type="button" class="chat-quiz-option" data-source-suggestion="${index}">
-            <span class="chat-quiz-option-label">${escapeHtml(item.name)}</span><span class="chat-quiz-option-detail">${escapeHtml([sourceAddressText(item), item.about].filter(Boolean).join('\n'))}</span></button>`).join('')}</div>
+            <span class="chat-quiz-option-label" data-i18n-authored>${escapeHtml(item.name)}</span><span class="chat-quiz-option-detail" data-i18n-authored>${escapeHtml([sourceAddressText(item), item.about].filter(Boolean).join('\n'))}</span></button>`).join('')}</div>
         <p class="skills-dialog-note">This build of Ouroboros suggests them. Choosing one checks it; nothing is added until you add it.</p>`;
 }
+
+// Why a step of Add source refused, already said in the interface's language: the host's own words stay as it wrote them.
+const refusalHtml = (error) => (error ? `<p class="ui-status skills-dialog-error" data-tone="danger" role="alert" data-i18n-authored>${escapeHtml(error)}</p>` : '');
 
 /**
  * Add source, step 1 (address, an optional revision and folder, or a build's suggestion) then step 2 (what
@@ -426,7 +436,7 @@ export function openAddSourceDialog({ api, initialAddress = '', suggestions = []
                         <p class="skills-dialog-note">Empty fields read the default branch from the top folder.</p>
                     </div>
                 </details>
-                ${error ? `<p class="ui-status skills-dialog-error" data-tone="danger" role="alert">${escapeHtml(error)}</p>` : ''}
+                ${refusalHtml(error)}
                 ${suggestionsHtml(offered)}`;
             host.actions.innerHTML = '<button type="button" class="btn btn-default" data-dialog-cancel>Cancel</button><button type="button" class="btn" data-primary data-add-check>Check</button>';
             const input = host.body.querySelector('[data-source-address]');
@@ -447,13 +457,13 @@ export function openAddSourceDialog({ api, initialAddress = '', suggestions = []
                     probe = await api.probe(sourceTarget(address, view));
                     if (probe?.error || !Array.isArray(probe?.found) || !probe.found.length) {
                         busy = false;
-                        return stepOne(probe?.error || 'No skills found here. A source is a repository with skill folders (each with a SKILL.md) or a catalog file.');
+                        return stepOne(probe?.error || tx('No skills found here. A source is a repository with skill folders (each with a SKILL.md) or a catalog file.'));
                     }
                     busy = false;
                     stepTwo();
                 } catch (err) {
                     busy = false;
-                    stepOne(`Couldn’t reach this address: ${err?.message || err}`);
+                    stepOne(fmt('Couldn’t reach this address: {error}', { error: err?.message || err }));
                 }
             };
             host.actions.querySelector('[data-add-check]').addEventListener('click', check);
@@ -476,8 +486,9 @@ export function openAddSourceDialog({ api, initialAddress = '', suggestions = []
             const found = probe.found.slice(0, 12).join(', ') + (probe.found.length > 12 ? ` … +${probe.found.length - 12}` : '');
             const named = picked?.name || probe.suggested_name || displayAddress(address).split('/').filter(Boolean).at(-1) || 'New source';
             host.body.innerHTML = `
-                <p class="ui-status" data-tone="ok">Found ${escapeHtml(plural(probe.found.length, 'skill'))}${probe.suggested_name ? ` — “${escapeHtml(probe.suggested_name)}”` : ''}${probe.owner ? ` by ${escapeHtml(probe.owner)}` : ''}</p>
-                <p class="skills-dialog-note">${escapeHtml(found)}</p>
+                <p class="ui-status" data-tone="ok">${escapeHtml(fmt(`Found {n} ${probe.found.length === 1 ? 'skill' : 'skills'}${probe.suggested_name ? ' — “{name}”' : ''}${probe.owner ? ' by {owner}' : ''}`,
+                    { n: probe.found.length, name: probe.suggested_name, owner: probe.owner }))}</p>
+                <p class="skills-dialog-note" data-i18n-authored>${escapeHtml(found)}</p>
                 ${probe.commit ? `<p class="skills-dialog-note" data-source-view>${escapeHtml(sourceViewSentence(view, probe.commit))}</p>` : ''}
                 ${sourceProblemsHtml(probe.problems || [], { open: true })}
                 ${sourceProbeWarning(probe) ? `<p class="skills-dialog-note" data-source-warning>${sourceProbeWarning(probe)}</p>` : ''}
@@ -488,7 +499,7 @@ export function openAddSourceDialog({ api, initialAddress = '', suggestions = []
                 <p class="skills-dialog-lead">How should skills from this source be installed?</p>
                 ${choiceCardsHtml(trustChoices(), 'review', { label: 'Trust' })}
                 <p class="skills-dialog-note">You choose once. You can change it later in Sources.</p>
-                ${error ? `<p class="ui-status skills-dialog-error" data-tone="danger" role="alert">${escapeHtml(error)}</p>` : ''}`;
+                ${refusalHtml(error)}`;
             host.actions.innerHTML = '<button type="button" class="btn btn-default" data-add-back>Back</button><button type="button" class="btn" data-primary data-add-ok>Add source</button>';
             const trust = bindChoiceCards(host.body.querySelector('[role="radiogroup"]'));
             host.actions.querySelector('[data-add-back]').addEventListener('click', () => stepOne());
@@ -514,8 +525,8 @@ export function openAddSourceDialog({ api, initialAddress = '', suggestions = []
 /** Suggested trust choices and their consequence, before the owner confirms. */
 export function firstStartTrustHtml(rows = []) {
     const choice = (row) => `<div class="skills-first-row" data-row="${escapeHtml(row.id)}">
-                <div class="skills-first-name"><strong>${escapeHtml(row.name)}</strong>${row.markHtml || ''}<span class="skills-first-about">${escapeHtml(row.about || '')}</span></div>
-                <div class="ui-segment-group skills-trust-segments" role="radiogroup" aria-label="${escapeHtml(`How skills from ${row.name} install`)}">
+                <div class="skills-first-name"><strong data-i18n-authored>${escapeHtml(row.name)}</strong>${row.markHtml || ''}<span class="skills-first-about">${escapeHtml(row.about || '')}</span></div>
+                <div class="ui-segment-group skills-trust-segments" role="radiogroup" aria-label="${escapeHtml(fmt('How skills from {source} install', { source: row.name }))}">
                     ${[['trusted', 'Install without review'], ['review', 'Review each skill']].map(([value, label]) => `<button type="button" class="ui-segment${row.trust === value ? ' active' : ''}" role="radio" aria-checked="${row.trust === value ? 'true' : 'false'}" data-trust="${value}">${label}</button>`).join('')}
                 </div></div>`;
     return `<p>Ouroboros comes connected to its public hub. Confirm how its skills install — you do this once.</p>

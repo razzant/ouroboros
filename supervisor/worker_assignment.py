@@ -1092,6 +1092,7 @@ def assign_tasks() -> None:
 
 def _assign_before_capacity():
     """Return None to stop the tick, _CONVERSATION_ONLY for the project fence, else the project pass."""
+    from ouroboros.cancel_intents import active_intents
     from ouroboros.store_hot_facts import statuses_ahead
     from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
                                         observed_cancel_axes, write_task_result)
@@ -1138,12 +1139,15 @@ def _assign_before_capacity():
         return None
     with _queue_lock:
         if any(answer is True for answer in _PAID_AT_LIMIT.values()):  # a payer's reached limit refuses a row
-            planned = []
+            planned, stopping = [], active_intents(_pool().DRIVE_ROOT)  # a Stop may have come while the money was asked
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
-                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
+                task_id = str(task.get("id") or "")
+                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(task_id) is not True:
                     continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
+                if task_id in stopping:
+                    continue  # its Stop writes the end, with the last draft
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
                     # single-use grant returns to its exact pause, never to a
@@ -1153,7 +1157,6 @@ def _assign_before_capacity():
                     revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
                     queue.persist_queue_snapshot(reason="budget_exact_resume_revoked")
                     continue
-                task_id = str(task.get("id") or "")
                 cost_fields = _pool().reconstruct_task_cost(task_id, fields=True, drive_root=_payer(task))
                 if cost_fields.get("cost_accounting_status") != "available":
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
@@ -1161,7 +1164,9 @@ def _assign_before_capacity():
                 from supervisor.restart_retention import returned_before_body
                 from supervisor.restart_returns import its_places_alone
 
-                returned = returned_before_body(task) or {}
+                returned = returned_before_body(task)
+                if returned is None:
+                    continue  # unreadable this once: it proves nothing, and the row waits for the next pass
                 seed = bool(returned.get("seed_return"))  # D5: its given-back attempt never put
                 retry_lineage = bool(
                     int(task.get("_attempt") or 1) > 1 and not seed

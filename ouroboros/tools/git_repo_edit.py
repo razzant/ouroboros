@@ -205,7 +205,7 @@ def shown_target(binding: ResolvedResourceBinding) -> str:
     """The address a result gives a file, one that a read takes back: ``root:path``, a skill reached by path under
     another root by its place in ``runtime_data``, a file outside its root by its absolute path."""
     root, base = ("runtime_data", binding.state_drive_root) if binding.skill_name and binding.root != "skill_payload" \
-        else (binding.root, binding.base_path)
+        else (binding.root, binding.logical_base_path or binding.base_path)
     target = binding.target_path
     return f"{root}:{target.relative_to(base).as_posix()}" if target.is_relative_to(base) else str(target)
 
@@ -422,7 +422,7 @@ def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Se
     # An append leaves the former bytes where they are: the beginning of the file.
     previous, refused = keep(ctx, () if append else [(b, item["content"]) for item, b in zip(items, binding_items)])
     if refused:
-        return publish_no_effect(ctx, f"{refused} Nothing was written.", tool_name="write_file")
+        return publish_no_effect(ctx, refused, tool_name="write_file")
     written: List[str] = []
     said: List[str] = []
     kept: List[str] = []

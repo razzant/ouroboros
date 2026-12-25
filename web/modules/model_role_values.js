@@ -47,9 +47,10 @@ const SOURCE_OPTIONS = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY];
 
 const bindingSlots = slots => slots.filter(({ slot }) => slot === 'main' || FOLLOW_ROLES.has(slot));
 const optionMaps = settings => Object.fromEntries(SOURCE_OPTIONS.map(key => [key, modelRoleMap(settings[key])]));
-export const roleOptionsRead = settings => ({ maps: optionMaps(settings), authored: settings._meta?.role_models_authored,
-    saved: settings._meta?.role_options_saved, routes: Object.fromEntries(
-    bindingSlots(settings._meta?.setup_contract?.modelSlots || []).map(({ settingKey }) => [settingKey, settings[settingKey]])) });
+export const roleOptionsRead = (settings, slots = bindingSlots(settings._meta?.setup_contract?.modelSlots || [])) => ({
+    maps: optionMaps(settings), authored: settings._meta?.role_models_authored, saved: settings._meta?.role_options_saved,
+    connections: apiConnections(settings, settings._meta?.setup_contract?.providerProfiles),
+    routes: Object.fromEntries(slots.map(({ settingKey }) => [settingKey, settings[settingKey]])) });
 
 export const modelRoleValue = (row) => row.routeValue || composeModelSource(row.source, row.model);
 
@@ -623,13 +624,17 @@ function savedOptionBinding(settings, slot) {
     return JSON.stringify([boundRoute(settings, slot), source, accountSource, targetModel, targetAccount]);
 }
 
-/** Saved network identities for Main and its followers; the Local boxes do not rebind their options. */
-function sourceOptionMoves(fresh, body, slots) {
-    const sources = settings => {
+/** Compare network routes as the writer does: without Local boxes, even when they changed the Light proposal on GET. */
+function sourceOptionMoves({ routes, authored, connections }, body, slots) {
+    const light = 'OUROBOROS_MODEL_LIGHT';
+    const sources = changes => {
+        const settings = { ...routes, ...changes };
+        if (Array.isArray(authored) && !authored.includes(light) && !Object.hasOwn(changes, light)
+            && subscriptionSlotDefaults(settings.OUROBOROS_MODEL, '', { connections })) settings[light] = '';
         const rows = modelRoleRows(settings, slots);
         return rows.map(row => modelRoleTarget(row, rows)?.source || DEFAULT_API_PROVIDER);
     };
-    const before = sources(fresh), after = sources({ ...fresh, ...body });
+    const before = sources({}), after = sources(body);
     return slots.filter((slot, i) => before[i] !== after[i]).map(({ slot }) => slot);
 }
 
@@ -658,7 +663,10 @@ export function roleSaveBase(shown, entry, fresh, { wrote = {}, settled = wrote,
             ...(installed && { tier: entry.tier }) },
         readRoute: { ...shown.readRoute, ...sent }, readFallbacks: fallbackChoice ? null : fallbackState(proof || fallbackAfter(fresh, wrote)), fallbackChoice,
         readRetained: proof ? Boolean(proof._meta?.retained_tier) : shown.readRetained, confirmedTier: tiers in settled && Boolean(installed),
-        optionsRead: shown.optionsRead && { ...shown.optionsRead, maps: Object.fromEntries(SOURCE_OPTIONS.map(key => [key, {
+        optionsRead: shown.optionsRead && { ...shown.optionsRead,
+            authored: Array.isArray(shown.optionsRead.authored) && entry.slot.settingKey in wrote
+                ? [...new Set([...shown.optionsRead.authored, entry.slot.settingKey])] : shown.optionsRead.authored,
+            maps: Object.fromEntries(SOURCE_OPTIONS.map(key => [key, {
             ...shown.optionsRead.maps[key], ...(key in settled && { [entry.slot.slot]: entry[MAP_FIELDS[key][0]] }),
         }])), routes: { ...shown.optionsRead.routes, ...(entry.slot.settingKey in settled && { [entry.slot.settingKey]: entry.value }) } },
         tokens: { ...shown.tokens, ...Object.fromEntries(Object.keys(wrote).map(key => [key, undefined])), ...token } };
@@ -728,12 +736,13 @@ export function prepareRoleSave(fresh, shown, entry, { index, draft, ultrafastUn
         && (entry.optionSource !== 'local' || key === MODEL_ACCOUNTS_KEY)) : [];
     for (const key of chooseOptions) body[key] = mine[key];
     const slots = bindingSlots(fresh._meta?.setup_contract?.modelSlots || [entry.slot]);
-    const moved = routeEdited ? sourceOptionMoves(fresh, body, slots) : [], maps = optionMaps(fresh);
+    const currentOptions = roleOptionsRead(fresh, slots), { maps, authored } = currentOptions;
+    const moved = routeEdited ? sourceOptionMoves(currentOptions, body, slots) : [];
     const proposed = slot === 'main' && moved.includes('main') ? proposedOptionRoles(fresh, slots) : [];
     const resets = SOURCE_OPTIONS.flatMap(key => moved.filter(name => maps[key][name] && !proposed.includes(name)
         && !(name === slot && key in body))
         .map(name => ({ key, slot: name, value: maps[key][name] })));
-    const firstMoves = resets.length && shown.optionsRead ? sourceOptionMoves(shown.optionsRead.routes, body, slots) : [];
+    const firstMoves = resets.length && shown.optionsRead ? sourceOptionMoves(shown.optionsRead, body, slots) : [];
     const staleProposal = SOURCE_OPTIONS.some(key => proposed.some(name => {
         const before = shown.optionsRead?.maps[key]?.[name], now = maps[key][name];
         if (![before, now].some(value => Array.isArray(value) ? value.some(Boolean) : Boolean(value))) return false;
@@ -772,9 +781,12 @@ export function prepareRoleSave(fresh, shown, entry, { index, draft, ultrafastUn
     if (roleFieldsChangedElsewhere(fresh, body, { ...asRead, ...readRoute }, entry, option.sourceEdit)) {
         return { moved: 'Not saved. It changed on another device. Discard changes to see it.' };
     }
-    const dependentRoutes = rebind ? slots.filter(follower => slot === 'main' ? FOLLOW_ROLES.has(follower.slot)
+    const networkMove = rebind || moved.length > 0;
+    const dependentRoutes = networkMove ? slots.filter(follower => slot === 'main' ? FOLLOW_ROLES.has(follower.slot)
         : slot === 'light' && follower.slot === 'safety').map(follower => follower.settingKey) : [];
-    const unless = [...(option.keys || []), ...(rebind ? SOURCE_OPTIONS : []), ...dependentRoutes,
+    const proposalMain = routeEdited && slot === 'light' && Array.isArray(authored) && !authored.includes(entry.slot.settingKey)
+        ? ['OUROBOROS_MODEL'] : [];
+    const unless = [...(option.keys || []), ...(networkMove ? SOURCE_OPTIONS : []), ...dependentRoutes, ...proposalMain,
         ...(proposed.includes('fallback') ? [FALLBACKS_KEY] : []),
         ...(binds ? [...routeKeys, tiers] : kept || chooseTier ? [tiers] : [])];
     const held = ultrafast ? { ultrafast: entry.tierBinding, ...(entry.revision && { [CONNECTION_CONDITION]: entry.revision }) } : {};

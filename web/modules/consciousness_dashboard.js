@@ -10,7 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { statusMarkHtml } from './status_mark.js';
 import { controlIcon } from './page_icons.js';
 import { chipHtml } from './skill_presentation.js';
-import { tr, fmt, fmtInto } from './i18n.js';
+import { tr, tx, fmt, fmtInto, isEnglish } from './i18n.js';
 import { failureText, normalizeConsciousness, readConsciousness, readConsciousnessFromState, readPlaces } from './consciousness_api.js';
 import { autonomyOf } from './consciousness_autonomy.js';
 import { CHECK_CHIPS, allowanceText, clockText, consciousnessMark, heldWake, modelRouteWords, safetyLevelOf, splitWakes, durationText, sendsAsHtml, usdText, wakePhaseText, wakeFactsText, wakeCheckChip, wakeCheckText, wakeCostText } from './consciousness_words.js';
@@ -43,7 +43,7 @@ WRITERS.wakeRange = (row, value, options) => {
     const settings = settingsSnapshot();
     const range = options.only ? row.keys.map((key, i) => options.only.includes(key) ? value[i] : settings?.[key]) : value;
     if (range?.[1] !== '' && Number(range?.[0]) > Number(range?.[1])) {
-        return { state: 'refused', effect: '', withheld: '', message: 'The shortest wait is above the longest.', code: 'invalid_value' };
+        return { state: 'refused', effect: '', withheld: '', message: tx('The shortest wait is above the longest.'), code: 'invalid_value' };
     }
     // The untouched value participates in validation, not persistence. Its token still protects that comparison.
     const guards = Object.fromEntries(row.keys.filter((key) => settings?._meta?.tokens?.[key]).map((key) => [key, settings._meta.tokens[key]]));
@@ -76,7 +76,7 @@ export function cardWords(settings, route = null) {
             : !max ? '' : min === max ? `It wakes every ${min}.` : `It picks a moment between ${min} and ${max}.` },
         // The row names the limit as Costs does (a rolling 24 hours, never a calendar day), so its value is the sum alone.
         'consciousness-allowance': { value: !Number.isFinite(allowance) ? '' : Number.isInteger(allowance) ? `$${allowance}` : usdText(allowance) },
-        'consciousness-model': { value: modelRouteWords(route) },
+        'consciousness-model': { value: modelRouteWords(route), authored: true },  // the model's name, or words said there
         'consciousness-safety': { value: safety?.label || '',
             ...(safety?.value === 'full' ? { caption: 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.' } : {}) },
         'consciousness-evolution': { value: 'OUROBOROS_POST_TASK_EVOLUTION' in settings ? whenName(CODECS.evolutionWhen.read(settings)) : '' },
@@ -88,26 +88,28 @@ export function liveWake(snapshot) {
     return (snapshot.recentWakes || []).find((wake) => wake.live) || null;
 }
 
-// Translate the closed host template before inserting its inert values. Old composed sentences remain display-only.
-const phraseText = (text, notice) => notice ? fmt(notice.template, notice.values) : text;
+// Translate the closed host template before inserting its inert values. Old composed sentences remain display-only; the
+// words saved for this very sentence while it was keyed as a code still answer.
+const phraseText = (text, notice) => !notice ? text
+    : (!isEnglish() && tr(text, text, null, { passive: true })) || fmt(notice.template, notice.values);
 export const coverageText = (snapshot) => phraseText(snapshot?.coverage || '', snapshot?.coverageNotice);
 
-/** The headline a reason fills (a refused or failed wake, an unread owner chat or usage ledger), already rendered or
- *  literal legacy English. Its values are not translation input. */
-export function wakeOutcomeDetail(snapshot) {
-    return ['wake_rejected', 'wake_failed', 'allowance_unknown', 'owner_chat_unknown'].includes(snapshot.status)
+/** A headline the host fills with values (a time, an amount, a wake, a reason), rendered from its template; literal
+ *  English where an older server sent a reason without one. Its values are not translation input. */
+export function composedDetail(snapshot) {
+    return snapshot.detailNotice || ['wake_rejected', 'wake_failed', 'allowance_unknown', 'owner_chat_unknown'].includes(snapshot.status)
         ? { text: phraseText(snapshot.detail, snapshot.detailNotice), composed: true } : null;
 }
 
 /** The alarm clock owns the headline, independently of the recent-wake list; `note` only when the host says what
  *  follows from its state (a held wake's allowance). */
 export function headlineView(snapshot) {
-    const outcome = wakeOutcomeDetail(snapshot);
+    const outcome = composedDetail(snapshot);
     const composed = outcome?.composed === true;
-    const text = outcome?.text ?? (snapshot.detail ? tr(snapshot.detail, snapshot.detail) : tr('task.phase.unknown', 'State unknown'));
+    const text = outcome?.text ?? (snapshot.detail ? tx(snapshot.detail, snapshot.detail) : tr('task.phase.unknown', 'State unknown'));
     return { text, ...(composed ? { composed } : {}),
-        position: snapshot.position ? tr(snapshot.position, snapshot.position) : '',
-        ...(snapshot.detailNote ? { note: tr(snapshot.detailNote, snapshot.detailNote) } : {}), moving: snapshot.status === 'thinking' };
+        position: snapshot.position ? tx(snapshot.position, snapshot.position) : '',
+        ...(snapshot.detailNote ? { note: tx(snapshot.detailNote, snapshot.detailNote) } : {}), moving: snapshot.status === 'thinking' };
 }
 
 const causeWord = (row) => (row.cause === 'own' ? tr('task.title.own_time', 'Own time') : row.cause === 'started' ? tr('consciousness.started_work', 'Started work') : row.label || row.cause.replace(/^place:/, ''));
@@ -219,7 +221,7 @@ export function wakeRowHtml(wake, { open = false } = {}) {
             <details class="ui-disclosure consciousness-wake-more"${open ? ' open' : ''}><summary>${escapeHtml(tr('consciousness.details', 'Details'))}</summary>
                 ${note}${counts ? `<p class="consciousness-wake-facts">${counts}</p>` : ''}
                 ${checks.map((words) => `<p class="consciousness-wake-facts">${escapeHtml(words)}</p>`).join('')}
-                ${costDetail ? `<p class="consciousness-wake-facts">${escapeHtml(tr(costDetail, costDetail))}</p>` : ''}
+                ${costDetail ? `<p class="consciousness-wake-facts">${escapeHtml(tx(costDetail, costDetail))}</p>` : ''}
                 ${cost ? '' : `<p class="consciousness-wake-facts">${escapeHtml(tr('consciousness.cost_unknown', 'Cost unknown'))}</p>`}${door}
             </details>
         </div>

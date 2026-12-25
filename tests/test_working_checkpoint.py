@@ -440,7 +440,7 @@ def test_a_new_attempt_names_no_last_call_its_predecessors_provider_answered(tmp
     monkeypatch.setattr("ouroboros.owner_mailbox.write_task_message", lambda *a, **k: True)
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
     usage: dict = {}
-    wc.resume_from_working(registry, wc.load_recovery(registry._ctx), [], {}, usage, set())
+    wc.resume_from_working(registry, wc.load_recovery(registry._ctx, handoff), [], {}, usage, set())
     assert usage["cost"] == 3.0 and usage[STANDARD_RETRY_KEY] == 1 and usage["_task_attempt"] == attempt
     execution = model_execution_projection(usage)
     assert execution["requested_model"] == "same-model"

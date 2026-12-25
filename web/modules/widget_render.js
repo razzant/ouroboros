@@ -7,10 +7,13 @@
 // `view` is the mount's live state: `{ state, status, componentState, formValues, pendingActions, visibleKeys }`
 // (a rendered component adds its key to `visibleKeys`). Every host that mounts the markup reconciles it in place with
 // `patchWidgetChildren` (a data update never detaches a retained control) and keeps its charts with `syncWidgetCharts`.
+// The declaration's labels are the skill's interface and translate with the page; what its routes answer (a value, a
+// cell, a card, an entry) is someone's data, marked `data-i18n-authored` so that it is never asked of the translator.
 import { cleanExtensionRoute } from './api_client.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { chartConfig, formatNumber, getPath, renderChartDataTable, renderTableCell } from './widget_chart.js';
 import { applyChartTheme, paintChartSeries } from './theme_palette.js';
+import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml, renderMarkdownSafe } from './utils.js';
 import { normalizeTone, renderSafeField } from './ui_helpers.js';
 
@@ -125,10 +128,17 @@ export function renderWidgetJson(value, label = 'JSON') {
     return `<details class="widget-json"><summary>${name}</summary><pre class="scroll-fade-y" data-widget-scroll-region="${name}"><code>${escapeHtml(JSON.stringify(value, null, 2))}</code></pre></details>`;
 }
 
+/** The line under an action's control. What the skill's route answered (`data`) is its own words, shown as written;
+ *  `own`: the page says it itself. */
+export function actionFeedbackOf(outcome, data = {}, own = false) {
+    const answer = outcome === 'error' ? data.error : data.message;
+    return { status: outcome, authored: Boolean(answer) && !own,
+        message: answer || (outcome === 'error' ? 'Action failed.' : outcome === 'loading' ? 'Working…' : 'Completed.') };
+}
 function renderActionFeedback(componentState, key) {
     const feedback = componentState[`feedback:${key}`];
     if (!feedback) return '';
-    return `<div class="widget-status ui-status" data-widget-feedback="${escapeHtml(key)}" data-state="${escapeHtml(feedback.status)}" data-tone="${normalizeTone(feedback.status)}" role="status" aria-live="polite">${escapeHtml(feedback.message)}</div>`;
+    return `<div class="widget-status ui-status" data-widget-feedback="${escapeHtml(key)}" data-state="${escapeHtml(feedback.status)}" data-tone="${normalizeTone(feedback.status)}" role="status" aria-live="polite"${feedback.authored ? ' data-i18n-authored' : ''}>${escapeHtml(feedback.message)}</div>`;
 }
 
 function renderComponentBody(ctx, component, view, treePath, inheritedTarget = '') {
@@ -176,9 +186,8 @@ function renderComponentBody(ctx, component, view, treePath, inheritedTarget = '
         return `<section class="widget-group widget-group-${layout}${columnClass}">${heading}${description}<div class="widget-group-components">${children}</div></section>`;
     }
     if (type === 'metric') {
-        const raw = Object.prototype.hasOwnProperty.call(component, 'value')
-            ? component.value
-            : getPath(data, component.path || '', undefined);
+        const declared = Object.prototype.hasOwnProperty.call(component, 'value');
+        const raw = declared ? component.value : getPath(data, component.path || '', undefined);
         const text = typeof raw === 'string' ? raw.trim() : '';
         const numericValue = text ? Number(text) : Number.NaN;
         const numericText = Number.isFinite(numericValue);
@@ -196,14 +205,14 @@ function renderComponentBody(ctx, component, view, treePath, inheritedTarget = '
         const rendered = missing
             ? '—'
             : (typeof raw === 'number' || numericText ? formatNumber(raw, component.precision) : String(raw));
+        const written = !declared && !missing && typeof raw === 'string' && !numericText;
         const tone = normalizeTone(component.tone);
-        return `<div class="widget-metric" data-tone="${escapeHtml(tone)}"><span>${escapeHtml(component.label || '')}</span><strong>${escapeHtml(rendered)}${!missing && component.unit ? ` <small>${escapeHtml(component.unit)}</small>` : ''}</strong></div>`;
+        return `<div class="widget-metric" data-tone="${escapeHtml(tone)}"><span>${escapeHtml(component.label || '')}</span><strong>${written ? `<span data-i18n-authored>${escapeHtml(rendered)}</span>` : escapeHtml(rendered)}${!missing && component.unit ? ` <small>${escapeHtml(component.unit)}</small>` : ''}</strong></div>`;
     }
     if (type === 'callout') {
-        const value = Object.prototype.hasOwnProperty.call(component, 'text')
-            ? component.text
-            : getPath(data, component.path || '', '');
-        return `<div class="widget-callout" data-tone="${escapeHtml(normalizeTone(component.tone, 'info'))}">${escapeHtml(value ?? '')}</div>`;
+        const declared = Object.prototype.hasOwnProperty.call(component, 'text');
+        const value = declared ? component.text : getPath(data, component.path || '', '');
+        return `<div class="widget-callout" data-tone="${escapeHtml(normalizeTone(component.tone, 'info'))}"${declared ? '' : ' data-i18n-authored'}>${escapeHtml(value ?? '')}</div>`;
     }
     if (type === 'status') {
         const current = status[target] || 'idle';
@@ -217,24 +226,24 @@ function renderComponentBody(ctx, component, view, treePath, inheritedTarget = '
         const rows = fields.map((field) => {
             const label = escapeHtml(field.label || field.path || '');
             const value = getPath(data, field.path, '—');
-            return `<div class="widget-kv-row"><span>${label}</span><strong>${escapeHtml(value)}</strong></div>`;
+            return `<div class="widget-kv-row"><span>${label}</span><strong data-i18n-authored>${escapeHtml(value)}</strong></div>`;
         }).join('');
         return `<div class="widget-kv">${rows || '<div class="muted">No data.</div>'}</div>`;
     }
     if (type === 'key_value') {
         const rows = getPath(data, component.items_key || component.path || '', []);
         if (!Array.isArray(rows) || !rows.length) return '';
-        return `<div class="widget-kv">${rows.map((row) => `<div class="widget-kv-row"><span>${escapeHtml(row?.key || row?.label || '')}</span><strong>${escapeHtml(row?.value ?? '')}</strong></div>`).join('')}</div>`;
+        return `<div class="widget-kv" data-i18n-authored>${rows.map((row) => `<div class="widget-kv-row"><span>${escapeHtml(row?.key || row?.label || '')}</span><strong>${escapeHtml(row?.value ?? '')}</strong></div>`).join('')}</div>`;
     }
     if (type === 'table') {
         const rows = getPath(data, component.path || '', []);
         const cols = component.columns || [];
         if (!Array.isArray(rows)) return '<div class="muted">No rows.</div>';
-        return `<div class="widget-table-wrap scroll-fade-x" data-widget-scroll-region="${escapeHtml(component.label || 'Table')}"><table class="widget-table"><thead><tr>${cols.map((c) => `<th>${escapeHtml(c.label || c.path || '')}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${cols.map((c) => `<td data-label="${escapeHtml(c.label || c.path || '')}">${renderTableCell(row, c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+        return `<div class="widget-table-wrap scroll-fade-x" data-widget-scroll-region="${escapeHtml(component.label || 'Table')}"><table class="widget-table"><thead><tr>${cols.map((c) => `<th>${escapeHtml(c.label || c.path || '')}</th>`).join('')}</tr></thead><tbody data-i18n-authored>${rows.map((row) => `<tr>${cols.map((c) => `<td data-label="${escapeHtml(c.label || c.path || '')}">${renderTableCell(row, c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
     if (type === 'markdown') {
         const value = component.text ?? getPath(data, component.path || '', '');
-        return `<div class="widget-markdown ui-rich-content">${renderMarkdownSafe(value)}</div>`;
+        return `<div class="widget-markdown ui-rich-content" data-i18n-authored>${renderMarkdownSafe(value)}</div>`;
     }
     if (type === 'json') {
         const value = component.path ? getPath(data, component.path, {}) : data;
@@ -295,26 +304,26 @@ function renderComponentBody(ctx, component, view, treePath, inheritedTarget = '
             ));
         }
         const passiveTarget = inheritedTarget ? target : '';
-        return `<div class="widget-gallery">${items.map((item, idx) => renderComponent(ctx, { ...item, type: item.type || 'image' }, view, `${treePath}.gallery.${idx}`, passiveTarget)).join('')}</div>`;
+        return `<div class="widget-gallery" data-i18n-authored>${items.map((item, idx) => renderComponent(ctx, { ...item, type: item.type || 'image' }, view, `${treePath}.gallery.${idx}`, passiveTarget)).join('')}</div>`;
     }
     if (type === 'progress') {
         const value = Number(getPath(data, component.path || component.value_key || 'progress', 0));
         const bounded = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
         const label = component.label_key ? getPath(data, component.label_key, '') : '';
-        return `<div class="widget-progress"><progress max="100" value="${bounded}"></progress><span>${bounded}%${label ? ` · ${escapeHtml(label)}` : ''}</span></div>`;
+        return `<div class="widget-progress"><progress max="100" value="${bounded}"></progress><span>${bounded}%${label ? ` · <span data-i18n-authored>${escapeHtml(label)}</span>` : ''}</span></div>`;
     }
     // Host-owned map renderer; no skill-supplied JS reaches the SPA origin.
     if (type === 'map') {
         const markers = Array.isArray(component.markers) ? component.markers : [];
         const list = markers.length
-            ? `<ul class="widget-map-list">${markers.map((m) => `<li><strong>${escapeHtml(m.label || `${m.lat}, ${m.lon}`)}</strong>${m.popup ? ` — ${escapeHtml(m.popup)}` : ''}</li>`).join('')}</ul>`
+            ? `<ul class="widget-map-list" data-i18n-authored>${markers.map((m) => `<li><strong>${escapeHtml(m.label || `${m.lat}, ${m.lon}`)}</strong>${m.popup ? ` — ${escapeHtml(m.popup)}` : ''}</li>`).join('')}</ul>`
             : '<div class="muted">No map markers.</div>';
         return `<div class="widget-map" data-widget-map-config="${escapeHtml(JSON.stringify({ tiles_url: component.tiles_url, markers }))}">${list}</div>`;
     }
     if (type === 'calendar') {
         const items = Array.isArray(component.items) ? component.items : (Array.isArray(getPath(data, component.path || '', [])) ? getPath(data, component.path || '', []) : []);
         if (!items.length) return '<div class="muted">No calendar entries.</div>';
-        const rows = items.map((item) => `<li class="widget-calendar-row"><strong>${escapeHtml(item.label || '—')}</strong>${item.start ? ` <span class="muted">${escapeHtml(item.start)}${item.end ? ' → ' + escapeHtml(item.end) : ''}</span>` : ''}${item.row ? ` <em>${escapeHtml(item.row)}</em>` : ''}</li>`).join('');
+        const rows = items.map((item) => `<li class="widget-calendar-row" data-i18n-authored><strong>${escapeHtml(item.label || '—')}</strong>${item.start ? ` <span class="muted">${escapeHtml(item.start)}${item.end ? ' → ' + escapeHtml(item.end) : ''}</span>` : ''}${item.row ? ` <em>${escapeHtml(item.row)}</em>` : ''}</li>`).join('');
         return `<div class="widget-calendar"><ul class="widget-calendar-list">${rows}</ul></div>`;
     }
     if (type === 'kanban') {
@@ -341,11 +350,11 @@ function renderComponentBody(ctx, component, view, treePath, inheritedTarget = '
                 <div class="widget-kanban-col-head"><strong>${escapeHtml(col.label || colKey)}</strong></div>
                 ${cards.map((c, idx) => {
                     const cardId = c.id || `${colKey}-${idx}`;
-                    const move = moveRoute ? `<label class="widget-kanban-move"><span>Move to</span><select class="ui-control" aria-label="${escapeHtml(`Move to column for ${c.label || c.title || cardId}`)}" data-widget-kanban-move data-widget-kanban-card-id="${escapeHtml(cardId)}"${busy ? ' disabled' : ''}>${columns.map((option) => {
+                    const move = moveRoute ? `<label class="widget-kanban-move"><span>Move to</span><select class="ui-control" aria-label="${escapeHtml(fmt('Move to column for {card}', { card: c.label || c.title || cardId }))}" data-widget-kanban-move data-widget-kanban-card-id="${escapeHtml(cardId)}"${busy ? ' disabled' : ''}>${columns.map((option) => {
                         const optionKey = option.id || option.label;
                         return `<option value="${escapeHtml(optionKey)}"${String(optionKey) === String(colKey) ? ' selected' : ''}>${escapeHtml(option.label || optionKey)}</option>`;
                     }).join('')}</select></label>` : '';
-                    return `<div class="widget-kanban-card" draggable="${busy ? 'false' : 'true'}" data-widget-kanban-card="${escapeHtml(cardId)}"><span>${escapeHtml(c.label || c.title || '—')}</span>${move}</div>`;
+                    return `<div class="widget-kanban-card" draggable="${busy ? 'false' : 'true'}" data-widget-kanban-card="${escapeHtml(cardId)}"><span data-i18n-authored>${escapeHtml(c.label || c.title || '—')}</span>${move}</div>`;
                 }).join('')}${empty}
             </div>`;
         }).join('');

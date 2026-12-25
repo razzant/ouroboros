@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { bindModelChooser, matchingModelOptions, modelChooserHtml, MODEL_ID_HELP, modelOptions } from '../modules/model_chooser.js';
 import { appendHtml, domDouble } from './dom_double.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 test('model suggestions filter values and labels without a result-count ceiling', () => {
     const items = Array.from({ length: 40 }, (_, i) => ({ value: `provider/model-${i}`, label: `Reasoner ${i}` }));
@@ -76,4 +77,12 @@ test('an empty suggestion list leaves one help line, without a popup over the fo
 test('the chooser positions against the input and protects its labelled field', () => {
     const source = readFileSync(new URL('../modules/model_chooser.js', import.meta.url), 'utf8');
     assert.match(source, /bindPopoverPosition\(popup, \{ anchor: input, field: input\.closest\('\.ui-field'\) \|\| input \}\)/);
+});
+
+test('a model or a host is shown as written and never asked of the translator; the page\'s own options and notes are', () => {
+    const { page, asked } = overlaid(() => modelChooserHtml('aria-label="Model"', '', 'models', [{ value: '', label: 'Engine default model' }, { value: 'settings', label: 'Settings' },
+        { value: 'quill-1', label: 'Quill One', meta: '$4 in' }, { value: 'quill-2', label: 'quill-2 (shipped list)' }, 'quill@private.test']));
+    assert.deepEqual(page.querySelectorAll('[data-model-value]').map((option) => option.textContent), ['Engine default model', 'Settings', 'Quill One $4 in', 'quill-2 (shipped list)', 'quill@private.test']);
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Engine default model', '{model} (shipped list)', 'Choose a model']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

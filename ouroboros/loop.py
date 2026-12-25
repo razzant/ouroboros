@@ -360,6 +360,9 @@ def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_ca
             fit_candidate=functools.partial(_measure_tool_result_batch, tools._ctx, next_send=limit, trial_money={},
                 round_id=f"{limit.accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{limit.round_idx}"),
             **({"ended_by": ended_by} if ended_by is not None else {}))  # an ordinary batch's call stays as it was
+    except BudgetExceeded:
+        working_checkpoint.save_or_log(limit, "post_batch")  # its pause may wait for what still runs: a death there keeps them
+        raise
     except ModelWaitInterrupted as error:
         if not pause_control_kind(error):
             raise

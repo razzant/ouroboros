@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { CHAT_NOT_READ, ROOM_SERVER_NOTE, ROOM_SERVER_OWN_NOTE, SERVER_OLDER, sameChoice } from '../modules/composer_model.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { routingOf, takeAsked } from '../modules/model_routing.js';
 import { closeModelSheet, openModelSheet } from '../modules/model_sheet.js';
@@ -2101,6 +2102,13 @@ test('rules that wait for the owner\'s answer say so on the closed capsule, in a
     r.controls.syncState(r.state({ model_routing: RULES('r5', { policy_needs_confirmation: true, needs_confirmation: true }) }));
     assert.deepEqual([r.value(), r.el.dataset.attention], ['By my rules', 'true']);
     assert.equal(r.modelHead.getAttribute('aria-label'), 'Model for new work here: by your rules. Needs your confirmation.');
+    // On another interface language its two sentences are asked for, never the line they make.
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { 'code:model.head.rules': { text: 'Модель новой работы здесь: по вашим правилам.' } } });
+    r.controls.syncState(r.state({ model_routing: RULES('r5', { policy_needs_confirmation: true, needs_confirmation: true }) }));
+    assert.equal(tx(r.modelHead.getAttribute('aria-label')), 'Модель новой работы здесь: по вашим правилам. Needs your confirmation.');
+    assert.deepEqual(pendingMisses().filter((key) => /правилам|confirmation/.test(key)), []);
+    applyPayload({ language: '', english: true, entries: {} });
     await r.open();
     assert.match(leadOf(r), /wait for your confirmation of what they send\. Until then, new tasks here do not start\. Select “By my rules” to review\./);
     assert.doesNotMatch(leadOf(r), /choose which model leads/, 'no task is promised to start meanwhile');

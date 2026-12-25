@@ -8,6 +8,8 @@ This book keeps three layers current. **Structural**: the components, modules, e
 
 - [1. High-Level Architecture](architecture/01-high-level-architecture.md)
 - [1.1 Module Directory](architecture/01-module-directory.md)
+- [1.2 Module Directory: Mind](architecture/01-2-mind-module-directory.md)
+- [1.3 Module Directory: Work](architecture/01-3-work-module-directory.md)
 - [2. Startup / Onboarding Flow](architecture/02-startup-onboarding-flow.md)
 - [3. Web UI Pages & Buttons](architecture/03-web-ui-pages-and-buttons.md)
 - [3.1 Chat and Projects](architecture/03-web-ui-rooms-and-chat.md)
@@ -15,14 +17,25 @@ This book keeps three layers current. **Structural**: the components, modules, e
 - [4. Server API Endpoints](architecture/04-server-api-endpoints.md)
 - [4.1 Live Connection of a Page](architecture/04-socket.md)
 - [5. Supervisor Loop](architecture/05-supervisor-loop.md)
+- [5.1 Holding, Stopping & Finishing Work](architecture/05-1-holding-stopping-finishing.md)
 - [6.1 Agent Core — Loop, Tools & Safety](architecture/06-1-loop-tools-and-safety.md)
 - [6.2 Agent Core — Model Calls, Usage & Budget](architecture/06-2-model-calls-and-budget.md)
 - [6.3 Agent Core — Delegated Subagents & Vendor Maintenance](architecture/06-3-delegation-and-subagents.md)
 - [6.4 Agent Core — Self-Modification & Review Stack](architecture/06-4-self-change-and-review.md)
-- [6.5 Agent Core — Planning, Memory, Skills & External Tools](architecture/06-5-planning-memory-and-skills.md)
-- [6.6 Agent Core — Context Fitting & Caching](architecture/06-6-context-fitting-and-caching.md)
+- [6.5 Agent Core — Plans & Skills](architecture/06-5-planning-memory-and-skills.md)
+- [6.6 Agent Core — Context Fitting](architecture/06-6-context-fitting-and-caching.md)
+- [6.7 Agent Core — Results & Routing](architecture/06-7-results-and-routing.md)
+- [6.8 Agent Core — Waits, Pauses & Saved Work](architecture/06-8-waits-pauses-and-saved-work.md)
 - [6.9 Agent Core — Delegated Runs](architecture/06-9-delegated-runs.md)
+- [6.10 Agent Core — How a Review Runs](architecture/06-10-how-a-review-runs.md)
+- [6.11 Agent Core — Memory](architecture/06-11-memory.md)
+- [6.12 Agent Core — Routes & Cache](architecture/06-12-routes.md)
+- [6.13 Agent Core — My Own Life](architecture/06-13-my-own-life.md)
+- [6.14 Agent Core — Files, Records & Web](architecture/06-14-files-records-and-web.md)
+- [6.15 Agent Core — Projects & Notes](architecture/06-15-notes.md)
+- [6.16 Agent Core — Special Routes](architecture/06-16-special-routes.md)
 - [7. Configuration (ouroboros/config.py)](architecture/07-configuration.md)
+- [7.1 Saving, Keys & Providers](architecture/07-saving.md)
 - [8. Git Branching, CI, and Build](architecture/08-git-branching-ci-and-build.md)
 - [9. Shutdown & Process Cleanup](architecture/09-shutdown-and-process-cleanup.md)
 - [10. Key Invariants](architecture/10-key-invariants.md)
@@ -35,7 +48,7 @@ This book keeps three layers current. **Structural**: the components, modules, e
 
 ## Reference Atlas
 
-- [DEVELOPMENT.md](DEVELOPMENT.md) — changing my body: authority, naming, size, governance, review, kinds of change, CI.
+- [DEVELOPMENT.md](DEVELOPMENT.md) — how I change my body, a chapter for each kind of change.
 - [DESIGN.md](DESIGN.md) — my interface and host-styled widgets (`web/ui.css`). Always read before designing one or its mockup, in any folder (`start_task`: `context_requires_self_body_docs=True`).
 - [PERSISTENCE.md](PERSISTENCE.md) — my data folder: forms, writers, lifetimes, effects of a deletion.
 - [CLIENT_CONTRACT.md](CLIENT_CONTRACT.md) — client rules beyond `GET /api/contract`: order, outcomes, identities, cards.

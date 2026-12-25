@@ -1403,7 +1403,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
     if receipt.status == "applied":
         from ouroboros.context_renewal import publish_reclaimed_transcript
 
-        publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
+        publish_reclaimed_transcript(ctx, rebuilt, by=f"{(policy or {}).get('by', 'refusal_pass') if cause == 'context_size' else cause}:{rung}")
         if policy is not None:
             policy["facts_priced"] = True
     elif first:

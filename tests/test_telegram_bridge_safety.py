@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -149,7 +150,8 @@ def test_slash_messages_are_not_injected(tmp_path, monkeypatch):
     refused, help_reply = FakeTelegramClient.instances[-1].sent
     for chat_id, text in (refused, help_reply):
         assert chat_id == 42 and "Telegram skill's settings" in text
-    assert "strict mode" in refused[1] and "full_access" in help_reply[1]
+    assert "This command" in refused[1] and "strict mode" in refused[1], "a path or a sentence with a slash goes through"
+    assert "full_access" in help_reply[1]
 
 
 @pytest.mark.parametrize("said,strict,safe,full", [
@@ -163,6 +165,17 @@ def test_a_mode_keeps_only_host_commands_from_the_phone(tmp_path, said, strict, 
     """Strict takes no command, safe those that read a state; a path is words in every mode."""
     plugin = _load_plugin(tmp_path)
     assert [plugin._translate_command(said, mode) for mode in ("strict", "safe", "full_access")] == [strict, safe, full]
+
+
+def test_help_names_in_each_mode_exactly_the_commands_it_lets_through(tmp_path):
+    plugin = _load_plugin(tmp_path)
+    words = plugin._LOCALIZED_TEXTS["en"]["help_text"]
+    added = {mode: re.findall(r"`(/[^`]+)`", words.split(f"**{mode}** — ")[1].split("\n")[0])
+             for mode in ("strict", "safe_commands", "full_access")}
+    assert added["strict"] == [] and "/status" in added["safe_commands"] and "/restart" in added["full_access"]
+    for mode in added:
+        passed = [said for said in sum(added.values(), []) if plugin._translate_command(said, mode) == said]
+        assert passed == [said for name in list(added)[:list(added).index(mode) + 1] for said in added[name]]
 
 
 def test_full_access_injects_raw_slash_commands(tmp_path, monkeypatch):
