@@ -52,6 +52,8 @@ def _overlap(intervals):
 
 
 def _causal_path(actors, edges, complete):
+    """``seconds`` stays None unless every interval and edge was seen, because a wait can go unseen and tasks that ran
+    side by side do not add up; ``observed_seconds`` is only the part that was seen."""
     intervals = {actor["id"]: _interval(actor) for actor in actors}
     lengths = {key: end - start for key, value in intervals.items() if value for start, end in [value]}
     paths = {key: [key] for key in lengths}

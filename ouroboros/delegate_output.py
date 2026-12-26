@@ -1060,6 +1060,38 @@ def _without_earlier_output(primary: dict) -> dict:
     return {key: value for key, value in primary.items() if key not in (*_EARLIER_FIELDS, _EARLIER_READ)}
 
 
+def terminal_answer_identity(detail: dict, run_id: str) -> str:
+    """Bind the original terminal revision and primary metadata without keeping its preview twice."""
+    from ouroboros.delegate_custody_usage import summary_of
+    from ouroboros.utils import sha256_text
+
+    stamp, primary = _terminal_answer_stamp(detail), detail.get("primaryOutput")
+    text = primary.get("text") if isinstance(primary, dict) else None
+    if not stamp or run_id not in stamp[0] or not isinstance(text, str) or not text.strip():
+        return ""
+    return sha256_text(json.dumps((sorted(stamp[0]), *stamp[1:], summary_of(detail).get("outputConformance"),
+                                   _without_earlier_output(primary)), sort_keys=True, ensure_ascii=True))
+
+
+def kept_terminal_identity(root: Any, run_id: str, stamp: Any) -> str:
+    """The succeeded terminal a review's saved final was read from: its own ``stamp`` or, where it was saved before
+    finals were stamped, that of the run's own observation this host retained, read once by its address and under the
+    run's name. "" where neither is usable (never kept, damaged): only the final's exact bytes can prove it then. An
+    observation that exists but does not read now raises, so the read it would settle stays owed."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.review_seat_outcome import read_gap, retained_terminal_detail
+
+    if stamp or not ((entry := run(root, run_id)) and entry.terminal_source):
+        return str(stamp or "")
+    try:
+        detail = retained_terminal_detail(root, entry.task_id, run_id, "succeeded", entry.terminal_source, require_name=True)
+    except (OSError, ValueError) as exc:
+        if read_gap(exc):
+            raise
+        return ""
+    return terminal_answer_identity(detail, run_id) if detail else ""
+
+
 def earlier_read_retry(primary: Any) -> str:
     """The retry class of this host's own failed read of the earlier assistant output: ``transient`` while a later
     read may still deliver it (or the engine's own answer about it), ``changed_input`` when none can; "" otherwise."""
@@ -1067,7 +1099,8 @@ def earlier_read_retry(primary: Any) -> str:
     return str(note.get("retry") or "") if isinstance(note, dict) else ""
 
 
-def resolve_terminal_primary(gateway: Any, run_id: str, detail: dict, *, timeout_sec: Optional[float] = None) -> tuple:
+def resolve_terminal_primary(gateway: Any, run_id: str, detail: dict, *, timeout_sec: Optional[float] = None,
+                             expected_store: str = "", halt: Any = lambda: None) -> tuple:
     """The terminal's final answer (B) resolved by its own check, with the earlier assistant output (A) read once beside
     it: ``(primary_output, full_ok, disclosure)`` of ``_resolve_full_primary_output`` for B, A's fields added.
 
@@ -1075,13 +1108,15 @@ def resolve_terminal_primary(gateway: Any, run_id: str, detail: dict, *, timeout
     are never trusted and never sent on. B keeps the size-or-preview-prefix check of an engine that announces no opt-in
     (or none yet known); an engine that announces it states the contract of both files, so its B is read with strict
     UTF-8 and its preview as a prefix (``check="prefix"``). ``timeout_sec`` bounds the catalog and the opt-in read like
-    the caller's own observation."""
+    the caller's own observation. ``halt`` is asked after each read of A: what it raises leaves the rest, B too, unread."""
     observed = detail.get("primaryOutput")
     if not isinstance(observed, dict):
         return _resolve_full_primary_output(gateway, run_id, observed)
     observed = _without_earlier_output(observed)
-    addon, announced = _earlier_addon(gateway, run_id, detail, observed, timeout_sec=timeout_sec)
-    primary, ok, disclosure = _resolve_full_primary_output(gateway, run_id, observed,
+    addon, announced = _earlier_addon(gateway, run_id, detail, observed, timeout_sec=timeout_sec,
+                                      expected_store=expected_store, halt=halt)
+    halt()
+    primary, ok, disclosure = _resolve_full_primary_output(gateway, run_id, observed, expected_store=expected_store,
                                                            check="prefix" if announced else "size_or_prefix")
     return ({**primary, **addon} if addon else primary), ok, disclosure
 
@@ -1110,23 +1145,39 @@ def refresh_terminal_primary(gateway: Any, run_id: str, detail: dict, retained: 
     return ({**primary, **kept} if kept else primary), ok, disclosure
 
 
-def earlier_output_read(gateway: Any, run_id: str, detail: dict, *, timeout_sec: Optional[float] = None) -> dict:
-    """Only A's fields, read through the opt-in for the observation ``detail`` (a reader that already holds B whole)."""
+def earlier_output_read(gateway: Any, run_id: str, detail: dict, *, timeout_sec: Optional[float] = None,
+                        expected_store: str = "", owed: bool = False, halt: Any = lambda: None) -> dict:
+    """Only A's fields, read through the opt-in for the observation ``detail`` (a reader that already holds B whole).
+    ``halt`` is asked after each read."""
     observed = detail.get("primaryOutput")
+    if owed and (not terminal_answer_identity(detail, run_id) or gateway is not None and
+                 (not callable(getattr(gateway, "operations", None)) or
+                  not callable(getattr(gateway, "get_run_with_earlier_output", None)))):
+        return {_EARLIER_READ: {"stage": "detail", "retry": "transient", "reason": "terminal_not_readable"}}
     if not isinstance(observed, dict):
         return {}
-    return _earlier_addon(gateway, run_id, detail, _without_earlier_output(observed), timeout_sec=timeout_sec)[0]
+    earlier = _earlier_addon(gateway, run_id, detail, _without_earlier_output(observed),
+                            timeout_sec=timeout_sec, expected_store=expected_store, halt=halt)[0]
+    halt()
+    if owed and earlier.get(_EARLIER_FIELDS[1]) == "terminal_identity_mismatch":
+        earlier[_EARLIER_READ] = {"stage": "detail", "retry": "transient"}
+    return earlier
 
 
-def _earlier_read_failure(stage: str, exc: Exception) -> Dict[str, Any]:
+def _earlier_read_failure(stage: str, exc: Exception, *, expected_store: str = "") -> Dict[str, Any]:
     from ouroboros.delegate_capture_attempt import failure_retry
+    from ouroboros.delegate_custody import answering_store_id
 
-    return {"stage": stage, "retry": failure_retry(exc),
+    # A run-detail 404 can come from a replaced store even after a good handshake. An
+    # artifact gap within the attested observation remains a different/no-content fact.
+    unproved = (stage == "detail" and getattr(exc, "status_code", 0) == 404
+                and (not expected_store or answering_store_id(exc) != expected_store))
+    return {"stage": stage, "retry": "transient" if unproved else failure_retry(exc),
             "reason": truncate_review_artifact(f"{getattr(exc, 'code', type(exc).__name__)}: {exc}", 300)}
 
 
-def _earlier_addon(gateway: Any, run_id: str, detail: dict, observed: dict, *,
-                   timeout_sec: Optional[float] = None) -> Tuple[Dict[str, Any], bool]:
+def _earlier_addon(gateway: Any, run_id: str, detail: dict, observed: dict, *, timeout_sec: Optional[float] = None,
+                   expected_store: str = "", halt: Any = lambda: None) -> Tuple[Dict[str, Any], bool]:
     """``(A's fields, whether this engine announces the opt-in)`` for a successful terminal with an answer; ``({},
     False)`` where no earlier answer applies to the observation or the transport has no opt-in.
 
@@ -1153,19 +1204,23 @@ def _earlier_addon(gateway: Any, run_id: str, detail: dict, observed: dict, *,
             return {}, False
     except ClaudexorUnavailable as exc:
         return {_EARLIER_READ: _earlier_read_failure("catalog", exc)}, False
+    halt()
     try:
         extra = gateway.get_run_with_earlier_output(run_id, timeout_sec=timeout_sec)
     except ClaudexorUnavailable as exc:
+        expected = _store_for_404(exc, gateway, expected_store)
         return {_EARLIER_FIELDS[1]: "terminal_read_unavailable",
-                _EARLIER_READ: _earlier_read_failure("detail", exc)}, True
+                _EARLIER_READ: _earlier_read_failure("detail", exc, expected_store=expected)}, True
+    halt()
     updated = extra.get("primaryOutput") if isinstance(extra, dict) else None
     if (not isinstance(updated, dict) or _terminal_answer_stamp(extra) != stamp
             or observed != {key: value for key, value in updated.items() if key not in _EARLIER_FIELDS}):
         return {_EARLIER_FIELDS[1]: "terminal_identity_mismatch"}, True
-    return _earlier_output_fields(gateway, run_id, updated, timeout_sec=timeout_sec), True
+    return _earlier_output_fields(gateway, run_id, updated, timeout_sec=timeout_sec, expected_store=expected_store), True
 
 
-def _earlier_output_fields(gateway: Any, run_id: str, primary: dict, *, timeout_sec: Optional[float] = None) -> dict:
+def _earlier_output_fields(gateway: Any, run_id: str, primary: dict, *, timeout_sec: Optional[float] = None,
+                           expected_store: str = "") -> dict:
     """The opt-in answer's A, checked against the engine's own report of it: ``bytes`` is the file's whole size and
     the engine masks neither the inline text nor the served artifact (claudexor control-api ``primary-output.ts``,
     ``artifact-read.ts``), so an untruncated text matches it byte for byte and a preview's artifact is read exactly
@@ -1189,12 +1244,21 @@ def _earlier_output_fields(gateway: Any, run_id: str, primary: dict, *, timeout_
         if not exact:
             return {unavailable: "malformed_earlier_output"}
     earlier = {key: earlier[key] for key in ("path", "text", "bytes", "truncated")}
-    complete, ok, disclosure = _resolve_full_primary_output(gateway, run_id, earlier, check="exact", timeout_sec=timeout_sec)
+    complete, ok, disclosure = _resolve_full_primary_output(gateway, run_id, earlier, check="exact",
+                                                          timeout_sec=timeout_sec, expected_store=expected_store)
     return {field: complete} if ok else {unavailable: "artifact_unavailable", _EARLIER_READ: {"stage": "artifact", **disclosure}}
 
 
+def _store_for_404(exc, gateway, expected_store):
+    from ouroboros.delegate_custody import answering_store_id
+
+    return (expected_store or getattr(gateway, "store_identity", "")) if (
+        getattr(exc, "status_code", 0) == 404 and answering_store_id(exc)) else ""
+
+
 def _resolve_full_primary_output(gateway: Any, run_id: str, primary: Any, *, check: str = "size_or_prefix",
-                                 timeout_sec: Optional[float] = None) -> Tuple[Any, bool, Optional[Dict[str, Any]]]:
+                                 timeout_sec: Optional[float] = None, expected_store: str = ""
+                                 ) -> Tuple[Any, bool, Optional[Dict[str, Any]]]:
     """Resolve the engine's bounded primary-output preview to the verified FULL text.
 
     ``primaryOutput.text`` on the run detail is a 256 KiB PREVIEW (control-api
@@ -1243,10 +1307,12 @@ def _resolve_full_primary_output(gateway: Any, run_id: str, primary: Any, *, che
         raw = gateway.get_run_artifact(run_id, path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {}))
     except Exception as exc:
         from ouroboros.delegate_capture_attempt import failure_retry
+        from ouroboros.delegate_custody import answering_store_id
 
-        disclosure["retry"] = failure_retry(exc)
-        disclosure["reason"] = truncate_review_artifact(
-            f"{getattr(exc, 'code', type(exc).__name__)}: {exc}", 300)
+        expected = _store_for_404(exc, gateway, expected_store)
+        replaced = expected and answering_store_id(exc) != expected
+        disclosure["retry"] = "transient" if replaced else failure_retry(exc)
+        disclosure["reason"] = truncate_review_artifact(f"{getattr(exc, 'code', type(exc).__name__)}: {exc}", 300)
         return primary, False, disclosure
     disclosure["fetched"] = True
     disclosure["fetched_bytes"] = len(raw)
