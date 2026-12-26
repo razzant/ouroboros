@@ -539,10 +539,12 @@ def usage_writer_snapshot(
 ) -> Dict[str, Any]:
     """The compatibility writer's slim read: the global totals it persists, the
     publication marker, the OpenRouter provider bucket its drift check compares
-    and the totals-only money projection, all from ONE store read."""
+    and the totals-only projection of the money the limit in force counts, all
+    from ONE store read."""
     root = _drive_root(drive_root)
     with usage_store.read(root, allow_stale=allow_stale) as txn:
         top, openrouter, marker = txn.bucket("global"), txn.bucket("provider", "openrouter"), txn.marker()
+        counted, period = txn.limit_money()
         degraded = usage_store.integrity_degraded(root)
     provider = openrouter.render_breakdown() if openrouter.rows else None
     if provider is not None and degraded:
@@ -551,7 +553,7 @@ def usage_writer_snapshot(
         **_with_integrity(top.render_breakdown(), degraded),
         "_ledger_high_water_seq": marker,
         "by_provider": {"openrouter": provider} if provider is not None else {},
-        "_usage_projection": _with_integrity(_with_limit(top.render_summary(), None), degraded),
+        "_usage_projection": {**_with_integrity(_with_limit(counted.render_summary(), None), degraded), **period},
     }
 
 

@@ -838,7 +838,14 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
   first month kept, and when a count last landed (null while the first one is owed).
 - **A month** is the sum of its at most 31 rows (`Txn.month_bucket`). The clock names it
   at each question, so on the first the sum is empty and nothing had to run or be
-  written.
+  written. While a monthly sum is set (`settings_setup_contract.monthly_budget`),
+  whatever the store answers about the limit in force is that month's money:
+  `Txn.totals()`, `summary()` and `exceeds_limit()` without an address, the global
+  `usage_projection` and the writer's `_usage_projection`, both naming the month in
+  `period`. `resolve_total_budget_usd` is the other half of the pair, so a gate that
+  asks both knows nothing of months. A reader of all the money asks
+  `bucket("global")` by name: breakdowns, the persisted totals, the audit of §9.
+  With no monthly sum every answer is all-time and names no `period`.
 - **The count** (`usage_days.recount`). A ledger that an older version wrote keeps no
   days, or days that no longer `agree`. The boot step `usage_days` then counts on a
   thread of its own (`start_count`), so no start waits for it. One short write opens the

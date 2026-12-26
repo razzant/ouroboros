@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import json
 import pathlib
@@ -18,6 +19,7 @@ from ouroboros import settings_setup_contract, usage_days, usage_store
 from ouroboros import usage_accounting as ua
 from ouroboros._usage_rows import Bucket
 from ouroboros.usage_ledger import UsageLockUnavailable
+from tests._source_scan import parse
 from tests._usage_store_testing import root as root, write_journal
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -536,6 +538,44 @@ def test_without_a_monthly_sum_the_days_change_no_answer(uncounted):
     assert json.dumps(answers(), default=str) == json.dumps(before, default=str)
 
 
+def test_the_gates_count_the_month_while_one_rules_and_everything_otherwise(root, clock, monkeypatch):
+    write_call(root, "october", "2026-10-03T10:00:00+00:00", 99)
+    write_call(root, "december", "2026-12-08T10:00:00+00:00", 2)
+
+    def pay(**fields):
+        return ua.reserve_attempt(ua.AttemptRequest(**{"model": "m", "provider": "openai", "task_id": "t", "drive_root": root,
+                                                       "root_task_id": "r", "reservation_usd": 0.01, **fields}))
+
+    whole, snapshot = ua.usage_projection(root), ua.usage_writer_snapshot(root)
+    assert whole["settled_usd"] == snapshot["_usage_projection"]["settled_usd"] == 101
+    assert "period" not in whole and "period" not in snapshot["_usage_projection"]
+    pay()
+
+    set_month(root, 20)
+    said, snapshot = ua.usage_projection(root), ua.usage_writer_snapshot(root)
+    assert (said["settled_usd"], said["limit_usd"], said["remaining_known_usd"], said["period"]) == (2, 20, 18, "2026-12")
+    assert (snapshot["_usage_projection"]["settled_usd"], snapshot["_usage_projection"]["period"]) == (2, "2026-12")
+    assert snapshot["settled_usd"] == ua.usage_breakdown(root)["settled_usd"] == 101, "the breakdown stays all-time"
+    pay()
+
+    set_month(root, 2)
+    with pytest.raises(ua.BudgetExceeded, match=r"\$2\.0+.*limit=\$2\.0+"):
+        pay()
+    ua.mark_dispatched(pay(provider="claudexor", model="plan", reservation_usd=None))  # what costs nothing goes on
+
+    clock[0] = instant("2027-01-01T00:00:00+03:00")  # nothing ran and nothing was written: the month has turned
+    said = ua.usage_projection(root)
+    assert (said["settled_usd"], said["remaining_known_usd"], said["period"]) == (0, 2, "2027-01")
+    ua.mark_dispatched(pay())
+    with monkeypatch.context() as isolated:  # an isolated run counts all of its own ledger against its own cap
+        isolated.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", "200")
+        said = ua.usage_projection(root)
+        assert (said["settled_usd"], said["limit_usd"]) == (101, 200) and "period" not in said
+    (root / "settings.json").unlink()
+    settings_setup_contract._SAVED_LIMITS = settings_setup_contract._SavedLimits()
+    assert ua.usage_projection(root)["settled_usd"] == 101
+
+
 def test_a_late_price_corrects_the_day_and_month_that_admitted_the_call(root, clock):
     clock[0] = instant("2026-12-31T23:59:59+03:00")
     held = ua.reserve_attempt(ua.AttemptRequest(model="m", provider="openai", task_id="t", root_task_id="r", drive_root=root,
@@ -562,3 +602,30 @@ def test_a_month_before_the_first_counted_one_is_read_from_the_calls(root, clock
     with usage_store.read(root) as txn:
         assert txn.limit_bucket().cash[0] == 11
     assert usage_days.month_facts(root)["counting"] is True
+
+
+def _asks_for_the_limits_money(node):
+    """``txn.summary()``, ``txn.totals()`` or ``txn.exceeds_limit(limit)``: no root and no group named."""
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name) and node.func.value.id in ("txn", "view")
+            and (node.func.attr in ("summary", "totals") and not node.args or node.func.attr == "exceeds_limit" and len(node.args) == 1)
+            and not node.keywords)
+
+
+def test_only_readers_of_the_limit_ask_the_store_without_an_address():
+    """Without an address the store answers with the month's money while a month rules. A new caller that wants all of it
+    has to ask ``bucket("global")``; one that weighs a limit belongs in this list."""
+    callers = {}
+    for path in (path for folder in ("ouroboros", "supervisor", "scripts") for path in sorted((REPO / folder).rglob("*.py"))):
+        source = path.read_text(encoding="utf-8")
+        if not any(name in source for name in (".summary(", ".totals(", ".exceeds_limit(")):
+            continue
+        for function in ast.walk(parse(source)):
+            if isinstance(function, ast.FunctionDef) and any(_asks_for_the_limits_money(node) for node in ast.walk(function)):
+                callers.setdefault(path.relative_to(REPO).as_posix(), set()).add(function.name)
+    assert callers == {
+        "ouroboros/usage_accounting.py": {"reserve_attempt", "reserve", "_transition_once"},
+        "ouroboros/live_usage.py": {"check_live_budget"},
+        "ouroboros/consciousness_allowance.py": {"allowance_resume_decision"},
+        "ouroboros/usage_admission.py": {"optional_paid_dispatch_allowed", "_review_wave_money", "_limit_may_be_reached",
+                                         "_deciding_read", "_display_read"}}

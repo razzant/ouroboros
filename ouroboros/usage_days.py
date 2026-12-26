@@ -23,7 +23,7 @@ import threading
 import time
 from dataclasses import replace
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros._usage_money import ZERO_CASH, change_cash, exact_money
 from ouroboros._usage_rows import Bucket, _with_limit, row_ts_epoch, spend_delta
@@ -141,13 +141,18 @@ class DayReads:
             total.add(bucket)
         return total
 
-    def limit_bucket(self) -> Bucket:
-        """The money the limit in force is measured against: this month's while a month rules, else all of it. The other
-        half of ``settings_setup_contract.resolve_total_budget_usd``."""
+    def limit_money(self) -> Tuple[Bucket, Dict[str, str]]:
+        """``limit_bucket`` and what a held projection of it says of its month: ``{"period": "2026-12"}``, so that
+        December's answer is never taken for January's; nothing while no month rules."""
         from ouroboros.settings_setup_contract import budget_month
 
         month = budget_month()
-        return self.month_bucket(month) if month else self.bucket("global")
+        return (self.month_bucket(month), {"period": month}) if month else (self.bucket("global"), {})
+
+    def limit_bucket(self) -> Bucket:
+        """The money the limit in force is measured against: this month's while a month rules, else all of it. The other
+        half of ``settings_setup_contract.resolve_total_budget_usd``."""
+        return self.limit_money()[0]
 
 
 def _capture_calls(txn: Any, zone: str, since: str) -> List[Captured]:

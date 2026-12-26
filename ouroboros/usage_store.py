@@ -586,11 +586,13 @@ class Txn(PeriodReads, DayReads):
 
     # -- the historical writer-view API (admission rules)
     def totals(self, root_task_id: Optional[str] = None, billing_group_id: Optional[str] = None) -> tuple:
+        """One root's cash, one group's, or, without an address, the money the limit in force counts
+        (``limit_bucket``): a reader that wants all of it asks for ``bucket("global")`` by name."""
         if root_task_id is not None and billing_group_id is not None:
             raise ValueError("select one monetary axis")
         if billing_group_id is not None:
             return self.bucket("group", billing_group_id).cash
-        return self.bucket("global").cash if root_task_id is None else self.bucket("root", root_task_id).cash
+        return self.limit_bucket().cash if root_task_id is None else self.bucket("root", root_task_id).cash
 
     def summary(self, root_task_id: Optional[str] = None, *, billing_group_id: Optional[str] = None) -> dict:
         return render_cash(self.totals(root_task_id, billing_group_id))

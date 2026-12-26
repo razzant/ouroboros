@@ -11,7 +11,7 @@ import pathlib
 from decimal import Decimal
 from typing import Any, Dict, List, Mapping, Optional
 
-from ouroboros._usage_money import amount, exact_money
+from ouroboros._usage_money import amount, exact_money, render_cash
 from ouroboros.usage_ledger import (
     _SHA256_RE, UsageAccountingError, UsageExportInProgress, corrected_session_row, estimate_correction_refusal,
 )
@@ -100,6 +100,11 @@ def correct_estimated_sessions(root: pathlib.Path | str, manifest: bytes, *, exp
         return {"status": "refused", "reason": "usage_export_in_progress", "rows": []}
 
 
+def _whole_ledger(view: Any) -> Dict[str, Any]:
+    """All the money of the ledger, whatever limit is in force: a correction reaches sessions of any month."""
+    return render_cash(view.bucket("global").cash)
+
+
 def _correct(root: pathlib.Path | str, listed: List[Dict[str, Any]], record: Dict[str, Any], apply: bool) -> Dict[str, Any]:
     from ouroboros import usage_store
     from ouroboros.usage_admission import row_accounting_stash
@@ -111,7 +116,7 @@ def _correct(root: pathlib.Path | str, listed: List[Dict[str, Any]], record: Dic
             status, reason = _judge(row, current[row["attempt_id"]])
             rows.append({"attempt_id": row["attempt_id"], "status": status, **({"reason": reason} if reason else {})})
         found = {row["status"] for row in rows}
-        result = {"status": found.pop() if len(found) == 1 else "refused", "rows": rows, "ledger": view.summary()}
+        result = {"status": found.pop() if len(found) == 1 else "refused", "rows": rows, "ledger": _whole_ledger(view)}
         if result["status"] == "refused":
             result["reason"] = "row_refused" if any("reason" in row for row in rows) else "partly_applied"
         elif result["status"] == "already_applied" and any(
@@ -126,7 +131,7 @@ def _correct(root: pathlib.Path | str, listed: List[Dict[str, Any]], record: Dic
         for previous in current.values():
             row_accounting_stash(view, previous)()
         return {**result, "status": "applied", "rows": [{**row, "status": "applied"} for row in rows],
-                "ledger_before": result["ledger"], "ledger": view.summary()}
+                "ledger_before": result["ledger"], "ledger": _whole_ledger(view)}
 
 
 def _restated(result: Mapping[str, Any], evidence: Mapping[str, Any], costs: Mapping[str, Any]) -> Dict[str, Any]:
