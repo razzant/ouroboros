@@ -2642,7 +2642,7 @@ _TIGHT_START = """(root) => {
         mark: [...trigger.querySelectorAll('.status-mark, .rw-question')].some((el) => el.getClientRects().length > 0),
         label: trigger.getAttribute('aria-label'),
         panic: { ...box(panic), whole: panic.scrollWidth <= panic.clientWidth, hit: panic.contains(hit), letters: ink.getBoundingClientRect().width },
-        back: bar.querySelector('.shell-back')?.getBoundingClientRect().width || 0,
+        back: bar.querySelector('.shell-back')?.getBoundingClientRect().width || 0, close: box(document.getElementById('project-panel-close')),
         panel: sheet && { x: sheet.x + panel.clientLeft, right: sheet.right, w: sheet.width }, lane: feed.offsetWidth - feed.clientWidth,
         content: [edge.left + parseFloat(style.paddingLeft), edge.right - parseFloat(style.paddingRight)] }; }"""
 
@@ -2667,28 +2667,31 @@ def assert_starts_read(seen, place):
             f"the word draws {word['w']:.2f} of its start's {word['start']:.2f}, the name {name['w']:.2f} of {name['start']:.2f}\n{seen}")
     if place == "docked-project":
         assert abs(seen["back"] - 30) <= 0.5, "the furniture counts Back" + sums
-    # Half a pixel is for the browser's rounding of the room, never for a start that fits: a fraction short drops a letter.
-    assert word["shown"] and (word["whole"] or word["w"] >= min(word["start"], room - 0.5)), "the word's start, or all the room" + sums
+    # A start that fits is owed whole: a fraction short drops a letter. Half a pixel is for the rounding of a room too small.
+    due = lambda start, space: start if start <= space else space - 0.5
+    assert word["shown"] and (word["whole"] or word["w"] >= due(word["start"], room)), "the word's start, or all the room" + sums
     if place.startswith("telegram") and word["start"] + name["start"] > room:
         assert not name["shown"], "a name given up is not drawn at all" + sums
         return
-    assert name["shown"] and (name["whole"] or name["w"] >= min(name["start"], room - word["w"] - 0.5)), "the name gets the rest" + sums
-    # A desk's cut word keeps one least width in every font, 34 px (room_work.css, 44 less its insets and border), so the bar
-    # fits alike in every state: up to 6 px more than a start of 28 px or wider.
-    assert name["w"] >= name["start"] or word["w"] <= word["start"] + 6, "the word takes no more than its start from a cut name" + sums
+    assert name["shown"] and (name["whole"] or name["w"] >= due(name["start"], room - word["w"])), "the name gets the rest" + sums
+    # A desk's cut word keeps one least width in every font, 34 px (room_work.css `data-word="cut"`: 44 less its insets 8
+    # and border 2), so the bar fits alike in every state; past that and its own start, the room is the name's.
+    assert name["w"] >= name["start"] or word["w"] <= max(34, word["start"]) + 0.5, "the word takes no more than its start from a cut name" + sums
 
 
 def assert_outer_insets(seen, place):
     """What the bar leaves outside its content box, by what is not the bar: a bar that pads itself more has less room and
     would excuse the starts it cuts. Telegram's row at 360 px: the device's insets 20 and 12 and the reserves for Telegram's
     controls, 124 beside its Close (Main), 104 beside its Back, 102 at the end. A desk's panel: 16 px and, on both sides, the
-    lane of the scrollbar its feed draws."""
+    lane of the scrollbar its feed draws; its last control, ×, ends where the content does, so none of the room goes unused."""
     if place == "docked-project":
         inset = 16 + seen["lane"]
         want = [seen["panel"]["x"] + inset, seen["panel"]["right"] - inset]
     else:
         want = [20 + (124 if place == "telegram-main" else 104), 360 - 12 - 102]
     assert all(abs(got - edge) <= 0.5 for got, edge in zip(seen["content"], want)), ("the bar's outer insets", place, seen["content"], want, seen)
+    if place == "docked-project":
+        assert abs(seen["close"]["right"] - want[1]) <= 0.5, ("× ends the bar", seen["close"], want, seen)
 
 
 def assert_panic_whole(seen):
@@ -2799,6 +2802,7 @@ def test_a_start_with_no_mark_still_reads_in_the_tightest_bars(room_ui, place, w
     evidence(f"tight-ready-{tag}", then)
     capture(page, f"tight-ready-{tag}")
     assert then["mark"] and then["panic"]["whole"] and then["panic"]["hit"], then
+    assert_outer_insets(then, place)
     if telegram:
         assert all(abs(then["panic"][k] - seen["panic"][k]) <= 0.01 for k in ("x", "right", "w", "h")), ("Panic never moves", seen, then)
         assert all(all(one["reach"][k]) for one in (seen, then) for k in ("trigger", "panic")), ("a finger's reach", seen, then)
@@ -2877,6 +2881,7 @@ def test_a_projects_bar_fits_alike_in_every_state_and_on_every_return(room_ui, p
     assert states[tight]["starting"]["fit"] == "tight" and states[loose]["starting"]["fit"] == "", states
     for w, got in states.items():
         for name, one in got.items():
+            assert_outer_insets(one, "docked-project")
             assert fits(one) == fits(got["starting"]), (w, name, one, got["starting"])
             assert one["title"]["w"] >= one["title"]["start"], ("the name's start", w, name, one)
         word = got["starting"]["badge"]
