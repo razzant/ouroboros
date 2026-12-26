@@ -3,7 +3,7 @@
 // draft compilation is read-only and completion is one atomic transaction.
 
 import { apiClient } from './api_client.js';
-import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, enginePhase, engineUnanswered, familyLabel } from './claudexor_status_store.js';
+import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnanswered, familyLabel } from './claudexor_status_store.js';
 import { LOGIN_CARD_FULL, SIGN_IN_SCOPE_NOTE, createLoginCardController } from './harness_login_cards.js';
 import { BOOTSTRAP_HARNESSES, familyStatus } from './harness_accounts.js';
 import { harnessIdentityMarkup, saidMetaParts } from './harness_presentation.js';
@@ -628,10 +628,6 @@ export function createAgentsStep({
 
     // One decision with the note above the list, which names the recovery once for the whole step.
     const recovering = () => Boolean(store.unavailableNote('accounts')?.recovering);
-    // A read that failed can be asked again; an engine nobody has started or one still starting, or a first read still
-    // out, failed none.
-    const readFailed = () => !accountsKnown() && !store.accountsUnsupported && !recovering()
-        && Boolean(store.error || (store.snapshot && !['stopped', 'silent'].includes(enginePhase(store.snapshot))));
 
     // FULL, not compact (phase 2 disclosed the gap): compact omits the paste-code entry and the
     // collapsed terminal fallback, so a Claude login whose localhost callback cannot complete —
@@ -821,7 +817,8 @@ export function createAgentsStep({
             if (unavailable) note.dataset.tone = unavailable.tone;
         }
         const retry = el('agents-retry');
-        if (retry) retry.hidden = !readFailed();
+        // It stands beside a note that reports a failed read; a muted one reports none.
+        if (retry) retry.hidden = unsupported || !unavailable || unavailable.tone === 'muted';
         const outcome = el('agents-outcome');
         if (outcome) {
             outcome.textContent = agentsOutcomeText(state.connected, {

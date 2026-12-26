@@ -852,6 +852,9 @@ test('accounts that could not be read are said once, with Try again that reads t
     assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'a first launch: no engine yet, so no check failed');
     await read(200, unread({ state: 'stale', self_started: true, runtime: { state: 'ready' } }, 'not_read'));
     assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'the engine the first Connect is starting: not asked yet');
+    await read(200, unread({ state: 'running', self_started: true }, 'not_read'));
+    assert.match(note.textContent, /were not read for this view/);
+    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'a read the host discarded for a sign-in made meanwhile did not fail either');
 
     await read(200, unread({ state: 'running' }, 'failed', 'daemon_unreachable'));
     assert.match(note.textContent, /could not be read \(daemon_unreachable\)/);
