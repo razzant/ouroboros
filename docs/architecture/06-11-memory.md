@@ -173,7 +173,7 @@ Two limits apply. A person's words stored under the id of a task count in neithe
 
 | The thing named | What happens to it | What the reply says |
 |---|---|---|
-| Its author was shown it whole or read it, and nothing holds it | The telling takes it. A message of my human also needs a whole quote or its name in `told` (below). | |
+| Its author was shown it whole or read it, and nothing holds it | The telling takes it. A message of my human also needs a whole quote or its name, in `told` or at a finish (below). | |
 | A withdrawn record, or an offer that `accept` does not name | It is left where it is. | Why (`over.left`). |
 | Another record holds it | It is left where it is. | The id of its holder. |
 | Its author did not read it | It stays where it is. | The reason and the exact reader (`over.left`). |
@@ -191,7 +191,7 @@ A message of my human leaves the open conversation in only three ways, and every
 
 1. A quote on the record holds it whole, line breaks, indents and emphasis aside. No quote can hold a press of a button, a form, a closed card, a choice beside a comment or a file alone.
 2. My own telling or page names it in `told`: by its whole address or, if `over` or `covers` reaches it, by the `#…` that ends this address. In a telling without `over` only the whole address works. A name closes nothing for a message that I was neither shown whole nor read, and the receipt says why. A helper cannot close a message by naming it.
-3. I named it when I finished the work that held it (`finish_task(action="finish", told=…)`), and a record stands over it. The finish itself closes nothing and shows nothing shorter: it only keeps which of the messages this work held (`owner_quote_handles`) its gist settles (`delivery_facts.settled`, in the reading stamp of the finish). Any telling or page over such a message then takes it, a helper's too, because the name is mine (`memory_coverage.settled`); its author must have read the message, as any row, and a page by the Light model still takes none. Only a name closes. A stop and an ending forced by a limit name nothing, because they can be continued, and a work that failed, was cancelled or said nothing leaves its messages open; of a work that ended twice, after a Retry, the last ending counts. A finish that names nothing is an ordinary finish.
+3. I named it when I finished the work that held it (`finish_task(action="finish", told=…)`), and a record stands over it. The finish itself closes nothing and shows nothing shorter: it only keeps which of the messages this work held (`owner_quote_handles`) its gist settles (`delivery_facts.settled`, in the reading stamp of the finish). Any telling or page over such a message then takes it, a helper's too, because the name is mine (`memory_coverage.settled`); its author must have read the message, as any row, and a page by the Light model still takes none. Only a name closes. A stop and an ending forced by a limit name nothing, because they can be continued, and a work that failed, was cancelled or named nothing leaves its messages open; of a work that ended twice, after a Retry, the last ending counts. A finish that names nothing is an ordinary finish.
 
 The filter applies only to messages after the stretch that the imported old memory retells (`legacy_frontier`). An older message is taken like any other row.
 
@@ -199,8 +199,8 @@ A message that started a Project is in two rooms, and a quote or a name closes i
 
 Five cases follow from this:
 
-- **A telling over my human's words alone** takes those that it quotes whole or names in `told`. If there are none, it is written all the same and stands beside them.
-- **A page over them alone** takes those that it quotes whole or names in `told`. If there are none, it is refused as `only_my_humans_words`.
+- **A telling over my human's words alone** takes those that it quotes whole or that `told` or a finish names. If there are none, it is written all the same and stands beside them.
+- **A page over them alone** takes those that it quotes whole or that `told` or a finish names. If there are none, it is refused as `only_my_humans_words`.
 - **An offer written before this rule**, or before the sender of a message was confirmed as my human, may hide a message that it does not hold whole. Accepting it, by a decision or inside a telling, is refused as `hides_untold`, and I tell the same rows and records myself.
 - **Quotes on records that leave the view.** When a telling, a part or a shown account takes records out of view, the whole quotes of my human on them stay beside it by reference until they are quoted or named again (`metadata.told.kept`; for an account this is recorded on the selection that shows it, `memory_view_account.kept_quotes`). A record without `told` kept none.
 - **A quote that holds only a part of a message** does not stay. If the message itself is open nowhere, the receipt gives its address (`partial`), so that I can quote it whole or name it.

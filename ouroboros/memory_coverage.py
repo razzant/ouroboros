@@ -249,13 +249,13 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
 
 def message_code(address: Any) -> str:
     """The ``#…`` that ends a row's address, as ``told`` takes it."""
-    return "#" + (address if isinstance(address, str) else format_address(address)).rpartition("#")[2]
+    return "#" + format_address(address).rpartition("#")[2]
 
 
 def settled(root: Any, messages: Iterable[Tuple[Any, Any, int]]) -> set:
     """Of my human's ``messages``, the ``message_code`` of those that a finish of mine named (``finish_task(told=…)``), read
     from the endings after the earliest message. Only that name closes: a stop, a forced or failed ending, or one that
-    says nothing leaves them open, and of a work that ended more than once (a Retry) the last ending counts."""
+    names nothing leaves them open, and of a work that ended more than once (a Retry) the last ending counts."""
     from ouroboros.memory_inventory import terminal_rows
 
     wanted = {message_code(address): pos for address, _row, pos in messages}
