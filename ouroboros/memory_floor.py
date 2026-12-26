@@ -608,15 +608,14 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     last = {(step, ident) for step, ident, *_ in uncovered}
     added = []
     counted_groups = {i for s, i in old if s == "F6a" and i != "unread"}
-    stop = target
+    turns = False  # past my shortest tellings every form but a quote is taken: what the room holds comes back by turns
     for step, ident, whole, short in elements:
+        pair, stop = (step, ident), -math.inf if turns and not ident.startswith("quote:") else target
         if stop is not None and current <= stop:
             current = measure(level(taken))
         if stop is None or current <= stop:
             break
-        pair = step, ident
-        if floor is None and not clean and table.stages[pair] not in TELLING_STAGES:
-            stop = -math.inf  # past my shortest tellings every form is taken: what the room holds comes back by turns
+        turns = turns or floor is None and not clean and table.stages[pair] not in TELLING_STAGES
         if pair in taken or pair in last or (clean and pair not in ordinary) or swallowed(snapshot, step, ident, taken):
             continue
         held = floor is not None and (step in keeps or table.stages[pair] not in floor)
@@ -654,7 +653,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
         if step == "F6a" and ident != "unread":
             counted_groups.add(ident)
     current = measure(level(taken))
-    current = (restore if stop == target else by_turns)(snapshot, table, taken, added, target, current, level, measure, view_tokens)
+    current = (by_turns if turns else restore)(snapshot, table, taken, added, target, current, level, measure, view_tokens)
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")

@@ -440,11 +440,12 @@ def _takers(snapshot, table, added, price):
     conversation, my human's words elsewhere, the accounts of my story, the lines of my other conversations. A piece is the
     forms to lift together and what then stands in words; a finished work is two, its last reply and the ones before it."""
     form, talk, others, line = snapshot.__dict__["_form_catalogue"], {}, ([], [], []), {}
+    unread = _unread_return_prices(snapshot, price)
     for step, ident, whole, short in table.priced:  # what a conversation's shortest line, listed last, adds to its count
         if step == "F6g":
             line[ident.split(":", 1)[1] if ident.startswith(("events:", "all:", "last:")) else ident] = short
-        elif step == "F6a":
-            line[ident] = line.get(ident, whole) - short
+        elif step == "F6a" and ident != "unread":
+            line[ident] = line.get(ident, whole) - short + unread[ident]
     for pair, saving in added:
         step, ident = pair
         if step in ("F2", "F7p"):
@@ -465,30 +466,39 @@ def _takers(snapshot, table, added, price):
 def by_turns(snapshot, table, taken, added, target, current, level, measure, price):
     """How a window that cannot hold even my shortest tellings gives back what it took: first the replies my human's words
     need, then by turns, the next piece to the taker that has had least and each from its newest end, then the rest
-    (``restore``). A piece larger than an even part of the room waits behind its side, so a huge paste costs nobody else
-    their place. No day, share or count: who gets how much follows from what there is and from the room."""
+    (``restore``). A piece that does not fit is passed over, and one larger than an even part of the room waits behind its
+    side, so a huge paste holds up nothing. While a side still waits for room my story takes none of the crumbs: they would
+    change the beginning of a request from start to start. No day, share or count: who gets how much follows from what
+    there is and from the room."""
     needed = work_room_replies(snapshot, table)
     current = restore(snapshot, table, taken, added, target, current, level, measure, price, needed)
     queues = _takers(snapshot, table, [entry for entry in added if entry[0] in taken and entry[0] not in needed], price)
     room, spent = target - current, [0] * len(queues)
     queues = [sorted(queue, key=lambda piece: piece[1] * len(spent) <= room) for queue in queues]  # the last is next
     while True:
-        batch, left, waiting = [], target - current, range(len(queues))
-        while waiting := [n for n in waiting if queues[n] and queues[n][-1][1] <= left]:
+        batch, left, passed = [], target - current, [[] for _side in queues]
+        while waiting := [n for n, queue in enumerate(queues) if queue]:
             n = min(waiting, key=spent.__getitem__)
             pairs, cost = queues[n].pop()
+            if cost > left:
+                passed[n].append((pairs, cost))
+                continue
             batch += ((pair, 0) for pair in pairs)
             spent[n], left = spent[n] + cost, left - cost
-        if not batch:
-            return restore(snapshot, table, taken, added, target, current, level, measure, price)
+        queues = [side[::-1] for side in passed]
         for pair, _none in batch:
             taken.discard(pair)
-        if (actual := measure(level(taken))) > target:
+        actual = measure(level(taken)) if batch else current
+        if actual > target:
             for pair, _none in reversed(batch):
                 taken.add(pair)
-            current, queues = _return_counted_prefix(batch, taken, current, target, actual, level, measure), []
+            current, batch = _return_counted_prefix(batch, taken, current, target, actual, level, measure), []
         else:  # what a piece weighs is an estimate: the room it left goes round again
             current = actual
+        if not batch:
+            waits = any(cost * len(spent) <= room for queue in queues for _pairs, cost in queue)
+            rest = [entry for entry in added if entry[0][0] not in mv.STORY_STEPS] if waits else added
+            return restore(snapshot, table, taken, rest, target, current, level, measure, price)
 
 
 def work_room_replies(snapshot, table):
