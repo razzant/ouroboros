@@ -9,14 +9,16 @@ reads and acts on the window a session holds. Nothing native is loaded before th
 ``capture='image'`` (the default) streams the window through ScreenCaptureKit. Selection is the one-shot capture's
 (``macos_capture``: the launch-free resolver, the window naming rule, ``select_window``, the prompt-free Screen
 Recording preflight). A stream is bounded: at most ``MAX_WIDTH`` x ``MAX_HEIGHT`` pixels (the screenshot default),
-5 fps, four surfaces, no cursor, no audio, and one held sample buffer, the last that carried an image.
+5 fps, four surfaces, no cursor, no audio, and one held sample buffer, the last that carried a new image.
 ``capture='none'`` starts no stream and needs no Screen Recording grant: the window is held by its Accessibility element
 alone (``ax_window``). Neither stands in for the other. An image session is bound by its window number: ``act`` and the
 tree reads find the element by that number in each call (``macos_native.op_act``, ``op_tree``), and only the click
 controller is given one kept element (``_element``).
 
-A frame's display time (arrival time when absent, the basis named) and the stream's latest report are separate.
-Idle retains the prior image. Any other report without a readable image drops it: ``blank``, ``suspended``,
+A frame's display time (arrival time when absent, the basis named) and the stream's latest report are separate. An age
+counts from the arrival, and says so, also where the display time is ahead of the clock.
+Idle retains the prior image, and so does a picture that only repeats it after a viewer's still (``FrameStore.wake``).
+Any other report without a readable image drops it: ``blank``, ``suspended``,
 ``stopped``, an image or sample this code cannot read, ``callback_error`` and ``inactive``
 (``streamDidBecomeInactive:``, macOS 15.2+). A later complete sample cannot revalidate an image that was dropped
 during encoding. A stream that ended, by ``release`` or by the system (``stream:didStopWithError:``), is never
@@ -34,8 +36,8 @@ the stream does not run frees the window for another ``begin``. A session that w
 The main thread services its run loop on entering a call, during waits, and between calls for pointer steps and due
 stream checks. Samples arrive on their own serial queue. Which queue ScreenCaptureKit uses for the
 delegate's calls is not known here: were it the main queue, a system stop would be taken in when the run loop is next
-serviced, and its ``stop.age_ms`` would count from then. ImageIO writes to a file because use of bytes(NSData)
-retained one copy of each encoded frame under PyObjC 12.2.1.
+serviced, and its ``stop.age_ms`` would count from then. A private preview and frame() share lossless RGB on demand.
+The independent ImageIO path writes to a file: bytes(NSData) retained each encoded frame under PyObjC 12.2.1.
 """
 
 from __future__ import annotations
@@ -150,6 +152,10 @@ class WindowSessions(actions.ActionMixin):
         self._ax = None  # one native binding and its fixed CFString cache for this server process
         self._process_identity: Any = None
         self._sessions: dict[str, dict[str, Any]] = {}
+        self.poll_preview = None  # the server's viewer jobs, run in this thread's wait slices
+        self.preview_frame = None  # shared PNG from this session's private preview, or None for the ordinary encoder
+        self._preview_looks: dict[str, float] = {}  # when a viewer's refresh last asked the window server, by session
+        self._wim: Any = None  # macos_window_input, for the mapping of a window's points to its pixels
         self._scratch: str | None = None
         self._pointer: Any = None  # macos_cursor.Pointer, made on the first action and kept for the process
         self._pointer_session = ""  # whose action it last moved for
@@ -255,21 +261,22 @@ class WindowSessions(actions.ActionMixin):
         life = lifetime.StreamLife(bridge, stream, sink, (content_filter, config, window), store, clock,
                                    error_facts=capture._error_facts, not_running=(frames._SCSTREAM_DOMAIN, _NOT_STOPPABLE))
         session = self._new(spec, target, facts, process, store=store, life=life)
+        # One more sample of a still window, with this stream's filter and configuration, where the bridge has it: for a
+        # click's proof and, whether or not the session can act, for the person watching.
+        still = getattr(bridge, "still_sample", None)
+        if still is not None:
+            session["still"] = lambda handler: self._still(session, still, content_filter, config, handler)
         if spec["input"]:
             # A click route that is unqualified, ungranted or without confirmed geometry leaves click refusing with
             # that reason; act needs none of them.
             point_input = load_capture("macos_window_input.py")
             # The path loader executes a fresh module; raise the very class this controller catches.
             session["ax_refusal"] = getattr(point_input, "AccessibilityUnavailable", None)
-            # One more sample of a still window, with this stream's filter and configuration, where the bridge has it.
-            still = getattr(bridge, "still_sample", None)
-            extra = {} if still is None else {
-                "still": lambda handler: self._still(session, still, content_filter, config, handler)}
             session["controller"] = point_input.WindowInput(
                 bridge, self._birth, lambda: self._pointer_for(session), (facts["window_id"], pid), process[0],
                 (width_pt, height_pt), store, clock, self._front_pid,
                 ax_window=lambda deadline, stop: self._element(session, deadline, stop),
-                permission=lambda: self._picture_permission(session), **extra)
+                permission=lambda: self._picture_permission(session), still=session.get("still"))
         stages.enter("add_output")
         if refusal := stopped():
             return refusal
@@ -346,9 +353,10 @@ class WindowSessions(actions.ActionMixin):
         return "screen_recording_denied"
 
     def _still(self, session, still, content_filter, config, handler) -> None:
-        """One more sample of the window, only while delivery and Screen Recording stand. A refusal, from the
-        prompt-free preflight now or from the native answer whenever it comes, closes delivery at once; only the store
-        is touched on the framework's queue, and the session thread does the rest (``_revoke``)."""
+        """One more sample of the window, for a click's proof or, on a viewer's own thread, to make the stream speak
+        again; only while delivery and Screen Recording stand. A refusal, from the prompt-free preflight now or from the
+        native answer whenever it comes, closes delivery at once; only the store is touched on a viewer's thread or the
+        framework's queue, and the session thread does the rest (``_revoke``)."""
         store = session["store"]
         if store.stop is not None:
             handler(None, "session_ended")
@@ -438,13 +446,16 @@ class WindowSessions(actions.ActionMixin):
         trusted, image = self._trusted(), session["capture"] == "image"
         read = ("process_changed_or_unknown" if not self._same_app(session) else
                 {True: "available", False: "accessibility_untrusted"}.get(trusted, "accessibility_unavailable"))
-        stop = actions.stops.unavailable(actions._stop_check(step))
+        held = session["input"] and self._held(session)
+        stop = "input_held" if held else actions.stops.unavailable(actions._stop_check(step))
         act = stop or read if session["input"] else "input_disabled"
         click = self._click(session, stop, read)
         able = {"frame": "available" if image else "capture_disabled", "window_tree": read, "computer_execute": read,
                 "act": act, "watch": act if image else "capture_disabled", "click": click,
                 "pointer": "no_window_number" if not image else "available" if click == "ready" else act}
         facts = {"capabilities": able, **({"input": True, "act": act, "click": click} if session["input"] else {})}
+        if held:
+            facts["input_held"] = True
         if session["controller"] is not None:
             facts["click_mode"] = "semantic_ax"
         return {**facts, "permissions_available": ["accessibility"]} if trusted else facts
@@ -478,15 +489,13 @@ class WindowSessions(actions.ActionMixin):
                 for s in self._sessions.values()]
         return None, _refusal(reason, error, sessions=held, **extra)
 
-    def _usable(self, raw: Any, *, acting: bool = False, **extra: Any) -> tuple[Any, dict[str, Any] | None]:
-        """As ``_addressed``, for a call that needs the window alive and, when ``acting``, begun with input."""
+    def _usable(self, raw: Any, **extra: Any) -> tuple[Any, dict[str, Any] | None]:
+        """As ``_addressed``, for a call that needs the window alive."""
         session, refusal = self._addressed(raw, **extra)
         if refusal is None and self._over(session):
             refusal = _refusal("session_ended", "this session's window or stream has ended; release it, then begin again "
                                "if the window should still be used", **extra, **self._identity(session),
                                **_grant_stop(self._state(session)))
-        elif refusal is None and acting and not session["input"]:
-            refusal = _refusal("input_disabled", "this session only watches and reads: begin one with input:true to act", **extra)
         return session, refusal
 
     def _claimed(self, pid: int, window_id: int | None) -> dict[str, Any] | None:
@@ -622,14 +631,18 @@ class WindowSessions(actions.ActionMixin):
             return None
         return bound
 
-    def _pump(self, seconds) -> None:
-        """Service the run loop and a shown pointer; a process that never captured has no loop to service."""
+    def _pump(self, seconds, *, heavy: bool = False) -> None:
+        """Service the run loop and a shown pointer; a process that never captured has no loop to service. A wait slice
+        also runs the viewers' waiting jobs: the light ones always, the heavy ones only where the call merely waits
+        for a frame (``heavy``)."""
         if self._bridge is not None:
             self._bridge.pump(seconds)
         elif seconds > 0:
             time.sleep(seconds)
         if self._shown():
             self._pointer.tick()
+        if seconds > 0 and self.poll_preview is not None:
+            self.poll_preview(heavy=heavy)
 
     # -- frame --------------------------------------------------------------------------------------------------
 
@@ -639,7 +652,9 @@ class WindowSessions(actions.ActionMixin):
         An input session's served image says ``click``: ``ready`` when its ``click_frame`` can be used now, else why a
         click would be refused. A semantic session first settles the evidence for that image (``WindowInput.pair``), in
         ``click_evidence_ms``; a request that serves no image reads nothing. ``step`` is this tools/call's host Stop
-        check: a frame never asks it (no latency is added to a poll), it only reads whether the call carried one."""
+        check: a frame never asks it (no latency is added to a poll), it only reads whether the call carried one.
+        With an image, ``frame_age_ms`` (its own sample) and ``confirmed_age_ms`` (the last word that the window still
+        showed it) are ages as this answer leaves: encoding and Accessibility reads count."""
         spec, error = parse_frame(raw)
         if error:
             return _refusal("bad_option", error), None
@@ -665,8 +680,8 @@ class WindowSessions(actions.ActionMixin):
         while True:
             # A long pending request must not stay blind to a destroyed target: every bounded slice of the wait
             # is followed by one window-server look, and proven destruction ends the wait and the stream early.
-            store.wait(floor, min(deadline, clock() + _LOOKUP_SLICE_S), pump=self._pump, clock=clock,
-                       cancelled=cancelled)
+            store.wait(floor, min(deadline, clock() + _LOOKUP_SLICE_S), pump=lambda s: self._pump(s, heavy=True),
+                       clock=clock, cancelled=cancelled)
             if cancelled():
                 return _refusal("cancelled", "The frame request ended before an image was served."), None
             if settled() or clock() >= deadline:
@@ -685,11 +700,13 @@ class WindowSessions(actions.ActionMixin):
                 gone = self._gone(session)
             elif listed is None:
                 lookup_unknown = True  # an authoritative lookup that stopped answering: unknown, not absence
-        waited_ms = round((clock() - waited) * 1000, 1)
+        aged = clock()  # before the snapshot dates the image: the time from here to the answer is added to its ages
+        waited_ms = round((aged - waited) * 1000, 1)
         held, state = store.snapshot()  # the image and its discard count come from one critical section
 
         def described() -> dict[str, Any]:
-            return {**state, **self._identity(session), "waited_ms": waited_ms, "mapped_input_available": False}
+            return {**state, **self._identity(session), "waited_ms": waited_ms, "mapped_input_available": False,
+                    **({"input_held": True} if self._held(session) else {})}
 
         facts = described()
 
@@ -732,22 +749,31 @@ class WindowSessions(actions.ActionMixin):
         if spec["after_seq"] is not None and held["seq"] <= spec["after_seq"]:
             return {"ok": True, "image": False, "reason": "no_newer_frame", "after_seq": spec["after_seq"], **facts}, None
         mapped = controller is not None and controller.live_geometry()
-        if mapped and controller is not None and not controller.problem:
+        if mapped and not facts.get("input_held") and controller is not None and not controller.problem:
             settling = clock()
             controller.pair(cancelled, lambda ready, seconds: lifetime.wait_until(
                 ready, clock() + seconds, pump=self._pump, clock=clock, cancelled=cancelled))
+            aged = clock()
             held, state = store.snapshot()  # the image served is the one its evidence was settled for
-            facts = {**described(), "click_evidence_ms": round((clock() - settling) * 1000, 1)}
+            facts = {**described(), "click_evidence_ms": round((aged - settling) * 1000, 1)}
             if refused := unserved():
                 return refused
         discards = state["discards"]
         at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(milliseconds=facts["frame_age_ms"])
         try:
-            data = self._encode(bridge, held)
+            data = self.preview_frame(session, held, discards) if self.preview_frame is not None else None
+            if data is None:
+                data = self._encode(bridge, held)
         except Exception as exc:  # noqa: BLE001 - the session stays; the model may ask again
             return withhold("encode_failed", f"{type(exc).__name__}: {exc}", keep=True)
         input_facts = {"note": _NOTE}
-        if controller is not None:
+        if controller is not None and (facts.get("input_held") or self._held(session)):
+            # Nothing served while the person holds the window is clicked after they give it back: the frame after
+            # the give is the one a click may name.
+            facts["input_held"] = True
+            controller.invalidate()
+            input_facts = {"window_input": "input_held", "click": "input_held"}
+        elif controller is not None:
             if mapped:
                 input_facts = controller.serve(held, discards, data, cancelled=cancelled)
             else:
@@ -786,8 +812,55 @@ class WindowSessions(actions.ActionMixin):
                             "served; this is not evidence that it was refused: ask again", keep=True)
         if cancelled():
             return withhold("cancelled", "The frame request ended before an image was served.", keep=True)
+        late = (clock() - aged) * 1000
+        facts["frame_age_ms"] = round(facts["frame_age_ms"] + late, 1)
+        if (confirmed := held.get("confirmed_age_ms")) is not None:  # as of the same snapshot; a Guide carries both
+            facts["confirmed_age_ms"] = round(confirmed + late, 1)
         return {"ok": True, "image": True, "frame_at_utc": at.isoformat(timespec="milliseconds"), **facts,
                 **input_facts}, data
+
+    # -- the person watching ---------------------------------------------------------------------------------------
+
+    def preview_sessions(self) -> list[dict[str, Any]]:
+        """The begun, live image sessions a viewer may watch, with what it reads each one by. Main thread.
+
+        A viewer thread reads the locked store, copies its held surface and makes the prompt-free recording preflight
+        before delivery; after it, ``wake`` may ask for one still picture. A known denial can end the store; other
+        session work stays on the main thread."""
+        bridge = self._bridge
+        crop, pool = getattr(bridge, "crop_rgb", None), getattr(bridge, "pool", None)
+        listed = []
+        for session in self._sessions.values():
+            store = session["store"]
+            if session["capture"] != "image" or not session["begun"] or store is None or store.stop is not None:
+                continue
+            (window_id, pid), still = self._ids(session), session.get("still")
+            listed.append({"session_id": session["session_id"], "record": session, "window_id": window_id, "pid": pid,
+                           "app": str(session["app"].get("app") or ""), "app_id": session["app"].get("app_id") or "",
+                           "hold_key": self._hold_key(session), "store": store, "crop": crop, "pool": pool,
+                           "png": frames.png, "profile": getattr(bridge, "preview_profile", None),
+                           "picture_permission": lambda session=session: self._picture_permission(session),
+                           "wake": None if still is None else lambda store=store, still=still: store.wake(still, crop)})
+        return listed
+
+    def preview_refresh(self) -> None:
+        """A viewer asked for the live window: what the run loop holds is taken in, and each watched window is looked
+        up at most once a second, so a window destroyed while no call runs ends here as ``idle_check`` would end it.
+        Main thread; nothing is captured."""
+        if self._bridge is None:
+            return
+        self._bridge.pump(0)
+        now = self._clock()
+        for session in list(self._sessions.values()):
+            if session["capture"] != "image" or not session["begun"] or self._over(session):
+                continue
+            if now - self._preview_looks.get(session["session_id"], -1e18) < 1.0:
+                continue
+            self._preview_looks[session["session_id"]] = now
+            if self._listed(*self._ids(session)) is False:
+                self._gone(session)
+        for session_id in set(self._preview_looks) - set(self._sessions):
+            del self._preview_looks[session_id]
 
     def _encode(self, bridge: Any, held: dict[str, Any]) -> bytes:
         if self._scratch is None:
@@ -980,6 +1053,7 @@ class WindowSessions(actions.ActionMixin):
         """The session leaves the registry with its native objects and references."""
         if session["controller"] is not None:
             session["controller"].invalidate()  # includes an input survey abandoned before the native start
+        session.pop("still", None)  # it holds the stream's filter and configuration
         if session["life"]:
             session["life"].let_go()
         if session["held"]:

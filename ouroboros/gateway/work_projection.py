@@ -1059,6 +1059,9 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         if cmid:
             work["client_message_id"] = str(cmid)
         works.append(work)
+    from ouroboros.window_preview import attach_offers
+
+    attach_offers(drive_root, works, rows, raw)
     works.sort(key=lambda work: (str(work.get("room") or ""), ws._rank(work["activity"]),
                                  -float(work.get("since") or 0.0), work["work_id"]))
     # A standing-in address this read could not verify, or a later episode it could not open, is an incompleteness of

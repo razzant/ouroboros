@@ -46,7 +46,7 @@ def catalog_path(server_id: str) -> Path:
 def identity(cfg: Any) -> str:
     """Digest credentials too, but never persist their plaintext configuration.
 
-    Call-lifetime choices (``task_session``, ``browser_policy``) never change a listing:
+    Call-lifetime choices (``task_session``, ``browser_policy``, ``window_preview``) never change a listing:
     discovery starts its own process either way, so toggling them keeps the catalog. A
     skill-bound server is identified by its installation, payload revision and the digest of the
     settings its start receives (``skill_mcp.bind_config``). A new installation or grant value
@@ -55,7 +55,7 @@ def identity(cfg: Any) -> str:
     derived = (("command", "args", "cwd") if fields.get("skill")
                else ("skill", "skill_revision", "skill_settings", "skill_installation"))
     for key in ("enabled", "allowed_tools", "name", "configuration_warnings", "secret_values", "schemas_at_start",
-                "task_session", "browser_policy", "skill_error", *derived):
+                "task_session", "browser_policy", "window_preview", "skill_error", *derived):
         fields.pop(key, None)
     return hashlib.sha256(json.dumps(fields, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 

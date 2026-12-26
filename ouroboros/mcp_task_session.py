@@ -27,6 +27,9 @@ the new one answers carries one host note naming the restart and the ended
 session's ``close_reason``. A replacement that never entered its transport leaves
 that note for the next replacement. This connection transfers no in-memory session
 state; a server may restore its own persisted state.
+A window server restores the person's holds from a private file of this loop
+(``window_preview.holds_env``). The host makes it before the loop's first server
+with a Window, names it to every later one and removes it when the loop ends.
 
 One worker thread runs one event loop in a clean context: it never carries, holds
 or settles the invocation that started it. One coroutine enters and leaves the SDK
@@ -204,7 +207,8 @@ def session_identity(cfg: Any) -> str:
     """What a live session was started from: the server's identity plus every call-lifetime choice."""
     from ouroboros import mcp_catalog
 
-    return f"{mcp_catalog.identity(cfg)}/{cfg.enabled}/{cfg.task_session}/{cfg.browser_policy}"
+    preview = "/window_preview" if getattr(cfg, "window_preview", False) else ""
+    return f"{mcp_catalog.identity(cfg)}/{cfg.enabled}/{cfg.task_session}/{cfg.browser_policy}{preview}"
 
 
 def _not_live_owner(ctx: Any) -> str:
@@ -348,6 +352,10 @@ class TaskSession:
             asyncio.set_event_loop(None)
             if self.guard is not None:
                 self.guard.close()  # it could still get questions until the transport shutdown had run
+            if getattr(self.cfg, "window_preview", False):
+                from ouroboros.window_preview import retire
+
+                retire(self._host_env)
             if not self.close_reason:  # nobody asked it to end: say how it ended, for a replacement's note
                 if isinstance(failure, _CallDeadlineExpired) and not self._transport_claimed:
                     self.close_reason = "the call's deadline expired before transport launch"
@@ -696,6 +704,7 @@ def _session_for(ctx: Any, cfg: Any, deadline: float, live: Callable[..., bool])
     from ouroboros.process_scope import scoped_child_env, task_launch_target
     from ouroboros.store_access import acquisition_until
     from ouroboros.tool_custody import invocation_binding
+    from ouroboros.window_preview import HOLDS_ENV, forget_holds, holds_env, launch_env
 
     stale = "its server configuration changed after this call resolved it; nothing was started or sent"
     if reason := _not_live_owner(ctx):
@@ -734,6 +743,7 @@ def _session_for(ctx: Any, cfg: Any, deadline: float, live: Callable[..., bool])
             _require_time(deadline)
 
         session = TaskSession(cfg, stop_requested=lambda: _task_stopping(ctx), start_deadline=deadline)
+        earlier = previous._host_env if previous is not None else {}
         if previous is not None and not previous._entered:
             session.restarted = previous.restarted  # it could not have answered a call and consumed the note
         elif previous is not None:
@@ -748,6 +758,9 @@ def _session_for(ctx: Any, cfg: Any, deadline: float, live: Callable[..., bool])
                              if stop_available else None)
                 session.guard = BrowserGuard(ctx, browser_policy=cfg.browser_policy, step_stop=step_stop)
             env = session.guard.environment() if session.guard is not None else {}
+            shown = launch_env(ctx, cfg) if getattr(cfg, "window_preview", False) else {}
+            if holds := holds_env(ctx, shown, earlier):  # no Window without the file: a take there could not be passed on
+                env.update({**shown, **holds})
             session._host_env = scoped_child_env(env, task_launch_target(invocation_binding()))
             if not live(cfg, lambda: _register(session)):  # seen by every later retirement, or refused now
                 raise TaskSessionUnavailable(stale)
@@ -756,6 +769,8 @@ def _session_for(ctx: Any, cfg: Any, deadline: float, live: Callable[..., bool])
                 session.start()
         except BaseException:
             session.never_started()
+            if HOLDS_ENV not in earlier:
+                forget_holds(session._host_env)  # made for this start alone
             raise
         owned.sessions[cfg.id] = session
         return session
@@ -814,6 +829,10 @@ def close_context_sessions(ctx: Any, *, reason: str = "its task loop ended", ret
             closure = session.wait_closed(deadline - time.monotonic())
             if closure != "closed":
                 log.warning("MCP task session %s did not confirm its end: %s", session.server_id, closure)
+            if retire:
+                from ouroboros.window_preview import forget_holds
+
+                session._after_end(lambda env=session._host_env: forget_holds(env))  # not under a server still ending
     except Exception:
         log.warning("MCP task sessions could not be closed", exc_info=True)
 

@@ -417,6 +417,24 @@ def test_the_remote_engine_routes_answer_their_published_shapes(client, host, mo
     assert dotted.status_code == 404 and asked == []
 
 
+def test_window_preview_request_schemas_match_the_command_parser():
+    from ouroboros.gateway.window_preview import _COMMAND_KEYS
+
+    request = BY_TOKEN["POST /api/tasks/{task_id}/window-preview"]["request"]
+    assert request["content_type"] == "application/json"
+    published = {}
+    for name in request["schemas"]:
+        schema = DOCUMENT["schemas"][name]
+        fields = schema["properties"]
+        assert set(schema["required"]) == set(fields), name
+        for key in fields.keys() - {"op"}:
+            assert fields[key] == {"type": "integer"}, (name, key)
+        for op in fields["op"]["enum"]:
+            assert op not in published, op
+            published[op] = set(fields)
+    assert published == _COMMAND_KEYS
+
+
 def test_every_request_and_header_fact_is_published_for_the_journeys():
     requests = {token: entry.get("request", {}).get("schemas") for token, entry in BY_TOKEN.items()}
     for token in ("POST /api/files/write", "POST /api/projects/from-task", "POST /api/skills/{skill}/toggle",

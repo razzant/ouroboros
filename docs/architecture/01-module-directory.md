@@ -187,6 +187,7 @@ ouroboros/gateway/router.py — builds the one table of `/api/*` routes and `/ws
 ouroboros/gateway/__init__.py — hands `server.py` the route table; importing a shape from here loads no web framework (§1 "Gateway Boundary v1")
 ouroboros/gateway/ws.py — keeps the `/ws` connections of pages: takes in messages, sends live frames in order (§4.1 "WebSocket protocol")
 ouroboros/gateway/endpoint_index.py — lists every HTTP endpoint and WebSocket frame with its shapes (`HTTP_ENDPOINTS`, `HTTP_SHAPES`, `WS_SHAPES`, §11.1)
+ouroboros/gateway/window_preview.py — answers the Window panel: checks ticket, room, attempt and session, then passes on one picture or command (§4)
 ouroboros/gateway/schema.py — checks messages and bodies against the typed shapes, builds `GET /api/contract` (`contract_document`, §11)
 ouroboros/gateway/_helpers.py — gives handlers common steps: read a body (`request_json_or`), finish a write (`run_sync_to_completion`)
 ouroboros/gateway/state.py — answers `/api/state`, `/api/health`, `/api/contract`, `/api/consciousness` (§3.1 "Liveness census and the chat header", §4)

@@ -2983,6 +2983,13 @@ a wait card) and **Keep** (the fallback becomes the work's own choice). Amber en
 never on a timer here; nothing about it is written to the Main chat; the amber line carries no money figure (one money
 line per card; per-route spend is in Details).
 
+**Window panel.** `Window` in a task's card opens two pictures, Live and the Guide: side by side, or one below the
+other at a phone's width. Live says `Live` only while the capture confirmed it within 3 s, else its age. The Guide is
+a dated snapshot with a mark and the words to it. Take control asks first and names the app. While the person holds
+it, the same place says that they can type and offers Give back. The closed button adds `you have control` only for a
+hold that a read has confirmed; while that is open it says `check control`. A command that got no answer is called
+unknown; nothing repeats itself. A browser tab shows a note instead of the pictures.
+
 The compact meta line (`--text-secondary`, `tabular-nums`, with tool errors in `--status-error-fg`) names
 executor/model (roots: observed solve model, else agent model; a Claudexor route by its model; omitted on live roots
 while the model fact names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;

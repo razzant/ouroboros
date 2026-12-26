@@ -282,6 +282,8 @@ Most presses on a work or a card carry an id that the page keeps (`stop_action_i
 | POST | `/api/tasks` | Starts a task for a program that has no chat; 200 means that it is queued. The caller should send a `task_id` of its own. After a lost reply or a 503 `unconfirmed` the task may run, even while asking for it gives 404, so the same work must never be sent under a new id. |
 | GET | `/api/tasks` | The queue and the newest saved tasks: 50, up to 500 with `limit`, or all with `limit=0`. `queue_only=1` gives the queue alone. |
 | GET | `/api/tasks/{task_id}` | One task in detail. `review_wait=<id>` reads just that wait for reviewers; `quiz_id=<id>` reads one question and its rooms (CLIENT_CONTRACT §7, §5). |
+| GET | `/api/tasks/{task_id}/window-preview` | Local owner, current room, attempt and capture. `X-Window-Frame` or blank 204 `X-Window-Preview-Hold` names session, app, hold, Guide and optional `hold_scope` for reminders. A withheld 503 clears pictures and points. |
+| POST | `/api/tasks/{task_id}/window-preview` | Same capture: Guide, point, clear, Take, Verify, Give. Verify and Give name the `hold_generation` they saw; an older one changes nothing. `X-Window-Preview-State: unconfirmed` on a 403, 409 or 503: the command left, no whole answer came, it may still take effect. `preview_ticket.py` binds the desktop grant to the view. |
 | GET | `/api/tasks/{task_id}/reviews` | The saved reviews of the task, page by page, with a mark where a record cannot be read |
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | One saved skill review of the task as text |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | One reviewer's saved text, selected by its checksum and never by a path |
