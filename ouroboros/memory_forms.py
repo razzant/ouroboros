@@ -456,7 +456,7 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=False):
             line[ident] = line.get(ident, whole) - short + unread.get(ident, 0)
         elif step == "F5l":
             text[ident] = whole
-    talk, results, notes, theirs, records, others, earlier = {}, [], [], [], {}, [], []
+    talk, results, notes, theirs, records, others, earlier = {}, [], [], {}, {}, [], []
     for pair, saving in added:
         step, ident = pair
         if step in ("F2", "F7p"):
@@ -473,8 +473,8 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=False):
             results.append((form["tasks"][ident]["last_pos"], ([pair], price(form["tasks"][ident]["line"]), False)))
         elif step == "F8a" or step == "F8" and not saving:  # labels that weigh more than their notes go back with the list
             notes.append((pair, saving))
-        elif step == "F7" and not ident.startswith("bare:"):
-            theirs.append(([pair, (step, "bare:" + ident)], saving, False))
+        elif step == "F7":  # its first saving is what the whole message adds: to its first words, where it has such a form
+            theirs.setdefault(ident.removeprefix("bare:"), ([], saving, False))[0].append(pair)
         elif step == "F5l" and (beside or form["records"][ident].get("kind") == "account"):
             apart = beside and ident in table.positions.get(BESIDE, ())
             records[ident] = [(BESIDE, ident)] if apart else [pair], text[ident] if apart else saving, True
@@ -486,6 +486,7 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=False):
             for rows, pairs, told in sorted(talk.values(), key=lambda piece: piece[0][-1]["pos"])]
     results = [piece for _pos, piece in sorted(results, key=lambda entry: entry[0])] + (
         [([pair for pair, _saving in notes], sum(saving for _pair, saving in notes), False)] if notes else [])
+    theirs = [theirs[ident] for ident in sorted(theirs, key=lambda ident: form["words"][ident]["pos"])]
     records.update({ident: ([(BESIDE, ident)], text[ident], True) for _step, ident in laid if ident in text})
     accounts, tellings = [], []  # one without a lead yields later
     for ident in sorted(records, key=lambda ident: tuple(form["records"][ident].get("floor_order", ()))):
@@ -550,12 +551,13 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
         return current
     fits, apart, missing, lifted = missing is None, missing not in (None, math.inf), math.inf if missing is None else missing, _Lifted(taken)
     queues = _sides(snapshot, table, taken, [e for e in added if e[0] in taken and e[0] not in needed], price, laid, apart)
-    needs, first = [sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
-                    for queue in queues], {pair: cost for pair, cost in added if pair in taken and pair[0] == "F7" and pair[1].startswith("bare:")}
-    if first:  # no bound where both fit
-        bound = min(target, current + _equal_part(target - current, [sum(first.values()), sum(needs)]))
-        current = restore(snapshot, table, taken, added, bound, current, level, measure, price, first)
-    part, spent = _equal_part(target - current, needs), [0] * len(queues)
+    def need(queue):
+        return sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
+    if first := {pair: cost for pair, cost in added if pair in taken and pair[0] == "F7" and pair[1].startswith("bare:")}:
+        half = _equal_part(target - current, [sum(first.values()), sum(map(need, queues))])  # no bound where both fit
+        current = restore(snapshot, table, taken, added, min(target, current + half), current, level, measure, price, first)
+        queues = [[piece for piece in queue if any(pair in lifted for pair in piece[0])] for queue in queues]
+    part, spent = _equal_part(target - current, [need(queue) for queue in queues]), [0] * len(queues)
     queues = [sorted(queue, key=lambda piece: piece[1] <= part) for queue in queues]
     def waiting(pairs, cost, told):  # too large now, or replies before a last one that stays short, which would not show
         return cost > (min(left, missing) if told else left) or swallowed(snapshot, *pairs[-1], taken)

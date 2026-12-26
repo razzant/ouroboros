@@ -354,8 +354,6 @@ def test_my_humans_message_elsewhere_steps_to_its_first_words_and_only_then_to_a
     id and a size, and hundreds of them stood so in every start. Their first words now take turns with all the rest together,
     from the newest, so an address stands bare only for the oldest; a message half of which its first words would say stands
     whole. However many there are, they never take the room of the fresh talk."""
-    from types import SimpleNamespace
-
     talk = [syn.spoken(i, "ouroboros", 1_600) for i in range(30)]
     groups = [syn.conversation(20 + i, words=1, word_chars=300 if i % 3 == 0 else 3_000, owner=True) for i in range(240)]
     snapshot = syn.snapshot(room_facts=syn.room(lane1=talk), conversations=groups)
@@ -368,7 +366,8 @@ def test_my_humans_message_elsewhere_steps_to_its_first_words_and_only_then_to_a
         forms = ["address" if "bare:" + word["id"] in gone else "first words" if word["id"] in gone else "whole" for word in words]
         drawn = {"address": owner_pointer, "first words": owner_opening, "whole": lambda word: word["line"]}
         assert tokens(snapshot, level) <= least + room and all(drawn[form](word) in text for word, form in zip(words, forms))
-        assert "address" not in forms[forms.count("address"):]  # only the oldest
+        for kind in (forms[::3], [form for i, form in enumerate(forms) if i % 3]):  # the short ones, the long ones: only the oldest
+            assert "address" not in kind[kind.count("address"):]
         assert all(form != "first words" for form, group in zip(forms[::3], groups[::3])) and text.count(OWNER_ADDRESSES) == 1
         back = sum(tokens_of_line(line) for line in (drawn[form](word) for word, form in zip(words, forms) if form != "whole" or word["chars"] == 300)
                    ) - sum(tokens_of_line(owner_pointer(word)) for word, form in zip(words, forms) if form != "whole" or word["chars"] == 300)
@@ -377,14 +376,34 @@ def test_my_humans_message_elsewhere_steps_to_its_first_words_and_only_then_to_a
         assert {pos for spans in credited.values() for pos in spans} == {word["pos"] for word, form in zip(words, forms) if form == "whole"}
         seen |= set(forms)
     assert seen == {"address", "first words", "whole"}
-    # I may choose either form myself, with a note that keeps the message; it never leaves a view unnamed.
-    long, plan = words[1], SimpleNamespace(core=SimpleNamespace(memory_view=snapshot))
-    for form, short in (("F7:" + long["id"], owner_opening), ("F7:bare:" + long["id"], owner_pointer)):
+    # Messages that have no such form take part in the turns of their side too, past the half their words hold together.
+    short = syn.snapshot(room_facts=syn.room(lane1=talk), conversations=groups[::3])
+    least, theirs = tokens(short, mf.fit_memory_view(short, frame(0, 10**9), saving=10**9)), words[::3]
+    bare = {ident[5:] for ident in dict(mf.fit_memory_view(short, frame(least + 4_000)).addressed)["F7"]}
+    back = sum(tokens_of_line(word["line"]) - tokens_of_line(owner_pointer(word)) for word in theirs if word["id"] not in bare)
+    assert 2_000 < back < 3_000 and [word["id"] in bare for word in theirs] == sorted((word["id"] in bare for word in theirs), reverse=True)
+
+
+def test_a_form_i_choose_for_my_humans_message_elsewhere_is_drawn_noted_and_kept_as_i_chose_it():
+    """I may choose either form myself, with a note that keeps the message. What I named by its address was also noted as its
+    first words, a form a short message does not have: every later view told me it could not take that form."""
+    from types import SimpleNamespace
+
+    from ouroboros.primary_route_observation import FormReplay, hold_selection
+
+    groups = [syn.conversation(n, words=1, word_chars=chars, owner=True) for n, chars in enumerate((300, 3_000))]
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=[syn.spoken(1, "ouroboros", 400)]), conversations=groups)
+    plan = SimpleNamespace(core=SimpleNamespace(memory_view=snapshot))
+    short, long = (group["rooms"][0]["words"][0] for group in groups)
+    for word, form, drawn in ((long, "F7:", owner_opening), (long, "F7:bare:", owner_pointer), (short, "F7:bare:", owner_pointer)):
         with pytest.raises(ValueError, match="working_note"):
-            mf.level_with(snapshot, mv.FULL_VIEW, [form])
-        chosen = mf.level_with(snapshot, mv.FULL_VIEW, [form], owner_note=True)
-        assert short(long) in mv.render_room(snapshot, chosen) and long["line"] not in mv.render_room(snapshot, chosen)
-        assert mf.capsule_rows(plan, [form]) == {long["id"]: long["line"]}
+            mf.level_with(snapshot, mv.FULL_VIEW, [form + word["id"]])
+        owner = SimpleNamespace(context_fit_plan=plan, active_context_mode="max", _primary_view=None)
+        hold_selection(owner, [form + word["id"]], owner_note=True)
+        assert owner._view_forms == [form + word["id"]] and mf.capsule_rows(plan, owner._view_forms) == {word["id"]: word["line"]}
+        replay = FormReplay(owner._view_forms)
+        room = mv.render_room(snapshot, replay(snapshot, mv.FULL_VIEW))
+        assert drawn(word) in room and word["line"] not in room and replay.absent == []
 
 
 def tokens_of_line(line):
