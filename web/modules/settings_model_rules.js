@@ -16,7 +16,8 @@
 import { readStateJson } from './api_client.js';
 import { catalogLocalRoute, describeRoute, normalizeRoute, routeKey } from './chat_model_routes.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { fmt, tr, translateString } from './i18n.js';
+import { failureValue } from './harness_presentation.js';
+import { fmt, tr, tx } from './i18n.js';
 import { patchMarkupRows, writeText } from './kept_rows.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
@@ -27,6 +28,7 @@ import { openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
 import { PICK_ORIGINAL_MODEL } from './recipient_disclosure.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { SAVE_ROW, STALE_DISCARD, doorSign, holdActions, setButtonBusy } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { HAND_WRITTEN } from './settings_rows.js';
@@ -48,6 +50,10 @@ const REMOVE_CONFLICT = { text: 'Not removed. It changed on another device. Revi
 const UNSURE = { text: 'Save not confirmed. Nothing here was lost; press again to retry.', tone: 'warn' };
 const WAITING = { text: 'Saved, but a model here could not be checked, so this does not apply yet. Press Confirm once it answers.', tone: 'warn' };
 const READY_TO_USE = { text: 'The rules are saved. Press Save and use to apply them to the chat.', tone: 'ok' };
+/** A result around somebody's own words (a model, a chat, the server's sentence): `again` says it in a language chosen since. */
+const composed = (again, tone) => ({ text: again(), again, tone, authored: true });
+/** Such a result as it is said now; null where no word of it changes. */
+const saidNow = (words) => { const text = words.again?.(); return text && text !== words.text ? { ...words, text } : null; };
 // Where a result stands: beside Save, or under what waits for the owner's answer (Confirm).
 const SAVE_LINE = '[data-editor-result]';
 const CONFIRM_LINE = '[data-confirm-result]';
@@ -92,7 +98,7 @@ const skillDoor = (skill) => `data-door="skills:skill/${encodeURIComponent(skill
  * The form of one part. `part(routing)` is what is saved (null: nothing yet), `draftOf(part, seen)` the draft that says
  * it, a first one for nothing yet; `changes(draft, routing)` its write (null removes it), `missing(draft)` what a Save
  * still needs, `saved(first)` and `removed` what a landed one says. `obstacles(seen)` are the rows over the form and
- * `paint(form)` draws the draft; `name()` is the page's in a notice, `skill` whose answer it waits for ('' the rules'),
+ * `paint(form)` draws the draft; `name()` is the page's in a notice (a value of `fmt`), `skill` whose answer it waits for ('' the rules'),
  * `asks` whether a chat may have sent the owner here. `form.seen` is `{ routing, main }` of the newest body, null until
  * one came. Returns the form; its `handle` is the page's.
  */
@@ -103,12 +109,12 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
     const [readLine, retry] = readRow.children;
     const form = { seen: null, draft: null, saving: false, asked: null };
     // `seed`: the saved part as a draft's text. `unsure`: a write whose answer never came, `{ wanted, stood, at }`.
-    let seed = '', asking = true, older = false, unsure = null, told = '', closed = false, reading = null;
+    let seed = '', asking = true, older = false, unsure = null, told = '', closed = false, reading = null, last = [{}];
     const text = () => JSON.stringify(form.draft);
     const keyOf = (value) => (value ? JSON.stringify(draftOf(value, form.seen)) : '');
     form.dirty = () => form.draft !== null && text() !== seed;
     form.status = () => (form.saving ? SAVING : unsure ? 'Save not confirmed' : form.dirty() ? 'Not saved yet' : '');
-    const say = (words = {}, at = SAVE_LINE) => { for (const line of [SAVE_LINE, CONFIRM_LINE]) setResult($(line), line === at ? words : {}); };
+    const say = (words = {}, at = SAVE_LINE) => { last = [words, at]; for (const line of [SAVE_LINE, CONFIRM_LINE]) setResult($(line), line === at ? words : {}); };
 
     function draw() {
         if (closed) return;
@@ -182,14 +188,14 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
             if (error?.declined) return { words: { text: 'Nothing was saved.' } };
             const receipt = error?.body?.saved, status = Number(error?.status) || 0, stale = isStale(error);
             if (!stale && (receipt === false || (receipt === undefined && status >= 400 && status < 500))) {
-                return { words: { text: fmt('Not saved. {why}', { why: refusedWords(error, change, modelCatalog.index()) }), tone: 'danger', authored: true } };
+                return { words: composed(() => fmt('Not saved. {why}', { why: refusedWords(error, change, modelCatalog.index()) }), 'danger') };
             }
             // Somebody saved first, or no answer came: what is saved now settles it.
-            const said = errorWords(error), data = await source.read(), now = routingOf(data);
-            const partly = receipt === true ? { text: fmt('Saved, but a later step failed: {why}', { why: said.text }), tone: 'warn', authored: true } : null;
+            const data = await source.read(), now = routingOf(data);
+            const partly = receipt === true ? composed(() => fmt('Saved, but a later step failed: {why}', { why: failureValue(error) }), 'warn') : null;
             if (now && holds(now, sent)) return { landed: now, words: partly, readBack: true };
             const moved = now && standOn(data, now);
-            if (!stale) return { unsure: true, words: partly || { ...UNSURE, details: said.details } };
+            if (!stale) return { unsure: true, words: partly || { ...UNSURE, details: errorWords(error).details } };
             return now && !moved && again ? send(sent, false) : { words: sent.wanted ? CONFLICT : REMOVE_CONFLICT };
         }
     }
@@ -228,18 +234,20 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
         globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:settings-updated', { detail: { reason: 'setting saved',
             source: 'settings-row', row: 'models:rules', page: path, keys: [ROUTING_KEY] } }));
         const said = sent.asked && !readBack && !waits(routing, skill) ? await use(sent.asked, routing, true) : words || landedWords(routing, sent);
-        return typed ? { ...said, ends: false, authored: true,
-            text: `${translateString(said.text).replace(/\.?$/, '.')} ${translateString('Your other changes are not saved yet.')}` } : said;
+        const both = () => `${(said.again?.() ?? tx(said.text)).replace(/\.?$/, '.')} ${tx('Your other changes are not saved yet.')}`;
+        return typed ? { ...said, ends: false, ...composed(both, said.tone) } : said;
     }
     /** The chat takes the exact rules shown at the press or returned by its Save; its own receipt confirms the pick. */
     async function use(asked, routing, first = false) {
-        const room = roomName(asked, true);
         let on = false;
         try { on = await asked.choose(routing); } catch { /* said below */ }
         if (!on) return { text: first ? 'The rules are saved. The chat’s choice was not confirmed. Check its model before sending.'
             : 'The chat’s choice was not confirmed. Check its model before sending.', tone: 'warn' };
         if (form.asked === asked) form.asked = null;
-        return { text: first ? fmt('Saved. {room} is on your model rules now.', { room }) : fmt('{room} is on your model rules now.', { room }), tone: 'ok', authored: true };
+        return composed(() => {
+            const room = roomName(asked, true);
+            return first ? fmt('Saved. {room} is on your model rules now.', { room }) : fmt('{room} is on your model rules now.', { room });
+        }, 'ok');
     }
     /** Said where it was pressed; where that is gone, or the page with a problem is, as a notice. */
     function settled(words, at) {
@@ -247,7 +255,7 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
         draw();
         const away = closed || ctx.onScreen?.(path) === false, gone = (at === CONFIRM_LINE ? card : body).hidden;
         if (words.text && (gone || (away && ['danger', 'warn'].includes(words.tone)))) {
-            showToast(fmt('{name}: {result}', { name: translateString(name()), result: translateString(words.text) }), words.tone, { translate: false });
+            showToast(fmt('{name}: {result}', { name: name(), result: words.again?.() ?? { own: words.text, said: words.authored } }), words.tone, { translate: false });
         }
         // A held or removed button gave the keyboard up to the page: it goes back to it, or to the first choice left.
         const doc = container.ownerDocument;
@@ -291,7 +299,14 @@ function createForm(container, { path, ctx }, { name, skill = '', asks = false, 
     const ask = () => { const asked = asks ? takeAsked() : undefined; if (asked !== undefined) form.asked = asked; };
     const onShown = ({ detail } = {}) => { if (detail?.path === path) { ask(); void read(); } };
     container.addEventListener('click', onPress);
-    const offs = [source.watch(() => take(source.latest())), listen('ouro:settings-page-shown', onShown), watchModelCatalog(() => form.seen && draw())];
+    // The catalogue or another language says the composed words again, the last result's too, over the draft as it stands.
+    const again = () => {
+        const [words, at] = last, now = saidNow(words);
+        if (now) say(now, at);
+        if (form.seen) draw();
+    };
+    const offs = [source.watch(() => take(source.latest())), listen('ouro:settings-page-shown', onShown), watchModelCatalog(again),
+        listen('ouro:language-changed', again)];
     form.start = () => {
         ask();
         take(source.latest());
@@ -434,7 +449,7 @@ function mountRules(container, { path, ctx }) {
     const $ = (selector) => container.querySelector(selector);
     const field = $('[data-rules-text]');
     const form = createForm(container, { path, ctx }, {
-        name: () => 'Model rules', asks: true, part: (routing) => routing.policy, draftOf: rulesDraft, missing: rulesGap,
+        name: () => ({ own: 'Model rules' }), asks: true, part: (routing) => routing.policy, draftOf: rulesDraft, missing: rulesGap,
         changes: (draft) => ({ policy: draft }), obstacles: rulesObstacles, paint,
         saved: (first) => (first ? { text: 'Saved. To use them, pick “By my rules” in a chat’s model list.', tone: 'ok' } : { text: 'Saved', tone: 'ok', ends: true }),
         removed: { text: 'Removed. Chats that used them start tasks on the model they had before.', tone: 'ok' },
@@ -468,6 +483,8 @@ function mountRules(container, { path, ctx }) {
         if (field.value !== draft.rules) field.value = draft.rules;
         patchMarkupRows($('[data-leads]'), draft.options.map((option) => leadHtml(option, draft.options.length < 2)));
         for (const radio of container.querySelectorAll('[data-default]')) radio.checked = radio.dataset.default === draft.default;
+        const now = saidNow(lead);
+        if (now) sayLead(now);
         patchMarkupRows($('[data-router]'), [pickedHtml(draft.evaluator, 'router')]);
         paintReads(container, draft.reads);
         const skill = skillHtml(seen, draft);
@@ -483,12 +500,13 @@ function mountRules(container, { path, ctx }) {
         save.toggleAttribute('data-i18n-skip', Boolean(asked));
         writeText(save, asked ? fmt('Save and use in {room}', { room: roomName(asked) }) : 'Save');
     }
-    const sayLead = (words = {}) => setResult($('[data-lead-result]'), words);
+    let lead = {};  // what the line beside Add a model says; `paint` says it again in another language
+    const sayLead = (words = {}) => setResult($('[data-lead-result]'), lead = words);
     function addLead(route) {
         const { draft } = form;
         if (!draft) return;
         const found = draft.options.find((option) => routeKey(normalizeRoute(option)) === routeKey(route));
-        sayLead(found ? { text: fmt('{model} is already here', { model: found.name }), authored: true } : {});
+        sayLead(found ? composed(() => fmt('{model} is already here', { model: found.name })) : {});
         if (found) return;
         form.edit((now) => {
             now.options.push(optionOf(route, now.options, modelCatalog.index()));
@@ -543,7 +561,7 @@ const remember = (routing) => routing?.tools.forEach((row) => TITLES.set(row.ski
 const skillOf = (path) => decodeURIComponent(String(path).slice(SKILL.length));
 const titleOf = (skill) => TITLES.get(skill) || skill;
 
-const toolHtml = (id, title) => `<p class="settings-page-lead" data-i18n-skip>${escapeHtml(fmt('{skill} can ask a model for its own work. It asks the one you choose here, and none until then.', { skill: title }))}</p>
+const toolHtml = (id) => `<p class="settings-page-lead" data-i18n-skip></p>
     ${FORM_HEAD}
     <div class="settings-stack" data-form-body hidden>
         <section class="ui-card settings-card">
@@ -559,11 +577,18 @@ const toolHtml = (id, title) => `<p class="settings-page-lead" data-i18n-skip>${
 
 function mountTool(container, { path, ctx }) {
     const skill = skillOf(path), id = `model-tool-${++serial}`;
-    const title = () => ctx.setLiteralTitle?.(titleOf(skill));  // the skill's own name, never translated
     remember(routingOf(ctx.stateSnapshots?.latest?.()));
-    title();
-    container.innerHTML = toolHtml(id, titleOf(skill));
+    container.innerHTML = toolHtml(id);
     const $ = (selector) => container.querySelector(selector);
+    // Said in place, also while nothing could be read: at once, in another language, and by the title a body brought.
+    // The page is titled by that name as it is written: no dictionary is asked for it.
+    const sayLead = () => {
+        const name = titleOf(skill);
+        ctx.setLiteralTitle?.(name);
+        writeTextInPlace($('.settings-page-lead'),
+            fmt('{skill} can ask a model for its own work. It asks the one you choose here, and none until then.', { skill: name }));
+    };
+    sayLead();
     const part = ({ toolModels }) => (Object.hasOwn(toolModels, skill) ? toolModels[skill] : null);
     const form = createForm(container, { path, ctx }, {
         name: () => titleOf(skill), skill, part,
@@ -581,6 +606,7 @@ function mountTool(container, { path, ctx }) {
     const picker = createPicker(ctx, form);
     function paint({ seen: { routing }, draft }) {
         remember(routing);
+        sayLead();
         patchMarkupRows($('[data-tool-model]'), [pickedHtml(draft.route, 'model')]);
         paintReads(container, draft.reads);
         $('[data-form-remove]').hidden = !part(routing);
@@ -596,14 +622,15 @@ function mountTool(container, { path, ctx }) {
     const onChange = ({ target }) => { if (target.dataset?.read) form.edit((now) => tickRead(now, target.dataset.read, target.checked)); };
     container.addEventListener('click', onClick);
     container.addEventListener('change', onChange);
-    const handle = { ...form.handle, unmount() {
+    const offLanguage = listen('ouro:language-changed', sayLead);
+    void form.start();
+    return { ...form.handle, unmount() {
         picker.close();
         form.handle.unmount();
+        offLanguage();
         container.removeEventListener('click', onClick);
         container.removeEventListener('change', onChange);
     } };
-    const read = form.start();
-    return TITLES.has(skill) ? handle : read.then(() => { title(); return handle; });  // the page is named again once its skill is known
 }
 
 /* ---- the card on Settings › Models --------------------------------------------------------------------------------- */
@@ -645,7 +672,7 @@ export function bindModelRulesCard(container, { ctx }) {
     };
     card.addEventListener('click', onClick);
     const offs = [source.watch(() => take(source.latest())), watchModelCatalog(draw), listen(DRAFT_CHANGED, draw),
-        listen('ouro:settings-page-shown', draw)];
+        listen('ouro:settings-page-shown', draw), listen('ouro:language-changed', draw)];
     take(source.latest());
     if (!routing) void source.read().then(take);
     return () => {
