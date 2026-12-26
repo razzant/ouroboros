@@ -933,9 +933,11 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
         rules = pathlib.Path(env["GIT_DIR"], "info", "attributes")  # over the tree's own
         rules.parent.mkdir(exist_ok=True)
         rules.write_text("* -ident !working-tree-encoding\n", encoding="utf-8")
+        env.update({key: "0" for key in os.environ if key.startswith("GIT_TRACE")})  # its words are no warning
         _git(area, "read-tree", "--empty", env=env)
         listed = _git(area, "ls-files", "--others", "-z", *apart, env=env)
-        read = _git(area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, input_bytes=listed.stdout)
+        read = listed if not listed.stdout else _git(  # with nothing to send it would wait on the server's own input
+            area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, input_bytes=listed.stdout)
         tree = _git(area, "write-tree", "--missing-ok", env=env).stdout.decode("ascii", "replace").strip()
     if (listed.stderr or read.stderr or tree != (marker.get("source") or {}).get("tree")
             or not stat.S_ISREG(os.lstat(area / ".git").st_mode)):  # a reviewer made the copy a repository of its own

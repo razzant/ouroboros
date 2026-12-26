@@ -1920,13 +1920,14 @@ def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
 
 
-@pytest.mark.parametrize("left", ["changed", "changed_in_a_keyword", "added", "removed", "ignored_output", "own_repository",
-                                  "own_repository_on_top", "refused_name", "unlistable"])
+@pytest.mark.parametrize("left", ["changed", "changed_in_a_keyword", "added", "removed", "all_removed", "ignored_output",
+                                  "own_repository", "own_repository_on_top", "refused_name", "unlistable"])
 def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path, monkeypatch, left):
     """What a reviewer left in such a copy cannot be told from the frozen files any more, so it stays with its typed reason,
     whatever its age. Reading it whole again would give the same answer, so the process does that once, and not at all
     while the task lives."""
     from ouroboros import subagent_worktrees as sw
+    from ouroboros import workspace_residual as wr
 
     if left == "unlistable" and (os.name == "nt" or os.geteuid() == 0):
         pytest.skip("this user lists every folder")
@@ -1934,6 +1935,10 @@ def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path
     root, area = _orphaned(tmp_path, files=keyword if left == "changed_in_a_keyword" else ())
     if left == "removed":
         (area / "f.txt").unlink()
+    elif left == "all_removed":
+        for path in area.iterdir():
+            if path.name != ".git":
+                path.unlink()
     elif left == "changed_in_a_keyword":
         assert b"$Id: " in (area / "stamp.c").read_bytes()
         (area / "stamp.c").write_bytes(b"// $Id: a trial build $\n")
@@ -1953,14 +1958,20 @@ def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path
         (area / name).write_bytes(b"work\n")
     seed_result(root, TASK, {"status": "completed"})
     _custody(monkeypatch)
-    reads, control = [], sw.payload_capture_git_env
+    reads, control, git = [], sw.payload_capture_git_env, wr._git
+
+    def sent(copy, *args, **kwargs):
+        assert args[0] != "update-index" or kwargs["input_bytes"], "with nothing to read it waits on the server's own input"
+        return git(copy, *args, **kwargs)
+
+    monkeypatch.setattr(wr, "_git", sent)
     monkeypatch.setattr(sw, "payload_capture_git_env", lambda copy, **kw: (reads.append(copy), control(copy, **kw))[1])
     try:
         assert _held(rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)) == ["capture_unproven"] and not reads
         for _pass in range(2):
             report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
             assert (report["released"], report["errors"], _held(report)) == (0, [], ["capture_unproven"])
-        assert reads == [area] and (area / ".gitattributes").is_file() and rc._receipt(root, TASK, "op-1") == {}
+        assert reads == [area] and (area / ".git").exists() and rc._receipt(root, TASK, "op-1") == {}
     finally:
         if left == "unlistable":
             (area / "closed").chmod(0o700)

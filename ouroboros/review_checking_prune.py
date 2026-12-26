@@ -258,7 +258,7 @@ def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, ma
     from ouroboros.utils import atomic_write_json
     from ouroboros.workspace_residual import CAPTURE_UNPROVEN, prepare_review_seat_release
 
-    task_id = str(marker.get("task_id") or "")
+    task_id, folder = str(marker.get("task_id") or ""), (marker.get("source") or {}).get("kind") != "git_tree"
     reader = seat_dir(data_root, task_id, operation)
     if not operation or reader.name != home.name and _copy_present(reader):
         return {}, CAPTURE_UNPROVEN
@@ -268,9 +268,10 @@ def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, ma
         kept = ("schema", "created_at", "task_id", "source", "area", "thread_seat", "thread_id", "git")
         named = {**{key: marker[key] for key in kept if key in marker}, "operation_id": operation,
                  **({} if marker.get("thread_seat") else {"held_home": str(marker.get("operation_id") or "")})}
-    if (marker.get("source") or {}).get("kind") != "git_tree":
-        reader.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(reader / "checking.json", named)
+        if folder:  # its capture reads the marker there; a tree's writes it with the receipt
+            reader.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(reader / "checking.json", named)
+    if folder:
         _capture_locked(data_root, task_id, operation, release=False)
     elif not (auto := prepare_review_seat_release(pathlib.Path(data_root), task_id, area, reader, marker=named)).get("ok"):
         return {}, str(auto.get("reason") or CAPTURE_UNPROVEN)
