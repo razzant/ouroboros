@@ -222,7 +222,7 @@ jobs:
   context:
     runs-on: ubuntu-latest
     # The old 12-minute job stopped during the first pass, before the retry and verdict. On 26.12.2026 two workers
-    # met this limit too, in 8 of 45 runs; the hosted machine has four cores, so the suite uses them.
+    # met this limit too, in 9 of 45 runs; the hosted machine has four cores, so the suite uses them.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
