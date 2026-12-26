@@ -562,61 +562,110 @@ def test_a_collected_runs_spend_is_offered_once_before_any_read_of_its_text(tmp_
     assert len(told) == len(engine.start_requests) == len(ledger_rows(tmp_path)) == 1
 
 
+@pytest.mark.parametrize("surface", ["result_review", "multi_model_review"])
 @pytest.mark.parametrize(("ledger", "cash", "rows"), [
     ("booked-late", (0.25, 0.25, True, False), [0.25]),
     ("corrected", (None, None, False, True), [None]),
+    ("unread", (None, None, False, True), [0.25]),
     ("still-unbooked", (None, 0.25, False, True), []),
-], ids=["booked-late", "corrected", "still-unbooked"])
+], ids=["booked-late", "corrected", "unread", "still-unbooked"])
 def test_a_rejoined_final_states_the_booked_money_beside_its_producers_facts(
-        tmp_path, registered_review, monkeypatch, ledger, cash, rows):
-    """The paid producer saved its money while the ledger refused the write, or beside an estimate made unknown since. The
-    collection that rejoins its final states the row as it is now, keeps the producer's other facts and offers that money
-    once, before the read that defers. A run nothing booked keeps the money its producer saved, never a later reading."""
+        tmp_path, registered_review, monkeypatch, surface, ledger, cash, rows):
+    """The paid producer saved its money while the ledger refused the write, beside an estimate made unknown since, or
+    beside a row that does not read now. The collection that rejoins its final, from that producer's receipt or from the
+    answer checkpoint of a ``multi_model_review``, states the row as it is now (an unread one is named so, never as a
+    correction), keeps the producer's other facts and offers that money once, before the read that defers. A run nothing
+    booked keeps the money its producer saved, never a later reading. Beside a checkpoint an unchanged pass opens no saved
+    body, and the pass that settles opens that receipt once."""
     from types import SimpleNamespace
 
-    from ouroboros import delegate_custody_usage, usage_accounting
+    from ouroboros import delegate_custody_usage, observability, usage_accounting
     from ouroboros.review_operation import _collect_pending_row
-    from ouroboros.review_seat_outcome import read_review_producer_receipt
+    from ouroboros.review_seat_outcome import SESSION_ANSWER_CHECKPOINT, read_review_producer_receipt
     from ouroboros.tools import review_helpers
     from tests._terminal_answer_pair import B_PATH, meta, transient
     from tests.test_session_cost_correction import correct, listing
 
     def refuse(*args, **kwargs):
-        raise OSError("synthetic ledger that cannot be written")
+        raise OSError("synthetic ledger that is out of reach")
 
     engine, told, book = registered_review, [], usage_accounting.record_subscription_session
+    checkpointed, saved_booked = surface == "multi_model_review", ledger in {"corrected", "unread"}
+    wait, opened, read_body = {}, [], observability.read_call_payload
     engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
     engine.detail["summary"].update(spendUsd=0.25, spendEstimated=ledger == "corrected")
     engine.errors["earlier"] = transient()
-    if ledger != "corrected":
+    if not saved_booked:
         monkeypatch.setattr(usage_accounting, "record_subscription_session", refuse)
-    request, slot, actor = _review_once(tmp_path)
-    _, (_, producer, _) = read_review_producer_receipt(tmp_path, request.task_id, actor["operation_id"])
+    request, slot, actor = _review_once(tmp_path, surface=surface)
+    operation = actor["operation_id"]
+    _, (_, producer, _) = read_review_producer_receipt(tmp_path, request.task_id, operation)
     assert actor["operation_state"] == "in_flight" and producer["usage"]["cost_disclosed_usd"] == 0.25
-    assert producer["usage"]["settlement"]["ledger_recorded"] is (ledger == "corrected")
+    assert producer["usage"]["settlement"]["ledger_recorded"] is saved_booked
     if ledger == "booked-late":
         monkeypatch.setattr(usage_accounting, "record_subscription_session", book)
     elif ledger == "corrected":
         assert correct(tmp_path, listing(tmp_path, ["run-1"]))["status"] == "applied"
+    elif ledger == "unread":
+        monkeypatch.setattr(delegate_custody_usage, "_recorded_session_costs", refuse)
+    monkeypatch.setattr(observability, "read_call_payload",
+                        lambda *a, **kw: opened.append(kw["call_id"]) or read_body(*a, **kw))
     monkeypatch.setattr(delegate_custody_usage, "_EMITTED_SESSION_USAGE", {})
     monkeypatch.setattr(review_helpers, "emit_review_usage", lambda *_, usage, **kw: told.append(usage["cost_disclosed_usd"]))
 
     def collect():
+        opened.clear()
         custody._CUSTODY.clear()
-        return _collect_pending_row(tmp_path, request, slot, actor, SimpleNamespace(task_lifecycle_bound=False), {})
+        return _collect_pending_row(tmp_path, request, slot, actor, SimpleNamespace(task_lifecycle_bound=False), {}, wait=wait)
 
-    assert collect()[1] == "deferred" and told == [cash[1]]
+    assert [collect()[1], collect()[1]] == ["deferred", "deferred"] and told == [cash[1]]
+    assert not (checkpointed and opened)
     engine.detail["summary"]["spendUsd"] = 0.9  # what the engine says later is neither the row nor the producer's word
     engine.errors.clear()
     recovered, fact = collect()
     assert fact == "collected" and recovered.quorum_contribution and recovered.raw_text == engine.final
-    _, (_, final, _) = read_review_producer_receipt(tmp_path, request.task_id, actor["operation_id"])
+    assert not checkpointed or opened == [f"{operation}_{SESSION_ANSWER_CHECKPOINT}", f"{operation}_response"]
+    _, (_, final, _) = read_review_producer_receipt(tmp_path, request.task_id, operation)
+    assert final["message"]["earlier_assistant_output"] == {}  # the look did run and found none
     for usage in (recovered.usage, final["usage"]):
         assert tuple(usage[key] for key in ("cost", "cost_disclosed_usd", "cost_final", "cost_partial")) == cash
+        assert ("cost_unsettled" in usage, "cost_unread" in usage) == (ledger == "corrected", ledger == "unread")
         assert usage["cost_estimated"] is False and "earlier_answer_read_pending" not in usage
         assert all(usage[key] == producer["usage"][key] for key in ("settlement", "requested_access", "custody_durable"))
     assert [row["cost_usd"] for row in ledger_rows(tmp_path)] == rows
     assert len(told) == len(engine.start_requests) == 1
+
+
+@pytest.mark.parametrize(("saved", "carried"), [
+    ({"status": "retained", "evidence_dir": "kept"}, True),
+    ({"status": "capture_failed", "error": "the seat's copy was busy"}, False),
+    ({"status": "capture_failed", "capture_gap": "legacy_successor_checking_copy_unavailable"}, True),
+], ids=["retained", "failed", "typed-gap"])
+def test_a_vote_beside_a_checkpoint_still_tries_a_failed_capture_again(tmp_path, registered_review, monkeypatch, saved, carried):
+    """The vote collected from an answer checkpoint states what its paid producer kept of the seat's checking copy. A
+    capture that failed then is tried again by the pass that settles; an older host's typed gap is no such failure."""
+    from ouroboros import observability, review_checking
+    from ouroboros.review_operation import _collect_pending_row
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    engine, read_body, now = registered_review, observability.read_call_payload, {"status": "partial", "evidence_dir": "now"}
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.errors["earlier"] = transient()
+    request, slot, actor = _review_once(tmp_path, surface="multi_model_review")
+    assert actor["operation_state"] == "in_flight"
+
+    def of_an_investigating_seat(*args, **kwargs):  # this read-only one kept no copy: its receipt is read as if it had
+        manifest, payload, refs = read_body(*args, **kwargs)
+        if kwargs["call_id"] == f"{actor['operation_id']}_response":
+            payload["usage"]["checking_evidence"] = dict(saved)
+        return manifest, payload, refs
+
+    monkeypatch.setattr(observability, "read_call_payload", of_an_investigating_seat)
+    monkeypatch.setattr(review_checking, "terminal_seat_evidence", lambda *_args, **_kwargs: dict(now))
+    engine.errors.clear()
+    recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, None, wait={})
+    assert fact == "collected" and "settlement" in recovered.usage  # its producer's own facts came along
+    assert recovered.usage["checking_evidence"] == (saved if carried else now)
 
 
 @pytest.mark.parametrize("interrupted", ["never", "late-pass", "explicit-collection"])
@@ -667,11 +716,11 @@ def test_a_final_refused_for_good_still_lets_the_earlier_report_in(tmp_path, reg
 @pytest.mark.parametrize("reader", ["stopped", "blocker", "final", "unpaired", "kept-earlier", "masked"])
 def test_a_closing_generation_keeps_and_asks_nothing_after_the_read_in_hand(tmp_path, registered_review, monkeypatch, reader):
     """Stop or Restart closes the generation while the registration sweep (``stopped``, ``blocker``) or the late collector
-    reads an ended run. The read in hand returns; the engine is asked for nothing more, no word of it is kept and no
-    registration goes. The next generation's one pass takes the whole answer."""
+    reads an ended run, its booked cost in the ledger included. The read in hand returns; the engine is asked for nothing
+    more, no word of it is kept and no registration goes. The next generation's one pass takes the whole answer."""
     from contextlib import nullcontext
 
-    from ouroboros import delegate_collection, review_pause
+    from ouroboros import delegate_collection, delegate_custody_usage, review_pause
     from ouroboros.delegate_custody_reconcile import retire_registrations
     from ouroboros.review_operation import _collect_pending_row
     from tests._terminal_answer_pair import A_PATH, B_PATH, LABEL, LATCH, A, meta, transient
@@ -689,9 +738,13 @@ def test_a_closing_generation_keeps_and_asks_nothing_after_the_read_in_hand(tmp_
     engine.operations = lambda **kw: engine.reads.append("catalog") or catalog(**kw)
     monkeypatch.setattr(delegate_collection, "complete_terminal_facts",  # a remote run's facts are a read of their own
                         lambda _gateway, _run_id, detail: engine.reads.append("facts") or detail)
+    stated = delegate_custody_usage.stated_session_costs
+    monkeypatch.setattr(delegate_custody_usage, "stated_session_costs",  # so is the collector's read of its booked cost
+                        lambda *args: engine.reads.append("ledger") or stated(*args))
     look, run = ["catalog", "earlier", A_PATH], ["detail", "facts"]
-    order = {"blocker": look, "stopped": [*run, B_PATH], "kept-earlier": [*run, B_PATH],
-             "unpaired": [*run, *look[:2], B_PATH]}.get(reader, [*run, *look, B_PATH])
+    paid = [*run, "ledger"]
+    order = {"blocker": look, "stopped": [*run, B_PATH], "kept-earlier": [*paid, B_PATH],
+             "unpaired": [*paid, *look[:2], B_PATH]}.get(reader, [*paid, *look, B_PATH])
 
     def one_pass(last=None):
         engine.reads.clear()
@@ -709,7 +762,7 @@ def test_a_closing_generation_keeps_and_asks_nothing_after_the_read_in_hand(tmp_
         assert _call_records(tmp_path, request.task_id) == saved
     if reader == "unpaired":  # an open pass keeps this whole final beside the look still owed, and rejoins both later
         assert one_pass()[1] == "deferred" and engine.reads == order and _call_records(tmp_path, request.task_id) != saved
-        engine.errors, order = {}, [*run, *look, B_PATH]
+        engine.errors, order = {}, [*paid, *look, B_PATH]
     if not sweep:
         assert one_pass()[1] == "collected" and engine.reads == order and not engine.removals
         sweep = True

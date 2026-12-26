@@ -40,7 +40,7 @@ from ouroboros.model_wait import TaskModelWait, control_probe_requires_current, 
 from ouroboros.review_seat_outcome import UNREAD_OUTCOME, row_gap_actor as _row_actor, unread_outcome_actor  # noqa: F401
 from ouroboros.review_seat_outcome import raise_review_read_contention, read_gap, read_review_producer_receipt
 from ouroboros.review_session_usage import START_UNBOUND  # noqa: F401 — custody readers also import the marker here
-from ouroboros.review_session_usage import observe_retained_review_usage, recorded_source_delivery, recovered_producer_usage, replayed_producer_usage
+from ouroboros.review_session_usage import collected_run_usage, observe_retained_review_usage, recorded_source_delivery, recovered_producer_usage
 from ouroboros.utils import utc_now_iso
 from ouroboros.store import StoreBusy
 
@@ -1318,7 +1318,7 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
     """Read one existing run: authenticate, check its bound store, then GET the run and, on success, the catalog, its
     earlier-output opt-in and the full output (``full_session_answer``, bounded like the run read); parse locally.
     Handshake aside, nothing sends, cancels, acknowledges or retires. ``None``: a live run, or an unread source that stays
-    owed; ``False``: an engine/record mismatch; ``stop``, asked after the run's read and each answer's, raises. A verified saved
+    owed; ``False``: an engine/record mismatch; ``stop``, asked after the read of the run, its cost and each answer, raises. A verified saved
     final (producer receipt or answer checkpoint) needs only its earlier look; an owed final likewise preserves that look.
     A Plan seat's ``row`` admits one stand-in for an engine that gave no answer at all: the whole final this host kept
     (``review_state_custody.observe_bound_run``), read on without a gateway, asking nothing. A row checkpointed before its
@@ -1364,17 +1364,17 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
                                     summary=summary, attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"),
                                     previous=[], ledger_recorded=booked is not None, ledger_root=root, entry=booked)
         observe_collected_review_usage(usage_ctx, request, slot, invocation, usage)  # before any read of its text may defer
+        halt()  # its cost was a read of the ledger: after a Stop during it the engine is asked nothing more
         read = retry_producer_earlier(root, producer, invocation, gateway, detail, wait=wait, store=store, timeout_sec=_OBSERVE_TIMEOUT_SEC, halt=halt)
         if (replayed := read is not None) and read[1].get("retry") == "transient":
             return None
-        usage = replayed_producer_usage(producer, usage, booked) if replayed else usage  # the paid producer's own facts, its booked money
-        text, earlier, ask_answer_framed, pinned = "", {}, False, ""
         if state == "succeeded":
             read = read if replayed else collected_session_answer(
                 root, gateway, request, slot, operation_id, run_id, invocation, detail, wait, _OBSERVE_TIMEOUT_SEC, store=store, halt=halt)
             if read is None:
                 return None  # still unreadable: only the one read of the pair this wait already found owed
             text, earlier, ask_answer_framed, pinned = read
+            usage = collected_run_usage(root, producer, usage, booked, invocation, detail, read, wait, replayed=replayed)
             if request.surface == "plan_review":
                 usage.update(collected_plan_thread_facts(gateway, invocation, detail, run_id, observed, summary))
 

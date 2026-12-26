@@ -433,8 +433,9 @@ def test_an_owed_earlier_answer_is_looked_for_alone_until_its_seat_can_settle(tm
                                                                               ending):
     """A paired seat whose earlier answer is still owed: an unchanged pass only looks for that answer again, opening no
     saved body (response, prompt, START, final checkpoint); a changed checkpoint, one kept before the look existed
-    included, is read whole beside one look. Once the look settles, the final is read beside that look, never a second;
-    a whole contract final is the verdict at once while the look still fails."""
+    included, is read whole beside one look. Once the look settles, the final is read beside that look, never a second,
+    and the paid producer's receipt once, for its own facts; a whole contract final is the verdict at once while the look
+    still fails."""
     from ouroboros import delegate_custody_current, delegate_pending, observability
     from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
     from ouroboros.review_operation import _collect_pending_row
@@ -515,7 +516,7 @@ def test_an_owed_earlier_answer_is_looked_for_alone_until_its_seat_can_settle(tm
     assert collect() == ("deferred", [], 1)
     if ending == "earlier_settles":
         catalog[0] = SILENT  # the look settles: there is no earlier answer ({}), and the final is judged alone
-        assert collect() == ("collected", [answer], 1)
+        assert collect() == ("collected", [answer, f"{op}_response"], 1)
     else:
         rewrite("[]")  # the seat's whole clean answer: a verdict that needs no earlier answer
         assert collect() == ("collected", [answer], 1) and actors[-1].outcome["verdict"] == "PASS"

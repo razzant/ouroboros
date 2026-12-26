@@ -201,8 +201,9 @@ def observe_retained_review_usage(root: Any, request: Any, slot: Any, actor: Any
     observe_collected_review_usage(usage_ctx, request, slot, invocation, usage)
 
 
-# The cash ``_session_cost_facts`` states of one run; the last two only where they hold.
-_SESSION_CASH = ("cost", "cost_disclosed_usd", "cost_final", "cost_estimated", "cost_partial", "cost_unsettled", "cost_included")
+# The cash ``_session_cost_facts`` states of one run; the last three only where they hold.
+_SESSION_CASH = ("cost", "cost_disclosed_usd", "cost_final", "cost_estimated", "cost_partial", "cost_unsettled", "cost_included",
+                 "cost_unread")
 
 
 def _session_cost_facts(summary: dict, attempt_execution: Any, budget: Any, booked: Any) -> dict:
@@ -212,7 +213,24 @@ def _session_cost_facts(summary: dict, attempt_execution: Any, budget: Any, book
     spend, final = cash["cost_usd"], cash["cost_final"]
     return {"cost": spend if final else None, "cost_disclosed_usd": spend, "cost_final": final,
             "cost_estimated": cash["cost_estimated"], "cost_partial": cash["cost_partial"],
-            **{key: True for key in ("cost_unsettled", "cost_included") if key in cash}}
+            **{key: True for key in ("cost_unsettled", "cost_included", "cost_unread") if key in cash}}
+
+
+def _without_cash(usage: dict) -> dict:
+    return {key: value for key, value in usage.items() if key not in _SESSION_CASH}
+
+
+def _chain_cash(runs: list) -> dict:
+    """A continued session's subtotal over its runs' own cash: a total only where every run states all of its own."""
+    from ouroboros._usage_response import provider_cost_value
+
+    known = [row["cost_disclosed_usd"] for row in runs if row["cost_disclosed_usd"] is not None]
+    spend = provider_cost_value(sum(known)) if known else None
+    partial = any(row["cost_partial"] for row in runs)
+    estimated = any(row["cost_estimated"] for row in runs)
+    final = spend is not None and not (partial or estimated)
+    return {"cost": spend if final else None, "cost_disclosed_usd": spend, "cost_partial": partial,
+            "cost_estimated": estimated, "cost_final": final, "session_usage_events": runs}
 
 
 def session_usage_facts(run_id: str, *, requested_route: str = "",
@@ -263,7 +281,6 @@ def session_usage_chain(run_id: str, *, requested_route: str, observed_attempt: 
     The final run's attempts describe only that run, never the combined chain.
     The same assembly covers a successful return and a failed successor.
     """
-    from ouroboros._usage_response import provider_cost_value
     from ouroboros.delegate_custody_usage import stated_session_costs
 
     booked = stated_session_costs(ledger_root, [entry]).get(run_id) if entry is not None and ledger_recorded else None
@@ -280,19 +297,12 @@ def session_usage_chain(run_id: str, *, requested_route: str, observed_attempt: 
     if not previous:
         return part
     runs = [*previous, part]
-    known = [row["cost_disclosed_usd"] for row in runs if row["cost_disclosed_usd"] is not None]
-    spend = provider_cost_value(sum(known)) if known else None
-    partial = any(row["cost_partial"] for row in runs)
-    estimated = any(row["cost_estimated"] for row in runs)
-    final = spend is not None and not (partial or estimated)
-    usage = {key: value for key, value in part.items()
-             if key not in ("attempt_execution", "input_token_usage", "cost_unsettled", "cost_included")}
+    usage = {key: value for key, value in _without_cash(part).items() if key not in ("attempt_execution", "input_token_usage")}
     usage["claudexor"] = {key: value for key, value in part["claudexor"].items() if key != "usage_scope"}
     for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
         values = [row.get(key) for row in runs]
         usage[key] = sum(values) if None not in values else None
-    return {**usage, "cost": spend if final else None, "cost_disclosed_usd": spend, "cost_partial": partial,
-            "cost_estimated": estimated, "cost_final": final, "session_usage_events": runs,
+    return {**usage, **_chain_cash(runs),
             **({"credit_selection_observed": True} if any(map(review_credit_observed, runs)) else {})}
 
 
@@ -399,14 +409,70 @@ def recovered_producer_usage(payload: dict, invocation: dict | None) -> dict:
 
 
 def replayed_producer_usage(payload: dict, reading: dict, booked: Any) -> dict:
-    """The paid producer's own facts of the run whose saved final was rejoined, without the earlier look it no longer owes.
+    """The paid producer's own facts of the run whose answer it judged, without the earlier look it no longer owes.
     That producer may have saved its money before the ledger held it, or before a correction: once the run is ``booked``,
-    the cash of this ``reading`` (what its ledger row says now, ``session_usage_chain``) replaces the saved one; an unbooked
-    run keeps it. ``retry_producer_earlier`` admits only a producer of this very run: no continued chain's subtotal is touched."""
-    cash = _SESSION_CASH if booked is not None else ()
+    the cash of this ``reading`` (what its ledger row says now, ``session_usage_chain``; a row that does not read says
+    ``cost_unread``) replaces the saved one; an unbooked run keeps it. In the continued chain of an older host this run is
+    the last part alone: its cash is replaced there, and the subtotal is counted again beside the runs before it."""
     kept = {key: value for key, value in payload["usage"].items()
-            if key not in ("earlier_answer_read_pending", "pending_invocation_id", *cash)}
-    return {**kept, **{key: reading[key] for key in cash if key in reading}}
+            if key not in ("earlier_answer_read_pending", "pending_invocation_id")}
+    if booked is None:
+        return kept
+    cash = {key: reading[key] for key in _SESSION_CASH if key in reading}
+    if runs := kept.get("session_usage_events"):
+        return {**kept, **_chain_cash([*runs[:-1], {**_without_cash(runs[-1]), **cash}])}
+    return {**_without_cash(kept), **cash}
+
+
+def collected_run_usage(root: Any, producer: Any, reading: dict, booked: Any, invocation: dict, detail: dict,
+                        read: tuple, wait: Any, *, replayed: bool) -> dict:
+    """What a collected vote says of its run: the own facts of the producer that paid for it (``replayed_producer_usage``).
+    ``replayed``: the text ``read`` is that producer's saved final. Read beside an answer checkpoint instead, it must be
+    the very answer this producer judged (``_judged_receipt``), looked up once nothing of the pair is owed any more. Any
+    other text keeps this ``reading``, and so does a receipt that is gone or damaged: it never holds the vote back. One
+    that is busy now is read by the next pass. Beside a checkpoint the pass still tries a failed capture of the seat's
+    checking copy again, so that failure is not carried over; an older host's typed ``capture_gap`` is."""
+    from ouroboros.evidence_packs import evidence_read_contended
+
+    if not replayed:
+        if not producer or not read[0] or read[1].get("retry") == "transient":
+            return reading
+        try:
+            producer = _judged_receipt(root, producer, invocation, detail, read[0], wait)
+        except Exception as exc:
+            if evidence_read_contended(exc):
+                raise
+            log.warning("Producer facts of review run %s did not read; its vote keeps this reading", invocation["run_id"], exc_info=True)
+            return reading
+        if not producer:
+            return reading
+    usage = replayed_producer_usage(producer, reading, booked)
+    evidence = usage.get("checking_evidence") or {}
+    if not replayed and evidence.get("status") == "capture_failed" and not evidence.get("capture_gap"):
+        del usage["checking_evidence"]
+    return usage
+
+
+def _judged_receipt(root: Any, producer: dict, invocation: dict, detail: dict, text: str, wait: Any) -> dict | None:
+    """The producer's whole receipt if it judged exactly ``text``, of the same run, START and completion; else None. The
+    projection a ``wait`` carries has no body (``keep_wait_producer``): it opens here, under the manifest that wait verified."""
+    from ouroboros.delegate_output import kept_terminal_identity, terminal_answer_identity
+    from ouroboros.review_seat_outcome import answer_identity, read_review_producer_receipt
+
+    binding, run_id = producer["producer_outcome"]["recovery_binding"], invocation["run_id"]
+    if "message" not in producer:
+        found, pinned = read_review_producer_receipt(root, binding["task_id"], binding["operation_id"]), (wait or {}).get("producer") or {}
+        if not (found and found[0] == pinned.get("suffix")
+                and found[1][2]["manifest_ref"]["sha256"] == pinned.get("manifest_sha256")):
+            return None
+        producer = found[1][1]
+    usage, message = producer["usage"], producer.get("message") or {}
+    judged = usage.get("verdict_provenance") or {}
+    if (usage.get("delegated_run_id") != run_id or binding.get("pending_invocation_id") != invocation.get("invocation_id")
+            or answer_identity(text) != {key: judged.get(f"raw_transcript_{key}") for key in ("sha256", "chars")}):
+        return None
+    stamp = (message.get("earlier_assistant_output") or {}).get("terminal_answer_identity")
+    return producer if kept_terminal_identity(root, run_id, stamp) in ("", terminal_answer_identity(detail, run_id)) else None
 
 
 def pending_custody_facts(state: Any) -> Dict[str, Any]:
