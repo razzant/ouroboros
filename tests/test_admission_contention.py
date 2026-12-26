@@ -2,6 +2,8 @@
 import contextlib
 import datetime
 import json
+import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -30,6 +32,44 @@ def publish(root, *, generation="new", fences=()):
     (root / "state/queue_dispatch.json").write_text(json.dumps({
         "generation": generation, "budget_root_fences": list(fences), "members": {}}), encoding="utf-8")
     (root / "state/queue.alive").write_text(json.dumps({"generation": generation}), encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows reader denies deletion through release")
+def test_a_living_worker_can_dispatch_after_its_launch_lock_outlives_release(root, monkeypatch, caplog):
+    """Another process must respect the recovered hold; Pause still fences its next handoff."""
+    from tests._shared import suite_python
+
+    publish(root)
+    path = owner_pause._lock_path(root, "root")
+    with contextlib.ExitStack() as readers:
+        with owner_pause.launch_lock(root, "root"):
+            readers.enter_context(path.open("rb"))
+        assert path.exists()
+        with pytest.raises(owner_pause.LaunchBusy) as busy:
+            with owner_pause.launch_lock(root, "root", wait=False):
+                pytest.fail("the reader still prevents deletion")
+        assert busy.value.reason == "contention"
+
+    with owner_pause.launch_lock(root, "root", wait=False):
+        subprocess.run([suite_python(), "-c", """
+import sys
+from ouroboros import owner_pause
+try:
+    with owner_pause.launch_lock(sys.argv[1], 'root', wait=False):
+        raise AssertionError('two launch holders')
+except owner_pause.LaunchBusy as busy:
+    assert busy.reason == 'contention'
+""", str(root)], check=True, timeout=20)
+    assert any(path.name in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+    monkeypatch.setattr(queue_observation, "_sleep", lambda _: pytest.fail("unexpected pre-send retry"))
+    sends = []
+    ua.execute_physical_attempt(request(root), lambda: sends.append(1) or "answer",
+                                extractor=lambda _r: ({}, 0.1, True))
+    assert [row["state"] for row in ua.read_usage_records(root)] == ["settled"]
+    owner_pause.install_fence(root, "root", request_id="pause")
+    with pytest.raises(Exception, match="owner_pause|paused pending explicit resume"):
+        ua.execute_physical_attempt(request(root), lambda: sends.append(2))
+    assert sends == [1]
 
 
 @contextlib.contextmanager

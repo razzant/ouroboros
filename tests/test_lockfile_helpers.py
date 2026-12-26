@@ -247,8 +247,8 @@ def test_owner_aware_lock_keeps_unproven_live_pid_on_both_tiers(tmp_path, monkey
     pytest.param(True, True, id="windows-owner-aware", marks=pytest.mark.skipif(
         not platform_layer.IS_WINDOWS, reason="native Windows lock")),
 ])
-def test_other_lock_modes_keep_their_stamp_format(tmp_path, monkeypatch, owner_aware, enforced):
-    """The owner's birth rides after its number, and only where owner-aware recovery has no marker to go by."""
+def test_lock_stamp_keeps_birth_before_the_windows_marker(tmp_path, monkeypatch, owner_aware, enforced):
+    """The name tier gets no marker. Windows keeps birth second for readers that only know that field."""
     path = tmp_path / "state.lock"
     _tier(monkeypatch, enforced)
     pid, rest = f"pid={os.getpid()}", " op=test\n"
@@ -256,7 +256,8 @@ def test_other_lock_modes_keep_their_stamp_format(tmp_path, monkeypatch, owner_a
     assert fd is not None
     try:
         birth = f" birth={process_kernel_birth(os.getpid())}" if owner_aware and not sys.platform.startswith("linux") else ""
-        assert path.read_text(encoding="utf-8") == pid + birth + rest
+        marker = " ouroboros_lockfileex=won" if owner_aware and enforced else ""
+        assert path.read_text(encoding="utf-8") == pid + birth + marker + rest
     finally:
         release_exclusive_file_lock(path, fd)
 
@@ -1050,15 +1051,62 @@ def test_windows_release_gives_up_a_refusal_that_never_clears(tmp_path, monkeypa
     within the window, leaving the file it could not remove."""
     _windows_kernel_tier(monkeypatch)
     lock_path = tmp_path / "state.lock"
-    fd = acquire_exclusive_file_lock(lock_path)
+    options = dict(timeout_sec=0, owner_aware_stale=True)
+    fd = acquire_exclusive_file_lock(lock_path, **options)
     assert fd is not None
-    attempts = _refusing_unlink(monkeypatch, lock_path, refusals=None)
-    started = time.monotonic()
-
-    release_exclusive_file_lock(lock_path, fd)
+    with monkeypatch.context() as busy:
+        attempts = _refusing_unlink(busy, lock_path, refusals=None)
+        started = time.monotonic()
+        release_exclusive_file_lock(lock_path, fd)
 
     assert 1.5 < time.monotonic() - started < 6.0 and len(attempts) > 10
-    assert lock_path.exists()
+    stamp = lock_path.read_bytes()
+    with monkeypatch.context() as name_only:
+        _tier(name_only, False)
+        name_only.setattr(platform_layer, "pid_is_alive", lambda pid: pid == os.getpid())
+        outcome = {}
+        assert acquire_exclusive_file_lock(lock_path, outcome=outcome, **options) is None
+        assert outcome["reason"] == "contention"
+    with monkeypatch.context() as refused:
+        refused.setattr(platform_layer, "file_lock_exclusive_nb", _refusing(errno.EIO))
+        outcome = {}
+        assert acquire_exclusive_file_lock(lock_path, outcome=outcome, **options) is None
+        assert outcome == {"reason": "kernel_refused", "errno": errno.EIO}
+    assert lock_path.read_bytes() == stamp
+    recovered = acquire_exclusive_file_lock(lock_path, **options)
+    assert recovered is not None
+    release_exclusive_file_lock(lock_path, recovered)
+
+
+def test_windows_incomplete_acquisition_never_authorizes_a_probe_of_a_live_owner(tmp_path, monkeypatch):
+    _windows_kernel_tier(monkeypatch)
+    path = tmp_path / "state.lock"
+    assert platform_layer.kernel_file_locks_enforced(path)
+    options = dict(timeout_sec=0, owner_aware_stale=True)
+    real_lock, write = platform_layer.file_lock_exclusive_nb, os.write
+    before = []
+
+    def taking(fd):
+        before.append(path.read_bytes())
+        real_lock(fd)
+
+    def short_fill(fd, data):
+        return write(fd, data[:-1] if before else data)
+
+    with monkeypatch.context() as short:
+        short.setattr(platform_layer, "file_lock_exclusive_nb", taking)
+        short.setattr(os, "write", short_fill)
+        fd = acquire_exclusive_file_lock(path, metadata=f"pid={os.getpid()} target=x ouroboros_lockfileex=won", **options)
+    assert fd is not None
+    platform_layer.file_unlock(fd)
+    os.close(fd)
+    assert b"ouroboros_lockfileex=... " in before[0]
+    assert b"ouroboros_lockfileex=wo. " in path.read_bytes()
+    monkeypatch.setattr(platform_layer, "file_lock_exclusive_nb", lambda _: pytest.fail("unearned probe"))
+    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: pid == os.getpid())
+    outcome = {}
+    assert acquire_exclusive_file_lock(path, outcome=outcome, **options) is None
+    assert outcome["reason"] == "contention"
 
 
 @pytest.mark.skipif(platform_layer.IS_WINDOWS, reason="POSIX release order under test: with IS_WINDOWS patched False the enforced-tier probe imports fcntl, which Windows lacks")
