@@ -35,9 +35,11 @@ _PANIC_PEEK_SEC = 1.0  # how soon a Panic sent while a batch is being handled is
 
 
 class InjectNotAccepted(RuntimeError):
-    """This attempt sent nothing or the host proves it did not enter the dialogue store."""
+    """The same update comes again: this attempt sent nothing, the host proves that it kept nothing of it, or no answer
+    came about a message the host knows by its id."""
 
     reply_observation: dict | None = None  # a Reply whose source was seen before its host lookup could finish
+    unanswered: float = 0.0  # how long this attempt waited for an answer that did not come
 
 
 class HostAnswered(RuntimeError):
@@ -45,7 +47,7 @@ class HostAnswered(RuntimeError):
 
     def __init__(self, status: int, code: object = ""):
         super().__init__(f"Host inject returned HTTP {status}")
-        self.code = str(code or "")
+        self.status, self.code = status, str(code or "")
 
 
 class HostStopping(Exception):
@@ -140,7 +142,7 @@ class PollCursor:
         self.panic: dict = {}  # their newest Panic this reader saw: nothing they sent before it goes on
         self.said_under = 0  # the Panic whose line about that the phone has
         self.said_waits = ""  # the Panic whose line that nobody took it yet the phone has
-        self.waited = 0.0  # how long the update the host does not take has waited so far
+        self.waited, self.told = 0.0, False  # how long the update the host does not take has waited, and that the phone knows
         self.asking = False  # a Panic is on its way to the host now
         self._group_periods: dict[str, dict[str, dict | None]] = {}
         try:
@@ -261,13 +263,12 @@ async def _from_owner(authorize, api, client, update, owner, lang) -> bool:
 
 async def panic_here(user_id: int, chat_id: int) -> bool | None:
     """The emergency door of the process this bridge runs in, with the same owner check, for a Panic its Host Service
-    did not answer: an ordinary restart closes that first, and a busy server loop answers late. True once the stop it
-    started is saved, None while that is not confirmed, False where it started none."""
+    did not decide: an ordinary restart closes that first, a busy server loop answers late, and its own code can fail.
+    True once the stop it started is saved, None while that is not confirmed, False where it started none."""
     try:
-        from ouroboros.server_control import panic_input_confirmed, request_panic
-        from supervisor.message_bus import try_get_bridge
+        from ouroboros.server_control import loaded_bridge, panic_input_confirmed, request_panic
 
-        if not request_panic(try_get_bridge(), "/panic", source="skill:telegram", user_id=user_id, chat_id=chat_id,
+        if not request_panic(loaded_bridge(), "/panic", source="skill:telegram", user_id=user_id, chat_id=chat_id,
                              evidence={"ingress": "telegram", "owner_surface": "unknown", "skill_name": "telegram"}):
             return False
     except Exception:
@@ -377,14 +378,15 @@ async def with_panic_watch(batch, peek, *, cut):
 
 async def rest(cursor, client, waiting, lang, *, idle: float, again: float, told_after: float) -> None:
     """The pause before the next poll. An update the host did not take (``waiting``) is asked again after ``again``; once
-    it has waited ``told_after``, the phone hears that. A Panic's own line says so at once (``ask_panic``)."""
+    it has waited ``told_after``, the phone hears that, once. A Panic's own line says so at once (``ask_panic``)."""
     if not waiting:
-        cursor.waited = 0.0
+        cursor.waited, cursor.told = 0.0, False
         return await asyncio.sleep(idle)
     from .telegram_api import _LOCALIZED_TEXTS
 
-    told, cursor.waited = cursor.waited >= told_after, cursor.waited + again
-    if cursor.waited >= told_after and not told and waiting is not cursor.panic and cursor.owner:
+    cursor.waited += again
+    if cursor.waited >= told_after and not cursor.told and waiting is not cursor.panic and cursor.owner:
+        cursor.told = True
         with contextlib.suppress(Exception):
             await client.send_message(int(cursor.owner), _LOCALIZED_TEXTS[lang]["message_waits"])
     await asyncio.sleep(again)
@@ -511,6 +513,7 @@ async def handle_poll_batch(api, client, updates, cursor, binding, generation, p
                     deferred = update  # save even if rotation interrupted the only update of the batch
                 if not changed:
                     deferred = update
+                    cursor.waited += exc.unanswered
                     late_logs.append(("info", "A Telegram update is waiting to be delivered again."))
                     continue
                 api.log("info", "Telegram bot token changed while an update was handled; it stays unconfirmed.")

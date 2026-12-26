@@ -39,17 +39,23 @@ def read_identity(drive: Any, task_id: str) -> dict:
     return row
 
 
+def assigned(identity: dict, task_id: str, request: Any) -> bool:
+    """Whether the request starts the very assignment this saved identity opened, first or again."""
+    return (isinstance(request, dict) and request.get("task_id") == task_id
+            and not request.get("continuation_of") and request.get("independent_start") is not True
+            and not custody.review_owned_source(request.get("source"))
+            and all(request.get(key) == identity.get(key) for key in _BINDING))
+
+
+def identifies(identity: dict, task_id: str, request: Any) -> bool:
+    """Whether this saved identity is the request's own: the work order's first start, no other start of its task."""
+    return assigned(identity, task_id, request) and request.get("invocation_id") == identity["invocation_id"]
+
+
 def _assignment_refusal(task_id: str, identity: dict, fate: dict, runs: dict) -> dict:
     from ouroboros.delegate_engine_claims import recorded_run_refusal
 
-    request = fate.get("request") or {}
-    if (not runs and isinstance(request, dict) and request.get("task_id") == task_id
-            and request.get("invocation_id") == identity["invocation_id"]
-            and not request.get("continuation_of") and request.get("independent_start") is not True
-            and not custody.review_owned_source(request.get("source"))
-            and all(request.get(key) == identity.get(key) for key in _BINDING)):
-        return recorded_run_refusal(fate)
-    return {}
+    return recorded_run_refusal(fate) if not runs and identifies(identity, task_id, fate.get("request")) else {}
 
 
 def _assignment_invocation(drive: Any, task_id: str, assignment: dict, *, exclude: str = "",

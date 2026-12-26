@@ -50,6 +50,7 @@ from ouroboros.workspace_patch_rules import (
     _incidental_lockfile_excludes,
     _patch_exclude_reason,
     _sensitive_untracked_reason,
+    head_moved,
     left_out_rows,
     standing_environments,
 )
@@ -322,7 +323,7 @@ def write_workspace_patch_artifacts(
             tracked_pathspec = ["--", ".", *(f":(exclude,literal){rel}" for rel in exclusions)] if exclusions else ["--"]
             tracked_excluded.extend({"path": rel, "reason": _INCIDENTAL_LOCKFILE_REASON} for rel in sorted(tracked_lock_excludes))
             scope = ["--no-ext-diff", "--no-textconv", "--no-color", diff_base, *tracked_pathspec]
-            diffstat = _git_stdout(["git", "diff", "--stat", *scope], root, errors=errors, env=env)
+            diffstat = _git_stdout(["git", "-c", "core.quotePath=false", "diff", "--stat", *scope], root, errors=errors, env=env)
             total_size += _append_git_output(["git", "diff", "--binary", *scope], root, fh, allow_rc={0},
                                              errors=errors, diagnostics=diagnostics, env=env)
             total_size, unprinted = _append_untracked_patches(root, included_untracked, fh, total_size, errors=errors,
@@ -331,20 +332,22 @@ def write_workspace_patch_artifacts(
             included_untracked = [rel for rel in included_untracked if rel not in unprinted]
     head_errors: List[Dict[str, Any]] = []
     current_head = _git_stdout(["git", "rev-parse", "--verify", "HEAD"], root, allow_rc={0}, errors=head_errors).strip()
-    # Only isolated copies keep HEAD fixed to their provisioned baseline.
-    # Shared external/genesis trees may receive legitimate parent commits;
+    # Only isolated copies keep HEAD on the line of their provisioned baseline: the patch, measured from it, then holds
+    # what was committed on top, disclosed. Shared external/genesis trees may receive legitimate parent commits;
     # integration verifies their postimages instead of calling that drift.
+    moved: Dict[str, Any] = {}
     if (task_base_sha and acting_constraint is not None
             and acting_constraint.surface == "self_worktree" and current_head != base_head):
-        if not current_head:
+        if _descends_from(root, base_head, current_head, head_errors):
+            moved = {"head_moved": head_moved(base_head, current_head)}
+        else:
             errors.extend(head_errors)
-        errors.append({
-            "type": "workspace_head_changed" if current_head else "workspace_head_unverified",
-            "message": ("workspace HEAD changed during task execution; patch artifact is invalid"
-                        if current_head else "workspace HEAD could not be verified at artifact finalization"),
-            "expected_head": base_head,
-            "current_head": current_head or "",
-        })
+            errors.append({
+                "type": "workspace_head_changed" if current_head else "workspace_head_unverified",
+                "message": ("workspace HEAD left the recorded baseline during task execution; patch artifact is invalid"
+                            if current_head else "workspace HEAD could not be verified at artifact finalization"),
+                "expected_head": base_head, "current_head": current_head,
+            })
     if errors:
         total_size, digest = 0, ""
         status = ARTIFACT_STATUS_FAILED
@@ -383,6 +386,7 @@ def write_workspace_patch_artifacts(
         "base_is_empty_tree": base_is_empty_tree,
         **({"baseline_entries": _captured_base(base_entries, file_changes, changed_tracked, included_untracked, git_received)} if workspace_copy else {}),
         "current_head": current_head or (_GIT_UNBORN_HEAD if base_is_empty_tree else ""),
+        **moved,
         "patch_size": total_size,
         "sha256": digest,
         "diffstat": diffstat,
@@ -412,6 +416,11 @@ def write_workspace_patch_artifacts(
         artifacts.insert(0, {"kind": "workspace_patch", "name": patch_path.name, "path": str(patch_path),
                              "size": total_size, "sha256": digest, "workspace_root": str(root)})
     return [*artifacts, *file_outputs, *retained_files], manifest
+
+
+def _descends_from(root: pathlib.Path, base: str, head: str, errors: List[Dict[str, Any]]) -> bool:
+    """Whether HEAD was read and holds BASE in its history (then the two's merge base is BASE itself)."""
+    return bool(head) and _git_stdout(["git", "merge-base", base, head], root, allow_rc={0, 1}, errors=errors).strip() == base
 
 
 def _recovery_patch_paths(root, tracked, untracked, excluded, tracked_excluded, errors, *, legacy):

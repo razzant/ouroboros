@@ -153,6 +153,7 @@ PRE_ADMISSION_CONTINUATION_PRODUCERS: frozenset[Tuple[str, str]] = frozenset({
     ("6.7.0", "2d782c92c866ea97c81f02e1620c2c214a7a689b"),
     ("6.9.0", "25552bd9212ca863bd74a9c7314c8e724665c3f1"),
     ("6.10.0", "df63fb4ed0cc400bb1b82af2881e2d21830d7cce"),
+    ("6.11.0", "ab3e8c110485cbed58039437fecf1c190fff9835"),
 })
 
 
@@ -349,6 +350,21 @@ def tag_pre_admission_continuation_rejection(
         engine_version=producer[0],
         engine_build_sha=producer[1],
     )
+
+
+def tag_unsent_create(gateway: Any, error: Any, invocation_id: str) -> None:
+    """Mark ``error`` as ``unsent``, with its typed proof, when the connection for this invocation's own create (a
+    run's, or a turn's in the thread made before it) was never made, so no byte of the request left this computer.
+
+    A status, a Problem, a failure after the connection or one that is not this request's direct cause leaves the
+    outcome unknown. A gateway that stages a workspace proves its own phases (``remote_deadline.note_unsent``)."""
+    from ouroboros.transport_custody import connect_phase_failure
+
+    if (not invocation_id or getattr(gateway, "stages_workspace", False)
+            or error.status_code or getattr(error, "problem", None) is not None
+            or not (failure := connect_phase_failure(error))):
+        return
+    error.unsent, error.unsent_proof = True, {"transport": failure}
 
 
 class ClaudexorObservationGateway:

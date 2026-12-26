@@ -284,6 +284,7 @@ __all__ = [
     "_lockfile_manifest_for",
     "environment_roots",
     "exclude_reason_by_name",
+    "head_moved",
     "left_out_line",
     "left_out_rows",
     "legacy_manifest_mismatch",
@@ -491,6 +492,13 @@ def left_out_line(result: dict) -> str:
     return f"Not included in the result: {', '.join(names)}" if names else ""
 
 
+def head_moved(baseline: str, current: str) -> dict:
+    """What a reader of a private copy's result is told when HEAD there left the baseline the patch is measured from."""
+    return {"baseline": baseline, "current": current,
+            "note": "HEAD moved inside this private copy despite instructions; the patch compares the final files with "
+                    "the starting commit and may include merged work"}
+
+
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:
     """Disclose exclusions alongside the verified file results and this call's effects.
 
@@ -519,7 +527,7 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
         suffix = f" and {len(names) - 8} more (see workspace_patch.json)" if len(names) > 8 else ""
         return "; ".join(names[:8]) + suffix
 
-    lines = []
+    lines = [f"⚠️ {manifest['head_moved']['note']}."] if manifest.get("head_moved") else []
     if excluded:  # every one, however many: a list cut by count once hid the one file that mattered
         names = [f"{row['path']} ({row['files']} files: {row['reason']})" if "files" in row else
                  f"{row['path']} ({row['reason']})" if row["reason"] else row["path"] for row in excluded]

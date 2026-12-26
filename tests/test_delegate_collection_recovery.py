@@ -212,6 +212,33 @@ def test_abandoned_review_retries_only_its_retained_terminal_bill(tmp_path, monk
         assert {key: row[key] for key in group} == group
 
 
+def test_an_attached_review_reads_its_bill_from_the_ledger_that_booked_it(tmp_path, monkeypatch):
+    """The run's custody names its own ledger root; the collecting root holds no row of this run."""
+    from ouroboros import usage_accounting
+    from ouroboros.review_operation import _attach_only_run
+    from ouroboros.review_substrate import ReviewRequest, ReviewRouteKind, ReviewSlot
+    from tests.test_review_operation_collection import ObservingGateway, PASS
+
+    ledger = tmp_path / "ledger"
+    assert custody.record_started(tmp_path, custody.RunCustody(run_id="run-other-ledger", task_id="task-one",
+        invocation_id="inv-other-ledger", route_id="test", model="test", access="readonly", mode="ask", ledger_root=str(ledger),
+        source="review_substrate_commit", category="commit_review_review", review_wave_id="wave", review_slot_id="critic"))
+    entry = current.run(tmp_path, "run-other-ledger")
+    usage_accounting.record_subscription_session(entry.run_id, drive_root=ledger, route=entry.route_id, task_id=entry.task_id,
+        root_task_id=entry.root_task_id, category=entry.category, source=entry.source, spend_usd=2,
+        review_wave_id="wave", review_slot_id="critic")
+    detail = terminal(entry.run_id, text=PASS)
+    detail["summary"]["spendUsd"] = 5
+    gateway = ObservingGateway(detail, [])
+    gateway.engine_ref = None
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
+    actor = _attach_only_run(tmp_path, ReviewRequest(surface="scope_review", task_id=entry.task_id, goal="Review evidence"),
+        ReviewSlot(entry.review_slot_id, "codex", route=ReviewRouteKind.AGENT_SESSION), "collect-op", entry.run_id,
+        {"task_id": entry.task_id, "invocation_id": entry.invocation_id, "run_id": entry.run_id})
+    assert actor.status == "ok" and (actor.usage["cost"], actor.usage["cost_final"]) == (2, True)
+    assert current.run(tmp_path, entry.run_id).cost_usd == 2
+
+
 @pytest.mark.parametrize("source", ["missing", "incomplete"])
 def test_public_wait_still_reads_engine_when_full_local_source_is_unavailable(tmp_path, monkeypatch, money, source):  # noqa: F811
     """Its run ended with an incomplete local source, or a wake for another reason (here its inspection time) finds

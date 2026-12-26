@@ -12,7 +12,11 @@ does: what they hold back as published was never accepted. A free outbound saves
 failure.
 Count and byte reservations include writers until custody or cleanup finishes, even when publication is cancelled.
 Saved operations run in arrival order while the supervised ``outbox`` task runs; if it has ended, a new
-event runs ahead of what waits, still saved first.
+event runs ahead of what waits, still saved first. A notice kept for a restart (``event_bus.saving_for_restart``) is
+only saved, its first request already asked for: the next process sends exactly that to that chat through that bot, or
+nothing. A rolled-back update's notice with its command (``_rollback_command``) that waits is saved with its first
+request and the bot its token names, or as the phrase alone. The phrase is also saved before replaying a legacy one
+left without a first request, so no retry can add the command. Any other notice waits whole, as every event does.
 
 A part whose request provably never left (``TelegramTransportError.unsent``: a refused connection or tunnel, a
 connect or pool timeout) or that Telegram's flood control refused (429, waiting its ``retry_after``) waits
@@ -26,6 +30,10 @@ fresh message follows it. A part still ``sending`` when the process stopped is `
 Telegram's other refusals are ``refused``. An explicit handler fallback links its parts to the refused
 request it replaces; the aggregate excludes that refusal, preserving every replacement or unrelated failure.
 
+A retry runs every filter again, on the settings then in force. Only what one positively read (``seen``: a helper
+notice's root had finished) is saved with the event, for that same filter when its next read fails. That the event was
+saved, has parts or met a 429 proves nothing of it, so one saved without it is judged as if published now.
+
 The journal fails closed: a part is never sent unless its ``sending`` state is on disk. An event that cannot be
 saved is not sent (counted for the Connection form, which says the journal is failing); a saved operation whose
 next state cannot be written waits for its retry instead of sending.
@@ -35,8 +43,8 @@ finished. A finished one is ``confirmed`` (its handler finished and every part i
 files are removed),
 ``unknown``, ``refused``, ``failed`` (stopped: expired after ``MAX_AGE_SEC``, changed before its retry, the token
 changed after a delivered part, the queue full, its handler failing) or ``superseded`` (accepted, its handler later
-asked no more of Telegram: a mirror setting changed while it waited). Telemetry, or an event whose handler asks
-nothing as it is published, is removed without a trace.
+asked no more of Telegram: a mirror setting changed while it waited, or a helper's notice stays on its card).
+Telemetry, or an event whose handler asks nothing as it is published, is removed without a trace.
 
 What was not confirmed is told, and its content is not lost. ``MAX_AGE_SEC`` bounds safe retries, never keeping. A
 finished operation that was not confirmed keeps its metadata (subject, room, parts, outcome) for the Connection
@@ -68,6 +76,10 @@ import weakref
 from contextlib import contextmanager
 from typing import Any, Awaitable, Callable, Dict, Optional
 
+from ouroboros import host_notice
+from ouroboros.host_notice import notice_of, with_instruction
+from ouroboros.process_custody import current_custody_session_id
+
 from . import telegram_copies as copies
 from .telegram_api import (
     OUTBOUND_JOURNAL,
@@ -78,8 +90,9 @@ from .telegram_api import (
     TelegramTransportError,
     next_telegram_retry_delay,
 )
-from .telegram_state import _data_dir
-from .telegram_token import binding_for
+from .telegram_poll_binding import bot_id
+from .telegram_state import _bridged, _data_dir, _load_settings
+from .telegram_token import accepted_token, binding_for
 
 SCHEMA = 1
 MAX_AGE_SEC = 24 * 3600  # still waiting after a day: stopped, never delivered that late
@@ -118,6 +131,10 @@ class _Probe:
     probing = True
 
     failure = None
+    asked: Optional[tuple] = None  # that request: its client, method, data and files
+
+    def __init__(self, seen: dict):
+        self.seen = seen  # as ``_Operation.seen``, for the record this event may get
 
     def failed(self, exc: BaseException) -> None:
         self.failure = exc
@@ -125,8 +142,14 @@ class _Probe:
     def text_goes_first(self, _chat_id: int, too_long: bool) -> bool:
         return too_long
 
-    async def call(self, _client, _method: str, **_request) -> Dict[str, Any]:
+    async def call(self, client, method: str, *, data=None, files=None, **_request) -> Dict[str, Any]:
+        self.asked = client, method, data, files
         raise _WouldSend()
+
+    def part(self) -> dict:
+        """The request asked for, as the pending first part of an event saved before it."""
+        _client, method, data, files = self.asked
+        return {"n": 0, "method": method, "fingerprint": _fingerprint(method, data, files), "state": "pending", "attempts": 0}
 
 
 def _fingerprint(method: str, data: Optional[dict], files: Optional[dict]) -> str:
@@ -188,6 +211,7 @@ class _Operation:
     def __init__(self, outbox: "Outbox", topic: str, event: dict, record: Optional[dict] = None, seq: int = 0,
                  deciding: bool = False):  # deciding: the event's run as published, which is its decision
         self.outbox, self.topic, self.event, self.record, self.deciding = outbox, topic, event, record, deciding
+        self.seen = {} if record is None else record.setdefault("seen", {})  # what its filters positively read
         self.seq = int((record or {}).get("seq") or seq)
         self.ordinal = 0
         self.replacing = None
@@ -240,22 +264,26 @@ class _Operation:
                 await self.outbox._stop(self, "changed")
             if self.replacing is not None:
                 part["replaces"] = self.replacing  # older journals learn the explicit link on replay
-            if record.get("bot") and client.bot_id != record["bot"] and _delivered(record):
+            bot = record.get("bot")  # "" when its token named none: no bot is known to be the same one
+            if (not bot or client.bot_id != bot) and (
+                    (bot and _delivered(record)) or record.get("handoff_from") or _rollback_command(self.event)):
                 await self._token_changed(part)
             if part["state"] not in _ACTIVE:
                 return self._replay(client, part, data)
         else:
-            if record is None:
-                await self.outbox._admit(self)
-                record = self.record
-            elif record.get("bot") and client.bot_id != record["bot"] and _delivered(record):
+            if record is not None and record.get("bot") and client.bot_id != record["bot"] and _delivered(record):
                 await self._token_changed(None)
-            if not record["parts"] and getattr(client, "native_tables", False):
-                record["text_format"] = 2  # its tables go as Telegram's own, after a restart too
             part = {"n": index, "method": method, "fingerprint": fingerprint, "state": "pending", "attempts": 0}
             if self.replacing is not None:
                 part["replaces"] = self.replacing
-            record["parts"].append(part)
+            if record is None:
+                pinned = _rollback_command(self.event)
+                await self.outbox._admit(self, **({"parts": [part], "bot": client.bot_id} if pinned else {}))
+                record = self.record
+            if not record["parts"] and getattr(client, "native_tables", False):
+                record["text_format"] = 2  # its tables go as Telegram's own, after a restart too
+            if index == len(record["parts"]):  # a rollback command's first part was already saved with its event
+                record["parts"].append(part)
         return await self._send(client, part, method, data, files, timeout)
 
     def _replay(self, client, part: dict, data) -> Dict[str, Any]:
@@ -414,10 +442,12 @@ class Outbox:
     # --- the subscribed handlers and the supervised sender ---
 
     def subscriber(self, topic: str, body: Callable[[dict], Awaitable[None]], *, decide: bool = False,
-                   routed: Optional[Callable[[dict], bool]] = None) -> Callable[[dict], Awaitable[None]]:
+                   routed: Optional[Callable[[dict], bool]] = None,
+                   kept: Optional[Callable[[dict], Optional[tuple]]] = None) -> Callable[[dict], Awaitable[None]]:
         """The handler to subscribe for ``topic``; ``routed`` (its first filter, sending nothing) drops an event
         before anything is saved. An event that must wait runs ``body`` as a decision (its filters as published):
-        with ``decide`` before it is saved, otherwise after (its handler may wait), content only."""
+        with ``decide`` before it is saved, otherwise after (its handler may wait), content only. ``kept`` (an event as
+        the next process is to send it, and its one chat, or None) lets the handler offer ``save_for_restart``."""
         self._bodies[topic] = body
 
         async def handle(event: Dict[str, Any]) -> None:
@@ -425,6 +455,15 @@ class Outbox:
                 await self._receive(topic, body, dict(event or {}), decide, routed)
             except Exception as exc:  # the journal itself failed: say so once, never as an unseen task error
                 self._log("error", f"Telegram {topic} delivery failed ({type(exc).__name__}).")
+
+        async def save_for_restart(event: Dict[str, Any]) -> Optional[bool]:
+            try:
+                return await self._keep(topic, body, dict(event or {}), kept)
+            except Exception as exc:  # the journal itself failed: not saved, said once
+                self._log("error", f"Telegram {topic} was not saved for the restart ({type(exc).__name__}).")
+                return False
+        if kept is not None:
+            handle.save_for_restart = save_for_restart
         return handle
 
     async def run(self) -> None:
@@ -509,6 +548,8 @@ class Outbox:
                 return
         except Exception:
             pass  # a filter that fails leaves its handler to say why
+        if _rollback_command(event) and not bot_id(accepted_token(self.api)):
+            event = _unrequested_notice(event)  # the token names no bot to hold its command to: the phrase alone
         try:
             self._load()
         except OSError as exc:  # no journal to hold it: not sent, if it would be
@@ -517,7 +558,7 @@ class Outbox:
                                    f"journal {type(exc).__name__}")
             return
         lock = self._fifo()
-        if not lock.locked() and not self._active() and not self._reserved:
+        if not lock.locked() and not self._waiting() and not self._reserved:
             async with lock:  # free: acquired without waiting, so the event runs now and saves before sending
                 seq = self._next_seq()
                 # Non-filtered events may wait inside their handler (notably a quiz's card lock).
@@ -528,12 +569,15 @@ class Outbox:
             self.wake()
             return
         # It must wait, in its place; a decision run says whether it sends at all (module docstring).
-        seq = self._next_seq()
+        seq, seen = self._next_seq(), {}
+        probe = _Probe(seen)
         self._reserved.add(seq)
         try:
-            if decide and not await self._decide(body, event):
+            if decide and not await self._decide(body, event, probe=probe):
                 return
-            record = await self._custody(topic, event, seq)
+            pinned = probe.asked is not None and _rollback_command(event)  # its chat, as decided now
+            first = {"parts": [probe.part()], "bot": probe.asked[0].bot_id} if pinned else {}
+            record = await self._custody(topic, event, seq, seen, **first)
             if record and not decide and record["copy"] != copies.REPLACEABLE and not await self._decide(body, event):
                 await self._discard(record)
                 return
@@ -545,9 +589,29 @@ class Outbox:
         if self._sender_down:  # nothing would run it in order: it goes now, ahead of what waits
             await self._resume(record, ahead=True)
 
-    async def _decide(self, body, event: dict) -> bool:
-        """Run ``body`` as a decision: True when it would send. Its filters see the state of publication."""
-        probe = _Probe()
+    async def _keep(self, topic: str, body, event: dict, kept) -> Optional[bool]:
+        """Save ``event`` for the next process: None when it goes nowhere, False when it could not be saved. It is
+        saved with the first request ``body`` asks for as its pending part, from the same reading of the settings that
+        chose its words and chat, so a reader of any release sends that text to that chat or stops. This process never
+        sends it (``_waiting``): a request the exit cut off would be ``unknown``, never sent again."""
+        if (chosen := kept(event)) is None:
+            return None
+        event, chat = chosen
+        self._load()
+        probe = _Probe({})
+        if not await self._decide(body, event, probe=probe):
+            return None
+        if probe.asked is None or _chat(probe.asked[2]) != chat:  # its handler failed, or the pairing changed since
+            self._log("warning", f"Telegram {topic} was not saved for the restart "
+                                 f"({_cause(probe.failure) if probe.failure else 'its chat changed'}).")
+            return False
+        return await self._custody(topic, event, self._next_seq(), parts=[probe.part()], bot=probe.asked[0].bot_id,
+                                   handoff_from=current_custody_session_id()) is not None
+
+    async def _decide(self, body, event: dict, seen: Optional[dict] = None, *, probe: Optional[_Probe] = None) -> bool:
+        """Run ``body`` as a decision: True when it would send. Its filters see the state of publication and note in
+        ``seen`` what they positively read; ``probe`` keeps the request it asked for."""
+        probe = probe or _Probe({} if seen is None else seen)
         context = OUTBOUND_JOURNAL.set(probe)
         try:
             await body(event)
@@ -557,11 +621,16 @@ class Outbox:
             OUTBOUND_JOURNAL.reset(context)
         return probe.failure is not None
 
-    async def _custody(self, topic: str, event: dict, seq: int) -> Optional[dict]:
+    async def _custody(self, topic: str, event: dict, seq: int, seen: Optional[dict] = None, **fields) -> Optional[dict]:
         """Save an event that must wait, before it waits; None when the journal cannot hold it (not sent)."""
+        if not fields.get("parts"):
+            event = _unrequested_notice(event)
+        elif not fields.get("bot"):  # check the actual first request, even if the token changed during admission
+            self._log("warning", f"Telegram {topic} was not saved (its token names no bot).")
+            return None
         record = self._new_record(topic, event, seq, "pending")
         kind, home, saved = await asyncio.to_thread(copies.classify, _data_dir(self.api), topic, event)
-        record.update(copy=kind, **({"home": home} if home else {}))
+        record.update(copy=kind, **({"home": home} if home else {}), **({"seen": seen} if seen else {}), **fields)
         payload = await self._payload(record, saved)
         if payload is None:
             return None
@@ -603,6 +672,8 @@ class Outbox:
         """Run ``op``'s handler; the caller holds the queue's lock."""
         context = OUTBOUND_JOURNAL.set(op)
         try:
+            if not op.deciding and not op.record["parts"]:
+                await self._keep_unrequested_notice(op)
             await self._bodies[op.topic](op.event)
         except OutboxDeferred:
             op.paused = True
@@ -656,7 +727,7 @@ class Outbox:
 
     async def _settle(self, op: _Operation) -> None:
         if op.record is None and op.failure is not None:
-            op.record = await self._custody(op.topic, op.event, op.seq)
+            op.record = await self._custody(op.topic, op.event, op.seq, op.seen)
         record = op.record
         if record is None or op.paused or record.get("id") not in self._ops:
             return
@@ -704,20 +775,33 @@ class Outbox:
         self._capacity[record["id"]] = len(payload)  # no await between checking and reserving
         return payload
 
-    async def _admit(self, op: _Operation) -> None:
-        """Save ``op``'s event and pending record before its first request."""
-        record = await self._custody(op.topic, op.event, op.seq)
+    async def _admit(self, op: _Operation, **first) -> None:
+        """Save the event and pending record together with any required first-request evidence."""
+        record = await self._custody(op.topic, op.event, op.seq, op.seen, **first)
         if record is None:
             op.stopped = True
             raise OutboxStopped()
         op.record = record
-        older = [item for item in self._ops.values()
-                 if item.get("state") in _ACTIVE and int(item.get("seq") or 0) < op.seq]
+        older = [item for item in self._waiting() if int(item.get("seq") or 0) < op.seq]
         if older and not self._sender_down:  # an earlier message waits: this one keeps its place behind it
             record["state"] = "pending"
             if not await self._save(op):
                 await self._unsaved(op)
             raise OutboxDeferred()
+
+    async def _keep_unrequested_notice(self, op: _Operation) -> None:
+        """Replace a legacy event before replay. A mere in-memory view would be lost across a 429 or restart."""
+        event = _unrequested_notice(op.event)
+        if event is op.event:
+            return
+        try:
+            payload = json.dumps(event, ensure_ascii=False).encode("utf-8")
+            await asyncio.to_thread(self._write_payload, op.record, payload)
+        except (OSError, ValueError, TypeError) as exc:
+            self._fault = type(exc).__name__
+            await self._unsaved(op)
+        op.event = event
+        op.record["payload_bytes"] = len(payload)
 
     async def _unsaved(self, op: _Operation) -> None:
         """A state that could not be written: a saved operation waits to retry; one never saved is not sent."""
@@ -966,8 +1050,12 @@ class Outbox:
 
     # --- the queue ---
 
-    def _active(self) -> bool:
-        return any(item.get("state") in _ACTIVE for item in self._ops.values())
+    def _waiting(self) -> list:
+        """The unfinished operations this process may run, oldest first: none it kept for the next one."""
+        session = current_custody_session_id()
+        return sorted((item for item in self._ops.values()
+                       if item.get("state") in _ACTIVE and item.get("handoff_from") != session),
+                      key=lambda item: int(item.get("seq") or 0))
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -975,8 +1063,7 @@ class Outbox:
 
     def _next(self) -> tuple:
         """The oldest waiting operation if it is due, else how long until it is (None: until woken)."""
-        active = sorted((item for item in self._ops.values() if item.get("state") in _ACTIVE),
-                        key=lambda item: int(item.get("seq") or 0))
+        active = self._waiting()
         if not active or active[0].get("state") == "sending" \
                 or (self._reserved and min(self._reserved) <= int(active[0].get("seq") or 0)):
             return None, None  # nothing waits, a run holds it, or it or an earlier event is being saved or decided
@@ -1020,6 +1107,51 @@ class Outbox:
 
     def _log(self, level: str, message: str) -> None:
         self.api.log(level, message)
+
+
+def _instruction_chat(target, settings: Dict[str, Any]) -> int:
+    """Only a full mirror routes an unbound row; only a positive chat id is private."""
+    return max(0, target(settings, {}))
+
+
+def _rollback_command(event: dict) -> bool:
+    """Whether ``event`` is a rolled-back update's notice with its Git command, the one instruction limited to a chat
+    (#4070). Every other notice, a finished update's command included, goes and waits as any event does."""
+    notice = notice_of(event)
+    return notice.get("code") == "managed_update_rolled_back" and bool(notice.get("instruction"))
+
+
+def _notice_text(event: dict, line: str, private: bool) -> str:
+    """A host row's words for one chat: its line, and a notice's instruction under it. A rolled-back update's command
+    goes only to the ``private`` chat: any other gets that notice's phrase alone, since its step points at a command
+    that chat does not get."""
+    if private or not _rollback_command(event):
+        return with_instruction(event, line)
+    return str(notice_of(event).get("phrase") or event.get("text") or "")
+
+
+def _unrequested_notice(event: dict) -> dict:
+    if not _rollback_command(event):
+        return event
+    if projection := getattr(host_notice, "phrase_only", None):
+        return projection(event)
+    # A newer bridge can remain loaded against an older core after rollback.
+    return {**{key: value for key, value in event.items() if key != "notice"},
+            "text": _notice_text(event, str(event.get("text") or ""), False)}
+
+
+def _kept_for_restart(api, target, event: dict) -> Optional[tuple]:
+    """A host notice as the next process is to send it, and its chat, both chosen by one reading of the settings
+    (``target`` is plugin.py ``_target_chat``), or None when it goes nowhere: its words alone in ``text``, as a reader
+    of any release takes them, raw details left in the app. The private chat's copy also leaves the room's conversation
+    behind, so a bridge unpaired or limited to Telegram since sends it nowhere."""
+    settings = _load_settings(api)
+    chat, private = target(settings, _bridged(event)), _instruction_chat(target, settings)
+    if not chat:
+        return None
+    notice = event.get("notice") if isinstance(event.get("notice"), dict) else {}
+    kept = {key: value for key, value in event.items() if key != "notice" and (key != "transport" or chat != private)}
+    return {**kept, "text": _notice_text(event, str(notice.get("line") or event.get("text") or ""), chat == private)}, chat
 
 
 def _outcome(record: dict) -> Dict[str, Any]:

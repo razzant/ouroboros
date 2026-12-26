@@ -50,6 +50,7 @@ from ouroboros.tool_access import (
     resource_root_path,
     user_files_path_block_reason,
 )
+from ouroboros.tool_access_user_files import opened_from_chat
 from ouroboros.utils import normalized_path_text, safe_relpath, sanitize_tool_result_for_log
 from ouroboros.workspace_executor import BackendPathNoMatch, executor_ref_from_ctx
 from ouroboros.workspace_executor import map_backend_path_lexical as executor_map_backend_path_lexical
@@ -116,11 +117,11 @@ def _protected_output_source_reason(
         if is_protected_runtime_path(rel):
             return f"protected repo output {rel} is not a deliverable artifact"
         if judge_changes and label in {"active_workspace", "system_repo"} and not _changed_path_covers(rel, changed_paths):
-            return f"unchanged repo output {rel} is not a generated deliverable"
+            return f"repo output {rel} is not a generated deliverable: Git did not list it as changed"
 
     try:
         drive = pathlib.Path(getattr(ctx, "drive_root")).resolve(strict=False)
-        if path_is_relative_to(source, drive):
+        if path_is_relative_to(source, drive) and not opened_from_chat(ctx, source):
             if (
                 binding is not None
                 and binding.root == "skill_payload"

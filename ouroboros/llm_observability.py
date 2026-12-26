@@ -358,9 +358,17 @@ class SendRefusals:
             logging.getLogger(__name__).debug("Could not read prepared refused sends", exc_info=True)
 
     def dispatch_observer(self, identity: Tuple[Any, ...], seen: set):
-        """Capture this send's attempt IDs and publish its dispatch facts in observation order."""
+        """Capture this send's attempt IDs and publish its dispatch facts in observation order. A helper's send inside
+        the call (the image caption of a reprepared route) goes with this tracker unbound: ``seen`` keeps its ID for
+        the call's resend decisions, and nothing else counts or publishes it as a send of Main's."""
+        from ouroboros.transcript_prefix import count_dispatch
+        from ouroboros.transport_custody import physical_attempt_tracker
+
         def observed(capture):
             seen.add(capture.attempt_id)
+            if physical_attempt_tracker() is not self:
+                return
+            count_dispatch(self.usage, capture)  # before event delivery: only a sole send measures a history change
             emit_main_call_state(self.event_queue, identity, "dispatched", capture=capture)
             self.dispatched(capture)
 

@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { updateLiveTimelineItem } from '../modules/chat_render_batch.js';
 import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
-import { foldWaitRow, waitEpisode } from '../modules/task_checkpoints.js';
+import { checkpointLabelFacts, foldWaitRow, waitEpisode } from '../modules/task_checkpoints.js';
 import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { projectResultArtifacts } from '../modules/result_files.js';
 import { causeOf, contextShown, lowMissedOf, observeContext } from '../modules/context_observation.js';
@@ -14,17 +14,17 @@ import { applyPayload, SCOPE_SEPARATOR, translateString } from '../modules/i18n.
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 import {
+    duplicateLogEventKey,
     summarizeChatLiveEvent,
     summarizeLogEvent,
     taskCheckpointLabel,
 } from '../modules/log_events.js';
 
-test('#931 every typed checkpoint kind names itself; only a kindless one is periodic', () => {
-    // One family per producer module, so a kind that loses its label shows up here.
+test('#931 every typed checkpoint kind says what happened; only a kindless one is periodic', () => {
     for (const [kind, label] of [
         ['context_fit_low_retry', 'Books shown as chapter navigation during context-size recovery'],
         ['context_fit_refused', 'Context-size check found no room for results'],
-        ['context_fit_route_rebound', 'Context fit rebound the route'],
+        ['context_fit_route_rebound', 'Context fitted to the model now in use'],
         ['context_fit_physical_mode', 'Context starts in a smaller mode'],
         ['context_reclaim_manual', 'Context reclaimed on request'],
         ['context_reclaim_automatic', 'Context reclaimed automatically'],
@@ -32,18 +32,27 @@ test('#931 every typed checkpoint kind names itself; only a kindless one is peri
         ['context_view_renewed', 'Working view renewed: same task, fresh window'],
         ['context_reclaim_emergency', 'Context shrunk during context-size recovery (no model)'],
         ['context_memory_coarsened', 'Memory shown coarser during context-size recovery'],
-        ['prompt_prefix_break', 'Prompt prefix rebuilt'],
+        ['prompt_prefix_break', 'The request no longer continues the one before: the model reads it again from where they part'],
         ['cost_budget_milestone', 'Cost budget milestone'],
         ['cost_budget_wrapup', 'Cost budget wrap-up'],
         ['time_budget_milestone', 'Time budget milestone'],
         ['intrinsic_pacing', 'Pacing check'],
         ['nanny_economics_reminder', 'Economics reminder'],
         ['nanny_finalization_nudge', 'Finalization nudge'],
-        ['budget_scope_paused', 'Budget scope paused'],
+        ['budget_scope_paused', 'A spending limit stopped this work'],
         ['services_stopped', 'Background services stopped'],
         ['services_kept', 'Background services kept'],
         ['service_finalization_error', 'Background service cleanup unconfirmed'],
-        ['forced_candidate_drift', 'Forced candidate drifted'],
+        ['forced_candidate_drift', 'The request for a final answer changed after its price was checked: Ouroboros tries to send it at its new price'],
+        ['forced_candidate_unaffordable', 'Not enough budget left to ask for a final answer'],
+        ['completion_held', 'Not finished yet: something has to be settled first'],
+        ['budget_pause_hold', 'The state of this work cannot be saved or read yet; Ouroboros tries again'],
+        ['continuation_tools_changed', 'Tools changed since this work last ran'],
+        ['host_state_retired', 'Outdated status notes removed from the context'],
+        ['image_refusal_retry', 'A request with images did not go through'],
+        ['task_input_by_source', 'The task text did not fit whole: Ouroboros has a saved copy to read'],
+        ['wake_input_by_source', 'The wake-up overview did not fit whole: Ouroboros has a saved copy to read'],
+        ['wake_input_inline', 'The wake-up overview fits whole now'],
     ]) {
         assert.equal(taskCheckpointLabel({ checkpoint_kind: kind, round: 30 }), label);
         assert.equal(summarizeLogEvent({ type: 'task_checkpoint', checkpoint_kind: kind, round: 30 }).headline, label);
@@ -56,12 +65,57 @@ test('#931 every typed checkpoint kind names itself; only a kindless one is peri
         'Ouroboros folded its context (−129,000 tokens)');
     assert.equal(taskCheckpointLabel({ checkpoint_kind: 'context_view', status: 'no_op', reclaimed_tokens: 0 }),
         'Context inspected');
-    // An unknown kind names ITSELF rather than borrowing the periodic sentence.
-    assert.equal(taskCheckpointLabel({ checkpoint_kind: 'brand_new_kind', round: 30 }),
-        'Checkpoint · brand_new_kind');
+    // An unknown kind borrows neither the periodic sentence nor its own code; Logs keep the code among the row's facts.
+    const unknown = { type: 'task_checkpoint', checkpoint_kind: 'brand_new_kind', round: 30 };
+    assert.equal(summarizeChatLiveEvent(unknown).headline, 'Task checkpoint');
+    assert.deepEqual([summarizeLogEvent(unknown).headline, ...summarizeLogEvent(unknown).meta], ['Task checkpoint', 'r30', 'brand_new_kind']);
+    assert.deepEqual(summarizeLogEvent({ ...unknown, checkpoint_kind: 'context_view' }).meta, ['r30']);
     // Only a checkpoint with no kind at all is the periodic round self-check.
     assert.equal(taskCheckpointLabel({ round: 30 }), 'Task checkpoint');
     assert.equal(taskCheckpointLabel({ checkpoint_number: 7 }), 'Checkpoint 7 — periodic self-check');
+});
+
+test('a work that stands still says what it waits for, one row for the same words', () => {
+    const hold = (extra) => ({ type: 'task_checkpoint', task_id: 't1', checkpoint_kind: 'budget_pause_hold', pause_id: 'p1',
+        state: 'pausing', ...extra });
+    const rows = [
+        [hold({ hold_reason: 'local_producers_unsettled' }), 'Waiting until nothing of this work would run unwatched'],
+        [hold({ hold_reason: 'cold_sleep_writers_unsettled' }), 'Waiting until nothing of this work would run unwatched'],
+        [hold({ hold_reason: 'owner_pause_warm_hold' }), 'Paused until Resume: its state could not be saved, so it waits as it is'],
+        [hold({ hold_reason: 'pause_record_unwritable' }), 'The state of this work cannot be saved or read yet; Ouroboros tries again'],
+        [hold({ hold_reason: 'constructor' }), 'The state of this work cannot be saved or read yet; Ouroboros tries again'],
+        [hold({ state: 'hold_ended', hold_reason: 'local_producers_unsettled', ended_by: 'cancelled' }), 'A stop or a limit interrupted pausing or resuming this work'],
+    ];
+    for (const [event, words] of rows) {
+        assert.equal(summarizeChatLiveEvent(event).headline, words);
+        assert.equal(summarizeLogEvent(event).headline, words);
+        assert.equal(taskCheckpointLabel(checkpointLabelFacts(event)), words, 'a repaint in another language keeps the reason');
+    }
+    // A row repeated under one key keeps its first words, so the key follows them, and another pause has its own rows.
+    const keyOf = (event) => summarizeChatLiveEvent(event).dedupeKey;
+    assert.deepEqual(rows.map(([event]) => rows.findIndex(([other]) => keyOf(other) === keyOf(event))),
+        rows.map(([, words]) => rows.findIndex(([, other]) => other === words)));
+    assert.notEqual(keyOf(rows[0][0]), keyOf({ ...rows[0][0], pause_id: 'p2' }));
+});
+
+test('a request refused with its images is one row on the card: its note, or this one where no note was said', () => {
+    const refusal = (outcome) => summarizeChatLiveEvent({ type: 'task_checkpoint', task_id: 't1', round: 4,
+        checkpoint_kind: 'image_refusal_retry', outcome });
+    assert.deepEqual(['answered', 'failed', 'not_sent', undefined].map((outcome) => refusal(outcome).visible), [false, false, true, true]);
+});
+
+test('a start whose checks could not look is no clean start', () => {
+    const start = (issues_count, checks) => ({ type: 'startup_verification', git_sha: 'a', issues_count, checks });
+    const clean = start(0, { uncommitted_changes: { status: 'ok' }, budget: { status: 'skipped' }, model: { configured: 'm' } });
+    const blind = start(0, { ...clean.checks, uncommitted_changes: { status: 'unchecked', error: 'git did not answer' } });
+    const found = start(1, { ...blind.checks, version_sync: { status: 'warning' } });
+    const said = (event) => { const { phase, body, meta } = summarizeLogEvent(event); return [phase, body, ...meta]; };
+    assert.deepEqual(said(clean), ['ok', 'uncommitted_changes:ok | budget:skipped', '0 issues']);
+    assert.deepEqual(said(blind), ['warn', 'uncommitted_changes:not checked | budget:skipped', '0 issues', '1 not checked']);
+    assert.deepEqual(said(found), ['warn', 'uncommitted_changes:not checked | budget:skipped | version_sync:warning', '1 issues', '1 not checked']);
+    assert.deepEqual(said(start(0, undefined)), ['ok', '', '0 issues']);  // a row saved without its checks
+    // Two starts of one commit within minutes fold into one row: a blind one never hides behind a clean one.
+    assert.equal(new Set([clean, blind, found].map(duplicateLogEventKey)).size, 3);
 });
 
 test('live, reopened and Logs service stops keep launch-specific links and a failed neighbour', () => {

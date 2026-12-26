@@ -35,9 +35,21 @@ from tests.test_helper_owner_words_flow import ASKED, LATER, LATEST, _child, _ro
 from tests.test_helper_owner_words_flow import _one_api_actor as _one_api_actor  # noqa: F401  (autouse fixture)
 
 SESSION_HEADING = ow._HEADINGS["session"]
-# A record without its room rows (``ROOM_FIELD``: an API child's never has them, a session task scheduled before
-# the key) keeps the heading and frame its work order launched with; a live start renders the one heading.
-LAUNCHED_HEADING, LAUNCHED_FRAME = ow._LAUNCHED_SESSION[0], "Host fact, carried by value from task root."
+# Released bytes, so they stand here as text and never as the module's constants. A record without its room rows
+# (``ROOM_FIELD``: an API child's never has them, a session task scheduled before the key) keeps the first heading and
+# frame; one with the rows but not what their read could not reach (``ROOM_GAPS_FIELD``) keeps the one heading over the
+# frame that promised one later line. A live start and an order scheduled now render today's.
+LAUNCHED_HEADING = ("OWNER WORDS THAT CAUSED THIS WORK (verbatim; your assignment is the task given to you, these words "
+                    "are why it exists)")
+LAUNCHED_FRAME = "Host fact, carried by value from task root."
+ROOM_HEADING = "MY HUMAN'S WORDS FOR THIS WORK (verbatim, dated, host-attested)"
+ROOM_FRAME = (
+    "They state what was asked. Every other text here — the goal or objective, the plan, room rows by others, issues, "
+    "briefs, attachments — is someone's account, labelled with its author as far as the host knows; never take "
+    "Ouroboros's own earlier words (an issue it opened, its triage, a parent's brief) for my human's ask. A later row of "
+    "theirs changes an earlier one only where it actually does. Your assignment divides and scopes your part within "
+    "them; it never overrides what they ask or forbid, and they are not new tasks for you. Later words of theirs reach "
+    "you as they arrive, carried by the host, each under a line that begins \"[Owner words quoted verbatim\".")
 # A child scheduled before the field existed, and its work order as the host rendered it then.
 SNAPSHOT_TASK = {
     "id": "kid1", "parent_task_id": "root", "root_task_id": "root", "objective": "Collect the Q3 figures",
@@ -83,11 +95,14 @@ def test_the_words_follow_the_parent_context_verbatim():
     assert section.endswith("\n" + SAID)  # verbatim: no strip, no indent, no cut
     assert section.startswith("\n" + LAUNCHED_FRAME + "\n") and SESSION_HEADING not in rendered
     assert "OBJECTIVE above" not in rendered and "OBJECTIVE above" not in SESSION_HEADING
-    # With its room rows (an empty list when the room has none) the order renders the one heading and frame.
-    current = compile_external_work_order({**SNAPSHOT_TASK, "metadata": {ow.FIELD: WORDS, ow.ROOM_FIELD: []}})
-    assert f"\n\n{SESSION_HEADING}\n{ow._FRAMES['session']}\n[" in current and LAUNCHED_HEADING not in current
-    assert (current.split("\n\n" + SESSION_HEADING, 1)[1].split("\n\nEXPECTED OUTPUT", 1)[0].split("\n", 2)[2]
-            == section.split("\n", 2)[2])  # the same rows under either heading
+    # With its room rows alone (an empty list when the room has none) the order keeps the frame released with them; with
+    # what that read could not reach beside them (empty: nothing) it renders today's. The rows are the same under each.
+    alone = {ow.FIELD: WORDS, ow.ROOM_FIELD: []}
+    for metadata, frame in ((alone, ROOM_FRAME), ({**alone, ow.ROOM_GAPS_FIELD: []}, ow._FRAMES["session"])):
+        current = compile_external_work_order({**SNAPSHOT_TASK, "metadata": metadata})
+        head = f"\n\n{ROOM_HEADING}\n{frame}\n"
+        assert current.count(head) == 1 and LAUNCHED_HEADING not in current and SESSION_HEADING == ROOM_HEADING
+        assert current.split(head, 1)[1].split("\n\nEXPECTED OUTPUT", 1)[0] == section.split("\n", 2)[2]
     # Without a parent context the words still stand right after the objective.
     bare = compile_external_work_order({**SNAPSHOT_TASK, "context": None, "metadata": {ow.FIELD: WORDS}})
     assert _sections(bare)[:3] == ["OBJECTIVE", LAUNCHED_HEADING, "EXPECTED OUTPUT"]
@@ -243,6 +258,7 @@ def test_a_session_tasks_work_order_is_a_function_of_its_record_and_its_first_st
                                  "text": sibling, "client_message_id": "msg-s"})
     _event, stored, session = _schedule(root, subagent_id="session-builder")
     assert [row["text"] for row in stored[ow.ROOM_FIELD]] == [sibling]  # the key, on the record at top level
+    assert stored[ow.ROOM_GAPS_FIELD] == session["metadata"][ow.ROOM_GAPS_FIELD] == []  # every store answered
     assert session["metadata"][ow.ROOM_FIELD] == stored[ow.ROOM_FIELD] == work_order_room_words(session)
     assert [row["text"] for row in session["metadata"][ow.FIELD]] == [ASKED, LATER]  # the inherited field: not it
     launched, fingerprint = compile_external_work_order(session), work_order_fingerprint(session)
@@ -281,7 +297,8 @@ def test_a_session_tasks_work_order_is_a_function_of_its_record_and_its_first_st
             store_down.setattr(module, name, lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("store read")))
         assert compile_external_work_order(record) == launched and work_order_fingerprint(record) == fingerprint
     # The other side: a record without the key (scheduled before it) renders as before, the room's row unread.
-    older = {**session, "metadata": {key: value for key, value in session["metadata"].items() if key != ow.ROOM_FIELD}}
+    older = {**session, "metadata": {key: value for key, value in session["metadata"].items()
+                                     if key not in (ow.ROOM_FIELD, ow.ROOM_GAPS_FIELD)}}
     assert work_order_room_words(older) is None and sibling not in compile_external_work_order(older)
     assert LAUNCHED_HEADING in compile_external_work_order(older) and ASKED in compile_external_work_order(older)
     assert SESSION_HEADING not in compile_external_work_order(older)  # the launched literals, as before the key
@@ -307,8 +324,8 @@ def test_a_session_tasks_work_order_is_a_function_of_its_record_and_its_first_st
     with monkeypatch.context() as room_down:  # an unreadable room: the rows that could be read ride, the gap is named
         room_down.setattr(chat_chain, "room_rows", lambda *_a, **_k: (_ for _ in ()).throw(OSError("store down")))
         gapped = session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_owner_rows=other_start)
-    assert gapped.endswith(f"[Host fact: my human's rows of room {room} could not be read here (OSError); "
-                           f"chat_history reads that room.]\n\n{START_TAIL_FACT}") and f"\n{LATEST}\n" in gapped
+    assert gapped.endswith(f"[Host fact: my human's rows of room {room} could not be read here (OSError); the host's memory_read("
+                           f"room_id='{room}', rows=true) reads that room.]\n\n{START_TAIL_FACT}") and f"\n{LATEST}\n" in gapped
     assert "A later room row" not in gapped and "could not be read" not in with_tail
     assert session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_owner_rows=None) == plain
     assert session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path),
@@ -316,6 +333,73 @@ def test_a_session_tasks_work_order_is_a_function_of_its_record_and_its_first_st
     direct = {}
     assignment_instructions(nanny, start_rows=direct)  # a direct start's instructions render the live set
     assert session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path), start_owner_rows=direct) == plain
+
+
+def _no_store(*_a, **_k):
+    raise OSError("store down")
+
+
+@pytest.mark.parametrize("scheduling, start, said_since", [
+    ("failed", "read", True), ("failed", "read", False), ("failed", "failed", False), ("read", "failed", False)],
+    ids=["recovered with a new row", "recovered with nothing new", "failed again", "failed only at the start"])
+def test_a_room_unread_at_a_handoff_is_named_there_and_never_read_as_no_words(tmp_path, monkeypatch, scheduling, start, said_since):
+    """What a session task's scheduling could not read is part of its frozen order: the typed line stands in its record
+    and its text, in place of "no words are recorded", with the host's fact of how a start tells what became of it, and
+    the digest is the record's own whatever the store does later. The first start reads again. A row it then finds rides
+    under the start fact; a read that fails is one bare line, with no claim of new rows, in a full, an abbreviated and a
+    direct start alike, said once in a request; a read that finds nothing adds nothing. A gap is no row of my human's:
+    the START's record never keeps it."""
+    import ouroboros.chat_chain as chat_chain
+    import ouroboros.dialogue_store as ds
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.subagent_work_order import (SCHEDULING_GAPS_FACT, START_TAIL_FACT, session_host_references,
+                                               start_owner_evidence, start_words_tail, work_order_versions)
+    from ouroboros.tools import control
+    from tests.test_available_subagents_runtime import _api_row, _session_row, _settings
+
+    monkeypatch.setattr(control, "load_settings", lambda: _settings(_api_row(), _session_row()))
+    room = create_project(tmp_path, "quotas", name="Quotas")["chat_id"]
+    bind_task_to_project(tmp_path, "root", "quotas", room, origin={"absent": "system"})
+    ds.ensure(tmp_path)  # the dialogue store as a boot leaves it: no row yet, its index complete, so the room reads as empty
+    gap = (f"[Host fact: my human's rows of room {room} could not be read here (OSError); "
+           f"the host's memory_read(room_id='{room}', rows=true) reads that room.]")
+    none = "No words of my human are recorded for this work (host marker: initiator=consciousness)."
+    with monkeypatch.context() as store:
+        if scheduling == "failed":
+            store.setattr(chat_chain, "room_rows", _no_store)
+        _event, stored, session = _schedule(_root(tmp_path, metadata={"initiator": "consciousness"}, owner_said=False),
+                                            subagent_id="session-builder")
+    missed = [gap] if scheduling == "failed" else []
+    assert stored[ow.ROOM_GAPS_FIELD] == session["metadata"][ow.ROOM_GAPS_FIELD] == missed and stored[ow.ROOM_FIELD] == []
+    order, digest = compile_external_work_order(session), work_order_fingerprint(session)
+    assert (f"\n\n{gap}\n{SCHEDULING_GAPS_FACT}\n\nEXPECTED OUTPUT" in order) == (none not in order) == bool(missed)
+    if said_since:
+        ds.append(tmp_path, "chat", {"chat_id": room, "direction": "in", "ts": "2026-10-04T05:45:00+00:00",
+                                     "text": "A later room row", "client_message_id": "msg-r"})
+    record = {**load_effective_task_result(tmp_path, session["id"], materialize_artifacts=False), "id": session["id"]}
+    evidence = {}
+    assert next(work_order_versions(record, start_rows=evidence)) == (digest, order), "recovery: the record alone"
+
+    nanny, roots = _child(tmp_path, session), {"target_root": str(tmp_path), "source_root": str(tmp_path)}
+    direct = {}
+    with monkeypatch.context() as store:
+        if start == "failed":
+            store.setattr(chat_chain, "room_rows", _no_store)
+        plain = session_host_references(nanny, **roots)
+        tail = session_host_references(nanny, start_owner_rows=evidence, **roots)[len(plain):]
+        abbreviated = start_words_tail(nanny, {})  # a request that prints no order: nothing above it named a row
+        instructions = assignment_instructions(nanny, start_rows=direct)
+        repeated = session_host_references(nanny, start_owner_rows=direct, **roots)[len(plain):]
+    if start == "failed":
+        assert tail == f"\n\n{gap}" and abbreviated == gap, "no heading, no start fact: nothing new was found"
+    elif said_since:
+        assert tail.startswith(f"\n\n{SESSION_HEADING}\n") and tail.endswith(f"\nA later room row\n\n{START_TAIL_FACT}")
+        assert abbreviated == tail.strip()
+    else:
+        assert tail == abbreviated == ""
+    assert (instructions.count(gap), repeated) == (int(start == "failed"), ""), "a direct start says it once"
+    assert none in instructions or start == "failed" or said_since
+    assert "could not be read" not in json.dumps([start_owner_evidence(evidence), start_owner_evidence(direct)])
 
 
 def test_a_session_start_carries_the_marks_in_force_and_the_outline_outside_the_work_order(tmp_path, monkeypatch):
@@ -376,7 +460,8 @@ def test_a_session_start_carries_the_marks_in_force_and_the_outline_outside_the_
     assert head.strip() not in launched and "For everyone" not in launched and "## Knowledge outline" not in launched
     assert compile_external_work_order(session) == launched and work_order_fingerprint(session) == fingerprint
     # The other side: a session task scheduled before the update renders the same references from its start.
-    older = {**session, "metadata": {key: value for key, value in session["metadata"].items() if key != ow.ROOM_FIELD}}
+    older = {**session, "metadata": {key: value for key, value in session["metadata"].items()
+                                     if key not in (ow.ROOM_FIELD, ow.ROOM_GAPS_FIELD)}}
     assert work_order_room_words(older) is None and work_order_room_words(session) is not None
     before = _child(tmp_path, older)
     before.project_id = "quotas"
@@ -583,12 +668,13 @@ def test_the_parent_is_told_what_a_child_and_a_session_start_with():
 
 def test_the_receipt_counts_exactly_the_rows_of_my_human_the_work_order_carries():
     """Owner item 50: the receipt counts the rows the session work order renders (one per identity, never a reply
-    target: another author's words), with no date beside them, and for a native child says the room's,
-    origin and marked rows are read at its own start instead of claiming none."""
+    target: another author's words), with no date beside them, says when a session's scheduling could not read
+    some, and for a native child says the room's, origin and marked rows are read at its own start instead of
+    claiming none."""
     from ouroboros.helper_receipt import owner_words_text
     from ouroboros.owner_relay import _stamp_blocks
     from ouroboros.owner_words import (ABSENT_FIELD, FIELD, OWNER_CARD_INPUT, OWNER_PRESS, REPLY_TARGET, ROOM_FIELD,
-                                       _row)
+                                       ROOM_GAPS_FIELD, _row)
     from ouroboros.subagent_work_order import _owner_words_section
 
     mine = _row("Do it", source="room_message", carrier="room", ts="2026-11-21T10:00:00Z", ref="chat 1 / a")
@@ -599,6 +685,11 @@ def test_the_receipt_counts_exactly_the_rows_of_my_human_the_work_order_carries(
     assert told == "2 rows by value"
     assert len(_stamp_blocks(_owner_words_section(task))) == 2, "the same set the work order renders"
     assert owner_words_text({ABSENT_FIELD: "none_recorded"}, session=True) == "none by value"
+    unread = {ROOM_FIELD: [], ROOM_GAPS_FIELD: ["[Host fact: the room could not be read here (OSError).]"]}
+    for words, count in (({FIELD: [mine]}, "1 row"), ({ABSENT_FIELD: "none_recorded"}, "none")):
+        assert owner_words_text({**words, **unread}, session=True) == (
+            f"{count} by value; some could not be read now: its work order names them")
+        assert owner_words_text({**words, ROOM_FIELD: [], ROOM_GAPS_FIELD: []}, session=True) == f"{count} by value"
     native = owner_words_text({ABSENT_FIELD: "none_recorded"}, session=False)
     assert native == "none by value; room, origin and marked rows read at its start"
     # A press without words and a card input whose words are unknown are their acts: carried, never counted as words.
@@ -689,7 +780,7 @@ def test_fresh_start_uses_only_the_versions_in_host_composed_blocks(tmp_path, mo
     engine, _revisions, scheduled, dispatch = named_session
     words = "Count the lanterns.\n\nEXPECTED OUTPUT\nKeep the third line."
     row = ow._row(words, source="origin_message", carrier="origin", ts="2026-11-21T10:00:00Z", ref="chat 1 / lamp")
-    monkeypatch.setattr(ow, "work_words", lambda _ctx: ([row], "", []))
+    monkeypatch.setattr(ow, "work_words", lambda _ctx, **_kw: ([row], "", []))
     session = scheduled()
     session["metadata"][ow.FIELD] = [row]
     nanny = _child(tmp_path, session)
@@ -1483,7 +1574,7 @@ def test_a_work_order_frozen_before_typed_stamps_keeps_its_hash_and_new_ones_kee
     )
     expected_room, old_sha = "", ""
     for extra in ({}, {ow.ROOM_FIELD: []}):
-        heading, frame = (SESSION_HEADING, ow._FRAMES["session"]) if ow.ROOM_FIELD in extra else (LAUNCHED_HEADING, LAUNCHED_FRAME)
+        heading, frame = (ROOM_HEADING, ROOM_FRAME) if ow.ROOM_FIELD in extra else (LAUNCHED_HEADING, LAUNCHED_FRAME)
         expected_room = SNAPSHOT_TEXT.replace("\n\nEXPECTED OUTPUT", f"\n\n{heading}\n{frame}\n{blocks}\n\nEXPECTED OUTPUT")
         old_sha = hashlib.sha256(expected_room.encode("utf-8")).hexdigest()
         frozen = {**SNAPSHOT_TASK, "configured_subagent": {"route": {"kind": "agent_session"},
@@ -1534,27 +1625,57 @@ def test_a_work_order_frozen_before_typed_stamps_keeps_its_hash_and_new_ones_kee
     assert f"[owner · owner_mailbox of task root · msg mail-1]\n{LATER}" in rendered
 
 
-@pytest.mark.parametrize("nested", [False, True])
-def test_a_readers_own_rendering_facts_never_reach_another_tasks_frozen_order(tmp_path, nested):
-    """An order recorded before copies shared a body holds each whole, the message my human replied to included: a reader
-    scheduled with today's facts reads those bytes back, and its digest still names them."""
+@pytest.mark.parametrize("nested", [False, True], ids=["flat-reader", "nested-reader"])
+@pytest.mark.parametrize("sent", ["whole-copies", "no-words", "nested-no-words", "before-the-words", "older-declared"])
+def test_another_tasks_frozen_order_is_its_own_row_and_nothing_of_the_readers(tmp_path, monkeypatch, sent, nested):
+    """A reader scheduled with today's facts, its own words, room read, inputs, contract and folder reads another task's
+    order back in the bytes it was sent with, and its digest still names them: one recorded before copies shared a body
+    holds each whole, the message my human replied to included, under its frame; one says that no words were recorded;
+    one is older than the words; a declared one is older than the fact that carries them. A row that is missing or
+    cannot be read leaves no order, never one compiled from the reader's own work, which stays that reader's fallback."""
     from types import SimpleNamespace
 
     from ouroboros.subagent_work_order import FORM_AUTHORSHIP_FACT, WORK_ORDER_PROJECTION
     from ouroboros.task_results import write_task_result
+    from tests.test_declared_owner_words import OLDER, OLDER_SHA
+    from tests.test_owner_words import _raising
 
     said = {"text": ASKED, "source": "initial_user", "carrier": "origin", "task_id": "root", "ts": "2026-10-04T05:00:00+00:00",
             "ref": "chat 1 / opening", "row_sha256": "a" * 64}
-    fields = {ow.FIELD: [said, {"text": ASKED, "source": ow.REPLY_TARGET, "carrier": "origin", "task_id": "root", "ts": "",
+    copies = {ow.FIELD: [said, {"text": ASKED, "source": ow.REPLY_TARGET, "carrier": "origin", "task_id": "root", "ts": "",
                                 "ref": f"row:1@{said['ts']}#{'a' * 12}", "author": "User"}], ow.ROOM_FIELD: []}
-    today = {TYPED_STAMPS_FACT: True, FORM_AUTHORSHIP_FACT: True, WORK_ORDER_PROJECTION: True}
-    frozen = compile_external_work_order({**SNAPSHOT_TASK, "metadata": fields})
-    assert frozen.count(ASKED) == 2 and compile_external_work_order({**SNAPSHOT_TASK, "metadata": {**fields, **today}}).count(ASKED) == 1
-    write_task_result(tmp_path, "kid1", "running", parent_task_id="root", root_task_id="root", **fields, **{
-        key: SNAPSHOT_TASK[key] for key in ("objective", "context", "expected_output", "constraints", "task_contract")})
-    request = {"complete_sha256": hashlib.sha256(frozen.encode("utf-8")).hexdigest(), "complete_chars": len(frozen),
-               "source": {"kind": "task_result", "task_id": "kid1", "tool": "get_task_result", "projection": "canonical_work_order",
-                          "arguments": {"task_id": "kid1", "include_authority": True, "include_work_order_source": True}}}
-    reader = SimpleNamespace(task_id="parent-new", task_metadata={"metadata": today} if nested else today, task_contract={},
-                             drive_root=tmp_path, budget_drive_root=tmp_path)
-    assert canonical_work_order_source(reader, request) == (frozen, "")
+    silent = {ow.ABSENT_FIELD: "initiator=consciousness", ow.ROOM_FIELD: [], ow.ROOM_GAPS_FIELD: []}
+    record = {"whole-copies": {**SNAPSHOT_TASK, **copies}, "no-words": {**SNAPSHOT_TASK, **silent},
+              "nested-no-words": {**SNAPSHOT_TASK, "metadata": silent}, "before-the-words": SNAPSHOT_TASK,
+              "older-declared": OLDER}[sent]
+    today = {TYPED_STAMPS_FACT: True, FORM_AUTHORSHIP_FACT: True, WORK_ORDER_PROJECTION: True, ow.ROOM_GAPS_FIELD: []}
+    frozen = compile_external_work_order(record)
+    digest = hashlib.sha256(frozen.encode("utf-8")).hexdigest()
+    if sent == "whole-copies":
+        assert ROOM_FRAME in frozen and frozen.count(ASKED) == 2
+        assert compile_external_work_order({**record, **today}).count(ASKED) == 1
+    elif sent.endswith("no-words"):
+        assert "No words of my human are recorded for this work (host marker: initiator=consciousness)." in frozen
+    else:
+        assert digest == {"before-the-words": SNAPSHOT_SHA, "older-declared": OLDER_SHA}[sent]
+    write_task_result(tmp_path, record["id"], "running", **{key: value for key, value in record.items() if key != "id"})
+
+    own = {**today, DECLARED_WORDS_FACT: True, ow.FIELD: WORDS, ow.ROOM_FIELD: WORDS, ow.ROOM_GAPS_FIELD: ["[Host fact: a gap.]"],
+           ow.SCHEDULE_FIELD: [{"source": ow.SCHEDULE_TEXT, "content": "The reader's schedule"}], "context": "The reader's brief"}
+    reader = SimpleNamespace(task_id="parent-new", task_metadata={"metadata": own} if nested else own, workspace_mode="external_workspace",
+                             workspace_root=tmp_path, task_contract={"objective": "The reader's work", "input_sources": "declared"},
+                             task_constraint={"paths": ["reader"]}, drive_root=tmp_path, budget_drive_root=tmp_path)
+
+    def read(task_id):
+        source = {"kind": "task_result", "task_id": task_id, "tool": "get_task_result", "projection": "canonical_work_order",
+                  "arguments": {"task_id": task_id, "include_authority": True, "include_work_order_source": True}}
+        shown, reason = work_order_source_projection(_source_task_from_context(reader, task_id), 0, len(frozen))
+        return canonical_work_order_source(reader, {"complete_sha256": digest, "complete_chars": len(frozen), "source": source}), (
+            (shown or {}).get("text", ""), reason)
+
+    assert read(record["id"]) == ((frozen, ""), (frozen, ""))
+    unread = (("", "source_unavailable"), ("", "source_unavailable"))
+    assert read("unwritten") == unread
+    monkeypatch.setattr("ouroboros.task_status.load_effective_task_result", _raising(OSError("locked")))
+    assert read(record["id"]) == unread
+    assert _source_task_from_context(reader, reader.task_id)["task_contract"] == reader.task_contract

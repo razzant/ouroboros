@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._delegated_transport_shared import Engine  # binds the real gateway before the stub below replaces it
 from tests._run_wait_shared import _NANNY, _asks, _body, _ended, _nanny, _notices, _run, disk_full
 from tests._run_wait_shared import reads as reads
 from tests._stub_delegate_engines import stub_delegate_engines as stub_delegate_engines  # noqa: F401
@@ -819,7 +820,7 @@ def test_review_wait_redirect_binds_original_collector(tmp_path, no_review_wait_
         reads.setattr(review_ledger, "_index_segments", forbidden)
         if tool == "delegate_wait":  # the named checkpoint address works even if the hot index no longer lists it
             ctx._left_review_wait = {"task_id": _NANNY, "retry_key": "review-wave", "record_id": exact.record_id}
-            reads.setattr(review_ledger, "task_record_page", forbidden)
+            reads.setattr(review_ledger, "_index_rows", forbidden)
         response = json.loads(_ordinary_wait(ctx, tool, ["ordinary-leaf", review]))
     assert response["reason"] == "review_panel_owns_run" and response["slept"] is False
     assert [run["run_id"] for run in response["review_runs"]] == [review]
@@ -892,10 +893,10 @@ def test_review_wait_skill_offers_exact_free_reader_not_a_skill_review_reissue(t
     ctx, _ = _nanny(tmp_path)
     review = _review_run(tmp_path, surface="skill_review", wave="skill-exact")
     ctx._left_review_wait = {"record_id": "skill-exact", "retry_key": "content-key", "task_id": _NANNY}
-    monkeypatch.setattr("ouroboros.review_ledger.task_record_page", lambda *_a, **_kw: pytest.fail("archived wait lost"))
     write_record(tmp_path, ReviewLedgerRecord(record_id="skill-exact", task_id=_NANNY, surface="skill",
         verdict={"aggregate": "FAIL"}, review_wave_id="skill-exact", subject={"skill": "weather", "tree_sha": "digest"},
         rows=[{"seat_id": "seat", "operation_id": "review-operation"}]))
+    monkeypatch.setattr("ouroboros.review_ledger._index_rows", lambda *_a, **_kw: pytest.fail("archived wait lost"))
     response = json.loads(_ordinary_wait(ctx, "delegate_wait", [review]))
     action = response["review_runs"][0]["collection"]
     assert action["status"] == "read_existing" and action["surface"] == "skill"
@@ -1019,7 +1020,6 @@ def test_an_old_record_without_its_request_is_not_compared_with_todays_derivatio
     context derives workspace_write; the engine applied readonly. The wake names that and the missing request."""
     from ouroboros import delegate_supervision as ds
     from ouroboros.tools import delegate
-    from tests._delegated_transport_shared import Engine
     from tests._run_wait_shared import held_run
 
     ctx, _ = _nanny(tmp_path)

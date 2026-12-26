@@ -147,6 +147,11 @@ test('the campaign object says one honest sentence per state', () => {
     const light = campaignView({ runtime_mode: 'light', evolution_state: { status: 'disabled', enabled: false } });
     assert.equal(light.lightMode, true);
     assert.equal(light.note, 'Campaigns need Access above Light. Choose a higher level in Settings › Permissions and checks and restart Ouroboros.');
+    // An installed package: the server's words at any access level, and no numbers of a campaign it does not run.
+    const packaged = campaignView({ runtime_mode: 'light', evolution_state: { status: 'packaged_installation', enabled: false,
+        detail: 'Run it from a source checkout.', cycle: 4, budget_remaining_usd: 9, campaign: { objective: 'Faster start' } } });
+    assert.deepEqual([packaged.packaged, packaged.chip, packaged.note, packaged.lines],
+        [true, { text: 'Off', tone: 'neutral' }, 'Run it from a source checkout.', ['Objective: Faster start']]);
     const owner = campaignView({ evolution_state: { status: 'budget_stopped', enabled: false, detail: 'Evolution auto-stopped because only $1.00 remains.' } });
     assert.deepEqual([owner.chip.text, owner.chip.tone, owner.note], ['Budget', 'warn', 'Evolution auto-stopped because only $1.00 remains.']);
 });
@@ -317,6 +322,37 @@ test('a partly measured history says how many versions failed and offers Try aga
         const status = env.doc.body.querySelector('.evo-story-status').innerHTML;
         assert.match(status, /data-tone="warn">2 versions couldn’t be measured: v7\.7\.1: git ls-tree fc8cd8146 failed \(rc=128\)</);
         assert.match(status, /data-retry>Try again</);
+        dispose();
+    } finally {
+        globalThis.fetch = savedFetch;
+        env.restore();
+    }
+});
+
+test('a package cannot measure the missing versions: it names the checkout, and Try again stays for an answer that did not come', async () => {
+    const env = installDomDouble();
+    const savedFetch = globalThis.fetch;
+    let refused = false;
+    globalThis.fetch = async (url) => {
+        if (!String(url).includes('evolution-data')) return Response.json({ runtime_mode: 'advanced', evolution_state: { status: 'packaged_installation', enabled: false } });
+        return refused ? Response.json({ error: 'unavailable' }, { status: 503 })
+            : Response.json({ versions: [version('v1.0.0', '2026-02-16T10:00:00Z')], saved_at: '2026-10-21T08:20:00Z', install: {},
+                refresh: { state: 'idle', unmeasured: 2, unmeasured_error: 'rc=128' } });
+    };
+    try {
+        const mount = env.doc.createElement('div');
+        env.doc.body.append(mount);
+        const ws = new WS('ws://unused');
+        const { dispose } = initEvolution({ ws, mount, state: { activePage: 'dashboard', dashboardActiveSubtab: 'evolution' } });
+        const status = () => env.doc.body.querySelector('.evo-story-status');
+        ws.emit('open');
+        await flush();
+        assert.match(status().innerHTML, /2 versions\b.*rc=128.*source checkout/);
+        assert.doesNotMatch(status().innerHTML, /data-retry/);
+        refused = true;
+        env.doc.defaultView.emit('ouro:page-shown', { detail: { page: 'dashboard' } });
+        await flush();
+        assert.match(status().innerHTML, /data-retry/);
         dispose();
     } finally {
         globalThis.fetch = savedFetch;

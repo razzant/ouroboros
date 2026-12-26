@@ -4,7 +4,7 @@ A drain that delivers a row of theirs into a work's transcript (their words, a c
 theirs, their words relayed or carried to this work) closes the last such row with a host line, as part of that
 delivered message, while the view holds notes the mind wrote through ``compact_context`` folds (capsules of actor
 authorship, the notes the round facts count as its own): one line naming each as a fold receipt names it
-(``compact_context.view_notes``): by the unit id ``compact_context`` inspects and ``replace_note_ids`` takes, its
+(``compact_context.view_notes``): by the name it keeps, which ``replace_note_ids`` takes, its
 write time (``written_at`` in the capsule metadata, else "not recorded") and its first line. No earlier message
 changes; every note in view precedes the arrival, so nothing is joined by time, and nothing is judged, asked or
 instructed.
@@ -12,8 +12,8 @@ instructed.
 The notes line names the list only when it differs from the list last named in a row of my human's still among the
 messages in hand: what the host already appended is read from those rows, where its line ends the row it closes, never
 stored. A press without words gets its own line, their last own words in this work, on its own row as it is
-delivered (``answer_facts.mark_press_arrival``). The ids are those of this arrival: a later fold renumbers the
-units, so the list it changes is named again. A live call's drain delivers into a fresh list of rows
+delivered (``answer_facts.mark_press_arrival``). A note without a name of its own is listed by its place, which a
+later fold moves; then the list is named again. A live call's drain delivers into a fresh list of rows
 (``live_conversation.mailbox``) that holds no notes, so a call's arrivals name none.
 """
 

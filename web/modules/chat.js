@@ -316,7 +316,8 @@ export function createChatInstance({
     // Attachment retry keeps its send ID across a tab reload.
     const unconfirmed = createUnconfirmedSends({ send: (frame, options) => ws.send(frame, options),
         root: () => messagesDiv, onDomWrite: withStableViewport, showToast, compose: (...args) => composer?.prepareNewMessage(...args),
-        onGivenUp: (id) => composer?.releaseNewWork(id),
+        onGivenUp: (id) => { composer?.releaseNewWork(id); if (pendingSubmissions.delete(id)) syncChatStatus(); },
+        onSentAgain: () => syncChatStatus(),
         // Remove expired copies and their keys so a later delivery can draw again.
         release: node => withStableViewport(() => (seenMessageKeys.delete(node.dataset.messageKey), releaseMessageNode(node), true),
             { excludeAnchorNode: node }),
@@ -509,10 +510,9 @@ export function createChatInstance({
     }
     let activeLiveGroupId = '';
     const { mountTyping, seedStatus, syncChatStatus, retranslateStatus, updateRoomWork, withHistoryRoomUpdate, typingVisible,
-        historyUpdating, noteHistoryActivity, measureTimelinePin,
-        hideTypingIndicatorOnly } = createChatStatus({ statusBadge, ws, hostStart, workState: () => workState,
-        liveCardRecords, pendingSubmissions, catchingUp: () => catchUp.active, isAway: () => leaving,
-        withStableViewport, paintRoomWork: () => roomWork?.update() });
+        historyUpdating, noteHistoryActivity, measureTimelinePin } = createChatStatus({ statusBadge, ws, hostStart,
+        workState: () => workState, liveCardRecords, pendingSubmissions, catchingUp: () => catchUp.active,
+        isAway: () => leaving, withStableViewport, paintRoomWork: () => roomWork?.update() });
     // A return's or reconnect's read: status once out past its bound, ↓ Retry once it ends unconfirmed (shown only,
     // as a hidden feed reads as at its end).
     const catchUp = createCatchUp(() => { syncChatStatus(); if (!historyUpdating() && isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
@@ -1559,7 +1559,7 @@ export function createChatInstance({
             const changed = applyEarlierChildLine(record, summary, _historyRow, ts, rawTs);  // a saved row merges by its source
             reanchorTaskCard(record, rawTs);
             if (changed) { renderLiveCardTimeline(record); updateLiveCardCount(record); }
-            if (newest) syncCardHeadline(record);
+            if (newest || summary.lent) syncCardHeadline(record);
             return changed || liveCardProjectionChanged(before, record);
         }
         const call = summary.toolCall;
@@ -1672,7 +1672,6 @@ export function createChatInstance({
             timelineChanged = patchTimelineItemAt(record.items[patchIndex], record);
         }
         ensureLiveCardVisible(record);
-        hideTypingIndicatorOnly();
         // Log task_done bypasses finishLiveCard; settle Cancel and its marker.
         if (record.finished) settleLiveCard(record, wasFinished);
         syncChatStatus();
@@ -2432,7 +2431,7 @@ export function createChatInstance({
     composer = createComposer({ page, byId, ws, replies, chatSessionId, isMain, chatId, projectId, storeKey,
         durableDraft: Boolean(roomProfile.profileScope), refreshState: refreshHeaderControlState,
         openSettings, onLayout: () => updateMessagesPadding(),
-        onSent: showSent, readingBack: () => !reading.stick && reading.ownMove });
+        onSent: showSent, readingBack: () => !reading.stick && reading.ownMove, waiting: mainWaiting?.control });
 
     // Show a sent bubble as `Sending...` until the host's saved echo.
     function showSent({ text, frame, reply, result, views }) {
@@ -3134,9 +3133,9 @@ export function createChatInstance({
         const apply = () => chatDecision.applyRoutingAck(messagesDiv, msg, { own });
         (own && msg.status === 'needs_manual_target' ? withRemoteActivity : withStableViewport)(apply);
 
-        if (own && routingSend(msg) && pendingSubmissions.delete(String(msg.client_message_id))) {
-            syncChatStatus();
-        }
+        if (!own) return;
+        if (routingSend(msg)) pendingSubmissions.delete(String(msg.client_message_id));
+        syncChatStatus();  // a receipt names the work that has his words
     });
 
     onWs('outbound_dropped', (msg) => {
@@ -3185,7 +3184,6 @@ export function createChatInstance({
     const { appendDelivery, appendQuizMessage } = chatMedia.wireDeliveries({
         onWs,
         isMyThread,
-        hideTypingIndicatorOnly,
         syncChatStatus,
         seenMessageKeys,
         rememberMessageKey,
@@ -3255,7 +3253,6 @@ export function createChatInstance({
         });
         hostStart.forget();
         portals.retire();
-        hideTypingIndicatorOnly();
         syncChatStatus();
         syncHeaderControlState({ accounting: { available: false } });
     }

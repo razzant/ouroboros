@@ -292,7 +292,8 @@ export function mountPlaceHistory(host, place, room, { onBack, readHistory = api
         if (anchor) {
             const [id, offset] = anchor, after = viewport();
             const shift = (nodes.get(id).getBoundingClientRect().top - after.top) / after.scale - offset;
-            if (shift) scroller.scrollBy(0, shift);
+            // Never `scrollBy`: under a page zoom WebKit moves the screen by the unzoomed way (chat_reading_position.js).
+            if (shift) scroller.scrollTo({ top: scroller.scrollTop + shift });
         }
     };
     // `replacing`: a loaded range's index, or a newest page that replaces every range once it arrives:

@@ -23,7 +23,7 @@ _ACTION = '#chat-messages .chat-bubble.owner-action[data-owner-action="paused-ta
 
 
 def _reach_census_question(page, card, text):
-    """The census names a question beyond Main's history and mounts no copy: the pill does."""
+    """The census names a question beyond Main's history and mounts no copy: its row in the pill's list does."""
     from playwright.sync_api import expect
 
     pill = page.locator(_PILL)
@@ -31,6 +31,7 @@ def _reach_census_question(page, card, text):
     expect(pill).to_have_text(text)
     assert card.count() == 0, "the census never mounts a copy"
     pill.click()
+    page.locator(".waiting-sheet .waiting-row", has_text="Keep this output?").click()
     expect(card).to_have_count(1)
     assert card.locator('.chat-quiz-question').evaluate("el => el === document.activeElement")
 
@@ -85,7 +86,7 @@ def test_shared_app_read_failure_reaches_main_without_overwriting_newer_question
         # A Main copy that lost its authority re-reads its canonical task before it takes
         # answers again; serve that existing read too, rather than treating an unknown
         # synthetic task as a confirmed question.
-        page.route("**/api/tasks/question-task", lambda route: route.fulfill(json={
+        page.route("**/api/tasks/question-task*", lambda route: route.fulfill(json={
             "task_id": "question-task", "project_id": "build", "question_rooms": {
                 row["quiz_id"]: {"state": "known", "chat_id": 12, "project_id": "build"} for row in [question, newer]}, "owner_quiz": {
                 row["quiz_id"]: {**row, "state": "open", "asked_at": row["ts"]}
@@ -236,7 +237,7 @@ def test_project_panel_read_failure_reaches_main_without_overwriting_newer_quest
             };
         })();""")
         page.route(state_reads, lambda route: held.append(route) if holding else admit(route))
-        page.route("**/api/tasks/question-task", lambda route: route.fulfill(json={
+        page.route("**/api/tasks/question-task*", lambda route: route.fulfill(json={
             "task_id": "question-task", "project_id": "build", "question_rooms": {
                 row["quiz_id"]: {"state": "known", "chat_id": 12, "project_id": "build"} for row in [question, newer]}, "owner_quiz": {
                 row["quiz_id"]: {**row, "state": "open", "asked_at": row["ts"]} for row in [question, newer]},
@@ -389,12 +390,12 @@ def test_genuine_socket_close_withdraws_main_authority_until_a_fresh_census(dire
         page.add_init_script("window.__windowErrors = []; addEventListener('error', e => window.__windowErrors.push(String(e.message)));")
         page.add_init_script(f"({_OBSERVE_STATE_READS})(); ({_REAL_SOCKET_DROP})({json.dumps(refused_url)});")
         page.route(state_reads, state_read)
-        page.route("**/api/tasks/question-task", lambda route: route.fulfill(json={
+        page.route("**/api/tasks/question-task*", lambda route: route.fulfill(json={
             "task_id": "question-task", "project_id": "build", "question_rooms": {
                 row["quiz_id"]: {"state": "known", "chat_id": 12, "project_id": "build"} for row in [question, newer]}, "owner_quiz": {
                 row["quiz_id"]: {**row, "state": "open", "asked_at": row["ts"]} for row in [question, newer]},
         }))
-        page.route("**/api/tasks/inflight-task", lambda route: details.append(route))  # answered after the reopen
+        page.route("**/api/tasks/inflight-task*", lambda route: details.append(route))  # answered after the reopen
         page.add_init_script("""(() => {
             const fetch = window.fetch;
             window.__inflightLanded = 0;  // the witness that the held read's late answer reached the app

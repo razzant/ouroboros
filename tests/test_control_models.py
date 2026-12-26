@@ -329,9 +329,10 @@ def test_a_model_scope_that_names_nothing_is_a_typed_argument_error_before_any_e
 
 
 def test_the_start_tool_lead_says_what_a_named_model_is_for_beside_the_schema_prose():
-    """Direct OpenAI gets this tool's lead plus the schema the host judges arguments by, field descriptions included
-    when both fit (`openai_chat_custom._description_with_schema`). The lead alone tells words for this work from a
-    choice for the room it creates; an explicit empty scope is a call like the one that leaves it out."""
+    """Direct OpenAI gets this tool's lead plus the schema the host judges arguments by, and of the field descriptions
+    the shorter ones that still fit (`openai_chat_custom._description_with_schema`). The lead alone tells words for this
+    work from a choice for the room it creates, and is short enough to push out no price of the handbook; an explicit
+    empty scope is a call like the one that leaves it out."""
     import inspect
     import re
 
@@ -347,10 +348,11 @@ def test_the_start_tool_lead_says_what_a_named_model_is_for_beside_the_schema_pr
     lead = wire.partition("\n")[0]
     assert offered["model"]["description"] not in lead and offered["model_scope"]["description"] not in lead
     clauses = re.split(r"[.;] ", lead)
-    for mode, meaning in (("model_scope omitted or ''", "begins on it too, but not as your human's choice, even when you cite them"),
-                          ("'work'", "to this work"), ("'new_room'", "about that room, which keeps it as their choice"),
-                          ("existing room", "keeps its own: switch_model(scope='room')")):
+    for mode, meaning in (("room this start creates", "begins on the model I name too, unless model_scope='work'"),
+                          ("'new_room'", "about that room, which keeps it as my human's choice"),
+                          ("room that exists", "keeps its own")):
         assert any(mode in clause and meaning in clause for clause in clauses), mode
+    assert offered["context_requires_development"]["description"] in wire
     for scope in ({}, {"model_scope": ""}, {"model_scope": "work"}, {"model_scope": "new_room"}):
         call = {"objective": "Do it", "title": "It", "model": "vendor/fast-one", **scope}
         assert _schema_validation_error(catalog.schema_binding("start_task").schema(), call, "start_task") == ("", "")
@@ -991,3 +993,41 @@ def test_route_options_check_the_lane_the_switch_resolves_and_say_an_unconfirmed
     text = _switch_model(ctx, model="vendor/fast-two", **ask)
     assert "route_options not saved: whether the model choice was saved is not confirmed" in text
     assert "did not apply" not in text and work_route_state(ctx).choice("openrouter::vendor/fast-two") is None
+
+
+@pytest.fixture
+def two_near(model_start, monkeypatch):
+    """Main and Light, one more configured route and a name of the cached catalogue."""
+    from ouroboros.tools import control_models
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/main-a")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "vendor/light-b")
+    monkeypatch.setattr(control_models, "known_models", lambda: [
+        {"model": "vendor/main-a", "use_local": False, "source": "local configuration"},
+        {"model": "vendor/helper-c", "use_local": False, "source": "configured subagent row"},
+        {"model": "openrouter::public/x", "use_local": False, "source": "host's cached OpenRouter catalogue (observed 2026-12-24)"}])
+    return model_start[0]
+
+
+@pytest.mark.parametrize(("asked", "said"), [
+    ("", "These are not all it can run on"), ("Main", "Main and Light are roles"),
+    ("vendor/helper-c", "Route found in configured subagent row"), ("helper", "- vendor/helper-c [configured subagent row]"),
+    ("nowhere/none", "which says nothing against it")])
+def test_the_models_of_main_and_light_are_never_told_as_the_whole_list(two_near, asked, said):
+    """A mind once read the two names as a ban and told its human that it could not change the model at all."""
+    from ouroboros.tools.control_runtime import _switch_model
+
+    told = _switch_model(two_near, model=asked)
+    assert said in told and "vendor/main-a, vendor/light-b" in told and "Available" not in told and "Unknown" not in told
+    for road in ("owner_words", "'room' for its room", "primary='set'", "Every call checks whether this work may"):
+        assert road in told
+    assert told.startswith("⚠️ Nothing was switched") is bool(asked) and two_near.active_model_override is None
+
+
+def test_a_missing_connection_is_named_only_where_none_serves(two_near, monkeypatch):
+    from ouroboros.tools.control_runtime import _switch_model
+
+    monkeypatch.setattr("ouroboros.provider_connections.configured_connections", lambda: [("openrouter", "")])
+    assert "Accounts and keys" not in _switch_model(two_near, model="vendor/helper-c")
+    assert "No openai connection serves here now: Settings → Accounts and keys adds one." in _switch_model(
+        two_near, model="openai::gpt-x")

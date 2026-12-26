@@ -174,7 +174,8 @@ test('the dialog warns about model requests even when the serving engine is idle
 const RECOVERS = { state: 'running', self_started: true, servingMode: 'recovery_only' };
 const SILENT = { state: 'stale', self_started: true };
 const GONE = { state: 'stale', self_started: false };
-const RECOVERING_NOTE = { tone: 'muted', text: 'Claudexor restarted. 3 runs ended. It is still recovering and takes no new work yet.' };
+// The receipt keeps the outcome of the press; the recovery is the status line's to say.
+const RECOVERING_NOTE = { tone: 'muted', text: 'Claudexor restarted. 3 runs ended.' };
 
 test('the outcome note keeps the stop and the next start apart', () => {
     const runs = { status: 'known', total: 3, ouroboros: 2, other: 1 };
@@ -186,7 +187,7 @@ test('the outcome note keeps the stop and the next start apart', () => {
         ['unconfirmed', true, null, undefined, 'warn', same],
         // `serving: false` alone is no failed start: the engine facts read after it say what became of it.
         ['stopped', false, late, RECOVERS, RECOVERING_NOTE.tone, RECOVERING_NOTE.text],
-        ['nothing_to_stop', false, late, RECOVERS, 'muted', 'Claudexor was not running. It is started now. It is still recovering and takes no new work yet.'],
+        ['nothing_to_stop', false, late, RECOVERS, 'muted', 'Claudexor was not running. It is started now.'],
         ['stopped', false, late, SILENT, 'muted', 'Claudexor restarted. 3 runs ended. It does not answer yet.'],
         ['stopped', false, late, { ...RECOVERS, servingMode: 'normal' }, 'ok', 'Claudexor restarted. 3 runs ended.'],
         ['unconfirmed', false, late, RECOVERS, 'warn', same],

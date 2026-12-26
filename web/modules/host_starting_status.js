@@ -39,10 +39,13 @@ const QUEUE_WAITS = {
     newer_updating: 'The saved task queue was written by a newer version of Ouroboros, and the update now finishing waits for it. With Ouroboros stopped, restore the queue from a working backup and keep the current file. Some work may not return.',
     // A deployment its administrator replaces takes no Update here; its administrator installs the newer version.
     newer_managed: 'The saved task queue was written by a newer version of Ouroboros; it stays unchanged and tasks wait. Ask the administrator of this deployment for a newer version of Ouroboros.',
+    // An installed package takes no Update here either; its package installer brings the newer version.
+    newer_packaged: 'The saved task queue was written by a newer version of Ouroboros; it stays unchanged and tasks wait. Stop Ouroboros and upgrade its package. If you used uv, run uv tool upgrade ouroboros in a terminal. Then start Ouroboros again.',
     restart_record: "The restart's records cannot be read or saved yet; tasks wait and Ouroboros retries.",
     other: 'The start waits for the saved task queue.',
 };
-const NEWER_STEPS = { restore_saved_queue: 'newer_updating', deploy_newer_ouroboros: 'newer_managed' };
+const NEWER_STEPS = { restore_saved_queue: 'newer_updating', deploy_newer_ouroboros: 'newer_managed',
+    upgrade_ouroboros_package: 'newer_packaged' };
 const START_STEPS = [
     ['skills', 'preparing skills'],
     ['extensions', 'loading extensions'],

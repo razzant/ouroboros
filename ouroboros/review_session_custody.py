@@ -92,18 +92,22 @@ def recover_review_start(custody, drive, token, task_id, surface, *, slot_id="",
         if record["state"] == "pending":
             return record, "", None
         from ouroboros.delegate_engine_claims import closed_result, opted_in, words
-        from ouroboros.delegate_invocation import CLAIM, RECEIPT
+        from ouroboros.delegate_invocation import CLAIM, NOTHING_RAN, RECEIPT
 
-        if opted_in(record):
-            binding = tuple(str(record.get(key) or "") for key in ("task_id", "surface", "slot_id", "operation_id"))
-            if binding == (task_id, surface, slot_id, operation_id):
-                if closed := closed_result(record):
+        closed = closed_result(record)  # also of a start that had no claim until the engine sealed one
+        binding = tuple(str(record.get(key) or "") for key in ("task_id", "surface", "slot_id", "operation_id"))
+        ours = binding == (task_id, surface, slot_id, operation_id)
+        if closed or opted_in(record):
+            if ours:
+                if closed:
                     facts = closed["facts"]
                     raise review_claim_failure(closed["reason"], closed["detail"], facts["claim_resolution"],
                                                reset_at=facts.get("reset_at", ""))
                 if record["state"] == "failed_definite" and CLAIM in record and record[CLAIM] is None and not record.get(RECEIPT):
                     raise review_claim_failure("engine_claim_not_issued", words({"action": "invocation_closed"}), None)
             raise _route_unavailable("The recorded claim cannot be sent again", code="review_custody_lost")
+        if ours and record["state"] == "failed_definite" and surface != "skill_review":  # that one may start anew
+            raise review_claim_failure("", NOTHING_RAN, None)
     if token and surface != "skill_review":
         raise _route_unavailable("delegated retry token has no durable invocation; refusing a second paid run",
                                  code="review_custody_lost")
@@ -669,6 +673,8 @@ def review_start_submission(invocation, end, root, launch_source, submit, *, req
                     require_review_credit(request)
                     if fresh_credit:
                         stamp_credit()
+                if start is not None:
+                    _require_reissue_open(root, token)
                 yield
         except PhysicalDispatchInterrupted as exc:
             if exc.control_reason == "cancelled":
@@ -690,6 +696,22 @@ def review_start_submission(invocation, end, root, launch_source, submit, *, req
         return (submit_first if entered and submit_first is not None else submit)()
 
     return CheckedSubmission(send_entered, admit)
+
+
+def _require_reissue_open(root, token):
+    """Send no recorded start again that its first sender closed as never sent. Read after this reissue's own request row,
+    which from then on keeps such a closure out (``delegate_unsent_start.unsent_admits``)."""
+    from ouroboros.delegate_custody import invocation_record
+    from ouroboros.delegate_resume import UNREADABLE
+
+    try:
+        closed = (invocation_record(root, token) or {}).get("state") == "failed_definite"
+    except Exception as exc:
+        raise _route_unavailable(f"the recorded review start could not be read again ({exc}); nothing was re-sent",
+                                 code=UNREADABLE) from exc
+    if closed:
+        raise _route_unavailable("the recorded review start closed as never sent before this reissue; nothing was "
+                                 "re-sent", code="review_custody_lost")
 
 
 def send_review_start(gateway, thread_id, request, token, recovering):
@@ -1189,20 +1211,14 @@ def full_session_text(gateway: Any, run_id: str, detail: Dict[str, Any], *, chec
 def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None, store: str = "",
                         timeout_sec: Optional[float] = None, earlier_on_record: Optional[dict] = None,
                         final_read: Optional[tuple] = None, checkpoint_owed: Optional[tuple] = None, halt: Any = lambda: None) -> tuple:
-    """``(text, earlier)``: the session's final answer from the verified FULL primary output (D7), and the earlier
-    assistant output beside it as evidence, never as the answer (``session_earlier_evidence``).
-
-    For a bound operation, ``checkpoint`` (root, entry, binding) saves each whole text masked before judgment and
-    records the earlier lookup (``{}`` for confirmed absence). A missing binding disables saving. The engine summary
-    can stand in for missing primary output but is never checkpointed. Never judge a preview: an unreadable final
-    raises with ``final_retry`` unless permanently lost beside an attested or still owed earlier report. Then every
-    contract, including plans and reports, gets no final text. The earlier report remains evidence with the gap
-    (``official_final_unavailable``) and its retry class (``official_final_retry``); it never becomes the reply.
-    Each optional read takes ``delegate_progress.poll_bound`` of the caller's remaining ``timeout_sec``. A reader
-    with an earlier observation (even a gap) reuses it when collecting the final, reusing ``final_read`` too if
-    supplied. While one half may still arrive, ``checkpoint_owed`` preserves the other across both explicit and
-    background collection; completed collections need no such checkpoint.
-    ``halt`` is asked after each read: once it raises, nothing more is read or kept."""
+    """Return the verified whole final (D7) and earlier evidence, never a vote from a preview or an earlier report.
+    A bound ``checkpoint`` (root, entry, binding) saves masked whole answers and the earlier lookup before judgment
+    (``_checkpoint_session_answer``); no binding means no save. A summary can replace missing output, never a checkpoint.
+    An unreadable final raises with ``final_retry`` unless permanently lost beside an attested or still owed earlier
+    report. Even plans and reports then get no final text. ``earlier`` records ``official_final_unavailable`` and
+    ``official_final_retry``. Reuse ``earlier_on_record`` (even a gap) and any accompanying ``final_read``.
+    ``poll_bound`` limits optional lookups against ``timeout_sec``. After each read a raising ``halt`` ends all work.
+    ``checkpoint_owed`` keeps one half while the other may still arrive, for explicit and background collection alike."""
     from ouroboros.delegate_output import _resolve_full_primary_output, resolve_terminal_primary
     from ouroboros.delegate_progress import poll_bound
     from ouroboros.review_verdict_extraction import pairs_with_final
@@ -1365,9 +1381,8 @@ def stopped_review_failure(gateway: Any, run_id: str, detail: Dict[str, Any], su
 
 def reread_stopped_output(root: Any, outcome: Dict[str, Any], *, wait: Optional[Dict[str, Any]] = None,
                           stop: Any = None) -> Dict[str, Any]:
-    """The one read a stopped seat's receipt still owes (#3813 C3), saved under that receipt's own binding before anyone
-    shows it (``keep_stopped_output``): a pass that died before publishing it takes the saved words, since the
-    registration this read used may be gone by then. An outcome bound to no operation is only read."""
+    """Save the stopped seat's outstanding read under its own binding before showing it (#3813 C3). After a crash,
+    reuse the saved words: registration may be gone. An outcome without an operation is only read."""
     from ouroboros.review_seat_outcome import keep_stopped_output, read_stopped_output
 
     binding = outcome.get("recovery_binding") or {}
@@ -1379,14 +1394,11 @@ def reread_stopped_output(root: Any, outcome: Dict[str, Any], *, wait: Optional[
 
 def _engine_stopped_output(root: Any, outcome: Dict[str, Any], *, wait: Optional[Dict[str, Any]] = None,
                            stop: Any = None) -> Dict[str, Any]:
-    """A stopped run's whole partial output, which did not read in time (``stopped_review_failure``: ``retry:
-    transient``), read again as an attach-only pass reads a stop (``review_operation._attach_only_run``), from the run
-    the receipt's own start proves it stopped in (the first START's run, or its legacy successor:
-    ``review_continuation_descends_from``), through the engine that start was bound to. Reads only: nothing is sent,
-    started, retried or written. ``wait`` is the seat's verified wait (``review_owner_custody.read_seat_outcome``), so its
-    START's body is not read again; ``stop`` is asked after the run and before its artifact, and Stop raises. Returns the
-    masked ``partial_output``: the words, or a named gap no later read heals (no start or run of its own, a run the chain
-    does not prove, a run that did not stop), never another run's words; one that may still read raises ``OSError``."""
+    """Read a stopped run's whole partial output after a transient gap, as in ``review_operation._attach_only_run``.
+    Use the engine bound to the receipt's START and only that run or its proven legacy successor. No send, start,
+    retry or write. A verified ``wait`` saves rereading the START body. Check ``stop`` between run and artifact;
+    Stop raises. Return masked ``partial_output`` or a permanent gap (missing or unproven run, no stop). Raise
+    ``OSError`` if a later read may still succeed."""
     from ouroboros import delegate_custody as custody, delegate_invocation, review_pause
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_collection import complete_terminal_facts
@@ -1457,7 +1469,8 @@ def failed_start_seat_evidence(custody_drive: Any, task_id: str, operation_id: s
     """Keep the failure, capture an observed terminal as ever, and release only this attempt's proven unused copy.
 
     Before START_REQUESTED, its allocation suffices. After it, the exact durable refusal and the copy's binding
-    must agree. A handoff alone proves nothing; ``remote_unrun`` is the fresh remote gateway's no-start proof.
+    must agree. A handoff alone proves nothing; ``remote_unrun`` is this fresh start's own no-start proof
+    (``remote_deadline.start_proven_unrun``).
     """
     from ouroboros.review_checking import terminal_seat_evidence
 
@@ -1499,12 +1512,13 @@ def _start_never_ran(custody_drive: Any, task_id: str, operation_id: str, checki
 def retire_orphaned_review_registration(
     custody: Any, gateway: Any, custody_drive: Any, project_id: str, *,
     definite_refusal: bool, reason: str, invocation_id: str = "", resolution=None,
-    surface: str = "", slot_id: str = "", start_sent: bool = False,
+    surface: str = "", slot_id: str = "", start_sent: bool = False, unsent_proof: Optional[Dict[str, Any]] = None,
     task_id: str = "", root_task_id: str = "", parent_task_id: str = "",
 ) -> bool:
     """Record START_FAILED; only a proven no-start may release its registration.
 
-    An entered POST may still have created a run unless its gateway proved non-admission (``start_sent``).
+    An entered POST may still have created a run unless its gateway proved non-admission (``start_sent``)
+    or that the request never left (``unsent_proof``).
     For a definite nonstart, retire_unstarted checks other users and preserves the duty when shared.
     """
     from ouroboros.delegate_registration_policy import retire_unstarted
@@ -1516,6 +1530,7 @@ def retire_orphaned_review_registration(
             "task_id": task_id, "root_task_id": root_task_id, "parent_task_id": parent_task_id,
             "definite": bool(definite_refusal), "surface": surface, "slot_id": slot_id,
             "project_retention_reason": kept, **({"start_sent": True} if start_sent else {}),
+            **({"unsent_proof": unsent_proof} if unsent_proof else {}),
             **({"registration_owed": owed} if owed is not None else {})})
 
     if project_id and definite_refusal:
@@ -1554,12 +1569,13 @@ def settle_unbound_review_start(custody: Any, custody_drive: Any, state: Dict[st
 
 
 def fresh_unsent_close_error(exc: BaseException, *, closed: bool) -> BaseException:
-    """An unconfirmed closure retains the token in lookup-only custody, whatever failed before POST."""
+    """An unconfirmed closure retains the token in lookup-only custody, whatever kept this send from a run."""
     if closed:
         exc.delegated_start_unsent = True
     elif isinstance(exc, Exception):
-        return _route_unavailable(f"{exc}; no review POST was made, but its saved start could not be confirmed "
-                                  "closed. Only the recorded key may be looked up.", code=REVIEW_START_LOOKUP_ONLY)
+        return _route_unavailable(f"{exc}; this send began no run, but the recorded start could not be confirmed "
+                                  "closed and its outcome stays unknown. Only the recorded key may be looked up.",
+                                  code=REVIEW_START_LOOKUP_ONLY)
     return exc
 
 

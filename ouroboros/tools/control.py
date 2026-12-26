@@ -70,8 +70,8 @@ GIST_RULE = (
     "in my human's language; in a tight window it stands for this work's replies. "
     "Its first sentence says what the run did, found or decided: a clean finish shows it on the card, "
     "room row and portal, and that sentence represents this work in my other conversations. "
-    "Further sentences, when the work needs them, keep what a later reader needs without the rows: "
-    "numbers, paths, decisions, promises, what remains and whose step it is."
+    "Further sentences, when needed, keep what a later reader needs without the rows: numbers, paths, decisions, "
+    "promises, what became of my human's asks, what remains and whose step it is."
 )
 
 
@@ -120,11 +120,13 @@ _OWNER_WORDS_PARAM = (
     "a confirmed account). A verified order starts their work; a mere permission goes in call_tool's owner_evidence. "
     "Uncited, work from a place turn or a wake is my own; in Main it is my human's.")
 _START_TASK_DESCRIPTION = (
-    "Start separate independent work with its own task id, card, title and objective. This request's work already exists: "
+    "Start separate independent work with its own task id and card. This request's work already exists: "
     "move_to_project places it, with the same id. Memory of past work is not evidence that an artifact still exists; one "
     "cheap probe (list_skills, list_files) shows it. The work starts in this room, in the one that project_id names (from "
     "list_projects), or by project_name in the active room that was made under that name and still has it, else in a new one. "
     "A room that was renamed, converted or made otherwise needs its id: its title as project_name would make a second room. "
+    "A room this start creates begins on the model I name too, unless model_scope='work'; 'new_room' says the words I cite are "
+    "about that room, which keeps it as my human's choice. A room that exists keeps its own. "
     "From a Presence conversation or work acting for a place, destination is required; elsewhere it is omitted."
 )
 
@@ -147,8 +149,8 @@ _MESSAGE_DESTINATION_DESCRIPTION = (
 
 
 _ROOT_EFFORT_PARAM = {"type": "string", "enum": list(EFFORT_SCALE), "description": (
-    "Optional: the reasoning effort the NEW task starts on; applied in Cyber Pro only — otherwise the "
-    "task starts at my human's recommended level and the result says so. Omit for that level.")}
+    "Cyber Pro only: the effort the new task starts on. Elsewhere it gets my human's recommended level and the result says so; "
+    "omit for that level.")}
 _START_CHOICE_PARAMS = {
     "reasoning_effort": _ROOT_EFFORT_PARAM,
     "destination": {"type": "string", "enum": ["place", "owner"], "description": (
@@ -278,17 +280,16 @@ def _finish_lead(root: bool) -> str:
     return "\n\n".join(filter(None, (
         "Ends this work. An ordinary reply needs no tool: plain text without a call finishes. "
         f"A {'visible ' if root else ''}finish or stop carries exactly one of answer, the complete reply, or "
-        "answer_sha256, a reply the host keeps; a stop also needs rationale. "
+        "answer_sha256, a reply the host keeps. "
         + ("Neither summary nor words beside the call are the answer. Where nobody is owed words, silent=true sends "
-           "no reply: my own wake, or my live message already answered and a second reply would repeat it."
+           "no reply."
            if root else "Words beside the call are not the answer."),
         GIST_RULE if root else "",
         "finish: nothing of this work is left for me. stop: a step is still open and a deadline, the budget or the round "
-        "limit ends my turn; the work then stands as unfinished, with my rationale. A full window is not such a limit: "
+        "limit ends my turn; the work then stands as unfinished. A full window is not such a limit: "
         "older steps fold, and after a real size refusal the host tries to renew this work's view."
-        + (" A root's stop can be continued, by my human's Continue or by continue_task, only while its deadline and "
-           "money limit are not reached: after a stop at one of them Continue is refused. An ordinary finish or a final "
-           "reply without this tool cannot be continued, even when its text calls it partial." if root else ""),
+        + (" A root's stop can be continued (Continue, continue_task), but not once its deadline or "
+           "money limit is reached; an ordinary finish or a plain reply cannot, even if its text calls it partial." if root else ""),
         "Ending closes the browser, task-session connections and unkept services. "
         + ("If this work needs my human's answer to go on, a live root waits for it with "
            "escalate(wait_for_answer=true) instead of ending. " if root else "")
@@ -314,9 +315,8 @@ def _finish_task_entry() -> ToolEntry:
             "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": (
                 "While a review of this result still runs: wait (the default) holds the finish for its verdict; "
                 "finish, where offered, delivers now, shown as Done with warnings, and the late verdict is kept for "
-                "me. A stop waits for nothing: to hear the reviewers first I call review_change(review_reference=..., "
-                "read=true), which waits for those still running in this process and sends nothing; after a restart it "
-                "returns what is recorded.")},
+                "me. A stop waits for nothing: review_change(review_reference=..., read=true) first hears "
+                "those still running in this process and sends nothing; after a restart it returns what is recorded.")},
             "swarm_comparison": {"type": "string", "description": "What helpers changed against working alone."},
             "silent": {"type": "boolean", "default": False, "description": (
                 "With finish: any answer stays my internal note. Only for a wake, a scheduled root without a place, a "
@@ -324,22 +324,24 @@ def _finish_task_entry() -> ToolEntry:
                 "whose live message already reached my human. Refused while my human awaits a reply or the contract "
                 "owes an answer.")},
             "summary": {"type": "string", "default": "", "description": "The gist, as said above."},
+            "told": {"type": "array", "items": {"type": "string"}, "description": (
+                "With finish: my human's messages (owner_quote_handles) that the gist settles: all asked "
+                "done, or dropped and why. Unnamed, one stays open: partly left, unknown, passed on, a standing rule.")},
             "about_work": {"type": "string", "description": (
                 "In my human's own turn: the exact id of the task it started or told that this final is about, so that a "
                 "Reply reaches it.")},
             "fold_read": {"type": "boolean", "default": False, "description": (
-                "With summary, when this run read words here and owes nobody a reply: my other conversations show "
-                "this gist and the address in place of those rows until a page seals them. My human's words stay "
-                "whole.")},
+                "With summary, when this run read words here and owes nobody a reply: elsewhere this gist and the "
+                "address stand for those rows, never for my human's words, until a page seals them.")},
         }, "required": ["action"]}}, _finish_task)
 
 
 def helper_finish_schema(schema: dict) -> dict:
-    """finish_task as a helper reads it: without the five fields that only a root's ending has, and with its own lead, so
+    """finish_task as a helper reads it: without the six fields that only a root's ending has, and with its own lead, so
     its form offers nothing its call would lose or be refused for. A call that still sends one is answered as before."""
     schema = copy.deepcopy(schema)
     fields = schema["parameters"]["properties"]
-    for name in ("pending_review", "about_work", "silent", "summary", "fold_read"):
+    for name in ("pending_review", "about_work", "silent", "summary", "told", "fold_read"):
         fields.pop(name, None)
     fields["answer"]["description"] = "The complete reply to my parent, corrections included."
     fields["rationale"]["description"] = (
@@ -393,34 +395,33 @@ def _switch_model_entry() -> ToolEntry:
     return ToolEntry("switch_model", {
         "name": "switch_model",
         "description": (
-            "Switch model or effort next round. No args lists models. "
-            "Models beyond Main/Light need your human's word (owner_words, scope) or, in Cyber Pro, primary='set': "
-            "this work's own by your decision, named on its card."
+            "Switch model or effort next round. No args names the roads. "
+            "Models beyond Main/Light need your human's word (owner_words, scope) or, in Cyber Pro, primary='set'."
         ),
         "parameters": {"type": "object", "properties": {
-            "model": {"type": "string", "description": "Exact model route. Cited work/Main choices need it; cited room/new accepts '' or 'main' to follow Main. Uncited empty work switch keeps acting route."},
-            "model_as_typed": {"type": "boolean", "default": False, "description": "Use the exact typed id despite catalog suggestions; stays unverified and grants no model authority."},
+            "model": {"type": "string", "description": "Exact model route. Cited room/new also takes '' or 'main' to follow Main. Uncited and empty: the acting route stays."},
+            "model_as_typed": {"type": "boolean", "default": False, "description": "Use the typed id despite catalog suggestions; it stays unverified and grants nothing."},
             "owner_words": {"type": "string", "description": "Human's verbatim words, complete pressed label or the row address of either; host verifies."},
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
-                      "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. Without a cite, work keeps Main/Light switching; in Cyber Pro use the settings writer for your own room/Main changes."},
+                      "description": "With owner_words: this work's primary, its room's model, the default of new Main work and rooms, or Main's role. In Cyber Pro the settings writer makes your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
-                           "description": "Scope room: room id, list of ids, or '*' (all active rooms); omit for this work's room."},
+                           "description": "Scope room: id, list or '*' (all active); omit for this work's room."},
             "match_model": {"type": "string",
-                            "description": "Batch scope room filter (with project_id='*' or list): match concrete pinned model or route/connection prefix (openrouter@name, claudexor::codex, local); Main-following rooms stay untouched."},
+                            "description": "Batch room filter (project_id='*' or list): a pinned model or route/connection prefix (openrouter@name, claudexor::codex, local); Main-following rooms stay."},
             "effort": {"type": "string", "enum": list(EFFORT_SCALE),
-                       "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; pinned/model-named focus keeps its level. Empty keeps current."},
+                       "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; a pinned/model-named focus keeps its own."},
             "primary": {"type": "string", "enum": ["return", "wait", "set"],
                         "description": (
-                            "After host fallback, 'return'|'wait': back to this turn's primary route (model, role, account policy, "
-                            "owner wait choice); effort stays; no model. If it refuses, 'return' retries configured routes, 'wait' waits "
+                            "After host fallback, 'return'|'wait': back to this turn's primary route with its account and "
+                            "wait choice; effort stays. If it refuses, 'return' retries configured routes, 'wait' waits "
                             "where allowed instead of paid fallbacks (after content-filter stop, ends interrupted). Next real send tests it. "
-                            "'set' with model, Cyber Pro: lasting, never over your human's own choice."
+                            "'set' with model, Cyber Pro: this work's own by your decision, lasting, named on its card, never over your human's choice."
                         )},
             "route_options": {"type": "object", "description": "OpenRouter routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect via inspect_route."},
             "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",
-                            "description": "With route_options: 'work' for this task; 'standing' saves per-route preference for all calls on that route (integrating foci / Full Consciousness)."},
-            "route": {"type": "string", "description": "With route_options + standing: target exact route (e.g. openrouter::z-ai/glm-5.3) without switching acting model."},
-            "why": {"type": "string", "description": "Brief rationale saved with a standing route_options preference."},
+                            "description": "With route_options: 'work' for this task; 'standing' saves it for every call on that route (integrating foci only)."},
+            "route": {"type": "string", "description": "With route_options + standing: the exact route, without switching the acting model."},
+            "why": {"type": "string", "description": "Reason kept with a standing preference."},
         }, "required": []},
     }, _switch_model)
 
@@ -462,7 +463,7 @@ def get_tools() -> List[ToolEntry]:
                     "project_name": {"type": "string", "description": "The name of a new room, or the one an active room was made under.", "default": ""},
                     "expected_output": {"type": "string", "description": "What done looks like.", "default": ""},
                     "project_id": {"type": "string", "description": "Exact id from list_projects.", "default": ""},
-                    "claim_note": {"type": "object", "description": "Only for a room that project_name creates: one active global note this work starts with. The start records the room in that note's claims for me before the work begins.", "required": ["topic", "expected_revision"], "properties": {
+                    "claim_note": {"type": "object", "description": "Only for a room project_name creates: one active global note this work starts with, the room already in its claims for me.", "required": ["topic", "expected_revision"], "properties": {
                         "topic": {"type": "string"}, "expected_revision": {"type": "string", "description": "From knowledge_read."}}},
                     "workspace_root": {"type": "string", "description": "The work's folder by absolute path: an ordinary folder or, for work that uses Git, a worktree root, outside Ouroboros's own repo and data. Omitted: the room's folder or, in Main, Ouroboros's own repo.", "default": ""},
                     "workspace": {"type": "string", "description": "'none': the work goes without the room's folder. Otherwise empty.", "default": ""},
@@ -474,12 +475,12 @@ def get_tools() -> List[ToolEntry]:
                         "becomes the folder of the Project and of this work, even where No folder was recorded."
                     ), "default": ""},
                     **_START_CHOICE_PARAMS,
-                    "model": {"type": "string", "description": "A model for this work; a room that exists keeps its own. With my human's words or press cited in owner_words it is their choice for the work. Uncited it is mine, which only Cyber Pro allows, and never over a model or routing rules my human chose where the work starts. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
+                    "model": {"type": "string", "description": "A model for this work. With my human's words or press cited in owner_words it is their choice for the work. Uncited it is mine, which only Cyber Pro allows, and never over a model or routing rules my human chose where the work starts. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.
                     "model_scope": {"type": "string", "default": "", "description": (
-                        "With model, for a room this start creates. '' (default): the room begins on it too, but not as my human's "
-                        "choice, even when I cite them. 'work': it stays with this work. 'new_room': the words I cite are about that "
-                        "room, which keeps it as their choice. Where I may not set a room's model, each keeps it to this work.")},
+                        "With model, for a room this start creates. '' (default): the room begins on it, though not as my human's "
+                        "choice, even when I cite them. 'work', 'new_room': as the description says. Where I may not set a room's "
+                        "model, each keeps it to this work.")},
                     "model_as_typed": {"type": "boolean", "default": False, "description": "true: take the id as typed although the catalog has similar ones. This confirms my choice, not that the route exists."},
                     "owner_words": {"type": "string", "description": _OWNER_WORDS_PARAM, "default": ""},
                     "owner_source": {"type": "string", "default": "", "description": (

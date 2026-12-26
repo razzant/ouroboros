@@ -62,16 +62,18 @@ _CLEARED_ROW_KEYS = (*_CLEARED_SEAT_KEYS, "raw_text", "text", "error", "response
                      "delegated_run_started", "provider_status_code", "physical_attempt_state", "coverage",
                      "parsed_items", "answers", "verdict", "semantic_verdict", "parse_status", "review_thread_id",
                      "error_event_logged", "error_event_unconfirmed")
+# What one choice starts, whoever offers it: each tool names its own offer before these words.
+CONTINUED_SEAT = (
+    "Each choice starts one successor run of the same seat in the same wave from the seat's original request (model, "
+    "effort, account choice, access, output contract) within the original remaining time and current limits; repeating "
+    "it rejoins that successor. Running, unknown or answered seats are refused at $0.")
 CONTINUE_SEATS_SCHEMA = {
     "type": "array", "minItems": 1,
     "items": {"type": "object", "additionalProperties": False, "required": ["seat_id", "operation_id"],
               "properties": {"seat_id": {"type": "string"}, "operation_id": {"type": "string"}}},
     "description": (
         "Continue stopped session reviewers of the referenced review, each named exactly as its continuable_seats "
-        "offer gives it. Each choice starts one successor run of the same seat in the same wave from the seat's "
-        "original request (model, effort, account choice, access, output contract) within the original "
-        "remaining time and current limits; repeating it rejoins that successor. Running, unknown or answered "
-        "seats are refused at $0; a fresh review stays a separate act."),
+        "offer gives it. " + CONTINUED_SEAT + " A fresh review stays a separate act."),
 }
 
 
@@ -669,7 +671,7 @@ def checkout_reader_before_handoff(custody, record, seat, checkout) -> str:
     To replace files, the caller holds the checkout's custody locks, shared with the successor's handoff write.
     """
     from ouroboros.delegate_custody import idempotency_key, invocation_record
-    from ouroboros.delegate_invocation import HANDOFF_UNSENT
+    from ouroboros.delegate_invocation import never_entered
     from ouroboros.review_dispatch import invocation_mismatch
     from ouroboros.tools.review_subject import readonly_scope_root
 
@@ -689,7 +691,7 @@ def checkout_reader_before_handoff(custody, record, seat, checkout) -> str:
     if start is None:  # the recorded decision exists; a readable modern store has not projected its START
         return "decided"
     expected = {"task_id": task, "slot_id": sid, "operation_id": op, "surface": surface}
-    if ((start.get("state"), start.get("handoff")) == ("pending", HANDOFF_UNSENT) and not start.get("run_id")
+    if (never_entered(start)
             and not invocation_mismatch(start, expected, set()) and readonly_scope_root(start.get("request") or {}) == checkout):
         return "unsent"
     return ""

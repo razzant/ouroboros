@@ -229,6 +229,35 @@ def test_a_root_refusal_names_vcs_reads_own_roots_and_the_readers_of_a_delegated
     assert working.status == "ok" and "note.txt" in working.text and "patch_read" not in working.text
 
 
+def test_a_wrong_repository_or_path_says_where_it_was_looked_for_and_what_it_lacks(world):
+    """Two run-together sentences named neither the folder that was asked, nor where it was looked for, nor its lack."""
+    registry, _ctx, _, project = world
+    root = project.resolve()
+    (project / "plain").mkdir()
+    (project / "plain" / "new.txt").write_text("new\n", encoding="utf-8")
+    for name, seen in (("product", "there is no such folder"), ("note.txt", "that is not a folder"),
+                       ("plain", "that folder holds no .git of its own; status, diff, log and show take such a folder as path")):
+        refused = registry.execute_result("vcs_read", {"action": "identity", "repository": name})
+        assert (refused.status, refused.code) == ("error", "TOOL_ARG_ERROR")
+        assert f"a repository was looked for at {root / name}, and {seen}. repository names a Git worktree root" in refused.text
+        assert "Nothing was read. vcs_read itself takes root='active_workspace' or 'system_repo' only." in refused.text
+    # what the refusal names is served: the root itself without repository, and the plain folder as path
+    assert registry.execute_result("vcs_read", {"action": "identity"}).status == "ok"
+    assert "plain/" in registry.execute_result("vcs_read", {"action": "status", "path": "plain"}).text
+    literal, beyond = f"is not a literal path inside {root}: ", f"resolves outside {root}. Nothing was read."
+    elsewhere = str(root.parent / "elsewhere.txt")  # on Windows it starts with a drive letter, not "/": the last check refuses it
+    for path, said in (("../note.txt", literal), (elsewhere, literal if elsewhere.startswith("/") else beyond),
+                       (":(glob)*", literal), (" ", literal)):
+        refused = registry.execute_result("vcs_read", {"action": "log", "path": path})
+        assert refused.code == "TOOL_ARG_ERROR" and f"path={path!r} {said}" in refused.text, refused.text
+    try:
+        (project / "out").symlink_to(root.parent)
+    except OSError:
+        return  # this host cannot create symlinks
+    refused = registry.execute_result("vcs_read", {"action": "log", "path": "out"})
+    assert f"path='out' {beyond}" in refused.text, refused.text
+
+
 def test_protected_history_is_judged_on_the_entry_git_reads_not_a_symlinks_target(world):
     registry, ctx, _, project = world
     (project / "private").mkdir()

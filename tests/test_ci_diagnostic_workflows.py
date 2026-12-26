@@ -171,7 +171,7 @@ def test_provider_canaries_share_one_body_between_release_and_manual_callers():
 
 
 def test_provider_canary_workflows_are_editable_while_ci_yml_stays_protected():
-    """`release-preflight` requires the provider-canary job, but ci.yml, which
+    """`release` requires the provider-canary job, but ci.yml, which
     wires that job into the release chain, is the protected release invariant;
     the canary body and its manual wrapper reach no install, so Advanced
     may edit them. The contributor review label still follows the body."""
@@ -633,7 +633,7 @@ def test_release_floor_is_the_last_canary_step_and_enforces_only_on_an_official_
 
 
 def test_release_records_every_consumed_gate_and_waives_none():
-    from tests.test_release_proof import release_proof
+    from tests._release_proof import release_proof
 
     release = _workflow("ci.yml")["jobs"]["release"]
     assert set(release["needs"]) - {"android-build"} == set(release_proof.RELEASE_GATES)
@@ -671,7 +671,8 @@ def test_no_tag_passes_a_red_or_skipped_required_lane(ref, repository):
     names = [step.get("name") for step in release["steps"]]
     publish = release["steps"][names.index("Publish verified GitHub Release")]
     assert names.index("Verify remote release tag before publish") < names.index(publish["name"])
-    assert "if" not in publish
+    # Skipped only in a rerun whose release is public already: tests/test_release_proof.py.
+    assert publish.get("if") == "${{ steps.slot.outputs.published != 'true' }}"
 
 
 @pytest.mark.parametrize("selection,target", [

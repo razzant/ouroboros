@@ -41,6 +41,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import body_switch
+from ouroboros.launch_roots import packaged_body
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -74,7 +75,10 @@ def _arm_deferred_path(data_dir: Any) -> pathlib.Path:
 
 
 def read(data_dir: Any) -> Dict[str, Any]:
-    """The current handoff, or ``{}`` when none exists or it cannot be read."""
+    """The current handoff, or ``{}`` when none exists or it cannot be read. An installed package has none: a handoff on
+    its data root is a source checkout's, which alone settles it with the pin and pointer in its own Git (#6067)."""
+    if packaged_body():
+        return {}
     try:
         handoff = body_switch.read_handoff(str(helper_dir(data_dir)))
         return handoff if isinstance(handoff, dict) else {}
@@ -86,7 +90,9 @@ def transition_pending(data_dir: Any) -> bool:
     """Whether an adoption transition is still open on this data root (its handoff in a pending phase); a handoff that
     exists but cannot be read counts as open. A boot reads it before its finalization: ``settle_on_boot`` archives
     outcomes it did not accept too, so a boot that inherited one leaves its speculative engine warm-up to the first
-    caller (``server_boot.pending_transition``)."""
+    caller (``server_boot.pending_transition``). A checkout's is not an installed package's (``read``)."""
+    if packaged_body():
+        return False
     try:
         handoff = body_switch.read_handoff(str(helper_dir(data_dir)))
     except FileNotFoundError:
@@ -162,6 +168,9 @@ def authorize(ctx: Any, commit: str, *, reason: str) -> Dict[str, Any]:
     """Authorize adopting the bound candidate's exact ``commit`` at the restart named ``reason``."""
     from ouroboros import body_candidate
 
+    if packaged_body():
+        refused = body_candidate.packaged_refusal(ctx)
+        raise AdoptionRefused(refused.code, refused.text)
     if not body_candidate.is_bound(ctx):
         raise AdoptionRefused("ADOPTION_NO_CANDIDATE", "this task is not bound to a body candidate.")
     row = body_candidate.find(body_candidate.owner_id(ctx))
@@ -230,8 +239,9 @@ def authorize_row(data_dir: pathlib.Path, row: Dict[str, Any], commit: str, *, r
     from ouroboros import body_candidate
     from ouroboros.tools.release_sync import is_development_marker
 
-    if refusal := _body_refusal():  # a managed deployment's serving program is its administrator's
-        raise AdoptionRefused("managed_by_deployment", refusal)
+    owner, refusal = _body_owner()
+    if refusal:  # the serving program is its administrator's or its package installer's
+        raise AdoptionRefused(owner, refusal)
     serving, candidate = pathlib.Path(str(row["repo_dir"])), pathlib.Path(str(row["path"]))
     resolved = _git(candidate, "rev-parse", "--verify", f"{str(commit).strip()}^{{commit}}", check=False)
     if resolved.returncode != 0 or not str(commit).strip():
@@ -551,16 +561,16 @@ def arm(data_dir: Any, *, worker_exits: Any, live_children: Any, owned_stop: Any
         return ""
 
 
-def _body_refusal() -> str:
-    from ouroboros.deployment_policy import body_replacement_refusal
+def _body_owner() -> tuple[str, str]:
+    from ouroboros.deployment_policy import body_owner, body_replacement_refusal
 
-    return body_replacement_refusal()
+    return body_owner(), body_replacement_refusal()
 
 
 def _body_status() -> str:
-    from ouroboros.deployment_policy import BODY_STATUS
+    from ouroboros.deployment_policy import BODY_STATUS, body_status
 
-    return BODY_STATUS
+    return body_status() or BODY_STATUS  # a policy that closed the record at a boot may be gone at a later one
 
 
 def _arm_locked(data_dir: Any, *, worker_exits: Any, live_children: Any,
@@ -569,6 +579,7 @@ def _arm_locked(data_dir: Any, *, worker_exits: Any, live_children: Any,
     handoff = read(data_dir)
     if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
         return str(handoff.get("phase") or "")
+    owner, refusal = _body_owner()
     stop = owned_stop if isinstance(owned_stop, dict) else {}
     census = worker_exits if isinstance(worker_exits, dict) else None
     blockers = [name for name, blocked in (
@@ -578,7 +589,7 @@ def _arm_locked(data_dir: Any, *, worker_exits: Any, live_children: Any,
         ("owned_work_unconfirmed", stop.get("state") != "completed" or bool(stop.get("unconfirmed"))),
         ("panic_stop", body_switch.installation_panic(data_dir)),
         ("managed_update_active", _managed_update_active(data_dir)),
-        ("managed_by_deployment", bool(_body_refusal())),  # a handoff authorized before this deployment was managed
+        (owner, bool(refusal)),  # a handoff authorized before this body had another owner
     ) if blocked]
     directory = str(helper_dir(data_dir))
     if blockers:
@@ -636,12 +647,14 @@ def _candidate_bytes(handoff: Dict[str, Any], rel_path: str) -> Optional[bytes]:
 
 def candidate_file_state(data_dir: Any, rel_path: str) -> Tuple[str, Optional[bytes]]:
     """``rel_path`` in a bound adoption's candidate, told apart for a reader that must not guess: ``("none", None)``
-    without a bound adoption, ``("untouched", None)`` when the candidate does not change it (the candidate derives
+    without a bound adoption of this body, ``("untouched", None)`` when the candidate does not change it (it derives
     from HEAD, so HEAD's file is the answer), ``("changed", bytes)``, and ``("unknown", None)`` when the candidate
     removed it or reading it failed (a Git timeout included): no answer may be assumed then."""
     from ouroboros.git_observation import local_git_objects
     from ouroboros.installation_stop import confirm_absent
 
+    if packaged_body():
+        return "none", None
     directory = helper_dir(data_dir)
     try:
         handoff = body_switch.read_handoff(str(directory))

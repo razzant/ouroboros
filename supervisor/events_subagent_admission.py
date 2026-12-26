@@ -745,6 +745,6 @@ def _resolve_subagent_constraint(
     # Pinned as the admission-time PATCH BASE (so work the parent later commits
     # is still captured in the child's patch) — NOT a moved-HEAD tripwire: in a
     # shared tree the parent's own commits legitimately move HEAD, and patch
-    # finalization enforces a static HEAD only for self_worktree (Q11).
+    # finalization holds HEAD to its base's line only for self_worktree (Q11).
     constraint["base_sha"] = current_head
     return constraint, resolved, "external_workspace", ""

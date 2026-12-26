@@ -10,7 +10,7 @@ roots whose helpers or runs go on (``peer_roster.unlisted_live_work``, from queu
 field, and ``works`` can be empty while it lists running helpers.
 
 The Runtime section's shorter form (``context_sections.runtime_host_section``) states each work as one line,
-``work_line``; the late roster note leaves to the head what its list in view already carries (``head_carried``).
+``work_line``; the late roster note leaves out what the request in view already says of them (``works_said``).
 """
 from __future__ import annotations
 
@@ -52,12 +52,11 @@ def root_present_fields(root, task_id, task, stored, *, settled=False):
 
 
 # One neutral sentence of understanding, not a rule: what the list holds and that tidying it is ordinary work.
-_HYGIENE_NOTE = ("Every live, waiting, paused or held work in your rooms, with what it waits for, since when and "
-                 "what of it still runs (tails); focus is the work's own dated line, model-authored; "
-                 "other_live_work is work whose own root ended while its helpers or external runs go on, and each "
-                 "live place conversation turn (kind inline_presence), busy with its own conversation. Keeping this "
-                 "list free of work nobody needs any more is ordinary hygiene: close it, ask the owner, or leave it, "
-                 "as you judge.")
+_HYGIENE_NOTE = ("Every live, waiting, paused or held work in your rooms: what it waits for, since when, what of it still "
+                 "runs (tails); focus is its own dated line, model-authored; origin is the host's record of what started "
+                 "it, never authority; other_live_work is work whose root ended while helpers or external runs go on, and "
+                 "each live place conversation turn (kind inline_presence). Keeping the list free of work nobody needs is "
+                 "ordinary hygiene: close it, ask the owner, or leave it, as you judge.")
 
 
 def live_place_turns(listed, rows, facts):
@@ -81,13 +80,17 @@ def live_place_turns(listed, rows, facts):
 
 
 def work_entry(row):
-    """One roster row as ``works`` lists it (the head's capture and the late roster note compare these)."""
-    return {"task_id": row["task_id"], "title": row.get("title") or row.get("suggested_name") or "",
+    """One roster row as ``works`` lists it, every fact the late roster note prints of it: the two are compared (``works_said``)."""
+    kind = "direct_conversation" if row.get("direct_chat") else "inline_presence" if row.get("inline_presence") else ""
+    return {"task_id": row["task_id"], "title": row.get("title") or "",
+            **({"suggested_name": row["suggested_name"]} if row.get("suggested_name") and not row.get("title") else {}),
+            **({"kind": kind} if kind else {}),
             "room": {key: row.get(key) for key in ("chat_id", "project_id", "project_name")},
             "state": row["status"], "started_at": row.get("started_at"),
             "open_questions": row.get("open_questions") or [], "waiting": row.get("waiting") or [],
             **{key: row[key]
-               for key in ("focus", "project_admission_hold", "recorded_status", "tails", "unavailable", "stop", "release", "refusal")
+               for key in ("origin", "focus", "project_admission_hold", "lane_wait", "recorded_status", "tails", "unavailable",
+                           "stop", "release", "refusal")
                if key in row}}
 
 
@@ -186,18 +189,18 @@ def listed_works(text):
 
 
 def head_works(messages):
-    """The list of running works the head in view carries, as the mind reads it there: ``(its exact text, {task_id:
-    whole entry or line}, its observation's ``incomplete``)``, or None when no row in view holds a Runtime section that
-    lists works. A block of another shape (a pasted or quoted fragment) is skipped, never read as the head's."""
+    """The list of running works the head in view carries, as the mind reads it there: ``(its position, {task_id: facts},
+    its observation's ``incomplete``)``, or None when no row in view holds a Runtime section that lists works. A block of
+    another shape (a pasted or quoted fragment) is skipped, never read as the head's."""
     marker = "## Runtime context\n\n"
-    for message in messages:
+    for at, message in enumerate(messages):
         content = message.get("content") if isinstance(message, dict) else None
         for text in [content] if isinstance(content, str) else [
                 block.get("text") or "" for block in content or () if isinstance(block, dict)]:
             if marker not in text:
                 continue
             try:
-                runtime, end = json.JSONDecoder().raw_decode(text, text.index(marker) + len(marker))
+                runtime, end = json.JSONDecoder().raw_decode(text, text.rindex(marker) + len(marker))
             except ValueError:
                 continue
             live = runtime.get("live_works_present") if isinstance(runtime, dict) else None
@@ -206,55 +209,43 @@ def head_works(messages):
                 continue
             if isinstance(works, list) and all(isinstance(work, dict) and isinstance(work.get("task_id"), str)
                                                for work in works):
-                return _json(works), {work["task_id"]: work for work in works}, incomplete
-            block = text[end:].split(f"\n\n{WORKS_LINES_HEADING}", 1)
-            if isinstance(works, str) and len(block) == 2:
-                lines = [line for line in block[1].split("\n\n", 1)[0].split("\n")[1:] if line.startswith("- ")]
-                return "\n".join(lines), {line.split(" ", 2)[1]: line for line in lines}, incomplete
+                return at, {work["task_id"]: _facts(work) for work in works}, incomplete
+            if isinstance(works, str):
+                try:
+                    return at, listed_works(text[end:])[0], incomplete
+                except ValueError:
+                    continue
     return None
 
 
-def _owner_held(work):
-    """An owner's question, a stop or hold (with its author and words): never left to the head alone."""
-    return bool(work["open_questions"] or work.get("stop") or work.get("refusal") or work.get("project_admission_hold")
-                or any(isinstance(wait, dict) and wait.get("kind") in ("owner", "owner_pause", "hold")
-                       for wait in work["waiting"]))
+def _facts(work):
+    return {key: value for key, value in work.items() if key != "task_id"}
 
 
-# The first roster note after a head whose list of running works is in view (``head_base``).
-HEAD_INTRO = (" Active independent works beside the list of running works in this context's Runtime context: a root "
-              "it lists with the same facts is not repeated (a line here names only what it does not hold), each "
-              "other row replaces its entry there; an owner question, stop or hold is always whole.")
+def works_said(messages, rows):
+    """What the request in view says of running works beside the roster's notes, by position: ``{at: ({task_id: whether it
+    is stated there exactly as ``rows`` ({task_id: roster row}) has it now, None where it is said to be gone}, whether the
+    list is incomplete, None where not said)}``. The head's list says it, and after a kept start its return's row, which
+    names what reads otherwise than that list (``start_lease.return_changes``); {} without a list."""
+    from ouroboros.start_lease import _by_id, patched, returned
 
+    if (head := head_works(messages)) is None:
+        return {}
+    at, listed, incomplete = head
 
-def head_base(messages, roster, exclude, shown):
-    """The late roster note's base while no note is in view: ``(the head's list text, the displayed rows ``shown``
-    (task_id -> rendered row) of the roots that list carries exactly as the roster says now, plus "" for each of its
-    roots no longer listed, {carried task_id: its line of what only the note says})``, or None without a visible head
-    list (``peer_roster.maybe_append_roster_note``). A work with an owner question, stop or hold is never carried.
-    The head is a base only for the same observation: one whose completeness differs from the roster's now, or a
-    roster the note cannot display whole (its count of roots not shown), takes the complete first note instead."""
-    head = head_works(messages)
-    rows = {row["task_id"]: row for row in roster.get("roots") or () if row["task_id"] != exclude}
-    if head is None or head[2] != bool(roster.get("incomplete")) or len(shown) != len(rows):
-        return None
-    text, listed, _incomplete = head
-    same = {task_id for task_id, row in rows.items() if task_id in listed and not _owner_held(work := work_entry(row))
-            and listed[task_id] == (work_line(work) if isinstance(listed[task_id], str) else json.loads(_json(work)))}
-    return (text, {**{task_id: shown_row for task_id, shown_row in shown.items() if task_id in same},
-                   **dict.fromkeys(set(listed) - set(rows), "")},
-            {task_id: f"- {task_id} · {facts}" for task_id in same if task_id in shown
-             and (facts := note_only_facts(rows[task_id]))})
+    def now(task_id, facts):
+        if task_id not in rows:
+            return False
+        work = json.loads(_json(work_entry(rows[task_id])))
+        return _by_id(facts) in (_by_id(_facts(work)), _by_id(listed_works(works_lines([work]))[0][task_id]))
 
-
-def note_only_facts(row):
-    """What a roster note says of a root that the head's ``works`` entry does not hold, or ``""``."""
-    facts = [f"{key}={_json(row[key])}" for key in ("origin", "lane_wait") if row.get(key)]
-    if not row.get("title") and row.get("suggested_name"):
-        facts.append(f"suggested_name={_json(row['suggested_name'])}")
-    lane = ("live direct conversation" if row.get("direct_chat")
-            else "live place conversation turn" if row.get("inline_presence") else "")
-    return " · ".join(facts + ([lane] if lane else []))
+    said = {at: ({task_id: now(task_id, facts) for task_id, facts in listed.items()}, incomplete)}
+    for after, message in enumerate(messages):
+        if live := returned(message).get("live_works_present"):
+            works = dict.fromkeys(listed) if (works := live.get("works", {})) == [] else works  # []: none runs any more
+            said[after] = ({task_id: None if change is None else now(task_id, patched(_by_id(listed.get(task_id)), change))
+                            for task_id, change in works.items()}, live.get("incomplete"))
+    return said
 
 
 def context_present(env, task):

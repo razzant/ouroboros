@@ -104,7 +104,7 @@ export const modelSheetOutline = (html) => modelSheetList(html).map((entry) => (
    `store`, `askTier`, `onNewWork`, `isStack`, `isCoarse`, `place`, `saveTier`). Each place the Model sheet is given is
    in `places`. `boxClass` names the docking box as chat.js does: `page active` for Main, `chat-instance-panel` for a
    Project. */
-export function mountPair({ hover = false, reply, win, withBox = false, boxClass = '', projectId = '', chatId, subagents = false, model = null } = {}) {
+export function mountPair({ hover = false, reply, win, withBox = false, boxClass = '', projectId = '', chatId, subagents = false, model = null, waiting } = {}) {
     const doc = stubDocument();
     doc.body = doc.createElement('body');  // where a capsule's floating list is put
     const box = doc.createElement('section');
@@ -166,7 +166,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
     } : {};
     const controls = createComposerOwnerControls({
         ...subagentsWriter, ...modelWriter, openSettings: (tab) => settingsOpened.push(tab),
-        projectId, ...(chatId === undefined ? {} : { chatId }), row, box: withBox ? box : null, doc, win: win || hoverWindow(hover),
+        projectId, ...(chatId === undefined ? {} : { chatId }), row, box: withBox ? box : null, doc, win: win || hoverWindow(hover), waiting,
         byId: (suffix) => (suffix === 'context-mode' ? contextEl : suffix === 'subagents-mode' ? subagentsEl
             : suffix === 'model-mode' ? modelEl : null),
         apiFetch: async (url, init) => {

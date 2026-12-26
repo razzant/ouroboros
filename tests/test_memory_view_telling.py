@@ -8,12 +8,14 @@ bytes of a journal without a telling are pinned whole in ``tests/test_memory_vie
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import memory_view as mv, memory_view_telling as tellings
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.tools.chronicle import _chronicle_write
+from ouroboros.memory_sealing import in_view_over
+from ouroboros.tools.chronicle import _chronicle_write, _memory_read
 from tests import _memory_inventory_shared as shared
 from tests.test_chronicle_telling import ctx_for, mind_page, read_rows, say, tag, tell
 from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _section, _view
@@ -190,7 +192,7 @@ def test_a_continuing_close_takes_its_page_and_rows_out_of_the_view_and_the_top_
 
 
 def test_a_telling_homed_elsewhere_is_named_by_the_rooms_whose_rows_and_records_it_took(tmp_path):
-    """Stage B's second worked example, rendered: one telling over rows and pages of several rooms."""
+    """Stage B's second worked example, rendered: one telling over rows and pages of several rooms, then retold."""
     from tests.test_memory_reading_follows_delivery import read
 
     rooms, _rows = _install(tmp_path)
@@ -200,7 +202,7 @@ def test_a_telling_homed_elsewhere_is_named_by_the_rooms_whose_rows_and_records_
     pages = [mind_page(tmp_path, alpha, a[0], a[1], "Alpha's page."), mind_page(tmp_path, beta, b[0], b[1], "Beta's page.")]
     task = {"id": "focus1", "type": "task", "chat_id": alpha}
     untouched, _story, room_before = story_of(tmp_path, task, room_id=str(alpha))
-    assert untouched.room["sealed_by"] == [] and "stand under the telling" not in room_before
+    assert untouched.room["sealed_by"] == [] and "rows of this room stand under" not in room_before
     ctx = ctx_for(tmp_path, "wide0001")
     for n, page in enumerate(pages):
         read(ctx, call_id=f"p{n}", node_id=page)
@@ -216,9 +218,9 @@ def test_a_telling_homed_elsewhere_is_named_by_the_rooms_whose_rows_and_records_
     # Alpha's own view: the telling another room holds is named for the rows it took and for the page it tells.
     snapshot, _story, room = story_of(tmp_path, task, room_id=str(alpha))
     assert [(item["id"], item["room_id"], item["kind"]) for item in snapshot.room["sealed_by"]] == [(told, "1", "telling")]
-    home = snapshot.room["sealed_by"][0]["label"]  # where it is recorded: its home room's label, not its heading
-    assert home != tellings.ACROSS_LABEL == entry["label"]
-    assert f"- rows of this room stand under the telling {told} of {home}: memory_read(node_id='{told}')" in room
+    assert entry["label"] == tellings.ACROSS_LABEL
+    assert (f"- rows of this room stand under telling {told}; memory_read(members=true, room_id='{alpha}') lists every record "
+            "that took rows here with its first words, memory_read(node_id='<id>') reads one whole") in room.split("\n")
     assert f"told in my story by my telling {told}; memory_read(room_id='{alpha}')" in room
     # The rows it took left the open conversation; as under a page, a project's root keeps its human's sealed
     # words whole in their own section: nothing my human said got shorter.
@@ -230,6 +232,63 @@ def test_a_telling_homed_elsewhere_is_named_by_the_rooms_whose_rows_and_records_
     assert "beta word 3" in opened and "beta word 2" not in opened
     assert [item["id"] for item in beta_view.room["sealed_by"]] == [told]
     assert main.room["sealed_by"] == []  # its own room names no other
+
+
+def test_a_room_names_what_stands_over_its_rows_now_and_never_what_that_holds(tmp_path):
+    """Records homed in other rooms took rows of Main. One line of its page names what stands over those rows now, each
+    once: a telling retold by a wider one, or told by an account, gives way to that holder even where the holder took no
+    row of Main itself, and is named again once the holder is withdrawn. The line's reader still opens what is held."""
+    rooms, _rows = _install(tmp_path)
+    alpha, beta = str(rooms["alpha"]), str(rooms["beta"])
+    store = ChronicleStore(tmp_path)
+
+    def telling(room, text, *rows, over=()):
+        done = store.publish_telling(room_id=room, text=text, author=shared.MIND, rooms={"1": list(rows)} if rows else {},
+                                     tellings=list(over), scope={"conversations": ["main"]})
+        assert done.ok, done
+        return done.record["id"]
+
+    def named():
+        snapshot, _text, room = story_of(tmp_path)
+        lines = [line for line in room.split("\n") if line.startswith("- rows of this room stand under ")]
+        assert snapshot.room["facts"]["tellings"] == 3 and len(lines) == 1  # the count of tellings over its rows stays
+        return lines[0].removeprefix("- rows of this room stand under ").partition("; memory_read(")[0], [
+            item["id"] for item in snapshot.room["sealed_by"]]
+
+    inner = [telling(alpha, f"Alpha tells {n}.", f"row-{n}") for n in range(3)]
+    apart = f"tellings {', '.join(inner)}", inner
+    assert named() == apart
+    wider = telling(beta, "Beta retells the three.", over=inner)
+    assert named() == (f"telling {wider}", [wider])
+    listed = _memory_read(ctx_for(tmp_path, "close001"), members=True, room_id="1")
+    assert all(ident in listed for ident in (*inner, wider))
+    account = store.publish_account(room_id=alpha, text="An account.", sources=[wider], author=shared.MIND).record["id"]
+    assert store.select_account(account, replaces=[wider], author=shared.MIND, reason="told").ok
+    assert named() == (f"account {account}", [account])
+    assert store.select_account(account, replaces=[wider], shown=False, author=shared.MIND, reason="not now").ok
+    assert named() == (f"telling {wider}", [wider])
+    assert store.decide(wider, False, shared.MIND, "told wrongly").ok
+    assert named() == apart
+    own = telling("1", "Main retells two of them.", over=inner[:2])  # its own telling, over rows others took: named too
+    assert named() == (f"tellings {own}, {inner[2]}", [own, inner[2]])
+    # An account whose journal line cannot be read is in no view, though its selection still names what it told: the
+    # record under it stands, and is named. Without this one torn line emptied the memory of every such start.
+    account = store.publish_account(room_id=alpha, text="Lost.", sources=[own], author=shared.MIND).record["id"]
+    assert store.select_account(account, replaces=[own], author=shared.MIND, reason="told").ok
+    assert named() == (f"account {account}; telling {inner[2]}", [account, inner[2]])
+    lines = store.log_path.read_bytes().splitlines(keepends=True)
+    torn = next(n for n, line in enumerate(lines) if json.loads(line)["records"][0]["id"] == account)
+    store.log_path.write_bytes(b"".join([*lines[:torn], b"{torn\n", *lines[torn + 1:]]))
+    store.index_path.unlink()
+    assert named() == (f"tellings {own}, {inner[2]}", [own, inner[2]])
+    # No writer makes two records hold each other, yet every start climbs this chain, so it ends there too.
+    # A part still proposed folds in the index alone. A view saved before the kind was kept names pages.
+    chain, state = {"low": "a", "a": "b", "b": "a"}, {"b": "final"}
+    loop = SimpleNamespace(holder_of=chain.get, get=str, interpret=lambda ids, sources: [{"status": state.get(ids[0])}])
+    assert in_view_over(loop, "low") == "b"
+    state["b"] = "candidate"
+    assert in_view_over(loop, "low") == "a"
+    assert tellings.sealed_line([{"id": "p1"}, {"id": "p2"}], "1").startswith("- rows of this room stand under pages p1, p2; ")
 
 
 def test_a_retelling_of_two_accounts_stands_in_their_place_and_they_keep_what_they_tell(tmp_path):
@@ -247,17 +306,17 @@ def test_a_retelling_of_two_accounts_stands_in_their_place_and_they_keep_what_th
         assert store.select_account(account, replaces=[page], author=shared.MIND, reason="told").ok
         accounts.append(account)
     before, story_before, _room = story_of(tmp_path)
-    assert tops(before) == accounts and "My accounts across rooms: 2 written, 2 in the common view." in story_before
+    assert tops(before) == accounts and "My accounts: 2 written, 2 in the common view." in story_before
     assert [item["accounts"] for item in before.room["told"]] == [accounts]
     ctx = ctx_for(tmp_path, "retell01")
     for n, account in enumerate(accounts):
         read(ctx, call_id=f"a{n}", node_id=account)
     told = tell(ctx, text="Both stretches as one.", over=accounts)["node_id"]
     snapshot, text, room = story_of(tmp_path)
-    assert tops(snapshot) == [told] and "### My account across rooms" not in text
+    assert tops(snapshot) == [told] and "### My account" not in text
     assert [entry_of(snapshot, ident)["told_by"] for ident in (*accounts, *pages)] == [told, told, *accounts]
     assert "- stands in place of 2 records; each with its reader" in block(text, told)
-    assert "My accounts across rooms: 2 written, 0 in the common view (the rest one memory_read away)." in text
+    assert "My accounts: 2 written, 0 in the common view (the rest one memory_read away)." in text
     assert snapshot.room["told"][0]["tellings"] == [told] and snapshot.room["told"][0]["accounts"] == []
     # Four records of this room now stand under it: the two accounts and, through them, the pages they tell.
     assert "- 4 records, " in room and f"told in my story by my telling {told};" in room
@@ -717,7 +776,7 @@ def test_a_selected_account_goes_to_its_first_sentence_with_what_stands_beside_i
     taken = {pair for pair in table.listed}
     for level in (mv.FloorLevel((("F5l", (account,)),)), table.level(memory_forms.normalized(taken))):  # alone, and at the very end
         lead = mv.render_story(snapshot, level)
-        drawn = lead.split("### My account across rooms\n")[1].split("\n### ")[0].split("\nPages sealed by me")[0]
+        drawn = lead.split("### My account\n")[1].split("\n### ")[0].split("\nPages sealed by me")[0]
         assert f"account; memory_read(node_id='{account}'); selection " in drawn and WIDE_REST.strip() not in lead
         for beside in ("  What both rooms taught me.", "Said better since.", "Alpha, changed later.", "): count the crates",
                        "- 1 story records told through this account"):
@@ -738,6 +797,106 @@ def test_an_account_written_with_the_lead_instruction_steps_down_where_a_marked_
     assert entry_of(snapshot, account)["lead_rule"] == 1
     assert mf._elements(snapshot).stages["F5l", account] == "story_ordinary"
     assert "(record opening, no lead)" not in mv.render_story(snapshot, mv.FloorLevel((("F5l", (account,)),)))
+
+
+def test_an_account_i_selected_never_takes_room_from_my_humans_words():
+    """My human's words yield last (15.11.2026): at no size of the window does a message of theirs, or a quote of theirs on
+    a record, stand shorter than it would if no account of mine ever came back whole. Where all of theirs stands whole and
+    there is room, each account stands whole with the corrections of what it cites."""
+    from ouroboros import memory_floor as mf
+    from tests import _memory_view_synthetic as syn
+
+    def record(n, kind, lead, **more):
+        return {"kind": kind, "id": f"{kind}-{n}", "room_id": "1", "label": "Mine", "scope": "conversation", "period": f"day {n}",
+                "text": f"{kind} {n} in one sentence. " + syn.prose(9_000), "status": "", "stamp": "", "fixes": [], "quotes": [],
+                "selection": f"choice-{n}", "sources": [], "holds": {}, "floor_order": [n, n], **({"lead_rule": 1} if lead else {}), **more}
+
+    fix = {"id": "page-x", "kind": "page", "room_id": "1", "room_label": "Main", "revision": "page-x", "revision_known": True,
+           "status": "final", "status_now": "final", "later_fixes": ["Eleven crates, not twelve."]}
+    said = {"speaker": "human", "address": "row:1@q", "text": "Keep this decision of mine word for word."}
+    accounts = [record(1, "account", True, sources=[fix]), record(2, "account", False), record(3, "account", True)]
+    # Of their three messages elsewhere the middle one is long: while it does not fit, the oldest stays an address with it.
+    snapshot = syn.snapshot(story=[*accounts, record(9, "telling", True, quotes=[said])],
+                            room_facts=syn.room(lane1=[syn.spoken(1, "human", 4_000)]),
+                            conversations=[syn.conversation(5 + n, words=1, word_chars=chars, owner=True)
+                                           for n, chars in enumerate((900, 30_000, 900))])
+    names, room = [entry["id"] for entry in accounts], snapshot.room["lane1"][0]["address"]
+    theirs = {word["id"] for group in snapshot.conversations for word in group["rooms"][0]["words"]} | {"quote:telling-9:0", room}
+    never = mv.FloorLevel((("F5l", tuple(names)),))  # a walk in which no account comes back
+    seen, whole = set(), mf.tokens_of(mv.story_chars(snapshot)) + mf.tokens_of(mv.room_chars(snapshot))
+    for bound in (*range(whole, 2_000, -200), *range(2_000, 0, -50)):
+        frame = {"margin": bound, "physical": bound, "budget": None}
+        level, bare, last = (mf.fit_memory_view(snapshot, frame, **more) for more in ({}, {"kept": never}, {"final": 0}))
+        gone, without, counted = ({ident for _step, ids in each.addressed for ident in ids} for each in (level, bare, last))
+        assert theirs & gone == theirs & without
+        assert "owner" not in counted or set(names) <= counted  # their words by a count, the last form of all
+        short = sum(ident in gone for ident in names)
+        seen |= {(bool(theirs & gone), short), "owner" in counted}
+        if not theirs & gone and not short:
+            story = mv.render_story(snapshot, level)
+            assert all(mv._indented(entry["text"]) in story for entry in accounts) and "Eleven crates, not twelve." in story
+    assert {(False, 0), (False, 3), (True, 3), True} <= seen, seen
+
+
+@pytest.mark.parametrize("lead", [True, False], ids=["with a lead", "without"])
+@pytest.mark.parametrize("role", ["integrator", "presence"])
+def test_an_account_i_selected_goes_to_its_first_sentence_before_the_talk_of_the_room_gets_shorter(role, lead):
+    """An old story is no reason to shorten a living talk. My last reply is what a person answers now, and what other people
+    say in the room is the talk itself, in an outside chat all of it. An account I selected, with a lead or without one,
+    goes to its first sentence before any of these is shortened and before another conversation stands by its number alone
+    (untold words there come down to openings earlier), and at no size of the window does one of them stand shorter than it
+    would if the account never came back whole."""
+    from ouroboros import memory_floor as mf
+    from tests import _memory_view_synthetic as syn
+
+    account = {"kind": "account", "id": "account-1", "room_id": "1", "label": "My account", "scope": "conversation", "period": "half a year",
+               "text": "Half a year in one sentence. " + syn.prose(9_000), "status": "", "stamp": "", "fixes": [], "quotes": [],
+               "selection": "choice-1", "sources": [], "holds": {}, "floor_order": [1, 1], **({"lead_rule": 1} if lead else {})}
+    older, ann, bea, last = (dict(syn.spoken(n, kind, 3_000, room="7"), **more) for n, (kind, more) in enumerate((
+        ("ouroboros", {}), ("human", {"owner_side": False}), ("human", {"owner_side": False}), ("ouroboros", {"protected_reply": True}))))
+    snapshot = syn.snapshot(role=role, story=[account], room_facts=syn.room("7", label="Garden", lane1=[older, ann, bea, last]),
+                            conversations=[syn.conversation(n, words=2, word_chars=1_500) for n in (5, 6)])
+    stages = mf._elements(snapshot).stages
+    outlasting = {pair for pair, stage in stages.items() if stage in ("room_emergency", "protected_replies", "remote_count", "physical_rows")}
+    assert {("F7p", ann["address"]), ("F7p", bea["address"]), ("F2", last["address"])} <= outlasting
+    assert sum(step == "F6a" for step, _ident in outlasting) == 2
+    never, seen = mv.FloorLevel((("F5l", (account["id"],)),)), set()
+    for bound in range(mf.tokens_of(mv.story_chars(snapshot)) + mf.tokens_of(mv.room_chars(snapshot)), 0, -50):
+        frame = {"margin": bound, "physical": bound, "budget": None}
+        level, bare = (mf.fit_memory_view(snapshot, frame, **more) for more in ({}, {"kept": never}))
+        gone, without = ({(step, ident) for step, ids in each.addressed for ident in ids} & outlasting for each in (level, bare))
+        short = ("F5l", account["id"]) in {(step, ident) for step, ids in level.addressed for ident in ids}
+        assert gone == without and (short or not gone)
+        seen.add((short, bool(gone)))
+        if short and not gone:
+            room, story = mv.render_room(snapshot, level), mv.render_story(snapshot, level)
+            assert all(row["line"] in room for row in (ann, bea, last))
+            assert "Half a year in one sentence." in story and syn.prose(9_000) not in story
+    assert seen == {(False, False), (True, False), (True, True)}, seen
+
+
+@pytest.mark.parametrize("role", ["integrator", "presence"])
+def test_a_room_where_i_mostly_listen_still_closes_its_rows_into_one_line(role):
+    """Nothing of mine stands there beside my last reply, so the room's one range finds its rows only once the words of
+    other people stand by their addresses. It is weighed after them: the view fits every window that holds its shortest
+    form, with the newest of their messages and my last reply whole again where there is room for them."""
+    from ouroboros import memory_floor as mf
+    from tests import _memory_view_synthetic as syn
+
+    lane = [*(dict(syn.spoken(n, "human", 600, room="7"), owner_side=False) for n in range(40)),
+            dict(syn.spoken(40, "ouroboros", 600, room="7"), protected_reply=True)]
+    snapshot = syn.snapshot(role=role, room_facts=syn.room("7", label="Garden", lane1=lane))
+    size = lambda level: mf.tokens_of(mv.story_chars(snapshot, level)) + mf.tokens_of(mv.room_chars(snapshot, level))
+    least = size(mf._elements(snapshot).level([pair for pair in mf._elements(snapshot).listed]))
+    ranged = set()
+    for bound in range(size(mv.FULL_VIEW), least, -100):
+        level = mf.fit_memory_view(snapshot, {"margin": bound, "physical": bound, "budget": None})
+        assert size(level) <= bound, bound
+        if dict(level.addressed).get("F7a"):
+            text = mv.render_room(snapshot, level)
+            assert lane[0]["line"] not in text
+            ranged.add((lane[-2]["line"] in text, lane[-1]["line"] in text))
+    assert (True, True) in ranged, ranged
 
 
 def test_the_longest_untouched_steps_first_so_a_matter_i_carry_on_outlasts_one_closed_before_it(tmp_path):
@@ -875,19 +1034,19 @@ def test_a_record_changed_after_a_telling_froze_it_shows_beside_the_telling_and_
     assert f"- source: page {mine} of {label}, revision {mine}; memory_read(node_id='{mine}', revision='{mine}')" in drawn
     assert f"- later correction of its source {mine} (not in this telling):\n  A correction I signed later." in drawn
     assert f"- my later rejection of its source {drafts[0]} (not in this telling):\n  not what happened" in drawn
-    assert f"- its source {drafts[1]}, a draft then, I have since accepted" in drawn
+    count = f"- 1 later acceptance of drafts under it, original telling text unchanged; memory_read(node_id='{told}') names each"
+    assert drawn.count(count) == 1 and drafts[1] not in drawn
     assert block(text, still) == block(before, still)  # a telling nothing changed under is the same bytes
-    # As its lead it keeps what changed beside it, my acceptance as a count with its reader; an address carries none.
+    # As its lead it keeps what changed beside it, my acceptance in the same count; an address carries none.
     lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (told,)),)))
     assert "A correction I signed later." in lead and "  not what happened" in lead and LEFT_OUT.strip() not in lead
-    assert "I have since accepted" not in lead and drafts[1] not in lead
-    assert f"- 1 later acceptance of drafts under it, its text unchanged; memory_read(node_id='{told}') names each" in lead.split("\n")
+    assert count in lead.split("\n") and drafts[1] not in lead
     assert "A correction I signed later." not in mv.render_story(snapshot, mv.FloorLevel((("F5", (told,)),)))
     # The composition map names each printed change by its own reader, and none for the address.
     changes = _rendered_changes("story_record", "whole", entry)
     assert {"kind": "correction", "target": mine, "id": fix.record["id"]}.items() <= changes[0].items()
-    assert [change["kind"] for change in changes] == ["correction", "rejection", "acceptance"]
-    assert _rendered_changes("story_record", "opening", entry) == changes[:2]  # the counted one is not printed
+    assert [change["kind"] for change in changes] == ["correction", "rejection"]  # the counted one is not printed
+    assert _rendered_changes("story_record", "opening", entry) == changes
     assert _rendered_changes("story_record", "address", entry) == [] and _rendered_changes("story_record", "whole", entry_of(snapshot, still)) == []
 
 
@@ -1402,7 +1561,7 @@ def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_reader
     may target, and the name of the story's counted list. Each description is no longer than it was."""
     import json
 
-    from ouroboros import memory_floor as mf, memory_form_facts as forms
+    from ouroboros import memory_floor as mf
     from ouroboros.chronicle_lead import LEAD_RULE
     from ouroboros.chronicle_store import KINDS
     from ouroboros.memory_fold_receipt import unmarked_fact
@@ -1440,11 +1599,9 @@ def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_reader
     assert json.loads(_chronicle_write(ctx, kind="correction", target_id=told, text="A telling, corrected."))["ok"]
     # The counted list is named for what it counts.
     snapshot, _text, _room = story_of(tmp_path)
-    level = mf._elements(snapshot).level({("F5", told), ("F5", page), ("F5a", "story")})
-    assert "story lists, older pages, parts and tellings: " in json.dumps(forms.holding_room(snapshot, level))
-    only_pages = mf._elements(snapshot).level({("F5", page), ("F5a", "story")})
-    held = json.dumps(forms.holding_room(snapshot, only_pages))
-    assert "story lists, older pages and parts: " in held and "older pages, parts and tellings" not in held
+    listed = lambda *ids: mv.render_story(snapshot, mf._elements(snapshot).level({*(("F5", ident) for ident in ids), ("F5a", "story")}))  # noqa: E731
+    assert "2 older pages, parts and tellings by address, " in listed(told, page)
+    assert "1 older pages and parts by address, " in listed(page) and "older pages, parts and tellings" not in listed(page)
 
 
 def test_the_storys_line_of_counts_counts_every_acting_telling_and_none_once_they_are_withdrawn(tmp_path):

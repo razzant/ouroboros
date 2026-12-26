@@ -12,7 +12,7 @@ from typing import Any, Dict
 
 import httpx
 
-from ouroboros.host_notice import notice_line, with_instruction
+from ouroboros.host_notice import notice_line
 from ouroboros.net_transport import env_proxies_configured
 from ouroboros.owner_commands import read_command
 from ouroboros.project_facts import project_display_name
@@ -48,7 +48,7 @@ from .lib import telegram_i18n, telegram_inbound, telegram_mind, telegram_pairin
 from .lib.telegram_origin import origin_label
 from .lib.telegram_health import _collect_health, _build_menu_tasks
 from .lib.telegram_notifier import _make_notifier, _notify_enabled, _completion_text, _relay_text, _routing_notice_text
-from .lib.telegram_outbox import outbox_for
+from .lib.telegram_outbox import _instruction_chat, _kept_for_restart, _notice_text, outbox_for
 from .lib import telegram_group_wiring as group_wiring
 from .lib.telegram_share import make_prepare_share
 from .lib.telegram_typing import TypingCue, host_reply_preparation
@@ -371,20 +371,17 @@ def _panic_is_current(update: Dict[str, Any]) -> bool:
         return False
 
 
-# The pause before an update the host did not accept is asked again, and the wait the phone hears of; any other failure
-# is never retried.
+# The pause before an update the host did not take is asked again, and the wait the phone hears of; a failure the host
+# answered with is never retried.
 _NOT_ACCEPTED_RETRY_SEC, _NOT_ACCEPTED_TOLD_SEC = 2.0, 15.0
 
 
-async def _accepted_after_unknown(api, payload: Dict[str, Any]) -> bool:
-    """After an unknown answer, the host's receipt for this exact message id, read once and never sent again:
-    True only when this skill's accepted row is there and its work was not lost (``GET /chat/operations``)."""
+async def _receipt(api, payload: Dict[str, Any]) -> str:
+    """The host's word on this exact message id, read once (``GET /chat/operations``): the state of its work, ``lost``
+    where the process that took it ended first, "" where the host has no such message of this skill."""
     ref = f"{int(payload.get('chat_id') or 0)}:{payload.get('client_message_id') or ''}"
-    try:
-        status, body = await _host_post(api, f"/chat/operations/{ref}", None, method="GET")
-    except Exception:
-        return False
-    return status == 200 and body.get("ok") is True and body.get("status") != "lost"
+    status, body = await _host_post(api, f"/chat/operations/{ref}", None, method="GET")
+    return str(body.get("status") or "") if status == 200 and body.get("ok") is True else ""
 
 
 async def _inject(api, payload: Dict[str, Any]) -> None:
@@ -392,18 +389,20 @@ async def _inject(api, payload: Dict[str, Any]) -> None:
     pinned_chat = str(settings.get("TELEGRAM_CHAT_ID") or "").strip()
     if not pinned_chat:
         raise InjectNotAccepted("The owner chat was unbound meanwhile")  # its next delivery meets the binding as it is
-    # An unknown outcome of an owner message (never Panic's door, never a press) is read back by its receipt.
-    reconcile = bool(payload.get("client_message_id")) and payload.get("text") != "/panic"
+    # The host knows an owner message by its id and takes it once, however often it comes: where no answer comes, the same
+    # one goes again until there is one. Never Panic, whose door is its own, and never a press, which has no id.
+    named, asked = bool(payload.get("client_message_id")) and payload.get("text") != "/panic", time.monotonic()
     try:
         status, body = taken(await _host_post(api, "/chat/inject", payload))
-    except InjectNotAccepted:
-        raise
-    except Exception:
-        if not (reconcile and await _accepted_after_unknown(api, payload)):
+        if named and (status >= 500 or body.get("rejoined")) and (state := await _receipt(api, payload)):
+            # In the host's history: one ordinary answer follows, no failure notice, unless a restart lost the work.
+            status = 500 if state == "lost" else 202
+    except httpx.TransportError as exc:
+        if not named:
             raise
-        status, body = 202, {}
-    if status >= 500 and reconcile and await _accepted_after_unknown(api, payload):
-        status = 202  # its words are in the host's history: one ordinary answer follows, no failure notice
+        silent = InjectNotAccepted("The host gave no answer")
+        silent.unanswered = time.monotonic() - asked
+        raise silent from exc
     if status >= 400:
         raise HostAnswered(status, body.get("code"))
     # A new user turn starts here — break the silent-mode chain so the next
@@ -867,8 +866,9 @@ async def _handle_owner_message(
             asked.result()
             return True
         except Exception as exc:
-            # A closed or silent service asked nobody. Its own answer stands: a refusal, or a stop that runs unsaved.
-            stops = (None if exc.code == "panic_unconfirmed" else False) if isinstance(exc, HostAnswered) else await panic_here(user_id, chat_id)
+            # A closed, silent or broken (500) service asked nobody. Its own answer stands: a refusal, or a stop that runs unsaved.
+            answered = isinstance(exc, HostAnswered) and exc.status != 500
+            stops = (None if exc.code == "panic_unconfirmed" else False) if answered else await panic_here(user_id, chat_id)
             if stops:
                 return True
             if stops is False and isinstance(exc, InjectNotAccepted):
@@ -1038,11 +1038,11 @@ def _make_outbound(api, cue: TypingCue | None = None):
                 return
 
             # Card-internal host rows: the web shows them inside a task card, and
-            # this transport has none. A child's row stays out while its root is
-            # unfinished (the lifecycle bubble above keeps its ending's word, the
+            # this transport has none. A child's row stays out until its root is known to
+            # have finished (the lifecycle bubble above keeps its ending's word, the
             # root accounts for its children). A root's own placed row is an
             # ordinary progress note here and follows the progress toggle below.
-            if _child_row_held_for_root(api, event):
+            if await _child_row_held_for_root(api, event):
                 return
 
             # A child's own final report speaks to its parent: the web keeps it inside the child's
@@ -1050,10 +1050,10 @@ def _make_outbound(api, cue: TypingCue | None = None):
             if _child_final_report(event):
                 return
 
-            # Progress telemetry and a root's own card rows → dropped by default (a child's row waits above,
-            # then goes as before); the typing indicator already signals "working". Opt in via the toggle.
-            # A row the host types as a terminal receipt (Wrap up's saved work) is no progress: it goes; so do the two
-            # lines of a reply that waits for its model.
+            # Progress telemetry and a root's own card rows → dropped by default (a child's row that passed
+            # above goes as before); the typing indicator already signals "working". Opt in via the toggle.
+            # A row the host types as a terminal receipt (Wrap up's saved work) is no progress: it goes; so do the
+            # lines about a reply that waits for its model.
             if (event.get("is_progress") or (event.get("card_row") and event.get("delegation_role") != "subagent"
                                              and event.get("terminal_receipt") != "retained_work")) and not (
                                                  _reply_wait_here(event) or _mirror_progress_enabled(local_settings)):
@@ -1074,10 +1074,11 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             # The host's one line (a notice's phrase and step, the technical pause), each part translated first: the
             # frame's own line when the host assembled one, so the phone says what the window and Copy say. The phone
-            # has no Details: a notice's typed one-line instruction (a Git command) comes under that line.
+            # has no Details: a notice's typed one-line instruction (a Git command) comes under that line, a rolled-back
+            # update's only in the private chat these settings mirror everything to (``telegram_outbox._notice_text``).
             line = event["notice"].get("line") if isinstance(event.get("notice"), dict) else None
             text = line if isinstance(line, str) and line else notice_line(event, lang, drive_root=telegram_i18n.drive_root())
-            text = with_instruction(event, text)
+            text = _notice_text(event, text, chat_id == _instruction_chat(_target_chat, local_settings))
             # A relay quotes the owner's own words above Ouroboros's note; they are sent verbatim, as plain text.
             relayed = event.get("system_type") == "relay_entry" and isinstance(event.get("relay"), dict)
             if relayed:
@@ -1095,14 +1096,16 @@ def _make_outbound(api, cue: TypingCue | None = None):
                 return
             client = _telegram_client(api, event, chat_id)
             # Honor the host's markdown hint: plain text (markdown=False) is sent verbatim so literal *, _, `, []
-            # aren't mis-parsed as Telegram formatting; an absent/True hint renders markdown→HTML as before.
-            parse_mode = "" if completion_summary or relayed or event.get("markdown") is False else "HTML"
+            # aren't mis-parsed as Telegram formatting; an absent/True hint renders markdown→HTML as before. So is a line
+            # about a reply that waits for its model: it names an account as it is.
+            parse_mode = "" if completion_summary or relayed or _reply_wait_here(event) or event.get("markdown") is False else "HTML"
             native = (rich_message_parts(text, getattr(client, "text_limit", 4096))
                       if parse_mode and _native_tables(event, chat_id, text) else [])  # none without a table
 
             # Silent mode mutes each authored message and the final answer, each its own message, and technical
             # progress, the host's typed notes included; only a one-message progress note is tracked, for the next
-            # note of its episode to replace. Any other host row, a typed problem among them, keeps its sound and run.
+            # note of its episode to replace. Any other host row, a typed problem among them, keeps its sound and run;
+            # a reply that waits for the owner ends the run, so that its recovery comes below it.
             host_row = event.get("role") == "system" and not _quiet_progress(event)
             quiet = _is_silent_mode_enabled(local_settings) and not host_row
             progress = quiet and event.get("is_progress") is True
@@ -1138,7 +1141,7 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             if single and msg_id:
                 _set_silent_msg(api, client.bot_id, chat_id, msg_id, episode=episode, positions=positions)
-            elif not host_row and not (single and shown):  # an unconfirmed replacement does not reset proven history
+            elif (not host_row or _reply_wait_here(event)) and not (single and shown):  # an unconfirmed replacement does not reset proven history
                 _clear_silent_msg(api, chat_id)
         except Exception as exc:
             _report_failure(api, "outbound", exc)
@@ -1452,7 +1455,8 @@ def register(api):
 
     def routed(event):  # each content handler's first filter: no target chat, nothing to save
         return bool(_target_chat(_load_settings(api), _bridged(event)))
-    api.subscribe_event("chat.outbound", outbox.subscriber("outbound", _make_outbound(api, cue), decide=True, routed=routed))
+    api.subscribe_event("chat.outbound", outbox.subscriber("outbound", _make_outbound(api, cue), decide=True, routed=routed,
+                                                           kept=partial(_kept_for_restart, api, _target_chat)))
     api.subscribe_event("chat.typing", _make_typing(cue))
     api.subscribe_event("chat.photo", outbox.subscriber("photo", _make_photo(api), routed=routed))
     api.subscribe_event("chat.video", outbox.subscriber("video", _make_video(api), routed=routed))

@@ -40,7 +40,7 @@ from ouroboros.model_wait import TaskModelWait, control_probe_requires_current, 
 from ouroboros.review_seat_outcome import UNREAD_OUTCOME, row_gap_actor as _row_actor, unread_outcome_actor  # noqa: F401
 from ouroboros.review_seat_outcome import raise_review_read_contention, read_gap, read_review_producer_receipt
 from ouroboros.review_session_usage import START_UNBOUND  # noqa: F401 — custody readers also import the marker here
-from ouroboros.review_session_usage import observe_retained_review_usage, recorded_source_delivery, recovered_producer_usage
+from ouroboros.review_session_usage import observe_retained_review_usage, recorded_source_delivery, recovered_producer_usage, replayed_producer_usage
 from ouroboros.utils import utc_now_iso
 from ouroboros.store import StoreBusy
 
@@ -1189,7 +1189,7 @@ def stopped_review_start(root: Any, *, task_id: str, root_task_id: str, surface:
         token = next(iter(tokens)) if len(tokens) == 1 else ""
         found = inv.invocation_record(root, token) if token else inv.operation_record(root, named, seat_id, run_id=run_id)
         start = {**found, **({"invocation_id": token} if token else {})} if found else {}
-        state, own = str(start.get("state") or ""), str(start.get("run_id") or "")
+        state, own = "pending" if inv.sealed_later(start) else str(start.get("state") or ""), str(start.get("run_id") or "")
         never_sent = bool(decision) and not run_id and (
             state in ("", "failed_definite") or (state, start.get("handoff")) == ("pending", inv.HANDOFF_UNSENT))
         expected = {"task_id": task_id, "surface": surface, "slot_id": seat_id, "operation_id": named, "root_task_id": next(iter(roots), task_id)}
@@ -1227,7 +1227,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
         invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
-    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID, start_is_unsent
+    from ouroboros.delegate_invocation import NOTHING_RAN, QUEUED_WITHOUT_RUN_ID, start_is_unsent
     from ouroboros.review_session_custody import with_transport_status
     from ouroboros.review_session_usage import bound_run_pending, join_pending_source_delivery
     from ouroboros.review_state_custody import lookup_recorded_continuation_start, pending_claim_observation
@@ -1296,7 +1296,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
             "nothing was sent, so its outcome stays unknown and it is never re-sent.")), UNAVAILABLE
     if record.get("state") == "failed_definite":
         actor = _row_actor(slot, operation_id, row, state="not_dispatched",
-                           reason="The daemon definitively refused this reviewer's start.")
+                           reason=NOTHING_RAN)
         # Refusal changes delivery state, not what was prepared on this operation (legacy Plan checkpoints).
         from ouroboros.review_session_usage import prompt_page_delivery
 
@@ -1360,14 +1360,14 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         observed = final_attempt_facts(detail, run_id)
         routes = (invocation.get("request") or {}).get("harnesses") or []
         booked = record_observed_review_money(root, request.task_id, invocation, gateway, detail)
-        usage = session_usage_chain(run_id, requested_route=str(routes[0]) if len(routes) == 1 else "", observed_attempt=observed, summary=summary,
-                                    attempt_execution=detail.get("attemptExecution"), previous=[], ledger_recorded=booked)
+        usage = session_usage_chain(run_id, requested_route=str(routes[0]) if len(routes) == 1 else "", observed_attempt=observed,
+                                    summary=summary, attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"),
+                                    previous=[], ledger_recorded=booked is not None, ledger_root=root, entry=booked)
         observe_collected_review_usage(usage_ctx, request, slot, invocation, usage)  # before any read of its text may defer
         read = retry_producer_earlier(root, producer, invocation, gateway, detail, wait=wait, store=store, timeout_sec=_OBSERVE_TIMEOUT_SEC, halt=halt)
         if (replayed := read is not None) and read[1].get("retry") == "transient":
             return None
-        if replayed:  # the paid producer's own facts of this same run
-            usage = {key: value for key, value in producer["usage"].items() if key not in {"earlier_answer_read_pending", "pending_invocation_id"}}
+        usage = replayed_producer_usage(producer, usage, booked) if replayed else usage  # the paid producer's own facts, its booked money
         text, earlier, ask_answer_framed, pinned = "", {}, False, ""
         if state == "succeeded":
             read = read if replayed else collected_session_answer(

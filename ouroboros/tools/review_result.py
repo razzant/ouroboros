@@ -29,6 +29,7 @@ from ouroboros.tools.review_subject import FrozenSubject
 
 log = logging.getLogger(__name__)
 
+_FREEZE_SEC = 30.0  # the delivery waits for the writable seats' checking copy: a tree not frozen by then is unavailable
 RESULT_LAYER = "result"
 RESULT_KIND = "result"
 RESULT_ROOT_KIND = "task_result"
@@ -442,7 +443,7 @@ def prepare_result_review(ctx: Any, subject: Any, *, goal: str = "", scope: str 
         "task_evidence": {}, "preflight_execution": {}, "layer": RESULT_LAYER,
         "governance_manifest": [], "governance_packet_slots": packet,
         "checking_source": wave_checking_source(subject.spec.root, seats, data_root=review_drive_root(ctx),
-                                                subject=SUBJECT_WORKTREE),
+                                                subject=SUBJECT_WORKTREE, within=_FREEZE_SEC),
         "retrieving_manifests": manifests, "brief_texts": texts, "user_turn": RESULT_USER_TURN,
     }, None, False
 
@@ -725,7 +726,7 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
     lines += _seat_gap_lines(row for row in record.get("rows") or ()
                              if isinstance(row, dict) and (fresh is None or str(row.get("seat_id") or "") in fresh))
     from ouroboros.review_execution_projection import seat_marks_said
-    from ouroboros.review_ledger import ledger_root
+    from ouroboros.review_ledger import NOT_PERFORMED_PHRASES, ledger_root
     from ouroboros.review_seat_outcome import uncounted_answers
 
     lines += [f"{row['said']}\n{row['words']}".rstrip() for row in uncounted_answers(lambda: ledger_root(ctx), record, fresh)]
@@ -745,7 +746,8 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
             review_participation(record), ", and whether it reached a reviewer is unknown")
         lines += [*([refusal] if refusal else []), f"No verdict was formed{sent}; the record names each seat's state."]
     elif aggregate not in {"PASS", "FAIL"}:
-        lines.append(f"No verdict was formed ({verdict.get('reason') or 'unknown'}); the record names each seat's state.")
+        reason = str(verdict.get("reason") or "unknown")
+        lines.append(f"No verdict was formed ({NOT_PERFORMED_PHRASES.get(reason, reason)}); the record names each seat's state.")
     return lines
 
 

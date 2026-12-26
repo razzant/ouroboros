@@ -39,6 +39,7 @@ from ouroboros.secret_masking import redact_known_values
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import LegacyTextResultAdapter, ToolResult, _publish_tool_result, _replace_tool_result
 from ouroboros.utils import truncate_within_limit
+from ouroboros.workspace_admission import package_git_env
 
 log = logging.getLogger(__name__)
 _GENERIC_TRANSPORT = object()
@@ -422,6 +423,7 @@ def _gh_run(args: List[str], ctx: ToolContext, timeout: int = 30, input_data: Op
                     cmd[3:3] = [repo]
                 else:
                     cmd.extend(["--repo", repo])
+        env = package_git_env(cwd, env)  # gh asks Git in this folder which repository is meant
         if submitted is not None:
             submitted[0] = True
         launch = (cmd[0], str(cwd))

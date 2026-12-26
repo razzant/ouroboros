@@ -163,6 +163,16 @@ export async function fetchJson(url, init = {}, options = {}) {
     return data;
 }
 
+/** One request about a switch of the desktop app, within the request lifetime: `enabled` sets it, without one it is read.
+ *  Only a body that names the switch's `state` answers it; any other is `unreadable`, as in `fetchJson`. */
+const desktopSwitch = (url, { signal = null, enabled } = {}) => withinRequestLifetime(async (transport) => {
+    const init = enabled === undefined ? { cache: 'no-store' }
+        : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) };
+    const answer = await fetchJson(url, { ...init, signal: transport }, { requireBody: true });
+    if (typeof answer?.state !== 'string') throw Object.assign(new Error(''), { unreadable: true });
+    return answer;
+}, { signal });
+
 /** What the app's own pages declare on a settings write (CLIENT_CONTRACT "Declared settings origin"): the server
  *  records it and posts no Main row for the owner's own Save. Never a default of the shared fetch helpers. */
 export const APP_SETTINGS_ORIGIN = Object.freeze({ 'X-Ouroboros-Surface': 'app', 'X-Ouroboros-Actor': 'owner' });
@@ -448,15 +458,15 @@ export async function fetchTaskDetail(taskId) {
 }
 
 /**
- * Strict task-detail read for consumers that must tell a genuinely absent
- * record (404 → null) apart from a failed read (rejects). The lenient
- * fetchTaskDetail above keeps its every-failure→null contract for reconcile
- * flows that treat all misses alike.
+ * Strict task-detail read: a genuinely absent record (404) is null and a failed read rejects, where the lenient
+ * fetchTaskDetail above answers every failure with null for the reconcile flows that treat all misses alike.
+ * `quizId` asks for that one question alone, with its room and wait.
  * @param {string} taskId
  * @returns {Promise<Object|null>} — Python contract: `ouroboros/gateway/contracts.py::TaskDetailResponse`.
  */
-export async function fetchTaskDetailStrict(taskId, { signal } = {}) {
-    const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, signal ? { signal } : {});
+export async function fetchTaskDetailStrict(taskId, { signal, quizId } = {}) {
+    const url = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const resp = await apiFetch(quizId ? `${url}?quiz_id=${encodeURIComponent(quizId)}` : url, signal ? { signal } : {});
     if (resp && typeof resp.json === 'function') {
         if (resp.ok !== false) return resp.json();
         if (resp.status === 404) return null;
@@ -675,7 +685,7 @@ export const apiClient = {
     uiContributions: (init = {}) => fetchJson('/api/ui/contributions', { cache: 'no-store', ...init }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nResponse`. */
     // `last`: the tag this window last showed, for a start that cannot read the settings which hold the choice.
-    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }),
+    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }, { requireBody: true }),
     /** @param {string|Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nLanguageRequest`. */
     saveUiLanguage: (payload) => jsonPost('/api/ui/i18n/language', typeof payload === 'string' ? { language: payload } : payload),
     /** @param {Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nMissingRequest`. */
@@ -688,13 +698,13 @@ export const apiClient = {
     exportI18nUrl: (language = '') => `/api/ui/i18n/export${language ? `?language=${encodeURIComponent(language)}` : ''}`,
     regenerateI18n: (payload = {}) => jsonPost('/api/ui/i18n/regenerate', payload),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
-    desktopAutostart: (init = {}) => fetchJson('/api/desktop/autostart', { cache: 'no-store', ...init }),
+    desktopAutostart: (init = {}) => desktopSwitch('/api/desktop/autostart', init),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
-    setDesktopAutostart: (enabled) => jsonPost('/api/desktop/autostart', { enabled: Boolean(enabled) }),
+    setDesktopAutostart: (enabled) => desktopSwitch('/api/desktop/autostart', { enabled: Boolean(enabled) }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
-    desktopBackground: () => fetchJson('/api/desktop/background', { cache: 'no-store' }),
+    desktopBackground: () => desktopSwitch('/api/desktop/background'),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
-    setDesktopBackground: (enabled) => jsonPost('/api/desktop/background', { enabled: Boolean(enabled) }),
+    setDesktopBackground: (enabled) => desktopSwitch('/api/desktop/background', { enabled: Boolean(enabled) }),
     /** Windows hosting readiness on Settings → Host computer; `{supported: false}` off Windows. */
     windowsHostingStatus: (init = {}) => fetchJson('/api/windows-hosting/status', { cache: 'no-store', ...init }),
     /** Changes name `approval`: the preview (`windowsHostingPreview`, passive) the owner approved (desktop app on that PC, or a passkey). */

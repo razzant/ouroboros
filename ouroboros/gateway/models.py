@@ -1482,12 +1482,12 @@ async def api_provider_test(request: Request) -> JSONResponse:
 async def api_local_model_install_runtime(request: Request) -> JSONResponse:
     """Install in the background, optionally starting the model this request named after a verified install."""
     try:
-        from ouroboros.deployment_policy import body_replacement_refusal
+        from ouroboros.deployment_policy import interpreter_refusal
         from ouroboros.gateway.owner_settings import MANAGED_BY_DEPLOYMENT
         from ouroboros.local_model import LaunchUnderway, get_manager, missing_repo_filename
 
         # pip writes into the interpreter this server runs: a managed deployment's administrator provisions it.
-        if refusal := body_replacement_refusal():
+        if refusal := interpreter_refusal():
             return json_error(refusal, 403, code=MANAGED_BY_DEPLOYMENT)
         body = await request_json_or(request, {})  # an empty body installs only
         if body is None:

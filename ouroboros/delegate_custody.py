@@ -1259,10 +1259,10 @@ def close_absent_run(drive_root: Any, gateway: Any, custody: RunCustody, reason:
     # Network retirement is independent of the closed fact, outside the actor lock.
     retire_project(drive_root, gateway, custody)
     if custody.settled:
-        # The compact fault projection is cleared by its OWN writer pair, so a run
-        # closed absent through reconciliation (which never passes _cancel_result)
-        # does not stay a CRITICAL invariant forever.
+        # The fault projection has its OWN writer pair: reconciliation never passes _cancel_result to clear it.
         resolve_containment_fault(drive_root, custody, "closed_absent")
+        from ouroboros.delegate_capture_attempt import refresh_after_absence
+        refresh_after_absence(drive_root, custody)
 
 
 def settle_run(drive_root: Any, gateway: Any, custody: RunCustody, detail: Dict[str, Any]) -> Dict[str, Any]:

@@ -54,7 +54,7 @@ from ouroboros.tool_access_roots import (  # noqa: F401 — re-exported moved su
     _is_subagent_ctx,
     _skill_payload_base,
     active_tool_profile,
-    binding_targets_system_repo, folderless_scratch_dir,
+    binding_targets_system_repo, folderless_scratch_dir, in_installed_package,
     is_external_workspace,
     load_bound_skill,
     predicted_subagent_profile,
@@ -65,7 +65,7 @@ from ouroboros.tool_access_user_files import (  # noqa: F401 — re-exported mov
     UserFilesPathBlockedError,
     _delegated_capture_read_hint,
     _subagent_projects_read_hint, expand_user_home, foreign_path_reason,
-    resolve_user_file_path,
+    opened_files_dir, opened_from_chat, resolve_user_file_path,
     user_files_path_block_reason,
 )
 
@@ -362,12 +362,11 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
     except ValueError as exc:
         room, room_warning = None, str(exc)
         policy = {root: ops for root, ops in policy.items() if root != "active_workspace"}
-    # Read-only VCS does not make a root writable.
-    writable_roots = sorted(root for root, ops in policy.items() if ops & _WRITE_LIKE_OPS)
-    readonly_roots = sorted(
-        root for root, ops in policy.items()
-        if ops and not (ops & _WRITE_LIKE_OPS)
-    )
+    # Read-only VCS does not make a root writable, nor does the matrix make an installed package's files mine:
+    # the write gate refuses them (``serving_body_refusal``). Shell authority is unchanged.
+    installers = {"system_repo"} if in_installed_package(ctx) else set()
+    writable_roots = sorted(root for root, ops in policy.items() if ops & _WRITE_LIKE_OPS and root not in installers)
+    readonly_roots = sorted(root for root, ops in policy.items() if ops and root not in writable_roots)
     shell_roots = _side_effect_free_process_roots(ctx, "shell")
     service_roots = _side_effect_free_process_roots(ctx, "service")
     try:
@@ -434,7 +433,8 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
 def profile_readable_root_paths(ctx: Any, *, operation: Operation = "read") -> list[tuple[str, pathlib.Path]]:
     """Project the ``(label, path)`` pairs this profile may ``operation`` from the
     policy SSOT. ``skill_payload`` needs selectors and is omitted; individual
-    resolution is fail-soft so one unavailable root cannot hide the rest."""
+    resolution is fail-soft so one unavailable root cannot hide the rest. What a
+    person opened from chat is ``user_files`` too where the home holds the data folder."""
     out: list[tuple[str, pathlib.Path]] = []
     try:
         policy = _POLICY.get(_effective_policy_profile(active_tool_profile(ctx)), {})
@@ -445,6 +445,9 @@ def profile_readable_root_paths(ctx: Any, *, operation: Operation = "read") -> l
             continue
         try:
             out.append((root, pathlib.Path(resource_root_path(ctx, root)).resolve(strict=False)))
+            opened = opened_files_dir(ctx) if root == "user_files" else None
+            if opened and path_is_relative_to(opened, out[-1][1]) and opened_from_chat(ctx, opened):
+                out.append((root, opened))
         except Exception:
             continue
     if operation in _READ_OPS:

@@ -124,7 +124,8 @@ class ContinuationStart(NamedTuple):
     snapshot: Optional[AdoptedSnapshot] = None
     note: str = ""                   # the caller's text, for the prompt once the run is bound
     words: str = ""                  # my human's rows of the starter's set, all of them (``continuation_words``)
-    owner_rows: Dict[str, Any] = {}  # what ``words`` printed, for its START_REQUESTED (``start_owner_evidence``)
+    owner_rows: Dict[str, Any] = {}  # what ``words`` printed, for its START_REQUESTED (``start_owner_evidence``), and
+                                     # the ``gaps`` of that read, which are no words: ``bind_continuation_memory`` tells them
     folder: Optional[str] = None    # fixed read scope: thread folder ("" if unknown) or payload target
     heads: Optional[list] = None    # a continuation's: the held heads its instructions hand to its prompt
     thread: Optional[Dict[str, Any]] = None  # a plan turn's: the engine's own record of its thread (``GET /v2/threads/:id``)
@@ -654,6 +655,8 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
             state = "could not be read" if problem else "is empty"
             status = (f"[Host: the current linked or room-claiming note selection {state}. Any earlier automatically "
                       "held note heads remain history only and are not current on this turn.]")
+    if not start.words:  # rows close with the gaps of their read; without rows those are host context too
+        status = "\n\n".join(filter(None, (status, *start.owner_rows.get("gaps", ()))))
     # The state of held notes is host context. Keep the owner's heading and the caller's final direction intact.
     if "workspace" not in start.facts:
         if not ((linked_rows and not linked_notice_only) or start.words or inputs or named_notes or heads
@@ -1050,9 +1053,10 @@ def _indexed_request_binding(record: Dict[str, Any], req: Dict[str, Any]) -> Dic
             "inline_request": inline if isinstance(inline, dict) and inline else None}
 
 
-def _open_pending_request(
+def open_pending_request(
     txn: Any, iid: str, *, check_free: bool = False,
 ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """``(record, request event)`` of a still pending start nobody decided on; ``check_free``: nor bound or refused."""
     from ouroboros import delegate_invocation as inv
 
     open_row = txn.get_row("custody_open", f"invocation:{iid}")
@@ -1080,7 +1084,7 @@ def prepare_pre_admission_rejection_binding(
         return None
     iid, _tid, pred, _head, _store_id, digest, _wire_key, canonical = key
     with store.open_store(drive_root, write=False) as txn:
-        if (pair := _open_pending_request(txn, iid)) is None:
+        if (pair := open_pending_request(txn, iid)) is None:
             return None
     body = request_body(drive_root, pair[1])
     if (not isinstance(body, dict) or body.get("_thread_id") or body.get("_use_thread")
@@ -1104,7 +1108,7 @@ def can_settle_pre_admission_rejection(
     if (verified.get("invocation_id") != iid or verified.get("continuation_of") != pred
             or verified.get("predecessor_canonical_run_id", "") != canonical
             or verified.get("request_digest") != digest or not isinstance(verified.get("binding"), dict)
-            or (pair := _open_pending_request(txn, iid, check_free=True)) is None):
+            or (pair := open_pending_request(txn, iid, check_free=True)) is None):
         return False
     record, req = pair
     binding, req_ref, evt_ref = _indexed_request_binding(record, req), recorded_ref(req), recorded_ref(event)

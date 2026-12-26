@@ -115,6 +115,7 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
         )},
         "CORE_PROTECTION_BLOCKED": ToolCodeSpec("blocked", "protected_blocked"),
         "MANAGED_BY_DEPLOYMENT": ToolCodeSpec("blocked", "protected_blocked"),  # the serving checkout or a required extension (deployment_policy)
+        "PACKAGED_INSTALLATION": ToolCodeSpec("blocked", "protected_blocked"),
         # The two demanded roots are DISTINCT codes and the merged `ROOT_REQUIRED`
         # parent is retired: the recovery walk credits a retry only when the write
         # lands on the root the redirect named, so a merged code makes that branch
@@ -531,6 +532,7 @@ _EXACT_IDENTIFIER_CODES = MappingProxyType(
         "MUTATIVE_SUBAGENTS_DISABLED": "ACCESS_BLOCKED",
         "CORE_PROTECTION_BLOCKED": "CORE_PROTECTION_BLOCKED",
         "MANAGED_BY_DEPLOYMENT": "MANAGED_BY_DEPLOYMENT",
+        "PACKAGED_INSTALLATION": "PACKAGED_INSTALLATION",
         "ROOT_REQUIRED_USER_FILES": "ROOT_REQUIRED_USER_FILES",
         "ROOT_REQUIRED_ACTIVE_WORKSPACE": "ROOT_REQUIRED_ACTIVE_WORKSPACE",
         "USER_FILES_PATH_BLOCKED": "USER_FILES_PATH_BLOCKED",

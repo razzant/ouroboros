@@ -2,12 +2,13 @@
 #
 # Lint:                 Manual / tag                                                   → ruff F, ESLint no-undef, generated Pages output
 # Tier 1 (Quick):       Manual / tag                                                   → Ubuntu PERSIST battery, three duration shards
-# Tier 2 (Full):        Manual / tag                                                   → Full 3-OS matrix, duration shards on every OS
+# Tier 2 (Full):        Manual / tag                                                   → Full 3-OS matrix, duration shards on every OS (macOS of a pushed tag: see After a release)
 # Tier 1.5 (SQLite floor): Manual                                                      → store modules on ubuntu-22.04's system SQLite 3.37.2
 # Tier 2.5 (Integration): Manual / tag                                                 → Real-provider tests, reusable provider-canary.yml
 # Tier 2.6 (Skill smoke): Manual / tag                                                 → LIVE OuroborosHub install smoke + review/grant/enable checks (paid)
 # Tier 3 (Build+Release): Tag v*                                                       → PyInstaller builds start WITH the tests; the release job joins both
-# Opt-in (System E2E):    Manual / tag (no schedule)                                     → KEYLESS tests/system_e2e/ scenario lane (Ubuntu, ≤60 min)
+# After a release:        A run that has published                                     → macos-*: the Claudexor gate's macOS rows and, for a pushed tag, every other macOS check but the build job's own
+# Opt-in (System E2E):    Manual / tag (no schedule)                                     → KEYLESS tests/system_e2e/ scenario lane (Ubuntu, ≤130 min)
 # Manual (Live E2E):      Dispatch input e2e_live=true only (no schedule)                → PAID devtools/e2e_live stand, $30 cap, OUROBOROS_E2E_LIVE_OPENROUTER_KEY (skipped honestly without it)
 # Tests scope:            Branch dispatch with scope=tests                              → shard-plan, lint, full-test-runs (Ubuntu + Windows; macOS with macos=true),
 #                                                                                          journal-persist (Ubuntu), full-test, test-verdict; no provider, smoke, build or ci-durations job
@@ -95,20 +96,26 @@ jobs:
     # The desktop legs of this run, read by the matrix, `journal-persist`, `full-test` and `test-verdict`:
     # a release tag and the release scope run three systems; `scope=tests` runs Ubuntu and
     # Windows (their post-merge red lists are disjoint), macOS only when the `macos` input
-    # asks, and the PERSIST leg on Ubuntu alone (owner 7A, 2026-11-05).
+    # asks, and the PERSIST leg on Ubuntu alone (owner 7A, 2026-11-05). For a pushed tag the macOS
+    # legs are the `mac_*` lists instead: the `macos-*` jobs at the end of this file run them after
+    # publication (owner, 2026-12-24). In every other run those lists are empty.
     outputs:
       legs: ${{ steps.legs.outputs.legs }}
       systems: ${{ steps.legs.outputs.systems }}
       persist: ${{ steps.legs.outputs.persist }}
+      mac_legs: ${{ steps.legs.outputs.mac_legs }}
+      mac_systems: ${{ steps.legs.outputs.mac_systems }}
+      mac_persist: ${{ steps.legs.outputs.mac_persist }}
     steps:
       - name: Name the desktop legs of this run
         id: legs
         env:
           SCOPE: ${{ inputs.scope }}
           MACOS: ${{ inputs.macos }}
+          PUSHED: ${{ github.event_name == 'push' }}
           # Whole-file duration shards per system. macOS stays at four: the free plan runs
-          # five macOS jobs at once, shared with the dmg build, the PERSIST leg and the skill
-          # install leg.
+          # five macOS jobs at once, shared with the PERSIST leg, the skill install leg and,
+          # after a release, the Claudexor gate.
           SYSTEMS: '[{"os": "ubuntu-latest", "name": "Linux", "shards": 4}, {"os": "macos-latest", "name": "macOS", "shards": 4}, {"os": "windows-latest", "name": "Windows", "shards": 8}]'
         shell: python
         run: |
@@ -117,13 +124,17 @@ jobs:
           tests_only = os.environ["SCOPE"] == "tests"
           if tests_only and os.environ["MACOS"] != "true":
               systems = [system for system in systems if system["os"] != "macos-latest"]
-          legs = [{"os": system["os"], "shard": shard, "shards": system["shards"]}
-                  for system in systems for shard in range(1, system["shards"] + 1)]
-          persist = ["ubuntu-latest"] if tests_only else [system["os"] for system in systems]
+          late = ["macos-latest"] if os.environ["PUSHED"] == "true" else []
+          parts = {"": [system for system in systems if system["os"] not in late],
+                   "mac_": [system for system in systems if system["os"] in late]}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"legs={json.dumps(legs)}\n")
-              output.write("systems=" + " ".join(f"{system['name']}:{system['shards']}" for system in systems) + "\n")
-              output.write(f"persist={json.dumps(persist)}\n")
+              for prefix, part in parts.items():
+                  legs = [{"os": system["os"], "shard": shard, "shards": system["shards"]}
+                          for system in part for shard in range(1, system["shards"] + 1)]
+                  persist = [system["os"] for system in part if not tests_only or system["os"] == "ubuntu-latest"]
+                  output.write(f"{prefix}legs={json.dumps(legs)}\n")
+                  output.write(f"{prefix}systems=" + " ".join(f"{system['name']}:{system['shards']}" for system in part) + "\n")
+                  output.write(f"{prefix}persist={json.dumps(persist)}\n")
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/shard-plan
 
@@ -359,6 +370,8 @@ jobs:
   # default suite in whole-file shards packed by the run's frozen plan
   # (`shard-plan`); shard 1 of each OS also collects the two unsharded
   # manifests that `full-test` reconciles every shard of that OS against.
+  # The anchors (`&name`) here and below hand the same environment and steps
+  # to the `macos-*` jobs, which run a release's macOS legs after publication.
   # ──────────────────────────────────────────────────────────────────
   full-test-runs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
@@ -373,7 +386,7 @@ jobs:
         # The systems and shard counts `shard-plan` named for this run.
         include: ${{ fromJSON(needs.shard-plan.outputs.legs) }}
     runs-on: ${{ matrix.os }}
-    env:
+    env: &desktop_test_env
       # Same contract as quick-test: this job provisions the parallel-pass
       # plugins, so the preflight gate's real-spawn regressions must run rather
       # than skip themselves into invisibility.
@@ -384,7 +397,7 @@ jobs:
       # Windows runners report two physical cores for four vCPUs, and the workload waits
       # on storage, not the CPU: four workers, as the Linux runners already get.
       OUROBOROS_PREFLIGHT_TEST_WORKERS: ${{ matrix.os == 'windows-latest' && '4' || '' }}
-    steps:
+    steps: &desktop_test_steps
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -635,7 +648,7 @@ jobs:
   # The matrix above runs the shipped interpreter, whose SQLite puts the stores in WAL, as on a fresh install.
   # An install updated in place keeps its bundled interpreter, and with it an older SQLite and PERSIST. The store
   # modules, the ones a WAL-only battery singled out, and every test that holds a store through
-  # tests/_store_journal_shared.py run again here in PERSIST, on all three systems.
+  # tests/_store_journal_shared.py run again here in PERSIST, on the systems the plan names.
   journal-persist:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: shard-plan
@@ -649,9 +662,9 @@ jobs:
         os: ${{ fromJSON(needs.shard-plan.outputs.persist) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 135
-    env:
+    env: &journal_persist_env
       OUROBOROS_PREFLIGHT_TEST_WORKERS: ${{ matrix.os == 'windows-latest' && '4' || '' }}
-    steps:
+    steps: &journal_persist_steps
       - uses: actions/checkout@v4
       - name: Put Windows test temp on the work disk
         if: ${{ runner.os == 'Windows' }}
@@ -710,17 +723,19 @@ jobs:
   # succeeded AND both passes of every OS reconcile against that OS's independent
   # manifests. A shard whose first session went red counts only through its
   # verdict.json (FLAKY or ACCEPTED, never a hidden red); a missing, foreign or
-  # red verdict is a gap.
+  # red verdict is a gap. The OSes are the plan's: a release waits here for Linux
+  # and Windows, and `macos-full-test` judges its macOS legs by the same steps.
   full-test:
     needs: [shard-plan, full-test-runs, journal-persist]
     if: ${{ !cancelled() && needs.full-test-runs.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    steps:
+    env:
+      MATRIX_RESULT: ${{ needs.full-test-runs.result }}
+      PERSIST_RESULT: ${{ needs.journal-persist.result }}
+      SYSTEMS: ${{ needs.shard-plan.outputs.systems }}
+    steps: &full_test_steps
       - name: Require every full-test matrix leg
-        env:
-          MATRIX_RESULT: ${{ needs.full-test-runs.result }}
-          PERSIST_RESULT: ${{ needs.journal-persist.result }}
         shell: bash
         run: |
           if [[ "$MATRIX_RESULT" != success ]]; then
@@ -753,7 +768,6 @@ jobs:
           PROOF: ${{ runner.temp }}/default-proof
           SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
-          SYSTEMS: ${{ needs.shard-plan.outputs.systems }}
         run: |
           set -uo pipefail
           failed=0
@@ -776,12 +790,14 @@ jobs:
 
   # The next run's shard weights: every default-lane and UI shard's recorded
   # durations, per OS. Written even after a red run (a red test still took its
-  # time); a run without proofs writes nothing and the next run packs by count.
-  # A `scope=tests` dispatch (Ubuntu + Windows, no UI lane) publishes nothing:
-  # `shard-plan` takes the newest table's file weights, and one that never
-  # measured macOS would pack the next release run's by count.
+  # time). `shard-plan` takes the newest table's file weights whole, and one that
+  # never measured macOS would pack the next release run's by count. So a
+  # `scope=tests` dispatch (Ubuntu + Windows, no UI lane) publishes nothing, a
+  # release run waits here for its macOS legs, and a run that lacks a pass of any
+  # planned shard, because nothing was published or a download failed, records its
+  # UI nodes alone.
   ci-durations:
-    needs: [full-test, ui-smoke]
+    needs: [shard-plan, full-test, macos-full-test, ui-smoke]
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) && inputs.scope != 'tests' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -801,6 +817,8 @@ jobs:
           path: ${{ runner.temp }}/durations/ui
       - name: Record the durations
         id: record
+        env:
+          OUROBOROS_CI_PLANNED_SHARDS: ${{ needs.shard-plan.outputs.systems }} ${{ needs.shard-plan.outputs.mac_systems }}
         run: >-
           python3 -I -S tests/ci_evidence.py durations --evidence-root "${{ runner.temp }}/durations"
           --run-id "${{ github.run_id }}" --sha "${{ github.sha }}" --out "${{ runner.temp }}/ci-durations/ci-durations.json"
@@ -817,6 +835,7 @@ jobs:
   # Every reported FLAKY, ACCEPTED, FAILED and never-run test, and named gaps against
   # the run plan. On reruns, older reports alone do not attest to the current attempt.
   # The release notes carry the gaps and FLAKY/ACCEPTED rows. The lanes decide.
+  # A release's macOS passes have a table of their own, `macos-verdict`.
   test-verdict:
     needs: [shard-plan, full-test, ui-smoke, quick-test, system-e2e-mock]
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) }}
@@ -824,12 +843,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      # A re-run also finds the reports of earlier attempts. Where the plan left the macOS legs
+      # to `macos-*`, theirs stay out of this table.
       - name: Download the test evidence of this run
         id: evidence
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: ci-evidence-*-${{ github.run_id }}-*
+          pattern: ci-evidence-${{ needs.shard-plan.outputs.mac_legs != '[]' && '{quick-test,system-e2e-mock,*-ubuntu-latest,*-windows-latest}*' || '*' }}-${{ github.run_id }}-*
           path: ${{ runner.temp }}/verdict/evidence
       - name: Download the UI shard evidence of this run
         id: ui_evidence
@@ -901,10 +922,10 @@ jobs:
   # ──────────────────────────────────────────────────────────────────
   # Tier 2.5: Integration tests against real provider APIs
   # The job body is the reusable `provider-canary.yml`. This workflow calls it
-  # for manual runs and `v*` tags, where `release-preflight` requires its
+  # for manual runs and `v*` tags. The builds start beside it, `release` requires its
   # result. `provider-canary-push.yml` is a standalone manual all-canary
   # entry; it does not start a second paid run when a tag is pushed.
-  # Required failures block release-preflight; optional qualification is a separate
+  # Required failures block `release`; optional qualification is a separate
   # strict job outside that dependency graph, never a forgiven mixed producer exit.
   # Required inconclusive skips fail the official tag floor. Before tagging a branch
   # qualified by dispatch, inspect every required canary, not aggregate workflow status.
@@ -1002,10 +1023,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        lane: [install]
+        # A pushed tag leaves its macOS install leg to `macos-skill-smoke`.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
+        # Rows of their own: `lane` differs from the install axis above.
         include:
-          - {lane: install, os: ubuntu-latest}
-          - {lane: install, os: windows-latest}
-          - {lane: install, os: macos-latest}
           - {lane: review, os: ubuntu-latest, skill: a2a}
           - {lane: review, os: ubuntu-latest, skill: duckduckgo}
           - {lane: review, os: ubuntu-latest, skill: perplexity}
@@ -1013,12 +1035,12 @@ jobs:
     # Above the ordinary author's two paid review cycles, reasoning and tree
     # drain (_REVIEW_TEST_TIMEOUT_SEC); the test's own bound fires before CI.
     timeout-minutes: ${{ matrix.lane == 'review' && 205 || 45 }}
-    env:
+    env: &skill_smoke_env
       # Windows runners default stdout/subprocess decoding to cp1252; live
       # DDG/wttr error text and pip/venv diagnostics can be non-ASCII, and a
       # UnicodeEncodeError in a retry/print path would mask the real failure.
       PYTHONUTF8: "1"
-    steps:
+    steps: &skill_smoke_steps
       - uses: actions/checkout@v4
         with:
           # This job executes downloaded (sha-verified official) plugin code
@@ -2076,8 +2098,8 @@ jobs:
           KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
           # Always remove the .p12 on EXIT, including failure mid-import:
           # `set -e` would otherwise abort before the trailing `rm -f` and
-          # leave the certificate blob on the runner until cleanup. The
-          # later `Cleanup keychain` step only handles the keychain itself.
+          # leave the certificate blob on the runner until the later
+          # `Cleanup keychain` step, which removes what is left of both files.
           trap 'rm -f "$CERTIFICATE_PATH"' EXIT
           echo "${BUILD_CERTIFICATE_BASE64}" | base64 --decode > "$CERTIFICATE_PATH"
           security create-keychain -p "${KEYCHAIN_PASSWORD}" "$KEYCHAIN_PATH"
@@ -2155,12 +2177,22 @@ jobs:
           fi
 
       # —— macOS: cleanup keychain (always, even on build failure) so the
-      #         temporary signing material never persists across runs.
+      #         temporary signing material never persists across runs. The app
+      #         itself runs in this job afterwards, so material that cannot be
+      #         removed fails the step and nothing after it starts.
       - name: Cleanup keychain
         if: always() && matrix.os == 'macos-latest' && env.HAS_APPLE_SIGNING == 'true'
         run: |
+          set -euo pipefail
+          CERTIFICATE_PATH="$RUNNER_TEMP/build_certificate.p12"
           KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          security delete-keychain "$KEYCHAIN_PATH" || true
+          rm -f "$CERTIFICATE_PATH"
+          # An import that stopped early may have created no keychain.
+          if [ -e "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH"
+          fi
+          test ! -e "$CERTIFICATE_PATH"
+          test ! -e "$KEYCHAIN_PATH"
 
       # —— Linux build ——
       - name: Install Linux GTK closure build inputs (Ubuntu 22.04)
@@ -2236,7 +2268,8 @@ jobs:
           SBOM_ROOT="$RUNNER_TEMP/ouroboros-sbom-payload"
           mkdir -p "$MOUNT" "$HOME_DIR"
           hdiutil attach "${{ steps.release_asset.outputs.path }}" -nobrowse -readonly -mountpoint "$MOUNT"
-          trap 'hdiutil detach "$MOUNT" >/dev/null' EXIT
+          # The system may still be reading the image when the checks are over.
+          trap 'hdiutil detach "$MOUNT" >/dev/null || hdiutil detach -force "$MOUNT" >/dev/null' EXIT
           test "$(uname -m)" = "arm64"
           test -f "$MOUNT/Ouroboros.app/Contents/Resources/repo.bundle"
           test -f "$MOUNT/Ouroboros.app/Contents/Resources/repo_bundle_manifest.json"
@@ -2295,6 +2328,32 @@ jobs:
           else
             echo "macos_notarization=not_notarized" >> "$GITHUB_OUTPUT"
           fi
+
+      # The one Mac that a pushed tag's release waits for also answers for the installed app: install,
+      # chat, Stop, skill install, Panic, update, and the Stop that meets a starting review. Its other
+      # macOS checks run after publication (the `macos-*` jobs). This job may attest, so the app and the
+      # tests run here without the signing material (`Cleanup keychain`), the checkout's token
+      # (its last use was the tag fetch above) or the runner's identity-token request.
+      - name: Check the installed macOS app
+        if: matrix.os == 'macos-latest'
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --local --unset-all "http.$GITHUB_SERVER_URL/.extraheader" || true
+          # Exit 1 is Git's "no such key"; a header still set (0) or an unread configuration is a refusal.
+          status=0
+          git config --get-regexp '^http\..*\.extraheader$' >/dev/null || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "::error::Git may still hold the checkout's token (git config exited $status)."
+            exit 1
+          fi
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          python scripts/macos_release_smoke.py \
+            --app "$RUNNER_TEMP/ouroboros-sbom-payload/Ouroboros.app" \
+            --dmg "${{ steps.release_asset.outputs.path }}" \
+            --commit "$GITHUB_SHA" --tag "$GITHUB_REF_NAME" \
+            --output "$RUNNER_TEMP/mac-app-checks.json"
 
       - name: Smoke final Linux archive
         id: smoke_linux
@@ -2494,6 +2553,7 @@ jobs:
               EXTRA_CHECKS+=(--check stapled_app --check stapled_dmg --check gatekeeper_app --check gatekeeper_dmg)
             fi
             EXTRA_CHECKS+=(--macos-notarization "$NOTARIZATION")
+            EXTRA_CHECKS+=(--macos-app-checks "$RUNNER_TEMP/mac-app-checks.json")
           fi
           python scripts/release_proof.py record-smoke \
             --proof-id "${{ matrix.proof_id }}" \
@@ -3180,7 +3240,8 @@ jobs:
   release:
     # Every required lane must succeed; nothing is waived in code (owner decision
     # 1A, 2026-10-21: FLAKY and ACCEPTED tests are already green inside their lanes
-    # and are listed in the notes from `test-verdict`).
+    # and are listed in the notes from `test-verdict`). For macOS a pushed tag needs `build`
+    # alone: its other checks start after this job (owner, 2026-12-24).
     if: >-
       ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
           needs.build.result == 'success' && needs.windows-proof.result == 'success' && needs.release-preflight.result == 'success' &&
@@ -3318,6 +3379,7 @@ jobs:
             --tag "$GITHUB_REF_NAME" \
             --commit "$GITHUB_SHA" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --event "$GITHUB_EVENT_NAME" \
             --android-build-result "$ANDROID_BUILD_RESULT" \
             --android-attestation-result "$ANDROID_ATTESTATION_RESULT" \
             --windows-signer-thumbprint "$WINDOWS_SIGNER_THUMBPRINT" \
@@ -3326,7 +3388,13 @@ jobs:
             --test-verdict release-verdict/test-verdict.json \
             "${ARGS[@]}"
 
+      # An earlier attempt of this same run may have published and still gone red: GitHub's
+      # answer was lost, or the runner died. This attempt then changes nothing. It takes over
+      # the published evidence and checksums, `Verify uploaded draft` compares every public
+      # file with this run's, and the job ends green, so that the `macos-*` jobs can start.
+      # Any other published release is refused.
       - name: Require an unpublished release slot
+        id: slot
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -3343,11 +3411,21 @@ jobs:
               echo "No release exists for $GITHUB_REF_NAME; a draft may be created."
               ;;
             200)
-              if ! jq -e '.draft == true' "$BODY" >/dev/null; then
+              if jq -e '.draft == true' "$BODY" >/dev/null; then
+                echo "The existing release is still a draft and may be repaired."
+              elif gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP" \
+                  --pattern release-evidence.json --pattern SHA256SUMS &&
+                jq -e --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" \
+                  --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                  '.source.tag == $tag and .source.commit == $commit and .workflow.runUrl == $run' \
+                  "$RUNNER_TEMP/release-evidence.json" >/dev/null; then
+                cp "$RUNNER_TEMP/release-evidence.json" "$RUNNER_TEMP/SHA256SUMS" release-artifacts/
+                echo "published=true" >> "$GITHUB_OUTPUT"
+                echo "This run has already published $GITHUB_REF_NAME; nothing will be changed."
+              else
                 echo "Refusing to modify the published release for $GITHUB_REF_NAME." >&2
                 exit 1
               fi
-              echo "The existing release is still a draft and may be repaired."
               ;;
             *)
               echo "GitHub release lookup failed with HTTP $STATUS." >&2
@@ -3378,6 +3456,7 @@ jobs:
           fi
 
       - name: Create draft GitHub Release
+        if: ${{ steps.slot.outputs.published != 'true' }}
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: ${{ fromJSON(steps.release_proof.outputs.files_json) }}
@@ -3425,6 +3504,7 @@ jobs:
           fi
 
       - name: Publish verified GitHub Release
+        if: ${{ steps.slot.outputs.published != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -3435,3 +3515,123 @@ jobs:
           else
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest
           fi
+
+  # ──────────────────────────────────────────────────────────────────
+  # macOS after a release (owner, 2026-12-24). GitHub can hold a macOS job for
+  # hours, so a pushed tag waits for one Mac only: `build`'s, which also runs the
+  # app it ships. Every other macOS check starts here once `release` has
+  # published, on the same commit: each job is its namesake above, by the same
+  # anchored steps, with the macOS rows. When nothing was published (`release`
+  # red, skipped or cancelled) none of them starts. A run started by hand takes
+  # its macOS rows above, at once, and leaves the Claudexor gate's alone for here.
+  # A red job here turns the run red and changes nothing about the published
+  # release. To repeat one, re-run that job alone: "Re-run failed jobs" also takes a
+  # red Android job, with it `release`, which leaves its published release as it is
+  # and ends green, and so every job here again.
+  #
+  # Each `if` keeps a status function: without one GitHub also requires every job
+  # upstream of `release`, and `release` publishes without `android-build`.
+  # ──────────────────────────────────────────────────────────────────
+  macos-full-test-runs:
+    needs: [shard-plan, release]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.release.result == 'success' }}
+    permissions:
+      contents: read
+      issues: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.shard-plan.outputs.mac_legs) }}
+    runs-on: ${{ matrix.os }}
+    env: *desktop_test_env
+    steps: *desktop_test_steps
+
+  macos-journal-persist:
+    needs: [shard-plan, release]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.release.result == 'success' }}
+    permissions:
+      contents: read
+      issues: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.shard-plan.outputs.mac_persist) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 135
+    env: *journal_persist_env
+    steps: *journal_persist_steps
+
+  macos-full-test:
+    needs: [shard-plan, release, macos-full-test-runs, macos-journal-persist]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MATRIX_RESULT: ${{ needs.macos-full-test-runs.result }}
+      PERSIST_RESULT: ${{ needs.macos-journal-persist.result }}
+      SYSTEMS: ${{ needs.shard-plan.outputs.mac_systems }}
+    steps: *full_test_steps
+
+  # `test-verdict`'s table for the macOS passes, by the same reporter. The release
+  # notes were written before them and link to this run. The artifact's name stays
+  # outside `test-verdict-*`, which `release` reads.
+  macos-verdict:
+    needs: [shard-plan, release, macos-full-test]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the macOS test evidence of this run
+        id: evidence
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ci-evidence-*-macos-latest-*${{ github.run_id }}-*
+          path: ${{ runner.temp }}/verdict/evidence
+      # `--scope tests`: the default suite's passes, planned by these two lists alone.
+      - name: Summarize the macOS verdicts
+        env:
+          LEGS: ${{ needs.shard-plan.outputs.mac_legs }}
+          PERSIST: ${{ needs.shard-plan.outputs.mac_persist }}
+          EVIDENCE: ${{ steps.evidence.outcome }}
+        run: >-
+          python3 -I -S tests/ci_evidence.py run-verdict --evidence-root "$RUNNER_TEMP/verdict/evidence"
+          --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/verdict/test-verdict.json"
+          --run-id "$GITHUB_RUN_ID" --sha "$GITHUB_SHA" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          --scope tests --legs "$LEGS" --persist "$PERSIST"
+          --download "test evidence=$EVIDENCE"
+      - name: Upload the macOS verdict table
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-verdict-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verdict/test-verdict.json
+          retention-days: 90
+          if-no-files-found: error
+
+  macos-skill-smoke:
+    needs: release
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.release.result == 'success' }}
+    strategy:
+      matrix:
+        include:
+          - {lane: install, os: macos-latest}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env: *skill_smoke_env
+    steps: *skill_smoke_steps
+
+  # The Claudexor gate runs on a pushed tag by itself, without its macOS rows. They
+  # come from here after every release, one that a fork publishes by hand included:
+  # no other job of this workflow takes them.
+  macos-claudexor-platform-gate:
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    uses: ./.github/workflows/claudexor-platform-gate.yml
+    with:
+      macos_after_release: true
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    permissions:
+      contents: read

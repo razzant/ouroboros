@@ -879,6 +879,7 @@ class AvailableSubagentsSettingsMeta(TypedDict, total=False):
 class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta` of `GET /api/settings`.
     unreadable: bool  # The stored document could not be read; defaults cannot confirm a write.
     custom_secret_keys: list[str]
+    removal_warnings: dict[str, str]  # {setting key: what clearing it leaves behind}, said before the removal; absent when nothing is known
     setup_contract: Dict[str, Any]
     available_subagents: AvailableSubagentsSettingsMeta
     policy_state: SettingsPolicyState
@@ -1185,7 +1186,7 @@ class TaskDetailResponse(CompletionLineFields, ModelRoutingResultFields, total=F
     model_waits: Dict[str, Any]
     review_wait: Optional[Dict[str, Any]]  # opt-in exact live view only: task_id, chat_id, project_id, wait; never stored detail
     task_phase: Literal["finalizing"]  # A root's answer publication, or a child's exact held answer, is still owed; independent of status and Stop.
-    question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id
+    question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id; ``?quiz_id=`` answers task_id, owner_wait and that one question in both maps
     # "pending" means "Cancelling…"; running/scheduled stays truthful. Absent when settled or unrequested.
     cancel_state: str
     # Pending intent's recorded reason (owner text or subtree cause); absent if none (GR2-11).

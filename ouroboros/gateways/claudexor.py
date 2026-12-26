@@ -53,6 +53,7 @@ from ouroboros.gateways.claudexor_observation import (
     pre_admission_continuation_snapshot,
     tag_absent_run_read,
     tag_pre_admission_continuation_rejection,
+    tag_unsent_create,
 )
 from ouroboros.gateways.claudexor_threads import ClaudexorThreadGateway
 from ouroboros.gateways.claudexor_uploads import ClaudexorUploadGateway
@@ -969,6 +970,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                 headers={"Idempotency-Key": wire_key, **metadata.STORE_IDENTITY},
             )
         except ClaudexorUnavailable as error:  # a start refused on a limit asks the subscription census for a read
+            tag_unsent_create(self, error, str(idempotency_key or ""))
             if before_gen is not None:
                 tag_pre_admission_continuation_rejection(
                     self, error, request=sent_body, idempotency_key=wire_key,

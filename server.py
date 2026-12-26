@@ -12,7 +12,7 @@ import uuid
 from functools import partial
 # Before any import resolves a path: the executing checkout is the implicit repository and the data root is
 # settled; an explicit value wins, and APP_ROOT alone never silently leaves historical memory (#1239).
-from ouroboros.launch_roots import enter_direct  # noqa: E402 — standard library only
+from ouroboros.launch_roots import enter_direct, packaged_body  # noqa: E402 — standard library only
 os.environ.update(enter_direct(os.path.dirname(os.path.abspath(__file__))))
 # Protect Python import diagnostics too. Only the forkserver's preload stays thread-free (it forks
 # every pool child); a spawned child, the event-bus manager's included, relays from here.
@@ -39,8 +39,8 @@ from ouroboros.server_auth import (
     validate_network_auth_configuration,
 )
 from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bind_refusal_words,
-                                         bound_service_socket, find_free_port, parse_server_args, raise_gc_threshold,
-                                         reserved_service_ports, shorten_switch_interval, unisolated_test_root, write_port_file)
+                                         bound_service_socket, find_free_port, parse_server_args,
+                                         reserved_service_ports, tune_server_process, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
@@ -506,6 +506,8 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
         branch_dev=branch_dev,
         branch_stable=branch_stable,
     )
+    if packaged_body(REPO_DIR):  # its installer owns the files and packages: no Git, remote, reset or dependency sync
+        return git_ops_module.safe_restart(reason="bootstrap")
     if refusal := git_ops_module.ensure_repo_present():
         return False, refusal  # no dependent remote setup, checkout or boot receipt
     from supervisor import git_ops_updates
@@ -929,7 +931,7 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
     """Finalize a pending update, restart after rollback, then refresh its feed."""
     try:
         from supervisor import git_ops, git_ops_updates as checkout
-        from supervisor.update_merge import active_update_tx, finalize_managed_update_on_boot
+        from supervisor.update_merge import finalize_managed_update_on_boot
 
         colab = checkout.colab_checkout_kind(REPO_DIR)
         stopping = lambda: (body_stop is not None and body_stop.is_set()) or _boot_stopping()  # noqa: E731
@@ -944,10 +946,10 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
         # adoption refuses the update lock before that check and is judged by its own loaded-tree attestation.
         if result.get("reason") not in {"colab_boot_source_mismatch", "foreign_colab_checkout"}:
             body_adoption.settle_on_boot(DATA_DIR, REPO_DIR, supervisor_ready=adoption_ready)
-        server_boot.publish_boot_stash_notice(result, stopping=stopping)
+        restarts = server_boot.publish_boot_stash_notice(result, stopping=stopping)  # its one marker reading decides
         if stopping():
             return False
-        if result.get("rolled_back") is True and active_update_tx():
+        if restarts:
             # Completed restore custody survives re-exec; the restored generation
             # clears it without another checkout or restart.
             from supervisor.workers import close_repo_writer_admission
@@ -975,16 +977,16 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
     verb = read_command(command).name
     if verb not in {"/panic", "/restart"}:
         return None
+    if verb == "/panic":  # nothing is loaded for it: a broken module cannot stand between Panic and the exit
+        # ``accepted``: a Panic door's other folder than the one it was built for (#5015)
+        return lambda accepted=None: _execute_panic_stop(_consciousness, data_dir if accepted is None else accepted)
     from supervisor.message_bus import try_get_bridge
 
-    if (verb == "/restart" and _supervisor_thread and _supervisor_thread.is_alive()
+    if (_supervisor_thread and _supervisor_thread.is_alive()
             and _supervisor_ready.is_set() and try_get_bridge() is not None):
         return None  # Preserve the ready transport's ordinary metadata/acceptance path.
 
-    def execute(accepted=None):  # a Panic door's other folder than the one it was built for (#5015)
-        if verb == "/panic":  # nothing is loaded before it: a broken module cannot stand between Panic and the exit
-            _execute_panic_stop(_consciousness, data_dir if accepted is None else accepted)
-            return True
+    def execute():
         if source != "web":
             from ouroboros.server_control import external_owner_binding
             from supervisor.state import load_state
@@ -1432,8 +1434,7 @@ def main() -> int:
     # Sole server.log writer; tests on the real default data root retain only the stream handler.
     configure_process_logging(drive_logs=None if _pytest_default_real_data_dir else DATA_DIR / "logs")
     raise_open_file_limit()  # the body follows each live run on its own transport: hundreds of runs are hundreds of files
-    shorten_switch_interval()  # a computing thread is asked to hand over after 1 ms, not 5, when another waits
-    raise_gc_threshold()  # a large JSON decode no longer starts a collection every 700 new objects
+    tune_server_process()  # threads hand over sooner and collect less often; on a Mac they go before ordinary processes
     try:
         if not _pytest_default_real_data_dir:
             server_boot.prepare_process_scope(DATA_DIR)

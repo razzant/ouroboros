@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import pathlib
-import subprocess
 from typing import Any, Dict, Optional
 
+from ouroboros import work_domain
 from ouroboros.outcomes import normalize_outcome_axes
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -26,7 +26,7 @@ def _sha_file(path: pathlib.Path) -> str:
 
 def _git_value(repo_dir: pathlib.Path, args: list[str]) -> str:
     try:
-        proc = subprocess.run(["git", *args], cwd=str(repo_dir), capture_output=True, text=True, timeout=5)
+        proc = work_domain.run(["git", *args], cwd=str(repo_dir), capture_output=True, text=True, timeout=5)
         return proc.stdout.strip() if proc.returncode == 0 else ""
     except Exception:
         return ""

@@ -92,9 +92,10 @@ def question_display_rooms(drive_root: Any, task_id: str, quizzes: Any, *, rooms
 
 
 def addressed_question_rooms(drive_root: Any, task_id: str, quizzes: Any) -> dict:
-    """The task detail's ``question_rooms``: each known room also names its card's ``row_address``, the row a Reply
-    quotes (CLIENT_CONTRACT §5). This read, made by opening a copy or by the row menu's first gesture on one, is the
-    one that also seeks a current card published before cards were named (``published_question_addresses``)."""
+    """The ``question_rooms`` of a task's detail and of its one-question read (``task_decision.question_response``): each
+    known room also names its card's ``row_address``, the row a Reply quotes (CLIENT_CONTRACT §5). Opening a copy or the
+    row menu's first gesture on one asks here, the one read that also seeks a current card published before cards were
+    named (``published_question_addresses``)."""
     from ouroboros.chat_references import published_question_addresses
     from ouroboros.owner_quiz import proven_publication, quiz_needs_retention
 
@@ -108,13 +109,17 @@ def addressed_question_rooms(drive_root: Any, task_id: str, quizzes: Any) -> dic
 
 
 def _native_question(task_id: str, quiz_id: str, block: dict, owner_wait: Any) -> dict:
-    """Main's own question is already its native card in Main: its identity, lifecycle and the wait facts its rows
-    say (a room's question row words it as the card does), as a Project's pointer carries them."""
+    """Main's own question is already its native card in Main: its identity, text, lifecycle and the wait facts its
+    rows say (a list names it by its words, a room's question row words it as the card does), as a Project's pointer
+    carries them, a secret request's facts too; the rest of its form stays with the card."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.owner_quiz import secret_facts
     from ouroboros.project_dialogue import owner_wait_projection
 
+    question = str(block.get("question") or "")
     row = {"task_id": task_id, "quiz_id": quiz_id, "chat_id": WEB_UI_CHAT_ID, "native": True,
            "quiz_state": str(block.get("state") or "open"), "ts": str(block.get("asked_at") or ""),
+           **({"question": question} if question else {}), **secret_facts(block),
            **owner_wait_projection(quiz_id, owner_wait, block)}
     if block.get("wait_for_answer") is True:
         row["wait_for_answer"] = True

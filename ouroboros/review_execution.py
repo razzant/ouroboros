@@ -20,6 +20,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from ouroboros.delegate_engine_claims import ordinary_sender, start_claim_policy
 from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+from ouroboros.delegate_resume import unsent_proof
 from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
 from ouroboros.config import runtime_setting
@@ -653,7 +654,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     gateway, route = None, session_route
     recovering, project_id, existing_project, generation_end = False, "", "", None  # bound on early recovery failures
     observed, summary = {}, {}  # a failure after start still names what it observed
-    attempt_execution = entry = None
+    attempt_execution = budget = entry = None
     delivery_facts = invocation.source_delivery if invocation.source_delivery is not None else {}
     continuations, session_usages = [], []
     start_attempted = remote_unrun = claimed = fresh_credit = False  # handoff and proven non-admission are separate facts
@@ -829,7 +830,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         while True:
             late_success, detail = _complete_review_observation(gateway, run_id, detail, poll_deadline)
             summary, observed = custody.summary_of(detail), final_attempt_facts(detail, run_id)
-            attempt_execution = detail.get("attemptExecution")
+            attempt_execution, budget = detail.get("attemptExecution"), detail.get("budget")
             if (run_state := str(summary.get("state") or "")) == "succeeded" or observe_bound_run:
                 break
             successor = join_recorded_review_continuation(gateway, custody_drive, entry, detail, invocation,
@@ -839,10 +840,10 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             continuations.append({"from_run_id": run_id, "run_id": successor.run_id,
                                   "resumable": summary.get("resumable") or detail.get("resumable") or {}})
             session_usages.append(session_usage_chain(run_id, requested_route=str(entry.route_id), observed_attempt=observed,
-                summary=summary, attempt_execution=attempt_execution, previous=[], ledger_recorded=entry.ledger_recorded))
+                summary=summary, attempt_execution=attempt_execution, budget=budget, previous=[], ledger_recorded=entry.ledger_recorded, ledger_root=custody_drive, entry=entry))
             entry, run_id = successor, successor.run_id
             observed, summary = {}, {}  # Prior-run facts never belong to an unobserved successor.
-            attempt_execution = None
+            attempt_execution = budget = None
             turn_id = ""  # A successor is never the stopped run's thread turn.
             seen_runs.add(run_id)
             state["delegated_run_id"] = run_id
@@ -863,7 +864,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         if refusal is not None:
             raise refusal
         usage = session_usage_chain(run_id, requested_route=str(entry.route_id), observed_attempt=observed,
-            summary=summary, attempt_execution=attempt_execution, previous=session_usages, ledger_recorded=entry.ledger_recorded)
+            summary=summary, attempt_execution=attempt_execution, budget=budget, previous=session_usages, ledger_recorded=entry.ledger_recorded, ledger_root=custody_drive, entry=entry)
         return {
             "run_id": run_id, "thread_id": thread_id, "turn_id": turn_id, "thread_receipt": thread_receipt,
             "profile_continuity_receipt": thread_receipt.get("profile_continuity") or {}, "earlier_assistant_output": earlier,
@@ -891,15 +892,15 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         if fate in {"refused", "unsent"} or (gateway is not None and not run_id and (project_id or invocation_id)):
             owned = project_id if not existing_project and getattr(exc, "code", "") != "registration_replaced" else ""
             staged_stop = isinstance(exc, ReviewRouteUnavailable) and getattr(exc, "unsent", False) is True
-            remote_unrun = remote_unrun or staged_stop
-            prove_unsent = staged_stop or (not start_attempted and (fresh_credit or _fresh_stop(exc, recovering)))
+            proof, remote_unrun = unsent_proof(exc) if remote_unrun else {}, remote_unrun or staged_stop
+            prove_unsent = bool(proof or staged_stop or not start_attempted and (fresh_credit or _fresh_stop(exc, recovering)))
             closed = settle_unbound_review_start(  # a sent refusal says so; its token and copy follow its own fate
                 custody, custody_drive, state, invocation_id, definite=remote_unrun or not (recovering or start_attempted),
                 remote_unrun=remote_unrun, verify_closure=prove_unsent, claim_fate=fate,
                 retire=lambda **k: _retire_orphaned_review_registration(custody, gateway, custody_drive, owned, **k),
                 reason=str(getattr(exc, "code", type(exc).__name__)), resolution=registration_resolution, surface=surface,
                 slot_id=slot_id, task_id=task_id, root_task_id=root_task_id, parent_task_id=parent_task_id,
-                **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else {}))
+                **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else proof))
             remote_unrun = closed and (remote_unrun or fate in {"refused", "unsent"})
             if prove_unsent and not fate:
                 exc = fresh_unsent_close_error(exc, closed=closed)
@@ -911,10 +912,10 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             carried = getattr(exc, "checking_terminal_detail", None)
             if isinstance(carried, dict) and run_id in run_names(carried) and custody.is_terminal(carried):
                 summary, observed = custody.summary_of(carried), final_attempt_facts(carried, run_id)
-                attempt_execution = carried.get("attemptExecution")
+                attempt_execution, budget = carried.get("attemptExecution"), carried.get("budget")
             exc.delegated_usage = session_usage_chain(run_id, requested_route=str(getattr(route, "route_id", "") or ""),
-                observed_attempt=observed, summary=summary, attempt_execution=attempt_execution, previous=session_usages,
-                source_delivery=delivery_facts, ledger_recorded=bool(getattr(entry, "ledger_recorded", False)))
+                observed_attempt=observed, summary=summary, attempt_execution=attempt_execution, budget=budget, previous=session_usages,
+                source_delivery=delivery_facts, ledger_recorded=bool(getattr(entry, "ledger_recorded", False)), ledger_root=custody_drive, entry=entry)
             if continuations:
                 exc.delegated_usage["review_continuations"] = continuations
         if checking.get("evidence"):
@@ -1191,7 +1192,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             # collected transcript; it never launches a second session.
             return self._verdict_result(force_extraction=True)
         if self._settled_failure is not None:
-            # Pre-start transients retain a pending invocation and do not land here.
+            # A pre-start transient of unknown outcome retains its pending invocation and does not land here.
             raise self._settled_failure
         try:
             self._run_session()

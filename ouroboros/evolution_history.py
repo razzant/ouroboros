@@ -32,6 +32,7 @@ import threading
 from collections import deque
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from ouroboros.launch_roots import packaged_body
 from ouroboros.utils import atomic_write_json, iter_jsonl_objects, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -376,7 +377,7 @@ class EvolutionHistory:
             status = dict(self._status)
         # Read after the status: a refresh ending in between leaves "running" beside the new copy, so the client asks once more.
         saved = read_snapshot(data_dir)
-        if not running:
+        if not running and not packaged_body(repo_dir):  # an installed package has no tags: the saved copy is all
             try:
                 digest, versions = list_versions(repo_dir)
             except HistoryUnavailable as exc:

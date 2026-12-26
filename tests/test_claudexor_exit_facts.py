@@ -9,11 +9,11 @@ from ouroboros.gateways import claudexor as transport
 from ouroboros.utils import append_jsonl
 
 
-def exit_row(root, *, serving=True, cause='heap_exhausted'):
+def exit_row(root, *, serving=True, cause='heap_exhausted', at='2026-10-08T01:02:03Z'):
     append_jsonl(root / 'logs/supervisor.jsonl', {
         'type': 'claudexor_daemon_start_failed', 'descriptor_written': serving,
         'classification': cause, 'exit_signal': 6, 'exit_code': None,
-        'pin_version': '3.22.0', 'at': '2026-10-08T01:02:03Z',
+        'pin_version': '3.22.0', 'at': at,
     })
 
 
@@ -90,6 +90,34 @@ def test_status_exposes_exit_and_records_capacity_once_per_generation(tmp_path, 
     descriptor.write_text('{"new_generation":true}', encoding='utf-8')
     manager.status_dict()
     assert len([r for r in rows(tmp_path) if r['type'] == 'claudexor_engine_capacity']) == 2
+
+
+def test_the_owners_restart_makes_an_older_exit_history(tmp_path):
+    """A requested stop writes no exit row: without the mark the older crash reads as the reason of the new start."""
+    def restart(stop, **known):
+        append_jsonl(tmp_path / 'logs/supervisor.jsonl', {
+            'type': 'claudexor_owner_restart', 'ts': '2026-10-08T01:02:09Z', 'stop': stop, 'serving': False,
+            'stopped_at': '2026-10-08T01:02:04.500000+00:00', **known})
+
+    restart('stopped')
+    exit_row(tmp_path)
+    for stop in ('nothing_to_stop', 'unconfirmed'):
+        restart(stop)
+        assert 'before_restart' not in facts.saved_facts(tmp_path)['last_exit'], stop
+    restart('stopped')
+    saved = facts.saved_facts(tmp_path)
+    assert saved['last_exit']['before_restart'] is True and saved['recent_exit_count'] == 1
+    assert 'heap_exhausted' in facts.health_line(tmp_path)  # the log's own count stays as it was
+    exit_row(tmp_path)
+    assert 'before_restart' not in facts.saved_facts(tmp_path)['last_exit']
+    # The restart's own row is written after the new engine started: what that engine did meanwhile is its own exit.
+    # A row of an older version names no border and an exit may name no time: neither tells which engine it was.
+    border, crash = '2026-10-08T01:02:04.500000+00:00', '2026-10-08T01:02:03Z'
+    for at, stopped_at, marked in ((crash, border, True), (crash, '2026-10-08T01:02:02.900000+00:00', None),
+                                   (crash, None, None), (None, border, None)):
+        exit_row(tmp_path, at=at)
+        restart('stopped', stopped_at=stopped_at)
+        assert facts.saved_facts(tmp_path)['last_exit'].get('before_restart') is marked, (at, stopped_at)
 
 
 def test_old_engine_status_absence_is_unknown_and_offline_never_calls(tmp_path, status_env, monkeypatch):

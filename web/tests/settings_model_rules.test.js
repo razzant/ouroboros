@@ -6,7 +6,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { applyPayload, createTranslator, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { askForRules } from '../modules/model_routing.js';
+import { createSectionLevels } from '../modules/section_levels.js';
 import { MODEL_RULES_CARD, bindModelRulesCard } from '../modules/settings_model_rules.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
@@ -79,6 +81,22 @@ async function open(t, path, { state = body(routing()), clock = true, answer = a
         obstacles: () => $('[data-form-state]').querySelectorAll('[data-row-key]').map((row) => row.dataset.rowKey),
         leads: () => $('[data-leads]').querySelectorAll('.ui-row-title').map((node) => node.textContent),
         checked: () => container.querySelectorAll('[data-read]').filter((node) => node.checked).map((node) => node.dataset.read) };
+}
+
+/** Another dictionary of these texts (none: plain English), told to what listens for one. English comes back after the test. */
+function dictionary(t, { window }) {
+    const quietly = (payload) => {
+        const kept = globalThis.document;
+        globalThis.document = undefined;  // the stub tests the event's consumers, not the overlay's own walk of a browser's document
+        try { applyPayload(payload); } finally { globalThis.document = kept; }
+    };
+    setMissTransport(() => Promise.resolve(null));
+    t.after(() => quietly({ language: 'en', english: true }));
+    return (texts = null) => {
+        const entries = Object.fromEntries(Object.entries(texts || {}).map(([key, text]) => [key, { text }]));
+        quietly(texts ? { language: 'ru', english: false, entries } : { language: 'en', english: true });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
 }
 
 test('a read that fails offers Retry; an older server has no model rules, until it is updated and the page is shown again', async (t) => {
@@ -262,6 +280,8 @@ test('opened from a chat\'s model list, Save uses the rules there as this Save l
     await page.press('[data-editor-save]');
     assert.deepEqual([page.server.posts.map((sent) => sent.if_unchanged), chosen], [['r5'], [['r5', POLICY.rules], ['r6', 'Code goes to GLM.']]]);
     assert.deepEqual([page.saveLine(), page.$('[data-editor-save]').textContent], ['Saved. The Main chat is on your model rules now.', 'Save']);
+    dictionary(t, page)({ 'Saved. {room} is on your model rules now.': 'Сохранено. {room}: теперь по вашим правилам.', 'code:routing.room.main': 'Основной чат' });
+    assert.equal(page.saveLine(), 'Сохранено. Основной чат: теперь по вашим правилам.', 'and says it again in another language');
 });
 
 test('the readback of a lost Rules save changes no chat until the owner presses Save and use again', async (t) => {
@@ -284,10 +304,34 @@ test('a room that asked is named on the Save; rules opened to be edited ask noth
     askForRules({ main: false, room: 'Research', choose: async () => true });
     const page = await open(t, 'models/rules');
     assert.equal(page.$('[data-editor-save]').textContent, 'Save and use in Research');
+    const language = dictionary(t, page);
+    await page.type('Code goes to GLM');
+    language({ 'Save and use in {room}': 'Сохранить и включить в «{room}»' });
+    assert.deepEqual([page.$('[data-editor-save]').textContent, page.field().value, page.server.posts], ['Сохранить и включить в «Research»', 'Code goes to GLM', []],
+        'another language says the Save again and leaves the rules being typed');
+    language();
     askForRules(null);
     page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/rules' } });
     await settle();
     assert.equal(page.$('[data-editor-save]').textContent, 'Save');
+});
+
+test('a model picked twice is said to be here already, and again in another language, over a draft that is not saved yet', async (t) => {
+    const page = await open(t, 'models/rules'), language = dictionary(t, page);
+    page.window.ouroLayout = { layout: 'stack' };  // the phone's sheet stands at the foot: nothing is measured to place it
+    page.routes.set('/api/ui/preferences', response({ model_recents: [{ model: GLM, use_local: false }] }));
+    await page.type('Code goes to GLM');
+    await page.press('[data-lead-add]');
+    const list = page.document.body.querySelector('.model-sheet-list');
+    await list.fire('click', { target: list.querySelector(`[data-row="route|${GLM}"]`) });
+    const said = () => page.$('[data-lead-result]').textContent;
+    const draft = () => [page.field().value, page.leads(), page.saveLine(), page.handle.unsaved(), page.server.posts.length];
+    const typed = ['Code goes to GLM', ['glm-5.3', 'kimi-k3'], 'Not saved yet. Use Save to apply your changes.', true, 0];
+    assert.deepEqual([said(), draft()], ['glm-5.3 is already here', typed]);
+    language({ '{model} is already here': '{model} уже в списке' });
+    assert.deepEqual([said(), draft()], ['glm-5.3 уже в списке', typed]);
+    language();
+    assert.deepEqual([said(), draft()], ['glm-5.3 is already here', typed]);
 });
 
 test('a skill\'s own model needs no router: it is chosen, read, confirmed and removed on its own, and the whole map goes', async (t) => {
@@ -317,6 +361,138 @@ test('a skill\'s own model needs no router: it is chosen, read, confirmed and re
     assert.equal(page.asked.at(-1).title, 'Stop using a model here?');
     assert.deepEqual(page.server.posts.at(-1).tool_models, { other }, 'removing it keeps another skill\'s model');
     assert.equal(page.saveLine(), 'Removed. This skill can no longer ask a model.');
+});
+
+const LEAD = '{skill} can ask a model for its own work. It asks the one you choose here, and none until then.';
+const LEAD_RU = { [LEAD]: 'Навыку «{skill}» для его работы можно выбрать модель.' };
+
+test('another language says a skill\'s opening words again around its name, over a draft that is not saved yet; a closed page hears it no longer', async (t) => {
+    const page = await open(t, 'models/skill/briefs', { state: body(routing({ tools: [{ skill: 'briefs', title: 'Morning briefs' }],
+        tool_models: { briefs: { model: GLM, use_local: false, reads: ['conversation'] } } })) });
+    const language = dictionary(t, page);
+    const lead = page.$('.settings-page-lead');
+    await page.tick('memory', true);
+    const kept = () => [page.$('.settings-page-lead') === lead, page.checked(), page.saveLine(), page.handle.unsaved(), page.server.posts.length, page.calls.length];
+    const before = kept();
+    assert.deepEqual(before.slice(1, 4), [['conversation', 'memory'], 'Not saved yet. Use Save to apply your changes.', true]);
+    language(LEAD_RU);
+    assert.equal(lead.textContent, 'Навыку «Morning briefs» для его работы можно выбрать модель.');
+    language({});
+    assert.equal(lead.textContent, LEAD.replace('{skill}', 'Morning briefs'), 'a dictionary without the sentence says it in English');
+    assert.deepEqual(pendingMisses().filter((key) => key === LEAD || key.includes('briefs')), [LEAD], 'and asks for it without the skill\'s name');
+    assert.deepEqual(kept(), before, 'the same line, the draft and its word as they stood; nothing read or sent');
+    page.handle.unmount();
+    language(LEAD_RU);
+    assert.equal(lead.textContent, LEAD.replace('{skill}', 'Morning briefs'));
+});
+
+test('a skill\'s page that could not be read speaks the language chosen too, and takes the skill\'s name from the body that comes', async (t) => {
+    const page = await open(t, 'models/skill/digest', { state: null, clock: false });
+    const language = dictionary(t, page);
+    const lead = page.$('.settings-page-lead');
+    language(LEAD_RU);
+    assert.deepEqual([page.$('[data-form-body]').hidden, lead.textContent], [true, 'Навыку «digest» для его работы можно выбрать модель.']);
+    page.server.state = body(routing({ tools: [{ skill: 'digest', title: 'News digest' }] }));
+    await page.press('[data-form-retry]');
+    assert.deepEqual([page.$('[data-form-body]').hidden, page.$('.settings-page-lead') === lead, lead.textContent],
+        [false, true, 'Навыку «News digest» для его работы можно выбрать модель.']);
+});
+
+test('a skill\'s page is titled by the skill\'s own name, which no dictionary changes or is asked for: its id, then the title a Retry brought', async (t) => {
+    const env = setup(t), path = 'models/skill/recap', overlay = createTranslator();
+    let state = null, header;
+    env.routes.set('/api/state', async () => { if (!state) throw new TypeError('Failed to fetch'); return response(state); });
+    const section = createSectionLevels({ place: 'settings', pane: new NodeStub(), title: settingsPageFor(path).title,
+        onTitled: (level) => { header = level.literalTitle; } });  // settings.js paints the header's title from it
+    t.after(() => section.destroy());
+    const { el } = section.open(path);
+    await settle();
+    dictionary(t, env)({ recap: 'сводка' });  // a word of the interface spelled as the skill's id
+    const titles = () => { overlay.applyAttribute(el, 'aria-label'); return [header, el.getAttribute('aria-label')]; };
+    assert.deepEqual(titles(), ['recap', 'recap']);
+    state = body(routing({ tools: [{ skill: 'recap', title: 'Weekly recap' }] }));
+    await el.querySelector('.settings-page-body').fire('click', { target: el.querySelector('[data-form-retry]') });
+    await settle();
+    assert.deepEqual(titles(), ['Weekly recap', 'Weekly recap']);
+    assert.deepEqual(pendingMisses().filter((key) => key.includes('recap')), []);
+});
+
+test('what a skill\'s Save came to is said again in another language, over the same draft: refused, failed at a later step, ticked meanwhile', async (t) => {
+    const page = await open(t, 'models/skill/notes', { state: body(routing({ tools: [{ skill: 'notes', title: 'Notes' }],
+        tool_models: { notes: { model: GLM, use_local: false, reads: [] } } })) });
+    const language = dictionary(t, page);
+    const ru = () => language({ 'Not saved. {why}': 'Не сохранено. {why}', 'Saved, but a later step failed: {why}': 'Сохранено, но дальше не вышло: {why}',
+        '{model} could not be checked now: its connection or engine does not answer, or it has no saved key.': 'Сейчас не проверить {model}.',
+        Saved: 'Сохранено', 'Your other changes are not saved yet.': 'Остальное ещё не сохранено.' });
+    await page.tick('memory', true);
+    page.server.answers.push(() => response({ saved: false, code: 'model_routing_invalid', error: 'plugin_tool notes: the model recipient is unavailable or unverified.' }, 400),
+        () => response({ saved: true, error: 'Stage refused.' }, 500));
+    await page.press('[data-editor-save]');
+    assert.match(page.saveLine(), /^Not saved\. glm-5\.3 · OpenRouter could not be checked now/);
+    ru();
+    const line = page.$('[data-editor-result]'), words = line.firstChild;
+    assert.deepEqual([page.saveLine(), line.dataset.tone, page.checked()], ['Не сохранено. Сейчас не проверить glm-5.3 · OpenRouter.', 'danger', ['memory']]);
+    ru();
+    assert.equal(line.firstChild, words, 'an update that changes no word here writes nothing');
+    await page.press('[data-editor-save]');
+    language();
+    assert.deepEqual([page.saveLine(), page.checked()], ['Saved, but a later step failed: Stage refused.', ['memory']]);
+    const saving = page.press('[data-editor-save]');
+    await page.tick('conversation', true);
+    await saving;
+    assert.equal(page.saveLine(), 'Saved. Your other changes are not saved yet.');
+    ru();
+    assert.deepEqual([page.saveLine(), page.checked(), page.server.posts.length], ['Сохранено. Остальное ещё не сохранено.', ['conversation', 'memory'], 3]);
+});
+
+test('a fixed refusal of the server is asked for as the server\'s, and said again once the dictionary has it', async (t) => {
+    const page = await open(t, 'models/rules'), language = dictionary(t, page);
+    const unreadable = 'Ouroboros could not read settings.json, so nothing was saved.';
+    language({});
+    await page.type('Everything long goes to GLM.');
+    page.server.answers.push(() => response({ saved: false, code: 'settings_unreadable', error: unreadable }, 409));
+    await page.press('[data-editor-save]');
+    assert.equal(page.saveLine(), `Not saved. ${unreadable}`);
+    assert.deepEqual([pendingMisses('server'), pendingMisses().filter((key) => key.includes('settings.json'))], [[unreadable], []]);
+    language({ 'Not saved. {why}': 'Не сохранено. {why}', [unreadable]: 'Файл настроек не читается.' });
+    assert.deepEqual([page.saveLine(), page.field().value], ['Не сохранено. Файл настроек не читается.', 'Everything long goes to GLM.']);
+});
+
+test('a fresh dictionary is asked for the page\'s own sentences of a Save the draft outran, never for a model or a room they name', async (t) => {
+    const page = await open(t, 'models/rules'), language = dictionary(t, page);
+    page.ctx.stateSnapshots.latest = () => structuredClone(page.server.state);
+    language({});
+    const typedOver = async (text) => { await page.type(text); const saving = page.press('[data-editor-save]'); await page.type(`${text} Still typing.`); await saving; };
+    await typedOver('One.');
+    assert.equal(page.saveLine(), 'Saved. Your other changes are not saved yet.');
+    assert.deepEqual(['Saved', 'Your other changes are not saved yet.'].filter((key) => !pendingMisses().includes(key)), []);
+    askForRules({ main: false, room: 'Settings room', choose: async () => true });
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/rules' } });
+    await settle();
+    await typedOver('Two.');
+    assert.equal(page.saveLine(), 'Saved. Settings room is on your model rules now. Your other changes are not saved yet.');
+    assert.deepEqual([...pendingMisses(), ...pendingMisses('server')].filter((key) => /Settings room|glm|kimi/.test(key)), []);
+});
+
+test('a notice off the page names a skill as it is written and the rules in the interface\'s language', async (t) => {
+    const tool = await open(t, 'models/skill/recap', { state: body(routing({ tools: [{ skill: 'recap', title: 'Recap' }],
+        tool_models: { recap: { model: GLM, use_local: false, reads: [] } } })) });
+    const refuse = async (page, act) => {
+        page.ctx.onScreen = () => false;
+        await act();
+        page.server.answers.push(() => response(STALE, 409), () => response(STALE, 409));
+        await page.press('[data-editor-save]');
+        return page.toasts().at(-1);
+    };
+    const words = { Recap: 'Сводка', 'Model rules': 'Правила моделей' };
+    dictionary(t, tool)(words);
+    assert.match(await refuse(tool, () => tool.tick('memory', true)), /^Recap: Not saved\./);
+    dictionary(t, tool)({});
+    await refuse(tool, () => tool.tick('conversation', true));
+    assert.deepEqual([pendingMisses().filter((key) => key.includes('Recap')), pendingMisses().some((key) => key.startsWith('Not saved. It changed'))], [[], true]);
+    const rules = await open(t, 'models/rules');
+    dictionary(t, rules)(words);
+    assert.match(await refuse(rules, () => rules.type('Other words.')), /^Правила моделей: Not saved\./);
 });
 
 test('a skill that is off or asks no model says so over its saved model, with the way to Extensions', async (t) => {
@@ -355,4 +531,10 @@ test('Settings › Models has a card for the rules and each skill\'s model only 
     assert.deepEqual([value.textContent, value.dataset.tone], ['Needs your confirmation', 'warn']);
     await card.fire('click', { target: card.querySelectorAll('[data-rules-door]')[0] });
     assert.deepEqual([opened, env.calls], [['models/rules'], []]);
+    const language = dictionary(t, env), values = () => card.querySelectorAll('.settings-row-value').map((node) => node.textContent);
+    language({ 'code:routing.state.unconfirmed': 'Ждёт вашего подтверждения', 'code:routing.tool.unset': 'Без модели' });
+    assert.deepEqual([values(), env.calls], [['Ждёт вашего подтверждения', 'Без модели'], []], 'another language says the values again, with no read for it');
+    off();
+    language();
+    assert.deepEqual(values(), ['Ждёт вашего подтверждения', 'Без модели'], 'a card put away hears it no longer');
 });

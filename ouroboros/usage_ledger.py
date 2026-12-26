@@ -21,7 +21,7 @@ import pathlib
 import re
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
-from ouroboros._usage_money import amount
+from ouroboros._usage_money import amount, durable_literals
 
 LEDGER_REL = pathlib.Path("state/usage_attempts.jsonl")  # the retired journal (import/export only)
 QUARANTINE_REL = pathlib.Path("state/usage_attempts.quarantine.jsonl")
@@ -317,6 +317,58 @@ def _provider_price_transition(row: dict, previous: Optional[dict]) -> bool:
     return all(row.get(key) == value for key, value in previous.items() if key not in changed)
 
 
+# A booked session's cost facts: what a correction replaces, keeps readable as ``original`` and nothing else.
+_SESSION_COST_FIELDS = ("cost_usd", "cost_final", "reservation_upper_bound_usd", "pricing_known", "cost_partial",
+                        "cost_estimated", "cost_invalid", "cost_unsettled")
+# The same facts of a session whose engine never stated its cash (``record_subscription_session``).
+_UNKNOWN_SESSION_COST = {"cost_usd": None, "cost_final": False, "reservation_upper_bound_usd": None,
+                         "cost_partial": True, "cost_estimated": False, "pricing_known": False, "cost_unsettled": True}
+ESTIMATE_NOT_PAYMENT = "engine_estimate_not_payment"
+
+
+def estimate_correction_refusal(row: Dict[str, Any]) -> str:
+    """Why this row's amount may not become unknown; empty for a session booked at an engine estimate only."""
+    if row.get("kind") != "subscription_session" or row.get("state") != "settled":
+        return "not_a_settled_session"
+    if "cost_correction" in row:
+        return "already_corrected"
+    if (cost := amount(row.get("cost_usd"))) is None:
+        return "cost_already_unknown"
+    if row.get("cost_final") is not False:
+        return "cost_final"
+    if not cost:
+        return "cost_zero"
+    paid = (item.get("usageCost") for item in row.get("attempt_execution") or () if isinstance(item, dict))
+    if row.get("cost_partial") is True or any(  # the known part of a partial amount may be cash, estimated or not
+            isinstance(bill, dict) and bill.get("cashKnowledge") != "estimated" and amount(bill.get("cashUsd")) for bill in paid):
+        return "contains_known_payment"
+    return ""
+
+
+def corrected_session_row(previous: Dict[str, Any], correction: Dict[str, Any]) -> Dict[str, Any]:
+    """``previous`` with its estimate unknown: its time and every other field stay, ``cost_correction`` keeps the rest."""
+    dropped = {"seq", "revision", "pre_compaction_seq", *_SESSION_COST_FIELDS}
+    return {**{key: value for key, value in previous.items() if key not in dropped}, **_UNKNOWN_SESSION_COST,
+            "cost_correction": {**correction, "reason": ESTIMATE_NOT_PAYMENT, "original": {
+                key: previous[key] for key in ("revision", *_SESSION_COST_FIELDS) if key in previous}}}
+
+
+def corrected_revision(row: Dict[str, Any]) -> int:
+    """The revision a corrected session had, from its own record: a journal carries it as one row; 0 for any other row."""
+    before = (row.get("cost_correction") or {}).get("original") if row.get("kind") == "subscription_session" else None
+    return int(before["revision"]) + 1 if before else 0
+
+
+def _estimate_correction_transition(row: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> bool:
+    record = row.get("cost_correction")
+    source = record.get("evidence") if isinstance(record, dict) else None
+    if (previous is None or estimate_correction_refusal(previous) or not isinstance(source, dict) or not source.get("path")
+            or not _SHA256_RE.fullmatch(str(source.get("sha256") or "")) or not record.get("corrected_at")):
+        return False
+    return {key: value for key, value in row.items() if key != "seq"} == durable_literals(
+        corrected_session_row(previous, record))
+
+
 def validate_row_fields(row: Dict[str, Any], sequence: int) -> None:
     """Structural rules of one usage row, independent of its history."""
     attempt_id = str(row.get("attempt_id") or "")
@@ -362,7 +414,8 @@ def validate_transition(row: Dict[str, Any], previous: Optional[str], late_recei
     state = str(row.get("state") or "")
     kind = str(row.get("kind") or "attempt")
     if is_one_shot_kind(kind):
-        if previous is not None or state not in {"settled", "unresolved"}:
+        if (previous is not None and not _estimate_correction_transition(row, previous_row)
+                or state not in {"settled", "unresolved"}):
             raise UsageLedgerCorrupt(f"invalid legacy usage row seq={row.get('seq')}")
     elif previous is None:
         if state != "reserved":

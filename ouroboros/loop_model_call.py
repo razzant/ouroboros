@@ -46,9 +46,9 @@ from ouroboros.primary_route_observation import (
     _record_authoring_handover as _record_authoring_handover, failed_attempt_facts, observe_authoring_response,
     project_fallback_trial, tell_failed_attempt, tell_fallback_trial, unasked_refusal_row, with_refusal_facts)
 from ouroboros.tools.registry import ToolRegistry
-from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch,
-                                         rewrite_view, with_attempt_prefix)
-from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
+from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix,
+                                         restore_view_stamps, rewrite_epoch, rewrite_view, view_stamps, with_attempt_prefix)
+from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import (ASKED, NANO_STEP_KEY, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
                                        HEARD, holds_low_start, in_nano, in_walk, leave_nano, nano_follows, note_nano, only_long, past_estimate, route_schema_trials,
                                        sent_as, step_route, stopped_by_size, within_preparation_limit)
@@ -91,11 +91,12 @@ def _adopt_fallback_route(ctx: Any, candidate: _RoundModelCallContext, messages:
 
 
 def _fallback_rows(source, model, slot=None):
-    """Copy the acting frame; no route may inherit another trial's narrowing, even in the same family (its notes: ``carry_contributions``)."""
-    plan, messages, schemas, mode, acting = source
+    """Copy the acting frame; no route may inherit another trial's narrowing or its names, even in the same family (its notes: ``carry_contributions``)."""
+    plan, messages, schemas, mode, acting, *stamps = source
     rows = working_messages_on_model_switch(messages, acting, model, trial=True)
     rows = copy.deepcopy(messages) if rows is messages else rows
     carry_contributions(slot, messages, rows)
+    restore_view_stamps(slot, *stamps)
     return plan, rows, None if schemas is None else list(schemas), mode
 
 
@@ -154,26 +155,24 @@ def _run_cross_model_fallback_chain(
     if entry_kind == "context_overflow" and entry_failure:  # the round's verdict (a recognition at the seam), not the first filing
         entry_failure = {**entry_failure, "failure_code": entry_kind}
     facts = failed_attempt_facts(accumulated_usage, active_model, active_use_local)  # each candidate reads its own predecessor's
-    slot, source = tools._ctx, (context_fit_plan, messages, tool_schemas, active_context_mode, active_model)
+    slot, source = tools._ctx, (context_fit_plan, messages, tool_schemas, active_context_mode, active_model, view_stamps(tools._ctx))
     quota_held = [(slot._deferred_resource_refusal, None)] if getattr(slot, "_deferred_resource_refusal", None) else []
     slot._deferred_resource_refusal = None  # every kept refusal in walk order, each with the call that refused it
     accumulated_usage.pop(RESOURCE_REFUSAL_KEY, None)  # provisional until the walk knows which request ended it
     first_refusal, deferred, deferred_candidate = held_refusal(accumulated_usage, quota_held, waiter, round_idx)  # never an unrelated primary
     held_fields = ("_route_left_out_tool_names", "_route_left_out_tool_purposes", "_primary_view", "_pending_handover_reason", "route_choice")
-    acting_fields = {key: getattr(slot, key) for key in held_fields if hasattr(slot, key)}
+    acting_fields = {key: getattr(slot, key, None) for key in held_fields}
 
     def restore_acting_view():
         slot.context_fit_plan, slot.messages, slot.active_context_mode = context_fit_plan, messages, active_context_mode
         slot.active_model, slot.active_use_local = active_model, active_use_local
         for key in held_fields[:3] if getattr(slot, "_switch_role", None) else held_fields:  # a handed-over route keeps its choice and reason
-            if key in acting_fields:
-                setattr(slot, key, acting_fields[key])
-            elif hasattr(slot, key):
-                delattr(slot, key)
+            setattr(slot, key, acting_fields[key])
         if context_fit_plan is not None:
             _adopt_view_facts(slot, context_fit_plan, active_context_mode)
         _restore_context_fit_usage(accumulated_usage, primary_context_usage)
         settle_copied_contributions(slot)  # the failed trial's copies go; the restored rows kept their notes
+        restore_view_stamps(slot, source[5])  # so do the names of its rewrites, before the claim below saves them
         output_recovery.trial_left()  # a trial's saved claim is replaced once by the view the walk returns to
 
     def prepare(model, use_local, role, is_primary, predecessor, *, checked, defer=True, rest=()):  # one account for its fit and its send
@@ -422,6 +421,7 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
         if msg is not None:
             return msg, model, use_local, context_fit_plan, active_context_mode, episode
     if walk:
+        _loop()._retire_main_reasoning(limit_ctx)  # count a held primary's change once, before trials copy its rows
         msg, model, use_local, context_fit_plan, active_context_mode = _loop()._run_cross_model_fallback_chain(
             llm=limit_ctx.llm, ctx=ctx, tools=tools, messages=limit_ctx.messages, active_model=model,
             active_use_local=use_local, tool_schemas=limit_ctx.tool_schemas, active_effort=limit_ctx.active_effort,
@@ -626,7 +626,7 @@ def _rebind_context_fit_plan(
         trials(mode).adopt(tools._ctx, tool_schemas, messages, by="route_rebind")
     if not publish and not route_is_preference:
         # A configured trial's physical prefix still needs its rewrite stamp; its view fact is adopted only on response.
-        rewrite_view(tools._ctx, getattr(tools._ctx, "task_id", ""), "route_rebind")
+        rewrite_view(tools._ctx, getattr(tools._ctx, "task_id", ""), "route_rebind", changed=messages[:1] != [shown])
     if publish:
         publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mode, shown)
     return rebound, mode
@@ -638,7 +638,7 @@ def publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mod
 
     tool_ctx = tools._ctx
     if not kept:  # an answered start that goes out again rewrote nothing (``start_lease``)
-        rewrite_view(tool_ctx, getattr(tool_ctx, "task_id", ""), "route_rebind")
+        rewrite_view(tool_ctx, getattr(tool_ctx, "task_id", ""), "route_rebind", changed=messages[:1] != [shown])
     tool_ctx.context_fit_plan, tool_ctx.messages, tool_ctx.active_context_mode = rebound, messages, mode
     _adopt_view_facts(tool_ctx, rebound, mode)
     try:
@@ -707,7 +707,7 @@ class _RoundModelCallContext:
     output_recovery_fallback: bool = False
     physical_send_claim: Optional[Callable[[Any], None]] = None
     fallback_is_primary: Optional[bool] = None  # None: this is not a provisional configured-route frame
-    fallback_source: Optional[tuple] = None  # acting plan, rows, schemas, mode and model, before the route walk
+    fallback_source: Optional[tuple] = None  # acting plan, rows, schemas, mode, model and view stamps, before the route walk
     fallback_trial: Optional[dict] = None  # this preparation's mutable row, only until its first admission
     fallback_predecessor: Optional[dict] = None
     fallback_entry_failure: Optional[dict] = None
@@ -984,10 +984,10 @@ def _dispatch_round_model(
         ctx.tools._ctx._completion_observation["model"] = author
     record_round_route_result(ctx, role, accepted=result[0] is not None, own_call=call)
     observed = ctx.accumulated_usage.get("_model_route")
-    if (plan is not None and isinstance(observed, dict)
+    if (result[0] is None and plan is not None and isinstance(observed, dict)
             and observed != getattr(plan, "model_route", {})):
-        # A response/error may expose an Auto rotation after preparation. Withdraw
-        # the prior account's capacity before another physical call is prepared.
+        # An error may expose an Auto rotation after preparation. Withdraw the prior account's capacity before another
+        # physical call is prepared; an answer's rotation waits for its own record (``loop._record_answered_request``).
         ctx.context_fit_plan, ctx.active_context_mode = _loop()._rebind_context_fit_plan(
             ctx.context_fit_plan, ctx.tools, ctx.messages, model=ctx.active_model,
             use_local=ctx.active_use_local, start_mode=ctx.active_context_mode,

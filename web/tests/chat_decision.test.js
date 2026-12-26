@@ -81,6 +81,18 @@ test('targeted detail preserves normalized option details, single-flight, and th
     } finally { fx.restore(); }
 });
 
+test('two questions of one task are read each on its own, and only the same question joins a read', async () => {
+    const asked = [];
+    const fx = fixture({ fetchDetail: async (taskId, { quizId }) => {
+        asked.push(`${taskId}/${quizId}`); await turn();
+        return { task_id: taskId, project_id: 'p1', owner_quiz: { [quizId]: { ...WS_MSG, quiz_id: quizId, question: quizId } } };
+    } });
+    try {
+        const read = await Promise.all(['a', 'b', 'a'].map(quizId => fx.decision.readQuestion('t-1', quizId, 'p1')));
+        assert.deepEqual([asked, read.map(question => question.question)], [['t-1/a', 't-1/b'], ['a', 'b', 'a']]);
+    } finally { fx.restore(); }
+});
+
 test('closing a native card with its × keeps focus on the question, not the page', async () => {
     const fx = fixture({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, state: 'closed',
         closed_reason: 'Closed by the owner without an answer.', closed_actor: 'owner' }) }) });

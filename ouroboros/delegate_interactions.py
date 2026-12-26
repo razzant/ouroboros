@@ -1468,11 +1468,16 @@ def _fact_line(address: str, run_id: str, outcome: str, reason: Any) -> str:
     return f"[Host fact: my human's row {address} for session run {run_id}: {outcome}{f' ({reason})' if reason else ''}]"
 
 
+def _takes_live_words(run: Any) -> bool:
+    """A running review keeps its one question (§10, invariant 26): a panel's, or the system review a work asked for."""
+    return not run.review_owned and run.source != "deep_self_review"
+
+
 def place_rows_into_runs(ctx: ToolContext) -> List[str]:
     """The starter's catch-up of my human's rows in the sessions it has open, from its own round top alone
     (``loop_round_limits._drain_incoming_messages`` with ``place_live_runs``), after the host's placement at receipt
     (``place_at_receipt``): each run this task started and still holds open (``open_runs`` by this focus, never a
-    review-owned run) hears each row of the rows this run carries down (``owner_relay._rows_to_carry``) whose
+    review's run) hears each row of the rows this run carries down (``owner_relay._rows_to_carry``) whose
     content the run's own START row does not attest (``start_owner_evidence``: the version the START's own host blocks
     printed; never its prose) and whose last frame has not ended it (``_place_into_run``); words that START showed whole
     are named there, not repeated (``delegate_message_store.start_remainder``).
@@ -1491,7 +1496,7 @@ def place_rows_into_runs(ctx: ToolContext) -> List[str]:
     lines: List[str] = []
     try:
         task_id, root = str(getattr(ctx, "task_id", "") or ""), custody_root(ctx)
-        runs = [run for run in open_runs(root) if run.task_id == task_id and not run.review_owned]
+        runs = [run for run in open_runs(root) if run.task_id == task_id and _takes_live_words(run)]
         rows = _rows_to_carry(ctx, root) if runs else []
         owed_by_run, versions = {}, {}
         for run in runs if rows else []:
@@ -1524,7 +1529,7 @@ def place_at_receipt(root: Any, work_id: str, rows: List[Tuple[Any, ...]]) -> Op
     from ouroboros.delegate_custody_reconcile import tree_open_runs
 
     try:
-        runs = [run for run in tree_open_runs(root, work_id) if not run.review_owned]
+        runs = [run for run in tree_open_runs(root, work_id) if _takes_live_words(run)]
     except Exception:  # noqa: BLE001 — the starters' round tops place what this could not read
         log.warning("owner words at receipt: open sessions of %s unreadable", work_id, exc_info=True)
         return None

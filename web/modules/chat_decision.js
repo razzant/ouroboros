@@ -6,7 +6,7 @@ import { MAX_QUIZ_OPTIONS } from './api_types.js';
 import { renderRoutingAnnotation, routingOptionLabel } from './routing_receipt.js';
 import { paintAttachmentOutcome } from './chat_attachments.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
-import { ANSWERABLE_QUIZ_STATES, QUIZ_LIFECYCLE, questionMark, paintStatusText, questionStatusIsLocal, waitFacts, WAIT_FIELDS,
+import { ANSWERABLE_QUIZ_STATES, SETTLED_QUIZ_STATES, QUIZ_LIFECYCLE, questionMark, paintStatusText, questionStatusIsLocal, waitFacts, WAIT_FIELDS,
     normalizeQuiz, appendRecommendedBadge, renderOwnerAnswer, questionDeliveryPending, unknownDeliveryRemovable,
     dismissQuestionWords, questionChipWords, questionDetailsUnavailableWords, routingStatusWords, unreadQuestionWords,
     appendQuestionReplyControls, paintChosenAnswer, mountQuizStake, quizOptionWords } from './question_presentation.js';
@@ -59,7 +59,7 @@ const nowSource = () => ({ at: Date.now(), order: nextRevisionOrder() });
 const readSource = (at, order) => at === Infinity && order === undefined ? nowSource() : { at: at ?? -Infinity, order };
 // HTTP dispatch and live receipt share one page clock. Only callers without an order compare wall time.
 const beforeSource = (a, b) => a.order !== undefined && b.order !== undefined ? a.order < b.order : a.at < b.at;
-const settledQuizState = state => ['answered', 'closed', 'superseded'].includes(state);
+const settledQuizState = state => SETTLED_QUIZ_STATES.includes(state);
 
 function waitForCheck(read) {
     let timer;
@@ -102,8 +102,7 @@ export function createChatDecision({
     // A form whose state no current read answers for takes no new answer: Main's while its socket is down, or a card its
     // close marked stale, until its owner's record does.
     const held = card => foreignProfile() || isMain && !connected || card.dataset.authorityStale === '1';
-    // Native cards keep their look time; mirrors use source order for both grants and withdrawals. A room/socket
-    // break also voids a press's read in flight; a hide or blur meanwhile does not.
+    // Native cards keep their look time; mirrors use source order for both grants and withdrawals.
     const trustedAt = new WeakMap();
     const checking = new WeakMap();
     const trust = (card, at) => { if (card && Number.isFinite(at) && !(trustedAt.get(card) >= at)) trustedAt.set(card, at); };
@@ -231,24 +230,24 @@ export function createChatDecision({
         return reading && reading.then(holds);
     }
 
-    // Only navigation joins reads per task. Revalidation starts after this copy mounts, since a
-    // navigation or sibling's earlier read can predate a missed answer.
-    async function readQuestion(taskId, quizId, projectId, { fresh = false, confirming = false, onDispatch } = {}) {
+    // Each read asks for its one question alone; only navigation joins one already asked.
+    // Revalidation starts after this copy mounts, since an earlier read can predate a missed answer.
+    async function readQuestion(taskId, quizId, projectId, { fresh = false, confirming = false, onDispatch, signal } = {}) {
         if (!fetchDetail || disposed || foreignProfile() || (isMain && !connected)) return null;
-        const begun = breaks, onSocket = epoch;
+        const begun = breaks, onSocket = epoch, key = questionKey(taskId, quizId);
         // Keep the read's original wall time for delivery; mirror authority follows dispatch.
         const read = () => {
             const at = Date.now();
             return Promise.resolve().then(async () => {
                 const stamp = { at, order: nextRevisionOrder() }; onDispatch?.(stamp);
-                return { stamp, detail: disposed ? null : await fetchDetail(taskId) };
+                return { stamp, detail: disposed ? null : await fetchDetail(taskId, { quizId, signal }) };
             });
         };
-        if (!fresh && !detailReads.has(taskId)) {
-            const promise = read().finally(() => { if (detailReads.get(taskId) === promise) detailReads.delete(taskId); });
-            detailReads.set(taskId, promise);
+        if (!fresh && !detailReads.has(key)) {
+            const promise = read().finally(() => { if (detailReads.get(key) === promise) detailReads.delete(key); });
+            detailReads.set(key, promise);
         }
-        const { detail, stamp } = await (fresh ? read() : detailReads.get(taskId));
+        const { detail, stamp } = await (fresh ? read() : detailReads.get(key));
         const block = detail?.owner_quiz?.[quizId];
         const room = detail?.question_rooms?.[quizId];
         if (disposed || foreignProfile() || begun !== breaks || (isMain && (!connected || onSocket !== epoch))
@@ -263,7 +262,7 @@ export function createChatDecision({
         const source = { ...block, ...(delivery ? { question_delivery: delivery } : {}), task_id: taskId, project_id: room.project_id, ts: block.asked_at,
             ...(room.row_address ? { row_address: String(room.row_address) } : {}),
             ...(wait ? { owner_wait_state: wait.state || '', owner_wait_resume_reason: wait.resume_reason || '' } : {}) };
-        const key = questionKey(taskId, quizId), card = quizViews.get(key), mirror = mirrors.get(key);
+        const card = quizViews.get(key), mirror = mirrors.get(key);
         // An older exact open read can finish a press when current proof agrees, without merging its older facts.
         const olderOpen = mirror && ANSWERABLE_QUIZ_STATES.includes(block.state) && beforeSource(stamp, mirror.source);
         const observed = olderOpen ? observations.get(key) || {} : observe(source, false, stamp.at);
@@ -721,10 +720,10 @@ export function createChatDecision({
         });
     }
 
-    const submissions = createQuizSubmission({ apiFetch, onDomWrite, showToast, paintHead: paintQuestionHead,
+    const submissions = createQuizSubmission({ apiFetch, onDomWrite, showToast, foreignProfile, paintHead: paintQuestionHead,
         canUse: card => !disposed && !held(card)
             && !(isMain && card.classList.contains('project-question-card') && card.dataset.state === 'unknown'),
-        readQuestion: quiz => readQuestion(quiz.taskId, quiz.quizId, quiz.projectId, { fresh: true, confirming: true }),
+        readQuestion: (quiz, signal) => readQuestion(quiz.taskId, quiz.quizId, quiz.projectId, { fresh: true, confirming: true, signal }),
         accept: acceptReceipt, confirm: confirmLook,
     });
     function pressOwner(card, belongs) {
@@ -1090,7 +1089,7 @@ export function createChatDecision({
         const freshAt = requestedAt === undefined ? msg[QUESTION_READ]?.at ?? Date.now()
             : msg.quiz?.state_verified === true ? requestedAt : undefined;
         const quiz = normalizeQuiz(msg);
-        quiz.projectId = String(msg.project_id || mirror?.row.project_id || projectId || '');
+        quiz.projectId = String(mirror?.row.project_id || projectId || '');  // where this card shows: a row can name a Project it only refers to
         // A Main mirror keeps its way to the Project even while its row cannot carry the whole
         // form yet: then it shows what is known and takes no answer (never a guessed one).
         const complete = Boolean(quiz.question) && quiz.optionsKnown;
@@ -1551,10 +1550,11 @@ export function createChatDecision({
         showsQuestion: (frame) => quizViews.has(questionKey(frame?.task_id, frame?.quiz_id)),
         // The owner looked away or back (chat.js: a hide, show, blur, focus; `broken`: the room left, its socket closed or
         // opened): each question's next press reads it first (`confirmLook`); nothing is read before, and forms, words and
-        // focus stay as they are.
+        // focus stay as they are. A Retry still waiting ends (quiz_submission `look`).
         look(broken = false) {
             const source = nowSource(); source.at = Math.max(source.at, lookSource.at + 1); lookSource = source;
             if (broken) breaks += 1;
+            submissions.look(broken);
         },
         applyRoutingAck, releaseViews, resayQuestionStatuses,
         // The instance's reconciled work state (work_status.reconcileWorkState): a question whose task is paused, or

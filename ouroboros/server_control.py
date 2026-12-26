@@ -409,6 +409,14 @@ def _stop_or_exit(stop, root: pathlib.Path | None) -> None:
             os._exit(_PANIC_EXIT_CODE)
 
 
+def loaded_bridge():
+    """The chat's bridge as this process already holds it, for a door of Panic: a message bus nobody loaded, or one still
+    loading, has none yet, and a door that loaded it would put a slow disk or a broken copy between a press and its stop."""
+    with contextlib.suppress(Exception):
+        return sys.modules["supervisor.message_bus"].try_get_bridge()
+    return None
+
+
 def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=None,
                   source="web", user_id=0, chat_id=0, data_dir=None) -> bool | None:
     """Accept an emergency through its owner, never ordinary command admission. None: ``PanicIngress.request``.
@@ -524,6 +532,7 @@ def restart_current_process(
     try:
         from ouroboros import delegate_recovery
         from ouroboros.config import DATA_DIR
+        from ouroboros.launch_roots import packaged_body
         from ouroboros.process_custody import spawn_supervised
 
         if _restart_stop_requested:
@@ -544,7 +553,8 @@ def restart_current_process(
                 # and the successor from the caller's terminal hangup.
                 new_process_group=not IS_WINDOWS,
                 on_spawn=_hold_restart_successor,
-                cwd=str(repo_dir),
+                # An installed package is a library, not a place to run in: keep this folder, as exec does.
+                cwd=None if packaged_body(repo_dir) else str(repo_dir),
                 env=env,
                 **handoff,
             )

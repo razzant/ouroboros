@@ -16,7 +16,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 from ouroboros.owner_pause import run_operation, OwnerPauseRefused
-from ouroboros.delegate_resume import BUSY as START_BUSY, UNREADABLE as START_UNREADABLE, checked_start, close_sent_refusal, close_unsent_start, StartHeld
+from ouroboros.delegate_resume import BUSY as START_BUSY, UNREADABLE as START_UNREADABLE, checked_start, close_sent_refusal, close_unsent_start, StartHeld, unsent_proof
 
 import datetime as _dt
 import functools
@@ -94,7 +94,7 @@ from ouroboros.delegate_interactions import (  # noqa: F401 - the interactive-qu
 from ouroboros.deadline_utils import deadline_expired
 from ouroboros.delegate_directory import (
     blocked_geometry_refusal, directory_execution_refusal, git_start_geometry_refusal, in_place_refusal,
-    in_place_start, is_in_place_run, prepare_directory_execution, run_folder_parameters, snapshot_checkout, started_receipt)
+    in_own_copy, in_place_start, is_in_place_run, placed_workspace, prepare_directory_execution, run_folder_parameters, snapshot_checkout, started_receipt)
 from ouroboros.delegate_accepted import APART, apart_note, custody_lead, ended_note, held_apart, recorded_end
 from ouroboros.delegate_engine_claims import claim_error_facts, ordinary_sender, start_claim_policy
 from ouroboros.delegate_registration_policy import confirm_registration, minted_root, resolve_for_start, retire_unstarted
@@ -492,7 +492,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         refusal, catalog = check_start_route(ctx, gateway, route, authority, retry_token, beside, actor=actor, request=request_body)
         if refusal:
             return refusal
-        snapshot, snap_error = None, None
+        snapshot, snap_error, own_copy = None, None, False
         if not recovering:
             if target_refusal:
                 return target_refusal
@@ -519,8 +519,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if preparation.access in SESSION_ACCESS_PROFILES or continuation.snapshot:
                 target_root = record_auth["target_root"]
                 authority_source = record_auth["source"]
-                if workspace == "in_place":
-                    snapshot, snap_error, resource_ref, run_binding, service = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
+                if placed_workspace(ctx, workspace, drive, gateway, authority, target_root, directory_strategy, scope_paths, continuation_token) == "in_place":
+                    snapshot, snap_error, resource_ref, run_binding, service = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root), own_copy := in_own_copy(ctx, target_root))
                 elif continuation.snapshot:
                     snapshot = continuation.snapshot
                 elif authority_source == "skill_payload":
@@ -579,7 +579,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             from ouroboros.held_note_sources import session_selection
 
             memory = session_selection(ctx)  # one final read after preparation, never on retry_of
-            references, host_sources = session_host(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, snapshot=snapshot, reference=resource_ref,
+            references, host_sources = session_host(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, snapshot=snapshot, own_copy=own_copy, reference=resource_ref,
                                                     payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0],
                                                     prompt_heads=continuation.heads, selection=memory)
             instructions += references
@@ -587,7 +587,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if continuation.facts:
                 # One-shot continueFrom may add packet framing outside the catalog's ordinary ASK budget, and
                 # a carrier preference is not proof of retained rows. Plan continuations aren't ASK turns.
-                continuation = bind_continuation_memory(ctx, drive, continuation, authority, run_binding,
+                continuation, instructions = bind_continuation_memory(ctx, drive, continuation, authority, run_binding, instructions,
                     execution_root or scope_root, inputs.selection_note, _named_notes[0], memory, linked_sources)
                 start_prompt = continuation.prompt
             request_body = _start_request(ctx, route, authority, scope_root, start_prompt,
@@ -836,8 +836,8 @@ def _retire_orphaned_registration(ctx: ToolContext, gateway: Any, project_id: st
     continuation rejected pre-admission settles separately via
     ``settle_pre_admission_continuation_rejection``, retaining snapshots and owing any owned
     registration rather than treating sent as unsent). Any other answer to an entered POST (a 4xx
-    too), a transport error or a 2xx handle with no run id means the POST's fate is unknown, and
-    a run may well be live against this very registration. An unverified outcome is never
+    too), a failure once it connected or a 2xx handle with no run id means the POST's fate is unknown,
+    and a run may well be live against this very registration. An unverified outcome is never
     grounds for destroying state — the durable row names the id either way, which is what
     the old code lacked. The caller supplies the verdict, so every failing start reaches
     this one path instead of one branch retiring and its twin abandoning.
@@ -899,11 +899,12 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
                          engine: Optional[dict] = None, idempotency_key: str = "",
                          drive: Any = None, authority: Any = None, inputs: Any = None, beside: Any = None,
                          preworker_credit_refusal: bool = False) -> ToolResult:
-    """The settlement every start that fails between its route check and its POST reaches once: an entered POST its
-    engine may have accepted (not ``remote_deadline.start_proven_unrun``) checks for an accepted run first
-    (``accepted_refused_start``); a fresh ordinary continuation rejected pre-admission by a verified producer after
+    """The settlement every start that fails between its route check and its POST reaches once: an entered POST no
+    staging gateway or start claim settles itself checks for an accepted run first (``accepted_refused_start``); a
+    fresh ordinary continuation rejected pre-admission by a verified producer after
     same-store ``not_found`` settles durably as a sent pre-admission refusal (never ``START_UNSENT``, retaining
-    snapshots and owing owned registrations); otherwise only a fresh start that never entered its POST closes as unsent
+    snapshots and owing owned registrations); otherwise only a fresh start that never left closes as unsent (it never
+    entered its POST, or the POST's connection was never made: ``remote_deadline.start_proven_unrun``)
     and a remote one its engine refused before accepting anything as sent (``close_sent_refusal``), before retirement (a
     Resume decision keeps it lookup-only and unknown), while any other entered POST stays pending/unknown (#1241): a
     request row is not a POST, and a binding custody holds of it that nothing ties to this POST is named apart
@@ -913,11 +914,10 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     from ouroboros.remote_deadline import start_proven_unrun
 
     read_info: Dict[str, Any] = {}  # what the accepted-start read saw (``read_out``): a lookup, a binding elsewhere
-    claim_fate = getattr(exc, "engine_claim", "")
-    remote_definite = start_attempted and start_proven_unrun(exc, recovering=recovering,
-                                                             staged=getattr(gateway, "stages_workspace", False))
+    claim_fate, staged = getattr(exc, "engine_claim", ""), getattr(gateway, "stages_workspace", False)
+    unrun = start_attempted and start_proven_unrun(exc, recovering=recovering, staged=staged)
     lookup_error = getattr(exc, "claim_create_error", exc)
-    if (start_attempted and isinstance(lookup_error, ClaudexorUnavailable) and not remote_definite
+    if (start_attempted and isinstance(lookup_error, ClaudexorUnavailable) and not (unrun and (staged or claim_fate))
             and drive is not None and inputs is not None and (accepted := accepted_refused_start(
                 drive, gateway, invocation_id, lookup_error, request_body, inputs.selected,
                 _start_lineage(request_body, invocation_id, authority, inputs, recovering), beside,
@@ -938,18 +938,19 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
             return _fail("delegate_start", code, str(exc), executor="blocked",
                          reset_at=getattr(exc, "reset_at", ""), **settled)
     claim_closed = claim_fate in ("refused", "unsent")
-    definite = claim_closed or not start_attempted or remote_definite  # sent != unsent; a replay retains the earlier fate
-    sent = bool(remote_definite) and not claim_fate and getattr(exc, "unsent", None) is not True
+    definite = claim_closed or not start_attempted or unrun  # sent != unsent; a replay retains the earlier fate
+    sent = bool(unrun) and not claim_fate and getattr(exc, "unsent", None) is not True
+    proof = unsent_proof(exc) if unrun else {}
     if definite and requested and not claim_closed:  # its claim's receipt already closed it
         drive_root, member = custody.custody_root(ctx), str(ctx.task_id)
         definite = (close_sent_refusal(drive_root, member, invocation_id, code, history_facts) if sent
-                    else close_unsent_start(drive_root, member, invocation_id, code))
+                    else close_unsent_start(drive_root, member, invocation_id, code, proof))
     if preworker_credit_refusal and not definite:
         return _held_start(code, invocation_id, beside)  # no cleanup until the unsent closure lands
     try:
         cleanup = ({} if claim_closed else _retire_orphaned_registration(
             ctx, gateway, owned_project_id, project_persistent=project_persistent,
-            history_facts={**(history_facts or {}), **({"start_sent": True} if sent else {})},
+            history_facts={**(history_facts or {}), **({"start_sent": True} if sent else {}), **(proof if definite else {})},
             definite_refusal=definite, reason=code, resolution=registration_resolution,
             invocation_id="" if sent and definite and not owned_project_id else invocation_id,
             snapshot_id=("" if recovering else snapshot_id)))
@@ -1223,12 +1224,12 @@ def get_tools() -> List[ToolEntry]:
                 "a fallback may still cost money. Beside my prompt the host can send it, whole, what was said in conversations "
                 "linked in this work's notes, other people's words included, at each start and Continue. Leaving them out of the "
                 "prompt does not keep them in; schedule_subagent(input_sources='declared') does. "
-                "Every call starts a new run, even with the same words, except with retry_of, for a start whose answer was "
+                "Every call starts a new run, except with retry_of, for a start whose answer was "
                 "lost. continue_from goes on with a run that has ended. If I am the nanny of an assignment, the host tried to "
                 "start its run before my first round; the receipt is in my first request. "
-                "In a Git project a run that writes works in a private copy: nothing reaches the files until I apply its changes "
-                "with integrate_delegated_patch, or I reject them there. With workspace='in_place', and in a folder without Git "
-                "unless directory_strategy='copy', it edits the files themselves, and no call takes that back whole. "
+                "In Git a run that writes works in a private copy: nothing reaches the files until I apply its changes with "
+                "integrate_delegated_patch, or I reject them there. With workspace='in_place', the default in my own private copy, and in "
+                "a folder without Git unless directory_strategy='copy', it edits the files themselves, and no call takes that back whole. "
                 "A run that has ended is neither checked nor reviewed: what it says of its tests is its own word, and only a "
                 "check of mine makes a receipt. It may have a home of its own and then neither sees nor reaches the chats that my "
                 "human has open in that agent's app."

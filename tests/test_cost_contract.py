@@ -288,8 +288,9 @@ def _assert_state_questions(measured, tag):
     from tests._scale_root import CURRENT
 
     expected = {"current_questions": sorted([
-        {"task_id": CURRENT[key][0], "quiz_id": CURRENT[key][1], "chat_id": 1, "native": True,
-         "quiz_state": state} for key, state in (("question", "open"), ("retained_question", "expired_terminal"))
+        {"task_id": CURRENT[key][0], "quiz_id": CURRENT[key][1], "chat_id": 1, "native": True, "question": words,
+         "quiz_state": state} for key, state, words in (("question", "open", "Which layout do you prefer?"),
+                                                        ("retained_question", "expired_terminal", "Which follow-up format?"))
     ], key=lambda row: (row["task_id"], row["quiz_id"])),
         "current_questions_complete": True, "current_questions_gaps": []}
     for k in (K_SMALL, measured["large"]):
@@ -486,10 +487,10 @@ def test_b10_each_turn_reaches_its_request_without_the_network(measured, tag):
 
 
 def test_b10_main_s_turn_carries_the_newest_open_row(measured):
-    """L6. Counts alone pass a cache that drops data: the request of Main's turn after the rows step carries
-    the newest row that step wrote to Main."""
-    needle = measured[K_SMALL]["turn_shapes"]["rows"]["main_newest"]
-    assert at_request(measured, "T:main:rows", K_SMALL)["carries"] == [needle], needle
+    """L6. Counts alone pass a cache that drops data: the request of Main's turn after the rows step carries of what that
+    step wrote my human's newest words in Main and, by its words or its address, my newest reply (``grow_rows``)."""
+    needles = measured[K_SMALL]["turn_shapes"]["rows"]["main_newest"]
+    assert at_request(measured, "T:main:rows", K_SMALL)["carries"] == needles, needles
 
 
 # ---- L7: one build does each piece of work once, and delivers what it did ------------------------

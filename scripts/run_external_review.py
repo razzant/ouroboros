@@ -142,6 +142,8 @@ _RELEASE_MACHINERY_PATHS = frozenset({
     "build_windows.ps1",
     "ouroboros/tools/release_sync.py",
     "scripts/build_repo_bundle.py",
+    "scripts/macos_release_checks.py", "scripts/macos_release_smoke.py", "scripts/release_proof_macos.py",
+    "scripts/promote_stable.py", "scripts/release_proof.py", "scripts/sign_windows_release.ps1",
     "supervisor/git_ops.py",
     # v7 G1 split leaves: release machinery that merely moved out of the
     # git_ops facade keeps the release-sensitive label (parity, not blanket
@@ -267,9 +269,7 @@ def _git_bytes(args: list[str], *, cwd: pathlib.Path | None = None) -> bytes:
 
 def _apply_contributor_review_env() -> None:
     """Pin readiness policy while preserving the contributor's reviewer slots."""
-    # Scope-review applicability follows the context mode (v6.80.0): pin max so the
-    # operator review line always asks the blocking whole-repo coupling questions, even
-    # when the host happens to sit in the owner's low mode.
+    # Contributor readiness requires Max. Retrieving reviewers answer coupling questions in every mode.
     os.environ["OUROBOROS_CONTEXT_MODE"] = "max"
     os.environ["OUROBOROS_OBSERVABILITY_KEEP_RAW"] = "0"
 
@@ -1481,12 +1481,9 @@ def _reviewed_tree_drift(checkout: pathlib.Path, staged: str, output_dir: pathli
 
 def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str, staged: str,
                    resolved_config: dict, output_dir: pathlib.Path, review_drive_root: pathlib.Path) -> int:
-    """The commit gate's own non-committing cycle (deterministic checks, hermetic tests
-    preflight, the author's optional ``surface=preflight`` look, the review panel, ledger record)
-    over the staged index, run in an isolated checkout of the staged patch that the runtime
-    materializes (``review_subject.isolated_checkout``): edits in this worktree during the run
-    cannot reach the reviewers, and the checkout is retained when review custody is still
-    open after the cycle."""
+    """Run the commit gate on the staged index without committing (DEVELOPMENT §14).
+    By default, isolated_checkout shields reviewers from later edits to this worktree.
+    Keep that checkout while review custody remains open."""
     from ouroboros.tools.commit_gate import preflight_reviewer_error
     from ouroboros.delegate_registration_policy import operator_review_scope
     from ouroboros.tools.git import _run_non_committing_review_cycle

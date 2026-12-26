@@ -1885,6 +1885,35 @@ def test_a_failed_attempt_records_the_routes_locality_and_provider(tmp_path):
         ("task-local", True, "local"), ("task-cloud", False, "openai")]
 
 
+@pytest.mark.parametrize(("status", "words", "beside"), [
+    (401, "API key not valid", "llm_non_retryable_same_request"),
+    (400, "maximum context length is 8192 tokens", "remote_context_overflow")])
+def test_a_key_saved_in_settings_is_hidden_in_each_row_of_a_providers_error(tmp_path, monkeypatch, status, words, beside):
+    """A provider's error quotes the address it was asked at, and no rule knows this key by its form. The attempt has
+    its own row, and a second one when the same request is not sent again."""
+    from ouroboros import redaction
+
+    key = "0a1b2c3d4e5f6071"
+    monkeypatch.setattr(redaction, "configured_secret_values", lambda: (key,))
+    redaction.saved_key_values()
+
+    class Refusing:
+        def chat(self, **_kwargs):
+            error = RuntimeError(f"{words}: https://llm.example/v1?key={key}")
+            error.status_code = status
+            raise error
+
+    usage = {}
+    call_llm_with_retry(Refusing(), [{"role": "user", "content": "hi"}], "openai::gpt-5.5", None, "medium", 1,
+                        tmp_path / "logs", "task-key", 1, None, usage, "task", False)
+    rows = [json.loads(line) for line in (tmp_path / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    said = [row for row in rows if row["type"] in ("llm_api_error", beside)]
+    assert [row["type"] for row in said] == ["llm_api_error", beside]
+    for row in said:
+        assert "?key=***" in str(row.get("error") or row["provider_message"]) and key not in json.dumps(row)
+    assert key not in usage["_last_llm_error"]
+
+
 def test_a_remote_attempt_names_the_provider_its_route_resolves_to(tmp_path):
     """A fallback written ``other (local)`` with its locality off goes to OpenRouter (``llm_routing._resolver_route``
     keeps the remote head), so its failure row names OpenRouter, never the local lane its spelling suggests."""

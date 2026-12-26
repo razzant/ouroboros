@@ -62,7 +62,8 @@ def test_the_installation_holds_the_forms_found_on_a_live_one(tmp_path):
     assert len(answer) == 1 and row_author(answer[0])["kind"] == "human"
     chosen = f"The owner pressed option 2 («{shape.OPTIONS[1]}», the text of task ta2) and wrote: {shape.COMMENT}"
     assert len(shape.QUESTION) > 500 and made.answer["text"].index(chosen) > 500
-    assert render_row_text(made.answer) == f'[answer q-inventory] chose (2) {shape.OPTIONS[1]} — "{shape.COMMENT}"'
+    asked = "my question «Which inventory should alpha count first? …»"
+    assert render_row_text(made.answer) == f'[answer to {asked}] chose (2) {shape.OPTIONS[1]} — "{shape.COMMENT}"'
 
 
 # --- a correction stands under its record, never instead of it ------------------------------------------

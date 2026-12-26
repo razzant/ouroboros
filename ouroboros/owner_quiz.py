@@ -50,6 +50,7 @@ import datetime
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 from ouroboros.quiz_input_facts import (
+    OWNER_CLOSE_REASON as OWNER_CLOSE_REASON,
     PUBLICATION_WITNESSES as _PUBLICATION_WITNESSES,
     STATE_ANSWERED as STATE_ANSWERED,
     late_answer_message_id as late_answer_message_id,
@@ -72,8 +73,6 @@ _QUIZ_CAP = 16
 CLOSURE_FIELDS = ("closed_reason", "closed_at", "closed_by_task_id", "closed_actor", "closed_request_id")
 # A secret request's typed metadata, copied by every card view beside its lifecycle (``secret_requests.py``).
 SECRET_FIELDS = ("secret_request", "secret_outcome", "secret_save")
-# The owner closes in one tap; a closure without the owner's words records this sentence.
-OWNER_CLOSE_REASON = "Closed by the owner without an answer."
 # A closure note no room can show: its card left no row in readable, stable history.
 DELIVERY_NO_TARGET = "no_target"
 # The host's own act when it delivers a late answer; a Project room's other live roots hear the words as the room's context.
@@ -939,6 +938,8 @@ def quiz_states(drive_root: Any, task_id: str, *, strict: bool = False) -> Dict[
 # its own line (``quiz_answer_frame(words_above=True)``): the host's pointer, never the owner's words.
 ANSWER_WORDS_ABOVE = ("[Host reference: those words are the owner's words quoted verbatim above, under this message's "
                       "own line; the host does not repeat them here.]")
+# The one line of an answer's kept frame that speaks to its asker. Stored frames hold it, so it is not reworded.
+YOU_WENT_ON = "You continued under the assumption: "
 
 
 def quiz_answer_frame(
@@ -948,7 +949,8 @@ def quiz_answer_frame(
     """Host-authored structural frame around the owner's VERBATIM answer.
 
     The default frame is kept in history, relay envelopes and mailbox letters, where its bytes are part of the
-    record. ``model_input`` projects that same typed answer at delivery, including the selected detail and its author.
+    record. ``model_input`` projects that same typed answer at delivery, including the selected detail and its author;
+    a ``reader`` other than the ``asker`` (or unknown) reads there which task asked and went on, never "you".
 
     The asked/answered timestamps ride inside so the MODEL judges freshness
     itself (owner decision 30=A — no host staleness verdict). With no
@@ -968,8 +970,10 @@ def quiz_answer_frame(
         return answer_frame(block)
     if model_input and block.get("secret_request"):
         return "[Host record: protected form outcome unavailable.]"
+    other = model_input and (not asker or reader != asker)
+    of = f" of task {asker}" if asker else ""
     lines = [
-        f"[Owner quiz answer] quiz {block.get('quiz_id')} — asked {block.get('asked_at')}, "
+        f"[Owner quiz answer] quiz {block.get('quiz_id')}{of if other else ''} — asked {block.get('asked_at')}, "
         f"answered {block.get('answered_at')}.",
         f"Question was: {block.get('question')}",
     ]
@@ -992,10 +996,10 @@ def quiz_answer_frame(
     from ouroboros.chat_uploads import retained_attachments_note  # the host names the files, never in owner words
 
     lines += [note] if (note := retained_attachments_note(block.get("attachments"))) else []
-    if _continued_under_assumption(block):
+    if went_on := asker_went_on(block, asker):
         lines.append(
-            f"You continued under the assumption: {block.get('assumption')} — "
-            "judge yourself whether work has moved past the answered fork."
+            went_on if other else
+            f"{YOU_WENT_ON}{block.get('assumption')} — judge yourself whether work has moved past the answered fork."
         )
     return "\n".join(lines) + source_context
 
@@ -1005,6 +1009,37 @@ def _continued_under_assumption(block: Dict[str, Any]) -> bool:
     terminal reconciliation did not go on)."""
     ended_at_terminal = bool(block.get("wait_ended_at")) and block.get("wait_ended_at") == block.get("reconciled_at")
     return bool(str(block.get("assumption") or "")) and not block.get("wait_for_answer") and not ended_at_terminal
+
+
+def asker_went_on(block: Dict[str, Any], asker: Any) -> str:
+    """The card's assumption for a reader other than the asking task, which went on under it; "" when it waited."""
+    return (f"{f'Task {asker}' if asker else 'The asking task'} did not wait for this answer: it went on under the "
+            f"assumption: {block.get('assumption')} — judge whether its work has moved past the answered fork."
+            if _continued_under_assumption(block) else "")
+
+
+def kept_frame_reader(frame: Any, asker: Any = "") -> str:
+    """Whom an answer's kept frame calls "you", for anyone else who reads those unchanged bytes; "" for a frame
+    without that line."""
+    if f"\n{YOU_WENT_ON}" not in str(frame or ""):
+        return ""
+    return "the host's \"you\" is " + (f"task {asker}, which asked" if asker else "the task that asked")
+
+
+def relayed_answer_reader(quote: Any, message_id: Any) -> str:
+    """That fact after the address of a relayed quiz answer; ``message_id``, the answer row's own id, is the one place
+    where a quote names the task that asked. "" for a living card, whose frame is another text."""
+    form, *names = str(message_id or "").split(":")
+    asker = names[0] if form in ("quiz_answer", "quiz_late_answer") and len(names) == 2 else ""
+    who = "" if quote.get("card_id") else kept_frame_reader(quote.get("question_frame"), asker)
+    return f"; {who}" if who else ""
+
+
+def answer_row_reader(row: Any) -> str:
+    """That fact as the line under the kept frame of a room's own answer row; "" where the card's asker waited."""
+    quiz = row.get("quiz") if row.get("type") == "quiz_answer" and isinstance(row.get("quiz"), dict) else {}
+    who = kept_frame_reader(row.get("text"), row.get("task_id")) if _continued_under_assumption(quiz) else ""
+    return f"\n[{who}]" if who else ""
 
 
 def answer_card_facts(block: Any, asker: str) -> str:
@@ -1045,11 +1080,34 @@ def recorded_answer_frame(block: Dict[str, Any], *, asker: str = "", reader: str
     )
 
 
+def _chose_option_frame(block: Dict[str, Any], route: str) -> str:
+    """A press its asker did not wait for, as typed letters worded it from the first writer (e9f2c027dd2, 16 October
+    2026) until 7.11.1, through the line that says "you": their fixed wording, built apart from today's frame, with the
+    answer's return address (``route``) that later ones put after the question. "" for an own answer, whose wording is
+    still today's, and for a card whose asker waited: that letter calls nobody "you"."""
+    from ouroboros.answer_facts import pressed_index
+
+    index, assumption = pressed_index(block), str(block.get("assumption") or "")
+    if index is None or not assumption or block.get("wait_for_answer"):
+        return ""
+    options, comment = block.get("options"), str(block.get("comment") or "")
+    label = options[index] if isinstance(options, list) and 0 <= index < len(options) else ""
+    return "\n".join((
+        f"[Owner quiz answer] quiz {block.get('quiz_id')} — asked {block.get('asked_at')}, "
+        f"answered {block.get('answered_at')}.",
+        f"Question was: {block.get('question')}", *([route] if route else []),
+        f"The owner chose option {index + 1}: {label}",
+        *([f"Owner comment (verbatim): {comment}"] if comment else []),
+        f"{YOU_WENT_ON}{assumption} — judge yourself whether work has moved past the answered fork."))
+
+
 def mailbox_answer_model_text(entry: dict, reader: str) -> str:
     """Project the answer in its own mailbox letter, keeping the writer's route and file suffix intact.
 
-    Replace only a complete frame proved by this letter's bound snapshot. Older or inconsistent letters stay as
-    written. Neither the letter nor its snapshot is modified, and an already-read transcript is never rewritten.
+    Replace only a complete frame proved by this letter's bound snapshot. An outside contact's link after it, reworded
+    since 7.9.0, belongs to that suffix. A letter that opens with a press in its earlier wording, proved by its id too,
+    keeps its bytes under one line: whom it calls "you", for any task but the asker. Other older or inconsistent letters
+    stay as written. Neither the letter nor its snapshot is modified, and an already-read transcript is never rewritten.
     """
     text = str(entry.get("text") or "")
     delivery = entry.get("quiz_delivery")
@@ -1057,11 +1115,18 @@ def mailbox_answer_model_text(entry: dict, reader: str) -> str:
             or block.get("state") != STATE_ANSWERED or not (asker := delivery.get("task_id"))
             or not block.get("quiz_id") or block["quiz_id"] != delivery.get("quiz_id")):
         return text
-    kept = recorded_answer_frame(block, asker=asker, reader=reader)
+    route, link = quiz_answer_route(block)
+    kept = recorded_answer_frame(block, asker=asker, reader=reader).removesuffix(link)
     suffix = text.removeprefix(kept)
     if suffix == text or suffix and not suffix.startswith("\n"):
-        return text
-    return recorded_answer_frame(block, asker=asker, reader=reader, model_input=True) + suffix
+        from ouroboros.question_answers import answer_message_id
+
+        pressed = _chose_option_frame(block, route)
+        proved = (pressed and (text == pressed or text.startswith(pressed + "\n"))
+                  and entry.get("msg_id") == answer_message_id(asker, block["quiz_id"]))
+        who = kept_frame_reader(text, asker) if proved and reader != asker else ""
+        return f"[{who}]\n{text}" if who else text
+    return recorded_answer_frame(block, asker=asker, reader=reader, model_input=True).removesuffix(link) + suffix
 
 
 # A secret request's outcome reaches the model as a typed host row, never as owner words.

@@ -15,6 +15,7 @@ import {
 import { consciousnessMark, wakeCheckChip, wakeCheckText, wakeCostText } from '../modules/consciousness_words.js';
 import { applyPayload, createTranslator, flushMisses, pendingMisses, SCOPE_SEPARATOR, setMissTransport } from '../modules/i18n.js';
 import { hostLivePage, settingsShows } from '../modules/live_pages.js';
+import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
 const STATE_LIFETIME = api.STATE_READ_LIFETIME_MS ?? 60_000;  // a namespace read keeps base trees loadable
@@ -103,7 +104,7 @@ test('server status alone owns the headline even with finished or active rows in
         ['wake_paused', 'The last wake-up returned while paused.'], ['disabled', '2 places are heard, not answered.'],
         ['owner_chat_unknown', 'The owner chat could not be read (runtime state unavailable); retry at 14:20.']]) {
         const composed = ['wake_failed', 'wake_rejected', 'owner_chat_unknown'].includes(status) ? { composed: true } : {};
-        assert.deepEqual(headlineView({ ...full(), status, detail, position: '' }),
+        assert.deepEqual(headlineView({ ...full(), status, detail, detailNotice: null, position: '' }),
             { text: detail, position: '', moving: false, ...composed });
     }
     assert.equal(headlineView({ ...full(), status: 'thinking' }).moving, true);
@@ -388,7 +389,7 @@ const LISTS = {
     },
     settings: {
         state: () => ({ activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: 'consciousness' }),
-        open: () => { hostLivePage('consciousness', { append(node) { node.parentElement = this; } }); settingsShows('consciousness', 'opened'); },
+        open: () => { hostLivePage('consciousness', { append(node) { node.parentElement = this; }, closest: () => null }); settingsShows('consciousness', 'opened'); },
         leave: (state) => { state.settingsPath = 'models'; settingsShows('models', 'opened'); },
         back: (state) => { state.settingsPath = 'consciousness'; settingsShows('consciousness', 'returned'); },
     },
@@ -488,6 +489,47 @@ for (const [list, entry] of Object.entries(LISTS)) {
         entry.leave(state, window);
         await advance(60_000);
         assert.equal(answers.length, 2, 'and no period follows');
+        controller.destroy();
+    });
+}
+
+for (const [list, entry] of Object.entries(LISTS)) {
+    test(`under ${list}, the page says its row while it is on screen, and its switch is read once after the beat, here and in the page's state`, async (t) => {
+        const { mount, window, routes, calls } = setup(t);
+        const advance = clock(t, 100);
+        const state = entry.state();
+        let on = true;
+        const served = () => (on ? { ...full(), recentWakes: [] } : normalizeConsciousness({ enabled: false, status: 'disabled', detail: 'Off.', position_short: 'Off' }));
+        let reads = 0;
+        const said = [], sent = [];
+        routes.set('/api/state', async () => ({ ok: true, status: 200, json: async () => ({ bg_consciousness_enabled: on }) }));
+        routes.set('/api/consciousness?switch=off', async () => ({ ok: true, status: 200, json: async () => ({ lines: [], places: [] }) }));
+        const controller = initConsciousnessDashboard({ mount, state, ws: { send: (frame) => sent.push(frame.cmd) }, stateSnapshots: createStateSnapshotSequencer(() => {}),
+            read: async () => { reads += 1; return served(); }, onTabAnswer: (answer) => said.push(answer) });
+        const asked = async (ms = 0) => { await advance(ms); const seen = [reads, calls.filter((url) => url === '/api/state').length]; reads = 0; calls.length = 0; return seen; };
+        const press = () => mount.firstElementChild.fire('click', { target: mount.querySelector('[data-cx-act="toggle"]') });
+        const ON = { text: 'Also on its own and in places', owner: false };
+        entry.open();
+        assert.deepEqual(await asked(), [1, 0]);
+        assert.deepEqual(said.at(-1), ON, 'what the page read');
+        said.length = 0;
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.deepEqual(said, [ON], 'said again in another dictionary');
+        entry.leave(state, window);
+        assert.equal(said.at(-1), null, 'left: the list says its own fact');
+        said.length = 0;
+        await controller.refresh();  // a read someone asked for, finished after the page was left
+        assert.deepEqual(said, []);
+        entry.back(state, window);
+        await asked();
+        assert.deepEqual(said.at(-1), ON);
+        const pressed = press();
+        assert.deepEqual(await asked(300), [0, 0], 'sent: the runtime has its beat');
+        assert.deepEqual(sent, ['/bg stop']);
+        on = false;
+        assert.deepEqual(await asked(100), [1, 1], 'then one read of each');
+        await pressed;
+        assert.deepEqual(said.at(-1), { text: 'Off', owner: false });
         controller.destroy();
     });
 }

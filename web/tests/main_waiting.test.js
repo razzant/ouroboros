@@ -1,18 +1,22 @@
 // Main's waiting navigator (docs/DESIGN.md "Project question mirror"): questions keep their
 // place in the feed, a task that cannot continue without the owner is one System message there,
-// and one amber pill in the composer row reaches whichever of them is off screen.
+// and one amber pill in the composer row reaches whichever of them is off screen: a single one straight,
+// several through the list its press opens.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ElementStub, installDom, nextFrame, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { shellStack } from './helpers/shell_stack.js';
 import { socketListeners } from './helpers/socket_listeners.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
 import { createMainWaiting } from '../modules/main_waiting.js';
+import { closeModelSheet } from '../modules/model_sheet.js';
 import { createModelWaitController } from '../modules/model_wait.js';
 import { createTaskResumeButton, resumeEligible, taskControlBusy } from '../modules/task_control_menu.js';
 import { bindWorkPortal } from '../modules/work_portal.js';
 import { resumeAttemptWords } from '../modules/work_status.js';
 import { applyPayload, currentLanguage, currentPayload, pendingMisses } from '../modules/i18n.js';
+import { dayHeading, formatMsgTime } from '../modules/utils.js';
 
 const turn = () => new Promise(resolve => setTimeout(resolve, 0));
 const setDictionary = payload => {
@@ -79,7 +83,14 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, windowEvents = 
     const priorCss = globalThis.CSS;
     globalThis.CSS = { escape: value => String(value) };
     const env = installDom(fetchImpl, { windowEvents });
-    document.body = env.mount;  // toasts from the task controls land here
+    document.body = env.mount;  // toasts from the task controls and the pill's list land here
+    // The list floats over the page (model_sheet.js): a window to be placed in, and what the document hears while it stands.
+    document.defaultView = { innerWidth: 1200, innerHeight: 800, getComputedStyle: () => ({ getPropertyValue: () => '' }),
+        addEventListener() {}, removeEventListener() {} };
+    const heard = new Map();
+    document.addEventListener = (type, fn) => { heard.set(type, [...(heard.get(type) || []), fn]); };
+    document.removeEventListener = (type, fn) => { heard.set(type, (heard.get(type) || []).filter(other => other !== fn)); };
+    const happens = (type, event) => { for (const fn of heard.get(type) || []) fn({ type, preventDefault() {}, ...event }); };
     let waiting;
     t.after(() => {
         try { waiting?.destroy(); } finally { restoreDom(env.prior); globalThis.CSS = priorCss; }
@@ -147,10 +158,24 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, windowEvents = 
         down: pill.querySelector('.chat-question-nav-arrow').classList.contains('down'),
     };
     const scrollTo = top => { feed.scrollTop = top; for (const fn of feed.listeners.get('scroll') || []) fn(); };
-    const press = () => Promise.all(pill.listeners.get('click').map(fn => fn({ target: pill })));
+    const click = node => Promise.all(node.listeners.get('click').map(fn => fn({ target: node })));
+    const press = () => click(pill);
+    // The list a press opens where several wait, as it is read: a day, or a row's title with what it needs under it.
+    const sheet = () => find(env.mount, node => node.classList?.contains('waiting-sheet'));
+    const rows = () => sheet()?.querySelectorAll('button') || [];
+    const listed = () => sheet() && sheet().children[0].children.map(node => (node.tagName === 'P' ? node.textContent
+        : [node.children[0].textContent, node.children[1].hidden ? '' : node.children[1].textContent]));
+    const choose = async title => {
+        if (!sheet()) await press();
+        const row = rows().find(node => node.children[0].textContent === title);
+        assert.ok(row, `the list has a row for ${title}: ${JSON.stringify(listed())}`);
+        await click(row);
+        assert.equal(sheet(), null, 'a press on a row closes the list');
+    };
     const actionNode = id => find(feed, node => node.dataset.ownerAction === id);
     const filler = ts => insert(message(ts));
-    return { env, page, feed, toolbar, waiting, pill, calls, card, filler, shown, scrollTo, press, actionNode, rest };
+    return { env, page, feed, toolbar, waiting, pill, calls, card, filler, shown, scrollTo, press, sheet, rows, listed, choose,
+        happens, actionNode, rest };
 }
 
 test('the pill is one of the composer pills: a button at the end of its row, hidden while nothing waits', t => {
@@ -200,14 +225,17 @@ test('the pill counts unanswered questions and owner actions, in words that name
     main.feed.scrollTop = 100 * ROW;  // reading far below: every message stays off screen
     const cases = [
         [{ questions: [question('q1')] }, '1 question', '1 unanswered: show the next question'],
-        [{ questions: [question('q1'), question('q2')] }, '2 questions', '2 unanswered: show the next question'],
+        [{ questions: [question('q1'), question('q2')] }, '2 questions', '2 waiting for you: show the list'],
         [{ actions: [action('a1')] }, '1 action', '1 waiting for you: show the next one'],
-        [{ actions: [action('a1'), action('a2')] }, '2 actions', '2 waiting for you: show the next one'],
-        [{ questions: [question('q1'), question('q2')], actions: [action('a1')] }, '3 waiting', '3 waiting for you: show the next one'],
+        [{ actions: [action('a1'), action('a2')] }, '2 actions', '2 waiting for you: show the list'],
+        [{ questions: [question('q1'), question('q2')], actions: [action('a1')] }, '3 waiting', '3 waiting for you: show the list'],
     ];
     for (const [snapshot, text, label] of cases) {
         main.waiting.snapshot(census(snapshot));
         assert.deepEqual([main.shown().text, main.shown().label, main.pill.title], [text, label, label], text);
+        // Only where several wait does a press open something; a single one is gone to.
+        assert.deepEqual(['aria-haspopup', 'aria-expanded'].map(name => main.pill.getAttribute(name)),
+            label.endsWith('list') ? ['dialog', 'false'] : ['', ''], text);
     }
     // Only an unanswered question waits: a finished task's question still does, a settled one
     // whose delivery is merely owed does not.
@@ -231,7 +259,10 @@ test('a late answer whose delivery is unknown is an owner action the pill reache
     main.waiting.snapshot(census({ questions: [earlier, unknown()] }));
     assert.equal(main.shown().text, '2 waiting');
     await main.press();
-    await main.press();
+    assert.deepEqual(main.listed().slice(1), [['Question q1?', ''], ['Question late?', 'Answer recorded · delivery unknown']],
+        'its row says why it waits; an unanswered question\'s own words do');
+    await main.choose('Question q1?');
+    await main.choose('Question late?');
     assert.deepEqual(main.calls.mounted.map(row => row.quiz_id), ['q1', 'late'], 'it mounts its read-only copy at its own date');
     main.waiting.snapshot(census({ questions: [earlier, unknown({ dismissed: true })] }));
     main.feed.scrollTop = 100 * ROW;
@@ -255,7 +286,9 @@ test('what this tab already saw settle leaves the count at once, before the next
     main.waiting.refresh();
     assert.equal(main.shown().text, '2 waiting', 'the close this tab saw leaves the count');
     await main.press();
-    assert.equal(main.calls.mounted.at(-1).quiz_id, 'next', 'and a press never goes to it');
+    assert.deepEqual(main.listed().slice(1).map(([title]) => title), ['Question next?', 'Question late?'], 'and its row the list');
+    await main.choose('Question next?');
+    assert.equal(main.calls.mounted.at(-1).quiz_id, 'next');
     seen.set('task-1:next', { state: 'open' });
     // A long-lived tab remembers the question's own publication receipt from before the answer
     // came from another device: that receipt says nothing about the answer's delivery.
@@ -626,7 +659,7 @@ test('destroy takes the pill and every owner-action message away', t => {
     assert.deepEqual(main.feed.children, []);
 });
 
-test('the pill goes to the oldest target off screen, then onward past what is on screen, cycling', async t => {
+test('each row of the list lands its own card under the header, in any order, with focus on the question text or the Resume door', async t => {
     const main = mainPage(t);
     main.filler('2020-01-01T08:00:00Z');
     const first = main.card(question('first'));
@@ -637,25 +670,23 @@ test('the pill goes to the oldest target off screen, then onward past what is on
         actions: [action('paused')] }));
     const paused = main.actionNode('paused');
     assert.equal(main.feed.children.indexOf(paused), 3, 'the action stands at the time it was first seen');
-    assert.deepEqual(main.shown(), { text: '3 waiting', label: '3 waiting for you: show the next one', down: false });
+    assert.deepEqual(main.shown(), { text: '3 waiting', label: '3 waiting for you: show the list', down: false });
     const landed = [];
-    const step = async () => {
-        await main.press();
+    const step = async title => {
+        await main.choose(title);
         const node = [first, paused, last].find(candidate => candidate.getBoundingClientRect().top === 72);
         // An action lands on its explicit Resume door (owner 18.11, A); a question, on its text.
         const door = node === paused ? find(node, candidate => candidate.dataset?.resumeRun === '1') : null;
         landed.push([node === first ? 'first' : node === paused ? 'paused' : node === last ? 'last' : '?',
             document.activeElement === (door || node.querySelector('.chat-quiz-question') || node)]);
     };
-    await step();
-    assert.equal(main.shown().down, true, 'next: the action below');
-    main.scrollTo(3 * ROW - 200);  // the owner scrolls the action into view himself
-    assert.equal(main.shown().down, true, 'the action on screen is passed over: next is the last question');
-    await step();
-    assert.equal(main.shown().down, false, 'after the last target the pill cycles back up to the first');
-    await step();
-    await step();
-    assert.deepEqual(landed, [['first', true], ['last', true], ['first', true], ['paused', true]],
+    await step('Question last?');
+    assert.equal(main.shown().down, false, 'the oldest one off screen is above now');
+    await step('Question first?');
+    assert.equal(main.shown().down, true, 'and with that one on screen, the action below');
+    await step('Task paused');
+    await step('Question first?');
+    assert.deepEqual(landed, [['last', true], ['first', true], ['paused', true], ['first', true]],
         'each lands just under the header with focus on the question text (the action\'s own Resume door)');
     assert.equal(paused.tabIndex, -1, 'the action message is a programmatic focus target, not a tab stop');
     assert.equal(main.calls.reading, 4, 'every landing claims the reading position');
@@ -664,6 +695,156 @@ test('the pill goes to the oldest target off screen, then onward past what is on
     assert.equal(main.calls.scrolled.length, 4, 'every landing reports its own move, once it is made');
     assert.ok(main.calls.scrolled.every(top => top !== 2 * ROW - 72), 'after the write, not before it');
     assert.deepEqual([main.calls.mounted, main.calls.revealed], [[], []], 'loaded cards need no mounting');
+});
+
+test('where several wait a press opens their list: a row for each one counted, oldest first under its day, in its card\'s words', async t => {
+    const posts = [];
+    const main = mainPage(t, { fetchImpl: async (...args) => { posts.push(args); return { ok: true, json: async () => ({}) }; } });
+    main.feed.scrollTop = 100 * ROW;
+    const titled = question('titled', { question: '**Keep the `old` layout?**\n\nThree people asked for the former spacing.' });
+    const long = question('long', { ts: '2020-01-03T09:00:00Z', question: `## ${'x'.repeat(300)}` });
+    const own = { task_id: 'main-task', quiz_id: 'own', chat_id: 1, native: true, quiz_state: 'expired_terminal',
+        ts: '2020-01-03T09:30:00Z', question: 'Main\'s own?' };
+    main.waiting.snapshot({ ...census({ questions: [own, long, titled],
+        actions: [action('budget', { task_name: 'Check __init__.py' }), action('plain', { attention_reason: 'resume' })] }),
+        panic_recovery: [{ task_id: 'held', panic_hold_id: 'hold-held', task_name: 'Sweep' }], panic_recovery_complete: true });
+    await main.press();
+    assert.deepEqual(main.listed(), [
+        dayHeading(titled.ts), ['Keep the old layout?', ''],
+        dayHeading(long.ts), [`${'x'.repeat(99)}…`, ''], ['Main\'s own?', ''],
+        dayHeading(Date.now()), ['Check __init__.py', 'Paused at the spending limit. Change the limit if needed, then Resume.'],
+        // Its message leaves the need to its own Resume button; the row has none, so it says it.
+        ['Task plain', 'Needs an explicit Resume.'],
+        ['Stopped by Panic', 'Choose which to resume. The others stay stopped.']]);
+    assert.deepEqual([main.rows().length, main.shown().text], [6, '6 waiting'], 'as many rows as the pill counts');
+    assert.deepEqual([main.sheet().getAttribute('role'), main.sheet().getAttribute('aria-label')], ['dialog', 'What waits for you']);
+    assert.deepEqual([posts, main.calls.scrolled, main.calls.mounted], [[], [], []], 'opening it goes nowhere and starts nothing');
+    await main.choose('Task plain');
+    assert.equal(document.activeElement.dataset.resumeRun, '1', 'an action\'s row leads to its Resume');
+    assert.deepEqual(posts, [], 'and never presses it');
+});
+
+test('a host that sends no text of Main\'s own question leaves a row that says when it was asked and leads to it', async t => {
+    const revealed = [];
+    const main = mainPage(t, { revealQuestion: async (task, quiz) => { if (task) revealed.push([task, quiz]); } });
+    main.feed.scrollTop = 100 * ROW;
+    const own = (id, ts) => ({ task_id: 'main-task', quiz_id: id, chat_id: 1, native: true, quiz_state: 'open', ...(ts ? { ts } : {}) });
+    main.waiting.snapshot(census({ questions: [own('dated', '2020-01-01T09:00:00Z'), own('undated')] }));
+    const dated = `Question · ${formatMsgTime('2020-01-01T09:00:00Z').short}`;
+    await main.press();
+    assert.deepEqual(main.listed(), [['Question', ''], dayHeading('2020-01-01T09:00:00Z'), [dated, '']], 'no day is made up for one without a time');
+    await main.choose(dated);
+    assert.deepEqual(revealed, [['main-task', 'dated']]);
+});
+
+test('Escape and a second press on the pill close the list and give the focus back; a press elsewhere keeps its own', async t => {
+    const main = mainPage(t);
+    main.feed.scrollTop = 100 * ROW;
+    main.waiting.snapshot(census({ questions: [question('q1'), question('q2', { ts: '2020-01-01T09:30:00Z' }), question('q3', { ts: '2020-01-01T09:40:00Z' })] }));
+    const now = () => [Boolean(main.sheet()), main.pill.getAttribute('aria-expanded'), document.activeElement === main.pill];
+    await main.press();
+    assert.deepEqual([...now(), document.activeElement === main.rows()[0]], [true, 'true', false, true], 'the keyboard starts on the first row');
+    const key = name => { for (const fn of main.sheet().listeners.get('keydown')) fn({ key: name, preventDefault() {} }); return main.rows().indexOf(document.activeElement); };
+    assert.deepEqual(['ArrowDown', 'ArrowUp', 'ArrowUp', 'ArrowDown', 'End', 'Home', 'x'].map(key), [1, 0, 2, 0, 2, 0, 0], 'the arrows walk the rows round');
+    main.happens('keydown', { key: 'Escape' });
+    assert.deepEqual(now(), [false, 'false', true]);
+    await main.press();
+    main.happens('pointerdown', { target: main.pill });
+    assert.deepEqual(now(), [true, 'true', false], 'the pill\'s own press is not one outside: its click decides');
+    await main.press();
+    assert.deepEqual(now(), [false, 'false', true]);
+    await main.press();
+    const field = document.createElement('textarea');
+    main.page.append(field);
+    field.focus();
+    main.happens('pointerdown', { target: field });
+    assert.deepEqual([...now(), document.activeElement === field], [false, 'false', false, true]);
+    await main.press();
+    closeModelSheet({ within: main.page });
+    assert.equal(main.sheet(), null, 'Main leaving the screen takes its list with it');
+    assert.deepEqual(main.calls.scrolled, [], 'and none of it goes anywhere');
+});
+
+test('the pill is one of the row to its capsules: a press closes what is open there, and the list is what is open next', async t => {
+    const main = mainPage(t), { control } = main.waiting;
+    let closed = 0;
+    control.peers = [{ snapClosed: () => { closed += 1; } }];
+    main.feed.scrollTop = 100 * ROW;
+    main.waiting.snapshot(census({ questions: [question('q1'), question('q2', { ts: '2020-01-01T09:30:00Z' })] }));
+    assert.deepEqual([control.el === main.pill, control.isOpen()], [true, false]);
+    await main.press();
+    assert.deepEqual([closed, control.isOpen()], [1, true]);
+    control.snapClosed();  // a capsule opening beside it
+    assert.deepEqual([main.sheet(), control.isOpen()], [null, false]);
+    main.waiting.snapshot(census({ questions: [question('q1')] }));
+    await main.press();
+    assert.deepEqual([closed, control.isOpen()], [2, false], 'a single one is gone to with no strip left open over it');
+});
+
+test('on a phone the list is a sheet from below over a scrim; the scrim, Back and a row each close it and only it', async t => {
+    const main = mainPage(t), layers = shellStack(t);
+    Object.assign(document.documentElement.dataset, { layout: 'stack', pointer: 'coarse' });
+    main.feed.scrollTop = 100 * ROW;
+    main.waiting.snapshot(census({ questions: [question('q1'), question('q2', { ts: '2020-01-01T09:30:00Z' })] }));
+    const scrim = () => find(main.env.mount, node => node.classList?.contains('model-sheet-scrim'));
+    await main.press();
+    assert.deepEqual([main.sheet().dataset.sheet, main.sheet().getAttribute('aria-modal'), document.activeElement === main.sheet()],
+        ['bottom', 'true', true], 'a finger starts on the sheet itself');
+    assert.equal(main.rows().length, 2);
+    scrim().click();
+    assert.deepEqual([main.sheet(), scrim(), main.calls.scrolled], [null, null, []]);
+    await main.press();
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === main.sheet()], [1, true]);
+    layers.back('host-back');
+    assert.deepEqual([main.sheet(), layers.size(), main.calls.scrolled], [null, 0, []], 'Back closes the list and leads nowhere');
+    await main.press();
+    main.rows()[0].click();
+    await nextFrame();
+    assert.deepEqual([main.sheet(), layers.size(), main.feed.scrollTop < 100 * ROW], [null, 0, true], 'a row leads to its card and leaves no layer behind');
+});
+
+test('the open list follows what waits: an answered row leaves, one that stays keeps its place, and it stands on the pill', async t => {
+    const main = mainPage(t);
+    main.feed.scrollTop = 100 * ROW;
+    main.pill.getBoundingClientRect = () => box(700, 32);
+    const [q1, q2, q3, q4] = ['09:00', '09:10', '09:20', '09:30'].map((time, i) => question(`q${i + 1}`, { ts: `2020-01-01T${time}:00Z` }));
+    main.waiting.snapshot(census({ questions: [q1, q2, q4] }));
+    await main.press();
+    Object.defineProperty(main.sheet(), 'offsetHeight', { get: () => main.rows().length * 40 });
+    const titles = () => main.rows().map(row => row.children[0].textContent.match(/q\d/)[0]);
+    const [first, second, last] = main.rows();
+    last.focus();
+    main.waiting.snapshot(census({ questions: [q1, q2, q3, q4] }));
+    assert.deepEqual([titles(), document.activeElement === last], [['q1', 'q2', 'q3', 'q4'], true], 'a new one joins at its own time');
+    assert.equal(main.sheet().style.getPropertyValue('--ui-popup-top'), `${700 - 4 * 40 - 4}px`);
+    // Measuring a sheet's place lets go of the reader's scroll near the list's end, so the same rows are not placed again.
+    main.sheet().style.setProperty('--ui-popup-top', 'as it stood');
+    main.waiting.snapshot(census({ questions: [q1, q2, q3, q4] }));
+    main.scrollTo(100 * ROW - 40);
+    nextFrame();
+    assert.equal(main.sheet().style.getPropertyValue('--ui-popup-top'), 'as it stood', 'nor by the page scrolling under it');
+    second.focus();
+    main.waiting.snapshot(census({ questions: [q1, q3, q4] }));
+    assert.deepEqual([titles(), main.rows()[0] === first, main.shown().text], [['q1', 'q3', 'q4'], true, '3 questions']);
+    assert.equal(document.activeElement, first, 'the focus of a row that left stays in the list');
+    assert.equal(main.sheet().style.getPropertyValue('--ui-popup-top'), `${700 - 3 * 40 - 4}px`, 'its foot stays on the pill');
+    main.waiting.snapshot(census());
+    assert.deepEqual([main.sheet(), main.pill.hidden], [null, true], 'nothing waits: the list goes with the pill');
+});
+
+test('an open list is said again in another language', async t => {
+    const previous = currentPayload();
+    const main = mainPage(t, { windowEvents: true });
+    t.after(() => setDictionary(previous));
+    main.feed.scrollTop = 100 * ROW;
+    main.waiting.snapshot(census({ questions: [question('q1')], actions: [action('restart', { attention_reason: 'restart' })] }));
+    await main.press();
+    setDictionary({ language: 'ru', entries: { 'Needs Resume after the restart.': { text: 'Ждёт Resume после перезапуска.' },
+        'code:time.today': { text: 'Сегодня' }, '{n} waiting for you: show the list': { text: 'Ждут вас: {n}, показать список' } } });
+    window.dispatchEvent(new Event('ouro:language-changed'));
+    assert.deepEqual(main.listed().slice(1), [['Question q1?', ''], 'Сегодня', ['Task restart', 'Ждёт Resume после перезапуска.']]);
+    assert.equal(main.shown().label, 'Ждут вас: 2, показать список');
+    assert.deepEqual(pendingMisses(), [], 'a repaint in another language only reads translations');
 });
 
 test('the pill lands a target below the header\'s frosted edge, as every landing in the room does', async t => {
@@ -698,6 +879,7 @@ test('with no chosen language, the action pill lands on its explicit Resume door
     assert.equal(message.getBoundingClientRect().top, 72, 'the System row lands under the header');
     assert.equal(document.activeElement, door, 'the landing focuses the existing door itself (owner 18.11, A)');
     assert.deepEqual(posts, [], 'focusing the door sends no operation');
+    assert.equal(main.sheet(), null, 'a single one is gone to straight, with no list between');
 });
 
 test('a server locale Intl rejects still paints and lands the waiting pill without a request', async t => {
@@ -796,12 +978,12 @@ test('a late native card takes over the same wait before another census; the pil
     main.scrollTo(0);
     assert.equal(main.shown().text, '4 actions', 'the card\'s wait still counts: each waiting task once');
     const landed = [];
-    for (let i = 0; i < 4; i += 1) {
-        await main.press();
+    for (const id of ['direct', 'split', 'other', 'paused']) {
+        await main.choose(`Task ${id}`);
         landed.push(direct.getBoundingClientRect().top === 72 ? 'card' : 'elsewhere');
         if (landed.at(-1) === 'card') assert.equal(document.activeElement, direct, 'keyboard focus lands on the wait row itself');
     }
-    assert.equal(landed.filter(where => where === 'card').length, 1, 'the pill reaches the card\'s own wait, once a round');
+    assert.deepEqual(landed, ['card', 'elsewhere', 'elsewhere', 'elsewhere'], 'its row reaches the card\'s own wait, and only it');
     // A later read whose wait the card no longer hosts brings its System message back: never lost.
     onCard.delete('direct:w-direct');
     main.waiting.snapshot(census({ actions: [access('direct', { 'w-direct': wait('w-direct') })] }));
@@ -2339,9 +2521,10 @@ test('a row no census names now keeps its message but its Project reference lead
 test('an off-window question mounts at its own date (Project) or opens through its canonical read (Main\'s own)', async t => {
     const revealed = [];
     const native = { task_id: 'main-task', quiz_id: 'q-native', chat_id: 1, native: true, quiz_state: 'open',
-        ts: '2020-01-01T11:00:00Z' };
+        ts: '2020-01-01T11:00:00Z', question: 'Main\'s own?' };
     let main = null;
     main = mainPage(t, { revealQuestion: async (taskId, quizId, options) => {
+        if (!taskId) return false;  // the list opening: no question, only an end to an older reveal
         revealed.push([taskId, quizId, options]);
         await turn();
         main.card(native);
@@ -2357,19 +2540,49 @@ test('an off-window question mounts at its own date (Project) or opens through i
     const project = question('project', { ts: '2020-01-01T10:00:00Z' });
     main.waiting.snapshot(census({ questions: [project, native] }));
     assert.equal(main.shown().text, '2 questions');
-    await main.press();
+    await main.choose('Question project?');
     assert.deepEqual([main.calls.mounted, revealed], [[project], []], 'the Project row mounts its feed copy');
     const copy = find(main.feed, node => node.dataset.quizId === 'project');
     assert.equal(main.feed.children.indexOf(copy.parentNode), 1, 'at its own date');
     assert.deepEqual([copy.parentNode.getBoundingClientRect().top, document.activeElement], [72, copy.children[0]]);
-    await main.press();
+    await main.choose('Main\'s own?');
     assert.deepEqual([main.calls.mounted.length, revealed], [1, [['main-task', 'q-native', { focus: 'question', atHead: true }]]],
         'Main\'s own question opens through its canonical read, focusing the question rather than its answer field');
     const own = find(main.feed, node => node.dataset.quizId === 'q-native');
     assert.deepEqual([own.parentNode.getBoundingClientRect().top, document.activeElement], [72, own.children[0]]);
-    await main.press();
+    await main.choose('Question project?');
     assert.deepEqual([main.calls.mounted.length, revealed.length], [1, 1], 'a copy already in the feed is only scrolled to');
     assert.equal(copy.parentNode.getBoundingClientRect().top, 72);
+});
+
+test('a question still being read does not land once the list is opened again', async t => {
+    const native = { task_id: 'main-task', quiz_id: 'q-native', chat_id: 1, native: true, quiz_state: 'open',
+        ts: '2020-01-01T11:00:00Z', question: 'Main\'s own?' };
+    const reads = [], landed = [];
+    let navigation = 0;
+    // The question owner's rule (chat_decision.js revealQuestion): the newest one voids the older, one naming no question too.
+    const main = mainPage(t, { revealQuestion: async taskId => {
+        const mine = ++navigation;
+        if (!taskId) return false;
+        await new Promise(resolve => reads.push(resolve));
+        if (mine !== navigation) return false;
+        landed.push(taskId);
+        return true;
+    } });
+    main.feed.scrollTop = 100 * ROW;
+    main.waiting.snapshot(census({ questions: [question('q1'), native] }));
+    const pick = async () => { await main.press(); main.rows().at(-1).click(); await turn(); };
+    await pick();
+    assert.deepEqual([reads.length, main.sheet()], [1, null]);
+    await main.press();
+    reads[0]();
+    await turn();
+    assert.deepEqual([landed, main.rows().length], [[], 2], 'the open list keeps the reader');
+    await main.press();
+    await pick();
+    reads[1]();
+    await turn();
+    assert.deepEqual(landed, ['main-task'], 'the choice made last is the one that lands');
 });
 
 test('an independently mounted Main question does not renew a pill landing the reader cancelled', async t => {
@@ -2498,9 +2711,7 @@ test('a question the pill lands on, mounted before or by the press, asks its own
     const later = question('later', { ts: '2020-01-01T10:00:00Z' });
     main.waiting.snapshot(census({ questions: [question('loaded', { ts: '2020-01-01T09:00:00Z' }), later],
         actions: [action('paused')] }));
-    await main.press();
-    await main.press();
-    await main.press();
+    for (const title of ['Question loaded?', 'Question later?', 'Task paused']) await main.choose(title);
     assert.deepEqual(main.calls.mounted, [later], 'the off-window copy mounts on its press');
     assert.deepEqual(main.calls.addressed, [['task-1', 'loaded'], ['task-1', 'later']]);
 });

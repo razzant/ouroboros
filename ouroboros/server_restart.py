@@ -19,6 +19,7 @@ from typing import Any, Dict
 from ouroboros import (body_adoption, claudexor_daemon, claudexor_runtime, config, engine_pin_policy, host_notice, remote_engines,
                        store_switch)
 from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
+from ouroboros.launch_roots import packaged_body
 from ouroboros.server_process import (
     DATA_DIR, _owner_restart_requested, _request_restart_exit, _restart_requested, end_task_runs, log,
     restart_notice,
@@ -522,6 +523,8 @@ def _next_generation_pin():
     generation boots the candidate commit: its pin is read from that commit
     (``body_adoption.bound_candidate_file``), through the same validating parser.
     """
+    if packaged_body(config.REPO_DIR):  # a switch or adoption an earlier checkout left in this data moves no package
+        return claudexor_runtime.load_runtime_pin()
     intent = store_switch.read_switch_intent(DATA_DIR)
     if intent is not None:
         return store_switch.next_engine_pin(config.REPO_DIR, intent["target_sha"])
@@ -589,9 +592,9 @@ def _managed_update_pending_kwargs() -> dict:
 
 
 def _safe_restart_serialized(safe_restart_fn, *, reason: str, unsynced_policy: str):
-    """Serialize checkout/reset with update apply; only a landed update may restart. A managed deployment's
-    restart neither applies nor clears an update intent recorded before it was managed (it waits, untouched)."""
-    from ouroboros.deployment_policy import body_replacement_refusal
+    """Serialize restart with update apply. A checkout keeps its update markers in its own .git. If an administrator
+    has since taken over, leave its intent untouched. A package has no checkout to reset."""
+    from ouroboros.deployment_policy import MANAGED_BODY, body_owner, body_replacement_refusal
     from supervisor import git_ops
     from supervisor.update_merge import acquire_update_lock, read_update_tx_strict, release_update_lock
 
@@ -622,8 +625,8 @@ def _safe_restart_serialized(safe_restart_fn, *, reason: str, unsynced_policy: s
                 "restart was deferred rather than applying an orphaned update."
             )
         if status == "valid" and str(tx.get("phase") or "") not in _RESTARTABLE_UPDATE_PHASES:
-            managed = " It began before this deployment was managed; its administrator resolves it." if body_replacement_refusal() else ""
-            return False, f"Managed update merge is still being resolved; restart was deferred.{managed}"
+            whose = " It began before this deployment was managed; its administrator resolves it." if body_owner() == MANAGED_BODY else ""
+            return False, f"Managed update merge is still being resolved; restart was deferred.{whose}"
         outcome = safe_restart_fn(reason=reason, unsynced_policy=unsynced_policy)
         refusal = outcome[0] and restart_preflight(DATA_DIR, getattr(git_ops, "REPO_DIR", ""))  # S10a: before teardown
         return (False, refusal) if refusal else outcome
@@ -863,15 +866,14 @@ def _perform_supervisor_restart(server,
     evolution_restart: bool = False,
 ) -> None:
     """Graceful shutdown + exit(42) (the post-drain tail; never sleeps)."""
+    from supervisor.evolution_lifecycle import check_evolution_authority, note_package_restart
+
     st = ctx.load_state()
-    marker = server.read_json_dict(
-        server.pathlib.Path(ctx.DRIVE_ROOT) / "state" / "pending_restart_verify.json"
-    ) or {}
-    claim = (
-        marker.get("evolution_claim")
-        if evolution_restart and marker.get("reason") == restart_reason
-        else {}
-    )
+    claim = {}
+    if evolution_restart and not packaged_body():
+        marker = server.read_json_dict(server.pathlib.Path(ctx.DRIVE_ROOT) / "state/pending_restart_verify.json") or {}
+        if marker.get("reason") == restart_reason:
+            claim = marker.get("evolution_claim")
     claim = claim if isinstance(claim, dict) else {}
     if evolution_restart and not claim:
         release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "evolution_receipt_missing")
@@ -881,8 +883,6 @@ def _perform_supervisor_restart(server,
                                  progress_meta=said)
         return
     if claim:
-        from supervisor.evolution_lifecycle import check_evolution_authority
-
         authority = check_evolution_authority(
             str(claim.get("campaign_id") or ""),
             str(claim.get("transaction_id") or ""),
@@ -948,6 +948,7 @@ def _perform_supervisor_restart(server,
         reopen_queue_returns("planned_restart")  # no exit follows: this generation keeps admitting
         handoff.resume_inline()
         raise
+    note_package_restart(ctx.DRIVE_ROOT, restart_reason)
     server._request_restart_exit()
 
 

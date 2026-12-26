@@ -252,6 +252,34 @@ def test_status_keeps_both_columns_of_its_first_row(world, change, row):
     assert registry.execute("vcs_read", {"action": "status"}).startswith("VCS target:")  # a clean tree has no row
 
 
+def test_a_name_is_read_as_it_is_written(world):
+    """Git gave a Russian name as digits, "\\320\\276\\321\\202", and a summary cut it in the middle of them: whoever read
+    it could not open the file."""
+    registry, _ctx, _system, project = world
+    git(project, "config", "core.quotePath", "true")  # as Git does unasked
+    (project / "папка").mkdir()
+    for name in ("отчёт.md", "план на март.md", "папка/смета.csv"):
+        (project / name).write_text("one\n", encoding="utf-8")
+    (project / "фото.bin").write_bytes(b"\x00one")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "three files")
+    for name in ("отчёт.md", "план на март.md"):
+        (project / name).write_text("two\n", encoding="utf-8")
+    (project / "папка" / "смета.csv").unlink()
+    (project / "фото.bin").write_bytes(b"\x00two")
+    (project / "новый.txt").write_text("one\n", encoding="utf-8")
+    shown = registry.execute("vcs_read", {"action": "status"})
+    assert shown.split("\n\n")[0].split("\n") == [
+        " M отчёт.md", " D папка/смета.csv", ' M "план на март.md"', " M фото.bin", "?? новый.txt"], shown  # a space is still quoted
+    for tool, call, line in (
+            ("vcs_read", {"action": "diff"}, "+++ b/отчёт.md"), ("vcs_read", {"action": "diff", "stat": True}, " отчёт.md "),
+            ("vcs_read", {"action": "diff", "name_only": True}, "папка/смета.csv\nплан на март.md\nфото.bin"),
+            ("vcs_read", {"action": "show"}, "+++ b/папка/смета.csv"), ("vcs_read", {"action": "show", "stat": True}, " отчёт.md "),
+            ("vcs_read", {"action": "show", "name_only": True}, "план на март.md"), ("vcs_revert", {"sha": "HEAD"}, " отчёт.md ")):
+        shown = registry.execute(tool, call)
+        assert line in shown and "\\3" not in shown, shown
+
+
 def test_historical_protected_file_blocks_file_blame_show_and_diff(world):
     _registry, ctx, _system, project = world
     secret = project / "private" / "secret.txt"

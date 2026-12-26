@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.22
+version: 1.6.25
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -58,7 +58,11 @@ message you can Reply to; only intake Ouroboros cannot confirm gets a bot notice
 photos, videos, documents, typing state, subagent cards, quiz cards, and opt-in notifications are mirrored back to that owner;
 a link to a skill's sign-in or an MCP server's card inside Ouroboros arrives as a line saying where to finish it on the computer running Ouroboros. A helper's own final report
 stays in the app, where its card shows it; Ouroboros's answer speaks for it, while a helper's
-message to you, question or file still comes here. A helper's card and its notices for work begun
+message to you, question or file still comes here. A host notice inside a helper's card (a
+failure, a late review) comes only once its root task is known to have ended and is no longer Finalizing.
+One held back when the bridge first runs this check, also because that root could not be read, stays on
+the card and is not sent later; one queued before the check could run (the settings were damaged) is
+judged when its turn comes. A helper's card and its notices for work begun
 from this chat also come in Telegram-only mode, from a Project room too, but only through the bot and
 chat that took the message that began it; the card quotes nothing. Telegram's typing
 indicator stays on while a reply you asked for, mirrored to this chat, is actively
@@ -77,15 +81,17 @@ card, the first item (with its caption) answers, later items skip the download w
 notice once answered, and non-reply album updates or non-quiz media continue separately. A caption
 longer than Telegram takes beside its media goes first, whole, as its own message.
 
-A message Ouroboros could not take (it is starting or restarting, its store is busy, a rate limit) keeps its
-place: the bridge delivers the same one again, in order, and a wait longer than a quarter of a minute is said
-once. Only what Ouroboros may already have taken is never sent again.
+A message Ouroboros could not take (it is starting or restarting, its store is busy, a rate limit), or gave no
+answer about within a minute, keeps its place: the bridge delivers the same one again, in order, until there is
+an answer, and says a wait longer than a quarter of a minute once. Ouroboros knows a message by its number and
+takes it once, however often it comes. A failure it answers with, or a message a restart took with it, is said and
+not sent again, and a button press that got no answer is not sent again either.
 
 Owner `/panic` is available in every command mode, including strict. It goes ahead of everything received,
 and is heard within about a second while a file or another message is still on its way. What you sent before
 it and Ouroboros had not taken by then, a button press included, starts nothing: after the next start one line
 under that `/panic` says to send it again if you still want it. It is sent once: through the Host Service or,
-where that is closed (an ordinary restart) or silent, straight to the emergency door of the process the bridge
+where that is closed (an ordinary restart), silent or broken, straight to the emergency door of the process the bridge
 runs in, with the same owner check; a refusal of the service's own stands. Only while Ouroboros cannot say yet who its
 owner is does the phone hear that nothing is stopped; the same Panic is then asked again every second, before anything
 else goes on, and the phone hears when it is taken. A start answers what stood before it: a Panic dated before
@@ -172,7 +178,8 @@ message continues from its first part that did not arrive. When the answer is lo
 after a request was sent (a timeout, a dropped connection, a server error), the
 message or edit may already be on the phone, so nothing is sent again for it. One
 still waiting after a day is no longer sent, nor one that mirroring settings changed to
-leave out while it waited. Delivery, in the Telegram skill's settings, says what waits and
+leave out while it waited, nor a helper's notice whose root task is open again, or cannot be
+read and was never read as ended. Delivery, in the Telegram skill's settings, says what waits and
 whether the outbox can save; Delivery issues lists each recent one whose delivery was not
 confirmed (without a clear answer it may still have arrived), never its words: when, what,
 from which room, how many parts arrived, what happened, and where its content is: in the
@@ -270,8 +277,8 @@ its whole tree: `$3.42` when final, `up to $3.42` while costs may still arrive,
 `Tracked:` when some step has no price; an unknown cost adds nothing.
 The bridge sends Wrap up's saved-work receipt, which the host types as a terminal
 receipt, even with progress mirroring off; other card rows still follow that toggle.
-So it does the host's two lines about a reply asked for here whose model is out of reach:
-that it waits, once a minute of redials has not helped, and that the model answers again.
+So it does the host's lines about a reply asked for here that waits for its model: what it
+waits for, what the owner can do, and once that the model answers again.
 The bridge sends no finish notification for a run that finished quietly.
 The bridge paints the Mini App's connecting page in the interface's light or dark:
 the Mini App's saved Light or Dark, else Telegram's own, as the page that follows it does.
@@ -280,7 +287,7 @@ Ouroboros's own technical notes included, arrive without sound, every authored m
 stays its own message, and only a one-message progress note is replaced, by the next one
 of its task episode and reply origin (Continue episodes stay separate). If an older read of the
 same run arrives during that episode, it neither replaces the note nor creates a new one.
-Questions, files and problems keep their sound. A question card is the
+Questions, files, problems and a reply that waits for the owner keep their sound. A question card is the
 answer's receipt: it shows the answer Ouroboros recorded, never the words or option sent
 from here, and whether its delivery is saved for the task, pending or unknown; no line
 says the task read it. A tap also gets a toast. A tap or a reply gets one message
@@ -353,8 +360,17 @@ translation when the language, key and English agree.
 A host notice arrives as the host's one line (`ouroboros/host_notice.py`): its
 phrase and its next step, each translated before they are joined; its raw details stay behind
 Details in the web. A notice's one-line instruction (the Git command that puts kept local
-changes back after an update) comes under the line, after a blank line, as plain text; the
-details never do. The retired bridge-only `TELEGRAM_LANGUAGE` setting is migrated once.
+changes back after an update) comes under the line, after a blank line, as plain text. After a
+rollback that command comes only in the paired private chat that mirrors everything; wherever else the
+notice arrives (a group, a Telegram-only or unpaired mirror), it brings only its phrase. A bridge too old
+to save it for a restart gets the phrase too; if the bridge could not choose its first request (for
+example, without a bot token), only the phrase may be retried. Before the rollback's restart the loaded
+bridge saves the notice on this computer, and the next start sends it through the same bot to the same
+chat or not at all. Telegram can still miss it: the bridge may not be loaded yet (a start without a
+model provider), the save may fail or take over 5 seconds, and a restored version before 7.11 has no
+outbox. Earlier releases from 7.11 on, once restored, also stop if the chat changed, but would send it
+through a replaced bot. The restored version may add its own report of the rollback; 7.11's includes
+Git's details. The retired bridge-only `TELEGRAM_LANGUAGE` setting is migrated once.
 
 The bridge starts the Mini App when the Ouroboros server is a container's
 PID 1 without an init. PID 1 counts as the server only when the host named
@@ -419,7 +435,7 @@ state is copied or changed. Installations that use `telegram-bridge` or
 `telegram-miniapp-poc` must disable or remove those skills before enabling this
 one.
 
-On the Telegram skill's card, choose **⋮ → Settings** to open its form. If Telegram requires a proxy, enter
+On the Telegram skill's card, choose **⋯ (More actions) → Settings** to open its form. If Telegram requires a proxy, enter
 `TELEGRAM_PROXY` as `scheme://[user:password@]host[:port]` (`socks5`, `socks5h`,
 `http` or `https`; SOCKS needs an explicit port). Leave the masked field empty
 to keep a saved value, or use **Clear saved Telegram proxy** to remove it.

@@ -680,6 +680,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             fit_candidate=fit_candidate, drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs).parent,
             task_id=ctx.task_id, trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),
             exposed_units=observed.get("exposed_units"), written_at=proposal.get("written_at"),
+            rebound_sha256=observed.get("rebound_view_sha256") or "",
         )
         from ouroboros.context_source_view import fold_note_position, retire_host_rows_after_fold
         candidate = retire_host_rows_after_fold(candidate, receipt, observed_messages=observed["messages"],
@@ -1007,7 +1008,7 @@ def _loop_exit_after_exception(
     transport_episode: Optional[TransportWaitEpisode],
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Return a refused opening as its own notice. Outside the model-call try, route controls ending tool
-    admission or a budget hold through the same no-call deadline/stop rails as a live wait. Re-raise already
+    admission or a budget hold through the same deadline/stop rails as a live wait. Re-raise already
     routed controls (including Stop for supervisor settlement) and all other errors with their loop evidence."""
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted, propagate_model_control
@@ -1169,9 +1170,10 @@ def _handle_model_wait_control(
 
     previous = getattr(error, "previous_error", None)
     sent = getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES
-    if (reason == "finalize_requested" and first_line == REASON_OWNER_REQUESTED_FINALIZATION and not sent
+    if (reason == "finalize_requested" and not sent
             and (previous is None or isinstance(previous, PhysicalDispatchInterrupted))):
-        # Wrap up after the drain can still use its bounded finalizer if admission never sent. An open wait has its
+        # A request to finish after the drain, my human's Wrap up or a limit of the host, can still use its bounded
+        # finalizer if admission never sent, as one that lands between rounds does. An open wait has its
         # own terminal. Otherwise a stale error-kind alone does not fence the summary, but a physical loss does,
         # even before the fallback walk returns an episode and after the next route clears the last error projection.
         usage = ctx.accumulated_usage

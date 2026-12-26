@@ -36,5 +36,7 @@ runs:
       with:
         name: shard-plan-${{ github.run_id }}
         path: ${{ runner.temp }}/shard-plan/
-        retention-days: 7
+        # As long as the build artifacts from which ci.yml's `release` can still publish: the macOS shards of a
+        # release read this plan only after publication.
+        retention-days: 30
         if-no-files-found: error

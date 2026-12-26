@@ -94,27 +94,37 @@ const REFUSAL_BASES = { provider_stated: 'stated by the provider in a refusal',
 const sourceWords = (window) => (window.source !== 'refusal' ? WINDOW_SOURCES[window.source]?.[0] || window.source
     : Object.hasOwn(REFUSAL_BASES, window.basis) ? REFUSAL_BASES[window.basis] : 'from a refusal, basis unknown');
 const tokenWords = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+// The day of a stored instant in owner words; '' when it cannot be read.
+const shortDay = (stamp) => {
+    const date = new Date(stamp);
+    return Number.isNaN(date.getTime()) ? '' : tx(date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }));
+};
 
 /** The route's window in owner words, from the projection's typed fields (never catalogue arithmetic): the window,
  *  where it comes from (a refusal's number: stated by the provider, derived, or its basis not recorded), the usable
- *  input, a source that disagrees and an old confirmation no longer used; the observation stamps stay in the
- *  projection's record. */
+ *  input, a source that disagrees and an old confirmation no longer used. A window a sign-in's last reply stated
+ *  names that reply's day; other observation stamps stay in the projection's record. */
 export function modelContextNote(preview) {
     const window = preview?.window;
-    // A read that named no window (Claude Code's source publishes none): the role's own number is the one way to say it.
+    // A read that named no window (Claude Code before a reply has stated one): the role's own number is the one way to say it.
     if (!window?.tokens) return `Context limit not known for this route.${preview ? ' Enter it here and this role sizes its requests by it.' : ''}`;
     const usable = Number.isFinite(window.usable) ? window.usable : window.tokens - (window.reserve || 0);
     const other = window.contradiction;
     const retired = Number(window.retired_ack?.window_tokens) || 0;
     const inheritance = preview.window_inheritance;
     const role = inheritance?.role === 'main' ? 'Main' : inheritance?.role === 'light' ? 'Light' : '';
-    const source = role && window.source === 'user_setting' ? fmt('inherited from {role}', { role }) : sourceWords(window);
-    return `Window ${tokenWords(window.tokens)} tokens (${source}) · ${tokenWords(usable)} usable for input`
-        + (role && inheritance.limited_by_account ? ` · ${fmt(window.source === 'provider_metadata'
+    const day = window.from_reply ? shortDay(window.observed_at) : '';
+    const source = role && window.source === 'user_setting' ? 'inherited from {role}'
+        : window.from_reply ? (day ? 'from a reply on {day}' : 'from a reply') : sourceWords(window);
+    // One sentence for the translator, whatever it names: never a translated part inside an English line.
+    const said = `Window ${tokenWords(window.tokens)} tokens (${source}) · ${tokenWords(usable)} usable for input`
+        + (role && inheritance.limited_by_account ? ` · ${window.from_reply
+            ? '{role} is set to {window}; the reply stated a smaller one' : window.source === 'provider_metadata'
             ? '{role} is set to {window}; this account has a smaller confirmed window'
-            : '{role} is set to {window}; this account uses a smaller window', { role, window: tokenWords(inheritance.tokens) })}` : '')
+            : '{role} is set to {window}; this account uses a smaller window'}` : '')
         + (other ? ` · ${WINDOW_SOURCES[other.source]?.[1] || `${other.source} says`} ${tokenWords(other.tokens)}` : '')
         + (retired ? ` · old confirmation ${tokenWords(retired)} not used` : '');
+    return said.includes('{') ? fmt(said, { role, day, window: tokenWords(inheritance?.tokens) }) : said;
 }
 
 // What a route's server showed of its chat template (the preview's `route_notes`, ouroboros/local_role_order.py): a
@@ -139,8 +149,7 @@ const TOOL_SOURCES = {
  *  leaves the composed words alone): each fact dated, then its step; empty without one. */
 export function routeNoteInto(element, preview) {
     const said = (preview?.route_notes || []).map((note) => {
-        const date = new Date(note.seen);
-        const seen = Number.isNaN(date.getTime()) ? '' : tx(date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }));
+        const seen = shortDay(note.seen);
         const fact = note.fact === 'turns' ? REBUILT : note.fact === 'tools' && TOOL_SOURCES[note.source];
         const step = note.fact === 'tools' && TOOL_STEPS[note.path];
         return fact && seen ? [fmt(fact, { seen }), step ? fmt(step) : ''].filter(Boolean).join(' ') : '';

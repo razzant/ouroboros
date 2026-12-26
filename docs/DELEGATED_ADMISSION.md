@@ -33,7 +33,11 @@ snapshot. Git uses a linked worktree at a commit of the target files (`subagent_
 for investigations and task copies): shallow/partial clones work, and concurrent target edits do not affect it.
 A result commit awaits explicit integration; release retains named evidence, with native disposition leaving
 cleanup to custody GC. `workspace: in_place` (Git writers only) uses the starter's write root: edits land
-immediately, writers mix, undo uses Git, and no capture is owed. The receipt and `resource_ref` record it.
+immediately, writers mix, undo uses Git, and no capture is owed. An omitted `workspace` means it only where
+that root already is the starter's own private copy (a `self_worktree` helper's, whose whole result its parent
+decides on), the engine runs on this computer, no other direct writer may be live there, the continued run had no copy,
+and it is no copy of the body whose starter may not write protected paths; everywhere else it means the snapshot, and it refuses nothing
+(`delegate_directory.placed_workspace`). The receipt and `resource_ref` record it.
 Ordinary folder writers default to `direct` (`live`), identical to explicit `direct` without a scope.
 `copy` uses `envelope` and needs nonempty scope (`.` for all).
 
@@ -208,10 +212,11 @@ rides separately as the private snapshot (for `in_place`, the target itself) in
 `execution.workspaceRoot`. That registration
 is the USER'S identity, not a disposable snapshot: it is marked `project_persistent`
 (`delegate_registration_policy.persistent_registration` — stable execution workspace
-plus `workspace_write`), and retirement honours the marker at settlement and proven-unsent
-preparation. An error answering an entered POST preserves the registration: accepted-work
-lookup may bind its run or job for ordinary observation and settlement; a failed or missing
-lookup proves no non-admission. The ownership duty is discharged durably
+plus `workspace_write`), and retirement honours the marker at settlement and for a start proven
+unsent: its POST was not entered, or a first one never connected. Otherwise an entered POST
+preserves the registration: accepted-work lookup may bind its run or job for ordinary
+observation and settlement; a failed or missing lookup proves no non-admission.
+The ownership duty is discharged durably
 (`PROJECT_RETIRED` with `project_kept: true`) without
 deleting the project, and any persistent sharer makes the shared project undeletable for
 its non-persistent siblings. Durable records written before the marker existed fall back
@@ -444,7 +449,7 @@ receipt. Prompt paths select nothing. Engine documents: `attachment_paths` (§3a
   a worktree within it, `path` a literal relative scope; empty uses the default/whole
   worktree. `range.json` binds endpoints, trees, statuses, paths (`path_base64` if
   needed), patch size/SHA-256 and any lossless UTF-8 view and inverse. The full binary
-  patch uses full indexes, short gitlinks, no renames, textconv or external diff.
+  patch uses full indexes, short gitlinks, names as they are written, no renames, textconv or external diff.
   Ambiguous Windows spellings refuse. Managed/Docker lacks equivalent path admission.
   Retained bytes survive ref movement or restaging; fresh rendering can differ.
 
@@ -771,10 +776,13 @@ and pending work. Saved cognition defers replay. `delegate_accepted.py` looks up
 accepted work even for live/paused owners; lookup and replay are separate admissions,
 both subject to process Stop. Publish STARTED once under the actor lock; a run held
 only by its process accounts on that row. A fresh local credit START refused before
-worker handoff gets one more attempt to close local custody. If the lock or store
-is still busy, the sender cannot
-record non-dispatch. The invocation and its resources can then remain held indefinitely:
-a lookup cannot find a command that never left the host. A changed decision also holds it.
+worker handoff gets one more attempt to close local custody. If the lock or store is still
+busy, or the decision changed, the invocation and its resources can remain held indefinitely:
+a lookup cannot find a command that never left the host. A fresh unclaimed local run or thread
+turn create, credit-bearing too, closes itself if it never connected, unless its replay is on
+record first; a replay's or a review Continue's own failure proves nothing. A run START without
+that proof closes in the periodic pass only by the answer its ended sender saw
+(`delegate_unsent_start.py`): a miss only opens that reading; any gap stays unknown.
 A fresh credit start checks money outside the launch lock, then controls and the
 frozen cap inside. Contention retries these checks, never the start or the POST.
 Preparation leaves a second of headroom on a narrowing clock when possible;

@@ -24,7 +24,7 @@ def source(call_id="read", text="exact evidence " * 500):
 def test_complete_source_survives_real_transport_syntax(dialect):
     from ouroboros.llm import LLMClient
 
-    canonical = source()
+    canonical = source(text='<img src="data:image/png;base64,iVBORw0KGgo="> ' * 500)  # a page that embeds one is text
     client = LLMClient.__new__(LLMClient)
     if dialect == "custom":
         from ouroboros.openai_chat_custom import project_function_tools_to_openai_custom, project_messages_for_openai_custom
@@ -317,7 +317,6 @@ def test_a_part_this_reader_cannot_encode_leaves_its_whole_unit_unproven(monkeyp
     other = source("near", "neighbour evidence") + _unencodable(part, "other.py", two_calls=two_calls)
     for label, sent in (("other content", other), ("same send", canonical)):
         assert cc.exposed_context_units(canonical, sent) == (_ref(near),), label
-        assert cc.exposed_context_units_from_atoms(canonical, cc._source_atoms(sent)) == (_ref(near),), label
     assert canonical == before
 
 
@@ -985,9 +984,10 @@ def test_an_active_native_twin_claims_its_own_copy_and_is_never_proven(tmp_path,
     # Chat and Responses keep call IDs; the serial named lane and Live evidence do not distinguish this pair.
     proven = sent == "both" or (sent == "plain_only" and lane in {"openai-compatible", "responses"})
     shown = _exposed(tmp_path, lane, view, delivered)
-    # Eviction makes the attachment an ordinary caption row. Its delivery is independent of either exchange.
+    # The attachment, its pixels or the note an eviction left, is a row its caption tells. Its delivery is independent
+    # of either exchange.
     caption_refs = [_ref(u) for u in cc.context_units(view, scope="dialogue") if attachment and u.start == u.end == 4]
-    assert len(caption_refs) == int(attachment == "evicted")
+    assert len(caption_refs) == int(bool(attachment))
     assert shown == ([_ref(plain)] if proven else []) + (caption_refs if sent != "plain_only" else [])
     if attachment == "inline" and sent == "plain_only":
         opening, interlude, result = active

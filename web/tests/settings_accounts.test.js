@@ -2,23 +2,27 @@
 // settings_secrets.js; docs/DESIGN.md "Settings"): the list, a provider's page, a key's page and the stored keys, each
 // mounted the way the shell mounts it, against a server that answers like the settings server with its receipt.
 // What must never happen by itself is proved in both directions: showing the list reads no status, starts no daemon
-// and calls no provider, while a provider's page observes accounts/quota independently of full discovery and wake.
+// and calls no provider (a recovery on screen is followed by status reads alone), while a provider's page observes
+// accounts/quota independently of full discovery and wake.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { LOCATION_REFUSAL_SENTENCE, claudexorStatus } from '../modules/claudexor_status_store.js';
 import { accountGroups, destroyHarnessAccounts, familyAction, harnessFamilyMarkup } from '../modules/harness_accounts.js';
-import { otherKeyRows, providerLead, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
+import { applyPayload, setMissTransport, translateNow } from '../modules/i18n.js';
+import { accountMarkHtml, otherKeyRows, providerLead, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
 import { editorLine, keyHeads, keyPath, keyTitle, parseKeyPath, referencesLine, setKeyEnabled } from '../modules/settings_connections.js';
-import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { bindSettingRows, commitSetting, forgetSettingRows, readSettings, settingsSnapshot } from '../modules/settings_controls.js';
 import { isQwenCloudUrl, qwenCloudDraftProblem } from '../modules/qwencloud_preset.js';
+import { createSectionLevels } from '../modules/section_levels.js';
+import { readSkills, skillForms } from '../modules/settings_extension_forms.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from '../modules/settings_provider_cards.js';
 import { HAND_WRITTEN, ROWS, rowById } from '../modules/settings_rows.js';
-import { secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
+import { bindSecretRows, secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
 import { SAVE_ACK_MS } from '../modules/ui_primitives.js';
-import { pendingMisses } from '../modules/i18n.js';
+import { fmt, pendingMisses } from '../modules/i18n.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { Stub } from './helpers/settings_dom.js';
 import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
@@ -62,8 +66,18 @@ function statusAnswer({ daemon = { state: 'running', engine_version: '3.8.0', ru
         quota_absences: [] };
 }
 
+/** What the settings server takes for its own mask of a stored key (secret_masking.looks_masked_settings_secret), and the
+ *  mask it shows for one (mask_settings_secret): it counts characters, as Python does. */
+const takenForMask = (key, value) => {
+    const text = Array.from(value.trim()), said = text.join('');
+    return said === '***set***' || (!/PASSWORD|CREDENTIALS/.test(key) && (said === '***' || (text.length === 11 && said.endsWith('...'))));
+};
+const maskOf = (key, value) => (/PASSWORD|CREDENTIALS/.test(key) ? '***set***'
+    : Array.from(value).length > 8 ? `${Array.from(value).slice(0, 8).join('')}...` : '***');
+
 /** The settings server: the document as a read masks it, tokens, a receipt for every write, and a 409 for a list that
- *  changed since the token was read. Every request is recorded. */
+ *  changed since the token was read. A stored key sent as its mask, or as the very value it holds, changes nothing, and
+ *  the answer is the same for both. Every request is recorded. */
 function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
     forgetSettingRows();
     const env = setup(t);
@@ -73,7 +87,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
             GITHUB_REPO: 'studio/home', TEAM_HOOK: 'https://hook', OUROBOROS_MODEL: 'openrouter::z-ai/glm-5.3',
             OUROBOROS_CONNECTIONS: [{ kind: 'openrouter', name: 'research-credits', label: 'Research credits', api_key: 'sk-or-second' }], ...values },
     };
-    const secret = (key) => /KEY|TOKEN|HOOK|PASSWORD|CREDENTIALS/.test(key);
+    const secret = (key) => /KEY|TOKEN|HOOK|PASSWORD|CREDENTIALS/.test(key), shown = (key, value) => (/_API_KEY$/.test(key) ? MASK : maskOf(key, value));
     state.document = () => {
         const now = state.values;
         // The server reads a row's kind and name without the blanks around them (provider_connections.find_row).
@@ -90,7 +104,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
                     // The server's own reading of a private compatible key: its consent stands for the address it has.
                     ...(state.unidentified ? { unidentified: { ...state.unidentified, admission: row.continue_unconfirmed && row.continue_unconfirmed === row.base_url ? 'consent' : '' } } : {}) }))];
         });
-        return { ...Object.fromEntries(Object.entries(now).map(([key, value]) => [key, secret(key) && value ? MASK : structuredClone(value)])),
+        return { ...Object.fromEntries(Object.entries(now).map(([key, value]) => [key, secret(key) && value ? shown(key, value) : structuredClone(value)])),
             OUROBOROS_CONNECTIONS: now.OUROBOROS_CONNECTIONS.map((row) => ({ ...row, ...(row.api_key ? { api_key: MASK } : {}) })),
             _meta: { connections, effects: { GITHUB_REPO: 'now', GITHUB_TOKEN: 'now', TEAM_HOOK: 'next_task', OUROBOROS_CONNECTIONS: 'next_call' },
                 tokens: { OUROBOROS_CONNECTIONS: `list-${state.revision}`, GITHUB_REPO: 'repo-1' },
@@ -118,7 +132,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
                         ? { api_key: state.values[key].find((old) => old.kind.trim() === row.kind && old.name.trim() === row.name)?.api_key || '' } : {}) }));
                     state.revision += 1;
                     changes[key] = { withheld: 'structure', token: `list-${state.revision}` };
-                } else {
+                } else if (!(secret(key) && (takenForMask(key, value) || state.values[key] === value))) {
                     changes[key] = secret(key) ? { withheld: 'secret' } : { old: state.values[key], new: value, token: 'repo-2' };
                     state.values[key] = value;
                 }
@@ -127,8 +141,8 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
             const id = wanted?.connection_edit?.split('#')[0];
             if (state.advanceBuiltinRevision && id && !id.includes('@') && !Object.hasOwn(changed, 'OUROBOROS_CONNECTIONS')) state.bindingVersion += 1;
             const installed = state.document()._meta.connections.find((row) => row.id === id)?.edit_revision;
-            return response({ status: 'saved', saved: true, changes, ...(installed ? { connection_edit: installed } : {}),
-                ...(state.references ? { connection_references: state.references } : {}) });
+            return response({ status: 'saved', saved: true, changes, ...(Object.keys(changes).length ? {} : { no_changes: true }),
+                ...(installed ? { connection_edit: installed } : {}), ...(state.references ? { connection_references: state.references } : {}) });
         }
         if (path === '/api/settings/github-origin' && state.githubOrigin) return response(await state.githubOrigin(method, body, init.headers));
         if (path === '/api/extensions') return response({ skills, live: { settings_sections: [] } });
@@ -143,7 +157,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
         }
         if (path === '/api/claudexor/wake') { state.wakes += 1; state.onWake?.(); return state.wakeAnswer?.() ?? response(statusAnswer()); }
         if (path === '/api/claudexor/maintenance/harnesses') return state.inventoryRefused
-            ? response({ error: { code: 'daemon_unreachable', message: typeof state.inventoryRefused === 'string' ? state.inventoryRefused : 'The engine is not running.' } }, 503)
+            ? response({ error: { code: state.inventoryCode || 'daemon_unreachable', message: typeof state.inventoryRefused === 'string' ? state.inventoryRefused : 'The engine is not running.' } }, 503)
             : state.executableGone
                 // The engine's own typed observation: the executable its last inspection reported is gone (#2461).
                 ? response({ error: { code: 'ENOENT', message: `spawn ${state.executableGone} ENOENT`, retryable: false, requiredActions: [],
@@ -269,6 +283,224 @@ test('GitHub code copy returns to this computer after one question, as the owner
     page.unmount();
 });
 
+test('an installed package offers no code copy to connect: its page and its row point to a source checkout', async (t) => {
+    const world = server(t);
+    let saved = 'studio/prior';
+    world.state.githubOrigin = () => ({ token_saved: true, saved_repo: saved, current: '', local_only: false, packaged_installation: 'how' });
+    const page = await world.mount('accounts/github-code');
+    const lead = world.find('.settings-page-lead'), guide = lead.querySelector('a');
+    assert.match(lead.textContent, /source checkout/i);
+    assert.match(guide.getAttribute('href'), /README\.md#run-from-source$/);
+    assert.deepEqual([world.find('[data-github-copy-form]').hidden, world.find('[data-github-copy-local]').parentElement.hidden], [true, true]);
+    const current = world.find('[data-github-copy-current]');
+    assert.match(current.textContent, /studio\/prior/);
+    assert.equal(current.parentElement.hidden, false);
+    saved = '';
+    world.show('accounts/github-code');
+    await settle();
+    assert.equal(current.parentElement.hidden, true, 'without a saved copy only the way to one is said');
+    assert.equal(lead.querySelector('a'), guide, 'a later read keeps the link where the keyboard may stand');
+    page.unmount();
+    const said = async () => {
+        const list = await world.mount('accounts');
+        const words = world.find('[data-code-copy]').textContent;
+        list.unmount();
+        return words;
+    };
+    assert.equal(await said(), 'studio/home', 'a checkout names its saved copy');
+    const checkout = world.state.document;
+    world.state.document = () => { const read = checkout(); read._meta.policy_state = { packaged_installation: 'how' }; return read; };
+    assert.match(await said(), /source checkout/i);
+});
+
+const checkoutCopy = { token_saved: true, saved_repo: 'studio/home', current: 'studio/home', local_only: false };
+const packageCopy = (saved = '') => ({ ...checkoutCopy, saved_repo: saved, current: '', packaged_installation: 'how' });
+
+test('the open code copy page follows a restart between a package and a checkout, and always shows a failed read', async (t) => {
+    const world = server(t);
+    const path = 'accounts/github-code';
+    world.state.githubOrigin = () => packageCopy();
+    const page = await world.mount(path);
+    const [lead, form, local, current] = ['.settings-page-lead', '[data-github-copy-form]', '[data-github-copy-local]', '[data-github-copy-current]'].map(world.find);
+    const submits = form.querySelectorAll('button');
+    const seen = async (answer) => {
+        world.state.githubOrigin = () => { if (answer instanceof Error) throw answer; return answer; };
+        world.show(path);
+        await settle();
+        return { form: !form.hidden, local: !local.parentElement.hidden, status: !current.parentElement.hidden,
+            guide: Boolean(lead.querySelector('a')), live: [local, ...submits].some((button) => !button.disabled) };
+    };
+    const asPackage = { form: false, local: false, status: false, guide: true, live: false };
+    const asCheckout = { form: true, local: true, status: true, guide: false, live: true };
+    assert.deepEqual(await seen(packageCopy()), asPackage);
+    assert.deepEqual(await seen(new Error('unavailable')), { ...asPackage, status: true });
+    const unread = current.textContent;
+    assert.ok(unread, 'a read that failed says so');
+    assert.deepEqual(await seen(checkoutCopy), asCheckout);
+    assert.match(current.textContent, /studio\/home/);
+    const target = form.querySelector('[name="target"]');
+    target.value = 'studio/draft';
+    assert.deepEqual(await seen(packageCopy('studio/home')), { ...asPackage, status: true });
+    assert.match(current.textContent, /studio\/home/);
+    // Nothing the checkout allowed is left to press, by Enter in the hidden form either.
+    const sent = () => world.state.calls.filter((call) => call.method === 'POST').length;
+    await form.fire('submit', { preventDefault() {}, submitter: submits[0] });
+    await local.fire('click');
+    await settle();
+    assert.deepEqual([sent(), world.asked.length], [0, 0]);
+    assert.deepEqual(await seen(new Error('unavailable')), { ...asPackage, status: true });
+    assert.equal(current.textContent, unread);
+    assert.deepEqual(await seen(checkoutCopy), asCheckout);
+    assert.equal(target.value, 'studio/draft', 'the typed draft waited');
+    page.unmount();
+});
+
+test('the question before a removal says what the server says it leaves behind, for that key alone and with no read of its own', async (t) => {
+    const world = server(t);
+    const left = 'A copy may stay elsewhere.\n\nRevoke it there.';
+    const checkout = world.state.document;
+    let warnings = { GITHUB_TOKEN: left };
+    world.state.document = () => { const read = checkout(); if (warnings) read._meta.removal_warnings = warnings; return read; };
+    const row = (id) => world.all('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+    const press = async (id) => {
+        const from = world.state.calls.length;
+        await row(id).parentElement.fire('click', { target: row(id).querySelector('[data-secret-remove]') });
+        await settle();
+        const { body, bodyParams } = world.asked.at(-1);
+        return { body: fmt(body, bodyParams || {}), calls: world.state.calls.slice(from) };  // as the dialog fills it
+    };
+    world.state.answer = false;
+    let list = await world.mount('accounts');
+    const [token, other] = [await press('GITHUB_TOKEN'), await press('TEAM_HOOK')];
+    assert.ok(token.body.startsWith(`${other.body}\n\n`) && token.body.endsWith(left), token.body);
+    assert.deepEqual([token.calls, other.calls], [[], []]);
+    list.unmount();
+    warnings = null;  // a checkout, or an older server
+    list = await world.mount('accounts');
+    assert.equal((await press('GITHUB_TOKEN')).body, other.body);
+    // A token an administrator fixes on a package is neither replaced nor removed from here.
+    world.state.document = () => { const read = checkout(); read._meta.removal_warnings = { GITHUB_TOKEN: left };
+        read._meta.policy_state = { packaged_installation: 'how', deployment: { extensions: { required: [{ name: 'org', settings: ['GITHUB_TOKEN'] }] } } };
+        return read; };
+    list.unmount();
+    list = await world.mount('accounts');
+    assert.deepEqual(['[data-secret-open]', '[data-secret-field]'].map((part) => row('GITHUB_TOKEN').querySelector(part).hidden), [true, true]);
+    world.state.document = () => { const read = checkout(); read._meta.removal_warnings = warnings; return read; };
+    // The save landed and its answer, with the warning, did not: the readback must repeat what the question said.
+    warnings = { GITHUB_TOKEN: left };
+    list.unmount();
+    list = await world.mount('accounts');
+    const fetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+        const answer = await fetch(url, init);
+        if (init.method === 'POST') throw new TypeError('connection lost');
+        return answer;
+    };
+    world.state.answer = true;
+    assert.ok((await press('GITHUB_TOKEN')).body.endsWith(left));
+    assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }], 'the lost answer is not sent for again');
+    assert.equal(row('GITHUB_TOKEN').querySelector('[data-secret-remove]').hidden, true);
+    const result = row('GITHUB_TOKEN').querySelector('[data-setting-result]');
+    assert.equal(result.dataset.tone, 'warn', 'an absence seen after a lost answer is no plain success');
+    assert.ok(result.textContent.includes(left.replace('\n\n', ' ')), result.textContent);
+    list.unmount();
+});
+
+for (const [when, pressAgain] of [['at the next press', true], ['at the next read of the page', false]]) {
+    test(`a Remove left unconfirmed shows the absence ${when}, with what it leaves behind and no second write`, async (t) => {
+        const world = server(t);
+        const left = 'A copy may stay elsewhere.';
+        const checkout = world.state.document;
+        world.state.document = () => { const read = checkout(); read._meta.removal_warnings = { GITHUB_TOKEN: left }; return read; };
+        const list = await world.mount('accounts');
+        const row = () => world.all('[data-setting-row]').find((node) => node.dataset.settingRow === 'GITHUB_TOKEN');
+        const part = (name) => row().querySelector(name);
+        const press = async () => { await row().parentElement.fire('click', { target: part('[data-secret-remove]') }); await settle(); };
+        const send = globalThis.fetch;
+        let down = false;
+        globalThis.fetch = async (url, init = {}) => {
+            if (down) throw new TypeError('offline');
+            const answer = await send(url, init);
+            if (init.method === 'POST') { down = true; throw new TypeError('connection lost'); }
+            return answer;
+        };
+        await press();
+        assert.equal(part('[data-secret-remove]').hidden, false, 'nothing could be read, so the key still shows');
+        assert.equal(part('[data-setting-result]').textContent.includes(left), false);
+        down = false;
+        if (pressAgain) await press(); else { await readSettings(); await settle(); }
+        assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }]);
+        assert.equal(part('[data-secret-remove]').hidden, true);
+        assert.equal(part('[data-setting-result]').dataset.tone, 'warn');
+        assert.ok(part('[data-setting-result]').textContent.includes(left));
+        world.state.values.GITHUB_TOKEN = 'ghp_other';  // saved from another window
+        await readSettings();
+        await settle();
+        assert.deepEqual([part('[data-secret-remove]').hidden, part('[data-setting-result]').textContent], [false, ''],
+            'the absence seen is no longer true, so its line goes');
+        list.unmount();
+    });
+}
+
+test('what a removal leaves behind goes to the translator as the server\'s sentences, in the question and on the row', async (t) => {
+    const world = server(t);
+    const checkout = world.state.document;
+    world.state.document = () => { const read = checkout();
+        read._meta.removal_warnings = { GITHUB_TOKEN: 'A second copy may remain.\n\nRevoke that one.' }; return read; };
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const list = await world.mount('accounts');
+    const row = world.all('[data-setting-row]').find((node) => node.dataset.settingRow === 'GITHUB_TOKEN');
+    world.state.refuse = [{ status: 'saved', no_changes: true, changes: {}, warnings: ['The first copy stays.'] }];
+    await row.parentElement.fire('click', { target: row.querySelector('[data-secret-remove]') });
+    await settle();
+    const { body, bodyParams } = world.asked.at(-1);
+    fmt(body, bodyParams);  // as the dialog fills it
+    const asked = pendingMisses('server');
+    for (const said of ['A second copy may remain.', 'Revoke that one.', 'The first copy stays.']) assert.ok(asked.includes(said), said);
+    list.unmount();
+});
+
+test('Remove of a key another window already cleared is sent once, and the row then shows what is stored', async (t) => {
+    const world = server(t, { values: { MY_SPARE: 'example' } });
+    const list = await world.mount('accounts');
+    t.after(() => list.unmount());
+    const row = (id) => world.all('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+    const press = async (id, part) => { await row(id).parentElement.fire('click', { target: row(id).querySelector(part) }); await settle(); };
+    const left = 'A copy may stay elsewhere.';
+    const nothing = [{ status: 'saved', no_changes: true, changes: {}, warnings: [left] }];
+    const doc = row('GITHUB_TOKEN').ownerDocument, send = globalThis.fetch;
+    globalThis.fetch = (url, init = {}) => {
+        if (init.method === 'POST') doc.activeElement = doc.body;  // a browser takes the caret from a button once it is disabled
+        return send(url, init);
+    };
+    const remove = async (id) => { row(id).querySelector('[data-secret-remove]').focus(); await press(id, '[data-secret-remove]'); };
+    await press('TEAM_HOOK', '[data-secret-open]');
+    const draft = row('TEAM_HOOK').querySelector('[data-setting-control]');
+    Object.assign(draft, { value: 'typed-only' }).dataset.settingDirty = '1';
+    await press('GITHUB_TOKEN', '[data-secret-open]');
+    world.state.values.GITHUB_TOKEN = '';
+    world.state.refuse = nothing;
+    await remove('GITHUB_TOKEN');
+    assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }]);
+    const part = (name) => row('GITHUB_TOKEN').querySelector(name);
+    assert.deepEqual([part('[data-secret-state]').textContent, part('[data-secret-open]').textContent], ['', 'Add']);
+    assert.deepEqual([part('[data-secret-remove]').hidden, part('[data-secret-field]').hidden], [true, true]);
+    assert.ok(part('[data-setting-result]').textContent.includes(left), 'what the removal leaves behind stays said');
+    assert.equal(doc.activeElement, part('[data-secret-open]'), 'the caret is on Add');
+    assert.equal(row('TEAM_HOOK').querySelector('[data-setting-control]'), draft);
+    assert.deepEqual([draft.value, row('TEAM_HOOK').querySelector('[data-secret-field]').hidden], ['typed-only', false], 'another row keeps its draft');
+    // A custom key without a draft disappears; the unsaved text in the neighbouring row stays.
+    await press('MY_SPARE', '[data-secret-open]');
+    world.state.values.MY_SPARE = '';
+    world.state.refuse = [{ status: 'saved', no_changes: true, changes: {} }];
+    await remove('MY_SPARE');
+    assert.equal(row('MY_SPARE'), undefined);
+    assert.equal(row('TEAM_HOOK').querySelector('[data-setting-control]').value, 'typed-only');
+    assert.ok(world.all('[data-setting-row]').some((node) => node.contains(doc.activeElement)), 'the caret stays in the list');
+    assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }, { MY_SPARE: '' }]);
+});
+
 test('an unanswered creation names the previewed repository and checks the local connection', async (t) => {
     const world = server(t);
     const calls = [];
@@ -289,20 +521,23 @@ test('an unanswered creation names the previewed repository and checks the local
     page.unmount();
 });
 
-test('what GitHub or the browser said about a code copy stands as it came; the page\'s own refusal translates', async (t) => {
+test('code copy distinguishes server replies, browser errors and the page’s own refusal', async (t) => {
     const world = server(t);
     let answer = null;
     world.state.githubOrigin = (method) => { if (method === 'GET') return { token_saved: true, saved_repo: '', current: '', local_only: false }; if (answer instanceof Error) throw answer; return answer; };
     const page = await world.mount('accounts/github-code');
     const form = world.find('[data-github-copy-form]'), result = world.find('[data-github-copy-result]');
     const marked = [];
-    for (answer of [Object.assign(new Error('no'), { status: 409, body: { error: 'quill has no such repository' } }), Object.assign(new Error('HTTP 502 from quill'), { status: 502 }), {}]) {
+    for (answer of [Object.assign(new Error('no'), { status: 409, body: { error: 'quill has no such repository' } }),
+        Object.assign(new Error('HTTP 502 from quill'), { status: 502 }), new TypeError('network down'), {}]) {
         form.querySelector('[name="target"]').value = 'personal';
         await form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="connect"]') });
         await settle();
-        marked.push([result.textContent, result.children[0]?.dataset.i18nAuthored === '']);
+        const markers = result.children[0]?.dataset;
+        marked.push([result.textContent, markers?.i18nServer === '', markers?.i18nAuthored === '']);
     }
-    assert.deepEqual(marked, [['quill has no such repository', true], ['HTTP 502 from quill', true], ['GitHub did not confirm the destination.', false]]);
+    assert.deepEqual(marked, [['quill has no such repository', true, false], ['HTTP 502 from quill', true, false],
+        ['network down', false, true], ['GitHub did not confirm the destination.', false, false]]);
     page.unmount();
 });
 
@@ -442,9 +677,9 @@ test('a provider\'s head says how many take turns and who needs the owner, from 
     assert.deepEqual(providerRowFacts(codex), { meta: '16 of 18 in rotation', chip: { text: '1 needs sign-in', tone: 'warn' }, action: null });
     assert.deepEqual(providerRowFacts(claude), { meta: '2 of 2 in rotation', chip: null, action: null });
     assert.deepEqual(providerRowFacts(cursor), { meta: 'No account connected', chip: null, action: null }, 'a provider with no account says so once it was read');
-    // A store nobody read claims nothing, and a remembered row is dated and raises no alarm.
+    // A store nobody read claims nothing; a remembered roster is dated, raises no alarm and counts as it was read.
     assert.deepEqual(providerRowFacts(codex, { asked: false }), { meta: 'Not checked', chip: null, action: null });
-    assert.deepEqual(providerRowFacts(codex, { accountsRead: 'failed' }), { meta: '17 of 18 in rotation · last known', chip: null, action: null });
+    assert.deepEqual(providerRowFacts(codex, { accountsRead: 'failed' }), { meta: '16 of 18 in rotation · last known', chip: null, action: null });
     // The program's one fact rides only when this session already read it, and only when it asks for the owner.
     const installed = { selection: { path: '/vendor/claude', version: '2.4.0' } };
     assert.equal(providerRowFacts(claude, { program: { ...installed, updateAvailable: 'yes', newest: { status: 'available', version: '2.5.0' } } }).meta,
@@ -561,6 +796,10 @@ test('the glance is one bar per account from windows that were read; the account
     assert.equal(quotaLeft(payload, rows[0]), 1);
     assert.equal(quotaLeft(payload, rows[10]), 0.5);
     assert.equal(quotaLeft({ quota: [] }, rows[0]), null, 'no reading is no number');
+    // The row says "Limits not checked" after a failed read; its ring keeps no share from before it.
+    const ring = (quotaRead) => accountMarkHtml({ row: rows[10], badge: { tone: 'ok' } }, payload, quotaRead);
+    assert.match(ring('ok'), /settings-gauge-lit/);
+    for (const read of ['failed', 'transport', 'not_read']) assert.doesNotMatch(ring(read), /settings-gauge-lit/, read);
     const glance = quotaBars(rows, payload);
     assert.equal(glance.bars.length, 18);
     assert.equal(glance.words, '16 in rotation · 1 spent · 1 needs sign-in · 1 out of rotation');
@@ -904,18 +1143,23 @@ test('Claudexor stopped: the list says once that Connect installs a missing prog
     assert.equal(world.state.wakes, 1);
     assert.match(line().textContent, /Could not start the agent daemon: claudexor_unavailable: The engine could not start\./);
     assert.equal(press().textContent, 'Show programs to install (starts the agent daemon)');
+    // A recovery that outlasted the wait is a started engine: no failed start is said.
+    world.state.wakeAnswer = () => response({ error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' }, 503);
+    await world.container.fire('click', { target: press() });
+    await settle();
+    assert.doesNotMatch(line().textContent, /Could not start|daemon_recovery_only/);
     // It starts: the programs as it reads them, each missing one with its one press; the line has said its part.
     world.state.wakeAnswer = null;
     world.state.onWake = () => { world.state.inventoryRefused = false; world.state.inventory = [absent('agy'), absent('opencode')]; };
     await world.container.fire('click', { target: press() });
     await settle();
-    assert.equal(world.state.wakes, 2);
+    assert.equal(world.state.wakes, 3);
     assert.equal(line().hidden, true);
     assert.deepEqual(heads().map((head) => head.dataset.entryId), ['codex', 'claude', 'cursor', 'agy', 'opencode']);
     const head = (id) => heads().find((node) => node.dataset.entryId === id);
     assert.match(head('agy').textContent, /Not installed where Claudexor runs/);
     assert.equal(head('opencode').querySelector('[data-program-install]').textContent, 'Install');
-    assert.deepEqual(effects().map((call) => call.path), ['/api/claudexor/wake', '/api/claudexor/wake'], 'it installs and signs in nothing');
+    assert.deepEqual(effects().map((call) => call.path), Array(3).fill('/api/claudexor/wake'), 'it installs and signs in nothing');
     list.unmount();
 
     // An engine that runs yet refuses its inventory (one too old for it): its own words, and a press that only reads
@@ -1101,6 +1345,1613 @@ test('a read out before a key was turned off, answering after the newer read, ne
     release();
     await settle();
     assert.equal(switchOn(), false, 'the overtaken read paints nothing');
+    list.unmount();
+});
+
+// #3469: a card with no rows was also what an unread or unreadable document looked like. Both groups of keys say how the
+// one read of the settings stands, and a press of either Retry reads for both.
+const isSettingsRead = (url, init = {}) => (init.method || 'GET') === 'GET' && String(url).split('?')[0] === '/api/settings';
+/** Every read of the settings waits for `answer(how, at)`: '' is the document as it stood when asked, else how it fails;
+ *  `at` is its place among those still out, the oldest first. */
+function heldReads(world) {
+    const real = globalThis.fetch, waiting = [];
+    globalThis.fetch = async (url, init = {}) => {
+        const asked = await real(url, init);
+        if (!isSettingsRead(url, init)) return asked;
+        const how = await new Promise((resolve) => waiting.push(resolve));
+        if (how === 'dropped') throw new TypeError('Failed to fetch');
+        if (how === 'refused') return response({ error: 'Busy' }, 503);
+        // What the server sends for a file it cannot read: its own defaults, marked.
+        if (how === 'unreadable') return response({ OUROBOROS_CONNECTIONS: [], _meta: { connections: [], custom_secret_keys: [], unreadable: true } });
+        return asked;
+    };
+    return { count: () => world.state.calls.filter(({ url, method }) => isSettingsRead(url, { method })).length, waits: () => waiting.length,
+        answer: async (how = '', at = 0) => { waiting.splice(at, 1)[0](how); await settle(); } };
+}
+const onView = (node) => !node || (!node.hidden && onView(node.parentElement));
+const wordsOn = (node) => (node.hidden ? '' : `${node._text} ${node.children.map(wordsOn).join(' ')}`);
+const retryOn = (card) => card.querySelectorAll('button').find((button) => button.textContent === 'Retry' && onView(button));
+const keyCards = (world) => ['[data-key-rows]', '[data-other-rows]'].map((rows) => world.find(rows).parentElement);
+const otherIds = (world) => world.find('[data-other-rows]').children.map((node) => node.children[0].dataset.settingRow);
+const pressed = async (button) => { await button.fire('click', { target: button }); await settle(); };
+const focused = () => globalThis.document.activeElement;
+/** Replace pressed on the GitHub token, and half of the new one typed into its field. */
+async function halfTyped(world) {
+    const row = world.find('[data-setting-row="GITHUB_TOKEN"]'), field = row.querySelector('[data-setting-control]');
+    await row.parentElement.fire('click', { target: row.querySelector('[data-secret-open]') });
+    field.value = 'ghp_half';
+    return field;
+}
+const AS_LAST_READ = /Could not be read again\. This shows the keys as last read\./;
+
+for (const [how, at, next, values = {}] of [
+    ['dropped', 1, '[data-secret-open]'],
+    ['refused', 0, '[data-entry-open]'],
+    ['unreadable', 0, '[data-open-path="accounts/key/new"]', { OPENROUTER_API_KEY: '', OUROBOROS_CONNECTIONS: [] }],
+]) test(`a first read that is out or ${how} is said over both groups of keys, and one press of a Retry reads for both`, async (t) => {
+    const world = server(t, { values }), reads = heldReads(world);
+    const list = await world.mount('accounts');
+    const cards = keyCards(world);
+    const say = (words, retry) => cards.forEach((card, i) => {
+        assert.match(wordsOn(card), words, `group ${i}`);
+        assert.doesNotMatch(wordsOn(card), /No API key yet/, 'nothing read is not nothing saved');
+        assert.equal(Boolean(retryOn(card)), retry, `Retry of group ${i}`);
+    });
+    say(/Reading…/, false);
+    await reads.answer(how);
+    say(/Could not be read/, true);
+
+    const engine = starts(world), retry = retryOn(cards[at]);
+    retry.focus();
+    await pressed(retry);
+    assert.equal(reads.count(), 2, 'one press is one read');
+    say(/Reading…/, true);
+    assert.equal(focused(), retry, 'the press keeps its focus while its read is out');
+    await pressed(retryOn(cards[1 - at]));
+    assert.equal(reads.count(), 2, 'a second press meanwhile sends nothing');
+    await reads.answer(how);
+    say(/Could not be read/, true);
+    assert.ok(focused() === retry && onView(retry), 'refused again, the same press is under the finger');
+
+    await pressed(retry);
+    await reads.answer();
+    assert.deepEqual([reads.count(), world.posts().length], [3, 0]);
+    cards.forEach((card) => { assert.doesNotMatch(wordsOn(card), /Reading…|Could not be read/); assert.equal(retryOn(card), undefined); });
+    assert.equal(world.find('[data-key-rows]').querySelectorAll('[data-entry-open]').length, values.OUROBOROS_CONNECTIONS ? 0 : 2);
+    assert.deepEqual(otherIds(world), ['GITHUB_TOKEN', 'GITHUB_REPO', 'TEAM_HOOK']);
+    assert.equal(focused(), cards[at].querySelector(next), 'the focus goes on to the first control of the same group');
+    assert.deepEqual(starts(world), engine, 'the subscriptions and their Check were not asked');
+    list.unmount();
+});
+
+test('a read accepted from any page fills both groups and leaves the typing, the focus and More as they were', async (t) => {
+    const world = server(t), reads = heldReads(world);
+    const list = await world.mount('accounts');
+    await reads.answer('dropped');
+    const elsewhere = async () => { const read = readSettings(); await settle(); await reads.answer(); await read; await settle(); };
+    retryOn(keyCards(world)[1]).focus();
+    await elsewhere();
+    assert.deepEqual(otherIds(world), ['GITHUB_TOKEN', 'GITHUB_REPO', 'TEAM_HOOK'], 'Other keys take another page\'s read as API keys do');
+    keyCards(world).forEach((card) => assert.equal(retryOn(card), undefined));
+    assert.equal(focused(), world.find('[data-other-rows]').querySelector('[data-secret-open]'), 'a focus that stood on Retry goes on to the rows');
+
+    const field = await halfTyped(world);
+    world.state.values.MY_HOOK = 'added on another device';
+    await elsewhere();
+    assert.deepEqual(otherIds(world), ['GITHUB_TOKEN', 'GITHUB_REPO', 'TEAM_HOOK', 'MY_HOOK']);
+    assert.ok(world.container.contains(field) && focused() === field && onView(field), 'the field being typed in stands, open and focused');
+    assert.equal(field.value, 'ghp_half');
+
+    const fold = world.find('[data-settings-fold]'), door = () => fold.querySelector(`[data-open-path="${keyPath('anthropic')}"]`), held = door();
+    fold.open = true;
+    held.focus();
+    world.state.values.OPENAI_API_KEY = 'sk-added-elsewhere';
+    await elsewhere();
+    assert.equal(fold.querySelector(`[data-open-path="${keyPath('openai')}"]`), null, 'the provider that has a key now left More');
+    assert.ok(door() === held && focused() === held && fold.open, 'its neighbour keeps its node and the focus');
+    list.unmount();
+});
+
+test('a failed re-read keeps both lists and what is typed there, says they are older, and a late answer never undoes a newer save', async (t) => {
+    const world = server(t);
+    const list = await world.mount('accounts');
+    const reads = heldReads(world), cards = keyCards(world), before = reads.count();
+    const rows = () => ['[data-key-rows]', '[data-other-rows]'].flatMap((selector) => world.find(selector).children);
+    const drawn = rows(), field = await halfTyped(world);
+    world.show('accounts');
+    await settle();
+    cards.forEach((card) => assert.doesNotMatch(wordsOn(card), /Reading…/, 'rows already read stand without a word'));
+    await reads.answer('refused');
+    cards.forEach((card) => { assert.match(wordsOn(card), AS_LAST_READ); assert.ok(retryOn(card)); });
+    assert.deepEqual([rows().every((row, i) => row === drawn[i]), rows().length, field.value, focused() === field], [true, 5, 'ghp_half', true]);
+
+    // Retry's read is out when a save made elsewhere lands: that older answer is dropped. No read was accepted since the
+    // failed one, so both groups go on saying so, with their Retry, until one is. Retry asks for the settings alone.
+    const skillReads = () => world.state.calls.filter(({ path }) => path === '/api/extensions').length, asked = skillReads();
+    await pressed(retryOn(cards[1]));
+    cards.forEach((card) => assert.match(wordsOn(card), /Reading…/));
+    await commitSetting({ id: 'elsewhere', keys: ['GITHUB_REPO'], page: 'other', name: 'Elsewhere', control: { kind: 'text' }, writer: 'generic' },
+        'studio/next', { confirmed: true });
+    await reads.answer();
+    assert.equal(world.find('[data-code-copy]').textContent, 'studio/next');
+    cards.forEach((card) => { assert.match(wordsOn(card), AS_LAST_READ); assert.ok(retryOn(card)); });
+    await pressed(retryOn(cards[1]));
+    await reads.answer();
+    cards.forEach((card) => { assert.doesNotMatch(wordsOn(card), /Reading…|Could not be read/); assert.equal(retryOn(card), undefined); });
+    assert.deepEqual([reads.count() - before, skillReads(), field.value], [3, asked, 'ghp_half']);
+    list.unmount();
+});
+
+test('a Retry left hanging ends only its own wait when it answers: the one pressed since still reads, busy and with the focus', async (t) => {
+    const world = server(t), list = await world.mount('accounts');
+    const reads = heldReads(world), cards = keyCards(world), before = reads.count();
+    const say = (words, busy) => cards.forEach((card) => {
+        assert.match(wordsOn(card), words);
+        assert.deepEqual([retryOn(card).hasAttribute('aria-busy'), retryOn(card).disabled], [busy, false]);
+    });
+    const openedAgain = async (at) => { world.show('accounts'); await settle(); await reads.answer('refused', at); say(AS_LAST_READ, false); };
+    await openedAgain(0);
+    const retry = retryOn(cards[0]);
+    retry.focus();
+    await pressed(retry);
+    await openedAgain(1);  // the read of that press is still out
+    await pressed(retry);
+    await reads.answer();  // the first press's, overtaken twice
+    say(/Reading…/, true);
+    await pressed(retryOn(cards[1]));
+    assert.deepEqual([reads.count() - before, focused() === retry], [4, true], 'a press meanwhile sends nothing');
+    await reads.answer();
+    cards.forEach((card) => { assert.doesNotMatch(wordsOn(card), /Reading…|Could not be read/); assert.equal(retryOn(card), undefined); });
+    list.unmount();
+});
+
+test('opened again in the same session, both groups stand at once as last read; a refused read says so over them', async (t) => {
+    const world = server(t, { skills: [{ name: 'team', title: 'Team', grants: { requested_keys: ['TEAM_HOOK'] } }] });
+    (await world.mount('accounts')).unmount();
+    world.container.innerHTML = '';
+    const reads = heldReads(world), rest = globalThis.fetch;
+    globalThis.fetch = (url, init) => (String(url).startsWith('/api/extensions') ? new Promise(() => {}) : rest(url, init));
+    const list = await world.mount('accounts');
+    const count = () => [world.find('[data-key-rows]').querySelectorAll('[data-entry-open]').length, otherIds(world).length];
+    assert.deepEqual(count(), [2, 3], 'the page\'s own read is still out');
+    assert.match(wordsOn(keyCards(world)[1]), /Asked by Team/, 'and so is the one of the skills: who asked for a key is said as last read');
+    await reads.answer('dropped');
+    assert.deepEqual(count(), [2, 3]);
+    keyCards(world).forEach((card) => { assert.match(wordsOn(card), AS_LAST_READ); assert.ok(retryOn(card)); });
+    list.unmount();
+});
+
+test('a late answer of the skills moves the other rows around the key being typed in, never its own field', async (t) => {
+    const skills = [], world = server(t, { values: { MY_HOOK: 'https://mine' }, skills });
+    const list = await world.mount('accounts');
+    assert.deepEqual(otherIds(world), ['GITHUB_TOKEN', 'GITHUB_REPO', 'TEAM_HOOK', 'MY_HOOK']);
+    const node = world.find('[data-setting-row="MY_HOOK"]'), row = node.parentElement, field = node.querySelector('[data-setting-control]');
+    await row.fire('click', { target: node.querySelector('[data-secret-open]') });
+    field.value = 'half';
+    // A field taken out of the page, even to be put back at once, is left: the caret goes and what it holds is written.
+    const remove = row.remove.bind(row);
+    row.remove = () => { globalThis.document.activeElement = globalThis.document.body; void row.fire('change', { target: field }); remove(); };
+    skills.push({ name: 'hooks', title: 'Hooks', grants: { requested_keys: ['MY_HOOK', 'SLACK_HOOK'] } });
+    world.show('accounts');
+    await settle();
+    assert.deepEqual([world.posts(), focused() === field, field.value], [[], true, 'half']);
+    assert.deepEqual(otherIds(world), ['GITHUB_TOKEN', 'GITHUB_REPO', 'MY_HOOK', 'SLACK_HOOK', 'TEAM_HOOK']);
+    list.unmount();
+});
+
+// The press that opens a key's field agrees to what stood then (#3469). Once a read says otherwise, leaving the field
+// writes nothing: the row asks, and one press of its answer is one write.
+const SAVED_SINCE = 'Replace', GONE_SINCE = 'Save';  // what the row's answer would do about the value that stands now
+const LOCKED = [{ saved: false, error: 'The file is locked.' }, 400];
+// Why a text was not sent: nobody could read what stands, or the read says something else than its press agreed to.
+const UNREAD = /^Not saved\. Settings could not be read\. Save again\./;
+const ONE_NOW = 'Not saved. A value is saved under this name now.', NONE_NOW = 'Not saved. Nothing is saved under this name now.';
+const readElsewhere = async () => { await readSettings(); await settle(); };
+/** A stored key's row as the owner works it; its events go up the page as a browser sends them. */
+function keyRow(world, id) {
+    const node = world.find(`[data-setting-row="${id}"]`), part = (hook) => node.querySelector(hook);
+    const field = part('[data-setting-control]'), opener = part('[data-secret-open]');
+    const send = async (type, target, event = {}) => {
+        for (let at = target; at; at = at.parentElement) await at.fire(type, { target, ...event });
+        await settle();
+    };
+    return { node, part, field, opener, leave: () => send('change', field), send: (type, hook, event) => send(type, part(hook), event),
+        press: (hook) => { part(hook).focus(); return send('click', part(hook)); },
+        type: (text) => { field.focus(); field.value = text; return send('input', field); },
+        isOpen: () => !part('[data-secret-field]').hidden, says: () => part('[data-setting-result]').textContent,
+        asks: () => (part('[data-secret-asks]').hidden || !part('[data-secret-question]').textContent ? '' : part('[data-secret-keep]').textContent) };
+}
+
+for (const [press, stored, now] of [['Add', '', 'ghp_elsewhere'], ['Replace', 'ghp_real', '']]) {
+    test(`a token typed after ${press} waits for an answer once the saved one changed elsewhere, and is written once`, async (t) => {
+        const world = server(t, { values: { GITHUB_TOKEN: stored } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+        const real = globalThis.fetch;
+        globalThis.fetch = (url, init = {}) => {  // a control held while its write is out loses the focus, as in a browser
+            if (init.method === 'POST') globalThis.document.activeElement = globalThis.document.body;
+            return real(url, init);
+        };
+        assert.equal(row.opener.textContent, press);
+        await row.press('[data-secret-open]');
+        await row.type('ghp_mine');
+        for (const value of [now, stored, now]) {  // there, back, and there again
+            world.state.values.GITHUB_TOKEN = value;
+            await readElsewhere();
+            assert.deepEqual([row.asks(), row.field.value, focused() === row.field, row.opener.hidden, list.unsaved()],
+                [value ? SAVED_SINCE : GONE_SINCE, 'ghp_mine', true, true, true]);
+            await row.leave();
+        }
+        assert.deepEqual(world.posts(), [], 'leaving the field agrees to nothing');
+
+        world.state.refuse = LOCKED;
+        await row.press('[data-secret-keep]');
+        assert.deepEqual([row.says(), row.asks(), row.field.value, focused() === row.part('[data-secret-keep]')],
+            ['Not saved. The file is locked.', now ? SAVED_SINCE : GONE_SINCE, 'ghp_mine', true]);
+        await row.press('[data-secret-keep]');
+        assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: 'ghp_mine' }, { GITHUB_TOKEN: 'ghp_mine' }], 'one write for each press');
+        assert.deepEqual([row.says(), row.asks(), row.field.value, row.isOpen(), focused() === row.opener, list.unsaved()],
+            ['Saved', '', '', false, true, false]);
+
+        await row.press('[data-secret-open]');
+        await row.type('ghp_next');
+        await row.leave();
+        assert.deepEqual([world.posts().length, world.state.values.GITHUB_TOKEN, row.isOpen()], [3, 'ghp_next', false], 'the next Replace saves on leaving, as ever');
+        list.unmount();
+    });
+}
+
+test('Discard drops what was typed, refused before or not: nothing more is written, and no later paint brings it back', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    const away = () => { globalThis.document.activeElement = globalThis.document.body; };
+    await row.press('[data-secret-open]');
+    await row.type('ghp_mine');
+    world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+    await readElsewhere();
+    world.state.refuse = LOCKED;
+    await row.press('[data-secret-keep]');
+    await row.press('[data-secret-discard]');
+    assert.deepEqual([row.field.value, row.isOpen(), row.asks(), row.says(), focused() === row.opener, list.unsaved()], ['', false, '', '', true, false]);
+    away();
+    await row.leave();
+    await readElsewhere();
+    await row.press('[data-secret-open]');
+    assert.deepEqual([row.field.value, world.posts()], ['', [{ GITHUB_TOKEN: 'ghp_mine' }]], 'the refused press alone was sent');
+
+    // An ordinary refused draft that is erased by hand is as gone.
+    world.state.refuse = LOCKED;
+    await row.type('ghp_other');
+    await row.leave();
+    assert.deepEqual([row.says(), row.field.value], ['Not saved. The file is locked.', 'ghp_other']);
+    await row.type('');
+    await row.leave();
+    away();
+    await readElsewhere();
+    assert.deepEqual([row.field.value, row.says(), world.posts().length], ['', '', 2]);
+    list.unmount();
+});
+
+for (const answer of ['Save', 'Discard']) test(`a key no skill asks for any more keeps its row while something is typed there, until ${answer}`, async (t) => {
+    const asking = (...keys) => ({ name: 'slack', title: 'Slack', grants: { requested_keys: keys } });
+    const skills = [asking('SLACK_A_KEY', 'SLACK_B_KEY', 'SLACK_C_KEY')], world = server(t, { skills }), list = await world.mount('accounts');
+    const [empty, row, next] = ['SLACK_A_KEY', 'SLACK_B_KEY', 'SLACK_C_KEY'].map((id) => keyRow(world, id));
+    await empty.press('[data-secret-open]');
+    await row.press('[data-secret-open]');
+    await row.type('half');
+    skills[0] = asking('SLACK_C_KEY');
+    world.show('accounts');
+    await settle();
+    assert.deepEqual(otherIds(world), ['GITHUB_TOKEN', 'GITHUB_REPO', 'SLACK_B_KEY', 'SLACK_C_KEY', 'TEAM_HOOK'], 'the one left empty is gone, the other stands in its place');
+    assert.deepEqual([row.asks(), row.field.value, focused() === row.field, row.part('[data-setting-meta]').textContent],
+        [GONE_SINCE, 'half', true, '']);
+    await row.leave();
+    assert.deepEqual(world.posts(), []);
+
+    const saves = answer === 'Save';
+    await row.press(saves ? '[data-secret-keep]' : '[data-secret-discard]');
+    assert.deepEqual(world.posts(), saves ? [{ SLACK_B_KEY: 'half' }] : []);
+    assert.deepEqual(otherIds(world), ['GITHUB_TOKEN', 'GITHUB_REPO', 'SLACK_C_KEY', 'TEAM_HOOK', ...(saves ? ['SLACK_B_KEY'] : [])]);
+    assert.ok(saves ? focused() === row.opener && world.container.contains(row.opener) : next.node.contains(focused()), 'the focus stays in the row, or goes on to the next one');
+    list.unmount();
+});
+
+// Any surface's read of the skills says who asks for a key; one that holds a value stays listed as the owner's own.
+for (const [when, typed, waits] of [['before anything is typed', false, false], ['before its field is left', true, false], ['as it waits for a read', true, true]]) {
+    test(`a text typed for a skill asks once no skill asks for its key, though that keeps its value: ${when}`, async (t) => {
+        const skills = [{ name: 'team', title: 'Team', grants: { requested_keys: ['TEAM_HOOK'] } }], world = server(t, { skills });
+        await readSettings();
+        const reads = heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'TEAM_HOOK');
+        if (!waits) await reads.answer();
+        await row.press('[data-secret-open]');
+        if (typed) await row.type('https://mine');
+        if (waits) await row.leave();
+        skills.length = 0;
+        const asked = reads.count();
+        await readSkills();
+        if (!typed) await row.type('https://mine');
+        if (waits) await reads.answer(); else await row.leave();
+        if (typed) {
+            assert.deepEqual([world.posts(), row.asks(), row.field.value, reads.count() - asked], [[], SAVED_SINCE, 'https://mine', 0]);
+            assert.match(row.part('[data-secret-question]').textContent, /skill/);
+            await row.press('[data-secret-keep]');
+        }
+        assert.deepEqual([world.posts(), row.isOpen()], [[{ TEAM_HOOK: 'https://mine' }], false]);
+        list.unmount();
+    });
+}
+
+test('a key of the owner\'s own, removed under a refused text, is not said to be asked for by a skill', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'TEAM_HOOK');
+    world.state.refuse = LOCKED;
+    await enter(row, 'https://mine');
+    await row.press('[data-secret-remove]');
+    assert.deepEqual([world.state.values.TEAM_HOOK, row.asks(), row.field.value], ['', GONE_SINCE, 'https://mine']);
+    assert.doesNotMatch(row.part('[data-secret-question]').textContent, /skill/);
+    list.unmount();
+});
+
+/** New key opened over the mounted list: its name and value typed, its Save pressed, the page left. Answers what it
+ *  said last and the pair its fields held then. */
+async function addOwnKey(world, key, value) {
+    const box = new Stub('div'), path = 'accounts/key/custom', part = (hook) => box.querySelector(hook);
+    const page = await settingsPageFor(path).mount(box, { path, row: '', ctx: world.ctx });
+    [part('[data-custom-secret-key]').value, part('[data-custom-secret-value]').value] = [key, value];
+    part('[data-editor-save]').focus();  // the caret is on this page, not in a field of the list under it
+    await part('[data-editor-save]').fire('click');
+    await settle();
+    page.unmount();
+    return [part('[data-editor-result]').textContent, part('[data-custom-secret-key]').value, part('[data-custom-secret-value]').value];
+}
+
+// New key finds a removed key's name free while the list under it still holds what was typed to replace that key. What
+// it saves is not that text, so the row keeps the text and asks about the value that stands now: by the write itself,
+// while no read names that value yet.
+for (const answer of ['Replace', 'Discard']) test(`text typed for a removed key outlives New key saving another value under its name, until ${answer}`, async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'TEAM_HOOK'), real = globalThis.fetch, heard = [];
+    let up = () => true;
+    globalThis.fetch = async (url, init) => {
+        const reply = await real(url, init);
+        if (isSettingsRead(url, init) && !up()) throw new TypeError('Failed to fetch');
+        return reply;
+    };
+    globalThis.window.addEventListener('ouro:settings-updated', ({ detail }) => heard.push(detail));
+    await row.press('[data-secret-open]');
+    await row.type('https://older');
+    delete world.state.values.TEAM_HOOK;  // removed in another window
+    await readElsewhere();
+    assert.equal(row.asks(), GONE_SINCE);
+
+    const from = world.state.calls.length;
+    up = () => !world.posts().length;  // the link drops with New key's Save
+    await addOwnKey(world, 'TEAM_HOOK', 'https://newer');
+    assert.deepEqual(world.state.calls.slice(from).map(({ method, path }) => `${method} ${path}`),
+        ['GET /api/settings', 'POST /api/settings', 'GET /api/settings'], 'its own read, its write, the list\'s read');
+    const waits = async (when) => {
+        assert.deepEqual([row.asks(), row.field.value, list.unsaved()], [SAVED_SINCE, 'https://older', true], when);
+        await row.leave();
+        assert.deepEqual(world.posts(), [{ TEAM_HOOK: 'https://newer' }], `${when}: Enter or leaving the field agrees to nothing`);
+    };
+    await waits('no read names the new value yet');
+    up = () => true;
+    await readElsewhere();
+    await waits('a read names it');
+
+    const over = answer === 'Replace';
+    await row.press(over ? '[data-secret-keep]' : '[data-secret-discard]');
+    assert.deepEqual([world.posts().slice(1), world.state.values.TEAM_HOOK], over ? [[{ TEAM_HOOK: 'https://older' }], 'https://older'] : [[], 'https://newer']);
+    assert.deepEqual([row.asks(), row.field.value, row.isOpen(), row.opener.textContent, list.unsaved()], ['', '', false, 'Replace', false]);
+    assert.doesNotMatch(JSON.stringify(heard), /older|newer/, 'no event carries a value');
+    list.unmount();
+});
+
+test('New key saving a name keeps the refused text of its row, and puts away a field emptied by hand', async (t) => {
+    const skills = [{ name: 'slack', title: 'Slack', grants: { requested_keys: ['SLACK_HOOK', 'SLACK_KEY'] } }];
+    const world = server(t, { skills }), list = await world.mount('accounts');
+    const [emptied, refused] = ['SLACK_HOOK', 'SLACK_KEY'].map((id) => keyRow(world, id));
+    for (const row of [emptied, refused]) {
+        await row.press('[data-secret-open]');
+        await row.type('older');
+    }
+    await emptied.type('');
+    world.state.refuse = LOCKED;
+    await refused.leave();
+    assert.deepEqual([refused.says(), refused.field.value], ['Not saved. The file is locked.', 'older']);
+
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {  // a read names the new value before its write is answered
+        const reply = await real(url, init);
+        if (init.method === 'POST') await readSettings();
+        return reply;
+    };
+    for (const key of ['SLACK_HOOK', 'SLACK_KEY']) await addOwnKey(world, key, 'newer');
+    assert.deepEqual([emptied.asks(), emptied.isOpen(), emptied.opener.textContent], ['', false, 'Replace']);
+    assert.deepEqual([refused.asks(), refused.field.value, refused.isOpen(), list.unsaved()], [SAVED_SINCE, 'older', true, true]);
+    await refused.press('[data-secret-discard]');
+    assert.deepEqual([world.state.values.SLACK_KEY, refused.isOpen(), list.unsaved(), world.posts().length], ['newer', false, false, 3]);
+    list.unmount();
+});
+
+// A Save offered over no value means to add one. After an answer that never came its row reads before it sends again, and
+// a saved value reads masked, whoever saved it: over one that stands there now, or on a read a newer one overtook,
+// nothing is written. The text stays, and Replace alone goes over that value.
+for (const [how, asks, overtaken] of [['Save of a row that asks', true], ['Enter after Add', false], ['Save whose read a newer one overtook', true, true]]) {
+    test(`after a lost answer, ${how} writes nothing over a value saved since, until Replace`, async (t) => {
+        const world = server(t, { values: { GITHUB_TOKEN: '' } }), list = await world.mount('accounts'), real = globalThis.fetch;
+        const id = asks ? 'TEAM_HOOK' : 'GITHUB_TOKEN', row = keyRow(world, id);
+        await row.press('[data-secret-open]');
+        await row.type('older');
+        if (asks) {
+            delete world.state.values[id];  // removed in another window
+            await readElsewhere();
+        }
+        globalThis.fetch = async (url, init) => {  // the link drops with the first write: that arrives, no answer comes back
+            const reply = await real(url, init);
+            if (world.posts().length) throw new TypeError('Failed to fetch');
+            return reply;
+        };
+        await (asks ? addOwnKey(world, id, 'newer') : row.leave());
+        assert.deepEqual([row.says(), row.asks()], ['Not confirmed yet', asks ? GONE_SINCE : '']);
+        globalThis.fetch = real;
+        world.state.values[id] = 'newer';
+        const typed = asks ? 'older' : 'corrected', reads = heldReads(world);
+        if (!asks) await row.type(typed);
+
+        const save = async (meanwhile = () => {}) => {
+            const press = asks ? row.press('[data-secret-keep]') : row.leave();
+            await settle();
+            await meanwhile();
+            await reads.answer();
+            await press;
+            assert.deepEqual([world.posts().slice(1), row.field.value], [[], typed]);
+        };
+        if (overtaken) {
+            await save(async () => { readSettings().catch(() => {}); await settle(); });
+            assert.deepEqual([row.says(), row.asks()], ['Not confirmed yet', GONE_SINCE], 'an overtaken read is no leave to write');
+            await reads.answer('dropped');
+        }
+        await save();
+        assert.deepEqual([row.says(), row.asks()], ['Not saved. A value is saved under this name now.', SAVED_SINCE]);
+        await row.press('[data-secret-keep]');
+        await reads.answer();
+        assert.deepEqual([world.posts().slice(1), world.state.values[id], row.asks(), row.isOpen()], [[{ [id]: typed }], typed, '', false]);
+        list.unmount();
+    });
+}
+
+for (const [says, late, first, second] of [
+    ['keeps its pair when the first write lands late', true, 'first', 'second'],
+    ['keeps its pair when the first write lands late and its mask reads like the new text', true, ' abcdefg-real', 'abcdefg...'],
+    ['writes once while its name is free', false, 'first', 'second'],
+]) test(`New key saved again after a lost answer ${says}`, async (t) => {
+    const world = server(t), page = await world.mount('accounts/key/custom'), real = globalThis.fetch;
+    const [name, value, save, result] = ['[data-custom-secret-key]', '[data-custom-secret-value]', '[data-editor-save]', '[data-editor-result]'].map(world.find);
+    [name.value, value.value] = ['MY_KEY', first];
+    globalThis.fetch = async (url, init = {}) => (init.method === 'POST'  // the writer outlives the wait
+        ? response({ saved: null, error: 'The save did not answer in time.' }, 503) : real(url, init));
+    await save.fire('click');
+    assert.equal(result.textContent, 'Not confirmed yet');
+    globalThis.fetch = real;
+    value.value = second;
+    const reads = heldReads(world), again = save.fire('click');
+    await settle();
+    if (late) world.state.values.MY_KEY = first;  // Save's own read still found the name free
+    await reads.answer();
+    await reads.answer();
+    await again;
+    assert.deepEqual([world.posts(), world.state.values.MY_KEY, world.opened], late ? [[], first, []] : [[{ MY_KEY: second }], second, ['accounts']]);
+    if (late) assert.deepEqual([result.textContent, name.value, value.value], ['Not saved. A value is saved under this name now.', 'MY_KEY', second]);
+    page.unmount();
+});
+
+// What stands in for New key's own read, once that is overtaken, went out after it (#3469).
+test('a name shown free by a read that was out before New key pressed Save is no free name once its own read is overtaken', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), reads = heldReads(world);
+    world.show('accounts');
+    await settle();  // the list's read is out: no such key yet
+    world.state.values.MY_KEY = 'saved elsewhere';
+    const adding = addOwnKey(world, 'MY_KEY', 'mine');
+    await settle();
+    await reads.answer();  // the list's
+    await saveAnotherPage();
+    while (reads.waits()) await reads.answer();
+    const [said, ...pair] = await adding;
+    assert.deepEqual([world.posts().filter((body) => 'MY_KEY' in body), world.state.values.MY_KEY, pair], [[], 'saved elsewhere', ['MY_KEY', 'mine']]);
+    assert.match(said, /Duplicate key MY_KEY/);
+    list.unmount();
+});
+
+// Replace, in its turn, means to go over a value: the read before its retry may name none any more, and one that a newer
+// read overtook names nothing.
+for (const overtaken of [false, true]) test(`after a lost answer, Enter after Replace adds nothing under a name freed since, until Save${overtaken ? ', nor on an overtaken read' : ''}`, async (t) => {
+    const world = server(t, { values: { MY_KEY: 'first' } }), list = await world.mount('accounts'), row = keyRow(world, 'MY_KEY'), real = globalThis.fetch;
+    await row.press('[data-secret-open]');
+    await row.type('older');
+    globalThis.fetch = async (url, init) => { await real(url, init); throw new TypeError('Failed to fetch'); };
+    await row.leave();
+    assert.deepEqual([row.says(), row.asks()], ['Not confirmed yet', '']);
+    globalThis.fetch = real;
+    delete world.state.values.MY_KEY;  // removed in another window
+    await row.type('corrected');
+    if (overtaken) {
+        const reads = heldReads(world);
+        await row.leave();
+        readSettings().catch(() => {});  // any page's read: started later, it makes the one this save waits for the older
+        await settle();
+        await reads.answer();
+        assert.deepEqual([world.posts().slice(1), row.says(), row.field.value], [[], 'Not confirmed yet', 'corrected']);
+        await reads.answer('dropped');
+        globalThis.fetch = real;
+    }
+    await row.leave();
+    assert.deepEqual([world.posts().slice(1), row.says(), row.asks(), row.field.value],
+        [[], 'Not saved. Nothing is saved under this name now.', GONE_SINCE, 'corrected']);
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([world.posts().slice(1), world.state.values.MY_KEY, row.asks(), row.isOpen()], [[{ MY_KEY: 'corrected' }], 'corrected', '', false]);
+    list.unmount();
+});
+
+const ASKS_SLACK = [{ name: 'slack', title: 'Slack', grants: { requested_keys: ['SLACK_KEY'] } }];
+/** What a stored key's row says of itself at rest, and whether its field is put away with nothing in it. */
+const atRest = (row) => [row.part('[data-secret-state]').textContent, row.opener.textContent, row.isOpen(), row.field.value];
+
+// New key reads for itself, and that read finds a name free while the row's own Add of it is still on its way.
+test('New key waiting behind an Add under the same name writes nothing over what that saved, and keeps its pair', async (t) => {
+    const world = server(t, { skills: ASKS_SLACK }), list = await world.mount('accounts'), row = keyRow(world, 'SLACK_KEY'), real = globalThis.fetch, heard = [];
+    globalThis.window.addEventListener('ouro:settings-updated', ({ detail }) => heard.push(detail));
+    let arrive;
+    globalThis.fetch = async (url, init = {}) => {
+        if (init.method === 'POST' && !arrive) await new Promise((resolve) => { arrive = resolve; });
+        return real(url, init);
+    };
+    await row.press('[data-secret-open]');
+    await row.type('first');
+    await row.leave();
+    const added = addOwnKey(world, 'SLACK_KEY', 'second');
+    await settle();
+    arrive();
+    assert.deepEqual(await added, ['Not saved. A value is saved under this name now.', 'SLACK_KEY', 'second']);
+    assert.deepEqual([world.posts(), atRest(row), list.unsaved()], [[{ SLACK_KEY: 'first' }], ['Saved', 'Replace', false, ''], false]);
+    assert.doesNotMatch(JSON.stringify([heard, settingsSnapshot()]), /first|second/, 'no event and no snapshot carries a value');
+    list.unmount();
+});
+
+// A write this window saw confirmed is what its row shows until a later read, also when none can be made. It says nothing
+// of what another device saved since, so what is typed next waits for a read and, while there is none, for the owner.
+for (const [how, stands] of [['New key', true], ['Remove', false]]) test(`the row says what ${how} left under its name while the settings cannot be read again, and nothing goes over that until they are`, async (t) => {
+    const world = server(t, { values: stands ? {} : { SLACK_KEY: 'xoxb' }, skills: ASKS_SLACK }), list = await world.mount('accounts');
+    const row = keyRow(world, 'SLACK_KEY'), real = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {  // the link drops once the write is answered
+        const reply = await real(url, init);
+        if (isSettingsRead(url, init) && world.posts().length) throw new TypeError('Failed to fetch');
+        return reply;
+    };
+    if (stands) await addOwnKey(world, 'SLACK_KEY', 'xoxb');
+    else for (const hook of ['[data-secret-open]', '[data-secret-remove]']) await row.press(hook);
+    assert.deepEqual(atRest(row), stands ? ['Saved', 'Replace', false, ''] : ['', 'Add', false, '']);
+    await row.press('[data-secret-open]');
+    await row.type('next');
+    await row.leave();
+    assert.match(row.says(), UNREAD);
+    assert.deepEqual([world.posts().slice(1), row.asks(), row.field.value, list.unsaved()], [[], stands ? SAVED_SINCE : GONE_SINCE, 'next', true]);
+
+    globalThis.fetch = real;
+    if (stands) delete world.state.values.SLACK_KEY; else world.state.values.SLACK_KEY = 'elsewhere';  // on another device
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([world.posts().slice(1), row.says(), row.asks(), row.field.value], [[], ...(stands ? [NONE_NOW, GONE_SINCE] : [ONE_NOW, SAVED_SINCE]), 'next']);
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([world.posts().slice(1), atRest(row)], [[{ SLACK_KEY: 'next' }], ['Saved', 'Replace', false, '']]);
+    delete world.state.values.SLACK_KEY;  // removed in another window
+    await readElsewhere();
+    assert.deepEqual(atRest(row), ['', 'Add', false, ''], 'a later read has the word again');
+    list.unmount();
+});
+
+/** This window's next write is answered on the call this returns; the answer is the same whether the write reached the
+ *  server at once or, `late`, only then. */
+function heldWrite(late) {
+    const real = globalThis.fetch;
+    let go;
+    const held = new Promise((resolve) => { go = resolve; });
+    globalThis.fetch = async (url, init = {}) => {
+        if (init.method !== 'POST') return real(url, init);
+        globalThis.fetch = real;
+        if (late) await held;
+        const reply = await real(url, init);
+        await held;
+        return reply;
+    };
+    return async () => { go(); await settle(); };
+}
+
+// A read accepted while a write is out saw the key before that write or after it, and the answers are the same either
+// way (#3469). Where the two disagree nothing goes out on the word of either: a read sent after both decides.
+for (const late of [false, true]) test(`a Replace crossed by a read that shows no key leaves the next one to ask and read first: the ${late ? 'write' : 'removal elsewhere'} came last`, async (t) => {
+    const world = server(t, { values: { SLACK_KEY: 'first' }, skills: ASKS_SLACK }), list = await world.mount('accounts'), row = keyRow(world, 'SLACK_KEY');
+    const replace = async (text) => { await row.press('[data-secret-open]'); await row.type(text); await row.leave(); };
+    const answered = heldWrite(late);
+    await replace('second');
+    delete world.state.values.SLACK_KEY;  // removed in another window
+    await readElsewhere();
+    const reads = heldReads(world);
+    await answered();  // the list's read goes out with it
+    const asked = reads.count();
+    await replace('third');
+    assert.deepEqual([world.posts(), row.says(), row.asks(), row.field.value, list.unsaved(), reads.count()],
+        [[{ SLACK_KEY: 'second' }], '', SAVED_SINCE, 'third', true, asked], 'leaving the field agrees to nothing');
+
+    const keep = async (...answers) => {
+        const from = reads.count(), press = row.press('[data-secret-keep]');
+        await settle();
+        const out = reads.count() - from;
+        for (const how of answers) await reads.answer(how);
+        await press;
+        return out;
+    };
+    assert.equal(await keep('dropped', 'dropped'), 0, 'the read that is out already is the one it waits for, and one more is made after it');
+    assert.match(row.says(), /^Not saved\. Settings could not be read\. Save again\./);
+    assert.deepEqual([world.posts().length, row.asks(), row.field.value, list.unsaved()], [1, SAVED_SINCE, 'third', true]);
+    assert.equal(await keep(''), 1);
+    if (!late) {
+        assert.deepEqual([world.posts().length, row.says(), row.asks(), row.field.value],
+            [1, 'Not saved. Nothing is saved under this name now.', GONE_SINCE, 'third'], 'Replace adds no key that is gone');
+        await row.press('[data-secret-keep]');
+    }
+    await reads.answer();  // the list's own, after the save
+    assert.deepEqual([world.posts().slice(1), world.state.values.SLACK_KEY, row.asks(), atRest(row)],
+        [[{ SLACK_KEY: 'third' }], 'third', '', ['Saved', 'Replace', false, '']]);
+    list.unmount();
+});
+
+for (const [late, how, ends] of [[false, '', 'finds the name taken'], [true, '', 'saves once a newer read shows it free'], [false, 'dropped', 'keeps its pair when nobody can tell']]) {
+    test(`New key waiting behind a Remove crossed by a read that shows a value reads first and ${ends}`, async (t) => {
+        const world = server(t, { values: { SLACK_KEY: 'first' }, skills: ASKS_SLACK }), list = await world.mount('accounts'), row = keyRow(world, 'SLACK_KEY');
+        const answered = heldWrite(late);
+        await row.press('[data-secret-open]');
+        const removing = row.press('[data-secret-remove]');
+        await settle();
+        delete world.state.values.SLACK_KEY;  // where the Remove is late, another window removed it first
+        const adding = addOwnKey(world, 'SLACK_KEY', 'third');  // its own read finds the name free
+        await settle();
+        world.state.values.SLACK_KEY = 'elsewhere';  // saved in another window
+        await readElsewhere();
+        const reads = heldReads(world);
+        await answered();
+        assert.deepEqual(world.posts(), [{ SLACK_KEY: '' }], 'nothing goes over the value this window was shown');
+        await reads.answer(how);
+        await reads.answer(how);  // the list's own, after the Remove
+        if (late) await reads.answer();  // and after the save
+        const [said, ...pair] = await adding;
+        await removing;
+        assert.deepEqual(pair, late ? ['', ''] : ['SLACK_KEY', 'third']);
+        assert.deepEqual([world.posts().slice(1), world.state.values.SLACK_KEY], late ? [[{ SLACK_KEY: 'third' }], 'third'] : [[], 'elsewhere']);
+        assert.match(said, late ? /^Added SLACK_KEY\.$/ : how ? /^Not saved\. Settings could not be read\. Save again\./ : /^Not saved\. A value is saved under this name now\.$/);
+        if (!how) assert.deepEqual(atRest(row), ['Saved', 'Replace', false, '']);
+        list.unmount();
+    });
+}
+
+// The ordinary way asks nothing and reads nothing of its own: the list's one read after each save is all there is, and a
+// text left while it is out goes with its answer.
+for (const [how, crossed, late] of [['crossed by no read', false, false], ['crossed by a read that shows its key', true, false],
+    ['crossed by a read from before it, once the list has read again,', true, true]]) {
+    test(`after a save ${how} the next one goes out on leaving its field`, async (t) => {
+        const world = server(t, { skills: ASKS_SLACK }), list = await world.mount('accounts'), row = keyRow(world, 'SLACK_KEY');
+        const answered = heldWrite(late);
+        await row.press('[data-secret-open]');
+        await row.type('first');
+        await row.leave();
+        if (crossed) await readElsewhere();
+        const reads = heldReads(world);
+        await answered();
+        const asked = reads.count();
+        await row.press('[data-secret-open]');
+        if (late) await reads.answer();
+        await row.type('second');
+        await row.leave();
+        if (!late) {
+            assert.deepEqual([world.posts().length, reads.count() - asked, row.asks()], [1, 0, '']);
+            await reads.answer();
+        }
+        assert.deepEqual([world.posts(), row.asks(), reads.count() - asked], [[{ SLACK_KEY: 'first' }, { SLACK_KEY: 'second' }], '', 1]);
+        await reads.answer();
+        assert.deepEqual(atRest(row), ['Saved', 'Replace', false, '']);
+        list.unmount();
+    });
+}
+
+/** Enters `text` over what stands at the press of the row's Add or Replace, and leaves the field. */
+const enter = async (row, text) => { await row.press('[data-secret-open]'); await row.type(text); await row.leave(); };
+const away = () => { globalThis.document.activeElement = globalThis.document.body; };
+
+// The list draws at once what this window read before, while its own read is out (#3469). What is typed meanwhile waits
+// for that read and goes by it.
+for (const [press, stored, now, asks] of [['Add', '', 'ghp_elsewhere', SAVED_SINCE], ['Replace', 'ghp_real', '', GONE_SINCE]]) {
+    test(`a token typed after ${press} on an earlier read waits for the read on its way, and is not written where that says otherwise`, async (t) => {
+        const world = server(t, { values: { GITHUB_TOKEN: stored } });
+        await readSettings();
+        world.state.values.GITHUB_TOKEN = now;  // on another device
+        const reads = heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), asked = reads.count();
+        assert.equal(row.opener.textContent, press);
+        await enter(row, 'ghp_mine');
+        assert.deepEqual([world.posts(), reads.count() - asked, row.field.value], [[], 0, 'ghp_mine'], 'it waits for the read already out');
+        await reads.answer();
+        assert.deepEqual([world.posts(), world.state.values.GITHUB_TOKEN, row.asks(), row.field.value, row.isOpen(), list.unsaved()],
+            [[], now, asks, 'ghp_mine', true, true]);
+        await row.press('[data-secret-keep]');
+        assert.deepEqual([world.posts(), reads.count() - asked], [[{ GITHUB_TOKEN: 'ghp_mine' }], 1], 'the answer goes out at once; the list reads after it');
+        list.unmount();
+    });
+}
+
+// The reason stands in the row for as long as the text does: a page in another language says it again in its own words.
+for (const [why, typed, ...answers] of [['Это маска', '***'], ['Значение другое', 'ghp_mine', ''], ['Не прочитано', 'ghp_mine', 'dropped', 'dropped']]) {
+    test(`why a token was not saved follows the page to another language and back: ${why}`, async (t) => {
+        const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), reads = heldReads(world);
+        const line = row.part('[data-setting-result]'), words = { 'Not saved. {message}': { text: 'Не сохранено. {message}' } };
+        speak({ ...RUSSIAN, entries: words });
+        t.after(() => speak(ENGLISH));
+        world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+        world.show('accounts');
+        await settle();
+        await enter(row, typed);
+        for (const how of answers) await reads.answer(how);
+        const [, reason] = line._text.match(/^Не сохранено\. (.+)$/), said = (memory) => overlaid(() => `<p>${line._text}</p>`, memory).page.textContent;
+        assert.equal(said({ ...RUSSIAN, entries: { ...words, [reason]: { text: why } } }), `Не сохранено. ${why}`);
+        assert.equal(said(ENGLISH), `Not saved. ${reason}`);
+        list.unmount();
+    });
+}
+
+test('a token typed while a read is out is written once that read says nothing changed, with no read of its own', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } });
+    await readSettings();
+    const reads = heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), asked = reads.count();
+    await enter(row, 'ghp_mine');
+    assert.deepEqual(world.posts(), []);
+    await reads.answer();
+    assert.deepEqual([world.posts(), reads.count() - asked], [[{ GITHUB_TOKEN: 'ghp_mine' }], 1], 'the list\'s read after the save is the only other one');
+    await reads.answer();
+    assert.deepEqual(atRest(row), ['Saved', 'Replace', false, '']);
+    await enter(row, 'ghp_next');
+    assert.deepEqual([world.posts().length, reads.count() - asked], [2, 2], 'on a page that is read the next one goes out at once');
+    list.unmount();
+});
+
+for (const again of ['', 'dropped']) test(`when the read a typed token waits for fails, one more is made: ${again ? 'with none the text stays and asks' : 'it decides'}`, async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } });
+    await readSettings();
+    const reads = heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), asked = reads.count();
+    await enter(row, 'ghp_mine');
+    await reads.answer('dropped');
+    assert.deepEqual([world.posts(), reads.count() - asked], [[], 1]);
+    await reads.answer(again);
+    if (again) {
+        assert.match(row.says(), /^Not saved\. Settings could not be read\. Save again\./);
+        assert.deepEqual([world.posts(), row.field.value, row.isOpen(), list.unsaved()], [[], 'ghp_mine', true, true]);
+        // The text gives no change event of its own any more, so its answers stand beside it.
+        assert.equal(row.asks(), GONE_SINCE);
+        await row.leave();
+        await row.press('[data-secret-keep]');
+        await reads.answer();
+    }
+    assert.deepEqual([world.posts(), world.state.values.GITHUB_TOKEN], [[{ GITHUB_TOKEN: 'ghp_mine' }], 'ghp_mine']);
+    await reads.answer();
+    assert.deepEqual([atRest(row), row.asks()], [['Saved', 'Replace', false, ''], '']);
+    list.unmount();
+});
+
+// What this window's own Remove left is no news of another device. Its confirming read failed, a value was saved elsewhere
+// since, and the list opened again could not read it either: until a read is accepted, Add means nothing (#3469).
+for (const [ends, ...answers] of [['asks once a read shows it', ''], ['asks once the second read shows it', 'dropped', ''], ['stays with its row while none can be made', 'dropped', 'dropped']]) {
+    test(`a token typed after Add over a value saved elsewhere since its Remove here ${ends}`, async (t) => {
+        const world = server(t);
+        let list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+        const reads = heldReads(world);
+        for (const hook of ['[data-secret-open]', '[data-secret-remove]']) await row.press(hook);
+        await reads.answer('dropped');
+        assert.deepEqual([world.posts(), atRest(row)], [[{ GITHUB_TOKEN: '' }], ['', 'Add', false, '']]);
+        list.unmount();
+        world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+        list = await world.mount('accounts');
+        await reads.answer('dropped');
+        row = keyRow(world, 'GITHUB_TOKEN');
+        assert.deepEqual(atRest(row), ['', 'Add', false, '']);
+
+        const asked = reads.count(), sent = () => world.posts().slice(1);
+        await enter(row, 'ghp_mine');
+        for (const [at, how] of answers.entries()) {
+            assert.deepEqual([sent(), reads.count() - asked, row.says()], [[], at + 1, ''], 'it waits, one read at a time');
+            await reads.answer(how);
+        }
+        const unread = answers.at(-1) === 'dropped';
+        assert.match(row.says(), unread ? UNREAD : new RegExp(`^${ONE_NOW}$`));
+        assert.deepEqual([sent(), reads.count() - asked, row.asks(), row.field.value, list.unsaved()],
+            [[], answers.length, unread ? GONE_SINCE : SAVED_SINCE, 'ghp_mine', true]);
+        if (unread) {
+            const saved = row.press('[data-secret-keep]');
+            await settle();
+            await reads.answer();
+            await saved;
+            assert.deepEqual([sent(), row.says(), row.asks(), row.field.value], [[], ONE_NOW, SAVED_SINCE, 'ghp_mine'], 'Save adds nothing over it either');
+        }
+        await row.press('[data-secret-keep]');
+        assert.deepEqual([sent(), world.state.values.GITHUB_TOKEN], [[{ GITHUB_TOKEN: 'ghp_mine' }], 'ghp_mine']);
+        list.unmount();
+    });
+}
+
+/** A save of another page, after which nothing is read: a read that was out as it landed is overtaken. */
+const saveAnotherPage = (value = 42) => commitSetting(rowById('TOTAL_BUDGET'), value, { confirmed: true });
+const tokensSent = (world) => world.posts().filter((body) => 'GITHUB_TOKEN' in body);
+
+// The list's read that such a save overtook is no word on the keys, whether its answer is here already or not.
+for (const came of [true, false]) for (const now of ['ghp_elsewhere', '']) {
+    test(`a token typed after Add once another save overtook the list's read, ${came ? 'answered' : 'still out'}, takes one read more and ${now ? 'asks about the value it shows' : 'is written by it'}`, async (t) => {
+        const world = server(t, { values: { GITHUB_TOKEN: '' } });
+        await readSettings();
+        world.state.values.GITHUB_TOKEN = now;  // on another device
+        const reads = heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), asked = reads.count();
+        await saveAnotherPage();
+        if (came) await reads.answer();
+        await enter(row, 'ghp_mine');
+        assert.deepEqual([tokensSent(world), reads.count() - asked, row.field.value], [[], 1, 'ghp_mine']);
+        if (!came) {
+            await reads.answer();
+            assert.deepEqual([tokensSent(world), row.says()], [[], ''], 'the overtaken answer decides nothing');
+        }
+        await reads.answer();
+        if (now) {
+            assert.deepEqual([tokensSent(world), row.says(), row.asks(), row.field.value], [[], ONE_NOW, SAVED_SINCE, 'ghp_mine']);
+            await row.press('[data-secret-keep]');
+        }
+        assert.deepEqual([tokensSent(world), world.state.values.GITHUB_TOKEN, row.asks()], [[{ GITHUB_TOKEN: 'ghp_mine' }], 'ghp_mine', '']);
+        list.unmount();
+    });
+}
+
+test('on a page that is read, a save of another page makes no typed token wait for a read', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    const reads = heldReads(world), asked = reads.count();
+    await saveAnotherPage();
+    await enter(row, 'ghp_mine');
+    assert.deepEqual([tokensSent(world), reads.count() - asked], [[{ GITHUB_TOKEN: 'ghp_mine' }], 1], 'the list\'s read after the save is the only one');
+    list.unmount();
+});
+
+test('a page\'s own read, accepted after the list\'s one failed, tells what stands too: the token waits for no other', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } });
+    await readSettings();
+    const reads = heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    await reads.answer('dropped');
+    const own = readSettings({ signal: new AbortController().signal });
+    await settle();
+    await reads.answer();
+    await own;
+    const asked = reads.count();
+    await enter(row, 'ghp_mine');
+    assert.deepEqual([tokensSent(world), reads.count() - asked], [[{ GITHUB_TOKEN: 'ghp_mine' }], 1], 'the list\'s read after the save is the only one');
+    await reads.answer();
+    list.unmount();
+});
+
+test('a typed token does not wait for ever for reads that other saves keep overtaking: it is given back unsent', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } });
+    await readSettings();
+    const reads = heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    await enter(row, 'ghp_mine');
+    let overtaken = 0;
+    while (!row.says() && overtaken < 20) {
+        await saveAnotherPage(overtaken += 1);
+        await reads.answer();
+    }
+    assert.match(row.says(), UNREAD);
+    assert.ok(overtaken > 2, 'one other save, whose page reads after it, is no reason to give up');
+    assert.deepEqual([tokensSent(world), row.asks(), row.field.value, list.unsaved()], [[], GONE_SINCE, 'ghp_mine', true]);
+    const saved = row.press('[data-secret-keep]');
+    await settle();
+    await reads.answer();
+    await saved;
+    assert.deepEqual(tokensSent(world), [{ GITHUB_TOKEN: 'ghp_mine' }]);
+    list.unmount();
+});
+
+// An answer means what its button said when the press began: a held key is let go after a read changed that.
+for (const [how, begin] of [['Space', ['keydown', { key: ' ' }]], ['a finger', ['pointerdown', {}]]]) {
+    test(`Save held with ${how} while a value turns up replaces nothing; a press of Replace does`, async (t) => {
+        const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), keep = '[data-secret-keep]';
+        await row.press('[data-secret-open]');
+        await row.type('ghp_mine');
+        world.state.values.GITHUB_TOKEN = '';
+        await readElsewhere();
+        assert.equal(row.asks(), GONE_SINCE);
+        row.part(keep).focus();
+        await row.send(begin[0], keep, begin[1]);
+        world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+        await readElsewhere();
+        await row.send('click', keep);
+        assert.deepEqual([world.posts(), row.asks(), row.field.value, focused() === row.part(keep)], [[], SAVED_SINCE, 'ghp_mine', true]);
+        const asked = world.state.calls.length;
+        await row.send(begin[0], keep, begin[1]);
+        await row.send('click', keep);
+        assert.deepEqual(world.state.calls.slice(asked).map(({ method }) => method), ['POST', 'GET'], 'a fresh press writes at once');
+        assert.equal(world.state.values.GITHUB_TOKEN, 'ghp_mine');
+        list.unmount();
+    });
+}
+
+test('Enter kept down on Save answers once: its repeats go over nothing that was saved meanwhile', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), keep = '[data-secret-keep]';
+    await row.press('[data-secret-open]');
+    await row.type('ghp_mine');
+    world.state.values.GITHUB_TOKEN = '';
+    await readElsewhere();
+    world.state.refuse = LOCKED;
+    for (const repeat of [false, true, true]) {
+        await row.send('keydown', keep, { key: 'Enter', repeat });
+        await row.send('click', keep);
+        world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+        await readElsewhere();
+    }
+    assert.deepEqual([world.posts(), world.state.values.GITHUB_TOKEN, row.asks(), row.field.value], [[{ GITHUB_TOKEN: 'ghp_mine' }], 'ghp_elsewhere', SAVED_SINCE, 'ghp_mine']);
+    list.unmount();
+});
+
+test('Add held while a value turns up opens a field that asks before it goes over that value', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    row.opener.focus();
+    await row.send('keydown', '[data-secret-open]', { key: ' ' });
+    world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+    await readElsewhere();
+    await row.send('click', '[data-secret-open]');
+    await row.type('ghp_mine');
+    await row.leave();
+    assert.deepEqual([world.posts(), row.asks(), row.field.value], [[], SAVED_SINCE, 'ghp_mine']);
+    list.unmount();
+});
+
+// Remove clears the value its press saw: another one that came meanwhile stays, and with none left nothing is sent.
+const REMOVE = '[data-secret-remove]';
+for (const [out, now] of [['question', 'ghp_elsewhere'], ['question', ''], ['press', 'ghp_elsewhere'], ['read', 'ghp_elsewhere'], ['read', ''], ['read', 'ghp_real']]) {
+    const same = now === 'ghp_real';
+    test(`Remove goes over the value its press saw alone: the ${out} is out as ${same ? 'nothing changes' : now ? 'another is saved' : 'that one is removed'} elsewhere`, async (t) => {
+        const world = server(t), elsewhere = () => { world.state.values.GITHUB_TOKEN = now; };
+        await readSettings();
+        if (out === 'read') elsewhere();
+        const reads = out === 'read' && heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+        await row.press('[data-secret-open]');
+        let answer;
+        if (out === 'question') world.state.answer = new Promise((resolve) => { answer = resolve; });
+        if (out === 'press') { await row.send('pointerdown', REMOVE); elsewhere(); await readElsewhere(); }
+        const removing = row.send('click', REMOVE);
+        await settle();
+        if (out === 'question') { elsewhere(); await readElsewhere(); answer(true); }
+        if (reads) { assert.deepEqual(world.posts(), [], 'it waits for the read already out'); await reads.answer(); }
+        await removing;
+        assert.deepEqual([world.posts(), world.state.values.GITHUB_TOKEN], same ? [[{ GITHUB_TOKEN: '' }], ''] : [[], now]);
+        if (now && !same) {
+            assert.match(row.says(), /^Not saved\./);
+            await row.send('click', REMOVE);
+            assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }], 'a new press removes that one, once');
+        }
+        assert.deepEqual([row.says(), atRest(row)], ['Saved', ['', 'Add', false, '']]);
+        list.unmount();
+    });
+}
+
+test('Remove sends nothing while nobody can tell what stands, and no word of it asks to save', async (t) => {
+    const world = server(t);
+    await readSettings();
+    const reads = heldReads(world), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    await row.press('[data-secret-open]');
+    const removing = row.send('click', REMOVE);
+    await settle();
+    for (const how of ['dropped', 'dropped']) await reads.answer(how);
+    await removing;
+    assert.match(row.says(), /^Not saved\. Settings could not be read\./);
+    assert.doesNotMatch(row.says(), /Save again/);
+    assert.deepEqual([world.posts(), world.state.values.GITHUB_TOKEN], [[], 'ghp_real']);
+    list.unmount();
+});
+
+test('a token saved here can be removed at once: the mask a read shows for it is no news', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), reads = heldReads(world);
+    await enter(row, 'one of my own');
+    await row.press('[data-secret-open]');
+    const removing = row.send('click', REMOVE);
+    await settle();
+    await reads.answer();  // the list's own, after the save
+    await removing;
+    assert.deepEqual([world.posts(), atRest(row)], [[{ GITHUB_TOKEN: 'one of my own' }, { GITHUB_TOKEN: '' }], ['', 'Add', false, '']]);
+    list.unmount();
+});
+
+// This window's own save is known by the mask it will read as: another mask is another value, though no read named its own.
+for (const before of [true, false]) test(`a token typed after a save whose read was lost asks about one saved elsewhere since, ${before ? 'read before it is left' : 'read as it waits'}`, async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), reads = heldReads(world);
+    await enter(row, 'first of mine');
+    await reads.answer('dropped');
+    world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+    await row.press('[data-secret-open]');
+    await row.type('next of mine');
+    if (before) { world.show('accounts'); await settle(); await reads.answer(); }
+    await row.leave();
+    if (!before) await reads.answer();
+    assert.deepEqual([world.posts().slice(1), row.asks(), row.field.value], [[], SAVED_SINCE, 'next of mine']);
+    await row.press('[data-secret-keep]');
+    assert.deepEqual(world.posts().slice(1), [{ GITHUB_TOKEN: 'next of mine' }]);
+    list.unmount();
+});
+
+// What is typed goes with the write that sent it, a Discard or the owner's own erasing: no other write takes it along.
+test('a text that waits for an answer hides Remove, and a refused one outlives the Remove of the saved value', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), remove = row.part('[data-secret-remove]');
+    world.state.refuse = LOCKED;
+    await enter(row, 'ghp_mine');
+    assert.deepEqual([row.says(), row.asks(), remove.hidden], ['Not saved. The file is locked.', '', false]);
+    away();
+    await row.press('[data-secret-remove]');
+    assert.deepEqual([world.posts().slice(1), world.state.values.GITHUB_TOKEN], [[{ GITHUB_TOKEN: '' }], '']);
+    assert.deepEqual([row.asks(), row.field.value, row.isOpen(), list.unsaved(), focused() === row.part('[data-secret-keep]')],
+        [GONE_SINCE, 'ghp_mine', true, true, true], 'the press that is gone gives the focus to the answer');
+    world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+    await readElsewhere();
+    assert.deepEqual([row.asks(), remove.hidden], [SAVED_SINCE, true], 'removing the other value is no answer about this text');
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([world.posts().slice(2), atRest(row)], [[{ GITHUB_TOKEN: 'ghp_mine' }], ['Saved', 'Replace', false, '']]);
+    list.unmount();
+});
+
+for (const first of ['Remove', 'Save']) test(`a token typed while a ${first} of the row is out stays, asks nothing about it and is written on leaving its field`, async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), answered = heldWrite();
+    await row.press('[data-secret-open]');
+    if (first === 'Save') { await row.type('first of mine'); await row.leave(); } else { void row.press('[data-secret-remove]'); await settle(); }
+    await row.type('ghp_second');
+    await answered();
+    assert.deepEqual([row.field.value, row.isOpen(), row.asks(), list.unsaved()], ['ghp_second', true, '', true]);
+    await row.leave();
+    assert.deepEqual([world.posts().slice(1), atRest(row)], [[{ GITHUB_TOKEN: 'ghp_second' }], ['Saved', 'Replace', false, '']]);
+    list.unmount();
+});
+
+test('a refused token the owner saw outlives leaving Settings, and keeps its page', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    world.state.refuse = LOCKED;
+    await enter(row, 'ghp_mine');
+    away();
+    globalThis.window.dispatchEvent({ type: 'ouro:page-shown', detail: { page: 'chat' } });
+    assert.deepEqual([row.field.value, row.says(), row.isOpen(), list.unsaved()], ['ghp_mine', 'Not saved. The file is locked.', true, true]);
+    list.unmount();
+});
+
+// The mask is the one sign that another device replaced a value by another: a field over it goes by the one it was opened on.
+test('a token typed after Replace asks once the saved one was replaced elsewhere, also when the read that says so is still out', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    await row.press('[data-secret-open]');
+    world.state.values.GITHUB_TOKEN = 'ghp_one elsewhere';
+    await readElsewhere();
+    await row.type('ghp_mine');
+    assert.equal(row.asks(), '', 'with nothing typed yet the new value is the one it goes over');
+    world.state.values.GITHUB_TOKEN = 'ghp_two elsewhere';
+    await readElsewhere();
+    await row.leave();
+    assert.deepEqual([world.posts(), row.asks(), row.field.value, row.part('[data-secret-remove]').hidden], [[], SAVED_SINCE, 'ghp_mine', true]);
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([world.posts(), row.isOpen()], [[{ GITHUB_TOKEN: 'ghp_mine' }], false]);
+
+    const reads = heldReads(world);
+    await row.press('[data-secret-open]');
+    await row.type('ghp_later');
+    world.state.values.GITHUB_TOKEN = 'ghp_third elsewhere';
+    world.show('accounts');
+    await settle();
+    await row.leave();
+    await reads.answer();
+    assert.deepEqual([world.posts().slice(1), row.asks(), row.field.value], [[], SAVED_SINCE, 'ghp_later']);
+    assert.doesNotMatch(markupOf(world.container), /ghp_/, 'neither a value nor its mask stands in the page\'s markup');
+    list.unmount();
+});
+
+test('a token saved here and typed again asks nothing when the next read shows its own new mask', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    await enter(row, 'ghp_mine');
+    const reads = heldReads(world);
+    await enter(row, 'next one of mine');
+    assert.equal(row.isOpen(), false);
+    world.show('accounts');
+    await settle();
+    await row.press('[data-secret-open]');
+    await row.type('ghp_third');
+    await reads.answer();
+    await reads.answer();
+    assert.deepEqual([row.asks(), row.field.value], ['', 'ghp_third']);
+    await row.leave();
+    assert.deepEqual(world.posts().at(-1), { GITHUB_TOKEN: 'ghp_third' });
+    list.unmount();
+});
+
+test('Replace over the very value typed, whose own answer was lost, ends as a save', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN'), real = globalThis.fetch;
+    let lost = false;
+    globalThis.fetch = async (url, init = {}) => {
+        if (init.method !== 'POST') return real(url, init);
+        const same = world.state.values.GITHUB_TOKEN === JSON.parse(init.body).GITHUB_TOKEN, reply = await real(url, init);
+        if (!lost) { lost = true; throw new TypeError('Failed to fetch'); }
+        return same ? response({ status: 'saved', no_changes: true, changes: {} }) : reply;
+    };
+    await enter(row, 'ghp_mine');
+    assert.deepEqual([row.asks(), row.field.value], [SAVED_SINCE, 'ghp_mine'], 'a mask does not say whose value it is');
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([atRest(row), row.asks(), row.says(), list.unsaved()], [['Saved', 'Replace', false, ''], '', 'Saved', false]);
+    list.unmount();
+});
+
+// The server takes a text in the shape of its own masks for no change and answers as if all went well (#3469). Such a
+// text is refused here unsent: nothing calls it saved, and it stays for the owner to correct. Refused too is the mask a
+// read shows for a value that was saved with a blank before it: that one the server would not know, and would store.
+const NO_MASK = /^Not saved\..* mask/;
+const MASKS = ['***', '***set***', 'ghp_orig...', ' ghp_orig... ', '\u{1f511}hp_orig...'];
+for (const [press, stored, own] of [['Add', ''], ['Replace', ' ghp_real_one', ' ghp_rea...']]) {
+    test(`a mask typed after ${press} is refused unsent and stays; a value that only resembles one is saved`, async (t) => {
+        const world = server(t, { values: { GITHUB_TOKEN: stored } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+        assert.equal(row.opener.textContent, press);
+        await row.press('[data-secret-open]');
+        for (const mask of own ? [...MASKS, own] : MASKS) {
+            await row.type(mask);
+            await row.leave();
+            assert.match(row.says(), NO_MASK, mask);
+            assert.deepEqual([world.posts(), row.field.value, row.isOpen(), row.asks(), list.unsaved()], [[], mask, true, '', true], mask);
+        }
+        const real = '\u{1f511}hp_ori...';  // ten characters, though a string's length says eleven
+        await row.type(real);
+        await row.leave();
+        assert.deepEqual([world.posts(), world.state.values.GITHUB_TOKEN, atRest(row)], [[{ GITHUB_TOKEN: real }], real, ['Saved', 'Replace', false, '']]);
+        list.unmount();
+    });
+}
+
+test('Replace pressed over a mask leaves the question and the text; the real value ends both, also the one the server holds already', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    await row.press('[data-secret-open]');
+    await row.type('***');
+    world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+    await readElsewhere();
+    for (const mask of ['***', 'ghp_else...']) {
+        await row.type(mask);
+        await row.press('[data-secret-keep]');
+        assert.match(row.says(), NO_MASK, mask);
+        assert.deepEqual([world.posts(), row.asks(), row.field.value, list.unsaved()], [[], SAVED_SINCE, mask, true], mask);
+    }
+    await row.type('ghp_elsewhere');
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([world.posts(), atRest(row), row.asks(), row.says(), list.unsaved()],
+        [[{ GITHUB_TOKEN: 'ghp_elsewhere' }], ['Saved', 'Replace', false, ''], '', 'Saved', false]);
+    list.unmount();
+});
+
+test('a refused token erased by hand while its row asks is gone: nothing is sent, and the list opened again does not bring it back', async (t) => {
+    const world = server(t, { values: { GITHUB_TOKEN: '' } });
+    let list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+    world.state.refuse = LOCKED;
+    await enter(row, 'ghp_mine');
+    world.state.values.GITHUB_TOKEN = 'ghp_elsewhere';
+    await readElsewhere();
+    assert.equal(row.asks(), SAVED_SINCE);
+    await row.type('');
+    await row.leave();
+    away();
+    assert.deepEqual([world.posts().length, row.asks(), row.says(), list.unsaved()], [1, '', '', false]);
+    list.unmount();
+    list = await world.mount('accounts');
+    row = keyRow(world, 'GITHUB_TOKEN');
+    await row.press('[data-secret-open]');
+    assert.deepEqual([row.field.value, world.posts().length], ['', 1]);
+    list.unmount();
+});
+
+/** Settings' own levels (section_levels.js) over this server: `go` shows a page, over the ones under it. */
+function levelsOf(world) {
+    const place = { shown: true };
+    const go = (path, options) => {
+        const at = levels.indexOf(path);
+        if (at >= 0) levels.closeLevels(at + 1); else levels.open(path, options);
+        levels.showTop();
+        levels.announce();
+        return true;
+    };
+    const levels = createSectionLevels({ place: 'settings', pane: world.container, shown: () => place.shown,
+        ctx: { ...world.ctx, openSettings: go, onScreen: (path) => levels.onScreen(path), releaseAside: (path) => levels.releasePage(path) } });
+    const newKey = async (...pair) => {
+        go('accounts/key/custom');
+        await settle();
+        const [name, value, save, result] = ['[data-custom-secret-key]', '[data-custom-secret-value]', '[data-editor-save]', '[data-editor-result]'].map(world.find);
+        if (pair.length) [name.value, value.value] = pair;
+        return { name, value, save, result, pair: () => [name.value, value.value], press: async () => { save.focus(); void save.fire('click'); await settle(); } };
+    };
+    return { place, newKey, top: () => levels.top()?.path, opener: () => levels.top()?.opener, back: async () => { go('accounts'); await settle(); }, leave: () => { levels.closeLevels(0); }, end: () => levels.destroy(),
+        handle: (path) => levels.handleFor(path) };
+}
+
+// The fixture, like WebKit, gives a pressed button no focus: only the press itself says where Back returns it.
+test('each page opened from the list knows the button it was opened by, also when a head is pressed beside its title', async (t) => {
+    const world = server(t);
+    const no = { available: false, reason: 'No program is selected.', commands: [] };
+    world.state.inventory = [{ harness: 'opencode', selection: { path: null, realPath: null, version: null }, newest: { status: 'not_read', source: null },
+        updateAvailable: 'cannot_tell', operation: null, actions: { install: { available: true, reason: null, commands: [] }, update: no, exactVersion: no } }];
+    t.after(() => { destroyHarnessAccounts(); });
+    const section = levelsOf(world);
+    await section.back();
+    const inHead = (id, hook) => `[data-entry-id="${id}"] ${hook}`, title = '[data-entry-open]';
+    const at = (selector) => selector.split(' ').reduce((node, part) => node.querySelector(part), world.container);
+    for (const [target, path, button] of [
+        [inHead('codex', title), 'accounts/codex'],
+        [inHead('codex', '.settings-head-glyph'), 'accounts/codex', inHead('codex', title)],
+        [inHead('opencode', '[data-program-install]'), 'accounts/opencode'],
+        [inHead('openrouter', '.settings-head-glyph'), 'accounts/key/openrouter', inHead('openrouter', title)],
+        ['[data-more-rows] .ui-row-title', null, '[data-more-rows] [data-open-path]'],
+        ['[data-open-path="accounts/key/new"]', 'accounts/key/new'],
+        ['[data-open-path="accounts/key/custom"]', 'accounts/key/custom'],
+        ['[data-setting-row="GITHUB_REPO"] .ui-row-title', 'accounts/github-code', '[data-setting-row="GITHUB_REPO"]'],
+    ]) {
+        const pressed = at(target), opener = at(button || target);
+        globalThis.document.activeElement = globalThis.document.body;
+        for (let node = pressed; node; node = node.parentElement) await node.fire('click', { target: pressed });
+        await settle();
+        assert.equal(section.top(), path || opener.dataset.openPath, target);
+        assert.equal(opener.tagName, 'button', target);
+        assert.ok(section.opener() === opener, target);
+        await section.back();
+    }
+    section.end();
+});
+
+// Back leaves New key while its Save still compares: the list's own read overtakes that comparison, and decides.
+for (const [how, order] of [['the older answer comes first', [0, 0]], ['the newer answer comes first', [1, 0]]]) {
+    test(`Save of New key pressed before Back is written once: ${how}`, async (t) => {
+        const world = server(t), section = levelsOf(world);
+        await section.back();
+        const reads = heldReads(world), page = await section.newKey('MY_KEY', 'typed'), asked = reads.count();
+        await page.press();
+        await section.back();
+        assert.deepEqual([section.top(), reads.count() - asked, world.posts()], ['accounts', 2, []], 'its own read and the list\'s');
+        for (const at of order) await reads.answer('', at);
+        assert.deepEqual([world.posts(), reads.count() - asked, section.top()], [[{ MY_KEY: 'typed' }], 3, 'accounts'], 'the list\'s read after the save is the only one more');
+        await reads.answer();
+        assert.match(world.find('[data-other-result]').textContent, /MY_KEY/);
+        assert.deepEqual([otherIds(world).includes('MY_KEY'), page.pair(), section.handle('accounts/key/custom')], [true, ['', ''], undefined], 'the form is let go');
+        assert.deepEqual((await section.newKey()).pair(), ['', '']);
+        section.end();
+    });
+}
+
+test('New key refused after Back says so where the owner is, and keeps its pair for the return', async (t) => {
+    const world = server(t), section = levelsOf(world);
+    await section.back();
+    const reads = heldReads(world), page = await section.newKey('MY_KEY', 'typed');
+    await page.press();
+    await section.back();
+    world.state.refuse = LOCKED;
+    await reads.answer();
+    await reads.answer();
+    const notices = world.env.toasts();
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /The file is locked/);
+    assert.doesNotMatch(notices[0], /typed/);
+    assert.equal(section.top(), 'accounts', 'the owner is not moved');
+    const again = await section.newKey();
+    assert.deepEqual([again.pair(), again.save.disabled], [['MY_KEY', 'typed'], false]);
+    assert.match(again.result.textContent, /The file is locked/);
+    await again.press();
+    await reads.answer();
+    assert.deepEqual([world.posts().length, world.state.values.MY_KEY, section.top()], [2, 'typed', 'accounts'], 'pressed on its own page, Save returns to the list');
+    section.end();
+});
+
+test('a mask left behind by Back is there on the return with the reason, in New key and in a key\'s row', async (t) => {
+    const world = server(t), section = levelsOf(world);
+    await section.back();
+    await enter(keyRow(world, 'GITHUB_TOKEN'), 'ghp_orig...');
+    section.leave();
+    assert.equal(section.handle('accounts')?.unsaved(), true);
+    await section.back();
+    const row = keyRow(world, 'GITHUB_TOKEN');
+    assert.match(row.says(), NO_MASK);
+    assert.deepEqual([row.field.value, row.isOpen()], ['ghp_orig...', true]);
+
+    const reads = heldReads(world), page = await section.newKey('MY_KEY', '***');
+    await page.press();
+    await section.back();
+    for (const at of [0, 0]) await reads.answer('', at);  // New key's own read and the list's
+    assert.deepEqual(world.env.toasts().map((notice) => /^New key: Not saved\..* mask/.test(notice)), [true]);
+    assert.equal(section.top(), 'accounts', 'the owner is not moved');
+    const again = await section.newKey();
+    assert.match(again.result.textContent, NO_MASK);
+    assert.deepEqual([again.pair(), again.save.disabled, world.posts()], [['MY_KEY', '***'], false, []]);
+    section.end();
+});
+
+/** This window's next write lands, and the server's answer says `more` of it. */
+function landsWith(more, status) {
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+        const reply = await real(url, init);
+        if (init.method !== 'POST') return reply;
+        globalThis.fetch = real;
+        return response({ ...await reply.json(), ...more }, status);
+    };
+}
+const lineOf = (node) => [node?._text, node?.dataset.tone, node?.querySelector('.ui-result-details')?.textContent || ''];
+
+// A key that was added and something about it: both are said, where the key's own word is said, or where the owner is.
+const DISK = 'Settings were saved to disk, but the hot-reload step failed afterwards: OSError: 28';
+for (const [what, more, status, words, details] of [
+    ['a warning', { warnings: ['Running work moves at its next call.'] }, 200, 'Added MY_KEY. Running work moves at its next call.', ''],
+    ['a later step that failed', { status: 'saved_with_post_commit_error', post_commit_failed: 'hot-reload', error: DISK }, 500,
+        'Added MY_KEY. The hot-reload step failed afterwards.', DISK],
+]) for (const where of ['on its page', 'after Back', 'in another place of the app', 'with Settings left']) {
+    test(`New key saved with ${what} says it with the key, ${where}`, async (t) => {
+        const world = server(t), section = levelsOf(world);
+        await section.back();
+        const reads = heldReads(world), page = await section.newKey('MY_KEY', 'typed'), left = where === 'with Settings left';
+        landsWith(more, status);
+        await page.press();
+        if (where === 'after Back') await section.back();
+        if (where === 'in another place of the app') section.place.shown = false;
+        if (left) section.leave();
+        while (reads.waits()) await reads.answer();
+        const line = [words, 'warn', details];
+        assert.deepEqual([world.posts(), world.state.values.MY_KEY, page.pair()], [[{ MY_KEY: 'typed' }], 'typed', ['', '']]);
+        assert.deepEqual(lineOf(page.result), line, 'the page itself');
+        if (!left) {
+            assert.deepEqual(lineOf(world.find('[data-other-result]')), line, 'the list');
+            assert.ok(!world.find('[data-other-result]').closest('.settings-card-head'), 'Add key stays on the line of its title');
+        }
+        assert.deepEqual(world.env.toasts().map((notice) => notice.startsWith(words)), left ? [true] : [], 'a notice only where no list is left to say it');
+        assert.equal(Boolean(section.handle('accounts/key/custom')), where === 'in another place of the app', 'nothing typed is left to keep');
+        section.end();
+    });
+}
+
+test('a half-typed New key is there again after Back; saved while another place is shown, it moves nobody', async (t) => {
+    const world = server(t), section = levelsOf(world);
+    await section.back();
+    await section.newKey('MY_KEY', 'typed');
+    await section.back();
+    const reads = heldReads(world), page = await section.newKey();
+    assert.deepEqual(page.pair(), ['MY_KEY', 'typed']);
+    await page.press();
+    section.place.shown = false;  // another place of the app
+    await reads.answer();
+    assert.deepEqual([world.posts(), section.top(), page.pair()], [[{ MY_KEY: 'typed' }], 'accounts/key/custom', ['', '']]);
+    assert.match(page.result.textContent, /MY_KEY/, 'and the page says what became of it');
+    section.end();
+});
+
+test('a token whose write is out as its page is left ends as here: saved, the kept page goes with it; refused, text and reason are there on the return', async (t) => {
+    const world = server(t), section = levelsOf(world);
+    await section.back();
+    for (const refused of [false, true]) {
+        const answered = heldWrite(), row = keyRow(world, 'GITHUB_TOKEN');
+        if (refused) world.state.refuse = LOCKED;
+        await enter(row, 'ghp_mine');
+        section.leave();
+        assert.equal(section.handle('accounts')?.unsaved(), true, 'its write is still out');
+        await answered();
+        assert.deepEqual([world.posts().length, Boolean(section.handle('accounts'))], [refused ? 2 : 1, refused]);
+        assert.deepEqual(world.env.toasts().map((notice) => /GitHub.*The file is locked/.test(notice)), refused ? [true] : [], 'a refusal is said where the owner is');
+        await section.back();
+        const now = keyRow(world, 'GITHUB_TOKEN');
+        assert.deepEqual([now.field.value, now.isOpen(), now.field.disabled, now.says()],
+            refused ? ['ghp_mine', true, false, 'Not saved. The file is locked.'] : ['', false, false, 'Saved']);
+    }
+    section.end();
+});
+
+test('an older answer of the skills that comes after a newer one takes no requested key and no form away', async (t) => {
+    const skills = [], world = server(t, { skills }), real = globalThis.fetch, waiting = [];
+    globalThis.fetch = async (url, init) => {
+        if (!String(url).startsWith('/api/extensions')) return real(url, init);
+        const asked = structuredClone(skills);
+        await new Promise((resolve) => waiting.push(resolve));
+        return response({ skills: asked, live: { settings_sections: asked.map(({ name: skill, title }) => ({ skill, title, fields: [] })) } });
+    };
+    const list = await world.mount('accounts');  // no skill asks for a key as this read goes out
+    skills.push({ name: 'slack', title: 'Slack', grants: { requested_keys: ['SLACK_KEY'] } });
+    world.show('accounts');
+    await settle();
+    for (const at of [1, 0]) {
+        waiting[at]();
+        await settle();
+        assert.deepEqual(otherIds(world), ['GITHUB_TOKEN', 'GITHUB_REPO', 'SLACK_KEY', 'TEAM_HOOK']);
+        assert.deepEqual(skillForms().map(({ skill }) => skill), ['slack'], 'nor the form its page and the search know');
+    }
+    list.unmount();
+});
+
+test('an accepted read puts a shown key away and drops one still on its way; what is typed stays, and is written once', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'TEAM_HOOK'), real = globalThis.fetch;
+    const show = row.part('[data-secret-show]'), preview = row.part('.settings-secret-value');
+    row.field.setAttribute('data-secret-reveal', '1');  // this DOM keeps a dataset write out of its attributes
+    const shown = () => [preview.textContent, preview.hidden, row.field.hidden, show.textContent], away = ['', true, false, 'Show'];
+    await row.press('[data-secret-open]');
+    await row.press('[data-secret-show]');
+    assert.deepEqual(shown(), ['https://hook', false, true, 'Hide']);
+    await readElsewhere();
+    assert.deepEqual(shown(), away);
+
+    let release;
+    globalThis.fetch = async (url, init) => {
+        if (String(url) === '/api/settings/secret') await new Promise((resolve) => { release = resolve; });
+        return real(url, init);
+    };
+    const late = row.press('[data-secret-show]');
+    await settle();
+    await readElsewhere();
+    release();
+    await late;
+    assert.deepEqual(shown(), away, 'its answer came for a document that is no longer shown');
+
+    await row.type('https://mine');
+    await row.press('[data-secret-show]');
+    assert.equal(preview.textContent, 'https://mine');
+    await readElsewhere();
+    assert.deepEqual([...shown(), row.field.value, row.isOpen(), row.asks()], [...away, 'https://mine', true, '']);
+    await row.leave();
+    assert.deepEqual(world.posts(), [{ TEAM_HOOK: 'https://mine' }]);
+    list.unmount();
+});
+
+test('a key the organization fixed while one was typed is not written on leaving its field', async (t) => {
+    const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'TEAM_HOOK'), plain = world.state.document;
+    await row.press('[data-secret-open]');
+    await row.type('https://mine');
+    const deployment = { extensions: { required: [{ name: 'Audit', settings: ['TEAM_HOOK'] }] } };
+    world.state.document = () => ({ ...plain(), _meta: { ...plain()._meta, policy_state: { deployment } } });
+    await readElsewhere();
+    await row.leave();
+    assert.deepEqual([world.posts(), row.part('[data-secret-state]').textContent, row.isOpen(), row.opener.hidden, row.asks()],
+        [[], 'Set by your organization for Audit', false, true, '']);
+    list.unmount();
+});
+
+// The network password's page: settings_ui.js sends the text that stands in the open field with the opening of the network
+// as well, so a question would not hold it back.
+test('a page that hears no Discard asks nothing: its field is written on leaving it, whatever a read said meanwhile', async (t) => {
+    const world = server(t, { values: { OUROBOROS_NETWORK_PASSWORD: '' } }), password = rowById('OUROBOROS_NETWORK_PASSWORD');
+    await readSettings();
+    world.container.innerHTML = secretRowHtml(password);
+    const bound = [bindSettingRows(world.container, { rows: [password] }), bindSecretRows(world.container, { rowOf: () => password })];
+    const row = keyRow(world, password.id);
+    await row.press('[data-secret-open]');
+    await row.type('old horse');
+    world.state.values.OUROBOROS_NETWORK_PASSWORD = 'set elsewhere';
+    await readElsewhere();
+    assert.deepEqual([row.asks(), row.opener.textContent, row.opener.hidden], ['', 'Replace', false]);
+    await row.leave();
+    assert.deepEqual(world.posts(), [{ OUROBOROS_NETWORK_PASSWORD: 'old horse' }]);
+
+    // Nor does a lost answer hold it: with no Replace here, a refusal would leave nothing to press.
+    const real = globalThis.fetch;
+    world.state.values.OUROBOROS_NETWORK_PASSWORD = '';
+    await readElsewhere();
+    globalThis.fetch = async (url, init) => { await real(url, init); throw new TypeError('Failed to fetch'); };
+    for (const text of ['new horse', 'newer horse']) {
+        await row.type(text);
+        await row.leave();
+        globalThis.fetch = real;
+    }
+    assert.deepEqual(world.posts().slice(1), [{ OUROBOROS_NETWORK_PASSWORD: 'new horse' }, { OUROBOROS_NETWORK_PASSWORD: 'newer horse' }]);
+    bound.forEach((handle) => handle.dispose());
+});
+
+test('a network password may look like the mask of a key: only the word the server shows for a password is refused', async (t) => {
+    const world = server(t, { values: { OUROBOROS_NETWORK_PASSWORD: '' } }), password = rowById('OUROBOROS_NETWORK_PASSWORD');
+    await readSettings();
+    world.container.innerHTML = secretRowHtml(password);
+    const bound = [bindSettingRows(world.container, { rows: [password] }), bindSecretRows(world.container, { rowOf: () => password })];
+    const row = keyRow(world, password.id);
+    await row.press('[data-secret-open]');
+    await row.type('***set***');
+    await row.leave();
+    assert.match(row.says(), NO_MASK);
+    assert.deepEqual([world.posts(), row.field.value], [[], '***set***']);
+    for (const text of ['***', 'horses12...']) {
+        await row.type(text);
+        await row.leave();
+        assert.deepEqual([world.state.values.OUROBOROS_NETWORK_PASSWORD, row.says()], [text, 'Saved · applies to new tasks']);
+    }
+    bound.forEach((handle) => handle.dispose());
+});
+
+// The server names a key of the owner's own only while it holds a value; its own settings stand in every document.
+test('a Remove whose answer was lost is confirmed by a read that no longer names the key', async (t) => {
+    const world = server(t, { values: { SLACK_KEY: 'xoxb' }, skills: [{ name: 'slack', title: 'Slack', grants: { requested_keys: ['SLACK_KEY'] } }] });
+    const list = await world.mount('accounts'), real = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+        const answer = await real(url, init);
+        if (init.method !== 'POST') return answer;
+        for (const key of Object.keys(JSON.parse(init.body))) delete world.state.values[key];
+        throw new TypeError('Failed to fetch');
+    };
+    for (const [id, line] of [['SLACK_KEY', 'Saved'], ['GITHUB_TOKEN', 'Not confirmed yet']]) {
+        const row = keyRow(world, id);
+        await row.press('[data-secret-open]');
+        await row.press('[data-secret-remove]');
+        assert.deepEqual([row.says(), row.opener.textContent, row.asks()], [line, 'Add', ''], id);
+    }
+    assert.deepEqual(world.posts(), [{ SLACK_KEY: '' }, { GITHUB_TOKEN: '' }]);
+    list.unmount();
+});
+
+for (const at of ['Retry', 'a field being typed in', 'the search beside the list']) test(`a key added as the list could not be read again ${at === 'Retry' ? 'takes the focus from' : 'leaves the caret in'} ${at} once a read brings it`, async (t) => {
+    const world = server(t), list = await world.mount('accounts'), real = globalThis.fetch;
+    let up = () => true;
+    globalThis.fetch = async (url, init) => { if (isSettingsRead(url, init) && !up()) throw new TypeError('Failed to fetch'); return real(url, init); };
+    const box = new Stub('div'), path = 'accounts/key/new';
+    const page = await settingsPageFor(path).mount(box, { path, row: '', ctx: world.ctx });
+    await settle();
+    box.querySelector('[data-connection-label]').value = 'Night batch';
+    box.querySelector('[data-connection-field="api_key"]').value = 'sk-or-third';
+    up = () => !world.posts().length;  // the link drops with the Save
+    await box.fire('click', { target: box.querySelector('[data-editor-save]') });
+    await settle();
+    page.unmount();
+    const card = keyCards(world)[0], retry = retryOn(card);
+    assert.match(wordsOn(card), /Added OpenRouter · Night batch\./);
+    assert.match(wordsOn(card), AS_LAST_READ);
+    up = () => true;
+    const field = at.startsWith('a field') ? await halfTyped(world) : at === 'Retry' ? retry : world.env.document.body.appendChild(new Stub('input'));
+    if (!at.startsWith('a field')) field.focus();
+    await readSettings();
+    await settle();
+    const added = world.find('[data-key-rows]').children.find((node) => node.dataset.entryId === 'openrouter@night-batch');
+    assert.ok(added, 'the read brought it');
+    assert.ok(focused() === (at === 'Retry' ? added.querySelector('[data-entry-open]') : field), 'leaving a field writes what it holds, here half a token over the stored one');
+    list.unmount();
+});
+
+test('with no key saved More providers opens once; put away, it stays put away through later reads', async (t) => {
+    const world = server(t, { values: { OPENROUTER_API_KEY: '', OUROBOROS_CONNECTIONS: [] } });
+    const list = await world.mount('accounts');
+    const fold = world.find('[data-settings-fold]');
+    assert.equal(fold.open, true);
+    fold.open = false;
+    world.show('accounts');
+    await settle();
+    assert.equal(fold.open, false);
+    list.unmount();
+});
+
+// #5521: the overlay itself runs here, over a small text layer: this DOM keeps an element's own words in one field.
+test('the API keys title and lead follow a language change on the open page, without a request', async (t) => {
+    const world = server(t), doc = world.env.document, texts = new WeakMap();
+    const textOf = (el) => texts.get(el) ?? texts.set(el, { nodeType: 3, parentElement: el,
+        get nodeValue() { return el._text; }, set nodeValue(words) { el._text = words; } }).get(el);
+    const textsIn = (el) => [...(el._text ? [textOf(el)] : []), ...el.children.flatMap(textsIn)];
+    doc.documentElement = new NodeStub('html');
+    doc.createTreeWalker = (root) => { const nodes = textsIn(root); return { nextNode: () => nodes.shift() || null }; };
+    setMissTransport(() => Promise.resolve(null));
+    t.after(() => applyPayload({ language: 'en', entries: {} }));
+    const english = ['API keys', 'Paid by use. A role or an agent names the key it uses.'], russian = ['Ключи API', 'Оплата по расходу.'];
+    const speak = (language) => applyPayload({ language, entries: language === 'en' ? {}
+        : { [english[0]]: { text: russian[0] }, [english[1]]: { text: russian[1] }, 'API and membership keys': { text: 'Ключи API и подписок' } } });
+    const said = () => ['[data-model-keys-title]', '[data-model-keys-lead]'].map((selector) => world.find(selector).textContent);
+
+    const list = await world.mount('accounts'), asked = world.state.calls.length;
+    speak('ru');
+    assert.deepEqual(said(), russian);
+    speak('en');
+    assert.deepEqual(said(), english);
+    speak('ru');
+    assert.equal(world.state.calls.length, asked, 'a language change asks the server for nothing');
+    // The next read says the same words, so it leaves the translation where it stands; other words are translated anew.
+    world.show('accounts');
+    await settle();
+    assert.deepEqual(said(), russian);
+    const plain = world.state.document;
+    world.state.document = () => ({ ...plain(), OUROBOROS_CONNECTIONS: [...plain().OUROBOROS_CONNECTIONS, { kind: 'openai-compatible', name: 'member', profile: 'kimi-code' }],
+        _meta: { ...plain()._meta, connections: [...plain()._meta.connections, { id: 'openai-compatible@member', kind: 'openai-compatible', name: 'member', configured: true }] } });
+    world.show('accounts');
+    await settle();
+    translateNow(doc.body);
+    assert.equal(said()[0], 'Ключи API и подписок');
     list.unmount();
 });
 
@@ -1670,7 +3521,7 @@ test('continuing built-in input retires the submitted secret and keeps a later e
     release();
     await settle();
     assert.deepEqual([field('credentials'), auth.value, auth.dataset.appliedValue, auth.hidden, preview.hidden, preview.textContent],
-        [auth, MASK, MASK, false, true, '']);
+        [auth, '***set***', '***set***', false, true, '']);
     assert.deepEqual([field('password'), pass.value, pass.dataset.forceClear], [pass, '', '1']);
     await save();
     assert.deepEqual(world.posts(), [{ GIGACHAT_CREDENTIALS: 'fixture-first-auth', if_unchanged: { connection_edit: editRevision(kind, 1) } },
@@ -2415,7 +4266,9 @@ test('a key\'s label, a skill\'s name and the engine\'s reason are never asked o
 
 test('a stored key\'s row says only whether a value is saved: no echo, no "was", no Undo; Remove asks first', async (t) => {
     const world = server(t, { skills: [{ name: 'slack', title: 'Slack connector', grants: { requested_keys: ['SLACK_BOT_TOKEN', 'OPENROUTER_API_KEY'] } }] });
-    assert.deepEqual(otherKeyRows(world.state.document(), [{ name: 'slack', grants: { requested_keys: ['SLACK_BOT_TOKEN'] } }]).map((row) => [row.id, row.meta]),
+    // A skill may ask for a list of settings too: that is no key, and has a page of its own.
+    assert.deepEqual(otherKeyRows({ ...world.state.document(), MCP_SERVERS: [] }, [{ name: 'slack', grants: { requested_keys: ['SLACK_BOT_TOKEN', 'MCP_SERVERS', 'OUROBOROS_CONNECTIONS'] } }])
+        .map((row) => [row.id, row.meta]),
         [['GITHUB_TOKEN', rowById('GITHUB_TOKEN').meta], ['GITHUB_REPO', rowById('GITHUB_REPO').meta], ['SLACK_BOT_TOKEN', 'Asked by slack'], ['TEAM_HOOK', 'Your own key']]);
     assert.doesNotMatch(secretRowHtml(storedKeyRow('TEAM_HOOK', 'Your own key')), /value="/, 'the row is drawn with no value');
     const list = await world.mount('accounts');
@@ -2483,6 +4336,103 @@ test('a key of the owner\'s own: its name is judged before anything is sent, and
     await press();
     assert.deepEqual(world.posts(), [{ MY_KEY: 'v-1' }]);
     assert.deepEqual(world.opened, ['accounts']);
+    page.unmount();
+});
+
+test('a mask is no value for a key of the owner\'s own, under a free name or a taken one: nothing is sent or added, and the pair stays', async (t) => {
+    const world = server(t), page = await world.mount('accounts/key/custom');
+    const [name, value, save, result] = ['[data-custom-secret-key]', '[data-custom-secret-value]', '[data-editor-save]', '[data-editor-result]'].map(world.find);
+    const press = async (...pair) => { [name.value, value.value] = pair; await save.fire('click'); await settle(); };
+    for (const key of ['MY_KEY', 'TEAM_HOOK']) for (const mask of MASKS) {
+        await press(key, mask);
+        assert.match(result.textContent, NO_MASK, `${key} ${mask}`);
+        assert.deepEqual([world.posts(), world.opened, name.value, value.value, focused() === value], [[], [], key, mask, true], `${key} ${mask}`);
+    }
+    await press('TEAM_HOOK', 'typed');
+    assert.match(result.textContent, /Duplicate key TEAM_HOOK/);
+    await press('MY_KEY', 'typed');
+    assert.deepEqual([world.posts(), world.opened], [[{ MY_KEY: 'typed' }], ['accounts']]);
+    page.unmount();
+});
+
+test('a key of the owner\'s own is not written while nobody could tell whether its name is taken; the next Save asks again', async (t) => {
+    for (const how of ['dropped', 'unreadable']) await t.test(how, async (t) => {
+        const world = server(t);
+        await readSettings();
+        const reads = heldReads(world);
+        const page = await world.mount('accounts/key/custom');
+        const [name, value, save, result] = ['[data-custom-secret-key]', '[data-custom-secret-value]', '[data-editor-save]', '[data-editor-result]'].map(world.find);
+        const press = async (answer) => {
+            save.focus();
+            const done = save.fire('click');
+            await settle();
+            if (save.disabled) globalThis.document.activeElement = globalThis.document.body;  // as a browser does with a busy press
+            await reads.answer(answer);
+            await done;
+            await settle();
+        };
+        const unwritten = (words) => {
+            assert.deepEqual(world.posts(), [], 'nothing was sent');
+            assert.match(result.textContent, words);
+            assert.equal(save.disabled, false);
+        };
+        [name.value, value.value] = ['TEAM_HOOK', 'typed'];
+        await press(how);
+        unwritten(/^Not saved\. Settings could not be read\. Save again\./);
+        assert.deepEqual([name.value, value.value, focused() === save], ['TEAM_HOOK', 'typed', true]);
+        await press('');
+        unwritten(/Duplicate key TEAM_HOOK/);
+        assert.equal(world.state.values.TEAM_HOOK, 'https://hook', 'the stored key was never replaced');
+        name.value = 'MY_KEY';
+        await press(how);
+        unwritten(/Save again/);
+        await press('');
+        assert.deepEqual([world.posts(), world.opened], [[{ MY_KEY: 'typed' }], ['accounts']]);
+        page.unmount();
+    });
+});
+
+test('Save of a new key writes the pair that stood at its press; a refusal gives the fields back', async (t) => {
+    const world = server(t), page = await world.mount('accounts/key/custom'), reads = heldReads(world);
+    const [name, value, save, result] = ['[data-custom-secret-key]', '[data-custom-secret-value]', '[data-editor-save]', '[data-editor-result]'].map(world.find);
+    const held = () => [name, value, save].map(({ disabled }) => disabled);
+    [name.value, value.value] = ['MY_KEY', 'typed'];
+    world.state.refuse = LOCKED;
+    const first = save.fire('click');
+    await settle();
+    assert.deepEqual([held(), world.posts()], [[true, true, true], []], 'the fields wait with their Save');
+    [name.value, value.value] = ['MY_OTHER', 'later'];
+    await reads.answer();
+    await first;
+    assert.deepEqual([held(), world.posts(), world.opened], [[false, false, false], [{ MY_KEY: 'typed' }], []]);
+    assert.match(result.textContent, /^Not saved\. The file is locked\./);
+    const next = save.fire('click');
+    await settle();
+    await reads.answer();
+    await next;
+    assert.deepEqual([world.posts().slice(1), world.opened], [[{ MY_OTHER: 'later' }], ['accounts']], 'the next Save writes what stands now, once');
+    page.unmount();
+});
+
+for (const warm of [true, false]) test(`a name stored elsewhere while its Save was reading is not written over, ${warm ? 'after a first read' : 'with nothing read before'}: the read that overtook it decides`, async (t) => {
+    const world = server(t);
+    if (warm) await readSettings();
+    const reads = heldReads(world);
+    const page = await world.mount('accounts/key/custom');
+    const [name, value, save, result] = ['[data-custom-secret-key]', '[data-custom-secret-value]', '[data-editor-save]', '[data-editor-result]'].map(world.find);
+    [name.value, value.value] = ['MY_KEY', 'typed'];
+    const first = save.fire('click');
+    await settle();
+    world.state.values.MY_KEY = 'added on another device';
+    const newer = readSettings();  // any page's read: started later, it makes the answer Save waits for the older one
+    await settle();
+    const asked = reads.count();
+    await reads.answer();
+    assert.deepEqual([world.posts(), save.disabled], [[], true], 'an overtaken answer compares nothing: Save waits for the newer one');
+    await reads.answer();
+    await Promise.all([first, newer]);
+    assert.deepEqual([world.posts(), name.value, value.value, save.disabled, reads.count() - asked], [[], 'MY_KEY', 'typed', false, 0]);
+    assert.match(result.textContent, /Duplicate key MY_KEY/);
     page.unmount();
 });
 
@@ -3147,6 +5097,166 @@ test('a daemon that stopped since the list last knew it: the refused inventory r
     assert.ok(status().length > 1, 'the refused inventory read the status once more, so no stale row decides');
     assert.deepEqual(world.state.calls.filter((call) => /wake|login|operations/.test(call.path)), [], 'and started nothing by itself');
     list.unmount();
+});
+
+test('the list follows an engine\'s recovery by itself, and arms no poll once the engine serves', async (t) => {
+    const daemon = { state: 'running', engine_version: '3.8.0', servingMode: 'recovery_only', runtime: { state: 'ready' } };
+    const world = server(t, { status: statusAnswer({ daemon }) });
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();
+    const list = await world.mount('accounts');
+    const line = () => world.find('[data-accounts-engine]').textContent;
+    assert.match(line(), /^Claudexor is recovering after its start and takes no new work until it is ready\. This page updates by itself\./);
+    // Its programs wait with it: nothing the engine must refuse is asked, no failure is shown and no press is offered.
+    await settle();
+    const programs = () => world.find('[data-programs-unknown]');
+    const inventories = () => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses');
+    assert.equal(programs().textContent, 'Programs to install are read here once Claudexor is ready.');
+    assert.equal(programs().hidden, false);
+    assert.deepEqual(inventories(), []);
+    assert.equal(claudexorStatus.polling, true, 'the page does what its line says');
+    world.state.status = statusAnswer();
+    await claudexorStatus.refresh();
+    await settle();
+    assert.doesNotMatch(line(), /recovering/);
+    assert.equal(claudexorStatus.polling, false);
+    assert.equal(programs().hidden, true, 'the programs are read once the engine serves');
+    assert.deepEqual(inventories().map((call) => call.url.includes('fresh=true')), [true]);
+    list.unmount();
+});
+
+test('a list opened on a held recovery reads the programs when the very next status says the engine serves', async (t) => {
+    const recovering = { state: 'running', engine_version: '3.8.0', servingMode: 'recovery_only', runtime: { state: 'ready' } };
+    const world = server(t, { status: statusAnswer({ daemon: recovering }) });
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();
+    world.state.status = statusAnswer();  // the recovery ended while no list was open
+    const list = await world.mount('accounts');
+    await settle();
+    assert.equal(world.find('[data-programs-unknown]').hidden, true, 'no press is asked for');
+    assert.deepEqual(world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses')
+        .map((call) => call.url.includes('fresh=true')), [true]);
+    list.unmount();
+});
+
+test('a press that finds the engine recovering ends with the true sentence, and the programs follow the recovery', async (t) => {
+    const recovering = statusAnswer({ daemon: { state: 'running', servingMode: 'recovery_only', runtime: { state: 'ready' } } });
+    const world = server(t, { status: statusAnswer({ daemon: { state: 'stale', runtime: { state: 'ready' } }, reads: 'not_read' }) });
+    t.after(() => { destroyHarnessAccounts(); });
+    world.state.inventoryRefused = true;
+    await claudexorStatus.refresh();
+    const list = await world.mount('accounts');
+    await settle();
+    const programs = () => world.find('[data-programs-unknown]');
+    assert.match(programs().textContent, /Program inspection unavailable/);
+    world.state.inventoryRefused = false;
+    world.state.onWake = () => { world.state.status = recovering; };
+    world.state.wakeAnswer = () => response({ error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' }, 503);
+    world.container.fire('click', { target: programs().querySelector('[data-program-action="find"]') });
+    await settle();
+    assert.equal(programs().textContent, 'Programs to install are read here once Claudexor is ready.');
+    world.state.status = statusAnswer();
+    await claudexorStatus.refresh();
+    await settle();
+    assert.equal(programs().hidden, true, 'the refusal of the stopped engine does not outlive the recovery');
+    list.unmount();
+});
+
+test('a refusal between two states is read once more by the first status that serves, never in a loop and never off screen', async (t) => {
+    const serving = statusAnswer();
+    const recovering = statusAnswer({ daemon: { state: 'running', servingMode: 'recovery_only', runtime: { state: 'ready' } } });
+    const refusal = (world) => { world.state.inventoryRefused = 'recovery only'; world.state.inventoryCode = 'daemon_recovery_only'; };
+    const inventories = (world) => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses').map((call) => call.url.includes('fresh=true'));
+    const programs = (world) => world.find('[data-programs-unknown]');
+    t.after(() => { destroyHarnessAccounts(); });
+    // The start is refused, and the status asked after it already says that the engine serves.
+    let world = server(t, { status: statusAnswer({ daemon: { state: 'stale', runtime: { state: 'ready' } }, reads: 'not_read' }) });
+    world.state.inventoryRefused = true;
+    await claudexorStatus.refresh();
+    let list = await world.mount('accounts');
+    await settle();
+    let before = inventories(world).length;
+    world.state.onWake = () => { world.state.status = serving; world.state.inventoryRefused = false; };
+    world.state.wakeAnswer = () => response({ error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' }, 503);
+    world.container.fire('click', { target: programs(world).querySelector('[data-program-action="find"]') });
+    await settle();
+    assert.deepEqual([inventories(world).slice(before), programs(world).hidden, world.state.wakes], [[true], true, 1], 'no second press is needed');
+    list.unmount();
+    // The list of programs is refused while the status, before and after, says that the engine serves.
+    for (const again of [false, true]) {
+        world = server(t);
+        refusal(world);
+        await claudexorStatus.refresh();
+        world.ctx.onScreen = () => world.shown;
+        world.shown = false;
+        list = await world.mount('accounts');
+        await settle();
+        before = inventories(world).length;
+        await claudexorStatus.refresh();
+        await settle();
+        assert.equal(inventories(world).length, before, 'a list nobody sees reads nothing');
+        world.shown = true;
+        if (!again) world.state.inventoryRefused = false;
+        await claudexorStatus.refresh();
+        await settle();
+        assert.deepEqual([inventories(world).slice(before), programs(world).hidden], [[true], !again]);
+        for (let round = 0; round < 3; round += 1) { await claudexorStatus.refresh(); await settle(); }
+        assert.equal(inventories(world).length, before + 1, 'a second refusal asks for no third');
+        list.unmount();
+    }
+    // Check asks for both at once. The status it began before the refusal answers late that the engine serves: only the
+    // one asked after the refusal may spend the read.
+    world = server(t);
+    await claudexorStatus.refresh();
+    list = await world.mount('accounts');
+    await settle();
+    refusal(world);
+    world.state.status = recovering;
+    const answer = globalThis.fetch;
+    let late = null;
+    globalThis.fetch = (url, init) => (!late && String(url).split('?')[0] === '/api/claudexor/status' && !String(url).includes('view=quota')
+        ? new Promise((resolve) => { late = () => resolve(response(serving)); }) : answer(url, init));
+    before = inventories(world).length;
+    world.container.fire('click', { target: world.find('[data-accounts-check]') });
+    await settle();
+    assert.deepEqual(inventories(world).slice(before), [true], 'refused, while the older status is still on its way');
+    late();
+    await settle();
+    assert.equal(inventories(world).length, before + 1, 'the older status spends nothing');
+    world.state.status = serving;
+    world.state.inventoryRefused = false;
+    await claudexorStatus.refresh();
+    await settle();
+    assert.deepEqual([inventories(world).slice(before), programs(world).hidden], [[true, true], true]);
+    list.unmount();
+    // The recovery refuses every read: the list offers no Check for it, and polls also while the engine says nothing yet.
+    world = server(t, { status: recovering });
+    await claudexorStatus.refresh();
+    list = await world.mount('accounts');
+    await settle();
+    assert.equal(world.find('[data-accounts-check]').hidden, true);
+    world.state.status = statusAnswer({ daemon: { state: 'stale', self_started: true, runtime: { state: 'ready' } }, reads: 'not_read' });
+    await claudexorStatus.refresh();
+    await settle();
+    assert.match(world.find('[data-accounts-engine]').textContent, /not answering yet\. Ouroboros checks again by itself/);
+    assert.equal(claudexorStatus.polling, true, 'the page does what its line says');
+    list.unmount();
+});
+
+test('an account whose own refresh failed loses its share in the bars as in its ring', async (t) => {
+    const world = server(t);
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();
+    const page = await world.mount('accounts/codex');
+    const lit = () => world.find('[data-provider-bars]').children.filter((bar) => !bar.children[0].getAttribute('style').endsWith(':0%')).length;
+    const before = lit();
+    assert.ok(before > 3);
+    const answer = globalThis.fetch;
+    globalThis.fetch = (url, init) => (String(url).startsWith('/api/claudexor/quota/refresh') ? Promise.resolve(response({ error: 'Not reached.' }, 502)) : answer(url, init));
+    await claudexorStatus.refreshResources({ harness: 'codex', profile_id: 'studio-11' });
+    await settle();
+    assert.equal(lit(), before - 1);
+    page.unmount();
 });
 
 test('an engine that serves yet refuses its inventory: its own words stand, the press only reads them again, and the Check stays', async (t) => {

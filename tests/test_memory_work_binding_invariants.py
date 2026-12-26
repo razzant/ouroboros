@@ -6,12 +6,14 @@ A reply now records the attempt that wrote its words; that changes no telling an
 It only marks a word's copy of its gist ``established`` (True, else no mark: never a negative fact) when the gist
 provably tells it: the gist is the finish of the reply's own attempt, that finish's own terminal row (never its Main
 mirror) proves the sentence staged by that attempt (``wake_summary_own``), was read here and written after the reply.
+A page or a telling can take the finish row and leave the reply open: the reply still stands by that gist (P7).
 
 Rows are written by the host's own writers: a reply by the chat record builder with the attempt its frame names
 (``message_ingress.log_chat``), a finish as its terminal projection row (``terminal_projection._project_row``) over
 the host's terminal fact (``terminal_time``) and reading stamp, its Main mirror as the completion row, a relay as
 ``owner_relay.publish_relay`` stores it, a sealed finish as a published page covers it. ``_before_gists`` and
-``_before_bind`` are the target's binding, verbatim: every history, stamped or not, must read exactly as it did (P4).
+``_before_bind`` are the target's binding, verbatim but for the row's number beside its address: every history whose newest finish is
+open, stamped or not, must read exactly as it did (P4).
 """
 from __future__ import annotations
 
@@ -19,16 +21,20 @@ import dataclasses
 
 import pytest
 
+from ouroboros import dialogue_store as ds
 from ouroboros import memory_floor as mf
 from ouroboros import memory_forms as forms
 from ouroboros import memory_inventory as inv
+from ouroboros import memory_sealing
 from ouroboros import memory_view as mv
 from ouroboros import memory_view_work as work
 from ouroboros.chat_chain import format_address, row_address
+from ouroboros.memory_view_rows import row_facts
 from tests import _memory_inventory_shared as shared
 
 G1, G2 = "The first attempt found the cause. It stopped there.", "The second attempt shipped the fix. Tests pass."
 WORDS = "I checked the release notes against the build and wrote down what differs, line by line. " * 5
+THREAD = {"provider": "github", "account_id": "me", "conversation_id": "repo.1", "thread_id": "i1"}
 
 
 class World:
@@ -81,15 +87,16 @@ class World:
         self.facts[task, attempt] = fact
         return {**result, "terminal_time": fact}
 
-    def finish(self, name, task, *, attempt=None, gist="", chat=1, dated=True, fold_read=False, read="", own=True):
+    def finish(self, name, task, *, attempt=None, gist="", chat=1, dated=True, fold_read=False, read="", own=True, **stamp):
         """The finish of one attempt as ``terminal_projection`` writes its row; ``read``: a row it was shown whole;
         ``own``: the attempt that staged the gist's sentence is this one (``wake_summary_own``: a finish_task of the
-        attempt that finishes); False, a sentence carried from another attempt or written before the rule."""
+        attempt that finishes); False, a sentence carried from another attempt or written before the rule; ``stamp``:
+        a place's own fields on the row."""
         from ouroboros.project_dialogue import append_canonical_task_summary
         from ouroboros.terminal_projection import _project_row
 
         result = self._result(task, attempt, gist, chat, dated, fold_read, read, own)
-        row = {**_project_row(task, result, {}, {"chat_id": chat}), "ts": self._ts()}
+        row = {**_project_row(task, result, {}, {"chat_id": chat}), "ts": self._ts(), **stamp}
         assert append_canonical_task_summary(self.root, row)
         self.rows[name] = row
         return row
@@ -127,12 +134,36 @@ class World:
 
         room = str(self.rows[first]["chat_id"])
         covers = page_covers(self.root, room, from_addr=self.address(first), to_addr=self.address(last))["covers"]
-        assert ChronicleStore(self.root).publish_page(room_id=room, text="The work and its finish.", covers=covers,
-                                                      author=shared.MIND).ok
+        made = ChronicleStore(self.root).publish_page(room_id=room, text="The work and its finish.", covers=covers,
+                                                      author=shared.MIND)
+        assert made.ok
+        return made.record["id"]
+
+    def tell(self, name):
+        """A telling takes exactly that row, as ``seal(name, name)`` does by a page."""
+        from ouroboros.chronicle_store import ChronicleStore
+
+        row = self.rows[name]
+        made = ChronicleStore(self.root).publish_telling(
+            room_id=str(row["chat_id"]), text="The work and its finish.", author=shared.MIND,
+            rooms={str(row["chat_id"]): [row_address(row)["row_sha256"]]})
+        assert made.ok
+        return made.record["id"]
+
+    def deliver(self, name, task, chat):
+        """A reply of ``task`` in a place, as its receipt names it: by the delivery's own origin, with no attempt."""
+        self.rows[name] = shared.msg(self._ts(), f"{name}: {WORDS}", chat_id=chat, direction="out", type="presence_delivery",
+                                     source="presence:github", transport={
+                                         **THREAD, "delivery": {"state": "delivered"}, "origin": {"kind": "automatic", "task_id": task}})
+        ds.append(self.root, "chat", self.rows[name])
+
+    def system(self, name, kind, chat, **fields):
+        """A host's or a program's row: a work's notice (``task_id``), a skill's note."""
+        self.rows[name] = shared.msg(self._ts(), "One helper process was stopped.", chat_id=chat, direction="system",
+                                     type=kind, **fields)
+        ds.append(self.root, "chat", self.rows[name])
 
     def owner(self, name, text):
-        from ouroboros import dialogue_store as ds
-
         self.rows[name] = {"chat_id": 1, "direction": "in", "ts": self._ts(), "client_message_id": name, "text": text}
         ds.append(self.root, "chat", self.rows[name])
         return self.rows[name]
@@ -140,10 +171,10 @@ class World:
     def address(self, name):
         return format_address(row_address(self.rows[name]))
 
-    def view(self, chat=1):
+    def view(self, chat=1, role="integrator", **fields):
         """An integrating focus in room ``chat``: its own room and its other conversations."""
         return mv.capture_memory_view(self.root, {"id": "reader001", "chat_id": chat}, dataclasses.replace(
-            mv.ROLE_DEFAULTS["integrator"], room_id=str(chat)))
+            mv.ROLE_DEFAULTS[role], room_id=str(chat), **fields))
 
     def before(self, chat=1):
         """The same rows as the binding before this rule read them (it had no proofs to return or read)."""
@@ -160,7 +191,7 @@ def _before_gists(by_room, format_address, *other_sources):
             task = str(meta.get("task_id") or "")
             if task and meta.get("wake_summary") and pos >= found.get(task, {}).get("pos", -1):
                 found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
-                               "room_id": room, "address": format_address(address), "pos": pos}
+                               "room_id": room, "address": format_address(address), "pos": pos, **row_facts(address, room)}
     return found
 
 
@@ -207,6 +238,14 @@ def _tasks(snapshot):
     held = [*(snapshot.room or {}).get("lane2", ()),
             *(task for group in snapshot.conversations for room in group["rooms"] for task in room["tasks"])]
     return {task["task"]: task for task in held if task.get("task")}
+
+
+def _place():
+    """The room of ``THREAD``, where a delivery of mine lands."""
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+
+    return presence_chat_id(conversation_key(*THREAD.values()))
 
 
 def _unmarked(gist):
@@ -418,7 +457,7 @@ def test_a_gist_is_established_only_for_a_reply_of_its_own_attempt_its_own_finis
                          ids=lambda history: history.__name__)
 def test_a_mirror_never_moves_where_its_finish_was_written(tmp_path, history):
     """P5: the Main mirror is written after the late reply and carries the newest gist; still only the finish's own
-    terminal row says where the finish was written, and a sealed one (not read here) says nothing."""
+    terminal row says where the finish was written, and one a record holds, not given here, says nothing."""
     world = World(tmp_path)
     history(world)
     task = world.rows["late"]["task_id"]
@@ -459,6 +498,11 @@ def test_a_relay_records_no_attempt_and_reads_as_before_beside_replies_that_do(t
             now, was = mine[world.address(name)], before[world.address(name)]
             assert now["work_id"] == was["work_id"] and "reply_attempt" not in now
             assert _unmarked(now.get("gist")) == (was.get("gist") or {})
+    # Once pages took every finish each still says what it said: a relay's words are its sender's or my human's.
+    shown = {chat: _told(world.view(chat), world) for chat in (1, world.rooms["beta"])}
+    for name in ("tend1", "tend2", "rend"):
+        world.seal(name, name)
+    assert {chat: _told(world.view(chat), world) for chat in shown} == shown
     # A row another writer stamped is still a relay: its sender's attempt never binds it.
     assert "reply_attempt" not in work.speech_facts({**world.rows["bare"], "reply_attempt": 1}, {"kind": "ouroboros"})
 
@@ -497,6 +541,133 @@ def test_every_history_reads_exactly_as_on_the_target(tmp_path, history, rows):
                 assert _drawn(now, fit.level, fit.note) == _drawn(was, old.level, old.note)
                 cut += bool(fit.level.addressed)
             assert cut  # the sweep reaches windows that take forms: the tight views were compared too
+
+
+# --- P7: a record that took the finish row ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", ["page", "telling"])
+@pytest.mark.parametrize("said, ended", [("main", "main"), ("project", "project"), ("place", "place"), ("place", "main")],
+                         ids=["main", "project", "place", "place, finished in Main"])
+def test_a_record_that_takes_only_the_finish_leaves_the_open_replies_their_gist(tmp_path, said, ended, kind):
+    """P7: whoever writes a page or a telling was shown a finished work's replies by its gist alone, so the record can
+    take the finish row and leave them open. They keep that gist, established as before, in their own room and among my
+    other conversations, whichever room held the finish, and so does the work's line: at a start's gate no reply stands
+    whole again and no block counts the work as one without a gist. The gist's address still reads the row.
+    Withdrawing the record gives the view back; once a record takes the replies too, the work's line lets the gist go
+    and can yield to a count."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    world = World(tmp_path)
+    rooms = {"main": 1, "place": _place(), **({"project": world.project("told")} if said == "project" else {})}
+    here, there = rooms[said], rooms[ended]
+    say = ((lambda name, task: world.deliver(name, task, here)) if said == "place" else
+           lambda name, task: world.reply(name, task, attempt=1, chat=here))
+    stamp = {"source": "presence:github"} if ended == "place" else {}
+    say("a1", "told")
+    world.finish("end", "told", attempt=1, gist=G1, chat=there, **stamp)
+    say("a2", "told")  # stored after the finish, as a connector's receipt can be: told, never established
+    world.system("later", "custody_notice", there, task_id="told", root_task_id="told", **stamp)  # the line's open row
+    say("after", "unrelated")  # a room's last reply stays whole on its own ground
+    world.system("note", "project_notice", there)  # no place's row is the newest there: ``sealed`` names none of it
+    foci = {here, there, 1, world.rooms["beta"]}  # the replies' room, the finish's, and rooms that see both elsewhere
+
+    def gate(snapshot):
+        text = _drawn(snapshot, mf.telling_level(snapshot))
+        return text, [line for line in text.split("\n") if "tasks without a gist" in line]
+
+    first = {chat: world.view(chat) for chat in foci}
+    record = world.seal("end", "end") if kind == "page" else world.tell("end")
+    for chat in foci:
+        now = world.view(chat)
+        told, (text, counted) = _told(now, world), gate(now)
+        assert (told["a1"], told["a2"]) == ((G1, said != "place"), (G1, False)) and told == _told(first[chat], world)
+        assert _tasks(now)["told"]["gist"] == _tasks(first[chat])["told"]["gist"] and counted == gate(first[chat])[1]
+        assert "a1: I checked" not in text and "a2: I checked" not in text and work.first_sentence(G1) in text
+        gist = _mine(now)[world.address("a1")]["gist"]
+        reader = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader001", current_chat_id=1)
+        read = _memory_read(reader, room_id=gist["room_id"], rows=True, **{"from": gist["address"], "to": gist["address"]})
+        assert gist["address"] == world.address("end") and world.rows["end"]["text"] in read
+    assert ChronicleStore(tmp_path).decide(record, False, shared.MIND, "Open it again.").ok
+    for chat in foci:
+        again = world.view(chat)
+        assert _mine(again) == _mine(first[chat]) and _tasks(again) == _tasks(first[chat])
+    for name in ("end", "a1", "a2"):
+        world.seal(name, name)
+    line = _tasks(done := world.view(there))["told"]
+    assert "gist" not in line and forms.stage_of(done, "F1", line["first"]) == "task_facts"
+
+
+def test_the_newest_finish_tells_a_work_whether_a_record_holds_it_or_an_older_one(tmp_path):
+    """P7: of a work's several finishes the newest tells it, for its replies and its line alike, whichever of them a
+    record holds; and the held finish still proves the sentence its own attempt's."""
+    world = World(tmp_path)
+    retry(world)
+    for held in ("end2", "end1"):  # the newest alone, then both
+        world.seal(held, held)
+        for chat in (1, world.rooms["beta"]):
+            snapshot = world.view(chat)
+            assert _told(snapshot, world) == {"a1": (G2, False), "b1": (G2, True)}
+            line = _tasks(snapshot).get("twice")
+            assert line is None if held == "end1" else line["gist"]["summary"] == G2 and work.first_sentence(G2) in line["line"]
+
+
+def test_a_helper_given_the_rooms_lanes_reads_its_open_replies_by_the_gist_too(tmp_path, monkeypatch):
+    """P7 in a view of one room alone, which reads that room instead of the whole tail, whatever else it draws. The held
+    finishes' task lineages are one read. A view that draws no row looks for no finish."""
+    from ouroboros import projects_registry
+
+    world = World(tmp_path)
+    one_attempt(world)
+    world.reply("b1", "other", attempt=1)
+    world.finish("other_end", "other", attempt=1, gist=G2)
+    world.seal("end", "end")
+    world.seal("other_end", "other_end")
+    for page in ({}, {"story": False, "room_page": False}):
+        snapshot = world.view(1, "child", room_lanes=True, **page)
+        assert not snapshot.conversations
+        assert _told(snapshot, world) == {"a1": (G1, True), "a2": (G1, True), "b1": (G2, True)}
+    rows, reads, read = {"1": inv.open_room_rows(tmp_path, "1")}, [], projects_registry._read_lineage
+    monkeypatch.setattr(projects_registry, "_TASK_LINEAGE", {})
+    monkeypatch.setattr(projects_registry, "_ROOM_ANSWERS", {})
+    monkeypatch.setattr(projects_registry, "_read_lineage",
+                        lambda root, ids, **known: reads.append(set(ids)) or read(root, ids, **known))
+    assert len(memory_sealing.held_finishes(tmp_path, rows)["1"]) == 2 and len(reads) == 1, reads
+    monkeypatch.setattr(memory_sealing, "held_finishes", lambda *_args: pytest.fail("nothing here draws a reply"))
+    assert world.view(1, "child").active
+
+
+def test_held_finishes_name_only_works_with_an_open_reply_and_their_rooms_in_one_order(tmp_path, monkeypatch):
+    """P7's lookup is bounded by what is open, not by what was ever told. A finish that two rooms hold (a place's row
+    without its stamp stands in Main too) comes with both in one order, whatever the process hashes first and
+    whichever room an earlier finish of another work named before."""
+    from ouroboros.chronicle_store import ChronicleStore
+
+    world, place = World(tmp_path), _place()
+
+    def hold(name, *rooms):
+        row = row_address(world.rows[name])["row_sha256"]
+        for room in map(str, rooms):
+            at = next(pos for address, _meta, pos in inv.open_room_rows(tmp_path, room) if address["row_sha256"] == row)
+            assert ChronicleStore(tmp_path).publish_page(room_id=room, text="Told.", author=shared.MIND,
+                                                         covers={"rows": [row], "stream_span": [at, at]}).ok
+        return row
+
+    world.deliver("e1", "early", place)
+    world.finish("early_end", "early", attempt=1, gist=G2, chat=place, source="presence:github")
+    world.deliver("a1", "told", place)
+    world.finish("end", "told", attempt=1, gist=G1, chat=place)
+    world.reply("b1", "over", attempt=1)
+    world.finish("closed", "over", attempt=1, gist=G2)
+    world.seal("b1", "closed")
+    assert memory_sealing.held_finishes(tmp_path, inv.open_rows_by_room(tmp_path)) == {}  # open: read where it stands
+    early, row = hold("early_end", place), hold("end", 1, place)
+    held = memory_sealing.held_finishes(tmp_path, inv.open_rows_by_room(tmp_path))
+    assert [(room, [address["row_sha256"] for address, _meta, _pos in entries]) for room, entries in held.items()] == [
+        ("1", [row]), (str(place), [early, row])]
+    monkeypatch.setattr(inv, "terminal_rows", lambda *_args, **_tasks: pytest.fail("no reply of mine is open"))
+    assert memory_sealing.held_finishes(tmp_path, {"1": []}) == {}
 
 
 def test_readers_that_number_rows_do_not_read_a_replys_attempt(tmp_path):

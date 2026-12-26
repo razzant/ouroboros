@@ -1313,7 +1313,6 @@ export function createChatMedia({
     function wireDeliveries({
         onWs,
         isMyThread,
-        hideTypingIndicatorOnly,
         syncChatStatus,
         seenMessageKeys,
         rememberMessageKey,
@@ -1450,13 +1449,12 @@ export function createChatMedia({
             append(msg, requestedAt);
             return true;
         }
-        // Media frames carry no activity identity: hide the dots row but keep
-        // the authoritative active set intact; sync derives the header from it.
+        // Media frames carry no activity identity: the authoritative active set stays intact, and sync derives the
+        // header and the dots from it, last, as for every row (a question ends the dots over it).
         const deliver = (append) => (msg) => {
             if (!isMyThread(msg)) return;
-            hideTypingIndicatorOnly();
-            syncChatStatus();
             deliverContentMutation(() => append(msg));
+            syncChatStatus();
         };
         for (const type of ['photo', 'video']) onWs(type, deliver(appendMediaBubble));
         onWs('document', deliver(appendDocumentBubble));
@@ -1474,6 +1472,7 @@ export function createChatMedia({
             // thread routing, no unread bump, never a new bubble.
             onWs('quiz_state', (msg) => {
                 deliverContentMutation(() => applyQuizStateFrame(messagesRoot(), msg));
+                syncChatStatus();  // an answered question gives its place back to the dots
                 onQuestionFrame(msg);
             });
         }

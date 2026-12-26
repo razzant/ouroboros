@@ -12,28 +12,37 @@ test('a door names its destination, without adding words to an internal row', ()
     assert.equal(settingsDoorName('Models', 'models'), 'Models');
 });
 
+import { apiClient } from '../modules/api_client.js';
 import { LOCATION_REFUSAL_SENTENCE, STATUS_READ_LIFETIME_MS, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
+import { normalizeConsciousness } from '../modules/consciousness_api.js';
+import { initConsciousnessDashboard } from '../modules/consciousness_dashboard.js';
 import { createContributionsStore, getContributions } from '../modules/contributions.js';
+import { campaignView } from '../modules/evolution.js';
 import { createHolds } from '../modules/holds.js';
 import { createHostModules } from '../modules/host_modules.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { initDashboard } from '../modules/dashboard.js';
-import { applyPayload, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { writeModelKeys } from '../modules/model_role_values.js';
 import { initSettings } from '../modules/settings.js';
+import { readAutostart } from '../modules/settings_autostart.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { KIMI } from '../modules/kimi_code_preset.js';
 import { HOPSCOTCH } from '../modules/hopscotch_preset.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
+import { getSpeech } from '../modules/speech_providers.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { initStorage } from '../modules/storage.js';
 import { shareStatusRead, updateReadTicket } from '../modules/update_status.js';
 import { updateReadingForDashboard, updateVerdict } from '../modules/updates.js';
 import { ANSWERS, STARTS, Stub, settle, world } from './helpers/settings_dom.js';
+import { ENGLISH, speak } from './helpers/overlay_page.js';
+import { orderedText } from './dashboard_dom_fixture.js';
+import { clock } from './state_read_fixture.js';
 // The MCP servers page registers its family when it is imported (in the app, extensions.js imports it):
 // the home's Extensions door and its status writer are tested here without the section itself.
 import '../modules/mcp_settings.js';
@@ -126,9 +135,17 @@ test('saved settings that wait for a restart are one row; a local model\'s pendi
     assert.deepEqual(needRows({ settings: restartState() }), [], 'nothing pending: the row has left');
     const local = needRows({ settings: restartState({ local_model: { pending_keys: ['LOCAL_MODEL_PORT'] } }) });
     assert.deepEqual(local.map((row) => [row.kind, row.open, row.action, row.run]), [['local-model', 'models/local', 'Open', undefined]]);
-    // A settings document that could not be read is no line of the card: the rows it answers say it was not checked.
+    // In another language each name is that row's own label there; one without a translation yet stays English.
+    speak({ language: 'fr', english: false, entries: { 'Restart to apply: {names}': { text: 'À redémarrer : {names}' }, 'Skills folder': { text: 'Dossier des compétences' } } });
+    try {
+        const { name } = rowById('OUROBOROS_UI_DIR');
+        const [row] = needRows({ settings: restartState({ restart_required: true, restart_keys: ['OUROBOROS_SKILLS_REPO_PATH', 'OUROBOROS_UI_DIR'] }) });
+        assert.equal(row.text, `À redémarrer : Dossier des compétences, ${name}`);
+        assert.deepEqual(pendingMisses(), [name], 'the name is asked for as the label it is');
+    } finally { speak(ENGLISH); }
+    // A settings document that could not be read is no line of the card: the rows it answers say so.
     assert.deepEqual(needRows({ settings: null }), []);
-    assert.deepEqual(homeAnswers({ settings: null }).models, { text: 'Not checked', owner: false });
+    assert.deepEqual(homeAnswers({ settings: null }).models, { text: 'Could not be read', owner: false });
 });
 
 test('a row answers its fact, says when it was not read, and marks the owner\'s move', () => {
@@ -142,7 +159,7 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
         tools: { enabled: true, servers: [{ enabled: true, tool_count: 3 }, { enabled: false, tool_count: 0 }, { name: 'broken' }] },
         skills: { skills: [{}, {}] }, places: { places: [{}] }, storage: { count: null }, autostart: { state: 'off' },
         update: { managed: true, check_ok: true, checked_at: '2026-11-11T10:00:00Z', current_version: '7.10.2', available: true, target_version: '7.11.0' },
-        device: { theme: 'dark', notify: { enabled: true, sound: false }, dictation: '' } });
+        device: { theme: 'dark', notify: { enabled: true, sound: false }, dictation: { key: '' } } });
     const text = (to) => answers[to]?.text;
     assert.equal(text('models'), 'glm-5.3');
     assert.equal(text('agents'), '2 of 3 on');
@@ -175,12 +192,12 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     assert.deepEqual(main({ OUROBOROS_MODEL: 'openai::gpt-x', _meta: { main_connection_choice: ['openai@work', 'openai@home'] } }),
         { text: 'Choose its key', owner: true });
     assert.deepEqual(main({ USE_LOCAL_MAIN: true, _meta: { connections: [] } }).owner, false, 'a local Main needs no key');
-    // Not read yet: no answer is claimed. A read that failed says so, and an unread accounts facet never prints a count.
+    // Not read yet: no answer is claimed. A read that failed says so, a row of the settings document in the words its
+    // page says it in, and an unread accounts facet never prints a count.
     assert.deepEqual(homeAnswers({}), {});
     const failed = homeAnswers({ settings: null, state: null, tools: null, storage: null, update: null, skills: null, places: null });
-    for (const to of ['models', 'agents', 'rules', 'permissions', 'storage', 'costs', 'updates']) {
-        assert.equal(failed[to].text, 'Not checked', to);
-    }
+    for (const to of ['models', 'agents', 'rules', 'permissions', 'engines']) assert.equal(failed[to].text, 'Could not be read', to);
+    for (const to of ['storage', 'costs', 'consciousness', 'evolution', 'page:circles', 'updates']) assert.equal(failed[to].text, 'Not checked', to);
     assert.deepEqual(failed['page:skills'], { text: 'Not checked · MCP status unavailable', owner: false });
     assert.equal(homeAnswers({ settings, accounts: accounts([account('codex', 'a', 'passed')], 'not_read') }).accounts.text, '2 API keys');
     // A sign-in is the owner's move on the row too, only over what was read.
@@ -189,6 +206,29 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     const needy = { enabled: true, servers: [{ enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required' } }] };
     assert.deepEqual([homeAnswers({ tools: needy })['page:skills'].owner, answers['page:skills'].owner], [true, false]);
     assert.equal(homeAnswers({ settings: { _meta: {} } }).permissions.text, 'Not reported');
+});
+
+test('the Evolution row says what its page says of the campaign, also where the two fields of one state body differ', () => {
+    const says = { true: 'On', false: 'Off', null: 'State unknown' };
+    for (const flag of [true, false, null, undefined]) for (const enabled of [true, false, null, undefined]) {
+        const state = { evolution_enabled: flag, evolution_state: { enabled } };
+        assert.equal(homeAnswers({ state }).evolution.text, says[campaignView(state).enabled], JSON.stringify(state));
+    }
+    assert.equal(homeAnswers({ state: { evolution_enabled: false, evolution_state: { enabled: true, status: 'running' } } }).evolution.text, 'On');
+    assert.equal(homeAnswers({ state: { evolution_enabled: true } }).evolution.text, 'On', 'an older server states the flag alone');
+});
+
+test('the Accounts row keeps the count of accounts that were read and says its keys apart when the settings read failed', () => {
+    const roster = (verification, read) => accounts([account('codex', 'a', verification), account('claude', 'b', 'passed')], read);
+    const row = (facts) => homeAnswers({ settings: null, ...facts }).accounts;
+    assert.deepEqual(row({ accounts: roster('passed') }), { text: '2 accounts · API keys could not be read', owner: false });
+    assert.deepEqual(row({ accounts: roster('failed') }), { text: '2 accounts · API keys could not be read', owner: true }, 'a sign-in stays the owner\'s move');
+    for (const read of ['unread', 'not_read', 'failed']) {
+        assert.deepEqual(row({ accounts: roster('failed', read) }), { text: 'API keys could not be read', owner: false }, `${read}: no count is claimed`);
+    }
+    // A document that was read and lists no connections says nothing of keys: nothing failed.
+    assert.equal(homeAnswers({ settings: {}, accounts: roster('passed') }).accounts.text, '2 accounts');
+    assert.equal(homeAnswers({ settings: {} }).accounts, undefined);
 });
 
 test('the Accounts summary counts membership keys separately', () => {
@@ -230,8 +270,9 @@ test('Host computer and Updates answer on every host: who can open it where the 
     assert.equal(computer({ settings: listens('loopback_only') }), undefined);
     assert.equal(computer({ autostart: { state: 'unavailable' }, settings: { _meta: {} } }), undefined);
     assert.equal(computer({ autostart: { state: 'unavailable' } }), undefined);
-    assert.equal(computer({ autostart: null, settings: null }), 'Not checked');
-    assert.equal(computer({ autostart: { state: 'unavailable' }, settings: null }), 'Not checked');
+    assert.equal(computer({ autostart: null, settings: null }), 'Could not be read');
+    assert.equal(computer({ autostart: { state: 'unavailable' }, settings: null }), 'Could not be read');
+    assert.equal(computer({ autostart: null, settings: { _meta: {} } }), 'Not checked', 'the document was read: only the host was not');
     // Updates: the running version from the state snapshot until the status read answers, then what that read says.
     const updates = (facts) => homeAnswers(facts).updates?.text;
     assert.equal(updates({ state: { version: '7.10.2' } }), 'Version 7.10.2');
@@ -496,6 +537,15 @@ test('a row whose fact is not read keeps what it shows: only Extensions drops a 
     gate.resolve(reply({ _meta: { connections: [] } }));
     await pending;
     assert.equal(answer(), '0 API keys', 'and says the new fact once one is read');
+    // The two facts fail apart: the settings read is refused while the roster is read again, and the other way round.
+    ok = true;
+    await store.refresh();
+    env.routes.set('/api/settings', () => reply({ error: 'starting' }, 503));
+    await home.refresh(['settings']);
+    assert.equal(answer(), '1 account · API keys could not be read');
+    env.routes.set('/api/settings', () => reply({ _meta: { connections: [{ id: 'openai', configured: true }] } }));
+    await home.refresh(['settings']);
+    assert.equal(answer(), '1 account, 1 API key');
 });
 
 test('Home drops stale Restart on read failure, keeps Main, and ignores failures overtaken by a successful read', async (t) => {
@@ -509,7 +559,7 @@ test('Home drops stale Restart on read failure, keeps Main, and ignores failures
     env.routes.set('/api/settings', () => answerWith());
     await home.refresh(['settings']);
     await settle();
-    for (const to of ['models', 'agents', 'rules', 'permissions']) assert.equal(answer(to), 'Not checked', to);
+    for (const to of ['models', 'agents', 'rules', 'permissions']) assert.equal(answer(to), 'Could not be read', to);
     assert.equal(restart(), 0);
     answerWith = () => reply(doc('openrouter::z-ai/glm-5.3'));
     await home.refresh(['settings']);
@@ -520,7 +570,7 @@ test('Home drops stale Restart on read failure, keeps Main, and ignores failures
     await home.refresh(['settings']);
     await settle();
     assert.deepEqual([answer('models'), answer('rules'), answer('permissions'), restart()],
-        ['glm-5.3', 'Not checked', 'Not checked', 0]);
+        ['glm-5.3', 'Could not be read', 'Could not be read', 0]);
     await home.refresh([]);
     assert.equal(restart(), 0, 'an unrelated repaint must not restore the stale action');
     const gate = deferred();
@@ -548,7 +598,7 @@ test('Home drops stale Restart on read failure, keeps Main, and ignores failures
     accounts.resolve(reply({ error: 'offline' }, 503));
     await b;
     await settle();
-    assert.deepEqual([answer('models'), answer('permissions'), restart()], ['qwen3.8', 'Not checked', 0]);
+    assert.deepEqual([answer('models'), answer('permissions'), restart()], ['qwen3.8', 'Could not be read', 0]);
     assert.equal(calls, 2, 'Home joined A and learned about B without requesting C');
 
     answerWith = () => reply(doc('openrouter::qwen/qwen3.8'));
@@ -1740,6 +1790,18 @@ test('a row\'s answer is rewritten in place: a selection over the part that did 
     assert.deepEqual(selected(), ['of $10', true, true], 'the same words, the same node, the same direction');
 });
 
+// Another dictionary, told to what listens for one. English comes back after the test.
+function dictionary(t, env) {
+    const quietly = (payload) => {
+        const kept = globalThis.document;
+        globalThis.document = undefined;  // the stub tests the event's consumers, not the overlay's own walk of a browser's document
+        try { applyPayload(payload); } finally { globalThis.document = kept; }
+    };
+    setMissTransport(() => Promise.resolve(null));
+    t.after(() => quietly({ language: 'en', english: true }));
+    return (payload) => { quietly(payload); env.window.dispatchEvent(new CustomEvent('ouro:language-changed')); };
+}
+
 test('another dictionary says the open page\'s answer again on its Settings row, the words its page says, with no read made for it; a home put away hears it no longer', async (t) => {
     // The home read an older count; Storage, open beside the list, read a newer one, which is what its row says. A
     // dictionary revision is neither a visit nor a new answer: the row is said again from the answer the home holds.
@@ -1755,18 +1817,11 @@ test('another dictionary says the open page\'s answer again on its Settings row,
     const storage = initStorage({ state, mount: dashboard.page.querySelector('#dashboard-panel-storage'), onTabAnswer: (reading) => dashboard.setTabAnswer('storage', reading) });
     const level = new Stub('section');
     hostLivePage('storage', level);
-    const quietly = (payload) => {
-        const kept = globalThis.document;
-        globalThis.document = undefined;  // the stub tests the event's consumers, not the overlay's own walk of a browser's document
-        try { applyPayload(payload); } finally { globalThis.document = kept; }
-    };
-    const language = (payload) => { quietly(payload); env.window.dispatchEvent(new CustomEvent('ouro:language-changed')); };
-    setMissTransport(() => Promise.resolve(null));
+    const language = dictionary(t, env);
     t.after(() => {  // with the globals they were mounted with, which the fixture has given back by then
         const kept = { window: globalThis.window, document: globalThis.document };
         Object.assign(globalThis, { window: env.window, document: env.document });
         try { storage.destroy(); dashboard.destroy(); } finally { Object.assign(globalThis, kept); }
-        quietly({ language: 'en', english: true });
     });
     settingsShows('storage', 'opened');
     await settle();
@@ -1783,6 +1838,70 @@ test('another dictionary says the open page\'s answer again on its Settings row,
     home.dispose();
     language({ language: 'en', english: true });
     assert.deepEqual([answer('storage'), total.textContent], ['байт: 23', '23 bytes'], 'a disposed home paints nothing');
+});
+
+test('what waits for the owner is said again in place: another dictionary, a neighbour or a cause that comes keeps the button the keyboard is on', async (t) => {
+    orderedText(t);  // a row said again in place is given text nodes
+    const { env, content } = world(t);
+    const server = (id) => ({ id, name: id, enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required' } });
+    let servers = [server('journal'), server('ledger')];
+    env.routes.set('/api/mcp/status', async () => ({ ok: true, status: 200, json: async () => ({ enabled: true, servers }) }));
+    const { home } = listHome(t, content);
+    await home.refresh();
+    await settle();
+    const need = (id) => content.querySelector(`[data-need-id="${id}"]`);
+    const button = (id) => need(id).querySelector('[data-need-action]');
+    const kept = [button('ledger'), button('journal')];
+    kept[0].focus();
+    const stands = () => kept.map((node, at) => node === button(['ledger', 'journal'][at])).concat(env.document.activeElement === button('ledger'));
+    dictionary(t, env)({ language: 'ru', english: false, entries: { 'MCP server {name} needs sign-in': { text: 'Войдите в {name}' } } });
+    assert.equal(need('ledger').querySelector('.ui-row-title').textContent, 'Войдите в ledger');
+    assert.deepEqual(stands(), [true, true, true]);
+    const failed = (error) => ({ supervisor_ready: false, boot: { phase: 'failed', error, steps: [] } });
+    home.stateApplied(failed(''));
+    assert.deepEqual([content.querySelectorAll('[data-needs]').map((row) => row.dataset.needId), stands()], [['start', 'journal', 'ledger'], [true, true, true]]);
+    const restart = button('start');
+    restart.focus();
+    home.stateApplied(failed('Queue RPC failed'));
+    assert.equal(need('start').querySelector('.ui-row-meta').textContent, 'Queue RPC failed');
+    assert.deepEqual([button('start') === restart, env.document.activeElement === restart], [true, true]);
+    servers = [server('ledger')];
+    await home.refresh(['tools']);
+    await settle();
+    assert.deepEqual([need('journal'), button('ledger') === kept[0]], [null, true]);
+});
+
+test('over an open search another language says the asking line again around the same words, and a result it kept still opens its row; the field is not touched and nothing is read', async (t) => {
+    const { env, content } = world(t);
+    const opened = [];
+    const { home } = listHome(t, content, { ws: { isConnected: () => false } }, { open: (to, { row }) => opened.push([to, row]) });
+    await home.refresh();
+    await settle();
+    const language = dictionary(t, env);
+    const ru = { language: 'ru', english: false, entries: { Theme: { text: 'Тема' }, 'Reconnecting…': { text: 'Подключаюсь…' },
+        'Ask Ouroboros: “{words}”': { text: 'Спросить Ouroboros: «{words}»' } } };
+    language(ru);
+    const field = content.querySelector('#settings-search');
+    field.focus();
+    field.value = 'тема ';
+    field.dispatchEvent({ type: 'input' });
+    const line = content.querySelector('[data-i18n-fmt="settings.ask"]');
+    const said = () => [content.querySelector('[data-being-state]').textContent, content.querySelector('[data-i18n-fmt="settings.ask"]').textContent];
+    assert.deepEqual(said(), ['Подключаюсь…', 'Спросить Ouroboros: «тема»']);
+    const reads = env.calls.length;
+    language({ language: 'en', english: true });
+    assert.deepEqual(said(), ['Reconnecting…', 'Ask Ouroboros: “тема”'], 'the card and the line speak the language chosen');
+    assert.deepEqual([content.querySelector('[data-i18n-fmt="settings.ask"]') === line, field.value, env.document.activeElement === field, env.calls.length - reads],
+        [true, 'тема ', true, 0], 'the line keeps its node, the field its words and the focus; no read was made');
+    // The words found Theme by its Russian name; in English they find nothing, and the result on screen still leads to its row.
+    await content.fire('click', { target: content.querySelector('[data-settings-result="appearance:theme"]') });
+    assert.deepEqual(opened, [['appearance', 'appearance:theme']]);
+    language({ language: 'de', english: false, entries: {} });
+    assert.deepEqual(pendingMisses().filter((key) => key.includes('Ask Ouroboros') || key.includes('тема')), ['Ask Ouroboros: “{words}”'],
+        'a language without the line asks for its template, never for the words typed');
+    home.dispose();
+    language(ru);
+    assert.deepEqual(said(), ['Reconnecting…', 'Ask Ouroboros: “тема”'], 'a disposed home paints nothing');
 });
 
 test('the Updates row keeps the restart its page owes or asked for while Settings shows another page, as the Dashboard\'s closed row does; any other answer of a page that left gives way to the home\'s own', async (t) => {
@@ -1832,4 +1951,246 @@ test('the Updates row keeps the restart its page owes or asked for while Setting
     assert.equal(answer('updates'), 'Checking the official channel…', 'on screen it says the page\'s words');
     level('models');
     assert.equal(answer('updates'), OFFER, 'left: an ordinary answer is not kept');
+});
+
+test('a state body the page applies is said by its rows beside another page at once: nothing is read, a row that says the same is not written, a list put away waits', async (t) => {
+    const { env, content } = world(t);
+    let home = null;
+    const snapshots = createStateSnapshotSequencer((data) => home?.stateApplied(data));  // app.js: the list hears each applied body
+    const body = (patch) => ({ supervisor_ready: true, budget_limit: 10, accounting: { available: true }, spent_usd: 4,
+        evolution_enabled: false, bg_consciousness_enabled: true, bg_consciousness_state: { status: 'idle', detail: 'Awake' }, ...patch });
+    const apply = (patch) => snapshots.apply(snapshots.begin(), body(patch));
+    env.routes.set('/api/state', () => reply(body()));
+    const list = listHome(t, content, { stateSnapshots: snapshots });
+    home = list.home;
+    await home.refresh();
+    await settle();
+    home.mark('models');
+    const said = () => ['consciousness', 'evolution', 'costs'].map(list.answer);
+    const before = said();
+    assert.deepEqual(before.slice(0, 2), ['Awake', 'Off']);
+    assert.match(before[2], /\$4/);
+    const calls = env.calls.length;
+    const written = [];
+    for (const to of ['consciousness', 'evolution', 'costs', 'models']) {  // one text node in each row's place, as a browser has it
+        const words = content.querySelector(`[data-settings-open="${to}"]`).querySelector('[data-settings-answer]');
+        const leaf = env.document.createTextNode(words.textContent);
+        words.replaceChildren(leaf);
+        words._text = '';
+        let { data } = leaf;
+        Object.defineProperty(leaf, 'data', { get: () => data, set: (value) => { written.push(to); data = value; } });
+    }
+    apply();
+    assert.deepEqual([said(), written], [before, []], 'the same facts write nothing');
+    apply({ evolution_enabled: true });
+    assert.deepEqual([said(), written], [[before[0], 'On', before[2]], ['evolution']], 'only the row that changed is written');
+    apply({ evolution_enabled: true, bg_consciousness_enabled: false, bg_consciousness_state: { status: 'disabled', detail: 'Off' }, spent_usd: 7 });
+    assert.equal(list.answer('consciousness'), 'Off');
+    assert.match(list.answer('costs'), /\$7/);
+    assert.equal(env.calls.length, calls, 'the list reads nothing for a body the page already has');
+    home.hide();
+    const kept = said();
+    apply({ evolution_enabled: false, spent_usd: 9 });
+    assert.deepEqual(said(), kept, 'put away, nothing is painted');
+    await home.refresh([]);
+    assert.equal(list.answer('evolution'), 'Off', 'shown again, the list says the newest body');
+    assert.match(list.answer('costs'), /\$9/);
+});
+
+test('Consciousness turned off and on by its page beside either list: the row says what the page read after it, and keeps saying it when the page is left', async (t) => {
+    const { env, content, state } = world(t);
+    const advance = clock(t, 100);
+    Object.assign(state, { activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: '' });
+    let on = true;
+    const facts = () => (on ? { enabled: true, status: 'sleeping', detail: 'Sleeping until 09:30.', position: 'Also on its own', position_short: 'Also on its own' }
+        : { enabled: false, status: 'disabled', detail: 'Off' });
+    env.routes.set('/api/state', () => reply({ supervisor_ready: true, bg_consciousness_enabled: on, bg_consciousness_state: facts() }));
+    for (const to of ['on', 'off']) env.routes.set(`/api/consciousness?switch=${to}`, reply({ lines: [], places: [] }));
+    let home = null;
+    const stateSnapshots = createStateSnapshotSequencer((data) => home?.stateApplied(data));  // app.js: the list hears each applied body
+    const list = listHome(t, content, { stateSnapshots });
+    home = list.home;
+    await home.refresh();
+    const dashboard = initDashboard({ state, stateSnapshots });
+    const page = initConsciousnessDashboard({ mount: dashboard.page.querySelector('#dashboard-panel-consciousness'), state, stateSnapshots,
+        ws: { send: (frame) => { on = frame.cmd === '/bg start'; } }, read: async () => normalizeConsciousness({ ...facts(), recent_wakes: [] }),
+        onTabAnswer: (answer) => dashboard.setTabAnswer('consciousness', answer) });
+    hostLivePage('consciousness', new Stub('section'));
+    t.after(() => {  // with the globals they were mounted with, which the fixture has given back by then
+        const kept = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window: env.window, document: env.document });
+        try { page.destroy(); dashboard.destroy(); } finally { Object.assign(globalThis, kept); }
+    });
+    const body = dashboard.page.querySelector('.consciousness-root');
+    const headline = () => body.querySelector('.consciousness-headline').textContent;
+    const rail = () => dashboard.page.querySelector('[data-dashboard-tab="consciousness"]').querySelector('[data-dashboard-answer]').textContent;
+    const turn = async () => { void body.fire('click', { target: body.querySelector('[data-cx-act="toggle"]') }); await advance(400); };
+    const level = async (path) => {
+        state.settingsPath = path;
+        settingsShows(path, 'opened');
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+        await settle();
+    };
+    await level('consciousness');
+    assert.deepEqual([list.answer('consciousness'), headline()], ['Also on its own', 'Also on its own']);
+    await turn();
+    assert.deepEqual([list.answer('consciousness'), headline()], ['Off', 'Off'], 'Settings\' row follows the headline');
+    await level('models');
+    assert.equal(list.answer('consciousness'), 'Off', 'the page has left: the state was read for its switch');
+    state.activePage = 'dashboard';
+    env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
+    dashboard.activateTab('consciousness');
+    await settle();
+    assert.deepEqual([rail(), headline()], ['Off', 'Off']);
+    await turn();
+    assert.deepEqual([rail(), headline()], ['Also on its own', 'Also on its own'], 'and so does the Dashboard\'s');
+    dashboard.activateTab('logs');
+    assert.equal(rail(), 'Also on its own');
+});
+
+test('the Host computer row says what its page learns from the host: a confirmed switch at once, one confirmed after the page was left, never a read asked before', async (t) => {
+    const { env, content } = world(t);
+    let entry = 'off';
+    const writes = [];
+    env.routes.set('/api/desktop/autostart', (_url, init = {}) => {
+        if (init.method !== 'POST') return reply({ state: entry });
+        const write = deferred();
+        writes.push(() => { entry = JSON.parse(init.body).enabled ? 'on' : 'off'; write.resolve(reply({ state: entry })); });
+        return write.promise;
+    });
+    env.routes.set('/api/desktop/background', reply({ state: 'off' }));
+    const { home, answer } = listHome(t, content);
+    await home.refresh();
+    home.mark('computer');
+    assert.equal(answer('computer'), 'Starts by hand');
+    const go = async (path) => { env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } })); await settle(); };
+    const open = async () => {
+        const body = new Stub('div');
+        const page = await settingsPageFor('computer').mount(body, { path: 'computer', ctx: { readSettings, openSettings() {} } });
+        await go('computer');
+        const box = body.querySelector('[data-autostart-toggle]');
+        return { page, box, press(on) { box.checked = on; void box.fire('change'); } };
+    };
+    const reads = () => env.calls.filter((call) => call === '/api/desktop/autostart').length;
+    let shown = await open();
+    const before = reads();
+    shown.press(true);
+    writes.at(-1)();
+    await settle();
+    assert.deepEqual([answer('computer'), shown.box.checked, reads() - before], ['Starts at sign-in', true, 1], 'the switch\'s own request and no read');
+    // Left while the change is on its way: the list reads its row again as the page leaves, before the host applied it.
+    shown.press(false);
+    shown.page.unmount();
+    await go('models');
+    assert.equal(answer('computer'), 'Starts at sign-in');
+    writes.at(-1)();
+    await settle();
+    assert.equal(answer('computer'), 'Starts by hand', 'the answer the page no longer waits for reaches its row');
+    // A read asked before the change and answered after it.
+    shown = await open();
+    const held = deferred();
+    const live = env.routes.get('/api/desktop/autostart');
+    env.routes.set('/api/desktop/autostart', (url, init = {}) => (init.method === 'POST' ? live(url, init) : held.promise));
+    const older = home.refresh(['autostart']);
+    shown.press(true);
+    writes.at(-1)();
+    await settle();
+    held.resolve(reply({ state: 'off' }));
+    await older;
+    await settle();
+    assert.deepEqual([answer('computer'), shown.box.checked], ['Starts at sign-in', true]);
+    shown.page.unmount();
+});
+
+test('the Host computer row takes the newer of two answers that land in one tick, never its own older one again, and stays the same row', async (t) => {
+    const { content } = world(t);
+    const reads = [];
+    t.mock.method(apiClient, 'desktopAutostart', () => { reads.push(deferred()); return reads.at(-1).promise; });
+    const { home, answer } = listHome(t, content);
+    const row = content.querySelector('[data-settings-open="computer"]');
+    const own = home.refresh(['autostart']);
+    const newer = readAutostart();  // its page asked after the list did
+    reads[0].resolve({ state: 'off' });
+    reads[1].resolve({ state: 'on' });
+    await Promise.all([own, newer]);
+    assert.equal(answer('computer'), 'Starts at sign-in');
+    assert.equal(content.querySelector('[data-settings-open="computer"]'), row, 'reworded in place, so a focus on it stays');
+});
+
+test('the Voice row says the chosen dictation engine in its page\'s words as the engine changes, never its saved key, and reads nothing for it', async (t) => {
+    const { env, content } = world(t);
+    const KEY = 'whisper-voice:stt';
+    const engine = { key: KEY, provides: 'stt', runtime: 'client', skill: 'whisper-voice', label: 'Whisper' };
+    const served = { contributions: [engine], preferences: {} };
+    env.routes.set('/api/ui/contributions', () => reply(structuredClone(served)));
+    env.routes.set('/api/ui/preferences', (_url, init) => { Object.assign(served.preferences, JSON.parse(init.body)); return reply(served.preferences); });
+    // The page's shared speech engines, given back empty: a client engine is asked whether it can run over a secure page only.
+    const kept = globalThis.isSecureContext;
+    globalThis.isSecureContext = true;
+    let ready = { ok: true };
+    let changed = null;
+    getSpeech().attachHosts({ clientProviders: (kind) => (kind === 'stt' ? [{ key: KEY, kind, impl: { start() {}, available: () => ready } }] : []),
+        onProvidersChange: (listener) => { changed = listener; return () => { changed = null; }; } });
+    await getContributions().refresh();
+    try {
+        const { home, answer } = listHome(t, content);
+        await home.refresh();
+        home.mark('voice');
+        const body = new Stub('div');
+        const page = await settingsPageFor('voice').mount(body, { path: 'voice', ctx: { readSettings, openSettings() {} } });
+        const says = async () => { await settle(); return [answer('voice'), body.querySelector('[data-fact="voice:dictation"]').textContent]; };
+        assert.deepEqual(await says(), ['Dictation not chosen', 'Not chosen']);
+        await getSpeech().choose('stt', KEY);  // what Add dictation at the message field saves
+        assert.deepEqual(await says(), ['Dictation: Whisper', 'Whisper']);
+        const calls = env.calls.length;
+        ready = { ok: false, reason: 'Its model is loading.' };
+        changed();
+        assert.deepEqual(await says(), ['Dictation: Whisper · not ready here', 'Whisper · not ready here']);
+        assert.equal(env.calls.length, calls, 'an engine that says it changed is followed, not read');
+        served.contributions = [];  // its skill was turned off: only the saved key is left
+        await getContributions().refresh();
+        assert.deepEqual(await says(), ['Dictation: chosen engine is not here', 'Chosen engine is not here']);
+        page.unmount();
+        home.hide();
+        served.contributions = [engine];
+        ready = { ok: true };
+        await getContributions().refresh();
+        await settle();
+        assert.equal(answer('voice'), 'Dictation: chosen engine is not here', 'put away, the list paints nothing');
+        await home.refresh([]);
+        assert.equal(answer('voice'), 'Dictation: Whisper');
+    } finally {
+        Object.assign(served, { contributions: [], preferences: {} });
+        await getContributions().refresh();
+        getSpeech().attachHosts(null);
+        globalThis.isSecureContext = kept;
+    }
+});
+
+test('typed words are searched again when a read changes the kind of install', async (t) => {
+    const { env, content } = world(t);
+    let packaged = false;
+    env.routes.set('/api/settings', async () => reply({ ...ANSWERS['/api/settings'],
+        _meta: packaged ? { policy_state: { packaged_installation: 'how' } } : {} }));
+    const { home } = listHome(t, content);
+    await home.refresh();
+    await settle();
+    const search = content.querySelector('#settings-search');
+    const found = () => content.querySelectorAll('[data-settings-result]').map((row) => row.dataset.settingsResult);
+    const settingsReads = () => env.calls.filter((call) => call === '/api/settings').length;
+    search.value = 'update';
+    await search.fire('input', { target: search });
+    const before = found();
+    assert.ok(before.includes('OUROBOROS_UPDATE_CHANNEL'), before.join());
+    const held = before.find((id) => id !== 'OUROBOROS_UPDATE_CHANNEL');
+    content.querySelector(`[data-settings-result="${held}"]`).focus();
+    const reads = settingsReads();
+    for (const [install, listed] of [[true, false], [false, true]]) {
+        packaged = install;
+        await readSettings();
+        await settle();
+        assert.equal(found().includes('OUROBOROS_UPDATE_CHANNEL'), listed);
+        assert.equal(env.document.activeElement, content.querySelector(`[data-settings-result="${held}"]`), 'the held result keeps the focus');
+    }
+    assert.equal(settingsReads(), reads + 2, 'only the two reads this test asked for');
 });

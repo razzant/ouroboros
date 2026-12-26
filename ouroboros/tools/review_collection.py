@@ -291,11 +291,9 @@ def repair_round(ctx, root, *, repo_key, tool_name, retry_key, recheck_unreadabl
 
 
 def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lifecycle=False):
-    """Rejoin reserved operations without freezing, testing, applying or buying another attempt; saved results cost $0.
-    In the author's own wave, collect_wave stamps a carried start's first send on its original reservation and sends
-    chosen successors first, including unsent recorded choices; skill_lifecycle keeps settlement with its job.
-    Read mode, predecessors and candidates send nothing. Code results include their allowance. Left notices name
-    skill_review (review_pause._skill_read_instruction) or the shared reader review_change(read=True), at $0."""
+    """Rejoin without freezing, testing, applying or buying another attempt. Saved results cost $0.
+    Read mode, predecessors and candidates send nothing. For the author, collect_wave sends chosen successors
+    first, including saved unsent choices. Code results include the allowance. The skill job owns settlement."""
     from ouroboros.review_cycles import allowance_field
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_state import replay_look_head
@@ -323,10 +321,9 @@ def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lif
 
 
 def record_read(ctx, record, reference, *, read_only=True):
-    """A named wave read without its attempt row (after eviction/compaction, or by the holder of an issued skill reuse
-    receipt for another task's wave): its verified saved producer receipts are collected under the original assignment,
-    for the original author as for anyone else. No attempt is restored and no seat can be continued or queried; gaps
-    and unproven reference keys stay visible."""
+    """Without an attempt row (eviction, compaction or skill reuse), verify saved receipts against the original
+    assignment. Never restore an attempt or continue a seat. Keep gaps and unproven reference keys visible.
+    Only read_only=False may recover missing system report text from the original run."""
     from ouroboros.review_history import read_original_run_answers
     from ouroboros.review_ledger import ledger_root, seat_open
     from ouroboros.review_seat_outcome import system_review_record_source
@@ -903,13 +900,14 @@ def _directories_without_entry(repo, names):
 def _unchanged_now(repo, names):
     """Of ``names``, those that differ from HEAD neither in the index nor on disk: tracked and clean, or absent from
     both (a directory Git stages as no entry there is none, ``_directories_without_entry``). An ignored file on disk
-    still differs, so staging answers for it as for any explicit selection."""
+    still differs, so staging answers for it as for any explicit selection; so may all that lies in an unread folder."""
     from ouroboros.mutation_attribution import _git_status_paths, _run_git
 
     changed, tracked = set(_git_status_paths(repo)), set(_run_git(repo, "ls-files", "-z").split("\0"))
-    gone = set(_directories_without_entry(repo, [name for name in names if name not in changed and name not in tracked]))
-    return [name for name in names if name not in changed
-            and (name in tracked or not os.path.lexists(repo / name) or name in gone)]
+    folders = tuple(name for name in changed if name.endswith("/"))
+    names = [name for name in names if name not in changed and not name.startswith(folders)]
+    gone = set(_directories_without_entry(repo, [name for name in names if name not in tracked]))
+    return [name for name in names if name in tracked or not os.path.lexists(repo / name) or name in gone]
 
 
 def replaced_by_directories(ctx, paths):

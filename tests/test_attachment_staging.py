@@ -437,6 +437,7 @@ class TestBuildUserContentAttachmentImages:
         the two left out is named with the path that opens it. Nothing is said when everything is in view."""
         from ouroboros.artifacts import stage_task_attachments
         from ouroboros.context import build_incoming_user_content, build_user_content
+        from ouroboros.tools.registry import ToolRegistry
 
         drive = _drive(tmp_path)
         items = []
@@ -452,15 +453,20 @@ class TestBuildUserContentAttachmentImages:
         assert sum(b.get("type") == "image_url" for b in opening) == 5
         lines = [b["text"] for b in opening if b.get("type") == "text" and "[image" in b["text"]]
         assert [f"img{i}" in line for i, line in enumerate(lines)] == [True] * 8 and "Pixels unavailable" in lines[1]
+        registry = ToolRegistry(repo_dir=tmp_path, drive_root=drive)
+        registry._ctx.task_id, registry._ctx.messages = "tcap", []
         for index in (6, 7):
             head, path = lines[index].removesuffix("]").split("; view: view_image path=")
             assert head == f"[image not in view, a message shows at most 5 attached pictures: img{index}"
-            assert pathlib.Path(path).is_absolute() and pathlib.Path(path).read_bytes() == _PNG_BYTES
+            # the tool the line names, given the path as the line has it (a Windows one too), opens that picture
+            seen = registry.execute_result("view_image", {"path": path})
+            assert seen.text.startswith(f"'img{index}.png' is now attached"), seen.text
+            assert seen.meta["image_attachment"]["source_sha256"] == manifest[index]["sha256"]
         assert not any("not in view" in line for line in lines[:6])
         # A focus without the tool is told the path alone, as for a picture that left its view.
         from ouroboros.context_images import render_image_placeholders
-        toolless = render_image_placeholders([{"role": "user", "content": opening}], reader_available=False)
-        assert "view_image" not in str(toolless) and f"img7; path={path}]" in str(toolless)
+        [toolless] = render_image_placeholders([{"role": "user", "content": opening}], reader_available=False)
+        assert "view_image" not in str(toolless) and toolless["content"][-1]["text"].endswith(f"img7; path={path}]")
         few = build_user_content({"id": "tcap", "drive_root": str(drive), "text": "few", "attachment_images": manifest[2:7]})
         assert sum(b.get("type") == "image_url" for b in few) == 5 and "not in view" not in str(few)
 

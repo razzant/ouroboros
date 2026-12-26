@@ -92,7 +92,7 @@ ouroboros/tools/review_admission.py — fits the change into the window of revie
 ouroboros/tools/review_multi_model.py — asks all reviewers of a round, each with its own model, effort and access
 ouroboros/tools/review_subject.py — freezes what is reviewed: a change with its base commit or, of an official update, only what my merge added (§6.4 "Subject operation")
 ouroboros/tools/review_checkout.py — makes the separate copy that reviewers read (`state/review_checkouts/`), removes it when its writer has provably ended
-ouroboros/review_body_fact.py — decides from Git and the install manifest, never from a name, whether a repository is my own body
+ouroboros/review_body_fact.py — decides by Git, install manifest or PEP 610 source, never a name, whether a repository is my body
 ouroboros/tools/review_checklist.py — cuts the sections a review needs out of `docs/CHECKLISTS.md` and hashes them (`checklist_fingerprint`)
 ouroboros/tools/governance_context.py — decides which rule books a reviewer gets whole, in part or as a map (§6.10 "Governance delivery")
 ouroboros/tools/book_matches.py — finds the sections of ARCHITECTURE and DEVELOPMENT that speak about given files (§6.10 "Governance delivery")
@@ -233,7 +233,8 @@ ouroboros/delegate_start_claims.py — saves a delegated start (`START_REQUESTED
 ouroboros/delegate_engine_claims.py — reserves a delegated start at the engine; after a lost reply asks what became of the claim and does not send again
 ouroboros/delegate_invocation.py — reads one saved start of a delegated run: who made it, its body, runs and decisions; names gaps (`legacy_gap`)
 ouroboros/delegate_pending.py — keeps a delegated start that got no answer and repeats it byte for byte to the same engine store (`retry_of`)
-ouroboros/delegate_accepted.py — asks the engine whether a start with a lost reply was accepted and binds the run it finds
+ouroboros/delegate_unsent_start.py — closes a local start that never connected, including from its ended sender's saved receipt (§6.9)
+ouroboros/delegate_accepted.py — asks the engine whether a start with a lost reply was accepted and binds the run it finds; has it refuse one that nobody is left to send
 ouroboros/delegate_resume.py — lets a Resume pass a delegated start with a lost reply when it accepted the risk for exactly this start
 ouroboros/delegate_bootstrap_identity.py — records the first delegated start of a work order, for a restart to find (`state/delegate_bootstrap/`)
 ouroboros/delegate_registration_policy.py — decides whether a run's folder is registered with the engine for good, for this run or not at all (DELEGATED_ADMISSION 2a)

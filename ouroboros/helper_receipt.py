@@ -140,18 +140,19 @@ def story_text(facts: Mapping[str, Any]) -> str:
 def owner_words_text(task: Mapping[str, Any], *, session: bool) -> str:
     """How many rows of my human's words the work carries by value: never a reply target (another author's words)
     nor a press or card input without words (their act, carried as such). A session's work order carries its rows,
-    one per identity
-    (``subagent_work_order.work_order_owner_rows``); a native child reads its room's, origin and marked rows at
-    its own start, so those are named as read there."""
+    one per identity (``subagent_work_order.work_order_owner_rows``), and names what its scheduling could not read;
+    a native child reads its room's, origin and marked rows at its own start, so those are named as read there."""
     from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS, REPLY_TARGET, task_governing_words
-    from ouroboros.subagent_work_order import work_order_owner_rows
+    from ouroboros.subagent_work_order import work_order_owner_rows, work_order_room_words
 
-    carried = work_order_owner_rows(task) if session else (task_governing_words(task)[0], "", True)
+    carried = work_order_owner_rows(task) if session else (task_governing_words(task)[0], "")
     rows = [row for row in (carried or ([],))[0] if isinstance(row, Mapping)
             and row.get("source") not in (REPLY_TARGET, OWNER_PRESS, OWNER_CARD_INPUT)]
     told = (_plural(len(rows), "row") + " by value") if rows else (
         "none by value" if carried is not None else "none: declared inputs omit them")
-    return told + ("" if session else "; room, origin and marked rows read at its start")
+    if not session:
+        return told + "; room, origin and marked rows read at its start"
+    return told + ("; some could not be read now: its work order names them" if work_order_room_words(task, gaps=True) else "")
 
 
 def note_gaps(named: Any) -> List[str]:
@@ -320,6 +321,16 @@ def result_line(differences: List[str]) -> str:
     return "; ".join(differences)
 
 
+def scheduled_folderless(workspace_root: Any, resource_intent: Any, place_bound: Any) -> bool:
+    """``folderless_scratch_dir``'s choice for a child as it is scheduled, saved on its requested row: in a checkout a
+    place's child keeps its default even with an explicit no-folder intent; in an installed package every child without
+    a workspace works in its scratch."""
+    from ouroboros.launch_roots import packaged_body
+
+    return not str(workspace_root or "").strip() and (packaged_body() or (
+        str((resource_intent or {}).get("kind") or "") == "explicit_none" and not place_bound))
+
+
 def task_result_line(data: Mapping[str, Any]) -> str:
     """The repeat for a child task's result, from its saved fields only (never a live read): its scheduling-time
     facts as such (an API child's ignored ``access``, ``memory_view``, copies placed outside the session's folder;
@@ -342,8 +353,10 @@ def task_result_line(data: Mapping[str, Any]) -> str:
     if session and rows:
         from ouroboros.dialogue_provenance import presence_task_binding
 
-        # A place's child keeps its default even with an explicit no-folder intent (folderless_scratch_dir).
-        if intent.get("kind") != "explicit_none" or presence_task_binding(data) is not None:
+        folderless = data.get("scheduled_folderless")
+        if folderless is None:  # a row saved without the fact keeps a checkout's rule, whichever program reads it
+            folderless = intent.get("kind") == "explicit_none" and presence_task_binding(data) is None
+        if not folderless:
             differences.append(_outside(len(rows), past=True, when=" at scheduling"))
     return result_line(differences)
 

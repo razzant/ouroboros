@@ -222,8 +222,8 @@ PROMPT_NON_TOOL_IDENTIFIERS = frozenset({
     "official_update",
     # the host's key on a Safety evidence row whose words stand elsewhere in the bundle, by its owner's constant
     GIVEN_ONCE,
-    # chronicle_write's argument that names what a telling stands in place of
-    "over",
+    # chronicle_write's arguments: what a telling stands in place of, and my human's messages it names
+    "over", "told",
 })
 
 
@@ -520,7 +520,7 @@ def test_every_architecture_chapter_opens_in_the_first_person_without_volatile_n
 
 
 def test_the_reference_atlas_lists_every_standalone_spec_and_resolves():
-    from ouroboros.reference_books import load_reference_book
+    from ouroboros.reference_books import _atlas_rows, load_reference_book
 
     entry = load_reference_book(REPO, "architecture").entrypoint
     assert [h.title for h in entry.headings][1:] == ["Chapters", "Reference Atlas"]
@@ -533,6 +533,9 @@ def test_the_reference_atlas_lists_every_standalone_spec_and_resolves():
     assert specs <= linked, specs - linked
     for path in re.findall(r"`([\w./-]+\.(?:toml|md))`", atlas):
         assert (REPO / path).is_file(), path
+    # The Body Map puts the path in place of a whole link: what a manual holds is lost if it stands inside the link.
+    bare = [text for text, _paths in _atlas_rows(entry) for part in text.split("; ") if "`docs/" in part and " — " not in part]
+    assert not bare, bare
 
 
 def test_closed_roads_state_the_road_and_its_reason_without_ciphers():

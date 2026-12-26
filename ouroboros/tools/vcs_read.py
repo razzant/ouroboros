@@ -37,13 +37,14 @@ _SUMMARY_ACTIONS = frozenset({"diff", "show"})  # stat / name_only summarize a c
 _CAPTURE_BYTES = 1024 * 1024
 _CAPTURE_STDERR_BYTES = 64 * 1024
 _CONFIG_LOCATIONS = frozenset({"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"})
-# Every read of a repository starts so: no monitor, pager or hook that its settings name. A diff adds --no-ext-diff and
-# --no-textconv; the clean filters of a worktree read stay, because they decide what counts as changed.
+# Every read of a repository starts so: no monitor, pager or hook that its settings name, and a name as it is written,
+# not as digits where it leaves ASCII. A diff adds --no-ext-diff and --no-textconv; the clean filters of a worktree read
+# stay, because they decide what counts as changed.
 READ_GIT = (
     "git", "--no-pager", "--no-optional-locks",
     "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "color.ui=false",
     "-c", f"core.hooksPath={os.devnull}",
-    "-c", "log.showSignature=false",
+    "-c", "log.showSignature=false", "-c", "core.quotePath=false",
 )
 
 
@@ -68,6 +69,7 @@ def _capture_read_git(repo: pathlib.Path, args: list[str]) -> subprocess.Complet
     use: their filters, excludes, autocrlf and safe.directory decide what "clean" means.
     """
     from ouroboros import work_domain
+    from ouroboros.workspace_admission import package_git_env
 
     cmd, env = _read_git_command(args)
     if work_domain.is_work(repo):  # its config, links and objects are the work domain's: read there, flags kept
@@ -82,8 +84,8 @@ def _capture_read_git(repo: pathlib.Path, args: list[str]) -> subprocess.Complet
             prefix.extend(chunk[:max(0, limit - len(prefix))])
         return bytes(prefix), total - len(prefix)
 
-    with subprocess.Popen(cmd, cwd=repo, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, env=env) as process, ThreadPoolExecutor(max_workers=2) as pool:
+    with subprocess.Popen(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=package_git_env(repo, env)) as process, ThreadPoolExecutor(max_workers=2) as pool:
         stdout = pool.submit(drain, process.stdout, _CAPTURE_BYTES)
         stderr = pool.submit(drain, process.stderr, _CAPTURE_STDERR_BYTES)
         try:

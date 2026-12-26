@@ -16,7 +16,7 @@
   <meta property="og:image:alt" content="Ouroboros, a self-developing frontier coding agent with reviewed core evolution">
   <meta property="article:published_time" content="2026-08-08">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Ouroboros: A Self-Developing Frontier Coding Agent">
+  <meta name="twitter:title" content="Ouroboros: A Self-Developing Frontier Coding Agent with Reviewed Core Evolution">
   <meta name="twitter:description" content="Technical report on reviewed core evolution, the Hope deployment, and public benchmark campaigns.">
   <meta name="twitter:image" content="https://ouroboros-agent.ai/assets/og-preview.png?v=5c37798c45">
   <meta name="twitter:image:alt" content="Ouroboros, a self-developing frontier coding agent with reviewed core evolution">
@@ -31,10 +31,34 @@
   <meta name="citation_arxiv_id" content="2608.08311">
   <meta name="citation_doi" content="10.48550/arXiv.2608.08311">
   <meta name="citation_abstract_html_url" content="https://arxiv.org/abs/2608.08311">
-  <meta name="citation_pdf_url" content="https://arxiv.org/pdf/2608.08311">
-  <title>Ouroboros technical report</title>
+  <title>Ouroboros: A Self-Developing Frontier Coding Agent with Reviewed Core Evolution</title>
   <link rel="icon" href="/assets/icon_1024.png" type="image/png">
   <link rel="stylesheet" href="/src/ouroboros.css">
+  <style>
+    /* Title, authors and abstract come first: a reader arriving from search meets the abstract without scrolling. */
+    .paper-page .text-document { padding-top: 44px; }
+    .paper-page .chapter-index { margin-bottom: 12px; font-size: 13px; line-height: 1.5; }
+    .paper-page .chapter-index span { text-transform: none; white-space: nowrap; }
+    .paper-page main h1 { margin: 0 0 14px; font-size: 42px; line-height: 1.06; letter-spacing: -.045em; text-wrap: balance; }
+    .paper-page .paper-authors { margin-bottom: 30px; color: var(--text); font-size: 18px; line-height: 1.5; text-wrap: balance; }
+    .paper-page .paper-authors span { white-space: nowrap; }
+    .paper-page main h2 { margin: 56px 0 16px; font-size: 28px; line-height: 1.1; letter-spacing: -.035em; }
+    .paper-page .abstract-head { display: flex; flex-direction: row-reverse; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+    .paper-page .abstract-head > * { margin: 0; }
+    .paper-page #abstract p { margin-bottom: 14px; color: var(--text); line-height: 1.6; }
+    @media (max-width: 720px) {
+      .paper-page .text-document { padding-top: 36px; }
+      .paper-page main h1 { font-size: 34px; }
+      .paper-page main h2 { font-size: 24px; }
+      .paper-page .paper-authors { margin-bottom: 22px; }
+      .paper-page .abstract-head { display: block; }
+      .paper-page .abstract-head h2 { margin-top: 30px; }
+    }
+    @media (max-width: 560px) { /* the month stays on one line at 320 px, the arXiv number does not fit */
+      .paper-page .chapter-index { letter-spacing: .07em; }
+      .paper-page .chapter-index span { display: none; }
+    }
+  </style>
   <script type="application/ld+json">
     {
       "@context": "https://schema.org",
@@ -42,7 +66,11 @@
       "headline": "Ouroboros: A Self-Developing Frontier Coding Agent with Reviewed Core Evolution",
       "name": "Ouroboros: A Self-Developing Frontier Coding Agent with Reviewed Core Evolution",
       "description": "Technical report on reviewed core evolution, the 161-day Hope deployment, and the benchmark campaigns behind Ouroboros.",
+      "abstract": "We present Ouroboros, a self-developing agent harness whose tools, prompts, context assembly, and core implementation improve through reviewed commits that become the runtime for later work. Core evolution proceeds in two modes. In recursive free evolution, improvement is itself a task, and completing one evolution cycle can schedule the next. In experience-driven core evolution, ordinary work and social interaction expose bugs, rough edges, and inefficient context construction that lead to reviewed structural changes. On Terminal-Bench 2.1, an Opus 5 run scores 86.74%, the best result reported on the benchmark. On OSWorld-Verified, an Opus 5 run reaches 90.69%, exceeding the best previously reported score. A five-rollout CL-Bench campaign achieves a normalized reward of 0.2301, setting a new state of the art. Hope is the longest-running publicly documented Ouroboros deployment. It is a 161-day living agent experiment in free evolution under governed human communication across seven surfaces. Human interaction surfaces faults and generates proposals, but the agent decides which changes to pursue. Because a self-developing agent may rewrite its own code and select new model APIs, operational safety becomes a primary design problem: guardrails must remain authoritative under evolutionary and public social pressure. Benchmark campaigns use frozen system snapshots, while Hope continues live evolution on a separate lineage.",
       "datePublished": "2026-08-08",
+      "dateModified": "2026-08-31",
+      "version": "3",
+      "license": "https://creativecommons.org/licenses/by/4.0/",
       "url": "https://ouroboros-agent.ai/paper/",
       "mainEntityOfPage": "https://ouroboros-agent.ai/paper/",
       "sameAs": [
@@ -76,17 +104,27 @@
     }
   </script>
 </head>
-<body class="text-page">
+<body class="text-page paper-page">
   <div class="ambient" aria-hidden="true"></div>
   <header class="text-nav"><a class="brand" href="/" aria-label="Ouroboros home"><img src="/assets/icon_1024.png" alt=""><span>Ouroboros</span></a><nav aria-label="Text pages"><a href="/guide/">Guide</a><a href="/about/">About</a><a href="/benchmarks/">Benchmarks</a><a href="https://github.com/razzant/ouroboros">GitHub</a></nav></header>
   <main class="text-document">
-    <p class="chapter-index">TECHNICAL REPORT / 2026</p>
+    <p class="chapter-index">TECHNICAL REPORT / AUGUST 2026<span> / arXiv:2608.08311v3</span></p>
     <h1>Ouroboros: A Self-Developing Frontier Coding Agent with Reviewed Core Evolution</h1>
-    <p class="text-lede">The report describes how Ouroboros changes its own runtime through reviewed Git history, preserves identity and memory across releases, and turns experience from ordinary work into structural improvements.</p>
-    <p>Anton Razzhigaev, Andrei Gritsaev, Andrei Kaznacheev, Nikita Dragunov, Roman Yampolskiy, and Andrei Kuznetsov.</p>
-    <div class="hero-actions"><a class="btn btn-primary" href="https://arxiv.org/abs/2608.08311">Read on arXiv</a><a class="btn btn-quiet" href="https://arxiv.org/pdf/2608.08311">PDF</a><a class="btn btn-quiet" href="https://huggingface.co/papers/2608.08311">Hugging Face</a></div>
+    <p class="paper-authors"><span>Anton Razzhigaev</span>, <span>Andrei Gritsaev</span>, <span>Andrei Kaznacheev</span>, <span>Nikita Dragunov</span>, <span>Roman Yampolskiy</span>, <span>Andrei Kuznetsov</span></p>
+    <div class="abstract-head">
+      <div class="hero-actions"><a class="btn btn-primary" href="https://arxiv.org/abs/2608.08311">Read on arXiv</a><a class="btn btn-quiet" href="https://arxiv.org/pdf/2608.08311">PDF</a><a class="btn btn-quiet" href="https://huggingface.co/papers/2608.08311">Hugging Face</a></div>
+      <h2>Abstract</h2>
+    </div>
+    <div id="abstract">
+    <p>We present Ouroboros, a self-developing agent harness whose tools, prompts, context assembly, and core implementation improve through reviewed commits that become the runtime for later work. Core evolution proceeds in two modes. In recursive free evolution, improvement is itself a task, and completing one evolution cycle can schedule the next. In experience-driven core evolution, ordinary work and social interaction expose bugs, rough edges, and inefficient context construction that lead to reviewed structural changes.</p>
+    <p>On Terminal-Bench 2.1, an Opus 5 run scores 86.74%, the best result reported on the benchmark. On OSWorld-Verified, an Opus 5 run reaches 90.69%, exceeding the best previously reported score. A five-rollout CL-Bench campaign achieves a normalized reward of 0.2301, setting a new state of the art.</p>
+    <p>Hope is the longest-running publicly documented Ouroboros deployment. It is a 161-day living agent experiment in free evolution under governed human communication across seven surfaces. Human interaction surfaces faults and generates proposals, but the agent decides which changes to pursue. Because a self-developing agent may rewrite its own code and select new model APIs, operational safety becomes a primary design problem: guardrails must remain authoritative under evolutionary and public social pressure. Benchmark campaigns use frozen system snapshots, while Hope continues live evolution on a separate lineage.</p>
+    </div>
+    <p>Abstract quoted in full from the <a href="https://arxiv.org/abs/2608.08311v3">arXiv record, version 3</a> (31 August 2026; first submitted 8 August 2026), licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.</p>
+    <p><strong>Read its results as of August 2026.</strong> The wording is the same in version 1 of 8 August. “Best” and “state of the art” compare with the strongest baselines the report names: 83.8% on Terminal-Bench 2.1 (Claude Code with Fable 5), 90.19% on OSWorld-Verified (Intelligence-Indeed agent) and 0.1960 on CL-Bench (in-context learning with Sonnet 4.6). Ouroboros' own scores are self-reported. The <a href="/benchmarks/">benchmark page</a> lists these scores with their public evidence, and the results published since.</p>
 
     <h2>What the report covers</h2>
+    <p>The report describes how Ouroboros changes its own runtime through reviewed Git history, preserves identity and memory across releases, and turns experience from ordinary work into structural improvements.</p>
     <ul>
       <li>Reviewed core evolution across code, prompts, tools, context assembly, architecture, and dependencies.</li>
       <li>Hope, a 161-day deployment in which ordinary work and human interaction continually expose new problems and improvement opportunities.</li>
@@ -104,7 +142,12 @@
       <li><a href="/community/">Projects and research</a> lists work adapting Ouroboros code and ideas, and papers citing it.</li>
     </ul>
 
-    <h2>Citation</h2>
+    <h2>Related research</h2>
+    <ul class="link-list">
+      <li><a href="https://awesome-agent-swarms.ai/paper/">On the Dynamics of LLM Agent Swarms: Scaling, Coordination, and Collective Behavior</a> is a separate literature review by Anton Razzhigaev and Ouroboros (22 December 2026) on when a team of agents outperforms repeated runs of the same model.</li>
+    </ul>
+
+    <h2>Cite the Ouroboros report</h2>
     <pre><code>@techreport{razzhigaev2026ouroboros,
   title        = {Ouroboros: A Self-Developing Frontier Coding Agent with Reviewed Core Evolution},
   author       = {Anton Razzhigaev and Andrei Gritsaev and Andrei Kaznacheev and Nikita Dragunov and Roman Yampolskiy and Andrei Kuznetsov},

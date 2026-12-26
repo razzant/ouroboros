@@ -620,7 +620,12 @@ test('Ready is said only for an engine that would take a session: This Mac from 
     const { engineRowFacts, computerHeads } = await import('../modules/settings_engine_connections.js');
     assert.equal(localEngineWords(null), 'Built-in · Not checked yet');
     assert.equal(localEngineWords({ daemon: { state: 'running' } }, { asked: true }), 'Built-in · Ready');
-    assert.equal(localEngineWords({ daemon: { state: 'running', servingMode: 'recovery_only' } }, { asked: true }), 'Built-in · Recovery only');
+    assert.equal(localEngineWords({ daemon: { state: 'running', servingMode: 'recovery_only' } }, { asked: true }), 'Built-in · Recovering');
+    assert.equal(localEngineWords({ daemon: { state: 'running' }, reads: { catalog: 'failed', accounts: 'failed', quota: 'failed' },
+        facets: { accounts: { error: 'daemon_recovery_only' } } }, { asked: true }), 'Built-in · Recovering', 'its refusals say so too');
+    for (const state of ['stale', 'unreachable']) {
+        assert.doesNotMatch(localEngineWords({ daemon: { state, servingMode: 'recovery_only' } }, { asked: true }), /Recovering/, 'a mode from before says nothing of an engine that does not answer');
+    }
     assert.equal(localEngineWords({ daemon: { state: 'stale' } }, { asked: true }), 'Built-in · Not running');
     assert.equal(localEngineWords({ daemon: { state: 'not_provisioned' } }, { asked: true }), 'Built-in · Not set up');
     assert.equal(localEngineWords({ daemon: { state: 'unreachable' } }, { asked: true }), 'Built-in · Status unknown');

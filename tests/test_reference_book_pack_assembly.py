@@ -75,6 +75,8 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
 
     same = reads(RESTORE[1])
     assert reads(f"/work/clone-of-the-body/{RESTORE[1]}") == same == reads(str(REPO / RESTORE[1]))
+    windows = RESTORE[1].replace("/", "\\")
+    assert reads(windows) == same == reads(f"C:\\work\\clone-of-the-body\\{windows}")
     assert owned(OWNER) in same and "No chapter owns" not in same
     assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway/not_written_yet.py")
     assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway")
@@ -88,7 +90,8 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
     assert reads("ouroboros/gateway/**") == reads("ouroboros/gateway/*.py") == reads("ouroboros/gateway")
     fresh = reads("ouroboros/plan/")
     assert "No chapter owns `ouroboros/plan/`." in fresh and "Start here" not in fresh and reads("ouroboros/plan") == fresh
-    assert "This ask declares no file of the body" in reads("/Users/x/Ouroboros/repo")
+    for checkout in ("/Users/x/Ouroboros/repo", "C:\\Users\\x\\Ouroboros\\repo"):  # its own folder, on either kind of system
+        assert "This ask declares no file of the body" in reads(checkout), checkout
     skills = "docs/architecture/13-external-skills-layer.md"
     assert owned(skills) in reads("/home/u/ouroboros/skills/my_skill/SKILL.md") and owned(skills) in reads("skills/my_skill/SKILL.md")
     assert "No chapter owns `web/scripts/new.js`" not in reads("web/scripts/new.js") and "`scripts/new.js`" not in reads("web/scripts/new.js")

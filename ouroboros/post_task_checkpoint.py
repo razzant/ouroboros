@@ -408,12 +408,12 @@ def project_terminal_owner_word_copies(current: dict, selected: dict) -> None:
                             delegation_role=task.get("delegation_role"))["delegation_role"] != "subagent":
         return
 
-    from ouroboros.owner_words import FIELD, ROOM_FIELD
+    from ouroboros.owner_words import FIELD, ROOM_FIELD, ROOM_GAPS_FIELD
 
     held = current.get("metadata")
     held = held if isinstance(held, dict) else {}
     reduced = dict(metadata)
-    for key in (FIELD, ROOM_FIELD):
+    for key in (FIELD, ROOM_FIELD, ROOM_GAPS_FIELD):
         if key not in metadata and (not settled or key not in held):
             continue
         full = selected.get(key, current.get(key))

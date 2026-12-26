@@ -36,6 +36,14 @@ def first_whole_sentence(text: str) -> str:
     return text
 
 
+def opening_paragraphs(text: str) -> str:
+    """The opening as its author laid it out: through the first blank line after a finished sentence, so a heading or a
+    label never stands alone and no paragraph is cut inside. A text without such a line is its own opening."""
+    text = str(text).strip()
+    end = _PARAGRAPH_BREAK.search(text, len(first_whole_sentence(text)))
+    return text[:end.start()].rstrip() if end else text
+
+
 def completion_opening(text: str) -> str:
     """A finished work's own line (its card, room row and portal): the opening through its first sentence, read past
     stops that end none and never into the next paragraph.

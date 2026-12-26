@@ -157,7 +157,7 @@ def _custody_hold(starts: Any, runs: Any) -> tuple:
     ``("", "")`` when neither does. ``run_open`` while one of them may still end or be found. ``run_fate_unknown``, dated
     by the oldest, once the engine was asked about each and cannot say what became of it
     (``delegate_custody_reconcile.look_up_ended_review_starts``, a run closed as absent): such a copy stays too, counted
-    apart, for neither its age nor another "not found" releases it, only a start bound or proven unsent after all."""
+    apart, for neither its age nor another "not found" releases it, only a start bound, proven unsent or refused."""
     from ouroboros.delegate_custody import TERMINAL_STATES
 
     unended = [run for run in runs if run.terminal_state not in TERMINAL_STATES]

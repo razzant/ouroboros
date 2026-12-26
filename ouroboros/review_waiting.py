@@ -297,9 +297,9 @@ def wake_on_schema():
                            "Panel waves only; subject=system retains its synchronous report wait.",
             "properties": {**{key: {"type": "array", "items": {"type": "string"}, "description": description}
                               for key, description in {
-                                  "tasks": "Readable task ids whose letter or terminal wakes you.",
-                                  "runs": "Your ordinary delegated run ids whose terminal wakes you.",
-                                  "reviewers": "Counted row ids/handles in this ask; answer or terminal unavailability wakes you."}.items()},
+                                  "tasks": "Readable task ids whose letter or terminal wakes me.",
+                                  "runs": "My ordinary delegated run ids whose terminal wakes me.",
+                                  "reviewers": "Counted row ids/handles in this ask; answer or terminal unavailability wakes me."}.items()},
                            "wake_at": {"type": "string", "description": "Absolute ISO-8601 time with timezone."}}}
 
 
@@ -604,7 +604,7 @@ def _plan_wait_redirect(ctx, entry, operation):
 
 def _recorded_wait_wave(ctx, drive, entry, operation):
     """Joined by exact task/wave/seat/operation, never by the latest review or the shape of a run id."""
-    from ouroboros.review_ledger import load_record, task_record_page
+    from ouroboros.review_ledger import _index_rows, load_record
 
     def matching(record_id):
         record = load_record(drive, record_id) or {}
@@ -619,9 +619,9 @@ def _recorded_wait_wave(ctx, drive, entry, operation):
     if (isinstance(left, dict) and (left.get("attempt_task_id") or left.get("task_id")) == entry.task_id
             and left.get("record_id") and (found := matching(left["record_id"]))):
         return found  # exact checkpoint address, even after rotation
-    # Reuse the task-card's bounded hot projection; never search the archival index or attempt history.
-    page, _ = task_record_page(drive, entry.task_id, hot_only=True)
-    matches = [record for hint in page if hint.get("review_wave_id") == entry.review_wave_id
+    # The bounded hot index alone; never search the archival index or attempt history.
+    recent = _index_rows(drive, task_id=entry.task_id, exact_task=True, limit=20, hot_only=True)
+    matches = [record for hint in recent if hint.get("review_wave_id") == entry.review_wave_id
                and (record := matching(hint["record_id"])) is not None]
     return matches[0] if len(matches) == 1 else None
 

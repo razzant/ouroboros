@@ -32,6 +32,7 @@ from ouroboros.loop_completion_schema import (append_ordinary_tool_reply, drain_
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.reply_source import append_opening_reply
+from ouroboros.chat_chain import written_out
 from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -71,7 +72,7 @@ from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
 from ouroboros.context_renewal import notes_as_input
 from ouroboros.window_learning import NANO_STEP_KEY, last_step
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
-from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send
+from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send, settle_rewrite_reread
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
 from ouroboros.delegate_hold import (
     close_hold as _delegate_hold_close,
@@ -261,6 +262,7 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     if assistant_message is not None and (unfinished := output_recovery.unfinished_reply(limit_ctx, assistant_message)) is not False:
         return unfinished  # a typed cut or tool-call finish: never selected, consumed or parked as an answer
     ctx = tools._ctx
+    content = written_out(ctx, content)  # here first: nothing has kept, reviewed or bound the answer's bytes yet
     if resume_candidate:
         content = ctx._delivery_candidate.full_text
     if resume_candidate and (ctx._delivery_candidate.finalization_control == "owner_revision_required"
@@ -708,17 +710,50 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
     from ouroboros.context_input_selection import capture_historical_inputs
 
     capture_historical_inputs(ctx)
-    if not fact:
-        return
-    _emit_checkpoint_event(event_queue, task_id, drive_logs, fact)
-    count_history_change(accumulated_usage, fact, drive_root=canonical_data_root(ctx), task_id=task_id)
+    if fact:
+        _emit_checkpoint_event(event_queue, task_id, drive_logs, fact)
+        count_history_change(accumulated_usage, fact, drive_root=canonical_data_root(ctx), task_id=task_id)
+    settle_rewrite_reread(accumulated_usage)  # this answer's own count measures the change its request carried
+
+
+def _record_answered_request(tools, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
+                             tool_schemas, answer) -> Tuple[Any, str]:
+    """Record an answered request once, as it went, then bind the next one to the account that answered.
+
+    Only the answer names an Auto rotation, and its rebind rewrites the view, the tools, the plan and the mode in place:
+    done first, it would record the next request's view as the one read. A Low that stays Low keeps its way back to Max,
+    its recipient named on the answering account's own plan; a view whose mode moved names none. A fallback's answer
+    comes here adopted, still as it went. Returns the next request's plan and mode.
+    """
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.tools.compact_context import answered_recipient, max_return_refusal, rebound_view_sha256
+
+    ctx, route = tools._ctx, accumulated_usage.get("_model_route")
+    _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
+                              tool_schemas, answer=answer)
+    plan, sent_mode = ctx.context_fit_plan, ctx.active_context_mode
+    if plan is None or not isinstance(route, dict) or route == getattr(plan, "model_route", {}):
+        return plan, sent_mode
+    role = str(getattr(plan, "model_role", "") or "main")
+    choice = (getattr(current_model_wait(), "overrides", None) or {}).get(role) or {}  # a wait card's account
+    plan, mode = _rebind_context_fit_plan(
+        plan, tools, messages, model=ctx.active_model, use_local=ctx.active_use_local, start_mode=sent_mode,
+        tool_schemas=tool_schemas, model_role=role, model_route=route,
+        credential_profile_id=choice.get("model_account_override"))
+    seen = getattr(ctx, "_last_context_observation", None) or {}
+    if mode == sent_mode and "recipient" in seen:
+        seen["recipient"] = [] if max_return_refusal(plan, mode) else answered_recipient(
+            getattr(ctx, "_usable_main_capture", None), (answer, route), plan)
+    if seen.get("messages"):  # a fold of that view still binds, to its rows under the frame this rebind gave them
+        seen["rebound_view_sha256"] = rebound_view_sha256(seen["messages"], messages)
+    return plan, mode
 
 
 def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=None, trial_money=None):
-    """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch (``next_send``:
-    its round) ``send_tail`` prices, when asked, the rows that round's next send adds after ``messages``; not on
-    GigaChat, whose adapter re-encodes each result's text (``llm_gigachat._gigachat_function_result``) where this
-    canonical count does not follow it."""
+    """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch or a woken wait's
+    result (``next_send``: the round before that send) ``send_tail`` prices, when asked, the rows the send adds after
+    ``messages``; not on GigaChat, whose adapter re-encodes each result's text
+    (``llm_gigachat._gigachat_function_result``) where this canonical count does not follow it."""
     plan = getattr(ctx, "context_fit_plan", None)
     fit = _measure_main_context_view(
         plan, messages, schemas, getattr(ctx, "active_context_mode", "max"),
@@ -731,14 +766,17 @@ def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=No
 def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, trial_money=None,
                     pending_calls: int = 0) -> Optional[tuple[int, float]]:
     """Tokens the next round's send adds after ``messages`` (``measured`` here): their seal and that round's facts row
-    from its one producer, measured as that round measures (``loop_round_limits._measure_trial_candidate``), and the
-    clock line the send stamps. An anchor already includes that line in its accepted input; without one the send
-    prices the entire stamped candidate at its density. None when these rows cannot be priced: unknown is not zero.
+    from its one producer, measured as that round measures (``loop_round_limits._measure_trial_candidate``), the row of
+    running works that changed meanwhile, and the clock line the send stamps. An anchor already includes that line in
+    its accepted input; without one the send prices the entire stamped candidate at its density. None when these rows
+    cannot be priced: unknown is not zero.
     Return the increment and the density used to price the batch beside it. The final send check still decides."""
+    import copy
     import math
     from types import SimpleNamespace
 
     from ouroboros.loop_round_limits import _measure_trial_candidate
+    from ouroboros.peer_roster import maybe_append_roster_note
     from ouroboros.send_clock import pending_clock_row_tokens
 
     try:
@@ -751,7 +789,13 @@ def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, tr
                                    "round_idx": limit.round_idx + 1, "refused_density": None,
                                    "fallback_trial": None, "unsent_max": None, "_pending_trace_calls": pending_calls,
                                    "_batch_money_usage": trial_money if trial_money is not None else {}})
-        sent = _measure_trial_candidate(trial, messages)
+        memo = trial._batch_money_usage  # this batch's own: one look at the running works prices all its candidates
+        if "_works_row" not in memo:
+            rows = list(messages)
+            if not isinstance(getattr(slot, "_pending_compaction", None), dict):  # a fold holds that row back one round
+                maybe_append_roster_note(copy.copy(slot), rows, limit.drive_root)  # a copy: priced is not told
+            memo["_works_row"] = rows[len(messages):]
+        sent = _measure_trial_candidate(trial, [*messages, *memo["_works_row"]])
         if sent is None:
             return None
         cost = sent.measurement
@@ -760,7 +804,7 @@ def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, tr
         else:
             clock = pending_clock_row_tokens(getattr(slot, "task_metadata", None), task_type=limit.task_type)
             added = math.ceil((cost.raw_input_tokens + clock) * cost.measurement_density) - measured
-    except Exception:  # an unpriced send grows no page; the batch is delivered all the same
+    except Exception:  # an unpriced send grows no page and is left no room; the batch is delivered all the same
         log.debug("the next send's rows are not priced for this batch", exc_info=True)
         return None
     return added, cost.measurement_density
@@ -1214,8 +1258,8 @@ def run_llm_loop(
             if msg is None:
                 return _end_round_with_provider_failure(limit_ctx, transport_wait)
 
-            _record_transcript_prefix(tools._ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
-                                      tool_schemas, answer=msg)
+            context_fit_plan, active_context_mode = _record_answered_request(
+                tools, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs, tool_schemas, msg)
             tools._ctx._request_wire_custom_receipts = accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, ())
             msg, tool_calls = output_recovery.admit_calls(tools._ctx, msg, drive_logs)  # its raw record stays as received
             content = msg.get("content")

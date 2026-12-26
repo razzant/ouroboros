@@ -49,7 +49,7 @@ def test_an_account_goes_to_its_first_sentence_and_no_lower_even_when_the_minimu
     level = mf.fit_memory_view(snap, frame(0, 0))
     text = mv.render_story(snap, level)
     assert account['text'] not in text and mv._page_short(account, lead=True) in text
-    assert text.index('### My account across rooms') < text.index('### My older pages')
+    assert text.index('### My account') < text.index('### My older pages')
     assert set(dict(level.addressed)['F5']) == {p['id'] for p in snap.story[:3]}  # the pages beside it went on, to one count
 
 
