@@ -1,7 +1,7 @@
-"""How my story shows an account I wrote across rooms, and the records it tells in their place.
+"""How my story shows an account I wrote, and the records it tells in their place.
 
 An account (``chronicle_store.publish_account``) is my own text over exact source versions of
-several rooms. It enters ``## My story`` only through my selection (``select_account``): the
+one room or many. It enters ``## My story`` only through my selection (``select_account``): the
 acting selection says whether it is shown and which named records of the story it tells
 instead (``told_by``). The resident block keeps its period, counts and one exact composition
 reader instead of a row per source or replaced record; with a story, a replaced record leaves its
@@ -264,7 +264,7 @@ def told_lines(account_id: str, children: Mapping[str, List[Dict[str, Any]]]) ->
 def accounts_line(status: Mapping[str, Any]) -> str:
     """The story's line about my accounts, present from the first one on (an install without any says nothing)."""
     shown = status.get("accounts_shown", 0)
-    return (f"My accounts across rooms: {status.get('accounts', 0)} written, {shown} in the common view"
+    return (f"My accounts: {status.get('accounts', 0)} written, {shown} in the common view"
             f"{'' if shown == status.get('accounts', 0) else ' (the rest one memory_read away)'}.")
 
 
@@ -289,7 +289,7 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
             continue
         period = memory_inventory.record_period(store, record, units)
         sources = source_entries(record.get("sources"), label, fixes, acceptances)
-        entries.append({"kind": "account", "id": record["id"], "room_id": str(record["room_id"]), "label": "My account across rooms",
+        entries.append({"kind": "account", "id": record["id"], "room_id": str(record["room_id"]), "label": "My account",
                         "period": period_text(period), "source_period": period.span, "period_basis": period.source,
                         "period_bases": list(period.bases or (period.source,)),
                         "first": period.first, "floor_order": [period.last, record["sequence"]],

@@ -306,17 +306,17 @@ def test_a_retelling_of_two_accounts_stands_in_their_place_and_they_keep_what_th
         assert store.select_account(account, replaces=[page], author=shared.MIND, reason="told").ok
         accounts.append(account)
     before, story_before, _room = story_of(tmp_path)
-    assert tops(before) == accounts and "My accounts across rooms: 2 written, 2 in the common view." in story_before
+    assert tops(before) == accounts and "My accounts: 2 written, 2 in the common view." in story_before
     assert [item["accounts"] for item in before.room["told"]] == [accounts]
     ctx = ctx_for(tmp_path, "retell01")
     for n, account in enumerate(accounts):
         read(ctx, call_id=f"a{n}", node_id=account)
     told = tell(ctx, text="Both stretches as one.", over=accounts)["node_id"]
     snapshot, text, room = story_of(tmp_path)
-    assert tops(snapshot) == [told] and "### My account across rooms" not in text
+    assert tops(snapshot) == [told] and "### My account" not in text
     assert [entry_of(snapshot, ident)["told_by"] for ident in (*accounts, *pages)] == [told, told, *accounts]
     assert "- stands in place of 2 records; each with its reader" in block(text, told)
-    assert "My accounts across rooms: 2 written, 0 in the common view (the rest one memory_read away)." in text
+    assert "My accounts: 2 written, 0 in the common view (the rest one memory_read away)." in text
     assert snapshot.room["told"][0]["tellings"] == [told] and snapshot.room["told"][0]["accounts"] == []
     # Four records of this room now stand under it: the two accounts and, through them, the pages they tell.
     assert "- 4 records, " in room and f"told in my story by my telling {told};" in room
@@ -776,7 +776,7 @@ def test_a_selected_account_goes_to_its_first_sentence_with_what_stands_beside_i
     taken = {pair for pair in table.listed}
     for level in (mv.FloorLevel((("F5l", (account,)),)), table.level(memory_forms.normalized(taken))):  # alone, and at the very end
         lead = mv.render_story(snapshot, level)
-        drawn = lead.split("### My account across rooms\n")[1].split("\n### ")[0].split("\nPages sealed by me")[0]
+        drawn = lead.split("### My account\n")[1].split("\n### ")[0].split("\nPages sealed by me")[0]
         assert f"account; memory_read(node_id='{account}'); selection " in drawn and WIDE_REST.strip() not in lead
         for beside in ("  What both rooms taught me.", "Said better since.", "Alpha, changed later.", "): count the crates",
                        "- 1 story records told through this account"):
@@ -803,7 +803,7 @@ def test_an_account_written_with_the_lead_instruction_gives_way_where_one_withou
 
 
 def test_an_account_i_selected_gives_way_after_my_other_texts_and_never_takes_room_from_my_humans_words():
-    """Owner, 25.12.2026: the story of July to December stood by first sentences, among the oldest pages of mine. An
+    """Owner, 25.12.2026: the story of half a year stood by first sentences, among the oldest pages of mine. An
     account I selected now outlasts every other text of mine, written with the lead instruction or not, the longest
     untouched first. My human's words still yield last (15.11.2026): at no size of the window does a message of theirs,
     or a quote of theirs on a record, stand shorter than it would if no account ever came back whole. Where all of

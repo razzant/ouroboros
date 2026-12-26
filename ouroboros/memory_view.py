@@ -1040,7 +1040,7 @@ class FloorLevel:
 
 
 FULL_VIEW = FloorLevel()
-_STORY_INTRO = ("My parts and my accounts across rooms, oldest first, then the sealed pages no part or account holds "
+_STORY_INTRO = ("My parts and my accounts, oldest first, then the sealed pages no part or account holds "
                 "yet, in the order they were sealed; each is mine unless marked. "
                 "Anything named here is one memory_read away by its id.")
 
@@ -1274,7 +1274,7 @@ def _story_runs(snapshot, gone, put):
     put(("story heading",), lambda: ["## My story", "", _STORY_INTRO, *tellings.order_lines(status)])
     shown, leads, quotes = (set(gone.get(step, ())) for step in ("F5", "F5l", "F7"))
     if accounts:
-        put(("account heading",), lambda: ["", "### My account across rooms"])
+        put(("account heading",), lambda: ["", "### My account"])
         for entry in accounts:
             form = story_record_form(entry, (), leads)
             omit = tuple(ident for ident in gone.get("F7", ()) if ident.startswith(f"quote:{entry['id']}:"))  # only kept ones
