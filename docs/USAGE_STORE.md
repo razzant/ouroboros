@@ -170,12 +170,12 @@ types match its encoding. No network work runs in the transaction.
   - `network_error`: only the symbol of a socket, name lookup or TLS error (`ECONNRESET`), also of a
     write the client went on from or a reset after a complete answer; a timeout it measured has none.
 
-  OpenAI-SDK sends (a search that is one too), the built-in model, its Test and native Ollama
-  record all four. A proxy stands for the provider there, but its `CONNECT` is not the request.
-  Direct Anthropic and its Test lack `request_written` and note no headers of a followed redirect.
-  Its web search, GigaChat, image and video record at most the queue and the error; Responses
-  web search, which settles its own attempts, records none. Nor do Claudexor calls: their engine
-  sends them.
+  The OpenAI SDK, Anthropic search over HTTPX, the built-in model, GigaChat, Ollama and media
+  creation can report both write completion and response headers. Image creation, Responses and
+  DeepSeek search bypass our queue. A proxy may answer for the provider. Its `CONNECT`, token
+  requests, status checks and downloads do not count as model requests, though a GigaChat token
+  error can end the attempt. Direct Anthropic chat and its Test lack `request_written` and ignore
+  headers of followed redirects. Claudexor calls record none: their engine sends them.
 - One-shot kinds compare identity, not payload (`extra.run_id` names new subscription sessions): a later
   observation replays the stored row. New partial session receipts retain known
   cash and `cost_partial`, with no reservation bound; an exact subtotal remains

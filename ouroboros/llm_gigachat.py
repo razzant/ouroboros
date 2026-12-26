@@ -57,14 +57,35 @@ def _bound_library_request(request: Any) -> None:
         httpx.Timeout(**request.extensions["timeout"])).as_dict()
 
 
+def _is_model_post(request: Any) -> bool:
+    """A chat POST on the library's ``_client``: password auth's POST /token there has no body, and OAuth has a
+    client of its own; the model POST has buffered JSON."""
+    return request.method == "POST" and bool(request.content)
+
+
+def _trace_model_post(request: Any) -> None:
+    """httpx request hook: the bound attempt's send facts, started over by each model POST (a 401's repeat too)."""
+    if _is_model_post(request):
+        from ouroboros.net_transport import send_trace
+
+        request.extensions.update(send_trace())
+
+
+def observe_model_posts(client: Any) -> Any:
+    """``client`` (the library's), its model POSTs traced while an attempt's facts are bound; nothing else changes."""
+    http = getattr(client, "_client", None)
+    hooks = getattr(http, "event_hooks", None)
+    if isinstance(hooks, dict) and _trace_model_post not in hooks.get("request", ()):
+        http.event_hooks = {**hooks, "request": [*hooks.get("request", ()), _trace_model_post]}
+    return client
+
+
 def _reject_single_send_401(response: Any) -> None:
     """Surface the first chat refusal before the SDK can refresh and resend."""
     if not (_ACCOUNTED_SEND.get() and single_physical_send_active() and response.status_code == 401):
         return
     request = response.request
-    # Password auth also uses this client, but its POST /token has no body.
-    # OAuth uses a separate client; the model POST has buffered JSON.
-    if request.method != "POST" or not request.content:
+    if not _is_model_post(request):
         return
     import httpx
     from ouroboros.net_transport import note_dropped_error
@@ -85,6 +106,7 @@ def _bind_library_requests(client: Any) -> Any:
     Consumer-proven on the pinned ``gigachat`` 0.2.3 only. A synthetic stand-in
     without them keeps its construction timeout. A library client without them is
     logged as a gap: caller deadlines then narrow none of its socket timeouts.
+    The trace comes last: a request refused before its bytes leaves the facts of the one before it.
     """
     bound = 0
     for name in ("_client", "_auth_client"):
@@ -102,7 +124,7 @@ def _bind_library_requests(client: Any) -> Any:
     if bound < 2 and type(client).__module__.split(".")[0] == "gigachat":
         log.warning("GigaChat library client %s exposes %d of 2 HTTP clients: caller deadlines do not narrow "
                     "the socket timeouts of the rest, which keep their construction values", type(client).__name__, bound)
-    return client
+    return observe_model_posts(client)
 
 
 def gigachat_client_options(target: Dict[str, Any]) -> Dict[str, Any]:

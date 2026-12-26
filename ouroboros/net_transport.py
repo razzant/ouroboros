@@ -424,11 +424,11 @@ def _trace_request(request: Any) -> None:
 
 
 def observe_sends(client: Any) -> Any:
-    """``client`` (an openai SDK client), its requests traced while an attempt's facts are bound. The hook sits on its
-    http client, so it reaches the SDK's own default one, proxy mounts and ``with_options`` copies too."""
+    """``client`` (an openai or anthropic SDK client), its requests traced while an attempt's facts are bound. The hook
+    sits on its http client, so it reaches the SDK's own default one, proxy mounts and ``with_options`` copies too."""
     hooks = getattr(getattr(client, "_client", None), "event_hooks", None)
-    if isinstance(hooks, dict):
-        hooks["request"].append(_trace_request)
+    if isinstance(hooks, dict) and isinstance(before := hooks.get("request"), list):
+        before.append(_trace_request)
     return client
 
 
@@ -477,16 +477,16 @@ def network_error_code(error: Any) -> str:
     return ""
 
 
-def note_network_error(facts: Dict[str, Any], error: Any) -> None:
+def note_network_error(facts: Optional[Dict[str, Any]], error: Any) -> None:
     """Keep the first code of an attempt's request: its failed write's, else that of the error that ended it."""
     with contextlib.suppress(Exception):
-        if code := network_error_code(error):
+        if facts is not None and (code := network_error_code(error)):
             facts.setdefault("network_error", code)
 
 
 def note_dropped_error(error: Any) -> None:
     """``note_network_error`` of the attempt whose send runs here, for a sender whose own error drops this cause."""
-    note_network_error(_SEND_FACTS.get({}), error)
+    note_network_error(_SEND_FACTS.get(), error)
 
 
 def _record_stream(stream: Any) -> Any:

@@ -637,7 +637,9 @@ def probe_provider_readiness(
             remote_client = client._new_gigachat_client(target, timeout=timeout, max_retries=0)
 
             def send_gigachat(payload):
-                return remote_client.chat(payload)
+                from ouroboros.llm_gigachat import observe_model_posts
+
+                return observe_model_posts(remote_client).chat(payload)
 
             dispatch = send_gigachat
 

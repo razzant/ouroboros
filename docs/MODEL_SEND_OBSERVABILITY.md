@@ -58,16 +58,19 @@ returns the same manifest reference, so both directions below apply to it unchan
 
 - **Forward (`sent ⟹ logged`)**: every physical attempt persists a sealed
   durable record of its exact send copy BEFORE dispatch.
-- **Reverse (`logged ⟹ sent`)**: every sealed `model_send` record joins
-  exactly one accounting attempt (dispatched, refused, or released). The
-  reverse direction is asserted only for `model_send` records, not
-  for any other log plane (events, chat, progress are narrations,
-  not send truth).
+- **Reverse (`logged ⟹ accounted`)**: every sealed `model_send` record joins
+  exactly one accounting attempt (dispatched, refused, or released). It is
+  asserted only for `model_send` records, not for any other log plane (events,
+  chat, progress are narrations, not send truth).
+- **`logged` means sealed before dispatch**. A deadline can release an attempt before its
+  first send or after a GigaChat 401, before a repeat. `request_written`
+  ([Send facts](USAGE_STORE.md#3-writes)) confirms only that the local network stack
+  took the whole request, not that the provider received it.
 - **Everything else is out of the byte domain by typed exclusion, never by
   silence** (§4).
 
-"Model-visible" means *what the provider-hosted model receives*, i.e. the
-send payload (`system`/`messages`/`tools`/params). It does not mean UI
+"Model-visible" means *what the host hands over for the provider's model*, i.e.
+the send payload (`system`/`messages`/`tools`/params). It does not mean UI
 rendering, and it does not mean the response side: what the model "sees" of
 its own previous answers is whatever the host replays into the NEXT send, so
 response-assembly truth is covered transitively by the next round's
@@ -88,8 +91,8 @@ An identity gate that compares only two **in-memory** serializations cannot
 establish whether the durable record matches either copy.
 `model_send_seal.verify_sealed_candidate` checks that separate question by
 **reconstructing from the durable record** and byte-comparing that
-reconstruction against the wire-bound serialization, emitting a **typed durable
-fact** on any inequality (§3.2 — a fact, not a refusal).
+reconstruction against an original candidate when one is supplied, emitting a
+**typed durable fact** on any inequality (§3.2 — a fact, not a refusal).
 
 ### Claudexor
 
@@ -291,10 +294,11 @@ unless a unique acknowledged choice after the saved prefix proves it was ordinar
 Reconstruction can never reproduce secret bytes. Contract: equality is split
 into the two existing labelled domains — byte equality on the redacted
 projection, digest equality on the pre-redaction canonical bytes — and the
-seal records which redaction rules fired where. A mismatch that disappears
-when the redaction map is applied is `redaction_divergence` (a redaction-rule
-change mid-flight, e.g. a hot-reloaded pattern), distinct from
-`content_divergence`.
+seal records where redaction fired. A supplied original whose digest agrees but
+whose fresh projection differs from an intact stored one is a
+`reconstruction_divergence` of class `redaction` (the rules changed since),
+distinct from `content_divergence`. The owner-started audit has no original to
+supply, so it never reports that class.
 
 ### 5.2 Streaming (response side)
 
@@ -316,9 +320,8 @@ stripped replayed reasoning, rerouted endpoint). Contract: the invariant is
 **per physical attempt** — each rung's product is a NEW candidate with its own
 seal and its own attempt id; identity across rungs is a logical-call concern
 the invariant deliberately does not claim. Corollary: every ladder transform
-must run ABOVE the seam; a transport that mutates the payload after the seal
-is a `content_divergence` by construction, which is exactly the bug class the
-byte compare exists to catch.
+must run ABOVE the seam; no comparison here sees what a transport changes
+after the seal (§5.5).
 
 ### 5.4 Serialization nondeterminism
 
@@ -330,10 +333,12 @@ per-record (`basis` names the rules), never heuristic.
 
 ### 5.5 In-place payload mutation below the host (SDK)
 
-An SDK that mutates the dict it was handed (adding `stream: true`, coercing
-types) after the seal was computed. This is the historical reason the
-pre-dispatch identity re-check exists; explicit audit (§3.2) checks its retained record
-from "our two copies agree" to "the durable record agrees with the wire".
+An SDK can change the dict it was handed (adding `stream: true`, coercing
+types) after the seal. That is below the seam (`transport_envelope`, §4) and
+nothing here observes it. The pre-dispatch re-check refuses a candidate changed
+between its measurement and the seal. The audit's `content_divergence` (class
+`sdk_mutation`) compares the seal's digest with the attempt's, both taken before
+the send: it finds records that disagree, never a changed wire.
 
 ## 6. Non-goals
 

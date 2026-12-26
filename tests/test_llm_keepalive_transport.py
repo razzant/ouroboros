@@ -1216,14 +1216,17 @@ def test_a_model_request_answered_inside_a_tunnel_says_written_and_started(monke
     assert facts == {"request_written": True, "response_started": True}
 
 
-def test_an_unbound_request_carries_no_trace_and_a_broken_event_ends_nothing():
-    facts = {}
+def test_an_unbound_request_carries_no_trace_and_a_broken_event_ends_nothing(monkeypatch):
+    facts, walked = {}, []
     assert net_transport.send_trace() == {}
     with net_transport.send_facts_scope(facts):
         trace = net_transport.send_trace()["trace"]
     for name in ("http11.send_request_headers.started", "http11.send_request_body.failed", "nonsense", ""):
         trace(name, {})  # an httpcore that names its events otherwise
     assert facts == {} and net_transport.send_trace() == {}
+    monkeypatch.setattr(net_transport, "network_error_code", lambda error: walked.append(error) or "")
+    net_transport.note_dropped_error(OSError("outside an attempt"))
+    assert walked == []  # nobody would keep the code
 
 
 def _caused(error, cause):

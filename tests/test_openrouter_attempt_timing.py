@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import json
 import socket
 import struct
@@ -174,13 +175,21 @@ def _refusing_port():
 
 @contextlib.contextmanager
 def _server(*answers):
-    """A loopback server: each connection in turn goes to the next of ``answers`` and is closed after it."""
+    """A loopback server: each connection in turn goes to the next of ``answers`` and is closed after it. Leaving the
+    block ends the wait for a client that never came, and its thread, before the listener closes."""
+    stop = threading.Event()
+
+    def accepted(listener):
+        while not stop.is_set():
+            with contextlib.suppress(TimeoutError):
+                return listener.accept()[0]
+
     with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(0.05)
+
         def serve():
             for answer in answers:
-                try:
-                    peer, _ = listener.accept()
-                except OSError:
+                if (peer := accepted(listener)) is None:
                     return
                 with peer, contextlib.suppress(OSError):
                     peer.settimeout(20)
@@ -188,8 +197,12 @@ def _server(*answers):
 
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
-        yield listener.getsockname()[1]
-    thread.join(20)
+        try:
+            yield listener.getsockname()[1]
+        finally:
+            stop.set()
+            thread.join(30)  # longer than any wait of an answer
+    assert not thread.is_alive()
 
 
 def _sdk_send(port, *, text=PRIVATE, stream=False, answered=None):
@@ -402,3 +415,248 @@ def test_a_direct_anthropic_send_sees_its_answer_at_the_headers(isolated, monkey
     # ``requests`` reports no written body, and without a line there is no time in one.
     assert _facts(rows(isolated)[-1]) == ({"network_error": "ECONNREFUSED"} if ending == "redirect" else {
         "response_started": True, "network_error": "ECONNRESET"})
+
+
+def test_a_server_nobody_asked_ends_with_its_block():
+    before = set(threading.enumerate())
+    with _server(_read_request):
+        pass
+    assert set(threading.enumerate()) <= before
+
+
+def _dropped(peer) -> None:
+    _read_request(peer)
+    _reset(peer)
+
+
+def _gigachat(monkeypatch, port, oauth=None, **auth):
+    """The production client of the pinned library: its model client on loopback, its OAuth answered by ``oauth``."""
+    import gigachat.client as library
+    import httpx
+
+    from ouroboros.llm import LLMClient
+
+    monkeypatch.setenv("NO_PROXY", "*")  # the library's own clients would ask this machine's proxy for loopback too
+    options = library._get_auth_kwargs
+    monkeypatch.setattr(library, "_get_auth_kwargs", lambda settings: {
+        **options(settings), "transport": httpx.MockTransport(oauth or (lambda _request: pytest.fail("no OAuth here")))})
+    client = LLMClient()
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda *_a, **_kw: {
+        "provider": "gigachat", "resolved_model": "GigaChat-2", "usage_model": "gigachat::GigaChat-2",
+        "base_url": f"http://127.0.0.1:{port}/api/v1", **auth})
+    return client
+
+
+def _ask_gigachat(client, sender) -> None:
+    """One attempt that fails, from the ordinary lane or Settings' Test."""
+    if sender == "test":
+        assert client.probe_provider_readiness("gigachat::GigaChat-2", settings={}, timeout=60)["ok"] is False
+    else:
+        with pytest.raises(Exception):
+            client.chat([{"role": "user", "content": PRIVATE}], "gigachat::GigaChat-2", max_tokens=64, timeout=60)
+
+
+def _unauthorized(peer) -> None:
+    _read_request(peer)
+    peer.sendall(_reply({"status": 401, "message": "expired"}).replace(b"200 OK", b"401 Unauthorized", 1))
+
+
+@pytest.mark.parametrize("sender", ["chat", "test"])
+def test_a_gigachat_send_describes_its_last_model_request_and_no_token_request(isolated, monkeypatch, sender):
+    """A 401's repeat starts the facts over. A token request between them is no model request: it is not traced, and one
+    that fails leaves what is known of the refused chat beside its own code."""
+    import httpx
+
+    asked = []
+
+    def oauth(request):
+        asked.append("trace" in request.extensions)
+        if len(asked) == 2:
+            raise httpx.ConnectError(PRIVATE) from ConnectionRefusedError(errno.ECONNREFUSED, PRIVATE)
+        return httpx.Response(200, json={"access_token": "fresh", "expires_at": 4_102_444_800_000})
+
+    account = {"api_key": "Y3JlZGVudGlhbHM=", "access_token": "stale"}
+    with _server(_unauthorized, _dropped) as port:
+        _ask_gigachat(_gigachat(monkeypatch, port, oauth, **account), sender)
+    assert _facts(rows(isolated)[-1]) == {
+        "request_written": True, "response_started": False, "network_error": "ECONNRESET"}
+    with _server(_unauthorized) as port:
+        _ask_gigachat(_gigachat(monkeypatch, port, oauth, **account), sender)
+    assert _facts(rows(isolated)[-1]) == {
+        "request_written": True, "response_started": True, "network_error": "ECONNREFUSED"}
+    assert asked == [False, False]
+
+
+@pytest.mark.parametrize("sender", ["chat", "test"])
+def test_a_gigachat_password_request_is_not_the_model_request(isolated, monkeypatch, sender):
+    """It goes through the client the chat uses: only the chat after it is described."""
+    def token(peer):
+        _read_request(peer)
+        peer.sendall(_reply({"tok": "fresh", "exp": 4_102_444_800_000}))
+
+    account = {"user": "fixture", "password": "fixture"}
+    with _server(_dropped) as port:
+        _ask_gigachat(_gigachat(monkeypatch, port, **account), sender)
+    assert _facts(rows(isolated)[-1]) == {"network_error": "ECONNRESET"}
+    with _server(token, _dropped) as port:
+        _ask_gigachat(_gigachat(monkeypatch, port, **account), sender)
+    assert _facts(rows(isolated)[-1]) == {
+        "request_written": True, "response_started": False, "network_error": "ECONNRESET"}
+
+
+def test_a_strict_gigachat_send_keeps_the_facts_of_its_one_refused_request(isolated, monkeypatch):
+    from ouroboros.transport_custody import single_physical_send
+
+    with _server(_unauthorized) as port, single_physical_send(lambda _claim: None):
+        _ask_gigachat(_gigachat(monkeypatch, port, api_key="Y3JlZGVudGlhbHM=", access_token="stale"), "chat")
+    assert _facts(rows(isolated)[-1]) == {"request_written": True, "response_started": True}
+
+
+@pytest.mark.parametrize("ending, state, facts", [
+    ("answered", "settled", {"request_written": True, "response_started": True}),
+    ("unanswered", "unresolved", {"request_written": True, "response_started": False, "network_error": "ECONNRESET"}),
+    ("cut", "unresolved", {"request_written": True, "response_started": True, "network_error": "ECONNRESET"}),
+    ("refused", "released", {"network_error": "ECONNREFUSED"})])
+def test_a_responses_search_keeps_the_facts_of_its_own_send(isolated, monkeypatch, ending, state, facts):
+    """This leg settles its own attempt, its code included; what it tells the task meanwhile is outside its send."""
+    from ouroboros import net_transport
+    from ouroboros.tools import search
+
+    said, searching, bound = [], threading.Event(), []
+
+    def tell(text):
+        said.append(text)
+        bound.append(net_transport.send_trace())  # a call made from here would describe itself, not this send
+        if text.startswith("🔍 Searching"):
+            searching.set()
+
+    def answer(peer):
+        _read_request(peer)
+        if ending != "unanswered":
+            events = [{"type": "response.web_search_call.searching", "item_id": "ws", "output_index": 0}]
+            if ending == "answered":
+                events += [{"type": "response.output_text.delta", "delta": "found"}, {
+                    "type": "response.completed", "response": {
+                        "id": "r", "object": "response", "created_at": 1, "model": "m", "status": "completed",
+                        "output": [], "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}}}]
+            peer.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n" + "".join(
+                f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode())
+        if ending == "cut":
+            assert searching.wait(20)  # a reset can discard what its peer has not read yet
+        if ending != "answered":
+            _reset(peer)
+
+    ctx = SimpleNamespace(task_id="attr-task", task_metadata={"root_task_id": "attr-task"}, pending_events=[],
+                          emit_progress_fn=tell)
+    with _refusing_port() if ending == "refused" else _server(answer) as port:
+        result = json.loads(search._web_search_openai(ctx, PRIVATE, "m", _resolved_target={
+            "provider": "openai", "resolved_model": "m", "usage_model": "openai/m", "api_key": "fixture",
+            "base_url": f"http://127.0.0.1:{port}/v1"}))
+    assert (result.get("answer") == "found") is (ending == "answered")
+    [row] = rows(isolated)
+    assert (row["state"], _facts(row)) == (state, facts)
+    assert len(said) == (2 if ending in ("answered", "cut") else 1) and not any(bound)
+
+
+@pytest.mark.parametrize("ending, facts", [
+    ("answered", {"request_written": True, "response_started": True}),
+    ("dropped", {"request_written": True, "response_started": False, "network_error": "ECONNRESET"}),
+    ("no hooks", {}), ("no client", {})])
+def test_an_anthropic_search_is_observed_through_its_sdks_http_client(isolated, monkeypatch, ending, facts):
+    """The optional SDK is no dependency, so a stand-in posts through a real httpx client kept where the SDK keeps its
+    own. One that offers no such client, or no request hooks on it, still sends and records nothing of the exchange."""
+    import httpx
+
+    from ouroboros.tools import search
+
+    def answer(peer):
+        _read_request(peer)
+        peer.sendall(_reply({"type": "message", "model": "m", "content": [{"type": "text", "text": "found"}],
+                             "usage": {"input_tokens": 3, "output_tokens": 2}}))
+
+    class Anthropic:
+        def __init__(self, *, base_url, **_options):
+            http = httpx.Client(base_url=base_url, timeout=60, trust_env=False)
+            if ending != "no client":
+                self._client = SimpleNamespace(event_hooks={}) if ending == "no hooks" else http
+
+            def create(*, model, messages, **_options):
+                reply = http.post("/v1/messages", json={"model": model, "messages": messages}).json()
+                return SimpleNamespace(model_dump=lambda: reply, **reply)
+
+            self.messages = SimpleNamespace(create=create)
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=Anthropic))
+    monkeypatch.delenv("OUROBOROS_CONNECTIONS", raising=False)
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_MODEL", "")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+    ctx = SimpleNamespace(task_id="attr-task", task_metadata={"root_task_id": "attr-task"}, pending_events=[],
+                          emit_progress_fn=None)
+    with _server(_dropped if ending == "dropped" else answer) as port:
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
+        if ending == "dropped":
+            with pytest.raises(RuntimeError):
+                search._web_search_anthropic(ctx, PRIVATE)
+        else:
+            assert json.loads(search._web_search_anthropic(ctx, PRIVATE))["answer"] == "found"
+    [row] = rows(isolated)
+    assert _facts(row) == facts
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_only_the_request_that_creates_a_picture_or_a_clip_is_described(monkeypatch, kind):
+    from ouroboros import net_transport
+    from ouroboros.gateways import image_api, video_api
+
+    monkeypatch.setattr(video_api, "_official_url", lambda *_a: True)  # loopback stands for the provider's own API
+    for gateway in (image_api, video_api):  # use the direct transport even on a machine with a proxy
+        monkeypatch.setattr(gateway, "env_proxies_configured", lambda: False)
+    base, created, read = "http://127.0.0.1:{}/v1", {}, {}
+
+    def create(url):
+        if kind == "image":
+            return image_api.send_image_request(f"{url}/images", {"prompt": PRIVATE}, "fixture")
+        return video_api._request("POST", f"{url}/videos", {}, body={"prompt": PRIVATE})
+
+    def look(url):
+        return image_api.fetch_image_models(url) if kind == "image" else video_api._request("GET", f"{url}/videos/1", {})
+
+    def told(peer):
+        _received(peer)  # a GET: its head alone
+        peer.sendall(_reply({"data": []}))
+
+    with _server(lambda peer: (_read_request(peer), peer.sendall(_reply({"data": []}))), told) as port:
+        with net_transport.send_facts_scope(created):
+            create(base.format(port))
+        with net_transport.send_facts_scope(read):
+            look(base.format(port))
+    assert created == {"request_written": True, "response_started": True} and read == {}
+    with _server(_dropped) as port, net_transport.send_facts_scope(created), pytest.raises(Exception):
+        create(base.format(port))
+    assert {**created, "network_error": ""} == {"request_written": True, "response_started": False, "network_error": ""}
+
+
+def test_the_built_in_models_report_cannot_state_what_only_the_host_may(isolated, monkeypatch):
+    """In the usage a caller gets, at its top and in the report nested as evidence of a cost; the reply keeps its own."""
+    from ouroboros import local_model
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_stream import AssembledResponse
+
+    forged = {"queue_ms": 7, "request_written": False, "response_started": False, "network_error": PRIVATE}
+    evidence = {"usage": {"prompt_tokens": 10, "images": 2, **forged}, "note": "kept"}
+
+    class Reply(AssembledResponse):
+        def model_dump(self, **_options):  # its own nested objects, as a caller that edited them would show
+            return dict(self.body)
+
+    reply = Reply({**completion(), "usage": {**completion()["usage"], **forged, "cost_evidence": evidence}})
+    original = copy.deepcopy(reply.body)
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_kw: reply)))
+    client = LLMClient()
+    monkeypatch.setattr(client, "_get_local_client", lambda: sdk)
+    monkeypatch.setattr(local_model, "get_manager",
+                        lambda: SimpleNamespace(serving_context_evidence=lambda **_kw: {}))
+    _message, usage = client.chat([{"role": "user", "content": "hi"}], "local", use_local=True, max_tokens=64)
+    assert _facts(usage) == {} and usage["prompt_tokens"] == 10
+    assert usage["cost_evidence"] == {"usage": {"prompt_tokens": 10, "images": 2}, "note": "kept"}
+    assert reply.body == original

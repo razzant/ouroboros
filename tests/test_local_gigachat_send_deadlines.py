@@ -273,7 +273,7 @@ def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, m
 def test_the_pinned_library_exposes_both_http_clients_to_the_hook(env, monkeypatch):
     """The hook rides private attributes, consumer-proven on the pinned 0.2.3 only: a lock bump that moves them
     must fail here instead of silently leaving library socket timeouts un-narrowed."""
-    from ouroboros.llm_gigachat import _bound_library_request, _reject_single_send_401
+    from ouroboros.llm_gigachat import _bound_library_request, _reject_single_send_401, _trace_model_post
 
     gigachat_network(monkeypatch, env)
     library = gigachat_client(monkeypatch)._get_gigachat_client(
@@ -282,6 +282,9 @@ def test_the_pinned_library_exposes_both_http_clients_to_the_hook(env, monkeypat
                for http in (library._client, library._auth_client))
     assert _reject_single_send_401 in library._client.event_hooks.get("response", ())
     assert _reject_single_send_401 not in library._auth_client.event_hooks.get("response", ())
+    # The trace is last: a request the bound refuses must not start the facts of the one before it over.
+    assert library._client.event_hooks["request"][-2:] == [_bound_library_request, _trace_model_post]
+    assert _trace_model_post not in library._auth_client.event_hooks["request"]
 
 
 def test_a_library_client_without_its_http_clients_is_reported_and_a_stand_in_is_not(caplog):

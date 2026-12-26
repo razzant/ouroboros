@@ -18,7 +18,9 @@ from typing import Any, Callable, Iterator
 import httpx
 
 from ouroboros.deadline_utils import physical_dispatch_timeout
-from ouroboros.net_transport import env_proxies_configured, note_dropped_error, remote_httpx_transport, verify_kwargs
+from ouroboros.net_transport import (
+    env_proxies_configured, note_dropped_error, remote_httpx_transport, send_trace, verify_kwargs,
+)
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 from ouroboros.transport_custody import ProviderNotDispatched
 
@@ -265,7 +267,8 @@ def _request(
         with _client(timeout) as client:
             # A GET's window opens here, before connecting: unchanged from before this gateway created jobs.
             deadline = time.monotonic() + timeout.read if method == "GET" else None
-            with client.stream(method, url, headers=request_headers, content=content) as response:
+            with client.stream(method, url, headers=request_headers, content=content,
+                               extensions=send_trace() if method == "POST" else {}) as response:
                 if deadline is None:
                     # A POST's window opens only once its headers arrive: each read is bounded by the
                     # transport's own read timeout, but connecting, writing and waiting for headers cannot
