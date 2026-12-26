@@ -589,10 +589,12 @@ def _body(root):
 def _delivery(tmp_path, monkeypatch):
     """The supervisor's real send seam for the child's frames into ``tmp_path``'s store: its context and the frames
     it broadcast live and published outbound. The child and its root run, as when their frames are served."""
+    from ouroboros.store_import import ensure_current_store
     from supervisor import queue as task_queue
 
     (tmp_path / "logs").mkdir(exist_ok=True)
     (tmp_path / "logs" / "chat.jsonl").touch()
+    ensure_current_store(tmp_path)  # as a serving install has it: a helper's card line then makes no store in the pass
     live, outbound = [], []
     bridge = message_bus.LocalChatBridge()
     bridge._broadcast_fn = live.append
@@ -730,7 +732,7 @@ def test_a_terminal_replay_after_a_lost_bus_shows_exactly_the_seqs_no_frame_carr
     from tests.test_dialogue_packed_progress import _pack, _stored
     from tests.test_event_observation import _fresh_bus
 
-    ensure_current_store(tmp_path)  # a serving install has its store: the helper's card line then opens no import
+    ensure_current_store(tmp_path)  # before the probes below are counted: making a store looks through the dialogue once
     workers, _spawn, bus = _fresh_bus(tmp_path, monkeypatch)
     daemon = Daemon([[_harness(seq, "message", text=f"Step {seq}.") for seq in (first, first + 1)]
                      for first in range(1, 12, 2)])
