@@ -1452,16 +1452,16 @@ def refresh_in_place_native_capture(root, entry):
                 path = current_workspace_manifest(root, entry.task_id, owner)
                 previous = json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
-                if refusal:
-                    return refusal  # the cancelled owner has no current manifest to invalidate
                 previous = {}
+            ready = previous.get("status") in {ARTIFACT_STATUS_READY_NO_CHANGES, ARTIFACT_STATUS_READY_WITH_CHANGES}
+            if refusal and not ready:
+                return refusal  # a cancelled owner has no capture to invalidate, and no debt is written back for it
             source = {"run_id": entry.run_id, "invocation_id": entry.invocation_id,
                       "target_root": entry.target_root, "effect": "in_place", "terminal_source": entry.terminal_source}
             covered = previous.get("native_capture_sources", {}).get(entry.run_id, {})
             from ouroboros.delegate_directory import direct_writer_ended
             from ouroboros.workspace_copies import same_directory
-            if (previous.get("status") in {ARTIFACT_STATUS_READY_NO_CHANGES, ARTIFACT_STATUS_READY_WITH_CHANGES}
-                    and direct_writer_ended(entry) and (covered.get("terminal_source") or not entry.terminal_source)
+            if (ready and direct_writer_ended(entry) and (covered.get("terminal_source") or not entry.terminal_source)
                     and same_directory(entry.execution_root, entry.target_root)
                     and all(covered.get(key) == source[key] for key in ("run_id", "invocation_id", "target_root", "effect"))):
                 return refusal

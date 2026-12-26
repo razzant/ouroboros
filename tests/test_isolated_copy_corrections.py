@@ -1564,8 +1564,8 @@ def test_a_run_its_engine_proves_absent_does_not_hold_the_helper_capture(case, m
         run_id="gone", task_id="native", route_id="fake", invocation_id="gone-start", execution_root=str(folder),
         target_root=str(folder), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
     (folder / "run.txt").write_text("the run's edit\n")
-    write_task_result(data, "native", "completed")
     if helper_ended_first:
+        write_task_result(data, "native", "completed")
         headless.finalize_task_artifacts(data, task)
         assert load_task_result(data, "native")["native_capture_pending"] and live_direct_writers(data, "native", folder)
     locked, under, refresh, decision = [], [], headless.refresh_in_place_native_capture, custody.actor_decision_lock
@@ -1590,6 +1590,8 @@ def test_a_run_its_engine_proves_absent_does_not_hold_the_helper_capture(case, m
                              absence=run_absent_in(""))
     assert under == [False] and live_direct_writers(data, "native", folder) == []
     if not helper_ended_first:
+        assert not load_task_result(data, "native").get("native_capture_pending")  # a helper at work owes no capture yet
+        write_task_result(data, "native", "completed")
         headless.finalize_task_artifacts(data, task)
     row = load_task_result(data, "native")
     assert row["artifact_status"] == "ready_with_changes" and not row["native_capture_pending"], row
@@ -1597,6 +1599,35 @@ def test_a_run_its_engine_proves_absent_does_not_hold_the_helper_capture(case, m
     assert load_task_result(data, "native")["artifacts"] == row["artifacts"]
     assert "✅ Integrated" in _integrate_subagent_patch(parent_context(case), task_id="native")
     assert (case[1] / "run.txt").is_file()
+
+
+def test_a_stopped_helper_is_written_no_capture_debt_back(case):
+    """Its Stop met a live run in its copy: nothing could be captured, and the cancelled row dropped the debt, which would
+    only hold the copy. The run's end, here its proven absence, writes none back."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_custody as custody, headless
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.cancel_publication import _cancel_result_fields
+    from tests._shared import run_absent_in
+
+    folder, task = admit(case, "native", "parent")
+    data = case[2]
+    write_task_result(data, "native", "running", **{k: v for k, v in task.items() if k != "id"})
+    assert custody.record_started(data, custody.RunCustody(
+        run_id="gone", task_id="native", route_id="fake", invocation_id="gone-start", execution_root=str(folder),
+        target_root=str(folder), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
+    headless.finalize_task_artifacts(data, task)
+    owed = load_task_result(data, "native")
+    assert owed["native_capture_pending"]
+    write_task_result(data, "native", "cancelled", **_cancel_result_fields(
+        task, existing=owed, result="stopped", artifact_capture="attempted"))
+    stopped = load_task_result(data, "native")
+    assert not stopped["native_capture_pending"]
+    custody.close_absent_run(data, SimpleNamespace(store_identity="", remove_project=lambda _project: None),
+                             custody.replay(data)["gone"], "no such run", absence=run_absent_in(""))
+    after = load_task_result(data, "native")
+    assert not after["native_capture_pending"] and after["artifacts"] == stopped["artifacts"], after
 
 
 @pytest.mark.parametrize("writer", ["live", "unknown", "other_invocation"])
