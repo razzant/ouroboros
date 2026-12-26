@@ -214,7 +214,9 @@ def classify_claudexor_failure_fact(
         from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED, codex_content_policy_denial
         if codex_content_policy_denial(exc):
             return (CODEX_CONTENT_POLICY_DENIED, False, status_code, wcode or "provider_content_refused", None, "")
-        return ("content_filter", False, status_code, wcode or pcode, None, "")
+        if fact.get("scope") in (None, "request") and not getattr(exc, "retryable", False):
+            return ("content_filter", False, status_code, wcode or pcode, None, "")
+        return None
     if cause in ("overload", "server_error", "rate_limit"):
         return ("provider_transient", True, status_code, pcode, retry_after, "")
     if cause == "quota":
@@ -1195,7 +1197,7 @@ class RecoveryRoutes:
         self.denials = round_scan(usage, round_idx)[1]
 
     def _refresh(self) -> None:
-        from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+        from ouroboros.llm_claudexor import is_content_refusal_kind
         from ouroboros.loop_routes import model_identity
         from ouroboros.transport_custody import lost_answer_id, round_call_tail
 
@@ -1214,7 +1216,7 @@ class RecoveryRoutes:
                     self.loss = attempt
                     self.refusals.clear()
             binding = attempt_retry_binding(row)
-            if row.get("failure_code") == CODEX_CONTENT_POLICY_DENIED:
+            if is_content_refusal_kind(row.get("failure_code")):
                 self.denials[model_identity(*binding[:2])] = row
             if until := _retry_after_deadline(row):
                 deadlines = self.deadlines.setdefault(binding[:3], {})

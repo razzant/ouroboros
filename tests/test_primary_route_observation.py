@@ -352,3 +352,100 @@ def test_a_network_bindings_account_payment_and_receipt_follow_its_lane_not_its_
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, "{}")
     auto = observation._prepared_binding(owner, model, False, "main", None)
     assert auto == (model, False, "") and observation._route_words(auto) == f"{model} (account: Auto)"
+
+
+@pytest.mark.parametrize("failure_code", ["content_filter", "codex_content_policy_denied"])
+def test_content_refusal_departure_suppresses_primary_probes_across_hops_until_primary_accepts(
+        data_root, tmp_path, monkeypatch, failure_code):
+    """Departing the primary on a content refusal suppresses 120s primary probes, survives fallback B -> C hops,
+    omits primary='wait' in route facts, and resumes normal probing once an accepted primary response clears it."""
+    from ouroboros import llm_probe
+    from tests.test_completion_selection import finish
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one,fb/two")
+    clock, probes = [0], []
+    monkeypatch.setattr(observation, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 1))
+    monkeypatch.setattr(llm_probe, "upstream_transport_reachable",
+                        lambda *a, **k: probes.append((a, k)) or {"kind": "upstream_http"})
+
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    if failure_code == "content_filter":
+        refusal_step = (
+            {"role": "assistant", "content": "", "refusal": "Blocked by policy."},
+            {"prompt_tokens": 5, "response_finish_reason": "content_filter"},
+        )
+    else:
+        def refusal_step():
+            err = ClaudexorModelError(
+                {"code": "provider_failed", "message": "cyber_policy", "retryable": False,
+                 "context": {"vendorCode": "cyber_policy"}},
+                route={"source": "codex", "model": PRIMARY},
+            )
+            err.content_policy_denial = True
+            return err
+
+    def _non_refusal():
+        return RuntimeError("HTTP 400 bad request")
+
+    # Primary: round 1 content refusal; round 2 walk tries primary (refuses again -> fb/two); round 4 accepted return; round 5 non-refusal error.
+    # fb/one: round 1 answers; round 2 non-refusal error (triggers hop to fb/two); round 5 answers; round 6 finishes.
+    # fb/two: round 2 answers; round 3 requests explicit switch_model(primary="return").
+    llm = _RouteLLM(data_root, **{PRIMARY: [refusal_step, refusal_step, None, _non_refusal],
+                                  "fb/one": [None, _non_refusal, None, None], "fb/two": [None, None]})
+    chat, step, prompts_seen = llm.chat, [0], []
+
+    def scripted(**kwargs):
+        prompts_seen.append((kwargs["model"], str(kwargs["messages"])))
+        step[0] += 1
+        clock[0] = step[0] * 200
+        message, usage = chat(**kwargs)
+        if message.get("refusal") or usage.get("response_finish_reason") == "content_filter":
+            return message, usage
+        model = kwargs["model"]
+        if model == "fb/one" and step[0] == 2:  # round 1 adopted fb/one
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                    "function": {"name": "chat_history", "arguments": "{}"}}]}, usage
+        if model == "fb/two" and step[0] == 5:  # round 2 hopped fb/one -> (primary refused) -> fb/two
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function",
+                    "function": {"name": "chat_history", "arguments": "{}"}}]}, usage
+        if model == "fb/two" and step[0] == 6:  # round 3 explicit return
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "ret", "type": "function",
+                    "function": {"name": "switch_model", "arguments": '{"primary":"return"}'}}]}, usage
+        if model == PRIMARY and step[0] == 7:  # round 4 primary accepted
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c4", "type": "function",
+                    "function": {"name": "chat_history", "arguments": "{}"}}]}, usage
+        if model == "fb/one" and step[0] == 9:  # round 5 primary failed non-refusal -> fb/one
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c5", "type": "function",
+                    "function": {"name": "chat_history", "arguments": "{}"}}]}, usage
+        return finish("done"), usage
+
+    llm.chat = scripted
+    text, usage, trace, _registry = _run(tmp_path, llm)
+    assert text == "done"
+    assert [m for m, _ in llm.sent] == [PRIMARY, "fb/one", "fb/one", PRIMARY, "fb/two", "fb/two", PRIMARY, PRIMARY, "fb/one", "fb/one"]
+    # Probes were suppressed on rounds 2 & 3 (while departed on refusal, even across fb/one -> fb/two),
+    # and resumed ONLY on round 6 after primary accepted and later departed on non-refusal error.
+    assert len(probes) == 1
+    assert len(trace.get("primary_route_observations") or []) == 1
+    assert 'switch_model(primary="wait")' not in prompts_seen[2][1]  # round 2 route facts omitted wait
+    assert (usage.get("_primary_departure_cause") or {}).get("cause") == "bad_request"
+
+
+def test_departure_cause_hides_wait_on_later_trial_and_clears_when_primary_changes():
+    """Later B->C fallback trials omit switch_model(primary='wait') when primary departed on refusal,
+    and replacing the primary route in Settings stops suppressing probes for the new primary."""
+    usage = {"_primary_departure_cause": {"binding": [PRIMARY, False, ""], "cause": "content_filter"}}
+    owner = SimpleNamespace(primary_route={"model": PRIMARY, "use_local": False, "role": "main"}, task_metadata={})
+    assert observation.primary_departed_on_content_refusal(usage, owner) is True
+
+    [trial] = _trial(usage=usage)
+    schemas = [{"type": "function", "function": {"name": "switch_model", "parameters": {
+        "properties": {"primary": {"enum": ("return", "wait")}}}}}]
+    observation.project_fallback_trial([trial], schemas, trial, hide_wait=True)
+    assert 'switch_model(primary="return")' in trial["content"]
+    assert 'switch_model(primary="wait")' not in trial["content"]
+
+    # Primary replaced by Settings: stale departure cause no longer applies to the new primary.
+    owner.primary_route = {"model": "new/primary", "use_local": False, "role": "main"}
+    assert observation.primary_departed_on_content_refusal(usage, owner) is False

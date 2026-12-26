@@ -18,7 +18,7 @@ import pytest
 from ouroboros import claudexor_daemon, llm_probe, pricing
 from ouroboros import usage_accounting as ua
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from ouroboros.primary_route_observation import _SPARE_CLOSING, _payment_basis
+from ouroboros.primary_route_observation import _SPARE_CLOSING, _SPARE_CLOSING_NO_WAIT, _payment_basis
 from tests import test_unknown_fallback_first as fallback_fixtures
 from tests.test_completion_selection import finish
 from tests.test_llm_claudexor import setup as gateway_fixture
@@ -754,7 +754,7 @@ def test_a_spares_row_carries_its_rounds_content_refusal_once(data_root, tmp_pat
     assert _facts(llm.sent[1][1]) == []  # nothing enters a request that is still walking
     [switch, refused] = _facts(llm.sent[2][1])
     assert _facts(llm.sent[3][1]) == [switch, refused]  # one row per round: the next request adds none
-    assert f"answered this round after {PRIMARY} failed with content_filter" in switch and switch.endswith(_SPARE_CLOSING)
+    assert f"answered this round after {PRIMARY} failed with content_filter" in switch and switch.endswith(_SPARE_CLOSING_NO_WAIT)
     assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY_ASK)}\. {FALLBACK}, 1 ask: answered once\. "
                         rf"The provider said: \"{re.escape(REFUSED)}\" Its category: not given on this connection\. "
                         rf"{re.escape(FACTS_ONLY)}", refused), refused
@@ -811,7 +811,7 @@ def test_an_owner_row_written_over_the_spares_switch_row_keeps_the_refusal_facts
     assert _facts(llm.sent[2][1]) == _facts(llm.sent[3][1]) == [mine, _facts(llm.sent[2][1])[1]]
     refused = _facts(llm.sent[2][1])[1]
     assert re.match(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY_ASK)}\. {FALLBACK}, 1 ask: answered once\.", refused), refused
-    assert refused.endswith(_SPARE_CLOSING) and refused.count(REFUSED) == 1 and "_round_refusals" not in usage
+    assert refused.endswith(_SPARE_CLOSING_NO_WAIT) and refused.count(REFUSED) == 1 and "_round_refusals" not in usage
 
 
 def test_a_settings_row_pending_after_an_answered_refused_round_keeps_both(data_root, tmp_path, quiet_primary, monkeypatch):
