@@ -288,14 +288,17 @@ uv tool install --python 3.12 "git+https://github.com/razzant/ouroboros.git@ouro
 ouroboros server
 ```
 
-Then open <http://127.0.0.1:8765>. The server runs in that terminal; press Ctrl+C there
-to stop it. `--python 3.12` selects the Python version that Ouroboros's own builds ship,
+On the computer running the server, open the address shown in the terminal, usually
+<http://127.0.0.1:8765>. The server runs in that terminal; press Ctrl+C there to stop it.
+If your shell does not find `ouroboros`, run `uv tool update-shell` and open a new terminal.
+`--python 3.12` selects the Python version that Ouroboros's own builds ship,
 and uv downloads it if your computer has none. The tool environment is isolated and
 exposes the `ouroboros` and `ouroboros-web` commands. The package carries the server's
 Constitution, prompts, books and built-in skills; your memory, settings and files stay
 under `~/Ouroboros`.
 
-To update, first stop the server, then upgrade and start it again:
+An upgrade replaces the program's files, so first save any edits you made there in another
+folder. To update, first stop the server, then upgrade and start it again:
 
 ```bash
 uv tool upgrade ouroboros

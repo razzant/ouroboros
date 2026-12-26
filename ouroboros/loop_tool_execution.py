@@ -1458,9 +1458,9 @@ def process_tool_results(
         from ouroboros.review_history_view import fitting_review_updates as updates_for
         review_pending = dict(ctx._pending_review_context)
         staged, review_updates = updates_for(ctx, review_pending, staged, fit_candidate and (lambda rows, news, trace: deliver(
-            ctx, results, rows, tool_schemas, fit_candidate, trace, [*news, *dialogue_updates, *image_messages])))
+            ctx, results, rows, tool_schemas, fit_candidate, trace, [*image_messages, *news, *dialogue_updates])))
     views = deliver(ctx, results, staged, tool_schemas, fit_candidate, llm_trace,
-                    [*review_updates, *dialogue_updates, *image_messages])
+                    [*image_messages, *review_updates, *dialogue_updates])
     messages[:] = staged
 
     for exec_result, view, observation in zip(results, views, image_observations):
@@ -1552,6 +1552,12 @@ def process_tool_results(
             **({"image_attachment": observation} if observation else {}),
         })
 
+    # Auto-attach AFTER the round's complete tool-message block, never between two
+    # tool messages answering the same assistant turn: the user(image) injection
+    # then preserves tool-result contiguity BY CONSTRUCTION instead of relying on
+    # the transport's adjacency repair to fix an interleaving we created ourselves.
+    # Right behind it, the pictures leave with their exchange (``context_renewal._whole_exchanges``).
+    messages.extend(image_messages)
     # These resident facts and exact bodies were included before allocation. Append
     # only after the complete assistant/tool block, before an owner-wait can park.
     messages.extend(review_updates)
@@ -1565,10 +1571,10 @@ def process_tool_results(
         ctx._pending_review_context = pending
         if getattr(ctx, "_held_dependencies_pending", None):
             ctx._held_dependencies_pending = []  # the batch reached the transcript: undelivered holds re-read
-    # Auto-attach AFTER the round's complete tool-message block, never between two
-    # tool messages answering the same assistant turn: the user(image) injection
-    # then preserves tool-result contiguity BY CONSTRUCTION instead of relying on
-    # the transport's adjacency repair to fix an interleaving we created ourselves.
-    messages.extend(image_messages)
+    # What a tool attached itself while the batch ran (``view_image``, a screenshot) already stands behind the call. The
+    # history takes the order every send has, so the call and its answers are one unit that a fold or a size pass can take.
+    from ouroboros.llm_messages import _MessageShapingMixin
+    call = max((at for at, row in enumerate(messages) if row.get("tool_calls")), default=0)
+    messages[call:] = _MessageShapingMixin._order_complete_tool_episodes(messages[call:])
 
     return error_count
