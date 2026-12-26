@@ -45,6 +45,8 @@ function form(t, { saved = {}, answer = () => ({ ok: true }), elsewhere } = {}) 
         type: (id, value) => { for (let at = 1; at <= value.length; at += 1) edit(id, value.slice(0, at), 'insertText'); },
         paste: (id, value) => edit(id, value, 'insertFromPaste'),
         clear: (id) => edit(id, '', 'deleteContentBackward'),
+        /** The field's Clear button: the wizard empties the draft and draws the step again. */
+        pressClear: (id) => { const button = root.querySelector(`[data-clear="${id}"]`); edit(id, ''); button.click(); draw(); },
         leave: (id) => input(id).dispatch('change'),
         again: (id) => line(id).querySelector('[data-key-check-again]'),
         /** The line under a key: hidden, or [its words, its tone, whether Try again is offered]. */
@@ -188,10 +190,32 @@ test('the provider gets its own fields as the form shows them, and nothing of a 
     page.clear('gigachat-user');
     page.leave('gigachat-user');
     assert.deepEqual(page.sent, []);
-    // A new authorization key beside a saved password: the password stays where it is saved.
-    const beside = form(t, { saved: { GIGACHAT_USER: 'fixture-user', GIGACHAT_PASSWORD: MASK } });
-    beside.paste('gigachat-credentials', 'fixture-authorization');
-    assert.deepEqual(beside.sent, [{ provider_id: 'gigachat', overrides: { GIGACHAT_CREDENTIALS: 'fixture-authorization', GIGACHAT_USER: 'fixture-user' } }]);
+});
+
+test('GigaChat is asked about the way of signing in that is active, and the other one neither travels nor asks again', async (t) => {
+    // The authorization key wins wherever both are filled, so the user and password beside it change nothing.
+    const page = form(t, { saved: { GIGACHAT_PASSWORD: MASK } });
+    page.paste('gigachat-credentials', 'fixture-authorization');
+    await settle();
+    page.paste('gigachat-user', 'fixture-user');
+    page.paste('gigachat-password', 'fixture-password');
+    page.leave('gigachat-password');
+    assert.deepEqual(page.sent, [{ provider_id: 'gigachat', overrides: { GIGACHAT_CREDENTIALS: 'fixture-authorization' } }]);
+    assert.deepEqual([page.said('gigachat-credentials')[0], page.said('gigachat-password')], ['Works', 'hidden']);
+    // Under a user and password the empty key is said: one saved meanwhile in another window would answer for them.
+    const basic = form(t);
+    basic.paste('gigachat-user', 'fixture-user');
+    basic.paste('gigachat-password', 'fixture-password');
+    assert.deepEqual(basic.sent, [{ provider_id: 'gigachat', overrides: { GIGACHAT_CREDENTIALS: '', GIGACHAT_USER: 'fixture-user', GIGACHAT_PASSWORD: 'fixture-password' } }]);
+});
+
+test('a mask copied from Settings is no typed key: nothing is asked and nothing says it works', async (t) => {
+    const page = form(t, { saved: { OPENROUTER_API_KEY: MASK } });
+    for (const mask of ['sk-or-v1...', '***', MASK]) {
+        page.paste('openrouter-key', mask);
+        await settle();
+        assert.deepEqual([page.sent, page.said('openrouter-key'), page.press()], [[], 'hidden', false], mask);
+    }
 });
 
 test('a switched-off key is neither asked about nor able to hold Continue, and is once it is on', async (t) => {
@@ -204,6 +228,22 @@ test('a switched-off key is neither asked about nor able to hold Continue, and i
     assert.equal(page.press(), true);
     await settle();
     assert.deepEqual([page.sent.length, page.pressed], [1, ['OpenRouter rejected this key. Copy it again or clear it.']]);
+});
+
+test('Clear forgets the answer, one still out too: the same key typed again is asked about anew', async (t) => {
+    const held = [];
+    const page = form(t, { answer: () => new Promise((resolve) => held.push(resolve)) });
+    page.paste('openrouter-key', KEY);
+    held[0](no('Could not reach provider'));
+    await settle();
+    page.pressClear('openrouter-key');
+    page.paste('openrouter-key', KEY);
+    assert.deepEqual([page.sent.length, page.said('openrouter-key')[0]], [2, 'Checking…']);
+    page.pressClear('openrouter-key');
+    held[1](no('Invalid key'));
+    await settle();
+    page.type('openrouter-key', KEY);
+    assert.deepEqual([page.said('openrouter-key'), page.checks.refusal()], [['', undefined, false], '']);
 });
 
 test('an answer that never arrives, or stops halfway, lets the press go on when the request\'s lifetime ends', async (t) => {

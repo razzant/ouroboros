@@ -8,6 +8,7 @@ import { apiClient, withinRequestLifetime } from './api_client.js';
 import { providerTestStatusText } from './connection_server_check.js';
 import { fmt } from './i18n.js';
 import { apiConnections } from './route_editor_primitives.js';
+import { isKeyMask } from './settings_controls.js';
 import { PROVIDER_CARDS } from './settings_provider_cards.js';
 import { errorWords, setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -68,21 +69,22 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
     const rows = PROVIDER_CARDS.filter(({ kind }) => kind !== 'openai-compatible').map((card) => ({
         kind: card.kind, provider: card.title,
         regional: card.fields.some(({ rowField }) => rowField === 'region'), planned: card.fields.some(({ rowField }) => rowField === 'plan'),
-        fields: card.fields.flatMap(({ settingKey, secret = false }) => providerFields
-            .filter((field) => field.settingKey === settingKey).map((field) => ({ ...field, secret }))),
+        fields: card.fields.flatMap(({ settingKey, secret = false, credential = false }) => providerFields
+            .filter((field) => field.settingKey === settingKey).map((field) => ({ ...field, secret, credential }))),
     }));
     const answers = new Map();  // kind → the last question about its key and what came of it: { asked, state, tone, text, done }
     const shown = new WeakMap();  // a drawn line → the answer it shows
     let waiting = null;  // the press of Continue or Review & start that goes on once the answers are in
 
-    // What the provider would be asked now: its fields as the form holds them, less a secret as it was saved. Null
-    // without a key typed here that makes this provider ready and switched on.
+    // What the provider would be asked now: the first way of signing in the form fills (GigaChat has two), the emptied
+    // one before it, so that a key saved meanwhile does not answer for it, and the provider's options. Null without a key
+    // typed here (the mask of a saved one is not) that makes this provider ready and switched on.
     function question(row, settings = draft()) {
-        const kept = ({ secret, settingKey }) => secret && text(settings[settingKey]) === text(saved[settingKey]);
-        const key = row.fields.find(({ secret, settingKey }) => secret && text(settings[settingKey]));
-        if (!key || kept(key) || elsewhere.includes(row.kind)
+        const at = row.fields.findIndex(({ secret, settingKey }) => secret && text(settings[settingKey])), key = row.fields[at];
+        const typed = text(settings[key?.settingKey]);
+        if (!key || typed === text(saved[key.settingKey]) || isKeyMask(key.settingKey, typed) || elsewhere.includes(row.kind)
             || !apiConnections(settings).some(({ id, enabled, configured }) => id === row.kind && enabled && configured)) return null;
-        const overrides = Object.fromEntries(row.fields.filter((field) => !kept(field))
+        const overrides = Object.fromEntries(row.fields.filter(({ secret, credential }, index) => index <= at || !(secret || credential))
             .map(({ settingKey }) => [settingKey, text(settings[settingKey])]));
         return { key, overrides, asked: JSON.stringify(overrides) };
     }
@@ -101,7 +103,7 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
         mine.done = test({ provider_id: row.kind, overrides: now.overrides }).then((answer) => verdict(answer, row),
             (error) => ({ ...errorWords(error, { authored: 'server' }), state: 'unknown', tone: 'warn',
                 ...(error?.name === 'StateReadEnded' && { text: "Couldn't reach Ouroboros." }) })).then((said) => {
-            if (answers.get(row.kind) !== mine) return;  // about a key replaced since
+            if (answers.get(row.kind) !== mine) return;  // about a key replaced or cleared since
             answers.set(row.kind, { ...mine, ...said });
             changed();
         });
@@ -116,7 +118,8 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
     root.addEventListener('change', (event) => finished(typedInto(event)));
     root.addEventListener('click', ({ target }) => {
         const line = target?.closest?.('[data-key-check-again]')?.closest('[data-key-check]');
-        const strip = target?.closest?.('[data-flat-key-choice]');
+        const strip = target?.closest?.('[data-flat-key-choice]'), cleared = target?.closest?.('[data-clear]')?.dataset.clear;
+        if (cleared) answers.delete(rowOf(({ id }) => id === cleared)?.kind);  // the same key typed again is asked about anew
         if (line) void ask(rowOf(({ id }) => id === line.dataset.keyCheck), { again: true });
         else if (strip) finished(rowOf(({ settingKey }) => settingKey === strip.dataset.flatKeyChoice));
     });

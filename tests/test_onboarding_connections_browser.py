@@ -501,9 +501,16 @@ def test_setup_asks_the_provider_about_a_typed_key_and_stops_only_at_a_refused_o
         page.wait_for_selector('[data-model-role="main"]')
         assert asked[5:] == [_SLOW, "fixture-paid"], "an answered key is not asked about again"
 
+        # Clear forgets the answer with the key: the same one typed again is asked about anew.
+        page.click("#back-btn")
+        page.click('[data-clear="cloudru-key"]')
+        expect(line).to_be_hidden()
+        page.evaluate(_PASTE, ["cloudru-key", "fixture-paid"])
+        expect(said).to_have_text("Works")
+        assert asked[7:] == ["fixture-paid"]
+
         # Without a way to the provider nobody has judged the key: the line says so and Continue goes on.
         leave()
-        page.click("#back-btn")
         page.evaluate(_PASTE, ["cloudru-key", "fixture-offline"])
         expect(said).to_have_text("Could not reach Cloud.ru Foundation Models")
         expect(badge).to_have_text("Optional")

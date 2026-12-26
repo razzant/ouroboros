@@ -94,6 +94,13 @@ test('Main among the choices names its source, its model and a pinned account; i
         { api: true, subscription: false }, { answered: { zaiKey: 'This key has no credits', openaiKey: 'Could not reach OpenAI' } }).step.html();
     assert.deepEqual(rows(unproven, 'choices').slice(1, 4), [['Anthropic', 'configured'], ['Z.ai (GLM)', 'This key has no credits · coding plan'],
         ['OpenAI', 'Could not reach OpenAI · Responses']]);
+    // GigaChat has one row, for the way of signing in that is active; a user without a password is none.
+    const gigachat = { mainModel: 'gigachat::GigaChat-3-Ultra', gigachatUser: 'user' };
+    for (const [typed, said] of [[{}, null], [{ gigachatPassword: 'x' }, 'No access'], [{ gigachatPassword: 'x', gigachatCredentials: 'y' }, 'This key has no credits']]) {
+        const html = summaryOf({ ...gigachat, ...typed }, { api: true, subscription: false },
+            { answered: { gigachatPassword: 'No access', gigachatCredentials: 'This key has no credits' } }).step.html();
+        assert.deepEqual(rows(html, 'choices').filter(([label]) => label === 'GigaChat'), said ? [['GigaChat', said]] : []);
+    }
     // A blank budget is said as unknown, never $0.00.
     assert.deepEqual(rows(summaryOf({ totalBudget: '' }, { api: true }).step.html(), 'limits')[0], ['Total API budget', '—']);
 });

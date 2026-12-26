@@ -821,7 +821,7 @@ test('a refusal goes with the answer that replaces it: after Try again nothing o
         next.fire('click');
         await settle();
         assert.deepEqual([line.textContent, next.disabled], ['OpenRouter rejected this key. Copy it again or clear it.', true]);
-        const again = { closest: () => ({ closest: () => ({ dataset: { keyCheck: 'openrouter-key' } }) }) };  // Try again in that key's line
+        const again = { closest: (at) => (at.includes('key-check-again') ? { closest: () => ({ dataset: { keyCheck: 'openrouter-key' } }) } : null) };  // Try again in that key's line
         root.fire('click', { target: again });
         await settle();
         assert.deepEqual([asked.length, line.textContent, next.disabled], [2, '', false]);

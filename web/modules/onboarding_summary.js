@@ -134,7 +134,9 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const legacyAddress = trim(read.draft.OPENAI_BASE_URL);
         const special = { openaiKey: legacyAddress ? fmt('configured for the legacy address {address}', { address: legacyAddress }) : '' };
         const plan = { zaiKey: trim(state.zaiPlan) === 'coding' ? 'coding plan' : '' };
-        const keys = KEY_ROWS.filter(([key]) => trim(state[key]))
+        // GigaChat signs in with its authorization key, or without one with the user and password.
+        const gigachat = trim(state.gigachatCredentials) ? 'gigachatCredentials' : trim(state.gigachatUser) && 'gigachatPassword';
+        const keys = [...KEY_ROWS, [gigachat, 'GigaChat']].filter(([key]) => trim(state[key]))
             .map(([key, label]) => [label, saidMetaParts([special[key] || keySaid(key) || 'configured', plan[key], ...keyWords(key)])]);
         const roles = resolveModelRoleAssignments(read.draft, slots, localSlot, read.tiers).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
