@@ -105,7 +105,7 @@ def test_an_act_gives_its_place_to_an_address_that_does_not_call_it_no_character
     here, there = _view(root, MAIN_TASK)[0], _view(root, {"id": "ra1", "chat_id": chats["alpha"]})[0]
     for snapshot, idents, said, yielding in (
             (here, [_addr(row) for row in rows.values()], "[Owner; {}] ({} — read by address)", list(rows)),
-            (there, list(forms.owner_items(there.conversations)), "[{}] ({})", [
+            (there, ["bare:" + ident for ident in forms.owner_items(there.conversations)], "[{}] ({})", [
                 name for name in rows if name not in ("comment", "typed", "closed with words")])):
         offered = [ident for step, ident, *_ in mf.floor_elements(snapshot) if step == "F7"]
         assert offered == [ident for name, ident in zip(rows, idents) if name in yielding]
