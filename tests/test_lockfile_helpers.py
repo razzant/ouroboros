@@ -1063,7 +1063,10 @@ def test_windows_release_gives_up_a_refusal_that_never_clears(tmp_path, monkeypa
     stamp = lock_path.read_bytes()
     with monkeypatch.context() as name_only:
         _tier(name_only, False)
-        assert acquire_exclusive_file_lock(lock_path, **options) is None
+        name_only.setattr(platform_layer, "pid_is_alive", lambda pid: pid == os.getpid())
+        outcome = {}
+        assert acquire_exclusive_file_lock(lock_path, outcome=outcome, **options) is None
+        assert outcome["reason"] == "contention"
     with monkeypatch.context() as refused:
         refused.setattr(platform_layer, "file_lock_exclusive_nb", _refusing(errno.EIO))
         outcome = {}
@@ -1100,7 +1103,10 @@ def test_windows_incomplete_acquisition_never_authorizes_a_probe_of_a_live_owner
     assert b"ouroboros_lockfileex=... " in before[0]
     assert b"ouroboros_lockfileex=wo. " in path.read_bytes()
     monkeypatch.setattr(platform_layer, "file_lock_exclusive_nb", lambda _: pytest.fail("unearned probe"))
-    assert acquire_exclusive_file_lock(path, **options) is None
+    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: pid == os.getpid())
+    outcome = {}
+    assert acquire_exclusive_file_lock(path, outcome=outcome, **options) is None
+    assert outcome["reason"] == "contention"
 
 
 @pytest.mark.skipif(platform_layer.IS_WINDOWS, reason="POSIX release order under test: with IS_WINDOWS patched False the enforced-tier probe imports fcntl, which Windows lacks")
