@@ -16,6 +16,7 @@ import yaml
 from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR, PARALLEL_PASS_FLAGS, SERIAL_PASS_FLAGS
 from tests._shared import suite_python
 from tests.ci_evidence import file_shards, reconcile_shards
+from tests.ci_verdicts import PLANNED_SHARDS_ENV
 from ouroboros.test_parallelism import NESTED_WORKERS_ENV
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -382,8 +383,9 @@ def _artifacts(proof, os_name, count):
             (directory / label).mkdir(parents=True, exist_ok=True)
             (directory / label / "results.json").write_text(json.dumps({
                 f"default_{label}": lane, "session_exit_code": 0, "github": identity,
-                "reports": [{"nodeid": node, "phase": "call", "outcome": "passed"} for node in lane.get("assigned", [])]}),
-                encoding="utf-8")
+                "environment": {"platform": "Darwin" if os_name == "macOS" else os_name},
+                "reports": [{"nodeid": node, "phase": "call", "outcome": "passed", "duration_seconds": 1.0}
+                            for node in lane.get("assigned", [])]}), encoding="utf-8")
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "skipped", ""])
@@ -394,8 +396,13 @@ def test_full_test_result_requires_the_matrix_and_every_os_reconciliation(tmp_pa
     assert job["if"] == "${{ !cancelled() && needs.full-test-runs.result != 'skipped' }}"
     assert "continue-on-error" not in job
     gate, *steps = job["steps"]
-    assert gate["env"] == {"MATRIX_RESULT": "${{ needs.full-test-runs.result }}",
-                           "PERSIST_RESULT": "${{ needs.journal-persist.result }}"}
+    # The macOS legs of a release have the same steps in a job of their own, which reads their results and their list.
+    for wave, part in (("", ""), ("macos-", "mac_")):
+        assert jobs[f"{wave}full-test"]["env"] == {
+            "MATRIX_RESULT": f"${{{{ needs.{wave}full-test-runs.result }}}}",
+            "PERSIST_RESULT": f"${{{{ needs.{wave}journal-persist.result }}}}",
+            "SYSTEMS": f"${{{{ needs.shard-plan.outputs.{part}systems }}}}"}
+    assert "env" not in gate
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("workflow shell unavailable on this host")
@@ -411,40 +418,116 @@ def test_full_test_result_requires_the_matrix_and_every_os_reconciliation(tmp_pa
     assert "full-test" in jobs["release"]["needs"], "nothing is published without the reconciled matrix"
     if outcome != "success":
         return  # The loop below is the same for every outcome of the matrix.
-    # Every OS the plan named, with its own shard count, is reconciled in both passes: run the step itself.
-    assert "for spec in $SYSTEMS; do" in reconcile["run"]
-    assert reconcile["env"]["SYSTEMS"] == "${{ needs.shard-plan.outputs.systems }}"
-    systems = " ".join(f"{os_name}:{count}" for _, os_name, count in SHARDED)
+    # Every OS the plan named, with its own shard count, is reconciled in both passes: run the step itself. After a
+    # release the plan names macOS alone, beside the proofs `full-test` has already judged.
+    assert "for spec in $SYSTEMS; do" in reconcile["run"] and "SYSTEMS" not in reconcile["env"]
+    every = [f"{os_name}:{count}" for _, os_name, count in SHARDED]
     script = reconcile["run"].replace("python3 -I -S", f'"{sys.executable}" -I -S')
-    for missing in (None, ("macOS", 3)):
-        proof = tmp_path / f"proof-{missing is None}"
+    for case, (planned, missing) in enumerate(((every, None), (every, ("macOS", 3)), (["macOS:4"], None))):
+        proof = tmp_path / f"proof-{case}"
         for _, os_name, count in SHARDED:
             _artifacts(proof, os_name, count)
         if missing:
             shutil.rmtree(proof / "shards" / f"default-ci-shard-{missing[0]}-{missing[1]}-{SHA}-{RUN}-1")
-        summary = tmp_path / f"summary-{missing is None}.md"
+        summary = tmp_path / f"summary-{case}.md"
         result = subprocess.run([bash, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=120,
                                 env={**os.environ, "PROOF": str(proof), "SHA": SHA, "RUN_ID": RUN,
-                                     "SYSTEMS": systems, "GITHUB_STEP_SUMMARY": str(summary)})
+                                     "SYSTEMS": " ".join(planned), "GITHUB_STEP_SUMMARY": str(summary)})
         text = summary.read_text(encoding="utf-8")
         if missing is None:
             assert result.returncode == 0, result.stdout + result.stderr
-            assert text.count("reconciliation — complete") == 2 * len(SHARDED)
+            assert text.count("reconciliation — complete") == 2 * len(planned)
         else:
             assert result.returncode == 1 and text.count("**GAP** shard 3/4: no proof") == 2, text
+
+
+def _hold_no_test(results):
+    """A shard that no test of a pass falls to proves that: an empty assignment, no report, exit 0."""
+    data = json.loads(results.read_text(encoding="utf-8"))
+    data["default_serial"]["assigned"] = data["reports"] = []
+    results.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _lose_a_report(results):
+    """A pass that was killed: the last of its tests has no report."""
+    data = json.loads(results.read_text(encoding="utf-8"))
+    last = data["reports"][-1]["nodeid"]
+    data["reports"] = [row for row in data["reports"] if row["nodeid"] != last]
+    results.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize(("os_name", "shard", "change", "whole"), [
+    pytest.param("macOS", 3, None, True, id="every-proof"),
+    pytest.param("macOS", 3, lambda proof: _hold_no_test(proof / "serial/results.json"), True,
+                 id="a-pass-without-tests"),
+    pytest.param("Linux", 1, shutil.rmtree, False, id="no-first-linux-shard"),
+    pytest.param("Windows", 8, shutil.rmtree, False, id="no-last-windows-shard"),
+    pytest.param("macOS", 3, shutil.rmtree, False, id="no-macos-shard"),
+    # What a download that broke off can leave.
+    pytest.param("macOS", 3, lambda proof: [shutil.rmtree(proof / label) for label in EXPRESSIONS], False,
+                 id="an-empty-folder"),
+    pytest.param("macOS", 3, lambda proof: shutil.rmtree(proof / "serial"), False, id="one-pass-of-two"),
+    pytest.param("macOS", 3, lambda proof: (proof / "serial/results.json").write_bytes(b'{"reports": ['), False,
+                 id="half-a-file"),
+    # What a killed pass can leave.
+    pytest.param("macOS", 3, lambda proof: _lose_a_report(proof / "parallel/results.json"), False,
+                 id="a-test-without-a-report"),
+])
+def test_a_run_without_every_planned_shard_leaves_the_complete_file_times_in_use(
+        tmp_path, os_name, shard, change, whole):
+    """`ci-durations` replaces the table that the next run packs its shards by. A release whose Mac never came, a tag
+    that published nothing or a download that broke off has no whole file times: its table then carries the UI nodes
+    alone, and `shard-plan` goes on with the last complete file weights."""
+    job = _jobs()["ci-durations"]
+    assert {"shard-plan", "full-test", "macos-full-test", "ui-smoke"} <= set(job["needs"])
+    assert "!cancelled()" in job["if"]
+    downloads = {step["with"]["path"]: step for step in job["steps"] if "pattern" in step.get("with", {})}
+    assert {path: step["with"]["pattern"].split("-*")[0] for path, step in downloads.items()} == {
+        "${{ runner.temp }}/durations/default": "default-ci-shard",
+        "${{ runner.temp }}/durations/ui": "ui-ci-full-shard"}
+    (record,) = [step for step in job["steps"] if step.get("id") == "record"]
+    assert record["env"] == {
+        PLANNED_SHARDS_ENV: "${{ needs.shard-plan.outputs.systems }} ${{ needs.shard-plan.outputs.mac_systems }}"}
+
+    for _, name, count in SHARDED:
+        _artifacts(tmp_path / "proof", name, count)
+    default, page = tmp_path / "durations/default", "tests/test_ui.py::page[chromium]"
+    default.parent.mkdir()
+    (tmp_path / "proof/shards").rename(default)
+    ui = tmp_path / "durations/ui" / f"ui-ci-full-shard-1-{SHA}-{RUN}-1"
+    ui.mkdir(parents=True)
+    (ui / "results.json").write_text(json.dumps({
+        "ui_browser": {"full": [page], "shard": [1, 8], "assigned": [page]}, "session_exit_code": 0,
+        "environment": {"platform": "Linux"}, "github": {"sha": SHA, "run_id": RUN, "run_attempt": "1"},
+        "reports": [{"nodeid": page, "phase": phase, "outcome": "passed", "duration_seconds": 1.0}
+                    for phase in ("setup", "call", "teardown")]}), encoding="utf-8")
+    if change:
+        change(default / f"default-ci-shard-{os_name}-{shard}-{SHA}-{RUN}-1")
+    command = record["run"]
+    for name, value in (("runner.temp", tmp_path.as_posix()), ("github.run_id", RUN), ("github.sha", SHA)):
+        command = command.replace(f"${{{{ {name} }}}}", value)
+    result = subprocess.run([sys.executable, *shlex.split(command)[1:]], cwd=ROOT, capture_output=True, text=True,
+                            env={**os.environ, PLANNED_SHARDS_ENV: "Linux:4 Windows:8 macOS:4"}, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    table = json.loads((tmp_path / "ci-durations/ci-durations.json").read_text(encoding="utf-8"))
+    assert {name: len(files) for name, files in table["platforms"].items()} == (
+        {"linux": 5, "darwin": 5, "windows": 9} if whole else {})
+    assert table["ui_nodes"] == {page: 3000}
+    count = {name: count for _, name, count in SHARDED}[os_name]
+    assert (f"::notice::no whole proof of {os_name} shard {shard}/{count}:" in result.stdout) is not whole
 
 
 def test_each_journal_mode_is_proven_by_its_own_lane():
     """Fresh installs run the shipped interpreter's WAL, installs updated in place keep an older SQLite's
     PERSIST: the matrix probes WAL, while quick-test and journal-persist (on the systems the run's plan
-    names: all three on a release, Ubuntu under `scope=tests`) probe PERSIST."""
+    names: all three for a release, whose macOS leg follows it, and Ubuntu under `scope=tests`) probe PERSIST."""
     jobs = _jobs()
     persist = jobs["journal-persist"]
     limits = {step.get("id"): step.get("timeout-minutes") for step in persist["steps"]}
     assert (limits["tests_parallel"], limits["tests_serial"], persist["timeout-minutes"]) == (90, 30, 135)
     assert persist["needs"] == "shard-plan"
     assert persist["strategy"]["matrix"]["os"] == "${{ fromJSON(needs.shard-plan.outputs.persist) }}"
-    for name in ("journal-persist", "quick-test"):
+    for name in ("journal-persist", "macos-journal-persist", "quick-test"):
         setup = next(step for step in jobs[name]["steps"] if step.get("uses") == "./.github/actions/setup-python-env")
         assert "interpreter" not in (setup.get("with") or {}), name  # setup-python's SQLite
 
@@ -453,4 +536,6 @@ def test_each_journal_mode_is_proven_by_its_own_lane():
 
     assert probe("journal-persist").endswith(" PERSIST") and probe("quick-test").endswith(" PERSIST")
     assert probe("full-test-runs").endswith(" WAL")
-    assert persist["if"] == jobs["full-test-runs"]["if"], "full-test needs it wherever the matrix runs"
+    for wave in ("", "macos-"):
+        assert jobs[f"{wave}journal-persist"]["if"] == jobs[f"{wave}full-test-runs"]["if"], (
+            "full-test needs it wherever the matrix runs")
