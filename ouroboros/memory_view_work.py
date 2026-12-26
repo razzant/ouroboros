@@ -290,9 +290,8 @@ def task_gist_line(task, room_id):
 
 
 def task_gists_before_work_lines(room, gone, listed=None):
-    """F1 counts host facts; a work's telling stays here until its work line takes it. ``listed``: the room's works."""
-    if gone.get("F7a"):
-        return []
+    """F1 counts host facts; a work's telling stays here until its work line takes it, but beside a range that holds rows
+    (its callers' to say). ``listed``: the room's works."""
     folded, facts = set(gone.get("F2", ())), set(gone.get("F1", ()))  # a level's ids are tuples: never searched work by work
     waiting = {key for key, _rows in (works(room) if listed is None else listed) if folded.isdisjoint(
         bare + "work:" + key + suffix for bare in ("", "bare:") for suffix in (":progress", ":final"))}

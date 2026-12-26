@@ -49,7 +49,9 @@ def view_counts(snapshot, level):
     summary = lambda line: '— summary: «' in line or '; «' in line
     early = [item for item in room.get('lane2', ()) if item['first'] in gone.get('F1', ())]
     folded = {key for key, _rows, _taken, form in taken_works(works(room), gone) if form != 'address'}
-    lines = [task_gist_line(t, room['room_id']) for t in task_gists_before_work_lines(room, gone)] + [
+    forms = memory_form_facts.form_counts(snapshot, level)
+    lines = [task_gist_line(t, room['room_id']) for t in task_gists_before_work_lines(room, gone)
+             if not forms['emergency'].get('room ranges')] + [
              task_line(item, folded=item.get('task') in folded)
              for item in room.get('lane2', ()) if item not in early] + [
         line for group in snapshot.conversations if group['key'] not in lined
@@ -68,7 +70,6 @@ def view_counts(snapshot, level):
                     'silent room': sum(not in_line for in_line, _found in silent)})
     unconsidered = Counter('as a line' if hidden(g, w) else 'as text' for g, w in words if w['rank'] == 2)
     unconsidered['as a line'] += sum(int(found.group(1)) for _in_line, found in silent if found)
-    forms = memory_form_facts.form_counts(snapshot, level)
     told.update({'fold_read' if name == 'read and folded' else name: fact['lines']
                  for name, fact in forms['retold'].items() if name != 'task gists'})
     emergency = Counter({name: fact['lines'] for name, fact in forms['emergency'].items()})

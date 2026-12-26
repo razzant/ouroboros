@@ -1426,13 +1426,14 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     if room["notes"]:
         put(("notes",), lambda: ["", "### My notes not yet sealed"])
         _room_note_lines(room["notes"], gone, put=put)
+    aggregate = []  # the rows a range stands for: a range that holds none is none
     if room["lane1"]:
         work_rows, folds = work_folds(works, gone)
         addressed = mine | people | works_by_address(works, gone)
         aggregate = [item for item in room['lane1'] if item['address'] in addressed
                      and not item.get('immune')] if gone.get('F7a') else []
-        grouped = {item['address'] for item in aggregate}
-        omitted, folds = grouped | work_rows, {address: fold for address, fold in folds.items() if address not in grouped}
+        omitted = work_rows.union(item['address'] for item in aggregate)
+        folds = {at: fold for at, fold in folds.items() if not aggregate or fold[1] != "address"}
         description = "people and my replies" if folds else "verbatim: people and my replies"
         put(("open", description), lambda: ["", f"### Open conversation since {room['since']} ({description})"])
         if room.get("project_words") is not None:  # the root's frame over the open rows
@@ -1456,7 +1457,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     if room["lane2"]:
         early_at = [n for n, item in enumerate(room["lane2"]) if item["first"] in facts]
         early = [room["lane2"][n] for n in early_at]
-        gists = task_gists_before_work_lines(room, gone, works)  # a telling another room shows names that room's reader
+        gists = [] if aggregate else task_gists_before_work_lines(room, gone, works)  # one another room shows names its reader
         folded = {key for key, _rows, _taken, form in taken_works(works, gone) if form != "address"}  # told by their own line
         an = "a row:… address" if room.get("rows_upto") is None else "a row"  # as its lines name one
         put(("tasks",), lambda: ["", f"### Task facts of this conversation (host; one line per task; {an} reads with "

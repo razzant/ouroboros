@@ -497,6 +497,52 @@ def test_a_row_lighter_than_its_address_steps_down_only_into_the_range():
         assert tokens(snapshot, level) <= bound and not any(mv._row_pointer(row, "words") in room for row in lane[::2]), bound
     least = mv.render_room(snapshot, mf.fit_memory_view(snapshot, frame(0, 0)))
     assert "40 earlier rows, oldest first, by address" in least and not any(row["line"] in least for row in lane)
+    # A work that already holds a range, with only short rows beside it, narrows further into the same range.
+    kept = mf.level_with(snapshot, mv.FULL_VIEW, ["F7p:bare:" + row["address"] for row in lane[1::2]] + ["F7a:1"])
+    held = tokens(snapshot, kept)
+    narrowed = mf.fit_memory_view(snapshot, frame(held, held), kept=kept, saving=100)
+    assert tokens(snapshot, narrowed) <= held - 100 and lane[38]["line"] in mv.render_room(snapshot, narrowed)
+
+
+def test_a_range_that_holds_no_row_hides_no_result():
+    """Works whose replies stand whole have their gist beside them; a range of the room's rows takes that away. A walk that
+    gave every row back but kept the empty range lost the gist of the newest work and named no emergency."""
+    snapshot = ordinary_install(0)
+    lane, tasks = snapshot.room["lane1"], [dict(syn.task_line(n, "1", 600), task=f"w{n}") for n in range(20)]
+    for task, row in zip(tasks, lane):
+        task.update(gist=row["gist"], line_without_gist=task["line"], line=f"{task['line']} — summary: «{row['gist']['summary']}»")
+    snapshot = dataclasses.replace(snapshot, room={**snapshot.room, "lane2": tasks})
+    facts, last = [f"F1:{task['first']}" for task in tasks], ["F2:work:w0:final", "F7a:1"]
+    beside, empty = (mv.render_room(snapshot, mf.level_with(snapshot, mv.FULL_VIEW, forms)) for forms in (facts + last[:1], facts + last))
+    assert empty == beside and all(row["gist"]["summary"] in empty for row in lane)
+    held = mv.render_room(snapshot, mf.level_with(snapshot, mv.FULL_VIEW, [*facts, "F2:bare:work:w0:final", "F7a:1"]))
+    assert "1 earlier rows, oldest first" in held and "Work 0 is done" not in held
+
+
+def test_a_work_goes_by_its_address_only_where_that_shortens_the_view():
+    """The gist of a work that stands by its address returns to its task's line. Priced without it, the address looked like a
+    saving of the whole gist, and a work that had to narrow came out longer than before."""
+    lane = [dict(syn.spoken(n, "ouroboros", 2_400), task_id="w", work_id="w") for n in range(3)]
+    gist = {"summary": "The count is done. " + syn.prose(300), "ts": lane[-1]["ts"], "address": lane[-1]["address"], "room_id": "1"}
+    task = dict(syn.task_line(0, "1", 20), task="w", gist=gist)
+    task.update(line_without_gist=task["line"], line=f"{task['line']} — summary: «{gist['summary']}»")
+    snapshot = syn.snapshot(room_facts={**syn.room(lane1=[dict(row, gist=gist) for row in lane]), "lane2": [task]})
+    kept = mf.level_with(snapshot, mv.FULL_VIEW, ["F2:work:w:final"])
+    least = mf.fit_memory_view(snapshot, frame(0, 0), kept=kept, saving=10**6)
+    assert tokens(snapshot, least) <= tokens(snapshot, kept)
+
+
+def test_room_that_a_large_opening_left_goes_to_the_fresh_talk_and_not_to_old_pages():
+    """An account written before leads yields to its opening just below my tellings, and what it leaves is more than was
+    missing. That room went to old pages whole while the newest replies of finished works stood by their gists."""
+    snapshot = ordinary_install()
+    old = {key: value for key, value in account(0, 9_000).items() if key != "lead_rule"}
+    snapshot = dataclasses.replace(snapshot, story=(old, *snapshot.story))
+    level = mf.fit_memory_view(snapshot, frame(tokens(snapshot, mf.telling_level(snapshot)) - 1))
+    room, gone = mv.render_room(snapshot, level), dict(level.addressed)
+    replies = [row["line"] in room for row in snapshot.room["lane1"]]
+    assert sum(replies) >= 2 and replies == sorted(replies)
+    assert all(page["id"] in {*gone["F5l"], *gone.get("F5", ())} for page in snapshot.story)
 
 
 def test_a_few_words_elsewhere_stand_where_the_line_on_reading_their_addresses_costs_more():

@@ -465,9 +465,9 @@ def _count_forms(snapshot, level):
     add("emergency", "sole task gists", int(bool(sole)), sole)
     add("host", "task facts", int(bool(tasks) and not sole), len(tasks) - sole)
     lined = {key for key, _rows, _taken, form in taken_works(listed, gone) if form != "address"}
-    task_gists = ([t for t in room.get("lane2", ()) if t.get("gist") and t["first"] not in gone.get("F1", ())
-                   and t.get("task") not in lined] if aggregate
-                  else task_gists_before_work_lines(room, gone, listed))
+    on_task_lines = [t for t in room.get("lane2", ()) if t.get("gist") and t["first"] not in gone.get("F1", ())
+                     and t.get("task") not in lined] if aggregate or by_address else []
+    task_gists = on_task_lines + ([] if aggregate else task_gists_before_work_lines(room, gone, listed))
     add("retold", "task gists", len(task_gists), len(task_gists))
     counted = {id(row) for row in told_by_count(room, gone)}
     add("emergency", "sealed owner messages by count", int(bool(counted)), len(counted))

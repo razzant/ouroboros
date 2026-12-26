@@ -204,11 +204,12 @@ class WorkPrices:
     """Marginal savings from a work's own pieces, including the telling it replaces.
 
     A final line replaces the remaining replies plus the intermediate line, when
-    selected. The task's gist moves to the work line only once, on its first fold.
+    selected. The task's gist moves to the work line only once, on its first fold,
+    and back to a task line that still stands when the work goes by its address.
     """
     def __init__(self, room, elements, price):
         self.replies = {ident: (whole, short) for step, ident, whole, short in elements
-                        if step == "F2" and ident.startswith("work:")}
+                        if step == "F2" and ident.removeprefix("bare:").startswith("work:")}
         self.tellings = defaultdict(list)
         for task in room.get("lane2", ()):
             if task.get("gist"):
@@ -217,6 +218,9 @@ class WorkPrices:
 
     def saving(self, ident, selected):
         whole, short = self.replies[ident]
+        if ident.startswith("bare:"):
+            return whole - short - sum(inline for first, _gist, inline in self.tellings.get(ident[10:].rsplit(":", 1)[0], ())
+                                       if ("F1", first) not in selected)
         progress = ident.removesuffix(":final") + ":progress"
         if ident.endswith(":final") and ("F2", progress) in selected:
             previous_whole, previous_short = self.replies[progress]
@@ -489,17 +493,17 @@ def _equal_part(room, needs):
     return math.inf
 
 
-def by_turns(snapshot, table, taken, added, target, current, level, measure, price, late=(), work_room=None, missing=math.inf):
+def by_turns(snapshot, table, taken, added, target, current, level, measure, price, late=(), work_room=None, missing=None):
     """How a view that had to step down gives back what the room still holds. The replies my human's words need come first
     and may spend the room kept for the work (``work_room``: the window's own bound). The sides (``_sides``) share the rest
     by turns, each from its newest end and always the piece that leaves its side with the least, so each may have an equal
     part and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an
-    equal part comes after all of its side: a huge paste holds up nothing. Below my tellings what stood by one (whole
-    replies of a finished work, accounts, earlier results elsewhere) takes no more than was missing (``missing``) when what
-    is told nowhere began to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh
-    talk stands beside old words. The other forms come back last (``restore``), but below my tellings none of my story while
-    a side still waits: its crumbs would change the beginning of every request. No day, no count and no share anyone set: a
-    part follows from the room and from what there is. ``late``: my human's words here and on my records, which yield last of
+    equal part comes after all of its side: a huge paste holds up nothing. What stood by a telling of mine (whole replies of
+    a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is told nowhere began
+    to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh talk stands beside
+    old words. The other forms come back last (``restore``), but below my tellings none of my story while a side still
+    waits: its crumbs would change the beginning of every request (``missing`` is None where my tellings fit). No day, no
+    count and no share anyone set: a part follows from the room and from what there is. ``late``: my human's words here and on my records, which yield last of
     all, and only as many as it takes."""
     for step in ("F7", "F6a"):  # a few of a kind can weigh less than what their shorter form needs beside them
         group = [pair for pair, _saving in added if pair[0] == step]
@@ -518,6 +522,7 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
                       measure, price, needed)
     if current > target:
         return current
+    fits, missing = missing is None, math.inf if missing is None else missing
     queues = _sides(snapshot, table, taken, [e for e in added if e[0] in taken and e[0] not in needed], price)
     part, spent = _equal_part(target - current, [
         sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
@@ -552,7 +557,7 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
                 for pair in pairs:
                     taken.add(pair)
             current, waits = _return_counted_prefix(batch, taken, current, target, actual, level, measure), True
-        rest = [entry for entry in added if entry[0][0] not in ("F3", "F5l", "F5", "F5a")] if waits and missing < math.inf else added
+        rest = [entry for entry in added if entry[0][0] not in ("F3", "F5l", "F5", "F5a")] if waits and not fits else added
         return restore(snapshot, table, taken, rest, target, current, level, measure, price)
 
 

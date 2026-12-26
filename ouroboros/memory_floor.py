@@ -594,15 +594,16 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     counted_groups = {i for s, i in old if s == "F6a" and i != "unread"}
     # My tellings go at one stroke, my story's openings one by one after them, then all the rest. What has gone comes back by
     # turns, my human's words here and on my records (``late``) going last of all. ``missing``: what the last stroke began short of.
-    limit, entered, late, missing = target if floor is None else floor_bound, None, [], math.inf
+    limit, entered, late, missing = target if floor is None else floor_bound, None, [], None
     spared = {"F7a": [], "F8a": []}  # what its own shorter form would not shorten, a row or a note: only its list takes it in
+    ranged = any(step == "F7a" for step, _ident in old)  # a range kept from before takes a row in at once, at no cost
     for step, ident, whole, short in elements if target is not None and current > target else ():
         pair, stage = (step, ident), table.stages[step, ident]
         held = floor is not None and (step in keeps or stage not in floor)
         if stage not in TELLING_STAGES and entered != "rest" and (stage != entered or current <= limit):
             if clean or limit is None or (current := measure(level(taken))) <= limit:
                 break
-            entered, missing = ("rest", current - limit) if stage != "story_openings" else (stage, 0)
+            entered, missing = ("rest", current - limit) if stage != "story_openings" else (stage, math.inf)
         if pair in taken or pair in last or (clean and pair not in ordinary) or swallowed(snapshot, step, ident, taken):
             continue
         if entered and ident.startswith(("row:", "quote:")) and step == "F7":
@@ -635,9 +636,11 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                 continue
             if step == "F5" and ("F5l", ident) in taken:
                 whole = previous['F5l', ident]
-            delta = work_prices.saving(ident, taken) if step == "F2" and ident.startswith("work:") else whole - short
+            address = ident.startswith("bare:") and step != "F6w"  # of a row or a finished work of this room
+            delta = work_prices.saving(ident, taken) if step == "F2" and ident in work_prices.replies else whole - short
+            delta += short if address and ranged else 0
             if delta <= 0:
-                spared["F7a"] += [(pair, whole)] if ident.startswith("bare:") and step != "F6w" else []
+                spared["F7a"] += [(pair, whole)] if address else []
                 continue
             current -= delta
             taken.add(pair)
