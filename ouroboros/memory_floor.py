@@ -1,8 +1,8 @@
 """One start allowance and a distance-ordered walk over an immutable memory snapshot.
 
 A replacement is my telling of that source in the same block beside its address, a host fact, or a recorded window/mode
-emergency; ``memory_forms.STAGES`` is their order. A window that cannot hold even my shortest tellings takes every form,
-and what it does hold comes back by turns (``memory_forms.by_turns``). The clean-start guard excludes emergencies when
+emergency; ``memory_forms.STAGES`` is their order. What has to step down goes in strokes, my tellings first, and what the
+room still holds comes back by turns (``memory_forms.by_turns``). The clean-start guard excludes emergencies when
 ordinary forms fit the same complete frame with the work room. After the start, automatic fitting narrows selected forms
 only for a physical deficit. This room's uncovered owner words, and my replies they answer, may spend the work room.
 """

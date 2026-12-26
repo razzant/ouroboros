@@ -38,7 +38,7 @@ For a row of mine the head names the focus that sent it, marked `consciousness` 
 
 Their other open words in this room may use the space kept for the work. In a Project the same holds for their words that a record has already taken out of the open conversation, because my own work there still lists them whole and dated (`owner_words.py::project_words`). They yield last of all, only when the window itself cannot hold them. Their words in my other conversations may not use that space and yield before these.
 
-What that space has left then keeps my protected replies whole, and before them a message of mine that passes my human's words on (`memory_forms.work_room_replies`), even if every older form is already reduced. They still yield to the window itself, the number of a chosen Nano and a refused request. No row of this room gives way to an address or a range longer than itself (`memory_forms.idle_addresses`).
+What that space has left then keeps my protected replies whole, and before them a message of mine that passes my human's words on (`memory_forms.work_room_replies`), even if every older form is already reduced. They still yield to the window itself, the number of a chosen Nano and a refused request. No row of this room gives way to an address or a range longer than itself.
 
 **A Reply brings its source.** When my human replies to an earlier message, that message is delivered to the work beside their new words: at a start, in running work, in mail, in a relay, in words carried to another work and after a restore (`ouroboros/reply_source.py`). A late result of a program arrives as its address alone, unless my human selected an exact passage of it in the same room. Any other message of a program arrives as its author, its address and the selected passage or at most 160 characters, so I read the address before I act on it. A passage of any other message arrives together with the whole message it was taken from, and without a passage the message arrives whole, with what became of each of its files. If the source is missing, a notice says so. When I pass a message that my human wrote in an outside chat on to another work (`tell_task`), what it answers goes along too, as far as the chat told it then: the words under their author, or only the quoted passage (`owner_citation.py::_answers`). `chat_references.py::reply_target` also reads a progress line that my human could see, and one part of a letter between me and another Ouroboros (the letter, a question, the answer to it or the final reply), each whole and with its author. These two carry no `authored_source`, the mark of an ordinary message.
 
@@ -276,13 +276,13 @@ The receipt then says what later starts will hold: each telling in place of what
 | 3 | `work_final` * | All replies of a finished focus in this room, if none of them is protected | The gist, if this is shorter. |
 | 3 | `remote_last` | The gists there | At most the first sentence of the last one. Numbers and my human's words stay. |
 | 4 | `story_ordinary` * | The records of my story that have a lead | Their first sentences. |
-| after 4 | `story_openings` | What of my story is not at its shortest yet, the oldest first | An opening for a record without a lead, an account too, then bare addresses for pages, parts and tellings of one conversation. |
+| after 4 | `story_openings` | What of my story is not at its shortest yet, the oldest first | The opening of a record without a lead, an account too; then bare addresses for pages, parts and tellings of one conversation. |
 | then, all at once | `room_emergency` to `room_ranges`, and my human's words elsewhere | All that is left but my human's quotes on my records and their words in this room | Openings, addresses, numbers and ranges. |
 | last | `owner` | Those quotes, then those words | See "My human's words come last". |
 
 A protected reply is my last one or one my human answered. Only a window that is too small or the target of a chosen Nano goes past step 4.
 
-**A range** stands for rows of this room in one line: their number by kind, their time and a reader. It takes in the rows that stand by their address, the finished works that stand by theirs, and rows shorter than their address would be. A work that still stands by its gist stays beside it.
+**A range** stands for rows of this room in one line: their number by kind, their time and a reader. It takes in the rows and finished works that stand by their address, and rows shorter than theirs would be. A work that still stands by its gist stays beside it.
 
 **What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then five sides take turns, each from its newest end:
 
