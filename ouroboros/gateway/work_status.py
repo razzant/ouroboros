@@ -41,6 +41,7 @@ from ouroboros.model_sleep import SLEEP_CLAUSES, named_tasks, sleep_text, sleep_
 from ouroboros.pause_notices import AUTHORITY_WAIT_TEXTS
 from ouroboros.project_admission import ENDING_LABEL, HOLD_LABELS
 from ouroboros.project_placement import PROJECT_FOLDER_WAIT_LABEL
+from ouroboros.subagent_messages import last_words
 from ouroboros.work_stop import STOP_TEXT, activity_stop_view, control_identity, door_holders, last_resume, writer_wait
 
 ACTIVITY_ORDER = ("working", "queued", "waiting", "paused", "unknown")
@@ -401,6 +402,20 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
     return state
 
 
+def member_with_words(row: Mapping[str, Any], raw: Mapping[str, Any], names: Mapping[str, str],
+                      works: Mapping[str, str]) -> Dict[str, Any]:
+    """``classify_member``, and for a helper what it said last (``subagent_messages.last_words``) and when its running
+    attempt began: card facts its census row already holds. A root's own census row says both, and a member this read
+    cannot confirm says neither. A row that is not running carries the time it was queued there, which starts no attempt,
+    and what a retry still in the queue has stored was said by the attempt before it."""
+    state = classify_member(row, raw, names, works)
+    if not state["confirmed"] or not row.get("parent_task_id"):
+        return state
+    started = row.get("started_at") if raw.get("running") or raw.get("owner_pause_warm") else None
+    said = {} if row.get("phase") == "queued" and int(row.get("task_attempt") or 1) > 1 else last_words(row, started)
+    return {**state, **said, **({"started_at": started} if started else {})}
+
+
 _RUNNING_PHASES = {"working", "thinking", "preparing", "finalizing"}
 
 
@@ -593,7 +608,8 @@ def _member_state(member: Mapping[str, Any], runs: List[Mapping[str, Any]],
     return {**state, "because": member["reasons"], "tails": tails,
             "mark": mark_of(member["activity"], member["confirmed"], live=member["live"]),
             **({"close_expired": member["close_expired"]} if member.get("close_expired") else {}),
-            **{key: member[key] for key in ("queue_attempt", "task_attempt", "standard_retry") if key in member},
+            **{key: member[key] for key in ("queue_attempt", "task_attempt", "standard_retry", "last_line", "last_line_at",
+                                            "started_at") if key in member},
             **({"last_resume": member["last_resume"]} if member.get("last_resume") else {})}
 
 

@@ -83,6 +83,35 @@ def test_what_a_turn_still_runs_after_its_answer_names_the_same_owner_message(ga
     assert work["client_message_id"] == "cm-ask", "or the page shows its dots under the finished answer"
 
 
+def test_the_state_says_what_each_helper_said_last_and_reads_nothing_more_for_it(gateway, monkeypatch):  # noqa: F811
+    from ouroboros import store
+    from ouroboros.task_activity_facts import record_narration
+
+    row = {"id": "root", "type": "task", "root_task_id": "root", "chat_id": 42, "delegation_role": "root"}
+    gateway.running["root"] = {"attempt": 1, "started_at": 100.0, "task": row}
+    write_task_result(gateway.root, "root", "running", root_task_id="root", chat_id=42)
+    _helpers(gateway, "root", 2)
+
+    def reads():
+        opened, made = [], store.Txn.__init__
+        with monkeypatch.context() as patch:
+            patch.setattr(store.Txn, "__init__", lambda self, *a, **k: opened.append(1) or made(self, *a, **k))
+            data = gateway.client.get("/api/state").json()
+        [work] = [item for item in data["works"] if item["work_id"] == "root"]
+        return len(opened), work["members"]["states"]
+
+    reads()
+    silent, before = reads()
+    assert not any("last_line" in state for state in before.values())
+    for task_id, words in (("root", "Handed out two checks"), ("root-h0", "Reading the queue"), ("root-h1", "Ran 12 tests")):
+        record_narration(gateway.root, {"task_id": task_id, "narration": True, "text": words, "ts": "2026-12-26T10:00:00+00:00"})
+    spoken, states = reads()
+    assert {task_id: state.get("last_line") for task_id, state in states.items()} == {
+        "root": None, "root-h0": "Reading the queue", "root-h1": "Ran 12 tests"}, "a root's line is its own census row's"
+    assert {state["started_at"] for task_id, state in states.items() if task_id != "root"} == {100.0, 101.0}
+    assert spoken == silent, "the census row already held them"
+
+
 def test_an_empty_install_emits_every_work_field(gateway):  # noqa: F811
     data = gateway.client.get("/api/state").json()
     assert data["works"] == [] and data["rooms"] == {} and data["works_complete"] is True and data["works_gaps"] == []

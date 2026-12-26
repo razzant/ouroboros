@@ -77,7 +77,7 @@ If a helper could not start, the chip reads `{harness} · blocked`, and `reason_
 
 ### Works, rooms and the lines on a card
 
-In `works` the `activity` of a work is `working`, `queued`, `waiting`, `paused` or `unknown`, and `because` says why. `tails` names what still runs beside or after its current task, `turn` what waits for my human, `release` who can let the work go on, `members.states` the state of each task and `controls` the actions that the host accepts now. If `works_complete` is false, `works_gaps` names the causes it knows and can be empty. A client then keeps showing a work that the answer lacks, as unconfirmed and without controls (CLIENT_CONTRACT §5; `work_status.py`).
+In `works` the `activity` of a work is `working`, `queued`, `waiting`, `paused` or `unknown`, and `because` says why. `tails` names what still runs beside or after its current task, `turn` what waits for my human, `release` who can let the work go on, `members.states` the state of each task and, for a helper, its last words and the start of its attempt, and `controls` the actions that the host accepts now. If `works_complete` is false, `works_gaps` names the causes it knows and can be empty. A client then keeps showing a work that the answer lacks, as unconfirmed and without controls (CLIENT_CONTRACT §5; `work_status.py`).
 
 In `active_chat_activities` `chat_id` and `project_id` name the work's present room; `project_name`, `last_line`, `last_line_at`, `tool_calls`, `detached` and `place_origin` are only for display. `phase`, `model_waits`, `owner_wait`, `can_resume`, `cancelable` and `close_expired` say what the task is doing and which controls it accepts. An even older list, `active_direct_turns`, stays unchanged for older clients.
 

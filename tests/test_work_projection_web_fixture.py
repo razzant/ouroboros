@@ -213,6 +213,16 @@ CASES = {
         [_row("rv", "budget_paused", pause_cause="owner", can_resume=False, finishing_reviews=True)], {}, {},
         {"rv": [{"run_id": "run-review", "source": "review_substrate"}]},
     ),
+    # Each helper's row on the card says its newest words and when its attempt began. A retry still in the queue has
+    # neither: what is stored was said by the attempt before it. The root's own words stay in its census row.
+    "helpers_speak": (
+        [_row("hs", suggested_name="Sort the requests", last_line="Handed out two checks", last_line_at="2026-10-17T15:00:00Z"),
+         _row("hs-a", parent_task_id="hs", root_task_id="hs", started_at=1792249200.0,
+              last_line="Reading the **queue**", last_line_at="2026-10-17T15:01:00Z"),
+         _row("hs-b", "queued", parent_task_id="hs", root_task_id="hs", started_at=1792249230.0, task_attempt=2,
+              last_line="Half of the log is read", last_line_at="2026-10-17T14:50:00Z")],
+        {"hs": _RUNNING, "hs-a": _RUNNING}, {}, {},
+    ),
     # A run whose own task failed and that nobody can confirm: unconfirmed, listed with its Stop.
     "unconfirmed_run": (
         [], {}, {"x": {"task_id": "x", "status": "failed", "chat_id": 42}, "x-h": {"task_id": "x-h", "status": "failed"}},
