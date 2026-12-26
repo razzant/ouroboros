@@ -220,6 +220,9 @@ def test_an_in_place_start_works_in_the_write_root_and_records_the_choice(tmp_pa
     assert pathlib.Path(request["scope"]["root"]).resolve() == target
     assert "DELEGATED IN-PLACE BINDING" in request["instructions"]
     assert "never reset, clean, stash, check out or commit" in request["instructions"]
+    assert "your host task's own folder" in request["instructions"] and "private copy" not in request["instructions"].split(
+        "DELEGATED IN-PLACE BINDING", 1)[1].split("\n\n", 1)[0]
+    assert "environments and caches outside every Git working tree" in request["instructions"]
     assert "PROJECT ENVIRONMENT" not in request["instructions"]  # this folder is nobody's private copy
     assert payload["workspace"] == "in_place" and "baseline_id" not in payload
     assert pathlib.Path(payload["execution_root"]).resolve() == pathlib.Path(payload["authority_target_root"]).resolve() == target
@@ -246,8 +249,30 @@ def test_a_start_that_names_no_place_makes_no_second_copy_of_a_private_one(tmp_p
     assert (root == _target(ctx)) is (placed == "in_place")
     assert "PROJECT ENVIRONMENT" in request["instructions"]  # a private copy's facts, whichever of the two it works in
     if placed == "in_place":
-        assert "DIRECTLY in your write root" in payload["note"] and "your host task's own folder" in request["instructions"]
+        assert "DIRECTLY in your write root" in payload["note"]
         assert not any(word in payload["note"] + request["instructions"] for word in ("as you chose", "as it chose"))
+        _hears_a_private_copy(request["instructions"], root)
+
+
+def _hears_a_private_copy(text, root):
+    """One rule for environments, the binding's and the facts', and what of this folder reaches the parent."""
+    from ouroboros.delegate_start_instructions import LINKED_COPY_INSTRUCTION
+
+    assert "your host task's own private copy" in text and "the whole folder is captured as your host task's result" in text
+    assert LINKED_COPY_INSTRUCTION in text and f"under {root / '.review-evidence'}" in text
+    assert "in new files Git ignores here" in text and "inside this copy as new files Git ignores" in text
+    assert "environments and caches outside every Git working tree" not in text
+
+
+def test_a_row_that_cannot_be_read_costs_an_explicit_in_place_start_only_its_facts(tmp_path, monkeypatch):
+    def unreadable(*_args, **_kwargs):
+        raise OSError("store unavailable")
+
+    monkeypatch.setattr("ouroboros.headless.load_task_result", unreadable)
+    request, payload, _ctx, calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-place", prepare=_helper(),
+                                           start_kwargs={"workspace": "in_place"})
+    assert payload["status"] == "started" and payload["workspace"] == "in_place" and len(calls) == 1, payload
+    assert "PROJECT ENVIRONMENT" not in request["instructions"] and "your host task's own folder" in request["instructions"]
 
 
 def test_an_omitted_place_never_puts_a_second_writer_beside_a_live_one(tmp_path, monkeypatch):
@@ -769,6 +794,8 @@ def test_a_scheduled_helper_session_makes_one_copy_and_its_parent_gets_the_whole
     assert (root == own) is (placed == "in_place")
     (folder / "own.txt").write_text("the helper's edit\n", encoding="utf-8")
     (root / "run.txt").write_text("the run's edit\n", encoding="utf-8")
+    (root / ".review-evidence").mkdir(exist_ok=True)
+    (root / ".review-evidence" / "report.txt").write_text("what the run checked\n", encoding="utf-8")
     collect_terminal(case[2], "run-helper", detail=terminal("run-helper"))
     owed = [entry.run_id for entry in custody.undisposed_patches(case[2])]
     assert owed == ([] if placed == "in_place" else ["run-helper"])
@@ -778,7 +805,9 @@ def test_a_scheduled_helper_session_makes_one_copy_and_its_parent_gets_the_whole
     assert row["artifact_status"] == "ready_with_changes" and not row.get("native_capture_pending"), row
     out = _integrate_subagent_patch(copies.parent_context(case), task_id="helper")
     assert "✅ Integrated" in out and (case[1] / "own.txt").is_file(), out
-    assert (case[1] / "run.txt").is_file() is (placed == "in_place")
+    assert (case[1] / "run.txt").is_file() is (placed == "in_place") and not (case[1] / ".review-evidence").exists()
+    kept = [pathlib.Path(item["evidence_dir"]) for item in row["artifacts"] if item["kind"] == "named_evidence_manifest"]
+    assert [path.name for place in kept for path in place.rglob("report.txt")] == ["report.txt"] * (placed == "in_place")
 
 
 def test_a_native_child_cannot_be_put_in_place_and_nothing_is_created(tmp_path, monkeypatch):

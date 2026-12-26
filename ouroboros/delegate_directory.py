@@ -177,16 +177,20 @@ def placed_workspace(ctx, workspace, root, gateway, authority, target_root, stra
     return IN_PLACE if own else "copy"
 
 
-def in_own_copy(ctx, reference, target_root) -> bool:
-    """Whether this in-place start (``reference``) works in its task's own private copy, whose facts are then true of it."""
+def in_own_copy(ctx, target_root) -> bool:
+    """Whether TARGET_ROOT is the private copy of the starting task itself, so that a private copy's facts are true of a
+    run working there. Only host words hang on it: a row that cannot be read leaves them out and stops no start."""
     from ouroboros.headless import native_capture_owner
 
-    return is_in_place_run({"resource_ref": reference}) and bool(
-        native_capture_owner(custody.custody_root(ctx), str(ctx.task_id or ""), target_root))
+    try:
+        return bool(native_capture_owner(custody.custody_root(ctx), str(ctx.task_id or ""), target_root))
+    except Exception:
+        return False
 
 
-def in_place_start(adopted_copy, target_root, service=None):
-    """(snapshot, refusal, resource_ref, binding, prepared) for an in-place Git writer: no copy is made.
+def in_place_start(adopted_copy, target_root, service=None, own_copy=False):
+    """(snapshot, refusal, resource_ref, binding, prepared) for an in-place Git writer: no copy is made. ``own_copy``
+    (``in_own_copy``) chooses the binding's words.
     ``service`` makes its disposable scratch (``subagent_work_order.session_service_directories``),
     called only once the start is accepted, so a refusal leaves nothing behind; ``prepared`` is its
     one answer, which the start records and its caller's receipt reads."""
@@ -202,7 +206,7 @@ def in_place_start(adopted_copy, target_root, service=None):
         return None, _fail("delegate_start", "workspace_in_place_unavailable",
                            f"workspace='in_place' was refused: {detail}. Nothing was started.", definitely_unrun=True), {}, "", None
     prepared = service() if service else None
-    return None, "", in_place_ref(), in_place_binding_instruction(target_root, prepared), prepared
+    return None, "", in_place_ref(), in_place_binding_instruction(target_root, prepared, own_copy=own_copy), prepared
 
 
 def in_place_block(entry):
