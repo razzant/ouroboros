@@ -1,4 +1,5 @@
-"""Words over what I wrote myself: the chronicle's records and my knowledge notes.
+"""Words over what I wrote myself: the chronicle's records, my knowledge notes, my Projects' journals and workpads, and
+the notes of my scratchpad.
 
 Two faces print it: ``chat_history(words=…)`` adds it under the messages it found (``beside_messages``), and
 ``memory_read(words=…)`` pages the whole list (``listing``). Both read through ``dialogue_words``, the one predicate:
@@ -8,17 +9,22 @@ own; a note is read by section, from one heading to the next, because a long not
 - **What is searched.** Tellings, pages, parts, accounts, notes and imported retellings of every room, and the marks a
   mind or a helper placed (never the host's own), withdrawn, offered, released and archived ones too, each named as
   what it is. Knowledge notes of the global shelf and of every Project's, as they read now, not their versions.
+  Beside the chronicle: every row a mind wrote into a Project's journal (not the host's milestones), its workpad as it
+  reads now, and each note of my scratchpad, those folded since too.
 - **How it is told.** One line a room, by its newest match: how many records there hold the words, that match with its
   reader, and the call that lists them all. A note is a line of its own. Nothing is ranked. A room named in the call
-  gives its records, a line each, and those recorded elsewhere over its rows.
+  gives its records, a line each, and those recorded elsewhere over its rows. A Project's journal and workpad stand in
+  its room's line; without a room, and for the scratchpad, they have an address of their own (``is_file_room``).
 - **What a time bound means.** A record written inside it, or one that stands over rows of it. A note has only the text
   it holds now, so the end leaves none out and one last written before the beginning is out. Both are counted apart.
+  So does a workpad; a journal row and a scratchpad note are of the time they were written.
 - **What it costs.** One pass over the stored texts, a page of records at a time, each page its own short read, so no
   publisher waits behind it: a plain substring test first, then the predicate. No index of its own and no cache.
 
 It activates nothing and imports nothing. A chronicle that is absent, not activated or not current, and a shelf or a
 note that could not be read, are said as gaps, never as "no matches". Whose reader may be printed is the caller's
-question (``readable``): an actor without that very call gets neither text nor count.
+question (``readable``, and for a Project the scope of its own reader): an actor without that very call gets neither
+text nor count.
 """
 from __future__ import annotations
 
@@ -26,6 +32,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
@@ -40,6 +47,8 @@ _PAGE = 500  # records one short read takes: a publisher never waits behind the 
 _WAIT = 0.25  # seconds a read beside messages gives a publisher's commit; a longer one is a gap there
 _EXCERPT = 240  # as a message's excerpt (``dialogue_recall.EXCERPT_CHARS``)
 _ORDER = "newest first"
+_SCRATCHPAD = "scratchpad"  # the address of its notes, as ``project:<id>`` is of a Project's files without a room
+_HOST_ROWS = ("Task finished (", "work lives at ", "[swarm mirror gap] ")  # a journal's milestones the host wrote itself
 _STATUS = {"draft": "a helper's draft, not yet accepted", "candidate": "offered, not accepted", "rejected": "withdrawn"}
 _SQL = ("SELECT sequence, id, kind, room, target, json_extract(body,'$.ts'), json_extract(body,'$.text'), "
         "json_extract(body,'$.author.kind'), json_extract(body,'$.metadata.candidate'), json_extract(body,'$.accepted'), "
@@ -49,7 +58,8 @@ _SQL = ("SELECT sequence, id, kind, room, target, json_extract(body,'$.ts'), jso
 
 class Hit(NamedTuple):
     """One record whose text or one correction holds the words: ``said`` is that field, ``fix`` its correction's id;
-    ``state`` is what the record is now, where that is not simply acting."""
+    ``state`` is what the record is now, where that is not simply acting. What stands in a file beside the chronicle has
+    no sequence and brings its own ``reader``."""
     sequence: int
     ident: str
     kind: str
@@ -58,6 +68,7 @@ class Hit(NamedTuple):
     said: str
     state: str = ""
     fix: str = ""
+    reader: str = ""
 
 
 class NoteHit(NamedTuple):
@@ -273,8 +284,113 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
     return sorted(found, key=lambda note: note.written, reverse=True), outside
 
 
-def find(root: Path, query: dw.WordQuery, *, room: str = "", bound: Optional[Bound] = None, records: bool = True,
-         notes: bool = True, catch_up: bool = False) -> Found:
+# --- the pass over the files beside the chronicle -----------------------------------------------------
+
+def is_file_room(room: str) -> bool:
+    """Whether ``room`` is an address only this search has: my scratchpad's notes, or a Project's files without a room."""
+    return room == _SCRATCHPAD or room.startswith("project:")
+
+
+def _journal_hits(path: Path, pid: str, room: str, holds: Callable[[str], bool]) -> Tuple[List[Hit], int]:
+    from ouroboros.tools.project_journal_reader import journal_rows
+
+    rows, unreadable, snapshot = journal_rows(path, pid)
+    said = [(at, row, str(row.get("text") or "")) for at, row in enumerate(reversed(rows))]
+    return [Hit(0, str(row.get("kind") or "note"), "journal row", room, str(row.get("ts") or ""), text, reader=(
+        f"journal_read(project_id='{pid}', limit=1, offset={at}, snapshot='{snapshot}')"))
+        for at, row, text in said if holds(text) and not text.startswith(_HOST_ROWS)], unreadable
+
+
+def _workpad_hits(path: Path, pid: str, room: str, holds: Callable[[str], bool]) -> Tuple[List[Hit], int]:
+    from datetime import datetime, timezone
+
+    raw, stamp = path.read_bytes(), path.stat().st_mtime
+    held = [each for each in _sections(raw, path) if holds(each[2])] if holds(raw.decode("utf-8")) else []
+    return [Hit(0, pid, "workpad", room, datetime.fromtimestamp(stamp, timezone.utc).isoformat(), held[0][2], "as it reads now", reader=(
+        f"memory_read(source='workpad:{pid}', version='{hashlib.sha256(raw).hexdigest()}', start={held[0][0]})"))] if held else [], 0
+
+
+def _scratchpad_hits(path: Path, shown: str, holds: Callable[[str], bool]) -> Tuple[List[Hit], int]:
+    """The scratchpad's journal keeps every note as it was added; a fold retells notes that stand here themselves."""
+    hits, unread = [], 0
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):  # ``read_file`` counts lines so
+        if '"block_appended"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+            text = str(row["block"].get("content") or "") if row.get("type") == "block_appended" else ""
+        except (AttributeError, KeyError, TypeError, ValueError):
+            unread += 1
+            continue
+        if holds(text):
+            hits.append(Hit(0, f"on line {number}", "scratchpad note", _SCRATCHPAD, str(row.get("ts") or ""), text, reader=(
+                f"read_file(root='runtime_data', path={shown!r}, start_line={number}, max_lines=1)")))
+    return hits, unread
+
+
+def _open_to(ctx: Any, projects: List[str], journal: bool) -> List[str]:
+    """The Projects whose journal (or workpad) this actor's own reader opens. One rule holds for every Project but its own,
+    and an argument fixed for a Presence fits one Project at most: two of the others answer for them all."""
+    from ouroboros.tools.project_journal import _resolve_project_id
+
+    def opens(pid: str) -> bool:
+        tool, args = ("journal_read", {"project_id": pid, "limit": 1, "offset": 0, "snapshot": "j2"}) if journal else (
+            "memory_read", {"source": f"workpad:{pid}", "version": "0" * 64, "start": 0})
+        return not _resolve_project_id(ctx, pid, journal=journal)[1] and readable(ctx, tool, args)
+
+    own = _resolve_project_id(ctx, "", journal=journal)[0]
+    others = [pid for pid in projects if pid != own]
+    return [pid for pid in projects if pid == own and opens(pid)] + (
+        others if others and opens(others[0]) and opens(others[-1]) else [])
+
+
+def _file_hits(ctx: Any, root: Path, query: dw.WordQuery, room: str, bound: Optional[Bound], gaps: List[str]) -> Tuple[List[Hit], int]:
+    from ouroboros.memory_reader import _project_dirs
+    from ouroboros.projects_registry import list_reserved_projects
+    from ouroboros.tool_access_reads import canonical_runtime_path
+    from ouroboros.tool_access_roots import scoped_read_actor
+
+    maybe, found, closed, unread = _maybe(query), [], [], 0  # type: ignore[var-annotated]
+    holds = lambda text: _holds(query, maybe, text)  # noqa: E731
+    chats = {str(row.get("id")): str(row.get("chat_id") or "") for row in list_reserved_projects(root)}
+    at = {pid: chats.get(pid) or f"project:{pid}" for pid in _project_dirs(root)[0]}
+    projects = [pid for pid, where in at.items() if room in ("", where)]
+    passes = []
+    for leaf, read, name in (("journal.jsonl", _journal_hits, "journals"), ("workpad.md", _workpad_hits, "workpads")):
+        mine = _open_to(ctx, projects, read is _journal_hits)
+        passes += [(root / "projects" / pid / leaf, read, (pid, at[pid])) for pid in mine]
+        if any((root / "projects" / pid / leaf).exists() for pid in set(projects).difference(mine)):
+            closed.append(f"{'other ' if mine else ''}Projects' {name}")
+    pad = root / "memory" / "scratchpad_journal.jsonl"
+    if room in ("", _SCRATCHPAD) and pad.exists():
+        shown = canonical_runtime_path(ctx, root, "memory/scratchpad_journal.jsonl")
+        if scoped_read_actor(ctx) == "root" and readable(ctx, "read_file", {
+                "root": "runtime_data", "path": shown, "start_line": 1, "max_lines": 1}):
+            passes.append((pad, _scratchpad_hits, (shown,)))
+        else:
+            closed.append("my scratchpad")
+    for path, read, args in passes:
+        try:
+            hits, lines = read(path, *args, holds)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            hits, lines = [], 1
+        found += hits
+        unread += bool(lines)
+    if closed:
+        gaps.append(f"not open to this work: {', '.join(closed)}")
+    if unread:
+        gaps.append(f"{unread} of my journals and workpads {'was' if unread == 1 else 'were'} not read whole")
+    since = bound_of({"date_from": bound.first}) if bound is not None and bound.first else None
+    inside = [hit for hit in found if bound is None or (
+        since is None or since.has(hit.ts) if hit.kind == "workpad" else bound.has(hit.ts))]
+    return inside, len(found) - len(inside)
+
+
+def find(root: Path, query: dw.WordQuery, *, ctx: Any = None, room: str = "", bound: Optional[Bound] = None,
+         records: bool = True, notes: bool = True, catch_up: bool = False) -> Found:
+    """``ctx`` is whose Projects' files and scratchpad are read; without one, and without the list that names them, none."""
     gaps: List[str] = []
     hits, outside, held, passed = [], 0, [], 0
     if records:
@@ -284,6 +400,12 @@ def find(root: Path, query: dw.WordQuery, *, room: str = "", bound: Optional[Bou
             gaps.append(str(exc))
         except (OSError, sqlite3.Error, ValueError) as exc:
             gaps.append(f"my records were not read ({type(exc).__name__})")
+    if records and ctx is not None:
+        try:
+            kept, missed = _file_hits(ctx, root, query, room, bound, gaps)
+            hits, outside = sorted([*hits, *kept], key=lambda hit: hit.ts, reverse=True), outside + missed
+        except (OSError, RuntimeError, ValueError) as exc:
+            gaps.append(f"my journals, workpads and scratchpad were not read ({type(exc).__name__})")
     if notes and not room:
         held, passed = _note_hits(root, query, bound, gaps)
     if room:
@@ -297,11 +419,17 @@ def _n(count: int, noun: str, plural: str = "s") -> str:
     return f"{count} {noun}{'' if count == 1 else plural}"
 
 
+def _held(hits: List[Hit]) -> str:
+    """How many of each sort: records, and what stands in files beside them."""
+    sorts = Counter("record" if not hit.reader else hit.kind for hit in hits)
+    return ", ".join(_n(sorts[sort], sort) for sort in ("record", "journal row", "workpad", "scratchpad note") if sorts[sort]) or "0 records"
+
+
 def _record_line(query: dw.WordQuery, hit: Hit) -> str:
-    """One record: its kind, id, date and what it is now, the words around the match, and its reader."""
+    """One record or one text of a file: its kind, id, date and what it is now, the words around the match, and its reader."""
     now = [hit.state, f"in a correction of it, {hit.fix}" if hit.fix else ""]
     return (f"{hit.kind} {hit.ident}, {hit.ts[:10] or 'undated'}" + "".join(f", {each}" for each in now if each)
-            + f": «{dw.excerpt(query, hit.said, _EXCERPT)}»; memory_read(node_id='{hit.ident}')")
+            + f": «{dw.excerpt(query, hit.said, _EXCERPT)}»; " + (hit.reader or f"memory_read(node_id='{hit.ident}')"))
 
 
 def _note_line(query: dw.WordQuery, note: NoteHit) -> str:
@@ -325,9 +453,10 @@ def _place_lines(root: Path, query: dw.WordQuery, found: Found, dated: bool = Fa
 
     def line(room: str, hits: List[Hit]) -> str:
         name = labels.label({"chat_id": chats[room]}) if room in chats else (
+            "my scratchpad" if room == _SCRATCHPAD else "a Project without a room" if is_file_room(room) else
             "imported retellings of no room" if room == "legacy" else "no chat of this address")
         every = f"; {'at any date' if dated else 'all'}: memory_read(words={list(query.items)!r}, room_id='{room}')" if len(hits) > 1 else ""
-        return f"- {name}, room:{room}, {_n(len(hits), 'record')}: {_record_line(query, hits[0])}{every}"
+        return f"- {name}, room:{room}, {_held(hits)}: {_record_line(query, hits[0])}{every}"
 
     lines = [(hits[0].ts, lambda room=room, hits=hits: line(room, hits)) for room, hits in rooms.items()]
     lines += [(note.written, lambda note=note: _note_line(query, note)) for note in found.notes]
@@ -341,8 +470,8 @@ def _room_lines(query: dw.WordQuery, found: Found, room: str) -> List[Callable[[
 
 def _counted(found: Found, bound: Optional[Bound]) -> str:
     """The counts, with what the dates left out: a record is of its time, a note only reads as it does now."""
-    rooms, dated = len({hit.room for hit in found.records}), bound is not None
-    said = [f"{_n(len(found.records), 'record')} in {_n(rooms, 'room')}" + (" in these dates" if dated else "")
+    rooms, dated = len({hit.room for hit in found.records} - {_SCRATCHPAD}), bound is not None
+    said = [_held(found.records) + (f" in {_n(rooms, 'room')}" if rooms or not found.records else "") + (" in these dates" if dated else "")
             + (f", {found.outside} at other times" if found.outside else "")] if found.records or found.outside else []
     said += [_n(len(found.notes), "knowledge note") + (" as they read now" if dated else "")
              + (f", {found.older} last written before these dates" if found.older else "")] if found.notes or found.older else []
@@ -362,7 +491,7 @@ def beside_messages(ctx: Any, root: Path, query: dw.WordQuery, *, room: Optional
     if not records and not notes:
         return "My own records and notes: not read here, this work has no reader of them", ""
     bound = bound_of(filters)
-    found = find(root, query, room="" if room is None else str(room), bound=bound, records=records, notes=notes)
+    found = find(root, query, ctx=ctx, room="" if room is None else str(room), bound=bound, records=records, notes=notes)
     if room is None and not (records and notes):
         found.gaps.append(f"my {'knowledge notes' if records else 'records'} were not read here, this work has no reader of them")
     lines = _room_lines(query, found, str(room)) if room is not None else _place_lines(root, query, found, bound is not None)
@@ -382,7 +511,7 @@ def listing(ctx: Any, root: Path, words: Any, start: int, limit: int, *, room_id
     room = str(room_id).strip() if room_id is not None else ""
     records = readable(ctx, "memory_read", {"words": list(query.items), **({"room_id": room} if room else {})})
     notes = readable(ctx, "knowledge_read", {"topic": "index", "scope": "global"})
-    found = find(root, query, room=room, records=records, notes=notes, catch_up=True)
+    found = find(root, query, ctx=ctx, room=room, records=records, notes=notes, catch_up=True)
     found.gaps.extend(f"my {half} were not read here, this work has no reader of them" for half, read in (
         ("records", records), ("knowledge notes", notes or bool(room))) if not read)
     lines = _room_lines(query, found, room) if room else _place_lines(root, query, found)

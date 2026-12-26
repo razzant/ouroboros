@@ -1,4 +1,5 @@
-"""Words over what I wrote myself (``ouroboros/own_records.py``): my chronicle's records and my knowledge notes.
+"""Words over what I wrote myself (``ouroboros/own_records.py``): my chronicle's records, my knowledge notes, my Projects'
+journals and workpads, and my scratchpad's notes.
 
 ``chat_history(words=…)`` says them under its messages; ``memory_read(words=…)`` pages the whole list. Pinned here: who
 gets neither text nor count, that a gap is never "none", and that a printed count is the list its reader gives.
@@ -348,3 +349,111 @@ def test_a_mark_the_host_placed_is_not_my_word(tmp_path):
     placed = ChronicleStore(tmp_path).mark({"node_id": ids["first"]}, "Harpoon settings changed.", {"kind": "host"}, room_id="1")
     assert placed.ok, placed
     assert "My own records and notes: none." in said(tmp_path, ctx, ["harpoon"])[0]
+
+
+# --- journals, workpads and the scratchpad ------------------------------------------------------------
+
+def actor(root, role: str = "root", project: str = "") -> object:
+    ctx = ctx_for(root, "work0001")
+    ctx.task_metadata, ctx.project_id = {"delegation_role": role}, project
+    return ctx
+
+
+def open_line(ctx, line: str) -> str:
+    """The answer of the call a line prints last, whichever reader it names."""
+    from ouroboros.tools.core_file_tools import _read_file
+    from ouroboros.tools.project_journal import _journal_read
+
+    name, args = re.findall(r"(memory_read|journal_read|read_file)\(([^()]*)\)", line.split("; all: ")[0])[-1]
+    given = {word.arg: ast.literal_eval(word.value) for word in ast.parse(f"call({args})").body[0].value.keywords}
+    return str({"memory_read": _memory_read, "journal_read": _journal_read, "read_file": _read_file}[name](ctx, **given))
+
+
+@pytest.fixture
+def files(tmp_path, monkeypatch):
+    """Two Projects, one of them without a room, each with a journal and a workpad, and a scratchpad with a folded note."""
+    from ouroboros.memory import Memory, scratchpad_block_sha256
+    from ouroboros.projects_registry import create_project
+    from ouroboros.tools.project_journal import _journal_write, _workpad_write, record_task_finalization
+
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    chat(tmp_path)
+    room = str(create_project(tmp_path, "atlas", name="Atlas")["chat_id"])
+    for pid in ("atlas", "loose"):
+        own = actor(tmp_path, project=pid)
+        for kind, text in (("checkpoint", f"The juniper crate of {pid} was opened."), ("note", "Nothing more."),
+                           ("done", f"The juniper crate of {pid} is empty.")):
+            assert _journal_write(own, kind, text).startswith("OK"), text
+        record_task_finalization(pid, {"id": "t1", "title": "Juniper by the host", "text": "x", "workspace_root": "/w/juniper"},
+                                 kind="done", exec_status="completed")
+        _workpad_write(own, f"# Plan of {pid}\n\nCount the boxes.\n\n## Wood\n\nThe juniper smells.\n")
+    memory = Memory(drive_root=tmp_path)
+    first = memory.append_scratchpad_block("Ask about the juniper oil.")
+    memory.append_scratchpad_block("Buy bread.")
+    memory.fold_scratchpad_blocks("Oil is settled.", [scratchpad_block_sha256(first)])
+    write(ctx_for(tmp_path), kind="note", text="A juniper note of Main.")
+    return tmp_path, room
+
+
+def test_journals_workpads_and_the_scratchpad_are_found_under_their_place_and_open_by_their_own_reader(files):
+    root, room = files
+    ctx = actor(root)
+    header, mine = said(root, ctx, ["juniper"])
+    assert "My own records and notes: 1 record, 4 journal rows, 2 workpads, 1 scratchpad note in 3 rooms." in header, header
+    assert len(mine) == 4 and "by the host" not in "".join(mine)  # the host's milestones are not my word
+    for place, name in ((room, "Project Atlas"), ("project:loose", "a Project without a room")):
+        line = next(line for line in mine if f"room:{place}, 2 journal rows, 1 workpad: " in line)
+        assert name in line and f"; all: memory_read(words=['juniper'], room_id='{place}')" in line
+        _head, lines = listed(ctx, ["juniper"], room_id=place)
+        assert [re.match(r"- (journal row \w+|workpad \w+)", each).group(1) for each in lines] == [
+            f"workpad {'atlas' if place == room else 'loose'}", "journal row done", "journal row checkpoint"]
+        pad, last, first = (open_line(ctx, each) for each in lines)
+        assert "The juniper smells." in pad and "Count the boxes" not in pad and ", as it reads now: «## Wood" in lines[0]
+        assert "is empty." in last and "was opened" not in last and "was opened." in first and "returned=1" in first
+    note = next(line for line in mine if "my scratchpad, room:scratchpad, 1 scratchpad note" in line)
+    assert "Ask about the juniper oil." in open_line(ctx, note)  # folded since, still found
+    assert listed(ctx, ["juniper"], room_id="scratchpad")[1] == ["- " + note.split("1 scratchpad note: ")[1]]
+    assert said(root, ctx, ["juniper"], room_id="1")[1] and "journal" not in "".join(listed(ctx, ["juniper"], room_id="1")[1])
+
+
+def test_a_printed_journal_row_opens_after_more_rows_were_written(files):
+    from ouroboros.tools.project_journal import _journal_write
+
+    root, room = files
+    line = listed(actor(root), ["crate opened"], room_id=room)[1][0]
+    _journal_write(actor(root, project="atlas"), "note", "A later row.")
+    assert "crate of atlas was opened." in open_line(actor(root), line)
+
+
+@pytest.mark.parametrize("role, project, contract, sees, closed", [
+    ("root", "", {}, "atlas loose oil", ""),
+    ("subagent", "atlas", {}, "atlas", "other Projects' journals, other Projects' workpads, my scratchpad"),
+    ("subagent", "", {}, "", "Projects' journals, Projects' workpads, my scratchpad"),
+    ("root", "", {"disabled_tools": ["journal_read", "read_file"]}, "", "Projects' journals, my scratchpad"),
+    ("root", "", _granted(("chat_history", {}), ("memory_read", {}), ("knowledge_read", {}), ("journal_read", {"project_id": "atlas"})),
+     "", "Projects' journals, my scratchpad"),
+], ids=["a root", "a helper of one Project", "a helper of none", "a root without two readers", "a Presence bound to one Project"])
+def test_each_file_is_read_only_by_who_may_open_it(files, role, project, contract, sees, closed):
+    root, _room = files
+    ctx = actor(root, role, project)
+    ctx.task_contract = contract
+    text = str(_chat_history(ctx, words=["juniper crate", "juniper oil"]))
+    for name, words in (("atlas", "crate of atlas"), ("loose", "crate of loose"), ("oil", "juniper oil.")):
+        assert (words in text) == (name in sees.split()), (name, text)
+    assert (f"not open to this work: {closed}." in text) if closed else "not open" not in text, text
+
+
+def test_dates_and_damage_in_the_files(files):
+    root, room = files
+    ctx, pad, journal = actor(root), root / "projects" / "atlas" / "workpad.md", root / "projects" / "loose" / "journal.jsonl"
+    header = said(root, ctx, ["juniper"], date_from="2026-10-01T00:00:00Z", date_to="2026-10-02T00:00:00Z")[0]
+    assert "2 workpads in 2 rooms in these dates, 6 at other times" in header, header
+    os.utime(pad, (1_700_000_000, 1_700_000_000))  # last written before the dates begin
+    assert "1 workpad in 1 room in these dates, 7 at other times" in said(root, ctx, ["juniper"], date_from="2026-10-01T00:00:00Z",
+                                                                         date_to="2026-10-02T00:00:00Z")[0]
+    with journal.open("ab") as stream:
+        stream.write(b'{"broken\n')
+    pad.write_bytes(b"juniper \xff")
+    header, _mine = said(root, ctx, ["juniper"])
+    assert "4 journal rows" in header and "; 2 of my journals and workpads were not read whole" in header, header
+    assert "none in the part that was read; 1 of my" in listed(ctx, ["zebra"], room_id=room)[0]

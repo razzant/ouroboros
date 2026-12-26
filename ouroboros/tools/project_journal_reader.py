@@ -21,9 +21,10 @@ import os
 import pathlib
 import re
 import stat
+import sys
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Deque, Dict, Iterable, Iterator, List, Optional
+from typing import Any, BinaryIO, Deque, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros.project_facts import project_journal_path, sanitize_project_id
 from ouroboros.utils import file_identity
@@ -182,6 +183,16 @@ def _read_page(path: pathlib.Path, project_id: str, stream: str, take: int, skip
     except _Moved:
         pass  # outside the handler, the first attempt's buffers are released before the second
     return _read_once(path, key, take, skip, snapshot, end, last=True)
+
+
+def journal_rows(path: pathlib.Path, project_id: str) -> Tuple[List[Dict[str, Any]], int, str]:
+    """A Project's whole journal for a search: its readable rows oldest first, how many lines were not readable, and the
+    snapshot under which ``journal_read(limit=1, offset=<rows after it>)`` opens each of them."""
+    try:
+        page = _read_page(path, project_id, "journal", sys.maxsize)
+    except _Moved as exc:
+        raise OSError("the journal moved while it was read") from exc
+    return page.rows, page.unreadable, page.snapshot
 
 
 def journal_page(path: pathlib.Path, project_id: str, stream: str, *, take: int, skip: int, snapshot: str) -> str:
