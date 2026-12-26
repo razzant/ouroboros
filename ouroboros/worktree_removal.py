@@ -98,12 +98,12 @@ def delete_snapshot_refs(repo: Path, refs: Dict[str, str], *, git_dir: bool, bef
 def release_result_pins(root: Path, preview: Dict[str, Any], live, *, before_delete=None) -> str:
     """Release an exact preview's pins without disposing its saved patch. Keep their addresses until Git proves removal."""
     from ouroboros import delegate_custody as custody, subagent_worktrees as sw, work_domain
-    from ouroboros.delegate_custody_current import runs
+    from ouroboros.delegate_custody_current import runs_of_snapshot
     from ouroboros.owner_keep import gate
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 
     snap = preview["snapshot_id"]
-    entry = next((row for row in runs(root).values() if row.snapshot_id == snap), None)
+    entry = next(iter(runs_of_snapshot(root, snap)), None)
     if entry is None:
         return "unreadable_record"
     lock = custody.disposition_lock_path(root, entry)
