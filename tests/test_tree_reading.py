@@ -416,6 +416,45 @@ def test_personal_rules_that_can_be_read_put_nothing_in_doubt(tmp_path, monkeypa
     assert (ended["candidates"], ended["blockers"], ended.get("unread")) == (["made.md", "slide.md"], [], None)
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_global_configuration_under_any_name_puts_nothing_in_doubt(tmp_path, monkeypatch, relative):
+    """An ordinary installation names its person's own file. Git refuses a relative include on its command line, and on
+    Windows the null device, which a test run sets, is one (``nul``)."""
+    root, home = _committed(tmp_path, "slide.md"), tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[user]\n\tname = Human\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    if relative:
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "no-such-config")
+    for name in ("slide.md", "made.md"):
+        (root / name).write_text("by the task\n", encoding="utf-8")
+    look = _look(root)
+    assert (sorted(look.names), look.unread) == (["made.md", "slide.md"], {})
+
+
+@SEALED
+@pytest.mark.parametrize("setting", [
+    "GIT_CONFIG_GLOBAL=closed/git/config", "XDG_CONFIG_HOME=closed", "HOME= XDG_CONFIG_HOME=closed"])
+def test_a_closed_global_configuration_under_a_relative_name_keeps_the_doubt(tmp_path, monkeypatch, setting):
+    """Alone, beside the person's own file, and where Git has no HOME to look for another."""
+    root, installed = _committed(tmp_path, "slide.md"), shutil.which("git")
+    _personal_rules(tmp_path, monkeypatch, root)
+    (tmp_path / "bin" / "git").write_text(
+        f'#!/bin/sh\nunset XDG_CONFIG_HOME\nexport {setting}\n[ -n "$HOME" ] || unset HOME\nexec "{installed}" "$@"\n',
+        encoding="utf-8")
+    closed = root / "closed" / "git" / "config"
+    closed.parent.mkdir(parents=True)
+    closed.write_text("", encoding="utf-8")
+    (root / "slide.md").write_text("the new title\n", encoding="utf-8")
+    closed.chmod(0)
+    try:
+        look = _look(root)
+    finally:
+        closed.chmod(0o600)
+    assert look.names == [] and look.unread["slide.md"]["unread"] == reading._RULES_UNREAD
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs a symbolic link")
 def test_rules_that_became_a_link_put_new_files_in_doubt(tmp_path):
     """Git never follows a link there and says so every time: its list is what its own user sees. A link that is
