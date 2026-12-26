@@ -1043,7 +1043,7 @@ def test_a_fallback_asked_after_my_own_last_step_has_the_work_in_low_with_its_ne
         if size > 300_000 - 65_536 or kwargs["model"] == "primary" and renewed:
             _too_long()
 
-    prose = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": "I weigh one more case of my own. " * 8_000} for n in range(3)]
+    prose = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": "I weigh one more case of my own. " * 8_400} for n in range(3)]
     sent = work.live(turn, *prose, loop_world.call("list_files", {"path": "."}, "on"), loop_world.DONE)
     assert {row.route_fp.split("-")[0] for row in work.refused} == {"primary"}
     assert [(row.model, row.mode) for row in sent[-3:]] == [("primary", "nano"), ("small", "nano"), ("small", "low")]
