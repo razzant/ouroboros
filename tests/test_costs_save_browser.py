@@ -126,6 +126,16 @@ def _fits(page):
         return { page: document.documentElement.scrollWidth <= innerWidth, card: card.scrollWidth <= card.clientWidth + 1, inside }; }""")
 
 
+def _presses(page, key):
+    """The row's presses inside its lines (its own act, Undo), each with whether it answers along every line of its own
+    words. They stand on neighbouring lines, and under a finger each reaches past its words (ui.css .ui-hit-area)."""
+    return page.evaluate("""(key) => { const row = document.querySelector(`[data-setting-row="${key}"]`);
+        row.scrollIntoView({ block: 'center' });
+        return [...row.querySelectorAll('.ui-hit-area')].filter((el) => el.getClientRects().length).map((el) => [el.textContent,
+            [...el.getClientRects()].every((line) => [.05, .5, .95].every((part) => document
+                .elementFromPoint(line.left + line.width * part, line.top + line.height / 2)?.closest('.ui-hit-area') === el))]); }""", key)
+
+
 def _shot(page, ui, name):
     root = os.environ.get("OUROBOROS_UI_EVIDENCE_DIR")
     if root:
@@ -227,7 +237,8 @@ def test_a_limit_for_each_month_is_set_and_removed_where_it_stands(costs_ui, the
     costs_ui["settings"][MONTH] = "unlimited"
     answers = [(200, {"status": "saved", "changes": {MONTH: {"old": "unlimited", "new": 40000, "token": "m@1"}}}),
                (200, {"status": "saved", "changes": {MONTH: {"old": 40000, "new": "unlimited", "token": "m@2"}}})]
-    page, saves = _open_costs(costs_ui, width=width, height=height, theme=theme, answers=answers, timezone_id=zone)
+    page, saves = _open_costs(costs_ui, width=width, height=height, theme=theme, answers=answers, timezone_id=zone,
+                              has_touch=width == 320)
     said = "(words) => document.getElementById(words[0]).textContent === words[1]"
     remove = page.locator(f'[data-setting-row="{MONTH}"] [data-setting-no-limit]')
     page.wait_for_function(said, arg=[f"setting-{MONTH}-meta", "$27,800 spent since December 1"])
@@ -240,7 +251,7 @@ def test_a_limit_for_each_month_is_set_and_removed_where_it_stands(costs_ui, the
     assert [page.text_content(f"#{name}") for name in ("cost-spent", "cost-of", "cost-left", "cost-when")] == [
         "$27,800", "of $40,000", "$12,200 left", "Lasts until about Dec\N{NO-BREAK SPACE}31. Starts over on January\N{NO-BREAK SPACE}1 (Europe/Moscow)."]
     assert page.text_content(f"#setting-{TOTAL}-meta") == "Used when no monthly limit is set."
-    assert remove.text_content() == "Remove the monthly limit"
+    assert _presses(page, MONTH) == [["Remove the monthly limit", True], ["Undo", True]]
     assert _fits(page) == {"page": True, "card": True, "inside": True}
     _shot(page, costs_ui, f"month-{width}-{theme}")
     remove.click()
