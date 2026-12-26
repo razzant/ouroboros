@@ -1,9 +1,7 @@
-"""Contract-aware producer outcomes shared by review gates, records and cards.
+"""Review gates, records and cards share the outcome finalized once before response CAS publication.
 
-The response CAS remains the durable owner. This module finalizes its interpretation
-once, before publication; legacy collection uses the same saved request and parser.
-A seat with no producer outcome to read takes its typed row actor here too (``row_gap_actor``,
-``unread_outcome_actor``).
+Legacy collection uses the same saved request and parser. Seats without a readable producer outcome
+take their typed row actor here too (``row_gap_actor``, ``unread_outcome_actor``).
 """
 from __future__ import annotations
 
@@ -895,7 +893,8 @@ def unvoted_output(actor, message):
     """#3813: the one owner of which masked words of its own a seat carries to its room, from the message its
     durable producer receipt kept and never written back into that receipt. A seat whose verdict the Light model read
     from a story keeps that story as its answer, Light's reading (the receipt's ``content``) after it: the saved outcome
-    is what votes, and whoever opens the answer can compare the two. A seat that voted nothing carries a stopped run's partial output
+    is what votes, and whoever opens the answer can compare the two. A seat that told its verdict in words and then gave
+    the form itself (``native_transcript``) keeps both the same way. A seat that voted nothing carries a stopped run's partial output
     (``stopped_partial``), or both texts of a pair read without a combined verdict (``paired_output``: its final and
     its earlier answer, each masked whole or as its named gap, whatever method left it without one). While the
     earlier answer is still owed, the pair shows nothing yet; a final blocker's pair (``paired_final_blocker``) rides
@@ -912,6 +911,8 @@ def unvoted_output(actor, message):
         if told := unvoted_words({"paired_output": {"final": {"text": story}, "earlier": earlier if attested else {}}}):
             actor.raw_text = redact_projection(
                 f"{told}\n\nThe Light model read it as:\n\n```json\n{message.get('content') or ''}\n```").value
+    elif actor.outcome and usage.get("verdict_method") == "strict" and message.get("native_transcript") not in (None, "", message.get("content")):
+        actor.raw_text = redact_projection(message["native_transcript"]).value
     unvoted_pair = actor.status == "empty" or (usage.get("verdict_method") == "paired_final_blocker"
                                                and actor.status not in {"error", "not_dispatched"})
     if unvoted_pair and attested and not usage.get("earlier_answer_read_pending"):
@@ -1194,14 +1195,11 @@ def ensure_producer_prompt(root, request, slot, actor, *, original=None, write=N
 
 
 def answer_awaits_its_prompt(root: Any, address: Mapping[str, Any], attempt: Any = None) -> bool:
-    """A reader with no registry entry (another process) finds this seat's own complete producer outcome saved
-    before its prompt (``ReviewCoordinator._save_held_prompt`` failed; ``review_wave.hold_unsaved_answer`` keeps the
-    sent words for a save-only retry): while the holding controller is alive or unverifiable that is a pending gap.
-    A dead or absent holder took the only copy of those words: the seat stays lost, its answer stays on disk. A
-    missing, foreign, differently bound or observed (attach-only) outcome changes nothing; unreadable bytes raise.
-    A row still the wave's early reservation (``parallel_review._reserved_actor_row``: its settlement never wrote the
-    roster back) has no binding of its own: the ``attempt`` that reserved this operation on this seat binds it
-    (``review_owner_custody.reservation_stands``), its own live wave included. The words wait for the saved prompt."""
+    """After ``_save_held_prompt`` fails, only the controller holds the prompt (``review_wave.hold_unsaved_answer``).
+    While it is alive or unverifiable, a reader waits. A dead or absent holder leaves a lost seat and its saved answer.
+    Missing, foreign, differently bound or attach-only outcomes give False; unreadable bytes raise. For an early
+    ``_reserved_actor_row`` without its own binding, the reserving ``attempt`` binds this operation to this seat
+    (``reservation_stands``), including the local live wave."""
     from ouroboros.review_dispatch import recorded_binding_conflicts, recorded_invocation_tokens
     from ouroboros.review_operation import attempt_owner_controller, controller_state
     from ouroboros.review_owner_custody import reservation_stands

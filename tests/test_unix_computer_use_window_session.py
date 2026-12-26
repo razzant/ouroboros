@@ -260,6 +260,48 @@ def test_a_display_time_that_is_no_host_time_is_not_used(samples):
     assert (facts["frame_time_basis"], facts["frame_age_ms"]) == ("received", 500.0)
 
 
+def test_a_sample_that_came_while_a_snapshot_waited_is_not_from_the_future(samples):
+    clock = _Clock()
+    store = samples.FrameStore(clock)
+    lock = store.cond
+
+    class Busy:
+        """The lock as a snapshot finds it when the stream's thread is in it: that thread's sample comes first."""
+
+        def __enter__(self):
+            store.cond = lock
+            clock.now += 0.25
+            store.accept("complete", buffer="image", width=1, height=1)
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    store.cond = Busy()
+    frame, facts = store.snapshot()
+    assert (facts["frame_age_ms"], frame["confirmed_age_ms"], facts["stream"]["last_report_age_ms"]) == (0.0, 0.0, 0.0)
+
+
+def test_an_age_names_the_time_it_counts_from_and_is_never_below_zero(samples):
+    """A stamp ahead of the clock gives no age: it counts from the arrival then, and says so. The stamp itself stays on
+    the frame, for a click's proof compares it."""
+    clock = _Clock()
+    store = samples.FrameStore(clock)
+
+    def told():
+        clock.now += 1
+        frame, facts = store.snapshot()
+        return frame, facts, (facts["stream"]["last_report_age_ms"], facts["stream"]["last_report_time_basis"])
+
+    store.accept("complete", display_s=160.0, buffer="image", width=1, height=1)
+    frame, facts, report = told()
+    assert (facts["frame_age_ms"], facts["frame_time_basis"]) == report == (1000.0, "received")
+    assert (frame["at_s"], frame["time_basis"], frame["received_s"]) == (160.0, "display", 100.0)
+    store.accept("blank", display_s=160.0)
+    _frame, facts, report = told()
+    assert facts["withheld"] == {"status": "blank", "age_ms": 1000.0} and report == (1000.0, "received")
+
+
 @pytest.mark.parametrize("status", ["idle", "suspended", "stopped"])
 def test_native_zero_time_on_nonimage_report_is_received_time(samples, status):
     bridge = object.__new__(samples.StreamBridge)
@@ -296,6 +338,86 @@ def test_only_an_image_advances_seq_and_idle_is_separate_evidence(samples):
     assert store.accept("started", buffer="second", width=30, height=20)  # no display time: when it was received
     held, facts = store.snapshot()
     assert (held["buffer"], facts["seq"], facts["frame_time_basis"], facts["frame_age_ms"]) == ("second", 2, "received", 0.0)
+
+
+def test_a_picture_that_repeats_the_held_one_after_a_viewers_still_keeps_its_number(samples):
+    """Every other picture is a new one, and none is compared but those that follow a still, up to the first change."""
+    clock = _Clock()
+    store = samples.FrameStore(clock)
+    compared, sheet = [], []
+    store.watch = SimpleNamespace(observe=sheet.append)
+
+    def pictures(*pixels):
+        numbers = []
+        for one in pixels:
+            clock.now += 0.1
+            store.accept("complete", display_s=clock.now, buffer=one, width=1, height=1)
+            numbers.append(store.seq)
+        return numbers
+
+    assert pictures("a", "a") == [1, 2] and compared == []
+    frame = store.frame
+    sheet.clear()
+    clock.now += 2
+    store.wake(lambda answered: answered(None, None), lambda buffer, box: compared.append(buffer) or buffer)
+    assert pictures("a", "a") == [2, 2] and store.frame is frame and [seen["seq"] for seen in sheet] == [2, 2]
+    assert frame["still_s"] == frame["confirmed_s"] == clock.now
+    assert pictures("b", "b", "b") == [3, 4, 5]
+    assert compared == ["a"] * 5 + ["b"], "after the first other picture nothing is compared"
+
+
+def test_a_watch_gets_a_sample_that_only_repeats_the_held_picture(samples):
+    """The first sample after an action can show what was there before: the window was sampled all the same."""
+    clock = _Clock()
+    store = samples.FrameStore(clock)
+    bridge = SimpleNamespace(host_now=clock, crop_rgb=lambda buffer, _box: buffer)
+
+    def picture():
+        store.accept("complete", display_s=clock.now, buffer=b"rgb", width=1, height=1)
+
+    picture()
+    clock.now += 2
+    store.wake(lambda answered: answered(None, None), bridge.crop_rgb)
+    store.watch = samples.Watch(bridge, (0, 0, 1, 1), store.frame)
+    clock.now += 0.5
+    returned = clock.now
+    clock.now += 0.25
+    picture()
+    evidence, _png = store.watch.render(returned, clock.now)
+    assert evidence["post_sampled"] is True and evidence["cells"] == [
+        {"seq": 1, "phase": "before", "received_ms": -2000.0, "display_ms": -2000.0},
+        {"seq": 1, "phase": "after", "received_ms": 750.0, "display_ms": 750.0}], evidence
+
+
+@pytest.mark.parametrize(("meanwhile", "left"), [
+    (lambda store: store.accept("inactive"), (None, "inactive", 1)),
+    (lambda store: store.fail(ValueError("unread")), (None, "callback_error", 1)),
+    (lambda store: store.accept("complete", buffer="c", width=1, height=1), ("c", None, 2)),
+    (lambda store: store.accept("complete", buffer="a", width=1, height=1), ("a", None, 1)),
+], ids=["inactive", "callback_error", "changed", "repeated"])
+def test_a_picture_gives_way_to_what_came_while_it_was_compared(samples, meanwhile, left):
+    """What was taken away does not come back as a fresh picture: only a picture that arrives later brings one back."""
+    clock = _Clock()
+    store, coming = samples.FrameStore(clock), []
+
+    def crop(buffer, _box):
+        while coming:
+            coming.pop()(store)
+        return buffer
+
+    def picture(pixels, *during):
+        """One that follows a still -> (whether it was taken, what a reader gets then: pixels, reason, number)."""
+        clock.now += 2
+        store.wake(lambda answered: answered(None, None), crop)
+        coming.extend(during)
+        taken = store.accept("complete", display_s=clock.now, buffer=pixels, width=1, height=1)
+        held, facts = store.snapshot()
+        return taken, (held and held["buffer"], facts.get("withheld", {}).get("status"), facts["seq"])
+
+    assert picture("a") == (True, ("a", None, 1))
+    assert picture("b", meanwhile) == (False, left)
+    assert picture("b") == (True, ("b", None, left[2] + 1))
+    assert picture("c", lambda store: store.accept("idle")) == (True, ("c", None, left[2] + 2)), "idle is nothing new"
 
 
 @pytest.mark.parametrize("status,extra,named", [

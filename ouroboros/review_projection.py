@@ -1,13 +1,9 @@
-"""Panel identity and the compact, redacted projection of a review run.
+"""Compact, redacted projections of review runs and review-ledger records.
 
-Owns the outward-facing view of a completed panel: transport-failure
-classification, redaction of model-authored reason text, the per-actor and
-per-panel projections that task results and the UI consume (review-ledger
-records included), the enforcement impact label, the panel-identity hash over
-the actor rows, and the tolerant readers of task-acceptance records written
-before the result review replaced that machine. Extracted from
-ouroboros/review_substrate.py (v7 D06 split, re-cut on the v7next tip);
-review_substrate.py re-exports every name.
+Builds the per-actor and per-panel views that task results and the UI read:
+transport-failure class, redacted reasons, historical enforcement labels, and
+the panel identity hashed from actor rows. Also reads task-acceptance records
+older than result review. review_substrate.py re-exports selected names.
 """
 
 from __future__ import annotations

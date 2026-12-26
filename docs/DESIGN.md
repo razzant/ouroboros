@@ -871,12 +871,12 @@ A status names who or what ends it; needed facts stay in their owning view. News
 inexactly) is the one toast, never a chip or row of its own; a place's state (a gap, an upgrade in progress) stays
 there. A toast announces news once: its words are read and selected and ignore presses, its visible
 keyboard-reachable × only hides it, an action (Open, a way back) is its own button under the words, and its time runs
-only while it shows whole, without hover or focus. The page's stack stands at the room's top corner, top right in a
-left-to-right interface, clears a docked room's sidebar and ends above a composer it crosses, scrolling there; a
-blocking surface (the document reader, a file dialog, the Model sheet) shows its own notices; the page's wait, their
-time held, behind it or where a notice's close and first line cannot fit. A toast wears the shared float
-material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top corner, one line of
-words centred on it, and under a finger the ×'s reach and the action's never meet.
+only while it shows whole, without hover or focus. The page's stack stands `--space-2` under the bar in view or a
+row it would cover (`noticesBelow`), right in an LTR interface, clears a docked room's sidebar and ends above a composer
+it crosses, scrolling there; a blocking surface (the document reader, a file dialog, the Model sheet) shows its own
+notices; the page's wait, their time held, behind it or where a notice's close and first line cannot fit. A toast wears
+the shared float material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top
+corner, one line of words centred on it, and under a finger the ×'s reach and the action's never meet.
 The problem, needed restart or unconfirmed outcome stays in its authoritative view (a card, Updates record or
 in-feed history edge) until it changes or the owner resolves it. Dismissing a notice hides it per browser,
 never its record (the Update indicator). A plain acknowledgement in
@@ -2983,6 +2983,13 @@ a wait card) and **Keep** (the fallback becomes the work's own choice). Amber en
 never on a timer here; nothing about it is written to the Main chat; the amber line carries no money figure (one money
 line per card; per-route spend is in Details).
 
+**Window panel.** `Window` in a task's card opens two pictures, Live and the Guide: side by side, or one below the
+other at a phone's width. Live says `Live` only while the capture confirmed it within 3 s, else its age. The Guide is
+a dated snapshot with a mark and the words to it. Take control asks first and names the app. While the person holds
+it, the same place says that they can type and offers Give back. The closed button adds `you have control` only for a
+hold that a read has confirmed; while that is open it says `check control`. A command that got no answer is called
+unknown; nothing repeats itself. A browser tab shows a note instead of the pictures.
+
 The compact meta line (`--text-secondary`, `tabular-nums`, with tool errors in `--status-error-fg`) names
 executor/model (roots: observed solve model, else agent model; a Claudexor route by its model; omitted on live roots
 while the model fact names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
@@ -4214,12 +4221,11 @@ it; another page keeps it too (a return says whether the file changed meanwhile)
 In Telegram's fullscreen Telegram draws its own Back (or Close) and its ⌄ ··· in a row under the status bar. As on the
 Mac, where a room's bar stands level with the traffic lights, a room's bar is that row (owner 11.11 «шапка управления
 кривовата», 15.11 «просто передвинуть кнопки эти наверх», 17.11 1A): it starts under the status bar, takes the row's
-height, keeps clear of Telegram's two controls and centres its capsules on theirs, at the composer's height with the
-touch reach. Telegram reports the row's height but not its controls' widths, so the bar keeps a reserve for each
+height (a finger's if reported less or not at all), clears Telegram's two controls and centres its capsules on theirs,
+at the composer's height with the touch reach. Telegram reports no control widths: the bar keeps a reserve for each
 (`html[data-telegram-back]` says whether Telegram draws its Back or its Close, `web/modules/host_telegram.js`). The
-status word shows where it fits; Main's title shows whole or not at all, as the word does, so a narrow phone may
-show the status mark alone (from 360 px; at 320 px even the mark is cut). `Starting…`, with no mark, keeps its start
-before a Project's name. The consciousness chip
+status word and Main's title each show whole or not at all: a narrow phone may show the mark alone (from 360 px;
+at 320 px it is cut too). `Starting…`, with no mark, keeps its start before a Project's name. The consciousness chip
 becomes a row of the work list (below). The room's and the drawer's × give way to Telegram's Back, which closes them
 (both are layers). The work list and consciousness sheet hang below at page width. Typing keeps the same row.
 

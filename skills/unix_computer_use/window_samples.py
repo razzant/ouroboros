@@ -27,6 +27,8 @@ _BGRA = 0x42475241  # kCVPixelFormatType_32BGRA
 _FRAME_KEYS = ("SCStreamFrameInfoStatus", "SCStreamFrameInfoDisplayTime", "SCStreamFrameInfoContentRect",
                "SCStreamFrameInfoContentScale", "SCStreamFrameInfoScaleFactor")
 _SLICE_S = 0.05
+WAKE_AFTER_S = 1.5  # a viewer's read asks for a still picture once the last word on the held one is older than this
+WAKE_LOST_S = 10.0  # a still that got no answer is given up after this
 
 
 def _error_handler() -> dict[str, Any]:
@@ -75,8 +77,8 @@ def region(spec):
     return tuple(spec[key] for key in ('x', 'y', 'width', 'height'))
 
 
-def png(width, height, rgb):
-    """Opaque sRGB; action evidence stays in memory, without a retained PyObjC NSData."""
+def png(width, height, rgb, *, profile=None):
+    """Lossless opaque RGB. A preview supplies its ICC data, or b'' for explicit sRGB; Watch keeps its old encoding."""
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
 
@@ -85,7 +87,10 @@ def png(width, height, rgb):
         raise ValueError('invalid pixel count')
     raw = b''.join(b'\0' + rgb[i:i + stride] for i in range(0, len(rgb), stride))
     header = struct.pack('>II5B', width, height, 8, 2, 0, 0, 0)
-    return capture._PNG_SIGNATURE + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(raw, 2)) + chunk(b'IEND', b'')
+    colour = (chunk(b'iCCP', b'Window RGB\0\0' + zlib.compress(profile)) if profile else
+              chunk(b'sRGB', b'\0') if profile is not None else b'')
+    return (capture._PNG_SIGNATURE + chunk(b'IHDR', header) + colour
+            + chunk(b'IDAT', zlib.compress(raw, 2)) + chunk(b'IEND', b''))
 
 
 class Watch:
@@ -161,7 +166,7 @@ class FrameStore:
         self.cond = threading.Condition()
         self._clock = clock  # seconds on the clock the stream's display times are expressed in
         self.seq = 0
-        self.frame: dict[str, Any] | None = None  # the last sample that carried an image, with its buffer
+        self.frame: dict[str, Any] | None = None  # the last sample that carried a new image, with its buffer
         self.withheld: dict[str, Any] | None = None  # the report that dropped the held frame
         self.mapping_epoch = 0
         self.discards = 0  # monotonic count of held-image drops; a later valid frame does not undo a drop
@@ -171,45 +176,96 @@ class FrameStore:
         self.stream_end: dict[str, Any] | None = None
         self.errors: deque[str] = deque(maxlen=5)
         self.watch: Watch | None = None
+        self.asked_s, self.answered = -math.inf, True  # a viewer's latest still (``wake``): when, and whether it came
+        self.crop: Callable[..., bytes] | None = None  # compares the pictures after it, up to the first that differs
+        self.turn = 0  # grows with every report but an idle one: a picture compared meanwhile gives way to it
 
     def accept(self, status: str, *, display_s: float | None = None, buffer: Any = None, width: int = 0,
                height: int = 0, reported: dict[str, Any] | None = None, rejected: str = "") -> bool:
-        """One screen sample's report -> whether it was taken (False once the stream has ended)."""
+        """One screen sample's report -> whether it was taken (False once the stream has ended, and for a picture that
+        something newer overtook while it was compared). A picture that only repeats the held one (``_repeated``) is
+        kept on that very frame as an ``idle`` report is: no new number."""
         # A report speaks of the moment the stream displayed it, which precedes its arrival here; the time of
         # arrival stands in only where the stream attached none, and the basis says which.
         received = self._clock()
         at = {"at_s": received, "time_basis": "received"} if display_s is None else {"at_s": display_s,
                                                                                          "time_basis": "display"}
+        # An age counts from the arrival where the stamp is ahead of the clock, and says so. The frame keeps the stamp
+        # itself: a click's proof compares it.
+        aged = at if at["at_s"] <= received else {"at_s": received, "time_basis": "received"}
+        mapping = (width, height, reported or {})
         with self.cond:
-            if self.stop is not None:
+            turn = self.turn  # its place among the reports; the comparison holds no lock
+        same = None if buffer is None else self._repeated(buffer, mapping)
+        with self.cond:
+            # Whatever was taken in since is newer than this picture, which gives way: stored, it would bring back as
+            # fresh what had just been taken away. Only a picture that arrives later brings one back.
+            if self.stop is not None or (buffer is not None and self.turn != turn):
                 return False
+            self.turn += status != "idle"  # an idle report says only that nothing new came
             self.counts[status] = self.counts.get(status, 0) + 1
-            self.report = {"status": status, **at}
-            if buffer is not None:
-                mapping = (width, height, reported or {})
+            self.report = {"status": status, **aged}
+            word = aged["at_s"]
+            repeated = same is not None
+            if buffer is not None and not repeated:
                 if self.frame is None or mapping != (self.frame["width"], self.frame["height"], self.frame["reported"]):
                     self.mapping_epoch += 1
                 self.seq += 1
                 self.frame = {"seq": self.seq, "mapping_epoch": self.mapping_epoch, "buffer": buffer, "status": status, "width": width, "height": height,
                               "reported": reported or {}, "received_s": received, **at,
-                              "still_s": None, "still_received_s": None}
+                              "still_s": None, "still_received_s": None, "confirmed_s": word}
                 self.withheld = None
-            elif status == "idle":
+                self.crop = None  # other pixels: nothing is compared again before the next still
+            elif repeated or status == "idle":
                 # The held image was still the window's content when this report was displayed. Kept on that very
                 # frame, in place (the latest such time): a later image starts without it, and an identity check of
                 # the frame still holds.
                 frame = self.frame
-                if frame is not None and display_s is not None:
-                    if frame["still_s"] is None or display_s > frame["still_s"]:
+                if frame is not None:
+                    frame["confirmed_s"] = max(frame["confirmed_s"], word)
+                    if display_s is not None and (frame["still_s"] is None or display_s > frame["still_s"]):
                         frame["still_s"], frame["still_received_s"] = display_s, received
             else:  # the window's content is no longer the held image
                 self.frame = None
-                self.withheld = {"status": rejected or status, **at}
+                self.withheld = {"status": rejected or status, **aged}
                 self.discards += 1
-            if self.watch and status != 'idle':
-                self.watch.observe(self.frame)
+            if self.watch and status != 'idle':  # every sample at its own times; a repeat under the held number
+                self.watch.observe(self.frame and {**self.frame, **at, "received_s": received, "buffer": buffer})
             self.cond.notify_all()
             return True
+
+    def _repeated(self, buffer: Any, mapping: tuple) -> dict[str, Any] | None:
+        """The held frame, if this picture follows a viewer's still (``wake``) and shows the very same pixels. Compared
+        on the stream's own queue, which alone puts pictures in place, and without the lock."""
+        frame, crop = self.frame, self.crop
+        if frame is None or crop is None or mapping != (frame["width"], frame["height"], frame["reported"]):
+            return None
+        box = (0, 0, *mapping[:2])
+        try:
+            return frame if crop(frame["buffer"], box) == crop(buffer, box) else None
+        except Exception:  # noqa: BLE001 - a copy that fails shows nothing: this counts as a new picture
+            return None
+
+    def wake(self, still: Callable[[Callable[[Any, Any], None]], None], crop: Callable[..., bytes]) -> None:
+        """A viewer was just answered with the held picture. macOS reports nothing about a window that does not change,
+        but a still picture of it makes its stream speak again: once the last word on the held one is older than
+        ``WAKE_AFTER_S``, ask ``still(handler)`` for one. Nobody compares its pixels (in a window's rounded corners they
+        differ a little), so it confirms nothing and never goes through ``FrameStore.still``: only what the stream then
+        delivers counts. One is under way at a time: the next may be asked for ``WAKE_AFTER_S`` after one that was
+        answered, ``WAKE_LOST_S`` after one that was not. Any thread; nobody waits."""
+        with self.cond:
+            now, frame = self._clock(), self.frame
+            if (frame is None or now - frame["confirmed_s"] <= WAKE_AFTER_S
+                    or now - self.asked_s < (WAKE_AFTER_S if self.answered else WAKE_LOST_S)):
+                return
+            self.asked_s, self.answered, self.crop = now, False, crop
+
+        def answered(_picture: Any, _error: Any) -> None:
+            with self.cond:
+                if self.asked_s == now:  # a late answer says nothing about the still asked for after it
+                    self.answered = True
+
+        still(answered)
 
     def still(self, seq: int, discards: int, display_s: float) -> bool:
         """One more sample of the window found the held image ``seq`` still its content at ``display_s``: kept on that
@@ -219,6 +275,7 @@ class FrameStore:
             frame = self.frame
             if self.stop is not None or frame is None or frame["seq"] != seq or self.discards != discards:
                 return False
+            frame["confirmed_s"] = max(frame["confirmed_s"], min(display_s, received))
             if frame["still_s"] is None or display_s > frame["still_s"]:
                 frame["still_s"], frame["still_received_s"] = display_s, received
             self.cond.notify_all()
@@ -251,6 +308,7 @@ class FrameStore:
                 return
             at = {"at_s": self._now(), "time_basis": "received"}
             self.counts["callback_error"] = self.counts.get("callback_error", 0) + 1
+            self.turn += 1
             self.report = {"status": "callback_error", **at}
             self.frame = None
             self.withheld = {"status": "callback_error", **at}
@@ -288,17 +346,23 @@ class FrameStore:
 
     def snapshot(self) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """(the held frame with its buffer, the facts at this moment): ages, never a verdict of freshness."""
-        now = self._clock()
         age = lambda at: None if at is None else round((now - at) * 1000, 1)  # noqa: E731
         with self.cond:
+            now = self._clock()  # under the lock: a sample that came while this waited for it is not in the future
             frame = dict(self.frame) if self.frame else None
             facts: dict[str, Any] = {"state": "live" if self.stop is None else "stopped", "seq": self.seq,
                                      "discards": self.discards, "mapping_epoch": self.mapping_epoch}
             if frame:
-                facts.update(frame_status=frame["status"], frame_age_ms=age(frame["at_s"]),
-                             frame_time_basis=frame["time_basis"], image_width=frame["width"],
+                # An image stamped ahead of the clock ages from its arrival, or every read would call it new.
+                own = frame["at_s"] <= frame["received_s"]
+                facts.update(frame_status=frame["status"], frame_age_ms=age(frame["at_s" if own else "received_s"]),
+                             frame_time_basis=frame["time_basis"] if own else "received", image_width=frame["width"],
                              image_height=frame["height"],
                              **({"stream_reported": frame["reported"]} if frame["reported"] else {}))
+                # The latest word that the window shows this picture: its own sample, an idle report or a repeat of it
+                # (any other report replaces or drops it) or a matching still sample. It stands on the frame alone:
+                # frame() passes it on with the image, and an answer without one does not say it.
+                frame["confirmed_age_ms"] = age(frame["confirmed_s"])
             if self.withheld:
                 facts["withheld"] = {"status": self.withheld["status"], "age_ms": age(self.withheld["at_s"])}
             stream: dict[str, Any] = {"reports": dict(self.counts)}
@@ -591,6 +655,22 @@ class StreamBridge(capture.Bridge):
         rgb = bytearray(w * h * 3)
         rgb[0::3], rgb[1::3], rgb[2::3] = raw[2::4], raw[1::4], raw[0::4]
         return bytes(rgb)
+
+    def preview_profile(self, sample_buffer: Any) -> bytes:
+        """The source space used by write_png: explicit sRGB or the buffer's ICC data. Caller owns the pool."""
+        q = self.quartz
+        image = self._cm['CMSampleBufferGetImageBuffer'](sample_buffer)
+        space = q.CVImageBufferGetColorSpace(image)
+        if space is None or q.CGColorSpaceGetName(space) == q.kCGColorSpaceSRGB:
+            return b''
+        icc = q.CGColorSpaceCopyICCData(space)
+        length = 0 if icc is None else icc.length()
+        if not 0 < length <= 1 << 20:
+            raise ValueError('the frame has no bounded ICC profile')
+        profile = icc.getBytes_length_(None, length)
+        if not isinstance(profile, bytes) or len(profile) != length:
+            raise ValueError('the frame ICC profile was not copied')
+        return profile
 
     def write_png(self, sample_buffer: Any, path: str) -> tuple[int, int]:
         """The held frame's pixels as a PNG file at ``path`` -> (width, height).

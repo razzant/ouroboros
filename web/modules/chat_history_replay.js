@@ -4,7 +4,6 @@ import { tx } from './i18n.js';
 import { childLineCause, noticeCardWords, taskPresentation } from './log_events.js';
 import { compareHistoryPosition, compareTimelineOrder, timelineTime } from './chat_timeline_order.js';
 import { heldWithin } from './selection_lifecycle.js';
-import { deliveredAnswerCause } from './task_reason_words.js';
 export { compareHistoryPosition } from './chat_timeline_order.js';
 
 export function historyRowIds(row) {
@@ -629,34 +628,7 @@ export function matchesTimelineStoredRow(item, id, stem) {
             || item.sourceHistoryId === id && item.sourceHistoryRevision === item.cardRowRevision));
 }
 
-const sourceOrder = (incoming, current) => compareTimelineOrder(timelineTime(incoming), timelineTime(current));
-
-/** One status slot per attempt. Only pending legacy rows adopt an ordinal, never as final evidence; an unnumbered status no later than another line is past. */
-export function childEndingSlot(record, attempt, ts, current, summary, hasOwnAnswer) {
-    const prefix = `subagent-lifecycle:${record.groupId}:`, legacy = `${prefix}unknown`, dedupeKey = attempt == null ? legacy : `${prefix}${attempt}`;
-    const held = record.items.find(line => line.dedupeKey === dedupeKey);
-    const others = record.items.filter(line => line !== held && line.dedupeKey?.startsWith(prefix));
-    if (!summary.terminal && (!current || held?.childCause || attempt == null
-            && others.some(line => !(sourceOrder(ts, line.sourceTs) > 0)))) return null;
-    const pending = !held && current && others.find(line => line.dedupeKey === legacy && !line.childCause);
-    if (pending && !(sourceOrder(pending.sourceTs, ts) > 0)) pending.dedupeKey = dedupeKey;
-    if (!summary.terminal) return { dedupeKey };
-    const before = held?.childCause, earlier = before && sourceOrder(ts, held.sourceTs) < 0;
-    // A notice, task_done, stored record or repainted outcome tells an attempt's ending in any order. The newest stands and closes an open card; the other
-    // lends only what it alone states: a stop's actor, lasting proof that a cut-short ending's answer was delivered or, if earlier, an unconfirmed delivery.
-    const [ending, other] = earlier ? [before, summary.childCause] : [summary.childCause, before];
-    const { cancel_origin, terminal_delivery, finalization_recovery, terminal_origin, subagent_event } = attempt != null && current && before ? other : {};
-    const sameStop = subagent_event === 'cancelled' && ending.subagent_event === 'cancelled', unproven = !deliveredAnswerCause(ending);
-    const proof = { finalization_recovery, terminal_origin, subagent_event };
-    const lent = { ...(sameStop && ending.cancel_origin === undefined && cancel_origin && { cancel_origin }),
-        ...(unproven && (deliveredAnswerCause({ ...ending, ...proof }) ? proof
-            : earlier && !ending.terminal_delivery && terminal_delivery?.state && { terminal_delivery })) };
-    const lends = Object.keys(lent).length > 0 || Boolean(earlier && current && !record.finished), timelineOnly = !current || Boolean(earlier && !lends);
-    const result = held?.report?.preview || summary.report?.preview;  // told again over an earlier frame: its line's report, none of that frame's cause
-    const retold = earlier && { ...Object.fromEntries(['error', ...Object.keys(summary.childCause)].map(key => [key])), ...(result && { result }), ...before };
-    return { dedupeKey, timelineOnly, lentCause: lends ? { ...retold, ...lent } : null, childCauseTs: earlier && lends ? held.sourceTs : '',
-        clearsChildPreview: !timelineOnly && !hasOwnAnswer && !held?.report && others.some(line => line.childCause) };
-}
+export const sourceOrder = (incoming, current) => compareTimelineOrder(timelineTime(incoming), timelineTime(current));
 
 const addressedSystemRow = item => item?.replyRole === 'system' && (item.replyAddress || item.sourceHistoryId);
 const pendingCardEdits = new WeakMap();
@@ -814,7 +786,7 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
             const sameAddressedRow = hasHostRowAddress(item.replyAddress) && summary.replyAddress === item.replyAddress
                 && (sameSystemCardRowRevision(item, summary) || sameSource && summary.cardRowRevision === item.cardRowRevision);
             // A rejected content update can fill a locator without changing the displayed words or address.
-            const keepReportSource = summary.childCause && item.report && (!summary.report || summary.childCauseTs);
+            const keepReportSource = item.sourceHistoryId && summary.childCause && item.report && (!summary.report || summary.childCauseTs);
             const sourceFits = !keepReportSource && (!rejected || (isCardRow
                 ? (!item.replyAddress || sameAddressedRow) && !conflictsTimelineIdentity(item, identity)
                 : !conflictsStoredIdentity(item, identity)));
@@ -854,6 +826,10 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
         }
     }
     if (anchoredCardRow) anchoredRecords?.add(record);
+    // A child's ending takes its row's id too: a slot that adopted an ordinal leaves its first key to the next one, and the very row that ends the
+    // child may also be a line of its words. The row that began a child may tell its end as well: then its first line holds this key.
+    const lineKey = (evolving && !isCardRow ? `terminal-${key}${lifecycle ? `-${identity}` : ''}`
+        : `${anchoredCardRow ? 'anchored' : 'history'}-${identity}`).replace(/[^A-Za-z0-9_-]/g, '-');
     const untitled = tx('Update', '', { passive: true });
     record.items.push({
         ...wordsOver(summary, { phase: 'working', headline: untitled, fullHeadline: untitled }),
@@ -863,10 +839,7 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
         ts: ts || '', sourceTs: row.ts || '', count: 1, dedupeKey: key, ...activity, ...occurrence,
         ...(anchoredCardRow ? { anchoredCardRow } : {}),
         ...(evolving ? source : { historyId: identity, historyPosition: row.history_position }),
-        // A child's ending takes its row's id too: a slot that adopted an ordinal leaves its first key to the next one,
-        // and the very row that ends the child may also be a line of its words.
-        lineKey: (evolving && !isCardRow ? `terminal-${key}${lifecycle ? `-${identity}` : ''}`
-            : `${anchoredCardRow ? 'anchored' : 'history'}-${identity}`).replace(/[^A-Za-z0-9_-]/g, '-'),
+        lineKey: record.items.some(line => line.lineKey === lineKey) ? `${lineKey}-end` : lineKey,
     });
     placeLastBySource(record);
     return true;
@@ -975,6 +948,17 @@ export function retireHistoryNodes(ids, { byId, due, held }, pending, seen, { re
         detached.replaceChildren();
     }
     return released;
+}
+
+/** Takes the lines of `released` rows off a card; false if it had none. A child's ending is told by its notice, by its saved ending and by the outcome
+ * a page shows, and Details add to it: its line stays, with no address, as long as its card does. */
+export function releaseLines(record, released) {
+    const leaves = line => released.has(line.historyId || line.sourceHistoryId), leaving = record.items.filter(leaves);
+    for (const line of leaving) {
+        if (line.childCause && line.dedupeKey?.startsWith('subagent-lifecycle:')) line.sourceHistoryId = undefined;
+    }
+    record.items = record.items.filter(line => !leaves(line));
+    return leaving.length > 0;
 }
 
 /** An exact node's gesture or portalled menu holds it. A room's range still holds its nodes while WebKit is inert.

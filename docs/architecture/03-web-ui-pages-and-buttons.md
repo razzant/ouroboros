@@ -71,7 +71,7 @@ Shared
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names
   layout.js, layers.js, host_telegram.js, telegram_reopen.js, keyboard_viewport.js, drawer_drag.js — wide or narrow; what lies over a page and how Escape, Back or a close control dismisses it; Telegram's header, Back button and safe areas; a Telegram window that a restart left without its address; a room above the on-screen keyboard; the drawer that follows a finger
   shell_motion.js, motion.js, room_retire.js, page_places.js — the motion between places; when a motion has ended and whether my human asked for less; a room that was left, kept whole but inactive; the scroll positions of what is hidden
-  page_icons.js, fluent_glyphs.js, segment_fill.js, ui_hint.js, toast.js — icons as SVG on a field of 20×20 and their paths from the Iconify `fluent` set; the fill that slides to the chosen option of a row; floating hints; short notices
+  page_icons.js, fluent_glyphs.js, segment_fill.js, ui_hint.js, toast.js, toast_geometry.js — icons as SVG on a field of 20×20 and their paths from the Iconify `fluent` set; the fill that slides to the chosen option of a row; floating hints; short notices, and what of the screen they cover
   api_client.js, ui_primitives.js, skill_card_renderer.js, skill_presentation.js, skill_sign_in.js — the calls to my server; safe form fields, escaping, tones and statuses; the cards of skills, their words, signing in to the services they declare
 ```
 

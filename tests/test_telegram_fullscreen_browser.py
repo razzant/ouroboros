@@ -242,16 +242,13 @@ def test_overlays_at_the_top_clear_telegrams_fullscreen_band_and_stay_put_in_a_b
     # The heads clear the band by the padding they always had; the bottoms clear the home indicator.
     assert reader['close'] == reader['title'] == band + 8 and reader['bodyBottomPad'] == 24 + bottom, measured
     assert image['close'] == band + 8 and image['bodyTopPad'] == band + 12 and image['bodyBottomPad'] == 16 + bottom, measured
-    if host == 'telegram':
-        assert 7 <= measured['toast'] - measured['headerBottom'] <= 9, measured
-    else:
-        assert measured['toast'] == 76 and measured['toast'] >= measured['headerBottom'] + 8, measured
+    assert 7 <= measured['toast'] - measured['headerBottom'] <= 9, measured  # one step under the room's bar, in any host
     assert measured['dialog']['top'] >= band + 33 and measured['dialog']['bottom'] <= 420, measured
     page.close()
 
 
 def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(shell_ui):
-    """A mounted notice follows the shared Main/Project row, not the reserve kept for a section or the open drawer."""
+    """A mounted notice follows the bar in front: Main's or a Project's shared row, a section's, the open drawer's first row."""
     page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34},
                                                           content={'top': 46}))
     boot(page, shell_ui)
@@ -261,6 +258,15 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
     stack = page.locator('#toast-stack')
     main_bar = page.locator('#page-chat.active .chat-page-header')
     project_bar = page.locator('.project-panel.open .project-panel-bar')
+    logs_bar = page.locator('#page-dashboard.active > .app-page-header')
+    drawer_row = page.locator('#primary-sidebar.open .nav-projects-header')
+    refused = []
+
+    def refuse(route):
+        refused.append(route.request.post_data_json)
+        route.fulfill(status=503, json={'error': 'Synthetic write outage'})
+
+    page.route('**/api/projects/gate-0/update', refuse)
 
     def stack_top():
         return stack.evaluate('(el) => el.getBoundingClientRect().top')
@@ -273,6 +279,7 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
         assert 7 <= toast_box['y'] - (box['y'] + box['height']) <= 9, (box, toast_box)
 
     clears_bar(main_bar)
+    assert stack_top() == pytest.approx(47 + 46 + 8, abs=1)
     page.keyboard.press('ControlOrMeta+f')
     search = page.locator('#page-chat .chat-find:not([hidden])')
     search.wait_for()
@@ -284,15 +291,13 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
     clears_bar(main_bar)
 
     open_drawer(page)
-    rest(page)
-    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    clears_bar(drawer_row)
     page.evaluate('Telegram.WebApp.BackButton.callback()')
     clears_bar(main_bar)
 
     open_nav(page, 'dashboard')
     page.locator('#page-dashboard [data-dashboard-tab="logs"]').click()
-    rest(page)
-    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    clears_bar(logs_bar)
     assert page.evaluate(ROW_FIT, 'dashboard')['pressable']
 
     open_project(page)  # a Project door can also open from a section
@@ -305,15 +310,15 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
     settle(page)
     # No reported host row: keep the full 44px touch band below the status bar.
     assert stack_top() == pytest.approx(47 + 44 + 8, abs=1)
+    clears_bar(project_bar)
 
     page.evaluate('window.__tg.insets({}, {top: 46})')
     page.evaluate('Telegram.WebApp.BackButton.callback()')
     page.locator('#page-dashboard.active').wait_for()
-    rest(page)
-    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    clears_bar(logs_bar)
     # A persistent notice can cover the middle of Main's row in the drawer. Click its visible picture instead.
     open_drawer(page)
-    rest(page)
+    clears_bar(drawer_row)
     assert notice.is_visible()
     shot(page, f'telegram-notice-in-drawer-{shell_ui["engine"]}')
     page.locator('#primary-sidebar .nav-row-main .nav-ouro-ava').click()
@@ -321,7 +326,124 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
     clears_bar(main_bar)
     notice.locator('.toast-dismiss').click()
     notice.wait_for(state='detached')
+
+    # A Pin of the first Project that was refused says so at once, and a finger still opens that Project beside it.
+    open_drawer(page)
+    rest(page)
+    first = page.locator('.nav-project-item[data-nav-project-id="gate-0"]')
+    first.locator('.nav-project-pin').focus()
+    page.keyboard.press('Enter')
+    failure = page.locator('#toast-stack .toast').filter(has_text='Could not save project pin')
+    failure.wait_for()
+    rest(page)
+    assert refused == [{'pinned': True}] and failure.is_visible()
+    shot(page, f'telegram-pin-refused-{shell_ui["engine"]}')
+    tap_center(page, first.locator('.nav-project-row'))
+    page.wait_for_function("() => window.__ouroLayers.top() === 'project'")
     page.close()
+
+
+@pytest.mark.parametrize('host', ['telegram', 'browser'])
+def test_a_notice_leaves_files_filter_and_settings_search_their_taps_under_the_bar(shell_ui, host):
+    """On a phone Files' filter stands under the bar (in fullscreen Telegram over the list itself, the location being in the
+    bar), as Settings' search heads its list: a standing notice is below either, and a finger's tap reaches the field."""
+    if host == 'telegram':
+        page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34},
+                                                              content={'top': 46}))
+    else:
+        page = seed_page(shell_ui, 390, 844, telegram=False)
+        page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(['A saved reply in a room.'] * 3)))
+    page.route('**/api/files/list*', lambda route: route.fulfill(json={
+        'root_path': '/home', 'path': '.', 'display_path': '/home', 'parent_path': '.', 'breadcrumb': [{'name': '/home', 'path': '.'}],
+        'entries': [{'name': 'notes.md', 'path': 'notes.md', 'type': 'file', 'size': 14}]}))
+    boot(page, shell_ui)
+    if host == 'telegram':
+        page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+    page.evaluate(TOAST)
+    notice = page.locator('#toast-stack .toast')
+    seen = {}
+
+    def under(case, place, row):
+        settle(page)
+        rest(page)
+        bar, at = page.locator(f'#page-{place} > .app-page-header').bounding_box(), notice.bounding_box()
+        # The lowest row it would cross: in a wide font, as on Linux, Files' switch has a row of its own under the filter.
+        rows = [one.bounding_box() for one in (row, *page.locator(f'#page-{place} .files-toolbar .ui-switch-field').all())]
+        crossed = [box for box in rows if box and box['x'] < at['x'] + at['width'] and at['x'] < box['x'] + box['width']]
+        seen[case] = {'bar': bar['y'] + bar['height'], 'row': max(crossed, key=lambda box: box['y'] + box['height']), 'notice': at}
+        shot(page, f'notice-under-{case}-{host}-{shell_ui["engine"]}')
+
+    for place, field in (('files', '#files-search'), ('settings', '#settings-search')):
+        open_nav(page, place)
+        row = page.locator(f'#page-{place} .ui-search').filter(has=page.locator(field))
+        under(place, place, row)
+        assert notice.is_visible()
+        tap_center(page, row)
+        assert page.evaluate('(field) => document.activeElement.matches(field)', field), (place, seen)
+        page.evaluate('() => document.activeElement.blur()')
+    if host == 'telegram':
+        # The filter's node moves between the list and the bar's strip after its registration, and the notice with it.
+        open_nav(page, 'files')
+        row = page.locator('#page-files .ui-search')
+        page.evaluate('window.__tg.exit()')
+        page.locator('#page-files .files-band .ui-search').wait_for()
+        under('left-fullscreen', 'files', row)
+        page.evaluate('window.__tg.enter()')
+        page.locator('#page-files .files-toolbar .ui-search').wait_for()
+        under('back-in-fullscreen', 'files', row)
+        # A word too narrow to reach the filter still keeps off the switch beside it; a wide font needs a wider phone for that.
+        page.set_viewport_size({'width': 430, 'height': 844})
+        notice.locator('.toast-dismiss').click()
+        notice.wait_for(state='detached')
+        page.evaluate("async () => { const { showToast } = await import('/static/modules/toast.js'); showToast('Done', 'info', { ttl: 0 }); }")
+        notice.wait_for()
+        under('switch', 'files', page.locator('#page-files .files-toolbar .ui-switch-field'))
+        filter_box = row.bounding_box()
+        assert seen['switch']['notice']['x'] > filter_box['x'] + filter_box['width'], ('the case: clear of the filter', seen)
+    facts(f'notice-under-rows-{host}-{shell_ui["engine"]}', seen)
+    for case, at in seen.items():
+        assert at['row']['y'] >= at['bar'] - 1, ('the case: the row stands under the bar', case, seen)
+        assert 7 <= at['notice']['y'] - at['row']['y'] - at['row']['height'] <= 9, (case, seen)
+    page.close()
+
+
+# Scrolls the list a field lies in and answers two frames after that scroll has ended (after 2 s where an engine never says so).
+SCROLL_LIST = """([field, top]) => new Promise((done) => {
+    let list = document.querySelector(field);
+    while (!(list.scrollHeight > list.clientHeight + 1 && ['auto', 'scroll'].includes(getComputedStyle(list).overflowY))) list = list.parentElement;
+    const ended = () => requestAnimationFrame(() => requestAnimationFrame(() => done(list.scrollTop)));
+    list.addEventListener('scrollend', ended, { once: true });
+    setTimeout(ended, 2000);
+    list.scrollTop = top;
+})"""
+
+
+def test_a_notice_finds_settings_search_again_where_a_scroll_ends(shell_ui):
+    """On a phone Settings' search scrolls with its list. Scrolled away, it leaves the notice its place under the bar; back at
+    the start it has the notice below it again and takes a tap. The notice is placed where each scroll ends."""
+    page = seed_page(shell_ui, 390, 844, telegram=False)
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(['A saved reply in a room.'] * 3)))
+    boot(page, shell_ui)
+    page.evaluate(TOAST)
+    open_nav(page, 'settings')
+    row = page.locator('#page-settings .ui-search').filter(has=page.locator('#settings-search'))
+    seen = {}
+    for case, top in (('start', None), ('away', 300), ('back', 0)):
+        at = 0 if top is None else page.evaluate(SCROLL_LIST, ['#settings-search', top])
+        settle(page)
+        rest(page)
+        bar, search, notice = (part.bounding_box() for part in (
+            page.locator('#page-settings > .app-page-header'), row, page.locator('#toast-stack .toast')))
+        seen[case] = {'at': at, 'bar': bar['y'] + bar['height'], 'search': search['y'] + search['height'], 'notice': notice['y']}
+    tap_center(page, row)
+    taken = page.evaluate("() => document.activeElement.matches('#settings-search')")
+    facts(f'notice-after-a-scroll-{shell_ui["engine"]}', seen)
+    page.close()
+    away = seen['away']
+    assert away['at'] > 100 and away['search'] < away['bar'], ('the case: the search has left', seen)
+    assert 7 <= away['notice'] - away['bar'] <= 9, ('NOTICE_RETURNS_UNDER_THE_BAR', seen)
+    assert all(7 <= at['notice'] - at['search'] <= 9 for at in (seen['start'], seen['back'])), ('NOTICE_BELOW_THE_SEARCH', seen)
+    assert taken, seen
 
 
 def test_a_notice_leaves_an_open_search_its_presses_when_telegrams_edges_arrive_late(shell_ui):
@@ -682,7 +804,8 @@ def test_a_docked_telegram_reader_and_dialog_stand_below_the_top_band(shell_ui):
     shot(page, f'{name}-dialog')
     reader = measured['reader']
     assert reader['top'] == band + 24 and reader['bottom'] == 768 - 24, measured  # centred in what the band leaves
-    assert measured['toast'] == 76 + band and measured['dialog']['top'] >= band, measured
+    assert 7 <= measured['toast'] - measured['headerBottom'] <= 9 and measured['headerBottom'] > band, measured
+    assert measured['dialog']['top'] >= band, measured
     page.close()
 
 

@@ -187,14 +187,17 @@ export function buildTimelineItemHtml(line, record) {
     // The line unfolds in place under the card's Details and chevron; a full text not read yet keeps its own command,
     // which reads it (chat.js fetchFullLineOutput) and stays until a read succeeds. Both words are the install's, read
     // through the seam (the overlay skips the card), and Details is the card's own code. Open and still owed, a line says
-    // it is loading only while its read runs; a child's cut words stay above what a refused one came to.
+    // it is loading only while its read runs; a child's cut words stay above what a refused one came to, and its command
+    // is held meanwhile, not taken away: a read that brings nothing changes only the words above it. Their row stands,
+    // hidden, before there are any, so the command pressed stays the same node with its focus. They keep to one line
+    // unless several parts are refused on a narrow screen (390px: the report and the error take two, 15px more).
     const owed = owesFullRead(line, record), readOwed = owed && !expanded;
     const readNote = !owed || !expanded ? '' : item._fetchingFull ? tr('chat.live.loading_full', 'Loading full output…')
         : item.report && (item.fullReadError || item.fetchedParts)
             ? (item.missingParts ?? CHILD_REPORT_PARTS.filter(part => item.report[`${part}Cut`]))
                 .map(part => tx(CHILD_READ_GAPS[part])).join(' ') : !item.fullField && item.fullReadError || '';
-    const readAction = expanded && owed && !item._fetchingFull && item.report
-        ? `<button type="button" class="btn btn-default btn-sm" data-live-line-read="${escapeHtmlAttr(item.lineKey)}">${escapeHtml(tr('chat.live.show_full', 'Show full'))}</button>` : '';
+    const readAction = expanded && owed && item.report
+        ? `<button type="button" class="btn btn-default btn-sm"${item._fetchingFull ? ' aria-disabled="true"' : ''} data-live-line-read="${escapeHtmlAttr(item.lineKey)}">${escapeHtml(tr('chat.live.show_full', 'Show full'))}</button>` : '';
     // A late-review row offers its exact applied review record (`cardRowSummary`).
     const evidenceHtml = item.serviceStop ? serviceOutputLinksHtml(item.serviceStop.links) : evidenceLinkHtml(item.evidenceRef);
     const plainBody = item.bodyFormat === 'text' || item.cardReview?.kind === 'merge_review' || Boolean(item.serviceStop);
@@ -235,7 +238,7 @@ export function buildTimelineItemHtml(line, record) {
             ${headHtml}
             ${delegated ? `<div class="chat-live-line-body chat-delegated-activity" id="${escapeHtmlAttr(bodyId)}">${delegatedActivityBodyHtml(delegated, { expanded })}</div>`
         : displayBody || evidenceHtml ? `<div class="chat-live-line-body${showingFetched ? ' chat-live-line-body-full scroll-fade-y' : ''}"${plainBody ? ' data-body-format="text"' : ''} id="${escapeHtmlAttr(bodyId)}">${bodyHtml}${evidenceHtml}</div>` : ''}
-            ${readNote ? `<div class="chat-live-line-loading" role="status">${escapeHtml(readNote)}</div>` : ''}${readAction}
+            ${readNote || readAction ? `<div class="chat-live-line-loading" role="status"${readNote ? '' : ' hidden'}>${escapeHtml(readNote)}</div>` : ''}${readAction}
         </div>
     `;
 }

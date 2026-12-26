@@ -43,8 +43,9 @@ from ouroboros.loop_round_limits import (_coarsen_memory_view, _measure_trial_ca
 from ouroboros.observability import new_execution_id
 from ouroboros.physical_attempt_context import shown_fields
 from ouroboros.primary_route_observation import (
-    _record_authoring_handover as _record_authoring_handover, failed_attempt_facts, observe_authoring_response,
-    project_fallback_trial, tell_failed_attempt, tell_fallback_trial, unasked_refusal_row, with_refusal_facts)
+    _record_authoring_handover as _record_authoring_handover, failed_attempt_facts,
+    observe_authoring_response, primary_departed_on_content_refusal, project_fallback_trial,
+    tell_failed_attempt, tell_fallback_trial, unasked_refusal_row, update_primary_departure_cause, with_refusal_facts)
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix,
                                          restore_view_stamps, rewrite_epoch, rewrite_view, view_stamps, with_attempt_prefix)
@@ -212,6 +213,11 @@ def _run_cross_model_fallback_chain(
             publish_rebound_view(tools, plan, mode, messages, tool_schemas, source[3], shown)
         role = getattr(plan, "model_role", None) or call.model_role
         is_primary = call.fallback_is_primary
+        entry_role = str(getattr(context_fit_plan, "model_role", "") or getattr(slot, "primary_route", {}).get("role", "") or "main")
+        update_primary_departure_cause(
+            accumulated_usage, slot, model=model, use_local=local, role=role,
+            entry_model=entry_model, entry_use_local=active_use_local, entry_role=entry_role,
+            entry_failure=entry_failure, round_idx=round_idx, answered=answered, waiter=waiter)
         slot._route_facts_pending = "" if is_primary else route_facts_text(slot, model=model, use_local=local, role=role,
             failed_model=entry_model, failure=entry_failure, waiter=waiter, usage=accumulated_usage,
             round_idx=round_idx, answered=answered, own_call=own_call)
@@ -352,7 +358,7 @@ def _run_cross_model_fallback_chain(
             restore_acting_view()
             from ouroboros.llm_substitution import received_parameter_refusal
 
-            if (entry_failure.get("resource_refusal") or entry_kind == CODEX_CONTENT_POLICY_DENIED or received_parameter_refusal(entry_failure)
+            if (entry_failure.get("resource_refusal") or entry_kind in (CODEX_CONTENT_POLICY_DENIED, "content_filter") or received_parameter_refusal(entry_failure)
                     or received_parameter_refusal(failure_facts(accumulated_usage))):
                 accumulated_usage["_acting_route_failure"] = entry_failure
         else:
@@ -362,7 +368,7 @@ def _run_cross_model_fallback_chain(
         kept_entry = failed is not None and not (answered or exhausted)
         restore_cause, skip, reached = False, None, failure_facts(accumulated_usage)  # the card superseded that walk's end
     if (msg is None and terminal_deferral is not None and not _own_wait()
-            and accumulated_usage.get("_last_llm_error_kind") not in (CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD)):
+            and accumulated_usage.get("_last_llm_error_kind") not in (CODEX_CONTENT_POLICY_DENIED, "content_filter", HOST_DISPATCH_WITHHELD)):
         accumulated_usage[RESOURCE_REFUSAL_KEY] = terminal_deferral.terminal(
             owner_wait="not_asked" if terminal_deferral is deferred and _asks_owner() else "not_allowed",
             fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped}])  # not sent, not tried
@@ -759,7 +765,10 @@ def _measure_round_main_fit(
     automatic_pass_used: bool,
 ) -> Any:
     if trial := getattr(ctx, "fallback_trial", None):
-        ctx.fallback_trial = project_fallback_trial(ctx.messages, ctx.tool_schemas, trial)
+        from ouroboros.model_wait import current_model_wait
+        ctx.fallback_trial = project_fallback_trial(
+            ctx.messages, ctx.tool_schemas, trial,
+            hide_wait=primary_departed_on_content_refusal(ctx.accumulated_usage, ctx.tools._ctx, current_model_wait()))
     plan = ctx.context_fit_plan
     if plan is None or str(ctx.active_model or "") != str(getattr(plan, "model", "") or ""):
         return forget_attempt_prefix(ctx)  # unmeasured: no fact, and no earlier candidate waits for this answer

@@ -3,9 +3,9 @@
 One floor for every writer and every kind (``sort_rows``, ``knows``): a record takes a row its author was shown
 whole or read, a row of the author's own work (its own bound output) and the opening that work was delivered; a
 finished work's task rows and established replies it takes through that work's gist when the gist was carried whole
-(``record["gists"]``), kept apart from the rows read; everything else is left where it stood, and only a delegated
-author is kept from running work. ``bound`` applies it to a page's covers and names what stayed open with its exact
-readers; ``restrict`` rebuilds covers over exactly what is kept; a telling sorts its own rows the same way
+(``record["gists"]``), the host's facts of a finished work with its end, both kept apart from the rows read;
+everything else is left where it stood, and only a delegated author is kept from running work. ``bound`` applies it
+to a page's covers and names what stayed open with its exact readers; ``restrict`` rebuilds covers over exactly what is kept; a telling sorts its own rows the same way
 (``tools.chronicle_telling``). ``foldable`` names the records a delegated part may not fold because they are another
 writer's.
 
@@ -115,7 +115,7 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     return restrict(covers, kept, notes=held, note_tasks=[note_tasks[ref] for ref in held]), kept, left
 
 
-READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
+READ, GIST, ENDED, UNREAD, RUNNING = "read", "gist", "ended", "unread", "running"
 UNREAD_LEFT, RUNNING_LEFT = "not shown to this writer whole or read", "running work"
 _ReaderRow = TypeVar("_ReaderRow")
 _Placed = Tuple[Any, Tuple[Any, Any, int]]  # (room, (address, row, stream position))
@@ -138,8 +138,8 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     """``(covers, rows, left, words)``: a page's covers under the one read floor, whoever writes it, less my human's
     messages it neither quotes whole nor names (``words``: what ``owner_words`` left standing, its quotes, its fact).
 
-    Kept: the rows ``sort_rows`` names read or taken through a finished work's gist (those counted on the covers as
-    ``through_gist``, as a telling counts them, never as rows read), each in its own room, and the notes the writer
+    Kept: the rows ``sort_rows`` names read or taken with a finished work (those noted on the covers as
+    ``through_gist``, as a telling notes them, never as rows read), each in its own room, and the notes the writer
     knows (``knows``). A delegated writer keeps no row or note of running work, a row without a task included when
     its ``task_ids`` selector named a running task. ``left`` names, by reason, how many rows stayed open, their
     first and last address and one exact reader a room; the notes left by id. Nothing kept raises ``NotShown``."""
@@ -153,11 +153,14 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
         selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
     free, *words = owner_words(root, author, lineage, groups[READ] + groups[GIST], quotes=quotes, told=told,
                                unread=groups[UNREAD])
-    taken, gist = ({id(entry) for _room, entry in items} for items in (free, groups[GIST]))
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if delegated(author) and notes else set()
+    store = ChronicleStore(root) if notes else None
+    found = {ref: store.get(ref[5:]) or {} for ref in notes}
+    held = [ref for ref in notes if knows(record, author, {**found[ref], "id": ref[5:]})
+            and str(found[ref].get("task_id") or "") not in busy]
+    taken = {id(entry) for _room, entry in with_facts(groups, free, beside=bool(held))}
     kept = [entry for entry in rows if id(entry) in taken]
-    through = [entry for entry in rows if id(entry) in gist]
     left: Dict[str, Any] = {}
     reasons = ((UNREAD_LEFT, groups[UNREAD]), (RUNNING_LEFT, groups[RUNNING]))
     if covers.get("mode") in ("tasks", "conversation"):
@@ -171,22 +174,57 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
             left[reason] = {"count": len(items), "from": chat_chain.format_address(items[0][1][0]),
                             "to": chat_chain.format_address(items[-1][1][0]),
                             "readers": [f"memory_read(room_id='{where}', rows=true, from='"
-                                        f"{chat_chain.format_address(held[0][0])}', to='"
-                                        f"{chat_chain.format_address(held[-1][0])}')" for where, held in by_room.items()]}
-    store = ChronicleStore(root) if notes else None
-    found = {ref: store.get(ref[5:]) or {} for ref in notes}
-    held = [ref for ref in notes if knows(record, author, {**found[ref], "id": ref[5:]})
-            and str(found[ref].get("task_id") or "") not in busy]
+                                        f"{chat_chain.format_address(span[0][0])}', to='"
+                                        f"{chat_chain.format_address(span[-1][0])}')" for where, span in by_room.items()]}
     if len(held) < len(notes):
         left[NOTES_LEFT] = [ref[5:] for ref in notes if ref not in held]
     if not kept and not held:
         raise NotShown(left, words[0], words[2])
     out = restrict(covers, kept, notes=held, note_tasks=[str(found[ref].get("task_id") or "") for ref in held])
-    if through:
-        gists = record.get("gists") or {}
-        out["through_gist"] = {"count": len(through), "task_ids": sorted({task for entry in through for task in (
-            str(entry[1].get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id")) if task in gists})}
+    if through := told_through(record, groups):
+        out["through_gist"] = through
     return out, kept, left, words
+
+
+def with_facts(groups: Dict[str, Any], taken: List[_Placed], *, beside: bool) -> List[_Placed]:
+    """The rows a record takes: ``taken`` and, beside them or a note or record it tells (``beside``), the host's facts of ended
+    work (``ENDED``), which then leave ``UNREAD``. A record that tells nothing else takes none: that write is refused as before."""
+    if not (taken or beside):
+        groups[ENDED] = []
+        return taken
+    facts = set(map(id, groups[ENDED]))
+    groups[UNREAD] = [placed for placed in groups[UNREAD] if id(placed) not in facts]
+    return taken + groups[ENDED]
+
+
+def told_through(record: Mapping[str, Any], groups: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """What a record notes of the rows it took with their finished work, never as rows read: how many through a gist and of
+    which tasks, and under ``host_facts`` how many ``ENDED`` ones, each of their works with how it ended."""
+    gists, facts = record.get("gists") or {}, groups[ENDED]
+    if not (groups[GIST] or facts):
+        return None
+    through = {"count": len(groups[GIST]), "task_ids": sorted({task for _room, entry in groups[GIST] for task in (
+        str(entry[1].get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id")) if task in gists})}
+    return {**through, "host_facts": {"count": len(facts), "works": {
+        work: groups["ends"][work] for work in sorted({_work(entry[1]) for _room, entry in facts})}}} if facts else through
+
+
+def _work(row: Mapping[str, Any]) -> str:
+    return str(row.get("root_task_id") or row.get("task_id") or "")
+
+
+def _ended(root: Any, works: Iterable[str]) -> Tuple[Dict[str, str], set]:
+    """``({work: how it ended}, tasks not at an end)``: the works whose newest finish row names an end, but one the saved state
+    of its task says goes on (it runs again, sleeps, is paused or held)."""
+    from ouroboros.memory_inventory import terminal_rows
+    from ouroboros.task_status import FINAL_STATUSES
+    from ouroboros.task_store import task_facts
+
+    works = set(works) - {""}
+    ends = {str(meta["task_id"]): str(status) for _address, meta, _pos, status in terminal_rows(root, tasks=works)} if works else {}
+    final = sorted(FINAL_STATUSES)
+    live = set(task_facts(root, where=f"status NOT IN ({','.join('?' * len(final))})", params=final)) if ends else set()
+    return {work: how for work, how in ends.items() if how in FINAL_STATUSES and work not in live}, live
 
 
 def delegated(author: Mapping[str, Any]) -> bool:
@@ -201,8 +239,8 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
               entries: Iterable[Tuple[str, Tuple[Dict[str, Any], Dict[str, Any], int]]],
               lineage: Optional[Mapping[str, Any]] = None, opening: Iterable[str] = (),
               selected: Optional[Mapping[str, Iterable[str]]] = None
-              ) -> Dict[str, List[Tuple[str, Tuple[Any, Any, int]]]]:
-    """Each ``(room, (address, row, pos))`` under one of four names, for any writer:
+              ) -> Dict[str, Any]:
+    """Each ``(room, (address, row, pos))`` under one of four names, for any writer, and some of the last under a fifth:
 
     - ``running``: a row of running work, for a delegated writer only (as ``bound_delegated`` keeps it): by the
       row's own task, or, for a row that names no task (the opening a work was given, found through its binding),
@@ -215,7 +253,10 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
     - ``gist``: a row of a finished work whose gist the writer was carried whole, at or before that gist: one that
       stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read, nor
       one another attempt of that work wrote (a Retry): that gist does not tell it;
-    - ``unread``: the rest, a human row of such a work among them."""
+    - ``unread``: the rest, a human row of such a work among them;
+    - ``ended``: of these, the host's facts about a work that has ended (``ends`` says how), but the row that holds its gist.
+      Nobody retells them and no view draws them as rows, so nobody was ever shown one: they stayed open for good after all
+      of their conversation had been told, and its line with them (``with_facts`` says where they go)."""
     from ouroboros.dialogue_provenance import row_class
     from ouroboros.memory_inventory import membership_facts, row_meta, rooms_of_row
     from ouroboros.project_completion_facts import recorded_attempt
@@ -223,8 +264,8 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
 
     entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
     busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
-    gists, out = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}
-    projects, facts = _project_chats(root), cache(lambda: membership_facts(root))
+    gists, out, facts = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}, []
+    projects, members = _project_chats(root), cache(lambda: membership_facts(root))
     for room, entry in entries:
         address, row, pos = entry
         tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
@@ -236,7 +277,7 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
                 (selected or {}).get(address.get("row_sha256"), ())):
             name = RUNNING
         elif ((own and own in tasks and cls["author"].get("kind") != "human") or address.get("row_sha256") in first
-              or any(_shown_row(record, each, entry, cls["lane"], projects) for each in {room, *rooms_of_row(row_meta(row), facts())})):
+              or any(_shown_row(record, each, entry, cls["lane"], projects) for each in {room, *rooms_of_row(row_meta(row), members())})):
             name = READ  # in any room where it stands
         elif told is not None and (cls["lane"] != 1 or cls["author"].get("kind") == "ouroboros"
                                    and pos in (told.get("replies") or {}).get(room, ())):
@@ -244,7 +285,11 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
         else:
             name = UNREAD
         out[name].append((room, entry))
-    return out
+        if name == UNREAD and cls["lane"] != 1 and cls["author"].get("kind") == "host" and not row.get("wake_summary"):
+            facts.append(out[name][-1])
+    ends, live = _ended(root, {_work(entry[1]) for _room, entry in facts})
+    return {**out, ENDED: [placed for placed in facts if _work(placed[1][1]) in ends and str(placed[1][1].get("task_id")) not in live],
+            "ends": ends}
 
 
 def message_code(address: Any) -> str:

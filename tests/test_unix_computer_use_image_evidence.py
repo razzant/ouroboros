@@ -37,8 +37,10 @@ class _Bridge:
     """``screen`` is what the stream delivers, ``window`` what one more sample finds. ``answer`` is how that request
     ends; ``silent`` keeps its handler for a late answer. A buffer is its own RGB bytes, and the PNG is made of them."""
 
-    def __init__(self, png):
-        self.png, self.now, self.grant, self.bounds = png, 100.0, "granted", (0.0, 0.0, float(W), float(H))
+    def __init__(self, png, points=1):  # ``points`` of the window to one pixel of its picture
+        self.png, self.now, self.grant = png, 100.0, "granted"
+        self.bounds = (0.0, 0.0, float(W * points), float(H * points))
+        self.reported = {**REPORTED, "content_scale": 1 / points}
         self.screen = self.window = bytes((40, 128, 192)) * (W * H)
         self.answer, self.stop_answers, self.stills, self.stops = "same", True, 0, 0
         self.stores, self.handlers = [], []
@@ -46,7 +48,7 @@ class _Bridge:
 
     def sample(self, status="complete", **changes):
         if status == "complete":
-            changes = {"buffer": self.screen, "width": W, "height": H, "reported": REPORTED, **changes}
+            changes = {"buffer": self.screen, "width": W, "height": H, "reported": self.reported, **changes}
         self.stores[-1].accept(status, **{"display_s": self.now, **changes})
 
     def screen_recording(self):
@@ -82,7 +84,7 @@ class _Bridge:
         return "filter"
 
     def content_size(self, content_filter):
-        return float(W), float(H), 1.0
+        return *self.bounds[2:], 1.0
 
     def stream_configuration(self, width, height):
         return "config", {"width": width, "height": height}
@@ -157,6 +159,12 @@ def _record():
             "save": _button(20)}
 
 
+def _half_size(**buttons):
+    """A window shown at half size, two of its points to one pixel, with these buttons at (x, y, w, h) points."""
+    nodes = {name: {**_button(0), "title": name, "pos": rect[:2], "size": rect[2:]} for name, rect in buttons.items()}
+    return {"win": {**_window(*buttons), "size": (2 * W, 2 * H)}, **nodes}
+
+
 def _stop(answer="", during=None):
     asked = []
 
@@ -206,8 +214,8 @@ class _Desk:
 def rig(stream, monkeypatch):
     made = []
 
-    def build(nodes=None, at=(15, 13), click=True):
-        bridge, ax = _Bridge(stream.frames.png), _AX(nodes or _editor(), windows=["win"])
+    def build(nodes=None, at=(15, 13), click=True, points=1):
+        bridge, ax = _Bridge(stream.frames.png, points), _AX(nodes or _editor(), windows=["win"])
         native = stream.capture.load_native()
         for name, value in {"_AX": lambda: ax, "front_app": lambda: {"pid": 99},
                             "resolve_target": lambda query: ({"app": query, "pid": 11, "app_id": "e"}, None)}.items():
@@ -242,6 +250,17 @@ def test_an_unchanged_still_window_is_confirmed_and_pressed_once(rig):
     assert facts["ok"] is True and facts["dispatch"] == "performed" and facts["fresh_evidence"] == "still", facts
     assert len(desk.step.asked) == 1 and desk.bridge.stills == 2 and desk.ax.performed == [("save", "AXPress")]
     assert desk.click()["reason"] == "stale_click_frame" and len(desk.ax.performed) == 1
+
+
+def test_a_still_window_that_changed_since_its_survey_is_not_paired(rig):
+    desk = rig()
+    desk.unpair()
+    desk.bridge.window = _painted(desk.bridge.window, 0, 0)  # the stream still holds the earlier picture
+    facts, png = desk.frame()
+    assert png == desk.bridge.png(W, H, desk.bridge.screen) and desk.bridge.stills == 1, facts
+    assert facts["click"] == facts["click_binding"] == "ax_frame_unproven", facts
+    desk.token = facts["click_frame"]
+    assert desk.click()["reason"] == "ax_frame_unproven" and desk.ax.performed == []
 
 
 def test_the_streams_own_later_report_is_enough(rig):
@@ -365,6 +384,47 @@ def test_pointing_reads_the_held_sample_and_keeps_the_token(rig):
     facts = controller.locate({"click_frame": desk.token, "x": 15, "y": 13})
     assert facts["ok"] is True and facts["click_frame"] == "kept" and desk.bridge.stills == 0, facts
     assert desk.click()["ok"] is True
+
+
+_MEETING = {"left": (10, 10, 21, 20), "right": (31, 10, 20, 20)}  # they meet at 31 points, the middle of pixel 15
+_FRACTIONS = {"save": (20.5, 10.25, 10.25, 20.5)}
+
+
+@pytest.mark.parametrize(("buttons", "pixel", "meant"), [
+    (_MEETING, (15, 10), "left"), (_MEETING, (16, 10), "right"),
+    (_FRACTIONS, (15, 15), "save"), (_FRACTIONS, (10, 5), None)],
+    ids=["before_the_seam", "after_it", "inside_a_fraction", "outside_it"])
+def test_point_names_the_control_that_a_click_on_the_same_pixel_presses(rig, buttons, pixel, meant):
+    """At half size a pixel is two points wide, so its corner and its middle can lie on two controls."""
+    desk = rig(_half_size(**buttons), at=pixel, points=2).serve()
+    session = desk.sessions._sessions[desk.sid]
+    store, frame = session["store"], session["store"].frame
+    shown = SimpleNamespace(seq=frame["seq"], discards=store.discards, epoch=frame["mapping_epoch"], size=(W, H),
+                            reported=frame["reported"])
+    named = desk.sessions.preview_locate(desk.sid, session, shown, desk.bridge.screen, pixel)
+    assert named["ok"] is True and (named["control"] or {"label": None})["label"] == meant, named
+    pressed = desk.click()
+    assert desk.ax.performed == ([(meant, "AXPress")] if meant else []), pressed
+
+
+@pytest.mark.parametrize("click", [True, False], ids=["vouched", "capture_only"])
+def test_a_served_images_ages_run_until_its_answer_leaves(rig, click):
+    """Its encoding counts in both: the age of its sample and that of the last word that the window shows it."""
+    desk = rig(click=click)
+    shown = desk.bridge.now  # the rig's one sample was displayed at this moment; one clock drives everything here
+    desk.bridge.now += 1
+    word, store = desk.bridge.now, desk.sessions._sessions[desk.sid]["store"]
+    snapshot = store.snapshot
+
+    def dated():  # as a capture does that heard one second later that nothing had changed
+        held, facts = snapshot()
+        return held and {**held, "confirmed_age_ms": (desk.bridge.now - word) * 1000}, facts
+
+    store.snapshot = dated
+    desk.bridge.on_write = lambda: setattr(desk.bridge, "now", desk.bridge.now + 3)
+    facts, png = desk.frame()
+    ages = [(desk.bridge.now - moment) * 1000 for moment in (shown, word)]
+    assert png is not None and [facts["frame_age_ms"], facts["confirmed_age_ms"]] == pytest.approx(ages, abs=0.2), facts
 
 
 def test_an_unknown_press_is_not_made_again(rig):
@@ -616,6 +676,74 @@ def test_another_native_error_is_not_a_permission_refusal(rig, answer):
     facts = desk.click()
     assert facts["reason"] == "view_unproven" and "refusal" not in facts, facts
     assert desk.bridge.stores[0].stop is None and desk.bridge.stops == 0
+
+
+# --- the person watching -----------------------------------------------------------------------------------------
+
+
+def _watch_once(desk, pictures=2):
+    """Two seconds of silence, what a Live read then asks for, and the pictures the stream gives after the still."""
+    [entry] = desk.sessions.preview_sessions()
+    desk.bridge.now += 2
+    entry["wake"]()
+    for _ in range(pictures):
+        desk.bridge.now += 0.1
+        desk.bridge.sample()
+    return entry["store"]
+
+
+@pytest.mark.parametrize("click", [True, False], ids=["can_act", "capture_only"])
+def test_a_still_wakes_the_stream_of_every_watched_window(rig, click):
+    """The still differs from the held picture in one corner, as on macOS 26.4: only the stream's own picture counts."""
+    desk = rig(click=click)
+    bridge = desk.bridge
+    bridge.window = _painted(bridge.window, 0, 0)
+    store = _watch_once(desk, pictures=0)
+    held, facts = store.snapshot()
+    assert (bridge.stills, facts["seq"], held["confirmed_age_ms"]) == (1, 1, 2000.0)
+    bridge.sample()
+    held, facts = store.snapshot()
+    assert (facts["seq"], held["confirmed_age_ms"]) == (1, 0.0)
+
+
+def test_watching_a_still_window_leaves_the_tasks_picture_survey_and_click_as_they_were(rig):
+    desk = rig().serve()
+    evidence = desk.sessions._sessions[desk.sid]["controller"].evidence
+    survey = evidence.issued
+    for _ in range(3):
+        _watch_once(desk)
+    facts, png = desk.sessions.frame({"after_seq": 1}, step=_stop())
+    assert png is None and facts["reason"] == "no_newer_frame", facts
+    desk.serve()
+    assert survey is not None and evidence.issued is survey, "the window was not read again"
+    store = _watch_once(desk)
+    facts = desk.click()
+    assert facts["ok"] is True and store.seq == 1, facts
+    assert desk.ax.performed == [("save", "AXPress")]
+
+
+def test_a_survey_is_proved_by_the_repeat_that_its_own_still_wakes(rig):
+    """Over a real still window the click's still differs in the rounded corners: the woken picture is the only proof."""
+    desk = rig()
+    bridge = desk.bridge
+    bridge.window = _painted(bridge.window, 0, 0)
+    store = _watch_once(desk)
+    desk.unpair()
+    bridge.every_pump = lambda: bridge.stills == 2 and bridge.sample()
+    desk.serve()
+    assert (bridge.stills, store.seq) == (2, 1)
+
+
+@pytest.mark.parametrize(("how", "stills"), [("preflight", 1), ("native", 2)])
+def test_a_grant_taken_away_between_two_viewers_stills_ends_the_view(rig, how, stills):
+    desk = rig(click=False)
+    store = _watch_once(desk)
+    _refuse(desk.bridge, how)
+    _watch_once(desk, pictures=0)
+    assert desk.bridge.stills == stills and store.stop["reason"] == DENIED
+    assert desk.sessions.preview_sessions() == []
+    desk.sessions.tick()
+    assert desk.bridge.stops == 1
 
 
 # --- the pointer -------------------------------------------------------------------------------------------------

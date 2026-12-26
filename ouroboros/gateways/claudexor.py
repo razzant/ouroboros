@@ -984,7 +984,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
 
     def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None, timeline_facts: bool = False) -> Dict[str, Any]:
         body = self._request("GET", f"/v2/runs/{run_id}{self.TIMELINE_FACTS_QUERY if timeline_facts else ''}",
-                             timeout_sec=timeout_sec, headers=metadata.ACCOUNT_CREDITS_DETAIL)
+                             timeout_sec=timeout_sec, headers=metadata.RUN_DETAIL_HEADERS)
         return body if isinstance(body, dict) else {}
 
     def open_run_events(self, run_id: str, after_seq: int) -> Any:

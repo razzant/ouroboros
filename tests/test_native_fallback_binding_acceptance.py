@@ -1083,8 +1083,8 @@ def test_another_account_of_the_declined_model_is_no_route_that_follows_the_spar
 
 @pytest.mark.parametrize("before", [[], [A]], ids=["first-failure", "mid-walk"])
 @pytest.mark.parametrize("metadata, walks", [
-    ({"presence": {"binding_id": "place"}}, False),                    # the speaker, and a promoted root answering there
-    ({"presence_binding_authority": {"binding_id": "place"}}, False),  # its helper, which never carries the speaker's key
+    ({"presence": {"binding_id": "place"}}, True),                     # owner decision: Presence walks configured fallbacks too
+    ({"presence_binding_authority": {"binding_id": "place"}}, True),   # its helper walks configured fallbacks too
     ({"presence_binding_relation": {"binding_id": "place"}}, True),    # the owner's own work related to the place
     ({}, True)], ids=["speaker", "helper", "owner-related", "owner"])
 def test_only_work_acting_for_a_place_keeps_its_denial_terminal(main_call, monkeypatch, metadata, walks, before):
@@ -1333,11 +1333,105 @@ def test_claudexor_received_event_without_http_status(setup, vendor_fields, kind
 
 
 def test_without_a_typed_denial_the_round_redials_as_it_always_did(main_call, monkeypatch):
-    """W5 (control): the W4 sequence with an ordinary content filter in place of the denial behaves as the base release:
-    the primary's own refusal holds nothing back, and the redial after the wait is the base's (there, the primary)."""
+    """W5 (control): the W4 sequence with a non-refusal error in place of a content refusal behaves as the base release:
+    the primary's own failure holds nothing back, and the redial after the wait is the base's (there, the primary)."""
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                         {A: [_BAD, _says("never")], B: [_BAD], C: [_LOST] * 8 + [_says("third")]},
+                         accounts=("account-b", "account-c"))
+    assert run.models[:4] == [A, B, C, A] and run.waits == [4.0]
+
+
+def test_content_filter_refusal_shares_strict_denial_lifecycle(main_call, monkeypatch):
+    """Any content refusal (content_filter from Claude/API or Codex cyber_policy) enforces the unified denial
+    lifecycle: zero same-round redial and zero recovery wait beside an unknown attempt."""
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
                          {A: [_BAD, _says("never")], B: [_FILTERED], C: [_LOST] * 8 + [_says("third")]},
                          accounts=("account-b", "account-c"))
-    assert run.models[:4] == [A, B, C, A] and run.waits == [4.0]
+    assert run.models == [A, B, C] and run.waits == [] and run.source == "provider_outcome_unknown_no_resend"
+
+
+def test_claude_mid_launch_content_refusal_falls_back_with_telemetry_and_no_account_penalty(main_call, monkeypatch):
+    """A settled Claudexor Claude mid-launch refusal_retry short-circuits without account rotation, falls back
+    immediately to the configured spare, records refusal telemetry on llm_api_error, and sets _primary_departure_cause."""
+    import json
+    from tests._native_model_testing import result as engine_result
+
+    claude_refusal = (
+        {
+            **engine_result(
+                outcome="failed",
+                route={"source": "claude", "credentialProfileId": "account-a", "accountFingerprint": None, "model": "claude-opus-5-6"},
+                problem={
+                    "code": "provider_refused",
+                    "message": "Claude declined the content of this request (frontier_llm).",
+                    "retryable": False,
+                    "context": {
+                        "stopReason": "refusal",
+                        "refusalCategory": "frontier_llm",
+                        "midLaunchRefusal": True,
+                        "refusalRetries": 1,
+                        "failure": {"cause": "content_refusal", "scope": "request", "generation": "started"},
+                    },
+                },
+            ),
+            "message": None,
+        },
+        "response_received",
+    )
+    run = _scripted_round(
+        main_call, monkeypatch, [SIBLING],
+        {A: [claude_refusal, _says("never")], B: [_says("codex-saved")]},
+        accounts=("account-a", "account-b"),
+    )
+    assert run.text == "codex-saved" and run.models == [A, B]
+    events = [json.loads(line) for line in (main_call[0].drive_logs / "events.jsonl").read_text().splitlines()]
+    api_err = next(e for e in events if e.get("type") == "llm_api_error" and e.get("error_kind") == "content_filter")
+    assert api_err["refusal_category"] == "frontier_llm"
+    assert api_err["mid_launch_refusal"] is True
+    assert api_err["refusal_retries"] == 1
+    dep = run.usage.get("_primary_departure_cause")
+    assert isinstance(dep, dict) and dep.get("cause") == "content_filter"
+
+
+def test_review_regressions_locality_unproved_scope_empty_refusal_and_salvage(tmp_path):
+    """Regression locks from dual-model review:
+    - remote vs local same-selector model_identity stays distinct (never excludes local fallback)
+    - unproved scope='account' / retryable=True content_refusal is not classified as content_filter
+    - empty reply with msg.refusal + finish_reason='stop' classifies as provider_content_refusal
+    - latest_llm_response_text never resurrects rejected content_filter payloads as host_salvage."""
+    from ouroboros.failure_classification import classify_claudexor_failure_fact
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.loop_llm_call import _classify_empty_response
+    from ouroboros.loop_routes import model_identity
+    from ouroboros.observability import latest_llm_response_text, persist_call
+
+    # 1. Locality-preserving identity for API selectors (and always tuple, never str chars)
+    rem = model_identity("openai::gpt-5", False)
+    loc = model_identity("openai::gpt-5", True)
+    assert isinstance(rem, tuple) and isinstance(loc, tuple) and rem != loc
+
+    # 2. Unproved scope=account / retryable=True does NOT trigger content_filter
+    unproved = ClaudexorModelError({
+        "code": "provider_refused", "message": "account policy", "retryable": False,
+        "context": {"failure": {"cause": "content_refusal", "scope": "account", "generation": "unknown"}},
+    })
+    assert classify_claudexor_failure_fact(unproved, 403) is None
+
+    # 3. Empty reply with message.refusal + finish_reason='stop'
+    assert _classify_empty_response(
+        {"prompt_tokens": 5, "response_finish_reason": "stop"},
+        {"role": "assistant", "content": "", "refusal": "Cannot assist."},
+    ) == ("provider_content_refusal", False, True)
+
+    # 4. latest_llm_response_text skips rejected content_filter payloads
+    drive = tmp_path / "drive"
+    persist_call(
+        drive, task_id="t-salv", call_id="llm_0001_response", call_type="llm_response",
+        payload={
+            "message": {"role": "assistant", "content": '{"verdict":"PASS"}'},
+            "usage": {"response_finish_reason": "content_filter"},
+        },
+    )
+    assert latest_llm_response_text(drive, "t-salv") == ""
 
 
