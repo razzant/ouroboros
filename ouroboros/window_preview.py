@@ -1,4 +1,6 @@
-"""Desktop App Cast reads the task's existing window producer, outside MCP.
+"""Carries pictures and commands of the Window panel between the gateway and a window server through a private socket.
+
+Desktop App Cast reads the task's existing window producer, outside MCP.
 
 Socket names are discovery hints, not credentials. The gateway first binds the
 owner's request to a current room, physical worker and attempt; this module

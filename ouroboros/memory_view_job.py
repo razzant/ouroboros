@@ -139,7 +139,7 @@ def core_fingerprint(payload: dict, snapshot: Optional[mv.MemoryViewSnapshot]) -
 # --- the job ---------------------------------------------------------------------------------------
 
 JOBS_SINCE: Optional[float] = None  # when this pool worker began (``worker_process.worker_main``); None: no jobs here
-LAST_JOB: dict = {}  # the last job's own measures (its peak size, seconds), for the worker's report
+LAST_JOB: dict = {}  # the last job's own measures (its peak size, seconds, processor seconds), for the worker's report
 _jobs: set = set()  # the jobs this process waits for now (a worker runs one task: one)
 _ENTRY = ("-m", "ouroboros.memory_view_job")  # the job's program, after its interpreter
 _EXIT_SEC = 5.0  # a job that delivered its whole view gets this long to exit by itself before its tree is ended
@@ -340,7 +340,8 @@ def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
         rendered[:] = head["rendered"]
     context_timing.join_window(head["window"])
     LAST_JOB.clear()
-    LAST_JOB.update(peak_bytes=ended.get("peak_bytes"), seconds=round(time.monotonic() - started, 3))
+    LAST_JOB.update(peak_bytes=ended.get("peak_bytes"), seconds=round(time.monotonic() - started, 3),
+                    cpu_seconds=ended.get("cpu_seconds"))  # far under ``seconds``: it waited, for a processor or the disk
     object.__setattr__(view, "_job", dict(LAST_JOB))  # for this build's receipt (``context._record_memory_view``)
     return view
 
@@ -378,7 +379,9 @@ def main() -> None:
     """The job: ``python -m ouroboros.memory_view_job <custody session> <data root> <held|none>``."""
     out = os.fdopen(os.dup(1), "wb")  # the protocol's own descriptor
     os.dup2(2, 1)  # whatever anything prints to stdout is a diagnostic, never a frame
-    from ouroboros import context_timing, store, store_bindings
+    from ouroboros import context_timing, platform_darwin_abi, store, store_bindings
+
+    platform_darwin_abi.go_before_ordinary_work(platform_darwin_abi.BEHIND_THE_SERVER)  # beside the worker that waits
     from ouroboros.process_custody import adopt_session_id, start_parent_lifeline
     from ouroboros.observability import SecretRedactingLogFilter
     from ouroboros.process_logging import utc_log_formatter
@@ -418,13 +421,17 @@ def main() -> None:
 
     try:
         with context_timing.collector_rests(), context_timing.measured_sections():
-            snapshot = _captured(root, request["task"], mv.ViewSpec(**request["spec"]), rendered)
+            spec = mv.ViewSpec(**request["spec"])
+            if spec.other_conversations and sys.platform == "darwin":
+                context_timing.timed("memory_view.index_ahead", _index_ahead, root)
+            snapshot = _captured(root, request["task"], spec, rendered)
             window = context_timing.section_spans()
         line(b"H", {"sequence": snapshot.chronicle_sequence, "rendered": rendered, "window": window})
         digest = hashlib.sha256()
         for piece in joined(sent(snapshot)):
             digest.update(piece.encode("utf-8"))
-        line(b"Z", {"sha256": digest.hexdigest(), "peak_bytes": _own_peak()})
+        line(b"Z", {"sha256": digest.hexdigest(), "peak_bytes": _own_peak(),
+                    "cpu_seconds": round(time.process_time(), 3)})
     except BaseException as exc:  # its own failure, in the read or the sending, named to its worker
         out.write(b"\n")  # ends a frame it may have been cut in
         line(b"X", {"error": f"{type(exc).__name__}: {exc}"[:500]})
@@ -432,6 +439,24 @@ def main() -> None:
         raise
     out.flush()
     os._exit(0)  # its view is sent and nothing is owed: a large heap is not torn down object by object
+
+
+def _index_ahead(root: Any) -> None:
+    """macOS: a view of all rooms reads most of the chronicle's index, a page here and a page there, and the system can
+    drop the pages of a file nobody holds open once other programs open many files. So the job first reads the whole
+    index once, in order, and holds it open for its life; the capture then finds the pages in memory. The descriptor is
+    never closed: closing one would drop the locks SQLite takes on the same file in this process. The capture needs none
+    of it: where there is no index yet, or it cannot be read, the capture goes on as it always did."""
+    from ouroboros.chronicle_store import ChronicleStore
+
+    try:
+        held, piece = os.open(ChronicleStore(root).index_path, os.O_RDONLY), bytearray(1 << 20)
+        while os.readv(held, [piece]):
+            pass
+    except FileNotFoundError:  # nothing was ever written, or the capture will make it
+        pass
+    except OSError as exc:
+        log.warning("The chronicle's index was not read ahead: %s", exc)
 
 
 def _end_with_worker() -> None:

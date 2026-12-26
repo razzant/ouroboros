@@ -1,4 +1,6 @@
-"""Server observations for the work projection (``gateway/work_status.py``).
+"""Collects for /api/state the results, helpers and pauses of each work.
+
+Server observations for the work projection (``gateway/work_status.py``).
 
 ``works_snapshot`` turns the census builder's full activity set (``decision_owners``:
 roots, children, answered roots finishing, post-task waiters) plus the queue facts the

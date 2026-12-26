@@ -1,4 +1,4 @@
-"""The OpenAI-compatible request and response projection.
+"""Speaks OpenAI's Chat form with OpenRouter, OpenAI, Cloud.ru, MiniMax and a person's own server.
 
 Every non-native route — OpenRouter, direct OpenAI, cloud.ru, MiniMax, a vLLM
 server — speaks the OpenAI chat-completions shape, and the differences between

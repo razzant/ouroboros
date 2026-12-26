@@ -1,4 +1,6 @@
-"""Pure sibling compilers for Available subagents and the review pool.
+"""Proposes the first agents and reviewers for the accounts that setup found, all or nothing.
+
+Pure sibling compilers for Available subagents and the review pool.
 
 The caller supplies already-normalized settings and, only when subscriptions
 were declared, one verified live discovery snapshot. Task actors consume every

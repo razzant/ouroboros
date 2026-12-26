@@ -1,4 +1,4 @@
-"""Gateway route collection.
+"""Builds the one table of /api/* routes and /ws; a handler missing here cannot be reached.
 
 This module is the Starlette route single source of truth for the browser
 boundary. Domain handlers live in sibling gateway modules; a few legacy

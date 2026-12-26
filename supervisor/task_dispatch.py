@@ -1,4 +1,4 @@
-"""Pure supervisor task-payload construction."""
+"""Builds the task a worker receives from an admitted schedule_subagent request."""
 
 from __future__ import annotations
 

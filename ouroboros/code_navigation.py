@@ -1,4 +1,6 @@
-"""Inventory views over current source evidence; no symbol identity inference.
+"""Answers most `query_code` questions from the code inventory and the source; a match by name proves no link.
+
+Inventory views over current source evidence; no symbol identity inference.
 
 Local outlines remain useful orientation. Occurrence views deliberately retain
 same-name collisions and expose aliases for another query. Import paths are

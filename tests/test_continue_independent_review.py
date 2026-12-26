@@ -75,10 +75,11 @@ def _readonly_seat_request(root, **changes):
     """The exact wire body an explicitly read-only reviewer seat stores before its POST."""
     from types import SimpleNamespace
 
+    from ouroboros.review_execution import SessionInvocation
     from ouroboros.review_session_preparation import prepare_review_session_request
 
-    invocation = SimpleNamespace(timeout_sec=60, instructions="review", use_thread=False, output_schema=None,
-                                 access="readonly", source_delivery=None)
+    invocation = SessionInvocation(
+        task_id=PRED, surface="result", slot_id=SLOT, timeout_sec=60, instructions="review", access="readonly")
     route = SimpleNamespace(route_id="codex", model="review-model", effort="", profile_id="")
     request = prepare_review_session_request(invocation, route, prompt="review packet", root=str(root),
                                              thread_id="", schema_asked=False)

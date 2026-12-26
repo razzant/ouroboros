@@ -87,7 +87,7 @@ Three different things are called preflight: the free checks (`deterministic_pre
 
 Nothing sums this up as one verdict, `repo_commit_ready`: that name exists only in the tests that forbid it.
 
-**A free answer at any time.** `preflight_review(deterministic_only=True, source="worktree" | "index")` tells me whether the version is in order in all the places that carry it, and whether this change may leave `VERSION` alone (BIBLE P9; `commit_admission.release_metadata_diagnostics`). It stages, tests, sends and records nothing. An ordinary commit on the running checkout has to be a numbered release. A candidate may leave `VERSION` alone, and a managed update keeps the official version. With `source="index"`, and in a review without a commit, a change that leaves `VERSION` alone passes too, because it may be a contribution to the official branch. The answer names its source, what it found and its `status`:
+**A free answer at any time.** `preflight_review(deterministic_only=True, source="worktree" | "index")` checks version carriers and whether `VERSION` may stay unchanged (BIBLE P9; `commit_admission.release_metadata_diagnostics`). In a checkout this check validates `source` before reading context. A package refuses both kinds of preflight on itself even without `source` (`PACKAGED_INSTALLATION`). The free check stages, tests, sends and records nothing. Ordinary commits on the running checkout require a numbered release. Candidates, index checks and reviews without a commit allow version-neutral contributions. Managed updates keep the official version. The answer gives the source, findings and `status`:
 
 - `clean`: the version was changed and is in order;
 - `blocked`: something is wrong;

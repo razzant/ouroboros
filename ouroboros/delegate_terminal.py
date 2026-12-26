@@ -1,4 +1,4 @@
-"""One durable non-panic terminal boundary for delegated custody.
+"""Writes into a task's saved result which of its delegated runs are open, ended or undecided.
 
 Refreshing a stored terminal result never touches its ``delegated_runs_*``
 counters, which stay the snapshot of the original terminal write;
