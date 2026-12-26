@@ -1,7 +1,7 @@
 // The dictation mic in a room's composer (voice_controls.js): present only while the chosen engine can run here, the
 // recording face, words at the caret saved at Stop or an Insert/Copy offer when the draft moved, Esc / Panic / the
-// room hiding / the engine leaving, the engine menu, "+" → Add dictation… and the gesture order with the real
-// dictation controller.
+// room hiding or covered / the engine leaving, the engine menu, "+" → Add dictation… and the gesture order with the
+// real dictation controller.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindComposerPlus } from '../modules/composer_plus.js';
@@ -9,6 +9,7 @@ import { createDictation } from '../modules/dictation.js';
 import { bindVoiceControls, clockText, spacedWords, startVoice } from '../modules/voice_controls.js';
 import { installDomDouble } from './dom_double.js';
 import { ENGLISH, RUSSIAN, speak } from './helpers/overlay_page.js';
+import { coverRoom } from './helpers/room_cover.js';
 import { environment, stream } from './helpers/voice_env.js';
 
 const LIVE = { key: 'whisper-voice:stt', skill: 'whisper-voice', label: 'Whisper', runtime: 'server', available: true,
@@ -26,13 +27,14 @@ function room() {
     slot.hidden = true;
     const plus = el('button', { attrs: { 'data-composer-plus': '' } });
     const wrap = el('div', { className: 'chat-input-wrap' }, el('div', { className: 'chat-text-row' }, plus, input, slot));
-    doc.body.append(wrap);
+    const page = el('div', { className: 'page active' }, wrap);
+    doc.body.append(page);
     const composer = { input, voiceSlot: slot, insertAtCursor(text) {
         const { selectionStart: start, selectionEnd: end } = input;
         input.value = input.value.slice(0, start) + text + input.value.slice(end);
         input.selectionStart = input.selectionEnd = start + text.length;
     } };
-    return { ...env, input, slot, wrap, composer };
+    return { ...env, input, slot, wrap, page, composer };
 }
 
 function speechHub(rows, key = '') {
@@ -222,6 +224,43 @@ test('Esc, Panic, the room hiding and the engine leaving end a recording', () =>
         assert.deepEqual(notices.at(-1), ['The chosen engine is disabled, removed or awaiting review.', 'warn'],
             'the engine leaving says why; nothing else is chosen');
         assert.equal(r.slot.hidden, true);
+    } finally { r.restore(); }
+});
+
+test('a covered room lets the microphone go at once, though its field keeps its box; words already asked for still come', async () => {
+    const r = room();
+    try {
+        const later = () => new Promise((resolve) => setTimeout(resolve, 0));
+        let held = 0, answer = null;
+        const capture = { acquire() {
+            const handle = { stream: stream(), signal: new AbortController().signal, release() { held -= 1; } };
+            held += 1;
+            return Object.assign(Promise.resolve(handle), { release() {} });
+        } };
+        const recorder = { start: () => ({ result: new Promise(() => {}), stop: async () => new Blob(['x'], { type: 'audio/webm' }) }), cancel() {} };
+        const makeDictation = (opts) => createDictation({ ...opts, env: environment(), capture, makeRecorder: () => recorder,
+            transcribe: () => new Promise((resolve) => { answer = resolve; }) });
+        const dispose = bindVoiceControls({ composer: r.composer, speech: speechHub([LIVE], LIVE.key), makeDictation });
+        const face = () => r.slot.dataset.voiceState;
+        r.slot.children[0].click();
+        coverRoom(r.page);
+        assert.equal(face(), 'idle', 'covered while the microphone was still being asked for');
+        await later();
+        assert.equal(held, 0, 'what the browser then grants is given back');
+        coverRoom(r.page, false);
+        r.slot.children[0].click(); await later();
+        assert.deepEqual([face(), held], ['recording', 1], 'a room nothing covers records');
+        coverRoom(r.page);
+        assert.deepEqual([face(), held], ['idle', 0], 'covered, the capture has ended');
+        coverRoom(r.page, false);
+        r.slot.children[0].click(); await later();
+        r.slot.children[1].click(); await later();
+        coverRoom(r.page);
+        assert.equal(face(), 'transcribing');
+        answer({ text: 'Milk' }); await later();
+        assert.equal(r.input.value, 'Milk');
+        dispose();
+        assert.equal(r.page.listenerCount(), 0, 'a room taken down leaves nothing listening on its root');
     } finally { r.restore(); }
 });
 

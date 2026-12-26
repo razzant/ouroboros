@@ -3,10 +3,10 @@
 // records the engine's way (the host's recorder for a server engine, the browser's recognizer for a client one) and
 // the slot becomes the recording face: a level dot, the elapsed time, Stop in the mic's place and Cancel. Stop
 // transcribes; the words go in at the caret saved at Stop when the draft has not changed since, otherwise an offer
-// above the composer holds them (Insert, Copy). Nothing here sends. Esc and Cancel discard; the room hiding, Panic
-// and the engine leaving end a recording. The chevron lists the speech-to-text engines with where their audio goes,
-// Get another engine… and Turn off dictation. `startVoice` (app.js, once) wires the page: page modules' providers,
-// the "+" item and Read aloud.
+// above the composer holds them (Insert, Copy). Nothing here sends. Esc and Cancel discard; the room hiding, something
+// covering it, Panic and the engine leaving end a recording. The chevron lists the speech-to-text engines with where
+// their audio goes, Get another engine… and Turn off dictation. `startVoice` (app.js, once) wires the page: page
+// modules' providers, the "+" item and Read aloud.
 import { fmt, tr } from './i18n.js';
 import { controlIcon } from './page_icons.js';
 import { showToast } from './toast.js';
@@ -61,6 +61,8 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
     if (!slot || !input) return () => {};
     const doc = slot.ownerDocument;
     const wrap = slot.closest?.('.chat-input-wrap') || slot.parentElement;
+    const roomRoot = slot.closest?.('.page, .chat-instance-panel');  // what covers the room says so there (room_retire.js `cover`)
+    const covered = () => Boolean(roomRoot?.hasAttribute('data-covered'));
     let provider = null;  // the chosen speech-to-text engine, when it can run here
     let running = null;  // the engine of the recording in progress
     let face = 'idle';
@@ -312,11 +314,12 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         if (face === 'idle') render();
     }
 
-    // The room hidden (its page left or its panel closed) releases the microphone; a transcription carries on.
+    // The room hidden (its page left or its panel closed) or covered, its field still in its box, releases the
+    // microphone; a transcription carries on.
     const hidden = () => !slot.isConnected || !(slot.getClientRects?.().length || input.getClientRects?.().length);
-    const onPageShown = () => { if (HOLDS_MIC.has(face) && hidden()) dictation.suspend(); };
+    const releaseMic = () => { if (HOLDS_MIC.has(face) && (covered() || hidden())) dictation.suspend(); };
     const observer = typeof win?.IntersectionObserver === 'function'
-        ? new win.IntersectionObserver(onPageShown) : null;
+        ? new win.IntersectionObserver(releaseMic) : null;
     observer?.observe(wrap);
     const onPanic = () => { if (ACTIVE.has(face)) dictation.cancel('panic'); };
     const onKey = (event) => {
@@ -327,7 +330,8 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
     };
     input.addEventListener('input', onInput);
     wrap.addEventListener('keydown', onKey, true);
-    win?.addEventListener?.('ouro:page-shown', onPageShown);
+    win?.addEventListener?.('ouro:page-shown', releaseMic);
+    roomRoot?.addEventListener('ouro:room-covered', releaseMic);
     win?.addEventListener?.('ouro:panic', onPanic);
     const offSpeech = speech.onChange(sync);
     sync();
@@ -338,7 +342,8 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         observer?.disconnect();
         input.removeEventListener('input', onInput);
         wrap.removeEventListener('keydown', onKey, true);
-        win?.removeEventListener?.('ouro:page-shown', onPageShown);
+        win?.removeEventListener?.('ouro:page-shown', releaseMic);
+        roomRoot?.removeEventListener('ouro:room-covered', releaseMic);
         win?.removeEventListener?.('ouro:panic', onPanic);
         dictation.destroy();
         stopMeter();
