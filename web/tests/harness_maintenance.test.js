@@ -1923,3 +1923,45 @@ test('a lost Install whose row no longer reads absent sends nothing and does not
     assert.doesNotMatch(html, /Retry same request/, 'no enabled Retry stands in its place');
     assert.match(html, /action="inspect"[^>]*>Check again</, 'the read-only Check again stands instead');
 });
+
+test('programs a recovering engine refuses to list are read once it serves, with no failure said meanwhile', async () => {
+    let asked = 0;
+    const sent = [], intents = new Map(), store = { error: '', snapshot: { daemon: { state: 'running' } } };
+    let answer = async () => { throw Object.assign(new Error('stopped'), { status: 503, body: { error: { code: 'daemon_unreachable', message: 'stopped' } } }); };
+    const controller = createHarnessMaintenanceController({ store, intents, api: {
+        harnessMaintenanceOperation: async () => { asked += 1; return operation(); },
+        harnessMaintenanceInventory: async (query) => { sent.push(query); return answer(); } } });
+    const phase = (servingMode) => { store.snapshot = { daemon: { state: 'running', servingMode } }; controller.poll(); };
+    await controller.refresh({ fresh: true });
+    assert.match(controller.inventoryError(), /Program inspection unavailable: stopped/, 'a real refusal keeps its words');
+    phase('recovery_only');
+    assert.deepEqual([controller.inventoryError(), controller.view('fixture').inspectionError], ['', ''], 'and is no news of the recovering engine');
+    assert.equal(await controller.refresh({ fresh: true, checkLatest: true }), null);
+    assert.equal(sent.length, 1, 'nothing is asked that the engine must refuse');
+    // The status is older than the recovery: the engine's own refusal is the recovery too.
+    answer = async () => { throw Object.assign(new Error('recovery only'), { status: 503, body: { error: { code: 'daemon_recovery_only', message: 'recovery only' } } }); };
+    phase('normal');
+    await flush();
+    assert.deepEqual(sent[1], { harness: '', fresh: true, checkLatest: true }, 'the read that waited is made as it was asked');
+    phase('recovery_only');
+    answer = async () => ({ harnesses: [entry()] });
+    phase('normal');
+    await flush();
+    assert.equal(sent.length, 3);
+    assert.equal(controller.inventoryError(), '');
+    assert.equal(controller.view('fixture').entry.selection.version, '2.0.0');
+    phase('normal');
+    await flush();
+    assert.equal(sent.length, 3, 'one read follows a recovery');
+    // An operation under way waits the same way: its state is asked again only when the engine can tell it.
+    intents.get('fixture').operation = operation();
+    phase('recovery_only');
+    await flush();
+    assert.deepEqual([asked, controller.view('fixture').operationError || ''], [0, '']);
+    phase('normal');
+    await flush();
+    assert.equal(asked, 1);
+    const held = harnessMaintenanceMarkup(entry(), { held: true });
+    assert.doesNotMatch(held, /data-maintenance-action="[^"]+">/, 'no press stands enabled that would answer nothing');
+    controller.dispose();
+});

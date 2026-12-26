@@ -1035,6 +1035,9 @@ function namedOption(value, words, names) {
 export const leavesOut = (sources, id, complete) => Array.isArray(sources) && (complete ?? sources.length > 0)
     && !sources.some((entry) => entry?.id === id);
 
+/** What a page of models says while the engine recovers: the end of the recovery reads them, with no press. */
+export const ENGINE_AWAITED = 'Subscription models are read here once Claudexor is ready.';
+
 // A source list not read whole, as far as its read went; a read still out, or not started, is "not read yet".
 const SOURCES_UNREAD = { failed: 'Model sources could not be read', transport: 'Model sources could not be read',
     partial: 'Some model sources could not be read', stale: 'Model sources are last known' };
@@ -1100,7 +1103,7 @@ export function routeChoiceGroups({
                     ? 'No model sources listed: press Read again in Models'
                     : 'No model sources listed: connect one in Accounts')
                 : sourcesKnown ? 'No model sources listed; accounts have not been checked'
-                    : `${SOURCES_UNREAD[sourcesState] || 'Model sources not read yet'}: press Read again ${retryHere ? 'below' : 'in Models'}` }] }] : []),
+                    : sourcesState === 'awaited' ? ENGINE_AWAITED : `${SOURCES_UNREAD[sourcesState] || 'Model sources not read yet'}: press Read again ${retryHere ? 'below' : 'in Models'}` }] }] : []),
         { label: 'API keys', options: apiValues },
         ...(includeSessions ? [sessionValues.length
             ? { label: 'Agents · sessions', options: sessionValues }

@@ -274,8 +274,9 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
             body = writes[0][1]
             guards = {'OUROBOROS_MODEL', 'USE_LOCAL_MAIN', 'OUROBOROS_MODEL_ACCOUNTS',
                       'OUROBOROS_MODEL_PROCESSING_PREFERENCES'}
-            if source_changed:
-                guards.add('OUROBOROS_MODEL_CONTEXT_WINDOWS')
+            if source_changed:  # the roles that follow Main move with it, and the chain may be proposed again
+                guards |= {'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL_SAFETY',
+                           'OUROBOROS_MODEL_VISION', 'OUROBOROS_MODEL_CONSCIOUSNESS', 'OUROBOROS_MODEL_FALLBACKS'}
             assert body == {'settings': {'OUROBOROS_MODEL': setting},
                             'if_unchanged': {key: settings['_meta']['tokens'][key] for key in guards}}
             assert settings['OUROBOROS_MODEL'] == setting and result.startswith('Saved')
