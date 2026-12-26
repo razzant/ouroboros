@@ -19,7 +19,7 @@ agent_python servers; binding and preview stay passive. While the skill is missi
 its current bytes, off, short of grants or dependencies, in conflict, an extension the domain cannot
 start, or no longer declares the server, only that server is unavailable and no process starts
 anywhere; its Settings row stays as the owner left it. A deployment policy's refusal of the write is
-typed (``managed_by_deployment``). Unbound MCP rows never reach this module.
+typed (``managed_by_deployment``). Unbound rows share stdio launch preparation but bypass skill binding and leases.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ log = logging.getLogger(__name__)
 
 CONNECT_KEYS = ("MCP_SERVERS", "MCP_ENABLED")
 _DERIVED_KEYS = ("command", "args", "cwd")
+_UNSETTLED = "Retry once skill replacement settles."  # ends the refusal that ``binding_unsettled`` knows
 _STALE_DOCUMENT = "The MCP settings changed while connecting, so nothing was written. Open Connect tools again."
 
 
@@ -212,21 +213,23 @@ async def leased_stdio(cfg: Any, transport):
 
 
 def stdio_launch(cfg: Any, host_env: Optional[Dict[str, str]]):
-    """Select the pinned executor. Only a service-host child can call back over service loopback.
-
-    Remove reserved names, including aliases inherited from a skill, before preparing a managed launch.
-    For a local start restore only the entries supplied by the task host.
-    """
+    """Bind the host's local entries only after selecting the executor. Managed starts see none of them. The file with
+    the person's holds goes to every local start the host names one for, the preview address only with the right to
+    show pictures."""
     from ouroboros.execution_domain import attached_launch
     from ouroboros.mcp_browser_guard import STOP_ENV_NAMES
+    from ouroboros.window_preview import HOLDS_ENV, PREVIEW_ENV
 
+    preview = {PREVIEW_ENV, HOLDS_ENV}
     argv, cwd, env = work_start(cfg, {**cfg.env, **(host_env or {})})
-    env = {key: value for key, value in env.items() if key.upper() not in STOP_ENV_NAMES}
+    env = {key: value for key, value in env.items() if key.upper() not in STOP_ENV_NAMES | preview}
     launch = attached_launch(argv, cwd, env)
     if launch is None and host_env is not None:
         if cfg.task_session:
             _require_local_stdio_command(argv[0], cwd, env)
-        env.update({key: host_env[key] for key in STOP_ENV_NAMES & host_env.keys()})
+        # Losing ``frame`` takes the view away; the person's hold still binds what the server may do.
+        given = STOP_ENV_NAMES | (preview if getattr(cfg, 'window_preview', False) else {HOLDS_ENV})
+        env.update({key: host_env[key] for key in given & host_env.keys()})
     return argv, cwd, env, launch
 
 
@@ -325,8 +328,8 @@ def _require_local_stdio_command(command: str, cwd: Optional[str], env: Dict[str
 
 
 def work_start(cfg: Any, env: Dict[str, str]) -> Tuple[List[str], Optional[str], Dict[str, str]]:
-    """``(argv, cwd, env)`` that one real stdio start of ``cfg`` hands ``execution_domain.attached_launch`` (listing,
-    Test, calls and task sessions all start in ``mcp_client._transport_factory``). An unbound server starts as
+    """``(argv, cwd, env)`` for ``stdio_launch`` before executor selection (listing, Test, calls and task sessions
+    all start in ``mcp_client._transport_factory``). An unbound server starts as
     configured with ``env``. A skill-bound server starts with its skill's script environment (``_skill_env``) under
     ``env`` (the row's own env and settings references, then the host's task and guard entries), its name and state
     folder kept; under a managed execution domain, Node uses the verified work copy of its reviewed payload with
@@ -424,17 +427,24 @@ def bind_config(cfg: Any, drive_root: Optional[pathlib.Path] = None, *, previous
         return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision=prior.skill_revision,
                                    skill_settings=prior.skill_settings, skill_installation=prior.skill_installation,
                                    task_session=prior.task_session, browser_policy=prior.browser_policy,
+                                   window_preview=prior.window_preview,
                                    skill_error=f"MCP_SKILL_UNAVAILABLE: {exc}. No new work was sent to server "
-                                               f"{cfg.id!r}. Retry once skill replacement settles.")
+                                               f"{cfg.id!r}. {_UNSETTLED}")
     except Exception as exc:  # noqa: BLE001 - an unreadable skill is an unavailable server, never a crash
         return _unavailable(cfg, f"{type(exc).__name__}: {exc}")
+
+
+def binding_unsettled(cfg: Any) -> bool:
+    """Whether ``bind_config`` met this skill while it was being replaced: a refusal for the moment, which does not say
+    that the server is gone."""
+    return (getattr(cfg, "skill_error", "") or "").endswith(_UNSETTLED)
 
 
 def _unavailable(cfg: Any, reason: str, *, domain_refused: bool = False) -> Any:
     until = ("this deployment decides where it runs." if domain_refused
              else "it works again once the skill is ready on its Skills card.")
     return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision="", skill_settings="",
-                               skill_installation="", skill_error=(
+                               skill_installation="", window_preview=False, skill_error=(
         f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} runs from skill {cfg.skill!r}, which cannot run it now "
         f"({reason}). Nothing was started. Its Settings row is kept; {until}"))
 
@@ -454,8 +464,10 @@ def _bind(root: pathlib.Path, cfg: Any) -> Any:
     # The accepted declaration, not the saved row, decides the call lifetime: an update that adds browser_policy
     # is never launched unguarded from an older row.
     secrets = tuple(dict.fromkeys((*cfg.secret_values, *granted)))
+    preview = (cfg.enabled and decl["task_session"] and skill.manifest.window_preview_mcp_server == cfg.id
+               and (not cfg.allowed_tools or "frame" in cfg.allowed_tools))
     return dataclasses.replace(cfg, **launch, task_session=decl["task_session"], browser_policy=decl["browser_policy"],
-                               skill_revision=skill.content_hash, skill_settings=digest, skill_error="",
+                               window_preview=preview, skill_revision=skill.content_hash, skill_settings=digest, skill_error="",
                                skill_installation=_installation(root, skill), secret_values=secrets)
 
 

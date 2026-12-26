@@ -1121,7 +1121,7 @@ def test_a_work_that_overflowed_goes_on_in_low_also_after_a_resume_and_the_next_
     assert again.initial_mode == "max"
     text, (whole, folded), _usage = main_work.run(again, OVERFLOW, _answered("Resumed."), resumed=True)
     assert text == "Resumed." and len(_words(folded)) < len(_words(whole))
-    assert _modes(main_work)[3:] == ["low", "low"] and "mode low, temporarily" in _words(whole)
+    assert _modes(main_work)[3:] == ["low", "low"] and "mode low for this window" in _words(whole)
     bound = main_work.tools._ctx.context_fit_plan
     assert not (bound.model_route or {}).get("accountFingerprint")  # nothing stands in for the missing one,
     assert account_bounded_window(bound.window_record, bound.window_record.route_fp) is None  # so no Max is asked back

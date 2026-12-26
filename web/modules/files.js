@@ -6,6 +6,7 @@ import { fetchJson, jsonPost } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { downloadViaHostBridge, openListedFile, shellBridgeApi } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
+import { noticesBelow, placeNoticesSoon } from './toast.js';
 import { FILE_CHANGED, bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
 
 // A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon, the file the one
@@ -117,7 +118,6 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     const newFileBtn = page.querySelector('#files-new-file');
     const newDirBtn = page.querySelector('#files-new-dir');
     const searchEl = page.querySelector('#files-search');
-    const refreshBtn = page.querySelector('#files-refresh');
     const sidebarEl = page.querySelector('.files-sidebar');
     const previewEl = page.querySelector('.files-preview');
     const header = page.querySelector('.app-page-header'), band = page.querySelector('.files-band');
@@ -128,10 +128,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     // band (owner decision 27.11.2026). The same nodes move, keeping listeners, words and focus; a location shows its end.
     disposers.push(bindPageHeader(header, { lead: breadcrumbEl, stack: [[folderFilters[0], breadcrumbEl.parentElement], [folderFilters[1], toolbar]] }));
     disposers.push(bindScrollFade(toolbar, { axis: 'x', sideways: true }));  // a drawer's drag leaves it only while it scrolls
-    const revealFolder = (crumb) => revealStripChoice(breadcrumbEl, crumb);
+    disposers.push(...[...folderFilters, page.querySelector('.files-preview-actions')].map((row) => noticesBelow(row, { flow: true })));  // the page's notices stand below them
     const revealCurrentFolder = () => {
         page.style.setProperty('--files-band-h', `${header.offsetHeight + band.offsetHeight}px`);
-        revealFolder(breadcrumbEl.lastElementChild);
+        placeNoticesSoon();  // the filter moves with the band at an unchanged size, which no watch of the notices sees
+        revealStripChoice(breadcrumbEl, breadcrumbEl.lastElementChild);
     };
     disposers.push(bindScrollFade(breadcrumbEl, { axis: 'x', sideways: true }));
     if (typeof ResizeObserver === 'function') {
@@ -139,7 +140,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         for (const node of [breadcrumbEl, header, band]) bandSize.observe(node);
     }
     listen(window, 'ouro:language-changed', revealCurrentFolder);  // another direction puts its end elsewhere
-    breadcrumbEl.addEventListener('focusin', (event) => revealFolder(event.target.closest?.('.files-crumb')));
+    breadcrumbEl.addEventListener('focusin', (event) => revealStripChoice(breadcrumbEl, event.target.closest?.('.files-crumb')));
 
     const state = {
         path: '.',
@@ -956,7 +957,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showContextMenu(undefined, undefined, '', 'dir', state.path || '.');
     });
 
-    refreshBtn.addEventListener('click', () => {
+    page.querySelector('#files-refresh').addEventListener('click', () => {
         const request = viewRequest + 1;  // a file or folder pressed before the list came is what the person wants now
         loadDirectory(state.path || '.').then(() => request === viewRequest && noticeChangedElsewhere()).catch(showError);
     });
