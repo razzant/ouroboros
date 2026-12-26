@@ -359,6 +359,7 @@ def test_a_booked_row_that_cannot_be_read_keeps_its_settlement_owed(tmp_path, mo
                                     attempt_execution=None, budget=later["budget"], previous=[], ledger_root=tmp_path, entry=entry)
     assert owed["settled"] is False and owed["ledger_recorded"] is True and not entry.settled
     assert (chain["cost_disclosed_usd"], chain["cost_final"], chain["cost_partial"]) == (None, False, True)
+    assert chain["cost_unread"] is True and "cost_unsettled" not in chain  # not read, which is no correction to unknown
     assert record_terminal_money(tmp_path, entry, later)["settled"] is True
     assert entry.settled and custody.replay(tmp_path)["run-one"].cost_usd == amount
     assert [row["cost_usd"] for row in usage.read_usage_records(tmp_path)] == [amount]
@@ -414,6 +415,7 @@ def test_a_row_of_another_task_states_no_price_of_this_run(tmp_path):
     chain = session_usage_chain(entry.run_id, requested_route="test", observed_attempt=None, summary=reply["summary"],
                                 attempt_execution=None, budget=reply["budget"], previous=[], ledger_root=tmp_path, entry=settled)
     assert (chain["cost_disclosed_usd"], chain["cost_final"], chain["cost_partial"]) == (None, False, True)
+    assert "cost_unread" not in chain
 
 
 @pytest.mark.parametrize("booked", [True, False])
@@ -651,6 +653,41 @@ def test_continued_review_retains_exact_cash_and_unknown_total(monkeypatch):
     assert seen[0]["cost_disclosed_usd"] == 2 and seen[0]["cost_partial"] is True
     assert seen[0]["cost_estimated"] is False and seen[0]["cost"] is None
     assert seen[1]["cost"] == 0 and seen[1]["cost_final"] is True
+
+
+@pytest.mark.parametrize(("row", "disclosed", "mark"), [
+    ("booked", 2.5, None), ("unknown", 2, "cost_unsettled"), ("unread", 2, "cost_unread")], ids=["booked", "unknown", "unread"])
+def test_a_rejoined_chain_restates_only_its_last_run(tmp_path, monkeypatch, row, disclosed, mark):
+    """An older host's continued reviewer saved both its runs and their subtotal while the last one was not booked yet. The
+    collection that rejoins its answer reads that last run's ledger row alone: the run before it stays as saved and the
+    subtotal still counts both. What the row does not state leaves the subtotal a known part, named on its own run."""
+    from ouroboros import usage_store
+    from ouroboros.review_session_usage import replayed_producer_usage, session_usage_chain
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("synthetic unreadable ledger")
+
+    route, entry = {"requested_route": "test", "observed_attempt": None, "attempt_execution": None}, start(tmp_path)
+    stopped = session_usage_chain("run-stopped", **route, summary={"state": "failed", "spendUsd": 2}, previous=[])
+    saved = session_usage_chain(entry.run_id, **route, summary={"state": "succeeded", "spendUsd": 0.25}, previous=[stopped],
+                                ledger_recorded=False)
+    assert (saved["cost"], saved["cost_disclosed_usd"], saved["cost_partial"]) == (None, 2.25, True)
+    spend = {"spend_usd": None, "budget": unknown_cash_reply()["budget"]} if row == "unknown" else {"spend_usd": 0.5}
+    usage.record_subscription_session(entry.run_id, drive_root=tmp_path, route=entry.route_id, task_id=entry.task_id,
+                                      root_task_id=entry.root_task_id, **spend)
+    if row == "unread":
+        monkeypatch.setattr(usage_store, "read", unreadable)
+    reading = session_usage_chain(entry.run_id, **route, summary={"state": "succeeded", "spendUsd": 9}, previous=[],
+                                  ledger_root=tmp_path, entry=entry)
+    rejoined = replayed_producer_usage({"usage": {**saved, "earlier_answer_read_pending": True}}, reading, entry)
+    exact = mark is None
+    assert tuple(rejoined[key] for key in ("cost", "cost_disclosed_usd", "cost_final", "cost_partial")) == (
+        disclosed if exact else None, disclosed, exact, not exact)
+    before, last = rejoined["session_usage_events"]
+    assert before == stopped and last["delegated_run_id"] == entry.run_id
+    assert last["cost_disclosed_usd"] == (0.5 if exact else None)
+    assert [key for key in ("cost_unsettled", "cost_unread") if key in last] == ([mark] if mark else [])
+    assert not {"cost_unsettled", "cost_unread", "earlier_answer_read_pending"} & set(rejoined)
 
 
 @pytest.mark.parametrize("prior", ["included", "unclassified", "legacy-included", "unbooked", "unbooked-cash", "unpriced-credit",

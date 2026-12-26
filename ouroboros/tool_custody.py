@@ -1,4 +1,6 @@
-"""Host projections of existing tool claims and physical custody, never results.
+"""Tells which calls and processes of a task may still act after the wait for them ended.
+
+Host projections of existing tool claims and physical custody, never results.
 
 An invocation that unwound cannot launch again. Its known executor or supervisor
 receipt can still be pending. These readers preserve that distinction for Pause,
@@ -597,9 +599,9 @@ def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
         if record.get("executor_type") == "local":
             if pid <= 0:
                 raise ValueError("workspace_executor_custody_invalid")
-            if pid_provably_gone(pid) or (record.get("record_type") == "foreground" and pid_is_zombie(pid)):
-                # A WNOWAIT leader has returned. This receipt describes the
-                # root; task scope and the live registry still own its tree.
+            if pid_provably_gone(pid) or pid_is_zombie(pid):
+                # A WNOWAIT leader (a command's or a service's) has returned. This receipt
+                # describes the root; task scope and the live registry still own its tree.
                 continue
         elif record.get("backend_completed") is True and (pid <= 0 or pid_provably_gone(pid)):
             continue

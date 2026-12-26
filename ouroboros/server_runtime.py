@@ -1,4 +1,6 @@
-"""Helpers shared by server startup, onboarding, and WebSocket liveness."""
+"""Decides whether a provider can serve and which models are used by default, and sends the socket heartbeat.
+
+Helpers shared by server startup, onboarding, and WebSocket liveness."""
 
 from __future__ import annotations
 

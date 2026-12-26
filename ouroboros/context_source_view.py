@@ -1,4 +1,6 @@
-"""Model-free source views and proof recovery at context boundaries.
+"""Replaces old tool results by calls that read them again, after a refusal for size.
+
+Model-free source views and proof recovery at context boundaries.
 
 The compactor owns exact checkpoints, units and capsules. This leaf projects
 their retained addresses and restores exposure evidence for its saved choices.
