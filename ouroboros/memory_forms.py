@@ -3,6 +3,7 @@
 Each element keeps an existing rung and source identity. Stages order those
 elements; the clean-start guard walks only ordinary forms, event counts first.
 """
+import math
 from collections import defaultdict, deque
 from itertools import groupby
 
@@ -329,7 +330,7 @@ def _unread_return_prices(snapshot, price):
 
 
 def _return_counted_prefix(batch, taken, current, target, failed, level, measure):
-    """Locate the fitting nearest prefix after a failed batch, without replaying every one of its forms.
+    """Locate the fitting nearest prefix after a failed batch of pieces, without replaying every one of its forms.
 
     The full batch has already failed; the view with none of it back fits. The measured
     costs of both ends place every other probe and the one between halves what is left: forms of like size take a few
@@ -339,11 +340,11 @@ def _return_counted_prefix(batch, taken, current, target, failed, level, measure
     low, high, shown, halve = 0, len(batch), 0, False
     def move(count):
         nonlocal shown
-        if count > shown:
-            for pair, _delta in batch[shown:count]:
+        for pairs, _delta in batch[shown:count]:
+            for pair in pairs:
                 taken.discard(pair)
-        else:
-            for pair, _delta in reversed(batch[count:shown]):
+        for pairs, _delta in reversed(batch[count:shown]):
+            for pair in pairs:
                 taken.add(pair)
         shown = count
     while high - low > 1:
@@ -370,7 +371,7 @@ def take_shortest_prefix(pairs, taken, current, target, level, measure):
         taken.add(pair)
     least = measure(level(taken))
     if least <= target:
-        _return_counted_prefix([(pair, 0) for pair in reversed(pairs)], taken, least, target, current, level, measure)
+        _return_counted_prefix([((pair,), 0) for pair in reversed(pairs)], taken, least, target, current, level, measure)
 
 
 def restore(snapshot, table, taken, added, target, current, level, measure, price, only=None):
@@ -401,7 +402,7 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                     break
                 pending.popleft()
                 taken.discard(pair)
-                batch.append((pair, delta))
+                batch.append(((pair,), delta))
                 cost += delta
             if not batch:
                 if not pending:
@@ -421,7 +422,7 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
             if actual <= target:
                 current = actual
                 continue
-            for pair, _delta in reversed(batch):
+            for (pair,), _delta in reversed(batch):
                 taken.add(pair)
             if len(batch) > 1:
                 current = _return_counted_prefix(batch, taken, current, target, actual, level, measure)
@@ -429,70 +430,101 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
     return current
 
 
-def _takers(snapshot, table, added, price):
-    """Who takes turns for the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
-    conversation, my human's words elsewhere, the accounts of my story, the lines of my other conversations. A piece is the
-    forms to lift together and what then stands in words; a finished work is two, its last reply and the ones before it."""
-    form, talk, others, line = snapshot.__dict__["_form_catalogue"], {}, ([], [], []), {}
-    unread = _unread_return_prices(snapshot, price)
+def _takers(snapshot, table, taken, added, price):
+    """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
+    conversation, my human's words elsewhere, my story, a line for each of my other conversations. This conversation
+    begins with what tells all of it in brief, its finished works by their gists and every row by its address, and my story
+    with its first sentences, each in one piece; then come single replies and rows, and the accounts I selected. A piece is
+    the forms to lift together and what then stands in words; a finished work is two, its last reply and those before it."""
+    form, line = snapshot.__dict__["_form_catalogue"], {}
+    unread = _unread_return_prices(snapshot, price) if ("F6a", "unread") in taken else {}
     for step, ident, whole, short in table.priced:  # what a conversation's shortest line, listed last, adds to its count
         if step == "F6g":
             line[ident.split(":", 1)[1] if ident.startswith(("events:", "all:", "last:")) else ident] = short
         elif step == "F6a" and ident != "unread":
-            line[ident] = line.get(ident, whole) - short + unread[ident]
+            line[ident] = line.get(ident, whole) - short + unread.get(ident, 0)
+    talk, theirs, story, others, room, leads = {}, [], [], [], [], []
     for pair, saving in added:
         step, ident = pair
-        if step in ("F2", "F7p"):
-            rows = (form["finals"][ident][-1:] if ident in form["finals"] else
-                    [r for r in form["progress"][ident][:-1] if not r.get("protected_reply")] if ident in form["progress"] else
-                    [form["own"][ident.removeprefix("bare:")]])
+        if step in ("F2", "F7p") or step == "F7" and ident in form["own"]:
+            if (step, ident.removeprefix("bare:")) in taken.old:
+                continue  # its opening went before this walk: only its address could come back
+            rows, partial = form["finals"].get(ident) or form["progress"].get(ident) or [form["own"][ident.removeprefix("bare:")]], (
+                "work:" + ident[5:].rsplit(":", 1)[0] + ":progress") if ident.startswith("work:") else ""
+            if partial and ("F2", partial) in taken:  # the replies before the last one are the other piece of the work
+                before = [r for r in rows[:-1] if not r.get("protected_reply")]
+                rows = before if ident == partial else [r for r in rows if r not in before]
             talk.setdefault(ident.removeprefix("bare:"), (rows, []))[1].append(pair)
-        elif step == "F7" and ident in form["words"]:
-            others[0].append(([pair], saving))
-        elif table.stages[pair] == "accounts":
-            others[1].append(([pair], saving))
+        elif step == "F7":
+            theirs.append(([pair], saving))
+        elif step == "F5l" and form["records"][ident].get("kind") == "account":
+            story.append(([pair], saving))
         elif step == "F6a" and ident != "unread":
-            others[2].append(([pair], line[ident]))
-    talk = sorted(talk.values(), key=lambda piece: piece[0][-1]["pos"])
-    return [queue for queue in ([(pairs, sum(price(r["line"]) for r in rows)) for rows, pairs in talk], *others) if queue]
+            others.append(([pair], line[ident]))
+        elif step in ("F1", "F7a", "F8a", "F5", "F5a") and table.stages[pair] not in TELLING_STAGES:
+            (leads if step in ("F5", "F5a") else room).append((pair, saving))
+    talk = [(pairs, sum(price(r["line"]) for r in rows)) for rows, pairs in sorted(talk.values(), key=lambda piece: piece[0][-1]["pos"])]
+    for queue, brief in ((talk, room), (story, leads)):
+        queue += [([pair for pair, _saving in brief], sum(saving for _pair, saving in brief))] if brief else []
+    return [queue for queue in (talk, theirs, story, others) if queue]
 
 
 def by_turns(snapshot, table, taken, added, target, current, level, measure, price):
     """How a window that cannot hold even my shortest tellings gives back what it took: first the replies my human's words
-    need, then by turns, the next piece to the taker that has had least and each from its newest end, then the rest
-    (``restore``). A piece that does not fit is passed over, and one larger than an even part of the room waits behind its
-    side, so a huge paste holds up nothing. While a side still waits for room my story takes none of the crumbs: they would
-    change the beginning of a request from start to start. No day, share or count: who gets how much follows from what
-    there is and from the room."""
+    need, then by turns, each side from its newest end and always the piece that leaves its side with the least. So every
+    side may have an equal part of the room, and what one does not need goes to the others. A piece that does not fit is
+    passed over, and one larger than that part comes after all of its side: a huge paste holds up nothing. The rest comes
+    back last (``restore``), but for my story while a side still waits: its crumbs would change the beginning of every
+    request. No day, no count and no share anyone set: the part follows from the room and from what there is."""
+    if current > target:  # a few words of my human's elsewhere can weigh less than the line on how to read their addresses
+        theirs = [pair for pair, _saving in added if pair[0] == "F7"]
+        for pair in theirs:
+            taken.discard(pair)
+        if (whole := measure(level(taken))) < current:
+            current = whole
+        else:
+            for pair in theirs:
+                taken.add(pair)
+    if current > target:  # their quotes on my records yield last of all, and only as many as it takes
+        quotes = [(step, ident) for step, ident, whole, short in table.priced if ident.startswith("quote:") and short < whole]
+        take_shortest_prefix([pair for pair in quotes if pair not in taken], taken, current, target, level, measure)
+        return measure(level(taken))
     needed = work_room_replies(snapshot, table)
     current = restore(snapshot, table, taken, added, target, current, level, measure, price, needed)
-    queues = _takers(snapshot, table, [entry for entry in added if entry[0] in taken and entry[0] not in needed], price)
-    room, spent = target - current, [0] * len(queues)
-    queues = [sorted(queue, key=lambda piece: piece[1] * len(spent) <= room) for queue in queues]  # the last is next
+    queues = _takers(snapshot, table, taken, [entry for entry in added if entry[0] in taken and entry[0] not in needed], price)
+    room, part, spent = target - current, math.inf, [0] * len(queues)
+    for n, need in enumerate(sorted(sum(cost for _pairs, cost in queue) for queue in queues)):
+        if need * (len(queues) - n) > room:
+            part = room / (len(queues) - n)
+            break
+        room -= need
+    queues = [sorted(queue, key=lambda piece: piece[1] <= part) for queue in queues]
     while True:
         batch, left, passed = [], target - current, [[] for _side in queues]
-        while waiting := [n for n, queue in enumerate(queues) if queue]:
-            n = min(waiting, key=spent.__getitem__)
-            pairs, cost = queues[n].pop()
-            if cost > left:
-                passed[n].append((pairs, cost))
-                continue
-            batch += ((pair, 0) for pair in pairs)
-            spent[n], left = spent[n] + cost, left - cost
+        while True:
+            for queue, side in zip(queues, passed):  # replies before a last one that stays short would not show either
+                while queue and (queue[-1][1] > left or swallowed(snapshot, *queue[-1][0][-1], taken)):
+                    side.append(queue.pop())
+            ready = [n for n, queue in enumerate(queues) if queue]
+            if not ready:
+                break
+            n = min(ready, key=lambda n: spent[n] + queues[n][-1][1])
+            batch.append(queues[n].pop())
+            spent[n], left = spent[n] + batch[-1][1], left - batch[-1][1]
+            for pair in batch[-1][0]:
+                taken.discard(pair)
         queues = [side[::-1] for side in passed]
-        for pair, _none in batch:
-            taken.discard(pair)
-        actual = measure(level(taken)) if batch else current
-        if actual > target:
-            for pair, _none in reversed(batch):
-                taken.add(pair)
-            current, batch = _return_counted_prefix(batch, taken, current, target, actual, level, measure), []
-        else:  # what a piece weighs is an estimate: the room it left goes round again
-            current = actual
-        if not batch:
-            waits = any(cost * len(spent) <= room for queue in queues for _pairs, cost in queue)
-            rest = [entry for entry in added if entry[0][0] not in mv.STORY_STEPS] if waits else added
-            return restore(snapshot, table, taken, rest, target, current, level, measure, price)
+        waits = any(cost <= part for queue in queues for _pairs, cost in queue)
+        if batch and (actual := measure(level(taken))) <= target:
+            current = actual  # what a piece weighs is an estimate: the room it left goes round again
+            continue
+        if batch:
+            for pairs, _cost in batch:
+                for pair in pairs:
+                    taken.add(pair)
+            current, waits = _return_counted_prefix(batch, taken, current, target, actual, level, measure), True
+        rest = [entry for entry in added if entry[0][0] not in ("F3", "F5l", "F5", "F5a")] if waits else added
+        return restore(snapshot, table, taken, rest, target, current, level, measure, price)
 
 
 def work_room_replies(snapshot, table):

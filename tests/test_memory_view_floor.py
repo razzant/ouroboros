@@ -1,6 +1,8 @@
 """The owner's single start budget, ordered forms and protected commitments."""
 
 from ouroboros.memory_view_job import canonical_view
+import dataclasses
+
 import pytest
 
 from ouroboros import context_budget as cb, memory_floor as mf, memory_view as mv
@@ -312,7 +314,9 @@ def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side():
         gone = {ident.removeprefix("bare:") for _step, ids in level.addressed for ident in ids}
         return {side: [ident for ident in ids if ident in gone] for side, ids in sides.items()}
 
-    whole, seen = tokens(snapshot), set()
+    whole, seen, weight = tokens(snapshot), set(), {}  # weight: what each of them adds to its address
+    for _step, ident, line, shorter in mf._elements(snapshot).priced:
+        weight[ident.removeprefix("bare:")] = weight.get(ident.removeprefix("bare:"), 0) + line - shorter
     for bound in range(whole // 3, whole, 1_000):
         level = mf.fit_memory_view(snapshot, frame(bound))
         short = left(level)
@@ -320,9 +324,9 @@ def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side():
         for side, ids in sides.items():  # each from its newest end, but for the paste
             rest = [ident for ident in short[side] if ident != paste]
             assert rest == [ident for ident in ids if ident != paste][:len(rest)], (bound, side)
-        back = {side: len(ids) - len(short[side]) for side, ids in sides.items()}
-        if short["talk"] and set(short["theirs"]) - {paste}:  # pieces of one size: neither side is ahead
-            assert abs(back["talk"] - back["theirs"]) <= 2 and all(back.values()), (bound, back)
+        back = {side: sum(weight[ident] for ident in ids if ident not in short[side]) for side, ids in sides.items()}
+        if short["talk"] and set(short["theirs"]) - {paste}:  # equal parts, to a few pieces: the talk pays for its addresses too
+            assert abs(back["talk"] - back["theirs"]) <= 6 * weight[talk[0]["address"]] and all(back.values()), (bound, back)
             seen.add("both sides")
         if paste in short["theirs"] and sides["theirs"][30] not in short["theirs"]:
             seen.add("words older than the paste")
@@ -823,7 +827,7 @@ def test_notes_yield_late_to_shortage_without_taking_uncovered_owner_rows():
 
 
 def test_notes_aggregate_only_when_all_the_label_lines_still_do_not_fit():
-    snap = note_snapshot()
+    snap = dataclasses.replace(note_snapshot(), story=())  # alone: beside my story the room is shared by turns
     lines = mf.level_with(snap, mv.FULL_VIEW, [f'{s}:{i}' for s, i, *_ in mf.floor_elements(snap)
                                              if s not in ('F8a', 'F7')], owner_note=True)  # remote counts precede note lists
     at_lines = mf.fit_memory_view(snap, frame(tokens(snap, lines)))
