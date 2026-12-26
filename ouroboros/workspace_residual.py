@@ -909,6 +909,34 @@ def _seat_commit_base(
     return "__root__" if source.get("kind") == "git_tree" else None
 
 
+_READ_WHOLE: set = set()  # the copies without a repository that this process has read (``_frozen_work``)
+
+
+def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any]:
+    """``safe_checkout_work`` of a seat's copy whose repository is gone (its project was deleted): no change, when the
+    copy still is the tree its review froze, every file of it and none beside it but the evidence folders; else ``{}``.
+    Git names a tree by its content, so the copy's own files, read as Git reads them (by the tree's own attributes),
+    answer without one object of that repository. Git only warns about what it leaves out (a folder it cannot open, a
+    repository inside, a name it refuses), so any word of it leaves the copy unproven. That reads the whole copy, so a
+    process asks it once: neither the copy nor the tree moves any more."""
+    from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME
+    from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS
+    from ouroboros.subagent_worktrees import payload_capture_git_env
+
+    if str(area) in _READ_WHOLE:
+        return {}
+    _READ_WHOLE.add(str(area))
+    apart = [f"--exclude=/{name}/" for name in (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)]
+    with payload_capture_git_env(area) as env:
+        _git(area, "read-tree", "--empty", env=env)
+        listed = _git(area, "ls-files", "--others", "-z", *apart, env=env)
+        read = _git(area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, check=False, input_bytes=listed.stdout)
+        tree = _git(area, "write-tree", "--missing-ok", env=env).stdout.decode("ascii", "replace").strip()
+    whole = ((area / ".git").is_file() and not (listed.stderr or read.stderr or read.returncode)  # not a repository of its own
+             and tree == (marker.get("source") or {}).get("tree"))
+    return {"tracked": [], "untracked": [], "ignored": [], "tip": tree} if whole else {}
+
+
 def prepare_review_seat_release(
     data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, *, marker: Optional[Dict[str, Any]] = None,
     receipt: Optional[Dict[str, Any]] = None,
@@ -924,7 +952,8 @@ def prepare_review_seat_release(
     the reviewer's evidence folder, as the seat's own capture does (``retain_named_evidence``: what it cannot take and
     installation settings are gaps the receipt names). The whole container save is read back (``saved_capture``) before
     its receipt is written in HOME: a generation of its own beside whatever an earlier attempt left there, which the
-    marker names last. An attempt that ends without a receipt leaves none, only rows its next try reuses: this save has
+    marker names last. Where the copy's repository is gone, only a copy nobody changed passes (``_frozen_work``).
+    An attempt that ends without a receipt leaves none, only rows its next try reuses: this save has
     one address per copy made, never that of a second capture (an older body, after a Restore, would capture a remnant
     there). A copy its removal left half way goes on that receipt. Run by terminal release and pruning, never by a live
     thread's next turn, which replaces its predecessor's copy directly."""
@@ -949,10 +978,11 @@ def prepare_review_seat_release(
         git_meta = marker.get("git") if isinstance(marker.get("git"), dict) else None
         if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
-        work = safe_checkout_work(area, git_meta)
+        gone = receipt is None and git_meta and not pathlib.Path(str(git_meta.get("common_dir") or "")).is_dir()
+        work = _frozen_work(area, marker) if gone else safe_checkout_work(area, git_meta)
         if not work.get("tip"):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
-        commit_base = _seat_commit_base(area, work, marker)
+        commit_base = "" if gone else _seat_commit_base(area, work, marker)
         if commit_base is None:
             return {"ok": False, "reason": "commits_unprotected"}
         if any(is_nested_repository_entry(area, rel) for rel in work["ignored"]):
