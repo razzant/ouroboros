@@ -4615,8 +4615,18 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     transition: var(--motion-tone);
 }
 .task-map-mark { width: 50%; height: 50%; fill: currentColor; }
-/* `+N`: everyone a larger team's fork does not name. */
+/* `+N`: everyone a larger team's fork does not name. Three digits make it a pill about the token's place, so the name
+   beside it keeps its column. */
 .task-map-rest { font-size: var(--type-meta); font-weight: 600; line-height: var(--line-meta); font-variant-numeric: tabular-nums; }
+.task-map-rest > :first-child {
+    display: grid;
+    place-items: center;
+    min-width: 100%;
+    height: 100%;
+    padding-inline: var(--task-map-tight-gap);
+    border-radius: 999px;
+    background: inherit;
+}
 .task-map-ring { position: absolute; inset: 0; display: none; width: 100%; height: 100%; pointer-events: none; }
 .task-map-ring circle { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 3.4 3.1; }
 /* Only the request names this executor's model, or nothing does yet: an unlit token, its words say which. */

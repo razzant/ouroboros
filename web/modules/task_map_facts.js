@@ -146,5 +146,5 @@ export function tokenHtml(n, badge = true) {
     return `<span class="task-map-token" data-key="${escapeHtmlAttr(n.id)}" data-model="${n.basis}">${mark}${RING}${badge ? badgeHtml(n.view) : ''}</span>`;
 }
 /** The token of the `n` members a fork does not name, marked by who among them needs attention (`view`). */
-export const restTokenHtml = (n, view) => `<span class="task-map-token task-map-rest" data-key="more">+${n}${view ? badgeHtml(view) : ''}</span>`;
+export const restTokenHtml = (n, view) => `<span class="task-map-token task-map-rest" data-key="more"><span>+${n}</span>${view ? badgeHtml(view) : ''}</span>`;
 const badgeHtml = (view) => (view.shape === 'none' ? '' : `<span class="task-map-badge">${statusMarkHtml('', view)}</span>`);

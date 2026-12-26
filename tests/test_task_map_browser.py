@@ -4792,6 +4792,14 @@ def test_the_names_and_the_last_rows_number_make_the_doors_and_it_opens_the_same
         assert (node["name"], node["said"], node["model"], node["label"]) == (
             "More subagents", f"{rest} working", "", f"More subagents, {rest} — {rest} working"), node
         assert more.locator(".task-map-token").text_content() == f"+{rest}" and page.evaluate(CURVE, ["p-root", "more"])
+        # A number of three digits, in a team of over a hundred, widens its ground and leaves the name beside it its column.
+        spare, moved = more.evaluate("""row => { const n = row.querySelector('.task-map-rest > :first-child'), said = n.textContent, words = document.createRange();
+            const left = () => row.querySelector('.task-map-name').getBoundingClientRect().left, was = left();
+            n.textContent = '+108'; words.selectNodeContents(n);
+            const out = [n.getBoundingClientRect().width - words.getBoundingClientRect().width, left() - was];
+            n.textContent = said;
+            return out; }""")
+        assert spare > 1 and moved == 0, (spare, moved)
         # The last of the hidden ones fails: the row and the door say so with the same mark, and nothing else moves.
         page.evaluate(WATCH_ROWS, "p-root")
         failed = [_reader(n - 1, "The pages are torn.", "22:50", "failed", status="failed", error="The pages are torn."),
