@@ -30,6 +30,7 @@ GENERATION = uuid.uuid4().hex
 def failure_retry(exc, *, first_directory_entry=None):
     """Retry typed read failures; permission repairs need new input or an explicit attempt."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, DAEMON_BUSY_CODES
+    from ouroboros.gateways.claudexor_observation import is_observation_hole
     from ouroboros.skill_loader import SkillPayloadUnreadable
 
     if isinstance(exc, SkillPayloadUnreadable):
@@ -37,6 +38,8 @@ def failure_retry(exc, *, first_directory_entry=None):
     if isinstance(exc, ClaudexorUnavailable):
         if exc.status_code in (410, 413):
             return "changed_input"  # Reclaimed/over-cap bytes cannot heal with another generation.
+        if exc.status_code == 503 and is_observation_hole(exc):
+            return "transient"  # A typed stopping daemon did not answer the read, even without retryable.
         if first_directory_entry is not None and not exc.status_code:
             if exc.code == "run_store_mismatch":
                 return "transient"  # Before GET; the next pass must still prove the same store.

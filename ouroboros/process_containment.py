@@ -503,7 +503,7 @@ class ProcessContainer:
         inherits: POSIX nice +10 set on the root's new process group right after it exists (argv stays
         the caller's, no fork hook runs in a threaded owner), Windows ``BELOW_NORMAL_PRIORITY_CLASS``.
         macOS gives a nice process no smaller share; there the server goes first by its own class
-        (``server_entrypoint.go_before_ordinary_work``)."""
+        (``platform_darwin_abi.go_before_ordinary_work``)."""
         kwargs = dict(popen_kwargs)
         group_kwargs = dict(_pl.subprocess_new_group_kwargs(background=background))
         flags = int(kwargs.pop("creationflags", 0)) | int(group_kwargs.pop("creationflags", 0))

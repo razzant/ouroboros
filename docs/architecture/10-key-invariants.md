@@ -84,7 +84,7 @@ A recorded Stop wins over saved work. A confirmed Restart or update brings back 
 
 ### Kept copies and my own words
 
-**18. A shared folder registration is released only when nobody can still need it.** The engine registers the folder of a delegated run, and helpers can share it. Every unsettled start or run holds it, and so does every task that lives, may be continued, is under a Keep or cannot be read (§6.9, `docs/DELEGATED_ADMISSION.md`).
+**18. A shared folder registration is released only when nobody can still need it.** The engine registers the folder of a delegated run, and helpers can share it. Every unsettled start or run holds it, and so does every task that lives, may be continued, is under a Keep or cannot be read. A release archives the runs, so a reviewer also holds its registration until its answer is read, and while it can still be continued (`docs/DELEGATED_ADMISSION.md`).
 
 **32. A kept copy is released by present facts, never by age alone.** A disposable copy, such as a helper's folder, stays while something uses it, a Pause or a Keep holds it, its result is not taken over, or any of this cannot be read. What exists only there is saved before it goes, except files that Git ignores (§6.14, PERSISTENCE).
 

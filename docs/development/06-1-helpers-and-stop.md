@@ -56,7 +56,7 @@ The other tests are `tests/test_acting_subagents.py`, `tests/test_nested_rights_
 
 - Unless the engine says that it has just created a registration, look it up and create it under one lock of that folder, or two starts create two. Check its id again before the start is recorded.
 - Never hold the lock of a registration or of an engine while a start copies its inputs.
-- A registration stays while anybody uses it, and only its creator may release it. One that is not proven to be this host's own is never released, nor is the owner's own project.
+- A registration stays while anybody uses it, and only its creator may release it. One that is not proven to be this host's own is never released, nor is the owner's own project. A release archives the runs, so ask `review_use` first whether a reviewer's answer is still unread or its run may go on, or a paid answer is lost (`tests/test_delegate_registration_lifetime.py`).
 
 Neither shutdown nor Panic waits for the threads that collect results (`ouroboros/delegate_collection.py`, `tests/test_server_capture_exit.py`).
 

@@ -713,6 +713,16 @@ def _owes_stop_read(rows) -> bool:
                for row in rows if isinstance(row, dict))
 
 
+def watch_commit_settlement(ctx, *, retry_key, attempt, record_id):
+    refs = dict(surface="commit", retry_key=retry_key, record_id=record_id, attempt=attempt)
+    wait = watch_left_review(ctx, **refs, reissue="the same unchanged commit_reviewed call")
+    scope = getattr(ctx, "_last_scope_raw_result", None) or {}
+    rows = [*(getattr(ctx, "_last_triad_raw_results", None) or ()), *(scope.get("raw_results") or [scope])]
+    if wait is None and getattr(ctx, "task_id", "") and _owes_stop_read(rows):
+        owe_unwaited_review(ctx, **refs, left="stop_read", attempt_root=ctx.drive_root)
+    return wait is not None
+
+
 def owe_unwaited_review(ctx: Any, *, surface: str, retry_key: str, record_id: str, attempt: int = 0,
                         left: str = "unwaited", attempt_root: Any = None, attempt_task_id: str = "",
                         continued: Any = (), selected_operations: Any = (), on_settlement: Optional[Callable] = None) -> bool:

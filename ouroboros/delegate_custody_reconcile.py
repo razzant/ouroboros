@@ -205,7 +205,7 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     held = [c for c in view["runs"].values() if not c.settled]
     named = [_retain_panel_invocation(drive_root, record) for record in view["pending"]
              if _custody().review_owned_source(record.get("source"))]
-    # Also the task's OWN registrations no later run may continue (a review's), once settled: a one-shot process may
+    # Also the task's OWN registrations no reader still needs (a finished review's): a one-shot process may
     # never see the ``registration-retirement`` duty's tick. Every other one is that duty's (#5845).
     # A registration with ANY other unsettled run on its engine is live; unsettled runs are held rows.
     owned = {(registration_engine(r), r.project_id) for r in view["runs"].values() if r.project_owned and r.project_id
@@ -575,6 +575,8 @@ def retire_registrations(drive_root: Any, look: Callable[[], Optional[Tuple[Any,
     from ouroboros.delegate_continuation import still_continuable
     from ouroboros.delegate_custody_current import held_runs, owed_registrations
     from ouroboros.execution_domain import engine_factory, engine_groups, registration_engine
+    from ouroboros.review_pause import _StopAsked
+    from ouroboros.review_seat_outcome import recover_review_source
 
     def current():  # an unknown live set is no answer: nothing is asked or retired on it
         facts = look()
@@ -587,8 +589,23 @@ def retire_registrations(drive_root: Any, look: Callable[[], Optional[Tuple[Any,
     owned = {(registration_engine(row), row.project_id) for row in snapshot if row.project_owned and row.project_id}
     owned |= {(registration_engine(row), str(row.get("project_id") or "")) for row in owed_rows}
     in_use: set = set()  # asked before any history: one unsettled or continuable row keeps the whole project
+
+    read = set()
+
+    def recover_read(row):
+        if (row.run_id not in read and (row.review_owned or row.source == "deep_self_review")
+                and row.settled and row.task_id not in facts[0]):
+            read.add(row.run_id)
+            try:
+                recover_review_source(drive_root, row, may_read=lambda: (
+                    (latest := current()) is not None and row.task_id not in latest[0]))
+            except (OSError, ValueError, RuntimeError, _StopAsked):
+                log.debug("Review %s's addressed source is still owed", row.run_id, exc_info=True)
+
     for row in snapshot:
         key = (registration_engine(row), row.project_id)
+        if key in owned:
+            recover_read(row)
         if (key in owned and key not in in_use and row.run_id
                 and (not row.settled or still_continuable(drive_root, row, facts[0], recoverable_handles=facts[1]))):
             in_use.add(key)
@@ -600,7 +617,7 @@ def retire_registrations(drive_root: Any, look: Callable[[], Optional[Tuple[Any,
             _reconcile_engine(drive_root, [], engine_factory(ref, gateway_factory or attach_only_gateway,
                                                              attach=lambda: current() is not None),
                               None, rows, deliberate_terminal="", live_task_ids=None, recoverable_handles=(),
-                              replay_pending=None, look=current)
+                              replay_pending=None, look=current, read_reviews=recover_read)
 
 
 def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: Callable[[], Any],
@@ -610,7 +627,7 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                       observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None, settle_claims: bool = False,
                       attach_remote: bool | Callable[[], bool] = True, pause_claim_guard=None,
                       observe_only_runs=(), report_transport_failure: bool = False, copies=(),
-                      look=None) -> List[Dict[str, Any]]:
+                      look=None, read_reviews=None) -> List[Dict[str, Any]]:
     """``_reconcile_each``'s pass over one engine: its runs, pending invocations, named registrations and copies."""
     from ouroboros.delegate_engine_claims import close_stopped_empty, opted_in, paused_sweep_check
     from ouroboros.remote_stops import lookup_due, owed, resolve_owed_start, resolve_unsent_start, unsent
@@ -703,6 +720,7 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
 
             _custody().retire_settled_registrations(
                 drive_root, gateway, live_task_ids=live_task_ids, recoverable_handles=recoverable_handles, look=look,
+                read_reviews=read_reviews,
                 projects={(registration_engine(row), str(row["project_id"] if isinstance(row, dict) else row.project_id))
                           for row in registrations})
         from ouroboros.remote_retirement import owns_remote_copy, retire_settled_copies

@@ -17,7 +17,7 @@ import functools
 import logging
 import os
 import pathlib
-from typing import Any, Callable, Dict, List, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never imported at runtime
     from ouroboros.review_state_model import AdvisoryReviewState
@@ -120,6 +120,14 @@ def _stop_read_hold(item: "CommitAttemptRecord") -> bool:
     return _owes_stop_read(roster) and not any(map(_review_roster_row_is_pending, roster))
 
 
+def keep_commit_stop_read(item: "CommitAttemptRecord", previous: Optional["CommitAttemptRecord"]) -> None:
+    """Keep the saved roster discoverable until the separate late duty has both its pin and its own record."""
+    from ouroboros.review_pause import _owes_stop_read
+
+    if item.status != "reviewing" and not getattr(previous, "owed_roster_publication", False):
+        item.late_result_pending |= _owes_stop_read(_attempt_review_roster_rows(item))
+
+
 def _stop_read_held(item: "CommitAttemptRecord") -> bool:
     """``_stop_read_hold`` while no duty owes that read with its roster pinned (``owed_roster_publication``): its hold
     stands through a merge, an exact repair and its owner's death, findable by the derived pass."""
@@ -133,6 +141,31 @@ def _end_stop_read_hold(item: "CommitAttemptRecord") -> bool:
         return False
     item.late_result_pending = False
     return True
+
+
+def commit_stop_checkpoints(root: Any, attempt: Any, record: Dict[str, Any], result: Dict[str, Any]) -> None:
+    """Show at this commit review's exact seats the stopped output a later read saved for them
+    (``review_seat_outcome.keep_stopped_output``), without collecting from the engine. This optional evidence cannot
+    hide the verdict or the frozen test exhibit."""
+    from ouroboros.review_seat_outcome import read_stopped_output
+
+    try:
+        addressed = {(row.get("seat_id"), row.get("operation_id")) for row in record.get("rows") or ()
+                     if isinstance(row, dict) and row.get("operation_id")}
+        for row in _attempt_review_roster_rows(attempt) if addressed and attempt else ():
+            binding = row.get("recovery_binding") or {}
+            seat = (binding.get("slot_id"), binding.get("operation_id"))
+            if (seat not in addressed or binding.get("task_id") != attempt.task_id or row.get("operation_id") != seat[1]
+                    or ((row.get("usage") or {}).get("partial_output") or {}).get("retry") != "transient"):
+                continue
+            try:
+                saved = read_stopped_output(root, binding)
+            except (OSError, TypeError, ValueError):
+                continue  # The existing duty and the recorded stop remain.
+            if saved is not None:
+                result.setdefault("stopped_outputs", []).append({"seat_id": seat[0], "operation_id": seat[1], **saved})
+    except (AttributeError, OSError, TypeError, ValueError):
+        log.debug("Saved stop evidence could not be projected", exc_info=True)
 
 
 def counted_roster_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1382,32 +1415,55 @@ def _attach_in_pass(record, silent):
     return _open_in_pass(record, lambda: read_owned_gateway(timeout_sec=bound), silent, timeout_sec=bound, attach=False)
 
 
+def review_run_store_matches(root, gateway, invocation, run_id):
+    return review_run_store(root, gateway, invocation, run_id) is not None
+
+
+def review_run_store(root, gateway, invocation, run_id):
+    """The verified admitting store (empty for legacy); None when custody and transport do not agree."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.execution_domain import run_store_matches
+
+    bound = run(root, run_id)
+    if bound is not None:
+        if (bound.task_id, bound.invocation_id) != (invocation["task_id"], invocation["invocation_id"]):
+            return None
+        if bound.daemon_store_id:
+            return bound.daemon_store_id if run_store_matches(gateway, bound) else None
+    if opted_in(invocation):
+        return None
+    if (store := invocation.get("daemon_store_id")) and "creditApproval" in (invocation.get("request") or {}):
+        return store if store == getattr(gateway, "store_identity", "") else None
+    return ""  # legacy starts retain their earlier compatibility without a store witness
+
+
 def observe_bound_run(root, request, slot, row, invocation, run_id, timeout_sec, *, stop=None, silent=None):
-    """``(gateway, detail, start)``: one read of the run a review seat is bound to. Its own engine comes first: open it
-    (the handshake bounded like the reads), match the run's admitting store, GET the run; the caller reads on from that
-    gateway and closes it (``close_observer``). Where that engine gave no answer at all, a Plan seat's ``row`` admits the
-    final this host kept (``retained_plan_final``): no gateway, beside the exact START that proves it. Without a detail
-    nothing can be read now: another store, or an engine that did not open. A failed GET is the caller's to type.
-    ``silent``: the pass's memory of an engine that did not open (``_open_in_pass``)."""
+    """``(gateway, detail, start, store)``: one read of the run a review seat is bound to. Its own engine comes first: open
+    it (the handshake bounded like the reads), verify the run's admitting store (``review_run_store``), GET the run; the
+    caller reads on from that gateway, judging each later answer by that same ``store`` ("" for a legacy start that named
+    none), and closes it (``close_observer``). Where that engine gave no answer at all, a Plan seat's ``row`` admits the
+    final this host kept (``retained_plan_final``): no gateway and no store, beside the exact START that proves it.
+    Without a detail nothing can be read now: another store, or an engine that did not open. A failed GET is the
+    caller's to type. ``silent``: the pass's memory of an engine that did not open (``_open_in_pass``)."""
     from ouroboros.claudexor_daemon import read_owned_gateway
-    from ouroboros.review_session_custody import review_run_store_matches
 
     gateway = reader = None
     try:
         gateway = _open_in_pass(invocation, lambda: read_owned_gateway(timeout_sec=timeout_sec), silent, timeout_sec=timeout_sec)
-        if not review_run_store_matches(root, gateway, invocation, run_id):
-            return None, None, invocation
+        if (store := review_run_store(root, gateway, invocation, run_id)) is None:
+            return None, None, invocation, None
         detail = gateway.get_run(run_id, timeout_sec=timeout_sec)
         reader = gateway
-        return reader, detail, invocation
+        return reader, detail, invocation, store
     except Exception as exc:
         kept = retained_plan_final(root, request, slot, row, run_id, exc, stop=stop)
         if kept is not None:
-            return None, *kept
+            return None, *kept, None
         if gateway is not None:
             raise
         log.debug("attach-only review observation: daemon unavailable", exc_info=True)
-        return None, None, invocation
+        return None, None, invocation, None
     finally:
         if reader is None:
             close_observer(gateway)
