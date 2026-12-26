@@ -333,7 +333,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     taken, standing, quotes, fact = coverage.owner_words(
         root, author, lineage, sorted_rows[coverage.READ] + sorted_rows[coverage.GIST], quotes=quotes, told=told,
         held=[found["id"] for found in held_records], unread=sorted_rows[coverage.UNREAD])
-    taken = coverage.with_facts(sorted_rows, taken, standing, beside=bool(members))
+    taken = coverage.with_facts(sorted_rows, taken, beside=bool(members or rooms_out))  # ``rooms_out``: the notes it takes
     left_rows = {name: _by_room(sorted_rows[name], stream_order=False) for name in (coverage.UNREAD, coverage.RUNNING)}
     coverage.order_reader_groups(root, (entries for rooms in left_rows.values() for entries in rooms.values()),
                                  position=lambda entry: entry[2])
