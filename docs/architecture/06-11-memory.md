@@ -286,12 +286,12 @@ A protected reply is my last one or one my human answered. Only a window that is
 
 **A range** stands for rows of this room in one line: their number by kind, their time and a reader. It takes in the rows and finished works that stand by their address, and rows shorter than theirs would be. A work that still stands by its gist stays beside it.
 
-**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then come the first words of each message of theirs elsewhere, which would else stand as a bare address, the newest first. They take turns with all the rest together, so where room is short they hold no more than half of it. Then six sides take turns, each but the fourth from its newest end:
+**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then come the first words of each message of theirs elsewhere, which would else stand as a bare address, the newest first. They take turns with all the rest together, so where room is short this first pass gives them no more than half of it. Then six sides take turns, each but the fourth from its newest end:
 
 1. the rows of this conversation, whole;
 2. a line with the gist for each of its finished works, beside my notes here;
 3. my human's words elsewhere, whole;
-4. the same words once more, from the shortest: so what is fresh stands whole at any length, and of the older messages as many as can;
+4. the same words once more, from those that need the least room: so a fresh message stands whole though it is long, and of the older ones as many as can;
 5. my story: the accounts I selected, then my newest tellings, each whole beside this conversation;
 6. a line for each of my other conversations, then its earlier results.
 
@@ -310,7 +310,7 @@ Where my tellings fit, the same sides share the room beside them, and what comes
 **My human's words come last.** Inside this last group the order is:
 
 1. A message of mine in this room that passes their words on verbatim. It counts as theirs and yields first in this group. In another room such a message may yield with my own untold words. Nowhere does a gist stand for it.
-2. Their open words in other rooms. Each message becomes one line with its time, id, size and first words, and comes back whole by turns, the newest first. Only where even the first words do not fit does the line stand without them, for the oldest first. The first words are those of its whole line, so what the host says there of a press or an answer on a card stays with them. A message half of which they would already say has no such form and stands whole or by the bare line. Where all these lines would weigh more than the words, the words stay.
+2. Their open words in other rooms. Each message becomes one line with its time, id, size and first words, and comes back whole by turns, from the newest and from those that need the least room. Only where even the first words do not fit does the line stand without them: for older messages, the long ones among them first. The first words are those of its whole line, so what the host says there of a press or an answer on a card stays with them. A message half of which they would already say has no such form and stands whole or by the bare line. Where all these lines would weigh more than the words, the words stay.
 3. Their quotes on my records, the earliest first and only as many as it takes when all else is taken. A quote leaves no line, because the record that carried it still opens it. A quote counts by the time of its own row, not by the page that carries it, and until this stage quotes stay beside the pointers of my story. What a record only keeps from records below it (`told.kept`) yields here as well, on an account and on a telling across conversations.
 4. Their open words in this room and the sealed ones of a Project. They yield only when the window itself cannot hold them.
 

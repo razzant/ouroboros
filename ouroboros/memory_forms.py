@@ -443,10 +443,10 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
 def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside=False):
     """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
     conversation's own rows; a line for each of its finished works, beside my notes here; my human's words elsewhere, from
-    the newest, and the same words from the shortest, so that what is fresh stands whole at any length and of the rest as
-    many as can; my story, the accounts I selected and then my newest tellings; a line for each of my other conversations,
-    then its earlier results. A piece is ``(the forms to lift together, what then stands in words, whether it stood by my telling)``; a finished
-    work's replies are two, the last one and those before it. ``tellings``: they take their turn, not my accounts alone, and
+    the newest, and the same words from those that need the least room, so that a fresh message stands whole though it is
+    long, and of the older ones as many as can; my story, the accounts I selected and then my newest tellings; a line for
+    each of my other conversations, then its earlier results. A piece is ``(the forms to lift together, what then stands in
+    words, whether it stood by my telling)``; a finished work's replies are two, the last one and those before it. ``tellings``: they take their turn, not my accounts alone, and
     ``beside`` the talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those the view had there."""
     form, line, text = _catalogued(snapshot), {}, {}
     unread = _unread_return_prices(snapshot, price) if ("F6a", "unread") in taken else {}
@@ -526,16 +526,17 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     """How a view that had to step down gives back what the room still holds. The replies my human's words need come first
     and may spend the room kept for the work (``work_room``: the window's own bound). Then the first words of each message of
     theirs elsewhere, which else stands as a bare address, take turns with all the rest together: they weigh little, and
-    never more than one half of the room. The sides (``_sides``) share the rest by turns, each from its newest end and always
-    the piece that leaves its side with the least, so each may have an equal part and what one does not need goes to the
-    others. A piece that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge
-    paste holds up nothing. Inside my story alone no older telling goes before a newer one. What stood by a telling of mine (whole replies of
-    a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is told nowhere began
-    to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh talk stands beside
-    old words. The other forms come back last (``restore``), but below my tellings none of my story while a side still
-    waits: its crumbs would change the beginning of every request (``missing`` is None where my tellings fit). No day, no
-    count and no share anyone set: a part follows from the room and from what there is. ``late``: my human's words here and on my records, which yield last of
-    all, and only as many as it takes."""
+    this first pass gives them no more than one half of the room. The sides (``_sides``) share the rest by turns, each from
+    its newest end, and my human's words elsewhere once more from those that need the least room. Always the piece that
+    leaves its side with the least, so each may have an equal part and what one does not need goes to the others. A piece
+    that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge paste holds up
+    nothing. Inside my story alone no older telling goes before a newer one. What stood by a telling of mine (whole replies
+    of a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is told nowhere
+    began to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh talk stands
+    beside old words. The other forms come back last (``restore``), but below my tellings none of my story while a side
+    still waits: its crumbs would change the beginning of every request (``missing`` is None where my tellings fit). No day,
+    no count and no share anyone set: a part follows from the room and from what there is. ``late``: my human's words here
+    and on my records, which yield last of all, and only as many as it takes."""
     for step in ("F7", "F6a"):  # a few of a kind can weigh less than what their shorter form needs beside them
         group = [pair for pair, _saving in added if pair[0] == step]
         for pair in group:
@@ -563,8 +564,8 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
         step, ident = piece[0][0]
         return step == "F5l" and _catalogued(snapshot)["records"][ident].get("kind") != "account"
     part, spent = _equal_part(target - current, [
-        sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
-        for queue in queues]), [0] * len(queues)
+        (sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told)))
+        / (2 if queue[0][0][0][0] == "F7" else 1) for queue in queues]), [0] * len(queues)  # their two turns hold the same pieces
     queues = [sorted(queue, key=lambda piece: 0 if in_order(piece) else 1 + (piece[1] <= part)) for queue in queues]
     def waiting(pairs, cost, told):  # too large now, or replies before a last one that stays short, which would not show
         return cost > (min(left, missing) if told else left) or swallowed(snapshot, *pairs[-1], taken)

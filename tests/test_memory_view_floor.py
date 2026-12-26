@@ -348,22 +348,45 @@ def test_my_humans_words_elsewhere_come_back_whole_from_the_newest_and_from_the_
     """Owner, 26 Dec 2026: on the start they had that evening every message of theirs from other conversations stood whole,
     and equal turns left 265 of 972 by their first words: from the newest alone, a few long ones took the part that would
     have held dozens of older and shorter ones. Their words now have two turns. What is fresh stands whole at any length, and
-    of the older ones as many as can: none stands by its first words while a longer older one is whole."""
+    of the older ones as many as can: never fewer of the shorter ones than of the longer."""
     sizes = [(3_000, 700, 1_200, 500)[i % 4] for i in range(80)]
     groups = [syn.conversation(20 + i, words=1, word_chars=size, owner=True) for i, size in enumerate(sizes)]
     snapshot = syn.snapshot(room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 1_600) for i in range(60)]), conversations=groups)
     words, seen = [group["rooms"][0]["words"][0]["id"] for group in groups], set()
-    for bound in range(tokens(snapshot) // 3, tokens(snapshot), 1_500):
+
+    def forms(level):  # 2 whole, 1 by the first words, 0 by a bare address
+        gone = set(dict(level.addressed).get("F7", ()))
+        return [2 - (ident in gone or f"bare:{ident}" in gone) - (f"bare:{ident}" in gone) for ident in words]
+
+    least = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0, 10**9), saving=10**9))
+    for bound in range(least + 1_000, tokens(snapshot), 1_500):
         level = mf.fit_memory_view(snapshot, frame(bound))
-        gone = {ident.removeprefix("bare:") for ident in dict(level.addressed).get("F7", ())}
-        whole = [ident not in gone for ident in words]
-        fresh = next((n for n, stands in enumerate(reversed(whole)) if not stands), len(whole))
-        older = list(zip(sizes, whole))[:len(whole) - fresh]
-        kept, cut = [size for size, stands in older if stands], [size for size, stands in older if not stands]
-        assert not kept or not cut or max(kept) <= min(cut), (bound, fresh, sorted(set(kept)), sorted(set(cut)))
-        if cut and fresh > 4 and len(kept) > fresh:  # the fresh ones at any length, and more of the older ones than of them
-            seen.add(max(kept))
-    assert seen >= {700, 1_200}, seen
+        shown = forms(level)
+        alike = {sizes[one]: shown[one::4] for one in range(4)}
+        assert all(forms_then == sorted(forms_then) for forms_then in alike.values()), (bound, alike)  # the older never longer
+        counts = [alike[size].count(2) for size in sorted(alike)]
+        assert all(shorter >= longer - 1 for shorter, longer in zip(counts, counts[1:])), (bound, counts)
+        fresh = next((n for n, form in enumerate(reversed(shown)) if form < 2), len(shown))
+        seen |= {"bare"} if 0 in shown else set()
+        if 4 < fresh < counts[0]:  # the fresh ones at any length, and far more of the shortest than those
+            seen.add("fresh and short")
+        # Narrowed while it runs, a view shows none of them longer than before, and the newest reply stays whole.
+        later = mf.fit_memory_view(snapshot, frame(max(least, bound - 2_000)), kept=level)
+        assert all(after <= before for before, after in zip(shown, forms(later))) and tokens(snapshot, later) <= max(least, bound - 2_000), bound
+        assert bound < least + 5_000 or snapshot.room["lane1"][-1]["line"] in mv.render_room(snapshot, later), bound
+    assert seen == {"bare", "fresh and short"}, seen
+
+
+def test_the_two_turns_of_my_humans_words_count_their_need_once():
+    """Both turns hold the same messages. Counted twice, what they need made every other part look smaller, and the newest
+    reply, larger than that part, had to wait behind two older and shorter ones, which took its room."""
+    sizes = {"ouroboros": (4_400, 4_400, 8_400, 200), "human": (4_800,)}
+    lane = [syn.spoken(n, "ouroboros", size) for n, size in enumerate(sizes["ouroboros"])]
+    groups = [syn.conversation(20 + n, words=1, word_chars=size, owner=True) for n, size in enumerate(sizes["human"])]
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=lane), conversations=groups)
+    least = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0, 10**9), saving=10**9))
+    room = mv.render_room(snapshot, mf.fit_memory_view(snapshot, frame(least + 3_700)))
+    assert [row["line"] in room for row in lane] == [False, False, True, True] and groups[0]["rooms"][0]["words"][0]["line"] in room
 
 
 def beside_talk(snapshot, level):
