@@ -175,7 +175,9 @@ def _observed_send(monkeypatch, candidate, *, exact=1234, main_check_fails=False
     client = SimpleNamespace(base_url="http://127.0.0.1:7817/v1", timeout=None,
                              chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: seen.append("sent"))))
 
-    class Lane(llm_local._LocalLaneMixin):
+    from ouroboros.llm import LLMClient
+
+    class Lane(LLMClient):
         def _get_local_client(self):
             return client
 

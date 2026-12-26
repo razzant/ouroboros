@@ -177,6 +177,8 @@ On Linux and macOS TCP keepalive notices within about six minutes that a router 
 
 `OUROBOROS_EXTRA_CA_BUNDLE` adds certificates to those that my clients trust: for providers, for MCP servers over HTTPS and for the downloads of Node and Claudexor. Calls to providers then trust the standard list and this file; certificates that the environment names, as with `SSL_CERT_FILE`, count for them only without this setting. A file that cannot be used raises `ExtraCaBundleError`, because falling back to the standard list would repeat the failure it was set to cure.
 
+Each `LLMClient` keeps bounded LRU pools for its remote, built-in and GigaChat SDK clients; evicting or closing a pool retires idle clients immediately, keeps any client created concurrently with `close()` out of the closed pool, and defers closing any client with an active or Pause-abandoned physical sender until that sender finishes (§6.8 "Pause").
+
 ### Small calls beside my work
 
 Some calls of the host serve my work without being part of it: the name of a work or Project, the translation of the interface, reading a verdict out of a review, the repair of a diagram, the choice of a model by a skill's rule.
