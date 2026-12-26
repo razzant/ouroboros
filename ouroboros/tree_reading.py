@@ -215,7 +215,8 @@ def _in_doubt(root: Any, rules: Iterable[str], names: Sequence[str], new: set[st
     if not names:
         return set()
     raw, _ = bounded_git(root, "var", "GIT_CONFIG_GLOBAL", deadline=deadline, ok=(0, 1, 129))  # 1: none, 129: unknown
-    include = [part for file in raw.decode("utf-8", "surrogateescape").splitlines() if file
+    include = [part for file in raw.decode("utf-8", "surrogateescape").splitlines()
+               if os.path.isabs(file)  # Git refuses any other here, and Windows' null device is one (``nul``)
                for part in ("-c", f"include.path={file}")]
     _, errors = bounded_git(root, *include, "config", *(() if include else ("--global",)), "--get", "core.excludesFile",
                             deadline=deadline, ok=(0, 1, 128))  # 128: a closed one, or there is no HOME
