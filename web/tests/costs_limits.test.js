@@ -422,6 +422,16 @@ test('a sum set in another window reaches the open page whole: the card, the row
     const reads = page.calls.length;
     await page.poll();
     assert.deepEqual(page.calls.slice(reads), ['/api/state'], 'an unmoved limit asks for nothing more');
+    // The field this person still stands in keeps its text; once left it shows the sum the card already names.
+    const field = page.field(MONTH);
+    field.focus();
+    page.stored[MONTH] = 50000;
+    page.server.month = monthFacts({ ...RULES, limit_usd: 50000 });
+    await page.poll();
+    assert.deepEqual([page.lead()[2], field.value], ['of $50,000', '40000']);
+    page.document.activeElement = null;
+    await page.card.fire('focusout', { target: field });
+    assert.deepEqual([field.value, page.posts], ['50000', []]);
 });
 
 test('while the days are counted the row says so and takes no sum; a sum that already rules is not held', async (t) => {

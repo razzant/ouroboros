@@ -517,6 +517,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // what this month's money makes of them (`paintMonth`), on this page's own copies.
     const [totalRow, monthRow] = [TOTAL_KEY, MONTH_KEY].map((id) => ({ ...rowById(id) }));
     const limits = bindSettingRows(budgetCard, { rows: [totalRow, monthRow] });
+    budgetCard.addEventListener('focusout', limits.paint);  // left, a field shows what stands: a limit may have moved elsewhere meanwhile
     let month = null;  // `accounting.month` of the newest state body; a failed or retired read brings none, and the last stands
     let monthWords = '';  // what the two rows last said of it
     let allTime = { state: 'loading' };  // the totals as last read: the first card itself, or what it keeps for `All time`
