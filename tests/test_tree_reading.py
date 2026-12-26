@@ -433,6 +433,28 @@ def test_a_global_configuration_under_any_name_puts_nothing_in_doubt(tmp_path, m
     assert (sorted(look.names), look.unread) == (["made.md", "slide.md"], {})
 
 
+@SEALED
+@pytest.mark.parametrize("setting", [
+    "GIT_CONFIG_GLOBAL=closed/git/config", "XDG_CONFIG_HOME=closed", "HOME= XDG_CONFIG_HOME=closed"])
+def test_a_closed_global_configuration_under_a_relative_name_keeps_the_doubt(tmp_path, monkeypatch, setting):
+    """Alone, beside the person's own file, and where Git has no HOME to look for another."""
+    root, installed = _committed(tmp_path, "slide.md"), shutil.which("git")
+    _personal_rules(tmp_path, monkeypatch, root)
+    (tmp_path / "bin" / "git").write_text(
+        f'#!/bin/sh\nunset XDG_CONFIG_HOME\nexport {setting}\n[ -n "$HOME" ] || unset HOME\nexec "{installed}" "$@"\n',
+        encoding="utf-8")
+    closed = root / "closed" / "git" / "config"
+    closed.parent.mkdir(parents=True)
+    closed.write_text("", encoding="utf-8")
+    (root / "slide.md").write_text("the new title\n", encoding="utf-8")
+    closed.chmod(0)
+    try:
+        look = _look(root)
+    finally:
+        closed.chmod(0o600)
+    assert look.names == [] and look.unread["slide.md"]["unread"] == reading._RULES_UNREAD
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs a symbolic link")
 def test_rules_that_became_a_link_put_new_files_in_doubt(tmp_path):
     """Git never follows a link there and says so every time: its list is what its own user sees. A link that is
