@@ -1017,6 +1017,8 @@ export function createLoginCardController({
             onSettled();
             return Promise.resolve(result);
         }
+        // A press after this Close asks anew: it never joins the start which this Close ends.
+        if (mine) ctl.pendingStart = null;
         return withLoginTransition(() => _closeLocked(expected)).then((result) => result.status);
     }
 
