@@ -538,8 +538,10 @@ def _listed(record: Dict[str, Any], periods: Dict[str, memory_inventory.Period],
 def _row_line(address: Dict[str, Any], row: Dict[str, Any], pos: int, lineage: Dict[str, Any], *,
               root: Path | None = None, addressed: bool = False) -> Tuple[str, str]:
     """``(header, text)`` of one chat row: the one memory-row header and its words without JSON."""
+    from ouroboros.tools.plan_dialogue import late_act
+
     return (memory_row_header(address, row, author=row_author(row, pos=pos, **lineage)),
-            render_row_text(row, root=root, addressed=addressed))
+            render_row_text(late_act(row, addressed=addressed), root=root, addressed=addressed))
 
 
 def _fit(head: str, items: List[str], exhausted: bool, continuation: Callable[[int, bool], str],

@@ -379,15 +379,17 @@ def take_shortest_prefix(pairs, taken, current, target, level, measure):
         _return_counted_prefix([(pair, 0) for pair in reversed(pairs)], taken, least, target, current, level, measure)
 
 
-def restore(snapshot, table, taken, added, target, current, level, measure, price):
+def restore(snapshot, table, taken, added, target, current, level, measure, price, only=None):
     """Probe a stage's affordable prefix together; a failed batch searches its prefix lengths (``_return_counted_prefix``).
 
     Return order and blocking stay local to a stage. The accumulated price is
     only an estimate (a record that returns from a count costs its whole line, not its line less an address): every
     accepted batch has its complete price checked, and a failed one restores its choices before a shorter prefix.
+    ``only``: the forms that may return here, all of them without it.
     """
     if target is None:
         return current
+    added = added if only is None else [entry for entry in added if entry[0] in only]
     for _stage, entries in groupby(reversed(added), key=lambda item: table.stages[item[0]]):
         extra = _unread_return_prices(snapshot, price) if _stage == "remote_count" and ("F6a", "unread") in taken else {}
         pending = deque((pair, delta + extra.get(pair[1], 0)) for pair, delta in entries)
@@ -431,6 +433,14 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                 current = _return_counted_prefix(batch, taken, current, target, actual, level, measure)
             break
     return current
+
+
+def work_room_replies(snapshot, table):
+    """The forms of my replies here that may spend the work's room beside my human's words: one that passes those words
+    on, my last one, and each that their protected words answer."""
+    own = {r["address"] for r in (snapshot.room or {}).get("lane1", ()) if r.get("protected_reply") or r.get("owner_quoted")}
+    return {("F2", i) for i in table.ids.get("F2", ())
+            if i.removeprefix("bare:") in own or table.stages["F2", i] == "protected_replies"}
 
 
 def list_elements(snapshot):

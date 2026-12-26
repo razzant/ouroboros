@@ -22,10 +22,12 @@ when the floor note lost its ledger of what holds the room: that line and the fa
 of mine stands by less than my telling the note names the call that weighs my memory. Compared field by field, nothing else moved.
 The 39 sections that hold my story moved on 26.12.2026, when an account came to stand over one room or many and its heading,
 label and count lost the words "across rooms": with those words put back every section gave the digest it had before. With
-them, the two captures that hold what waits (``main.snapshot``, ``alpha.snapshot``) gained the size of all open rows
-there. The 42 sections that hold a mark or a page moved later that day, compared line by line: a mark names its target in
-words before who placed it, the marks stand under a heading that says whose words they stand on, and a page's own fact
-names the marks it met (``coverage_facts.mark_ids``) where it counted them. Nothing else moved.
+them, the two captures that hold what waits (``main.snapshot``, ``alpha.snapshot``) gained the size of all open rows there.
+One section moved once more that day, compared line by line: where Low cuts for the window, my last reply stands whole in
+the room kept for the work instead of in a range line (``main.fit.low.max``). The 42 sections that hold a mark or a page
+moved last, compared line by line: a mark names its target in words before who placed it, the marks stand under a heading
+that says whose words they stand on, and a page's own fact names the marks it met (``coverage_facts.mark_ids``) where it
+counted them. Nothing else moved.
 """
 from __future__ import annotations
 
@@ -64,7 +66,7 @@ DAY0 = {
     "main.at.story_openings": "c99b76c675af0006211a", "main.at.protected_replies": "07788add47dcdc656ffc",
     "main.at.story_count": "381bc077a12d7cb698ed", "main.at.room_ranges": "755cbda6be3c65ac1710",
     "main.at.owner": "80f8159d3bc8c685cbb3", "main.fit.max.max": "ae95f5aa787379e551b2",
-    "main.fit.low.max": "e05660534408723643d1", "main.fit.low.low": "ad2c23f3e8ca5f69f17b",
+    "main.fit.low.max": "4001ab575ebd5bdaa20f", "main.fit.low.low": "ad2c23f3e8ca5f69f17b",
     "main.fit.nano.nano": "fc24ae2d420034138d3a", "alpha.elements": "0bde4a8f3202f1891c91",
     "alpha.at.remote_told": "547c692b1a6c22d114ed", "alpha.at.remote_gists": "47fe8b7532c0288e4d3d",
     "alpha.at.remote_all": "c8f73d4cc500e72174d1", "alpha.at.remote_last": "83f3e580cab7a8df6249",

@@ -158,6 +158,24 @@ types match its encoding. No network work runs in the transaction.
   retains the failure source, including HTTP-200 errors. Administrative closure,
   answer completeness and final money are separate. Only bound host timings
   (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
+- **Send facts** (`net_transport.send_facts_scope`) say how far the attempt's last HTTP
+  request got, as this computer saw it. Any end writes them, a release and a late one too;
+  a process that died first leaves none. They change no wait, retry, state or price and hold
+  no text or address. An absent key means "not observed", never "no":
+  - `queue_ms`: time in our own model queue (ARCHITECTURE §6.16), also when the wait was
+    refused, apart from `duration_ms`; no queue, no key.
+  - `request_written`: the whole request was handed to this computer's network stack, not
+    received by the provider.
+  - `response_started`: response headers arrived, perhaps before any model output.
+  - `network_error`: only the symbol of a socket, name lookup or TLS error (`ECONNRESET`), also of a
+    write the client went on from or a reset after a complete answer; a timeout it measured has none.
+
+  The OpenAI SDK, Anthropic search over HTTPX, the built-in model, GigaChat, Ollama and media
+  creation can report both write completion and response headers. Image creation, Responses and
+  DeepSeek search bypass our queue. A proxy may answer for the provider. Its `CONNECT`, token
+  requests, status checks and downloads do not count as model requests, though a GigaChat token
+  error can end the attempt. Direct Anthropic chat and its Test lack `request_written` and ignore
+  headers of followed redirects. Claudexor calls record none: their engine sends them.
 - One-shot kinds compare identity, not payload (`extra.run_id` names new subscription sessions): a later
   observation replays the stored row. New partial session receipts retain known
   cash and `cost_partial`, with no reservation bound; an exact subtotal remains

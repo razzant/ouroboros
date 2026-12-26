@@ -570,21 +570,21 @@ def test_lane_two_is_one_host_line_per_root_task_with_typed_facts_by_address(tmp
     by_task = {line.split("; task ", 1)[1].split("]", 1)[0]: line for line in lane2 if "; host; task " in line}
     assert set(by_task) == {"pre1", "root1", "root2", "root3", "root5", "root6"} and len(lane2) == 6
     root1 = by_task["root1"]
-    assert root1 == (f"[09-05 10:04; host; task root1] Completed. Root task root1.; children 1 (failed 1); "
+    assert root1 == (f"[2026-09-05 10:04Z; host; task root1] Completed. Root task root1.; children 1 (failed 1); "
                      f"rows 5: {_addr(rows[2])} → {_addr(rows[7])}; late review evidence: {_addr(rows[7])}")
-    assert by_task["root2"] == ("[09-05 10:18; host; task root2] host facts for root2: status=running; "
+    assert by_task["root2"] == ("[2026-09-05 10:18Z; host; task root2] host facts for root2: status=running; "
                                 f"final=unknown; result: get_task_result(task_id=root2); rows 1: {_addr(rows[16])}")
     assert "pres1" not in by_task  # place delivery facts belong only to their conversation
     _place, place_text = _view(tmp_path, {"id": "p", "chat_id": 777, "metadata": PRESENCE})
     assert f"delivery failed: {_addr(rows[15])}" in place_text
-    assert by_task["root3"] == ("[09-05 10:21; host; task root3] running or unreported; last row task_started "
+    assert by_task["root3"] == ("[2026-09-05 10:21Z; host; task root3] running or unreported; last row task_started "
                                 f"by host, 12 chars; rows 1: {_addr(rows[19])}")
     # A running root with a child: its status comes from fields, never from the last row's text.
-    assert by_task["root5"].startswith("[09-05 10:22; host; task root5] running or unreported; last row task_summary "
+    assert by_task["root5"].startswith("[2026-09-05 10:22Z; host; task root5] running or unreported; last row task_summary "
                                        "by Light (legacy retelling), 15 chars; children 1;")
     assert by_task["root5"].endswith(f" → {_addr(rows[21])}")
     assert "outgoing, author not recorded" in by_task["pre1"]  # before the epoch: not mine
-    assert by_task["root6"] == ("[09-05 10:25; host; task root6] Project X › root6 · Stopped; "
+    assert by_task["root6"] == ("[2026-09-05 10:25Z; host; task root6] Project X › root6 · Stopped; "
                                 f"rows 3: {_addr(rows[23])} → {_addr(rows[25])}; "
                                 f"cancel receipt: {_addr(rows[23])}; custody notice: {_addr(rows[24])}")
     joined = "\n".join(lane2)
@@ -1071,7 +1071,7 @@ def test_private_contact_reads_as_private_with_its_exact_source_in_main_and_its_
             sent, ["Ouroboros (task bound), privately to the owner"] * 2 + ["Owner", "Ouroboros (task bound)"])]
         assert heads[0] in words, task
         assert heads[1] in words and "[question qp]" in words
-        assert heads[2] in words and "[answer qp] chose (1) Research only" in words
+        assert heads[2] in words and "»] chose (1) Research only" in words
         assert words.count(source) == 3 and "f" * 64 not in words  # exact source facts, no fingerprints
         assert heads[3] in words  # an ordinary notice stays ordinary
     read = _memory_read(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="bound", current_chat_id=1), rows=True)

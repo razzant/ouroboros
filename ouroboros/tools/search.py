@@ -7,6 +7,7 @@ the ledger's own estimate, that row's ``cost_invalid`` and its token counts; the
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
 from ouroboros._usage_response import refusal_conflicts, refusal_failure_payload, typed_search_refusal
+from ouroboros.credit_admission_evidence import drop_host_facts
 from ouroboros.gateways import search_api
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.transport_custody import (_capture_on_chain, http_response_on_chain, is_processing_refusal,
@@ -400,9 +402,9 @@ def _web_search_anthropic(ctx: ToolContext, query: str, model: str = "",
             for block in blocks:
                 if isinstance(block, dict) and str(block.get("type") or "") == "text":
                     text_parts.append(str(block.get("text") or ""))
-        usage = search_api.plain(getattr(response, "usage", None))
-        if not isinstance(usage, dict):
+        if not isinstance(usage := search_api.plain(getattr(response, "usage", None)), dict):
             usage = {}
+        drop_host_facts(usage)  # the reply's report cannot state host evidence
         from ouroboros.llm_attempt import attach_processing_receipt
 
         attach_processing_receipt(target, usage, attempt_ids=attempt_ids)
@@ -648,7 +650,7 @@ def _web_search_openai(
         from ouroboros.config import get_finalization_grace_sec
         from ouroboros.deadline_utils import physical_dispatch_timeout
         from ouroboros.llm_attempt import _PhysicalSendNotStarted
-        from ouroboros.net_transport import web_search_openai_client
+        from ouroboros.net_transport import note_network_error, send_facts_scope, web_search_openai_client
         transport_timeout = _web_search_transport_timeout(ctx)
         # Explicit per-attempt transport bound; the outer ToolEntry covers the
         # configured paid cascade rather than acting as the socket timeout.
@@ -683,7 +685,8 @@ def _web_search_openai(
             raise _PhysicalSendNotStarted("deadline")
         try:
             send_started = True
-            stream = client.responses.create(**candidate, timeout=timeout)
+            with send_facts_scope(reservation.send_facts):  # this send alone; its trace outlives the block
+                stream = client.responses.create(**candidate, timeout=timeout)
         except Exception as error:
             from ouroboros.llm_attempt import processing_refusal
 
@@ -733,12 +736,8 @@ def _web_search_openai(
                 "response.web_search_call.in_progress",
                 "response.web_search_call.searching",
             ) and not progress_sent:
-                if hasattr(ctx, "emit_progress_fn") and ctx.emit_progress_fn:
-                    try:
-                        safe_query = sanitize_tool_result_for_log(str(query or ""))[:100]
-                        ctx.emit_progress_fn(f"🔍 Searching: {safe_query}")
-                    except Exception:
-                        pass
+                with contextlib.suppress(Exception):
+                    _search_progress(ctx, f"🔍 Searching: {sanitize_tool_result_for_log(str(query or ''))[:100]}")
                 progress_sent = True
 
             # Accumulate text deltas
@@ -801,6 +800,8 @@ def _web_search_openai(
     except Exception as e:
         proven_not_started = False
         processing_refused = False
+        if dispatched:  # before any end writes the row; this leg settles its own attempt
+            note_network_error(reservation.send_facts, e)
         if dispatched and stream is None and is_processing_refusal(e):
             from ouroboros.usage_accounting import _terminalize_failed_attempt
 

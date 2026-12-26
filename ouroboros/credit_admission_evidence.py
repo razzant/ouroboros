@@ -7,8 +7,21 @@ from typing import Any
 FIELD = "credit_admissions"
 OPERATION = "credit_operation_id"
 HOST_REFUSAL = "credit_create_refused_attempt_id"
-HOST_USAGE_FIELDS = (FIELD, OPERATION, "credit_selection_observed", "attempt_execution")
+# What only the host may state, so no usage report carries it: the last four are an attempt's send facts, kept in its row.
+HOST_USAGE_FIELDS = (FIELD, OPERATION, "credit_selection_observed", "attempt_execution",
+                     "queue_ms", "request_written", "response_started", "network_error")
 _KEYS = ("client", "harnessId", "profileId", "payerId")
+
+
+def drop_host_facts(usage: dict) -> None:
+    """Take ``HOST_USAGE_FIELDS`` out of ``usage``, the caller's own copy of a report, and out of the report nested as
+    evidence of its cost. A shallow copy still shares that one with the reply: it is replaced, never edited."""
+    for key in HOST_USAGE_FIELDS:
+        usage.pop(key, None)
+    evidence = usage.get("cost_evidence")
+    if isinstance(evidence, dict) and isinstance(report := evidence.get("usage"), dict):
+        usage["cost_evidence"] = {
+            **evidence, "usage": {key: value for key, value in report.items() if key not in HOST_USAGE_FIELDS}}
 
 
 def admission(value: Any) -> dict | None:

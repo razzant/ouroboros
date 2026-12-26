@@ -1138,3 +1138,139 @@ def test_a_list_of_models_is_asked_the_way_its_sends_go(monkeypatch, excepted):
             return {"baseUrl": url, "apiKey": "test-only"}
         assert asyncio.run(models.api_openai_compatible_models(types.SimpleNamespace(json=body))).status_code == 200
     assert ways == way
+
+
+@contextlib.contextmanager
+def _tunnelling(monkeypatch, asked, serve):
+    """The configured proxy: it records and opens each ``CONNECT``, then ``serve`` has the client's end of the tunnel."""
+    import http.server
+    import threading
+
+    class Tunnel(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_CONNECT(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            serve(self.connection)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tunnel) as proxy:
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            behind_a_proxy(monkeypatch, f"http://127.0.0.1:{proxy.server_port}")
+            yield
+        finally:
+            proxy.shutdown()
+
+
+def test_a_proxys_connect_is_not_the_model_request(monkeypatch):
+    """The SDK's proxied client traces its tunnel through the same extension: a tunnel that opened and then broke has
+    sent nothing of the model request, and the facts say nothing about one."""
+    def no_tls(peer):
+        peer.recv(65536)  # the TLS hello
+        peer.sendall(b"not a TLS record of any kind")
+
+    asked, facts, seen = [], {}, []
+    with _tunnelling(monkeypatch, asked, no_tls):
+        sdk = LLMClient(api_key="fixture-key")._get_remote_client(
+            {**_target(), "provider": "openai-compatible", "base_url": "https://model.invalid/v1"})
+        monkeypatch.setattr(net_transport, "note_network_error", lambda *a: seen.append(a))
+        with net_transport.send_facts_scope(facts), pytest.raises(Exception) as raised:
+            sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hi"}])
+    assert asked == ["model.invalid:443"] and facts == {} and seen == []
+    assert net_transport.network_error_code(raised.value) == "WRONG_VERSION_NUMBER"
+
+
+def test_a_model_request_answered_inside_a_tunnel_says_written_and_started(monkeypatch, tmp_path):
+    """The request after the ``CONNECT``, over TLS with the provider itself, is the one the facts describe."""
+    import select
+
+    from tests._throwaway_ca import throwaway_ca
+
+    ca, cert, key = throwaway_ca(tmp_path)
+    monkeypatch.delenv("OUROBOROS_EXTRA_CA_BUNDLE", raising=False)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    monkeypatch.setattr(net_transport, "reaches_directly", lambda _target: False)  # loopback stands for a remote host
+    chat = {"id": "c", "object": "chat.completion", "created": 0, "model": "m", "choices": [
+        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}
+    asked, seen, facts = [], [], {}
+    with _model_server({"/v1/chat/completions": chat}, seen, tls=(cert, key)) as port:
+        def relay(peer):
+            with socket.create_connection(("127.0.0.1", port)) as server:
+                other = {peer: server, server: peer}
+                while True:
+                    for end in select.select(list(other), [], [])[0]:
+                        if not (data := end.recv(65536)):
+                            return
+                        other[end].sendall(data)
+
+        with _tunnelling(monkeypatch, asked, relay):
+            sdk = LLMClient(api_key="fixture-key")._get_remote_client(
+                {**_target(), "provider": "openai-compatible", "base_url": f"https://127.0.0.1:{port}/v1"})
+            with sdk, net_transport.send_facts_scope(facts):
+                reply = sdk.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+    assert reply.choices[0].message.content == "ok"
+    assert asked == [f"127.0.0.1:{port}"] and seen == ["/v1/chat/completions"]
+    assert facts == {"request_written": True, "response_started": True}
+
+
+def test_an_unbound_request_carries_no_trace_and_a_broken_event_ends_nothing(monkeypatch):
+    facts, walked = {}, []
+    assert net_transport.send_trace() == {}
+    with net_transport.send_facts_scope(facts):
+        trace = net_transport.send_trace()["trace"]
+    for name in ("http11.send_request_headers.started", "http11.send_request_body.failed", "nonsense", ""):
+        trace(name, {})  # an httpcore that names its events otherwise
+    assert facts == {} and net_transport.send_trace() == {}
+    monkeypatch.setattr(net_transport, "network_error_code", lambda error: walked.append(error) or "")
+    net_transport.note_dropped_error(OSError("outside an attempt"))
+    assert walked == []  # nobody would keep the code
+
+
+def _caused(error, cause):
+    error.__cause__ = cause
+    return error
+
+
+def _error_codes():
+    import errno
+    import ssl
+
+    import requests
+    import urllib3
+
+    reset = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+    pool = urllib3.HTTPConnectionPool("host.invalid")
+    name = socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided, host.invalid")
+    lookup = _caused(urllib3.exceptions.NewConnectionError(pool, "failed host.invalid"), name)
+    tls = ssl.SSLCertVerificationError(1, "certificate verify failed: host.invalid")
+    tls.reason = "CERTIFICATE_VERIFY_FAILED"
+    unnamed = ssl.SSLEOFError(ssl.SSL_ERROR_EOF, "EOF occurred for host.invalid")
+    hidden = httpx.ReadTimeout("The read operation timed out")
+    hidden.__context__ = reset
+    looped = httpx.ReadError("loop")
+    looped.__cause__ = looped
+    return {
+        "errno": (_caused(httpx.ReadError("x"), reset), "ECONNRESET"),
+        "keepalive": (_caused(httpx.ReadTimeout("x"), TimeoutError(errno.ETIMEDOUT, "x")), "ETIMEDOUT"),
+        "dns": (_caused(httpx.ConnectError("x"), name), "EAI_NONAME"),
+        "tls": (_caused(httpx.ConnectError("x"), tls), "CERTIFICATE_VERIFY_FAILED"),
+        "tls_unnamed": (_caused(httpx.ReadError("x"), unnamed), "SSL_ERROR_EOF"),
+        "requests_reset": (requests.ConnectionError(urllib3.exceptions.ProtocolError("aborted", reset)), "ECONNRESET"),
+        "requests_dns": (requests.ConnectionError(urllib3.exceptions.MaxRetryError(pool, "/", lookup)), "EAI_NONAME"),
+        "requests_tls": (requests.exceptions.SSLError(urllib3.exceptions.SSLError(tls)), "CERTIFICATE_VERIFY_FAILED"),
+        "own_timeout": (_caused(httpx.ReadTimeout("x"), TimeoutError("timed out")), ""),
+        "context_only": (hidden, ""),
+        "unknown_number": (_caused(httpx.ReadError("x"), OSError(987654, "host.invalid")), ""),
+        "local_file": (_caused(RuntimeError("x"), OSError(errno.ENOSPC, "No space left")), ""),
+        "loop": (looped, ""),
+        "none": (None, ""),
+    }
+
+
+@pytest.mark.parametrize("case", list(_error_codes()))
+def test_a_network_error_is_named_by_its_symbol_alone(case):
+    error, code = _error_codes()[case]
+    assert net_transport.network_error_code(error) == code

@@ -54,8 +54,7 @@ from ouroboros.memory_view_marks import (_capture_marks, _late_reviews_text, _ma
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.memory_view_parts import standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_rows import bound_numbers, printed, room_name, row_facts, row_name, row_time, rows_legend, rows_upto, run_ids
-from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
-from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
+from ouroboros.memory_view_work import entry_reader_rank, sized, stored_row_extents as stored_row_extents, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.store import StoreError
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
@@ -608,6 +607,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     ``render_memory_row``'s (``memory_view_conversations._write_lines`` alone sets these two). ``person``: ``recorded_person``."""
     from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, recorded_person, wordless_reaction
     from ouroboros.memory_view_work import speech_facts, spoken_chars
+    from ouroboros.tools.plan_dialogue import late_act
 
     row = texts.get(entry[0]["row_sha256"])
     facts = speech_facts(row or entry[1], author)
@@ -618,7 +618,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
         facts["reaction_excerpt_omitted"] = True
     heading, named = heading or author, row_name(entry, author, room, upto)
     head = memory_row_header(entry[0], entry[1], author=heading, named=named)
-    line = (f"{head} (row unreadable by its address)" if row is None else render_memory_row(entry[0], row, author=heading,
+    line = (f"{head} (row unreadable by its address)" if row is None else render_memory_row(entry[0], late_act(row), author=heading,
             indent=INDENT, model_reply=True, reaction_excerpt=reaction_excerpt, root=root, named=named))
     owner_side = owner_speech(entry[1], author)
     return {**facts, "owner_side": owner_side, "person": recorded_person(author), **({"mark": "; ".join(named) or chat_chain.format_address(entry[0])} if owner_side else {}),
@@ -1134,7 +1134,7 @@ def _repeat_tag(item: Mapping[str, Any]) -> str:
 def _row_pointer(item: Mapping[str, Any], what: str) -> str:
     if item.get("kind") == "place_fact":  # no words to size
         return f"{item['head']} (reaction — read by address)"
-    return f"{item['head']} ({what}, {item['chars']} chars{_repeat_tag(item)} — read by address)"
+    return f"{item['head']} ({sized(item, what)}{_repeat_tag(item)} — read by address)"
 
 
 def _row_opening(item: Mapping[str, Any], what: str) -> str:
@@ -1458,7 +1458,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
         early = [room["lane2"][n] for n in early_at]
         gists = task_gists_before_work_lines(room, gone, works)  # a telling another room shows names that room's reader
         folded = {key for key, _rows in works if any("work:" + key + suffix in mine for suffix in (":progress", ":final"))}
-        an = "a row" if "rows_upto" in room else "a row:… address"  # what the lines of a view saved before short ids print
+        an = "a row:… address" if room.get("rows_upto") is None else "a row"  # as its lines name one
         put(("tasks",), lambda: ["", f"### Task facts of this conversation (host; one line per task; {an} reads with "
                                  f"memory_read(room_id='{room['room_id']}', rows=true, from=<address>, to=<address>))"])
         if early:

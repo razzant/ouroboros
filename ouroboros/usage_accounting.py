@@ -305,6 +305,7 @@ class AttemptReservation:
     connection_revision: str = ""
     manual_tariff: Optional[Dict[str, Any]] = None
     cloudru_tariff: Optional[tuple] = None
+    send_facts: Dict[str, Any] = field(default_factory=dict, compare=False, repr=False)  # ``net_transport.send_facts_scope``
 PhysicalAttemptState = Literal["reserved", "released", "dispatched", "settled", "unresolved"]
 PHYSICAL_ATTEMPT_STATES = frozenset(get_args(PhysicalAttemptState))
 POSITIVE_PHYSICAL_ATTEMPT_STATES = frozenset({"settled", "dispatched", "unresolved"})
@@ -1037,6 +1038,8 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
                 fields["local_response_ended"] = True
         row = {key: value for key, value in current.items() if key not in replaced}
         row.update(state=state, **fields)
+        if state != "dispatched":
+            row.update(reservation.send_facts)
         stash = row_accounting_stash(view, current)  # read now: a claim's zero-wait COMMIT ends its statements
         if state == "dispatched":
             from ouroboros.owner_pause import LaunchBusy, OwnerPauseRefused, launch_admission
@@ -1284,10 +1287,14 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     if getattr(exc, "receiver_abandoned", False):  # owner Pause: the sender settles it late; still dispatched
         return "dispatched"
     if isinstance(exc, YieldedToOwnerTurn):  # cut by the host for a turn the owner awaits: known end, request goes again
+        reservation.send_facts.pop("network_error", None)  # of the connection the host itself shut
         _transition(reservation, "settled", **_usage_settlement.yielded_settlement(reservation, exc))
         _return_physical_claim(reservation.attempt_id)
         _usage_settlement.log_yielded(reservation, exc, request)
         return "settled"
+    if reservation.provider != "claudexor":  # its errors are those of the engine on this computer
+        from ouroboros.net_transport import note_network_error
+        note_network_error(reservation.send_facts, exc)
     if isinstance(exc, ProcessingNotStarted) and refusal_conflicts(exc):
         exc.processing_refusal_conflict = True
     if _usage_settlement.video_job_request(request):
@@ -1464,8 +1471,10 @@ def execute_physical_attempt(
     _observe_dispatched(dispatch_capture)  # outside the pre-dispatch guard; it never raises
     try:
         from ouroboros._usage_wait import late_settler, model_send
-        response = model_send(reservation, send, settle_late=late_settler(
-            reservation, request, extractor, manifest_ref, dispatch_capture, late_owner))
+        from ouroboros.net_transport import send_facts_scope
+        with send_facts_scope(reservation.send_facts):
+            response = model_send(reservation, send, settle_late=late_settler(
+                reservation, request, extractor, manifest_ref, dispatch_capture, late_owner))
     except BaseException as exc:
         terminal_state = "dispatched"
         try:

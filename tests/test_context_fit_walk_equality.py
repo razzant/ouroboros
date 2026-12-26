@@ -121,7 +121,8 @@ def _scratch_counts(snapshot, level):
 
 def _owner_levels(patch, choose):
     """Route the owner probe's levels through ``choose(incremental, from_scratch)``: from scratch is
-    ``memory_floor.level_with`` of the level and every uncovered owner row not in it, as the receipt asked before."""
+    ``memory_floor.level_with`` of the level and every form not in it that may spend the work's room (uncovered owner
+    rows, my replies beside them), as the receipt asked before."""
     tables, elements, real = {}, mf._elements, mf.NormalizedLevels
 
     def listed(snapshot):
@@ -132,12 +133,13 @@ def _owner_levels(patch, choose):
     class Probe:
         def __init__(self, table, extra):
             self.snapshot, self.incremental = tables[id(table)], real(table, extra)
-            self.uncovered = mf.uncovered_owner_rows(self.snapshot)  # read again here, not from what the floor passed
+            self.owned = [("F7", ident) for _step, ident, *_ in mf.uncovered_owner_rows(self.snapshot)]
+            self.owned += forms.work_room_replies(self.snapshot, table)  # read again here, not from what the floor passed
 
         def __call__(self, level):
-            shown = dict(level.addressed).get("F7", ())
+            shown = dict(level.addressed)
             return choose(lambda: self.incremental(level), lambda: mf.level_with(self.snapshot, level, [
-                f"F7:{ident}" for _step, ident, *_ in self.uncovered if ident not in shown], owner_note=True))
+                f"{step}:{ident}" for step, ident in self.owned if ident not in shown.get(step, ())], owner_note=True))
     patch.setattr(mf, "_elements", listed)
     patch.setattr(mf, "NormalizedLevels", Probe)
 
