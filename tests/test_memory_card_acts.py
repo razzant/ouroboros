@@ -114,6 +114,26 @@ def test_an_act_gives_its_place_to_an_address_that_does_not_call_it_no_character
         assert said.format(_addr(rows["comment"]), "words, 27 chars" if snapshot is here else "27 chars") in drawn
 
 
+def test_the_first_words_of_a_press_keep_what_the_host_says_of_it(tmp_path):
+    """A form sent after its work had ended is a message of theirs: the button's caption, then each field. Its whole line says
+    that nothing in it was typed, or gives the typed words alone; its first words, taken from the raw message, began with
+    the caption and a proposal they had only left as it stood, as if they had said both."""
+    chats, long = shared.projects(tmp_path), "Please write to the whole team that the release moves to Monday. " * 6
+    for minute, entered in ((1, []), (2, ["wish"])):
+        ds.append(tmp_path, "chat", shared.msg(_ts(minute), f"Send it now\nwish: {long}", client_message_id=f"late-{minute}", card_press={
+            "task_id": "asker001", "card_id": "card_1a2b3c4d5e6f7a8b", "request_id": f"press-{minute}", "submission": {
+                "title": "Tea for tonight", "label": "Send it now", "values": {"wish": long}, "entered": entered, "form": True}}))
+    ds.append(tmp_path, "chat", answered(3, "q2", answered_index=1, comment=long))
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    there = _view(tmp_path, {"id": "ra1", "chat_id": chats["alpha"]})[0]
+    words = [word for group in there.conversations for room in group["rooms"] for word in room["words"]]
+    first = [forms.owner_opening(word).removeprefix(forms.owner_pointer(word) + " ") for word in words]
+    starts = ("(host record: my human pressed «Send it now»;", "Please write to the whole team", f"[answer to {ASKED}] chose (2) Wait")
+    assert len(first) == 3 and all(said.startswith(start) for said, start in zip(first, starts)), first
+    for word, said in zip(words, first):
+        assert " ".join(word["line"].removeprefix(word["head"]).split()).startswith(said.removesuffix("…")) and len(said) == 161
+
+
 @pytest.mark.parametrize("name, said", [
     ("comment", "[answer q2] The owner pressed option 2"), ("typed", '[answer q3] own answer: "no, neither"'),
     ("closed with words", '[question closed without answer q6] by owner: "I decided it myself.". No approval recorded.')])
