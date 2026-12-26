@@ -799,10 +799,10 @@ def test_an_account_written_with_the_lead_instruction_steps_down_where_a_marked_
     assert "(record opening, no lead)" not in mv.render_story(snapshot, mv.FloorLevel((("F5l", (account,)),)))
 
 
-def test_an_account_i_selected_takes_turns_with_my_humans_words_and_only_a_long_one_may_wait_for_it():
-    """A window too tight even for my shortest tellings is shared by turns (25.12.2026): beside the accounts I selected only
-    a message of my human's longer than an equal part may wait, never their other words or a quote of theirs on a record.
-    Where all of theirs stands whole and there is room, each account stands whole with the corrections of what it cites."""
+def test_an_account_i_selected_never_takes_room_from_my_humans_words():
+    """My human's words yield last (15.11.2026): at no size of the window does a message of theirs, or a quote of theirs on
+    a record, stand shorter than it would if no account of mine ever came back whole. Where all of theirs stands whole and
+    there is room, each account stands whole with the corrections of what it cites."""
     from ouroboros import memory_floor as mf
     from tests import _memory_view_synthetic as syn
 
@@ -815,27 +815,27 @@ def test_an_account_i_selected_takes_turns_with_my_humans_words_and_only_a_long_
            "status": "final", "status_now": "final", "later_fixes": ["Eleven crates, not twelve."]}
     said = {"speaker": "human", "address": "row:1@q", "text": "Keep this decision of mine word for word."}
     accounts = [record(1, "account", True, sources=[fix]), record(2, "account", False), record(3, "account", True)]
-    # Of their three messages elsewhere the middle one is long, and holds up neither of the others.
+    # Of their three messages elsewhere the middle one is long: while it does not fit, the oldest stays an address with it.
     snapshot = syn.snapshot(story=[*accounts, record(9, "telling", True, quotes=[said])],
                             room_facts=syn.room(lane1=[syn.spoken(1, "human", 4_000)]),
                             conversations=[syn.conversation(5 + n, words=1, word_chars=chars, owner=True)
                                            for n, chars in enumerate((900, 30_000, 900))])
     names, room = [entry["id"] for entry in accounts], snapshot.room["lane1"][0]["address"]
-    long = snapshot.conversations[1]["rooms"][0]["words"][0]["id"]
     theirs = {word["id"] for group in snapshot.conversations for word in group["rooms"][0]["words"]} | {"quote:telling-9:0", room}
+    never = mv.FloorLevel((("F5l", tuple(names)),))  # a walk in which no account comes back
     seen, whole = set(), mf.tokens_of(mv.story_chars(snapshot)) + mf.tokens_of(mv.room_chars(snapshot))
     for bound in (*range(whole, 2_000, -200), *range(2_000, 0, -50)):
         frame = {"margin": bound, "physical": bound, "budget": None}
-        level, last = (mf.fit_memory_view(snapshot, frame, **more) for more in ({}, {"final": 0}))
-        gone, counted = ({ident for _step, ids in each.addressed for ident in ids} for each in (level, last))
+        level, bare, last = (mf.fit_memory_view(snapshot, frame, **more) for more in ({}, {"kept": never}, {"final": 0}))
+        gone, without, counted = ({ident for _step, ids in each.addressed for ident in ids} for each in (level, bare, last))
+        assert theirs & gone == theirs & without
         assert "owner" not in counted or set(names) <= counted  # their words by a count, the last form of all
         short = sum(ident in gone for ident in names)
-        assert short == len(names) or theirs & gone <= {long}, bound
         seen |= {(bool(theirs & gone), short), "owner" in counted}
         if not theirs & gone and not short:
             story = mv.render_story(snapshot, level)
             assert all(mv._indented(entry["text"]) in story for entry in accounts) and "Eleven crates, not twelve." in story
-    assert {(False, 0), (False, 2), (True, 1), (True, 3), True} <= seen, seen
+    assert {(False, 0), (False, 3), (True, 3), True} <= seen, seen
 
 
 @pytest.mark.parametrize("lead", [True, False], ids=["with a lead", "without"])
@@ -845,8 +845,7 @@ def test_an_account_i_selected_goes_to_its_first_sentence_before_the_talk_of_the
     say in the room is the talk itself, in an outside chat all of it. An account I selected, with a lead or without one,
     goes to its first sentence before any of these is shortened and before another conversation stands by its number alone
     (untold words there come down to openings earlier), and at no size of the window does one of them stand shorter than it
-    would if the account never came back whole. An older reply of mine alone may wait for one without a lead: past my
-    shortest tellings they take turns."""
+    would if the account never came back whole."""
     from ouroboros import memory_floor as mf
     from tests import _memory_view_synthetic as syn
 
@@ -867,13 +866,13 @@ def test_an_account_i_selected_goes_to_its_first_sentence_before_the_talk_of_the
         level, bare = (mf.fit_memory_view(snapshot, frame, **more) for more in ({}, {"kept": never}))
         gone, without = ({(step, ident) for step, ids in each.addressed for ident in ids} & outlasting for each in (level, bare))
         short = ("F5l", account["id"]) in {(step, ident) for step, ids in level.addressed for ident in ids}
-        assert gone - without <= {("F2", older["address"])} and without <= gone and (short or gone <= {("F2", older["address"])})
+        assert gone == without and (short or not gone)
         seen.add((short, bool(gone)))
         if short and not gone:
             room, story = mv.render_room(snapshot, level), mv.render_story(snapshot, level)
             assert all(row["line"] in room for row in (ann, bea, last))
             assert "Half a year in one sentence." in story and syn.prose(9_000) not in story
-    assert seen == {(False, False), (True, False), (True, True)} | (set() if lead else {(False, True)}), seen
+    assert seen == {(False, False), (True, False), (True, True)}, seen
 
 
 @pytest.mark.parametrize("role", ["integrator", "presence"])

@@ -24,7 +24,7 @@ from ouroboros import memory_view as mv
 from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
-                                    form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, restore, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
+                                    form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
                                     take_last_forms, work_room_replies, by_turns)
 from ouroboros.memory_form_facts import forms_text
 from ouroboros.memory_view_parts import StoryPrices
@@ -604,24 +604,23 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     last = {(step, ident) for step, ident, *_ in uncovered}
     added = []
     counted_groups = {i for s, i in old if s == "F6a" and i != "unread"}
-    # Past my shortest tellings, where only the window or the target of a chosen Nano goes, all is taken but my human's words
-    # here and on my records (``late``), and what the room holds comes back by turns. A measure says when, never an estimate.
-    limit, turns, late = target if floor is None else floor_bound, False, []
-    for step, ident, whole, short in elements:
+    # My tellings go at one stroke, my story's openings one by one after them, then all the rest. What has gone comes back by
+    # turns, my human's words here and on my records (``late``) going last of all. ``missing``: what the last stroke began short of.
+    limit, entered, late, missing = target if floor is None else floor_bound, None, [], math.inf
+    for step, ident, whole, short in elements if target is not None and current > target else ():
         pair, stage = (step, ident), table.stages[step, ident]
-        held, past = floor is not None and (step in keeps or stage not in floor), not (clean or limit is None or stage in TELLING_STAGES)
-        if target is not None and not turns and (past or current <= target):
-            current = measure(level(taken))
-        if target is None or not turns and current <= max(target, limit if past else target):
-            break
-        turns = past
+        held = floor is not None and (step in keeps or stage not in floor)
+        if stage not in TELLING_STAGES and entered != "rest" and (stage != entered or current <= limit):
+            if clean or limit is None or (current := measure(level(taken))) <= limit:
+                break
+            entered, missing = ("rest", current - limit) if stage != "story_openings" else (stage, missing)
         if pair in taken or pair in last or (clean and pair not in ordinary) or swallowed(snapshot, step, ident, taken):
             continue
-        if turns and step == "F7" and ident not in snapshot.__dict__["_form_catalogue"]["words"]:
+        if entered and ident.startswith(("row:", "quote:")) and step == "F7":
             late.append(pair)
             forced.update([pair] if held else ())
             continue
-        if held and not turns and (floor_bound is None or (current := measure(level(taken))) <= floor_bound):
+        if held and not entered and (floor_bound is None or (current := measure(level(taken))) <= floor_bound):
             continue  # the window's bound is judged on the priced view
         if step in (*_LIST_FORMS, "F8") or step == "F6a" and (ident == "unread" or not counted_groups):
             extra = [pair] + ([("F8", i) for i in table.ids.get("F8", ()) if ("F8", i) not in taken] if step == "F8a" else [])
@@ -636,6 +635,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                 continue
             delta, current = before - actual, actual
             forced.update(extra if held else ())
+            added += [(one, 0) for one in extra[1:]]  # a label heavier than its note goes back with the list of them
         else:
             if step == "F6g" or step == "F6a":
                 key = ident.split(":", 1)[1] if ident.startswith(("all:", "last:", "events:")) else ident
@@ -658,9 +658,9 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
-    current = by_turns(snapshot, table, taken, added, limit, current, level, measure, view_tokens, late,
-                       None if saving or budget and floor is None else physical) if turns else (
-        restore(snapshot, table, taken, added, target, current, level, measure, view_tokens))
+    if target is not None:
+        current = by_turns(snapshot, table, taken, added, limit if entered else target, current, level, measure, view_tokens, late,
+                           None if saving or budget and floor is None else physical, missing)
     # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
     # Sealed project words render separately; a range newly selected by the window may still grow.
     room = snapshot.room or {}

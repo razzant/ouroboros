@@ -294,20 +294,21 @@ def test_giveback_passes_over_a_reply_that_does_not_fit_and_never_returns_kept_c
     assert mf.kept_level(snapshot, facts) == level  # counts alone cannot reconstruct a give-back choice
 
 
-def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side():
+@pytest.mark.parametrize("pasted", [34, 39], ids=["among the fresh ones", "last of all"])
+def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side(pasted):
     """Owner, 22 and 25 Dec 2026: the fresh talk stands whole from both sides, by the room there is and by no day. My
     human's words of other rooms, of any age, took all of it: a project silent for weeks showed hundreds of them and one
     of my own replies. This conversation, their words elsewhere, my accounts and the lines of my other conversations now
     take turns. A paste that does not fit holds up nothing older, and a view already shown narrows by the same rule."""
     talk = [syn.spoken(i, "ouroboros", 1_600) for i in range(30)]
-    groups = [syn.conversation(20 + i, notes=1, words=1, word_chars=40_000 if i == 34 else 1_600, owner=True) for i in range(40)]
+    groups = [syn.conversation(20 + i, notes=1, words=1, word_chars=40_000 if i == pasted else 1_600, owner=True) for i in range(40)]
     accounts = [{"kind": "account", "id": f"account-{n}", "room_id": "1", "label": "Mine", "scope": "conversation", "period": f"day {n}",
                  "text": f"Account {n}. " + syn.prose(6_000), "status": "", "stamp": "", "fixes": [], "quotes": [], "selection": f"choice-{n}",
                  "sources": [], "holds": {}, "floor_order": [n, n], "lead_rule": 1} for n in range(3)]
     snapshot = syn.snapshot(room_facts=syn.room(lane1=talk), conversations=groups, story=accounts)
     words = [group["rooms"][0]["words"][0] for group in groups]
     assert talk[-1]["ts"] < words[0]["ts"]  # the silent room: everything said here is older than all of theirs
-    paste, sides = words[34]["id"], {"talk": [row["address"] for row in talk], "theirs": [word["id"] for word in words],
+    paste, sides = words[pasted]["id"], {"talk": [row["address"] for row in talk], "theirs": [word["id"] for word in words],
                                      "story": [entry["id"] for entry in accounts], "rooms": [group["key"] for group in groups]}
 
     def left(level):  # of each side, what still stands shorter
@@ -328,7 +329,7 @@ def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side():
         if short["talk"] and set(short["theirs"]) - {paste}:  # equal parts, to a few pieces: the talk pays for its addresses too
             assert abs(back["talk"] - back["theirs"]) <= 6 * weight[talk[0]["address"]] and all(back.values()), (bound, back)
             seen.add("both sides")
-        if paste in short["theirs"] and sides["theirs"][30] not in short["theirs"]:
+        if paste in short["theirs"] and sides["theirs"][pasted - 4] not in short["theirs"]:
             seen.add("words older than the paste")
         later = left(mf.fit_memory_view(snapshot, frame(bound - 3_000), kept=level))
         assert all(set(short[side]) <= set(later[side]) for side in sides) and talk[-1]["address"] not in later["talk"]
@@ -345,29 +346,57 @@ def ordinary_install():
         row = syn.spoken(n, "ouroboros", 2_400)
         gist = {"summary": f"Work {n} is done and nothing waits.", "ts": row["ts"], "address": row["address"], "room_id": "1"}
         lane.append({**row, "task_id": f"w{n}", "work_id": f"w{n}", "gist": gist})
-    story = syn.placed_pages(30, 1_500)
+    story = syn.placed_pages(30, 0)
+    for n, page in enumerate(story):
+        page["text"] = f"Page {n} tells what was decided that day, who asked for it and why it still matters to them. " + syn.prose(1_500)
     story[4]["quotes"] = [{"speaker": "human", "address": "row:1@q", "text": "Keep this decision of mine word for word."}]
     return syn.snapshot(room_facts=syn.room(lane1=lane), story=story,
                         conversations=[syn.conversation(n, notes=1, words=1, word_chars=900, owner=True) for n in range(10)])
 
 
-def test_just_past_my_shortest_tellings_my_story_and_the_works_of_the_room_still_stand_in_brief():
-    """A start one token too tight for my tellings lost them all at once: my story became one line of count and the finished
-    works of the room its range, while old replies came back whole. Each stands in brief while that takes no more than an
-    equal part of the room. My human's quotes on my records stand while anything else can give way, and the beginning of
-    a request changes only where my story goes from one of its forms to another, not from size to size."""
+def test_what_a_start_holds_beside_my_tellings_goes_to_the_fresh_talk_and_my_accounts_before_old_pages():
+    """Where my tellings fit and there is room to spare, up to thirty old pages stood whole again before the first reply of a
+    finished work and the first account I selected. The replies, from the newest, and the accounts now share that room; a
+    page stands whole only when neither waits, and no word of my human's is shorter for it."""
     snapshot = ordinary_install()
-    lane, telling, texts = snapshot.room["lane1"], tokens(snapshot, mf.telling_level(snapshot)), []
-    for bound in range(telling - 1, telling * 2 // 5, -100):
+    accounts = [{"kind": "account", "id": f"account-{n}", "room_id": "1", "label": "Mine", "scope": "conversation", "period": f"day {n}",
+                 "text": f"Account {n}. " + syn.prose(3_000), "status": "", "stamp": "", "fixes": [], "quotes": [], "selection": f"choice-{n}",
+                 "sources": [], "holds": {}, "floor_order": [n, n], "lead_rule": 1} for n in range(3)]
+    snapshot = dataclasses.replace(snapshot, story=(*accounts, *snapshot.story))
+    lane, telling, seen = snapshot.room["lane1"], tokens(snapshot, mf.telling_level(snapshot)), set()
+    for bound in range(telling, tokens(snapshot), 500):
+        level = mf.fit_memory_view(snapshot, frame(bound))
+        room, gone = mv.render_room(snapshot, level), dict(level.addressed)
+        whole = [row["line"] in room for row in lane]
+        kept = sum(entry["id"] not in gone.get("F5l", ()) for entry in accounts)
+        pages = sum(page["id"] not in gone.get("F5l", ()) for page in snapshot.story[3:])
+        assert tokens(snapshot, level) <= bound and "F7" not in gone and whole == sorted(whole), bound
+        assert not pages or all(whole) and kept == 3, (bound, sum(whole), kept, pages)
+        seen.add((any(whole), kept > 0, all(whole), pages > 0))
+    assert {(False, False, False, False), (True, True, False, False), (True, True, True, True)} <= seen, seen
+
+
+def test_a_start_just_too_tight_for_my_tellings_loses_next_to_nothing_and_each_step_little():
+    """One token too few took all that stood past my tellings at once: my story became a line of count, the finished works of
+    the room its range, half of my human's words elsewhere their addresses, while old replies and accounts came back whole.
+    The oldest first sentences of my story go first. What is told nowhere follows step by step, and what stood by my telling
+    takes back no more than was missing. My human's quotes on my records stand while anything else can give way."""
+    snapshot, was = ordinary_install(), None
+    lane, telling = snapshot.room["lane1"], tokens(snapshot, mf.telling_level(snapshot))
+    theirs = [group["rooms"][0]["words"][0] for group in snapshot.conversations]
+    for bound in range(telling - 1, telling * 2 // 5, -50):
         level = mf.fit_memory_view(snapshot, frame(bound))
         room, story = mv.render_room(snapshot, level), mv.render_story(snapshot, level)
         assert tokens(snapshot, level) <= bound and "Keep this decision of mine word for word." in story
-        if bound > telling * 9 // 10:
-            assert lane[-1]["line"] in room, bound
-            assert all(row["line"] in room or row["gist"]["summary"] in room for row in lane), bound
-            assert all(f"Page {n}." in story for n in range(30)), bound
-        texts += [story] if story not in texts else []
-    assert len(texts) <= 3, len(texts)
+        leads = [n for n in range(30) if f"Page {n} tells" in story]
+        stands = (len(leads), sum(row["line"] in room or row["gist"]["summary"] in room for row in lane),
+                  sum(word["line"] in room for word in theirs))
+        assert leads == list(range(30 - len(leads), 30)), bound  # my story goes from its oldest end
+        assert stands[0] < 15 or stands[1:] == (len(lane), len(theirs)), (bound, stands)
+        # A step may bring one whole reply back in place of theirs of the same weight, never more. The works of the room go
+        # into its range together, once naming them takes more than an equal part.
+        assert was is None or all(before - now <= 5 for before, now in zip(was[::2], stands[::2])), (bound, was, stands)
+        was = stands
 
 
 @pytest.mark.parametrize("one_work", [True, False], ids=["the replies of its own work", "replies of others"])
