@@ -50,7 +50,7 @@ function interactiveHost() {
 }
 
 /** One card in one window. `app`: the desktop app's bridge is there; `framed`: on the window around this one, as in setup.
- *  `snapshot(job)` answers a poll (the asked way's disclosure by default), `cancel(job)` a DELETE. */
+ *  `snapshot(job)` answers a poll (the asked way's disclosure by default), `cancel(job)` a DELETE. `bridge`: what the app puts on `win`. */
 function signIn(t, { app = false, framed = false, mode, snapshot, cancel, create } = {}) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const bridge = { pywebview: { api: { open_external_url: async () => ({ ok: true }) } } };
@@ -77,7 +77,7 @@ function signIn(t, { app = false, framed = false, mode, snapshot, cancel, create
     });
     t.after(() => { ctl.detach(); t.mock.timers.reset(); });
     const poll = async () => { t.mock.timers.tick(3000); await flush(); };
-    return { ctl, host, calls, poll };
+    return { ctl, host, calls, poll, win, bridge };
 }
 
 test('in the desktop app ChatGPT opens on its ordinary page and shows no code; a browser shows the code', async (t) => {
@@ -92,6 +92,12 @@ test('in the desktop app ChatGPT opens on its ordinary page and shows no code; a
             assert.match(host.innerHTML, /data-login-other-way>Sign in with a code</);
         });
     }
+    await t.test('the app, whose bridge arrives after setup has made the card', async (st) => {
+        const { ctl, calls, win, bridge } = signIn(st);
+        Object.assign(win, bridge);
+        await ctl.start('codex', '');
+        assert.deepEqual(calls, [{ harness: 'codex', login_flow: 'browser_callback' }]);
+    });
     await t.test('a browser: nothing proves it stands on the computer the page comes back to', async (st) => {
         const { ctl, host, calls, poll } = signIn(st);
         await ctl.start('codex', '');
