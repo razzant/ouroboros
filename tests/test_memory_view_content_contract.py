@@ -30,6 +30,7 @@ from ouroboros.projects_registry import bind_task_to_project, create_project
 from ouroboros.task_results import write_task_result
 from ouroboros.tools.chronicle import _chronicle_write, _memory_mark
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests import _memory_inventory_shared as shared
 from tests._memory_view_context import section
 from tests.test_cache_optimization import _make_env_and_memory
 from tests._chronicle_pages import read_everything
@@ -225,7 +226,7 @@ def test_first_request_content_contract(world, case, role, full, story):
         "The brass atlas connects all of my rooms.",
         "Compare compass bearings before drawing a route.",
         "## Other conversations", "## Shared understanding", "## Knowledge base",
-        "The orchard measurements are complete.", "get_task_result(task_id='earlier-beta')",
+        "The orchard measurements are complete.", "; host; task earlier-beta] ", "get_task_result(task_id=<task>) reads",
         "QUIET GUEST WORDS: the indigo ferry arrived.",
     ):
         assert (words in text) is full, (case, words)
@@ -255,7 +256,7 @@ def test_first_request_content_contract(world, case, role, full, story):
         guest = next(r for g in captured.conversations for r in g["rooms"] if r["room_id"] == str(world.quiet))
         assert guest["engaged"] and len(guest["words"]) == 1
         word = guest["words"][0]
-        assert word["line"] in other and word["address"] in other and "Guest" in word["author"]
+        assert word["line"] in other and f"r{word['seq']}#" in word["head"] and "Guest" in word["author"]
         assert not word["owner_side"] and f"memory_read(room_id='{world.quiet}', rows=true)" in other
         assert "QUIET GUEST WORDS: the indigo ferry arrived." in _read(ctx, "memory_read", room_id=str(world.quiet), rows=True)
         assert "EARLIER REPORT BODY: all orchard measurements." in _read(ctx, "get_task_result", task_id="earlier-beta")
@@ -308,7 +309,7 @@ def test_physical_window_replaces_words_with_resolvable_addresses(world, reply_t
         assert row["text"] in whole
         assert row["text"] not in text
         if row["direction"] == "in" or reply_task == "untold-beta":
-            assert format_address(row_address(row)) in text
+            assert shared.short(world.memory.drive_root, row) + "]" in text
     from ouroboros.memory_view_conversation_forms import OWNER_ADDRESSES
 
     assert text.count(OWNER_ADDRESSES) == 1  # my human's message by its address, the reading instruction once (K10b)
@@ -321,7 +322,7 @@ def test_physical_window_replaces_words_with_resolvable_addresses(world, reply_t
         # Its task and the room reader still identify the author and every source row.
         task_line = next(line for line in other.splitlines() if "host; task earlier-beta]" in line)
         assert "«The orchard measurements are complete.»" in task_line
-        assert "get_task_result(task_id='earlier-beta')" in task_line
+        assert "get_task_result(task_id=<task>) reads" in other
     # Use the advertised room reader and its continuations through real dispatch.
     # Every byte remains readable even though neither body fits the request.
     for row in rows:

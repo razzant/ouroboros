@@ -7,6 +7,7 @@ value that asks for something the call cannot serve is refused ONCE, typed, nami
 the field, the value received and the repair — a refusal that only restates the
 rule is retried unchanged. A reply names a repair call only where this caller may make it
 (``repair_call_available``), read_file's refusal of a file that is not UTF-8 text included (``not_text_refusal``).
+A chat row named by its short id becomes its full address here, before the tool runs (``full_row_arguments``).
 """
 
 from __future__ import annotations
@@ -121,6 +122,59 @@ def repair_call_available(ctx: Any, tool: str) -> bool:
                 and (ceiling is None or len(grants) == 1 and not grants[0].bindings))
     except ValueError:  # an unreadable carrier proves nothing
         return False
+
+
+# What a call gives to a file, a search or a command is compared or run letter by letter, and what goes to another's tool
+# is that tool's to read; the call a gateway makes of a tool of mine has its own turn here.
+_LITERAL_CALLS = frozenset({"browse_page", "browser_action", "call_mcp_tool", "call_tool", "query_data", "skill_exec", "web_search"})
+_LITERAL = frozenset({"read", "list", "search", "write", "edit", "vcs", "shell", "service"})  # of a call with such a target
+_WORDS_TO_OTHERS = frozenset({"delegate_start", "review_change"})  # save these: what I tell a delegate or reviewers of it
+_AS_WRITTEN = frozenset({"anchor", "old_str", "query", "search", "watch", "words"})  # what a call looks or waits for
+
+
+def full_row_arguments(ctx: Any, name: str, args: dict[str, Any]) -> ToolResult | None:
+    """Each short row id in this call's arguments (``chat_chain.short_address``) written out as the row's full address
+    before anything is compared, stored or sent: the mind names a row as its view prints it, and no list says which
+    arguments may. A value that is an id names a row, or the whole call is refused, typed; one inside a longer text is
+    written out where it names one. Quoted words, and what is taken letter by letter, stay as they came."""
+    from ouroboros.chat_chain import RowAddressError, full_address, full_addresses, short_ids
+    from ouroboros.store import StoreError
+    from ouroboros.tool_access import canonical_data_root
+    from ouroboros.tools.tool_resolution import _target_binding_operation
+
+    if name in _LITERAL_CALLS or name not in _WORDS_TO_OTHERS and _target_binding_operation(name, args) in _LITERAL:
+        return None
+
+    def full(value: Any, key: str = "") -> Any:
+        """``value`` as it stands under ``key``: a mark's ``quote`` is words, a relay's list of them names rows, and
+        ``owner_words`` are words unless they are an id."""
+        if key in _AS_WRITTEN or key == "quote" and isinstance(value, str):
+            return value
+        if isinstance(value, str) and (held := short_ids(value)) and (held == "all" or key != "owner_words"):
+            return (full_address if held == "all" else full_addresses)(canonical_data_root(ctx), value)
+        if isinstance(value, list):
+            return [full(item, key if key == "quotes" else "") for item in value]
+        return ({name: item if key == "quotes" and name == "text" else full(item, name) for name, item in value.items()}
+                if isinstance(value, dict) else value)
+
+    def form() -> str:
+        return "the full address, row:<chat_id>@<ts>#<first 12 hex of row_sha256>" + (
+            ", as memory_read(rows=true) prints it (period narrows that read)" if repair_call_available(ctx, "memory_read") else "")
+
+    try:
+        args.update(full(args))
+    except RowAddressError as exc:
+        status = str(exc.resolution["status"])
+        why = ("no row stands at that number" if status == "row_missing" else "the row at that number has another "
+               "digest, so a character was miscopied or the row's words were revised since")
+        return ToolResult(status="error", code="TOOL_ARG_ERROR", meta={"reason_code": status}, text=(
+            f"⚠️ TOOL_ARG_ERROR ({name}): {exc.resolution['given']!r} names no chat row ({status}): {why}. Nothing was "
+            f"done. Copy the id whole from the view that shows the row, or give {form()}."))
+    except (OSError, StoreError) as exc:
+        return ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", meta={"reason_code": "row_unreadable"}, text=(
+            f"⚠️ CAPABILITY_UNAVAILABLE ({name}): a row this call names by its short id could not be read now "
+            f"({type(exc).__name__}: {exc}). Nothing was done. Repeat the call later, or give {form()}."))
+    return None
 
 
 def not_text_refusal(ctx: Any, shown: str, root: str, path: str, target: Any, exc: UnicodeDecodeError,

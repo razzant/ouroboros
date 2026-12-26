@@ -916,8 +916,8 @@ child = MaintenanceChildren()
 # ---- the child half --------------------------------------------------------------------------
 
 def _lower_priority() -> None:
-    """Background priority: POSIX nice, the Windows below-normal class; best effort. The disk tier stays
-    each job's own (``record_compression`` lowers its thread's around its run)."""
+    """Background priority: POSIX nice (no smaller share on macOS), the Windows below-normal class; best effort.
+    The disk tier stays each job's own (``record_compression`` lowers its thread's around its run)."""
     try:
         if os.name == "nt":
             import ctypes
@@ -946,7 +946,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     start_parent_lifeline(label=PURPOSE)
     say = functools.partial(print, flush=True)
     if args.lane == drive_pass.LANE:
-        say = drive_pass.attach().report  # at the server's own priority: its queue lock waits for this child's last checks
+        say = drive_pass.attach().report  # never lowered: the server's queue lock waits for this child's last checks
     else:
         _lower_priority()
     try:

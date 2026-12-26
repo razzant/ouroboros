@@ -772,6 +772,8 @@ def coalesce_room_host_items(
     accounting credits only the shown representative). ``positions`` keeps the occurrences' ordinals and
     ``stored_bounds`` encloses them by physical coordinate for a reader, irrespective of the display order.
     """
+    from ouroboros.memory_view_rows import row_mark
+
     groups: Dict[str, list[int]] = {}
     for idx, (row_sha, item) in enumerate(pairs):
         if item.get("kind") != "host" or item.get("again"):
@@ -802,12 +804,7 @@ def coalesce_room_host_items(
             first, last = min(members, key=rank), max(members, key=rank)
             positions = tuple(member["pos"] for member in members)
             a, b = (first, last) if reordered else (members[0], members[-1])
-            first_ts = str(a.get("ts") or "time not recorded")
-            last_ts = str(b.get("ts") or "time not recorded")
-            note = (
-                f"\n  [Repeated ×{len(members)}, {first_ts} → {last_ts}; "
-                f"first {a['address']} .. last {b['address']}; interleaved rows remain in place]"
-            )
+            note = f"\n  [Repeated ×{len(members)}, {row_mark(a, b)}; interleaved rows remain in place]"
             item = {
                 **item,
                 "line": item["line"] + note,
@@ -818,6 +815,7 @@ def coalesce_room_host_items(
                 "last_ts": str(last.get("ts") or ""),
                 "last_pos": max(positions),
                 "stored_bounds": (first["address"], last["address"]),
+                **({"stored_seqs": (first.get("seq"), last.get("seq"))} if "seq" in first or "seq" in last else {}),
                 **({"stored_rank": [rank(first), rank(last)]} if reordered else {}),
                 "positions": positions,
                 "occurrences": len(members),

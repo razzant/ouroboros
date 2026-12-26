@@ -178,7 +178,8 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
 
 
 def _answer(ctx: Any, result: PublishResult, store: ChronicleStore, standing: Iterable[Any] = ()) -> str:
-    """The reply of a saved (or repeated) telling, from its committed record and what it left ``standing``."""
+    """The reply of a saved (or repeated) telling, from its committed record and what it left ``standing``: every fact once,
+    in the receipt's words (``receipts.telling_lines``); a refusal, which saves nothing to read back, returns its lists."""
     record = result.record or {}
     over, offer = record["over"], bool((record.get("metadata") or {}).get("candidate"))
     repeated = None
@@ -189,7 +190,7 @@ def _answer(ctx: Any, result: PublishResult, store: ChronicleStore, standing: It
                     f"more, write a new telling that stands over {record['id']} and what is still open")
     return _published(ctx, result, offer=offer or None, repeated=repeated, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
-                      rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
+                      rooms=sorted(over["rooms"]),
                       effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record) + (
                           [] if offer else receipts.standing_marks(store, record, record["author"])) + receipts.owner_lines(standing, record),
                                                    (lambda: receipts.OFFERED) if offer else (lambda: receipts.CLOSE)))

@@ -15,9 +15,13 @@ LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7",
 STAGES = ("remote_events", "remote_told", "remote_unread", "remote_gists", "task_facts", "work_progress",
           "remote_mine", "remote_people", "remote_all", "work_final", "remote_last", "story_ordinary",
           "story_openings", "room_emergency", "task_only", "protected_replies", "remote_count", "story_count",
-          "unread_count", "physical_rows", "room_ranges", "owner")
+          "unread_count", "physical_rows", "room_ranges", "accounts", "owner")
+# An account I selected stands whole in my story over the records of many rooms: it gives way after every other text of
+# mine, by its first sentence, and before my human's words, which yield last (owner, 15 Nov and 25 Dec 2026).
 # My shortest telling of the whole horizon: before ``story_openings`` every source keeps my telling or its
 # conversation's line; from there on a form is an opening, an address, a range or a count (owner 15.11.2026, 3A, 4A).
+# An account is the telling I selected to stand for months: one sentence of it, marked or not, tells none of them. So the
+# Max gate and the Body Map's test weigh it whole, and the target of a chosen Low never takes it.
 TELLING_STAGES = frozenset(STAGES[:STAGES.index("story_openings")])
 # This room's own forms, which an owner's mode target never takes (SPEC 2.13: "this room does not yield to a target").
 ROOM_STEPS = frozenset({"F1", "F2", "F4", "F7p", "F7a", "F8", "F8a"})
@@ -73,6 +77,8 @@ def stage_of(snapshot, step, ident):
         return "unread_count" if ident == "unread" else "remote_count"
     if step in ("F5l", "F8"):
         record = cached["records"][ident]
+        if record.get("kind") == "account":
+            return "accounts"
         return "story_ordinary" if "lead_rule" in record and record.get("text", "").strip() else "story_openings"
     if step == "F4" and ident in cached["standing"]:
         return "story_ordinary"

@@ -6,6 +6,7 @@ never refuses a start a completed capture of the same state would fit: ``test_th
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import threading
@@ -264,6 +265,13 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
             break
         assert minimum.work_room_deficit_tokens > 0, label
         admit += minimum.work_room_tokens
+    if minimum is not None and minimum.memory_measured:
+        # The room's note names the window it was cut for, so a window with one digit more costs one character more. The
+        # minimum is the fitter's own refusal one token under the window that is to hold it: both print the same digits.
+        with contextlib.suppress(pytest.fail.Exception):  # in another density's band it may start: the control prices it
+            nearer = refusal(admit - 1)
+            if nearer.memory_measured and nearer.measurement_density == minimum.measurement_density:
+                minimum, admit = nearer, nearer.estimated_input_tokens + nearer.response_reserve_tokens
     if minimum is not None:
         assert minimum.memory_measured and minimum.memory_view_tokens > 0, label
         assert unfit_bound.raw_input_tokens <= minimum.raw_input_tokens, label

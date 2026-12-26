@@ -18,6 +18,7 @@ from ouroboros.shell_parse import VERIFY_RUN_KINDS, verify_run_kind
 
 from ouroboros.tools.arg_feedback import (
     arg_name_hints,
+    full_row_arguments,
     missing_public_params,
     shown_arg_name,
 )
@@ -532,6 +533,8 @@ def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ct
         inspect.signature(entry.handler).bind(object(), **args)
     except TypeError:
         return _format_bind_failure(entry, args, registry)
+    if (refusal := full_row_arguments(ctx, entry.name, args)) is not None:
+        return refusal
     if entry.name == "verify_and_record":
         from ouroboros.tools.verify import verify_command_argument_error
 

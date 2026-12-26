@@ -456,7 +456,7 @@ def test_project_close_and_delivery_have_one_commit_order(mailbox, monkeypatch):
 
 
 def test_a_later_project_turn_reads_the_notice_as_the_signed_skills_addressed_data(mailbox):
-    from ouroboros.chat_chain import resolve_row
+    from ouroboros.chat_chain import full_address, resolve_row
     from tests._memory_view_context import room_text
 
     _grant(mailbox)
@@ -466,9 +466,10 @@ def test_a_later_project_turn_reads_the_notice_as_the_signed_skills_addressed_da
     rendered = room_text(mailbox.root, {"id": "next-project-turn", "type": "task", "chat_id": chat_id})
     [line] = [line for line in rendered.splitlines() if "A parcel is ready for pickup." in line]
     header, _ = line.split("] ", 1)
-    label = '[Program "synthetic-mailbox" (host-signed skill); '  # the skill's words, under the host's signature
-    assert header.startswith(f"{label}row:{chat_id}@")
-    row, _ = resolve_row(mailbox.root, header.removeprefix(label))
+    label = '; Program "synthetic-mailbox" (host-signed skill); '  # the skill's words, under the host's signature
+    _when, ident = header.split(label)
+    assert ident.endswith(f" in chat {chat_id}")
+    row, _ = resolve_row(mailbox.root, full_address(mailbox.root, ident.split(" in chat ")[0]))
     assert row is not None and (row["direction"], row["type"], row["source"], row["ts"]) == (
         "system", "project_notice", "synthetic-mailbox", response.json()["ts"])
     assert "A parcel is ready for pickup." in rendered
