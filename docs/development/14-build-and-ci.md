@@ -169,6 +169,8 @@ Do not lay out the same starting folder again in every test, because that work i
 
 End every process you start. The folder of a passed test is removed as soon as its processes have ended, and the folder of a failed one waits for the end of the run (`tests/_test_folders.py`).
 
+An imitated process has a made-up number, and a real program can have the same one. So while pytest runs, `os.kill`, `os.killpg` and `taskkill` answer for any process older than the test process as if nobody had its number. What a test starts is younger, and the real signal ends it (`tests/_own_signals.py`, which also names what it cannot hold back). Replace the stop itself all the same, under every name by which the product calls it.
+
 **Hermetic preflight isolation.** A test must never reach the owner's real data. Setting `OUROBOROS_DATA_DIR` alone is not isolation, because a module that is already imported keeps the path it has read. `tests/conftest.py` points the main modules at a disposable folder before each test; a test with a folder of its own rebinds every path it uses. While pytest runs, the shared writers of whole files and JSONL rows refuse the real data folder unless `OUROBOROS_ALLOW_LIVE_DATA_TESTS=1` allows it, but a direct write elsewhere can pass unnoticed (`assert_test_data_path` in `ouroboros/utils.py`, `tests/test_hermetic_data_root.py`).
 
 ### External PR review is not commit authorization
