@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from ouroboros import platform_layer
 from tests import _own_signals
 
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]
@@ -56,6 +57,27 @@ def test_this_session_answers_for_an_older_process_as_if_nobody_had_its_number()
         os.kill(older, signal.SIGCONT)
     os.kill(older, 0)  # to ask is free
     os.kill(os.getpid(), signal.SIGCONT)
+
+
+def test_a_test_that_blinds_the_products_readers_still_ends_its_own_child(monkeypatch):
+    """``Popen.kill`` passes over a missing process in silence, so a signal kept from the child would show nowhere."""
+    from ouroboros import platform_darwin_abi
+
+    def refused(*_args, **_kwargs):
+        raise OSError("the test plays a broken disk")
+
+    child = subprocess.Popen(SLEEPER)
+    with monkeypatch.context() as blind:
+        blind.setattr(platform_darwin_abi, "IS_DARWIN", not platform_darwin_abi.IS_DARWIN)
+        blind.setattr(platform_darwin_abi, "kernel_birth", lambda _pid: None)
+        blind.setattr(pathlib.Path, "read_bytes", refused)
+        if POSIX:
+            blind.setattr(os, "open", refused)
+        platform_layer.force_kill_pid(child.pid)
+    try:
+        assert child.wait(timeout=30) != 0
+    finally:
+        child.kill()
 
 
 @pytest.mark.parametrize("start", ["unreadable", "in this process's own tick", "a moment later", "nobody"])
