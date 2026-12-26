@@ -293,7 +293,7 @@ A protected reply is my last one or one my human answered. Only a window that is
 4. my story: the accounts I selected, then my newest tellings, each whole beside this conversation;
 5. a line for each of my other conversations, then its earlier results.
 
-The next piece goes to the side that has got the least so far. So each may have an equal part of the room, and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an equal part waits behind its side: a huge paste holds up nothing. The other forms return last and take what no side can use.
+The next piece goes to the side that it leaves with the least. So each may have an equal part of the room, and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an equal part waits behind its side: a huge paste holds up nothing. The other forms return last and take what no side can use.
 
 Equal turns have a price. In a room that would hold all of their messages elsewhere whole if nothing else came back, some of the long ones stand by their first words, and fewer of this room's works by their gist, because replies, lines of my other conversations and accounts have their part too.
 
@@ -308,7 +308,7 @@ Where my tellings fit, the room beside them therefore goes to fresh replies, to 
 **My human's words come last.** Inside this last group the order is:
 
 1. A message of mine in this room that passes their words on verbatim. It counts as theirs and yields first in this group. In another room such a message may yield with my own untold words. Nowhere does a gist stand for it.
-2. Their open words in other rooms. Each message becomes one line with its time, id, size and first words, and comes back whole by turns, the newest first. Only where even the first words do not fit does the line stand without them, for the oldest first. A message half of which its first words would already say has no such form and stands whole or by the bare line, as an answer on a card does, whose text begins with the host's words. Where all these lines would weigh more than the words, the words stay.
+2. Their open words in other rooms. Each message becomes one line with its time, id, size and first words, and comes back whole by turns, the newest first. Only where even the first words do not fit does the line stand without them, for the oldest first. The first words are those of its whole line, so what the host says there of a press or an answer on a card stays with them. A message half of which they would already say has no such form and stands whole or by the bare line. Where all these lines would weigh more than the words, the words stay.
 3. Their quotes on my records, the earliest first and only as many as it takes when all else is taken. A quote leaves no line, because the record that carried it still opens it. A quote counts by the time of its own row, not by the page that carries it, and until this stage quotes stay beside the pointers of my story. What a record only keeps from records below it (`told.kept`) yields here as well, on an account and on a telling across conversations.
 4. Their open words in this room and the sealed ones of a Project. They yield only when the window itself cannot hold them.
 
