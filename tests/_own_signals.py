@@ -25,7 +25,7 @@ def _start_of(pid):
         import psutil
 
         try:
-            return _read(pid).create_time()
+            return _read(pid & ~3).create_time()  # Windows opens 4240 for 4242: it does not look at the last two bits
         except psutil.NoSuchProcess:
             return None
         except psutil.Error:

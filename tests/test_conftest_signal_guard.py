@@ -50,6 +50,7 @@ def test_this_session_answers_for_an_older_process_as_if_nobody_had_its_number()
     older = os.getppid()
     if not POSIX:
         assert subprocess.run(["taskkill", "/PID", str(older)], capture_output=True, timeout=30).returncode == 128
+        assert not _own_signals._ours(older + 1), "os.kill opens the same process by this number"
         return
     with pytest.raises(ProcessLookupError, match="this test run"):
         os.kill(older, signal.SIGCONT)
