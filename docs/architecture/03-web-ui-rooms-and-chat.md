@@ -117,7 +117,7 @@ Code: `web/app.js`, `state_snapshots.js`, `gateway/work_status.py`, `gateway/wor
 
 A running work's card names its model, except on a Project's card in Main, and the name is a button when the server allows a change. If my human withdraws their approval of the model, the host sends nothing more to it and the work ends with that reason. If a provider refused the speed class that was asked for and the request was repeated on the ordinary one, the card, or a note beside the answer, says `Retried on Standard`.
 
-Only facts about the task itself put a card into an end state: a failed step stays in the details, and a helper's failure does not fail its parent's card. Notes of the host on how the work runs (checkpoints) stand in the expanded card; the collapsed one shows only a Safety check that still waits. The reason of an ending is given once; a Stop names who asked for it. The collapsed card gives the cause in short, and Details keep the full text.
+Only facts about the task itself put a card into an end state: a failed step stays in the details, and a helper's failure does not fail its parent's card. Notes of the host on how the work runs (checkpoints) stand in the expanded card; the collapsed one shows of them only a Safety check that still waits. The reason of an ending is given once; a Stop names who asked for it. The collapsed card gives the cause in short, and Details keep the full text.
 
 An ended card shows the files, also from earlier copies when the newest is missing, and says which files were left out or could not be saved. Continue appears as the host offers it (§6.8), and a repeated press cannot start a second successor. After `hard_limit_reached` there is no Continue, so no press can buy another model call.
 

@@ -12,7 +12,7 @@ A helper is a task started by another task, its parent. Its work is done by its 
 
 **The parent chooses who does the work.** `subagent_id` names one row of the owner's list `OUROBOROS_SUBAGENTS`: a route, which is a model or an outside agent, with its account and effort. The helper runs on the copy of the row taken at scheduling, not on later Settings. Add no second way to select, no ranking and no substitute. If the row cannot run, the host says why and the parent chooses again, because a substitute could spend API money where the parent chose a subscription.
 
-**A restart must not buy the same run twice.** Only fresh work starts its delegated run by itself. After a restart the host first restores the nanny's saved state, if any. It repeats a start that the engine did not answer only under its first key, so that the engine can return a run it already has. If the nanny had saved state, the host repeats the start only once no task answers for it any more. No other model quietly takes over (`ouroboros/delegate_recovery.py`, `tests/test_delegate_recovery.py`).
+**A restart must not buy the same run twice.** Only fresh work starts its delegated run by itself. After a restart the host first restores the nanny's saved state, if any. It repeats a start that got no answer only under its first key, so that the engine can return a run it already has. If the nanny had saved state, the host repeats the start only once no task answers for it any more. No other model quietly takes over (`ouroboros/delegate_recovery.py`, `tests/test_delegate_recovery.py`).
 
 **Unknown never becomes "nothing ran",** or a live run that costs money is hidden. Add a reason to `_DEFINITE_UNRUN_REASONS` (`ouroboros/subagent_bootstrap.py`) only if it proves that no run exists; a refusal with the id of a start never does. Unreadable run records are `evidence_read_failed`, not an empty list, and a nanny that ends without a successful run on the chosen route is `incomplete` or `unknown`, never complete.
 
@@ -76,13 +76,13 @@ An ending also ends the wait for an answer to each of the task's questions (`our
 
 #### Stopping a task
 
-**A Stop is a request, never a status.** Whoever cancels a task or its tree first saves the request with `request_cancel`, and if it cannot be saved, stops nothing and tells the caller. Only two stops go ahead even so: that of a helper whom the root's request covers, and the owner's Restart. Switching off background consciousness, the thinking that Ouroboros starts by itself, still breaks this rule.
+**A Stop is a request, never a status.** Whoever cancels a task or its tree first saves the request with `request_cancel`, and if it cannot be saved, stops nothing and tells the caller. Only two stops may go ahead even so: that of a helper whom the root's request covers, and the owner's Restart. Switching off background consciousness, the thinking that Ouroboros starts by itself, still breaks this rule.
 
 A stored result does not prove that the worker is gone, so ask also: `task_has_live_ownership` in the server, `task_has_live_queue_ownership` in a worker. A saved request may widen from one task to its tree and harden from Wrap up to Stop now, but never go back. If a Close of an expired wait is refused, send no Stop instead, because the task may have gone on since. `task_done` counts only if the stored result is final or `interrupted` (`supervisor/events_task_done.py`).
 
 **Say who asked, and only what is known.** The door a request came through does not prove that the owner sent it. Only the typed `request_origin` names an actor; without it the actor stays unknown. Keep `cancel_origin`, the recorded cause with its whole reason, in the result, the history, the cards and every read of the result. A new `source` needs a phrase in both `CANCEL_SOURCE_PHRASES` tables, in `supervisor/cancel_publication.py` and `web/modules/cancel_presentation.js`.
 
-**An unconfirmed send is reported as unconfirmed.** The chat gets a notice of it, unless a receipt proves the same delivery in the same chat (`supervisor/terminal_delivery.py`, `tests/test_cancel_pending_outbox.py`).
+**An unconfirmed send is reported as unconfirmed.** The host sends the chat a notice of it, unless a receipt proves the same delivery in the same chat (`supervisor/terminal_delivery.py`, `tests/test_cancel_pending_outbox.py`).
 
 **Hurry belongs to one attempt.** It is the owner's wish that running work finish sooner. Write its record only through `ouroboros/owner_hurry.py`, never through `write_task_result`. A new attempt under the same id must not inherit it (`owner_hurry.retry_reset`). The buttons are in `web/modules/task_control_menu.js`.
 

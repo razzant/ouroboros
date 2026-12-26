@@ -12,7 +12,7 @@ With these tools I start work and address it; the heading keeps their old name. 
 
 **Which message a new work answers.** As a rule it answers the message that the current work answers. A root that my human's message started may, unless it serves an outside chat, choose another original message of theirs that it holds (`owner_source`). Work declared with `mine=true` answers no message and draws on the allowance of my own time. `start_task` always makes a separate work, even from a message that has already started one; only Continue gives a work a successor (§6.8). The message goes along with its words and files, and a file that could not be copied is named.
 
-**Which room and folder it gets.** By default it asks for the room of the work that starts it; admission settles the real room. A `workspace_root` that names my own repository exactly is work on my body. Any other folder inside my repository or my data, or one that contains either, is refused, but only at admission, so the tool still answers `Queued`. If a Project has no folder, the named one as a rule becomes its folder for good.
+**Which room and folder it gets.** By default it asks for the room of the work that starts it; admission settles the real room. A `workspace_root` that names my own repository exactly is work on my body. Any other folder inside my repository or my data, or one that contains either, is refused, but only at admission, so the tool still answers `Queued`. If a Project has no folder, the named one as a rule becomes its folder for later work.
 
 **Work begun from an outside chat** must say with `destination` whom it serves, and there is no default. `place` is work for that chat and may as a rule post there. `owner` is private work of my human, allowed only by their answer to a private question of mine, which `owner_quote` names; it never speaks in that chat. My turns there can read and stop both.
 
@@ -102,7 +102,7 @@ Code: `review_price.py`.
 
 **The review that counts** is recorded with the hash of the result I deliver. When the answer or what it rests on changes, the earlier reviews are marked as superseded. A superseded PASS approves nothing, because its reviewers did not see this answer; a superseded FAIL still counts until a newer review replaces it. A PASS on a result never lets a commit through (§6.4).
 
-**My acceptance is no verdict.** If I finish without a PASS on this answer, the host records my own acceptance, with what I had read. It holds for this answer only:
+**My acceptance is no verdict.** If there is a review and I finish without a PASS on this answer, the host records my own acceptance, with what I had read. It holds for this answer only:
 
 | Reason | What I knew when I finished | The card, if nothing else changes it |
 |---|---|---|

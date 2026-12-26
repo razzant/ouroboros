@@ -41,7 +41,7 @@ The host estimates tokens from characters and corrects the estimate by what a pr
 
 On the built-in model an exact count costs a pass on the server that also writes my replies. So a start in a Nano my human chose may reuse the counts of a comparable accepted start and count anew only the text that changed.
 
-**The memory meter** in Settings → Models shows how much space my lasting memory takes in a small Nano start of Main, and how much it may take beside the fixed texts, the reply and the work. It informs and never limits what I write. It gives numbers only where the host has verified how my human's own server counts a Qwen 3.5 or Gemma 4 model.
+**The memory meter** in Settings → Models shows how much space my lasting memory takes in a small Nano start of Main, and how much it may take beside the fixed texts and tools, the reply and the work. It informs and never limits what I write. It gives numbers only where the host has verified how my human's own server counts a Qwen 3.5 or Gemma 4 model.
 
 Code: `context_anchor.py`, `density_identity.py`, `local_index_form.py`, `llm_local.py`, `memory_budget.py`, `nano_budget_reference.py`, `web/modules/settings_main_memory.js`.
 

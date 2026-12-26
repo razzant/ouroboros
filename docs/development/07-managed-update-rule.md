@@ -12,7 +12,7 @@ Code: `gateway/control.py`, `update_channels.py` and, in `supervisor/`, `update_
 
 **Show the evidence, but let none of it veto.** No missing check and no FAIL refuses an update: the owner decides. The confirmation names one exact pair of commits, and the update is refused if either has moved. It also shows what changes for the shared engine (Claudexor), its data and the work running on it, or that this is unknown.
 
-**Ask what can refuse before you stop anybody's work,** or the owner loses work for nothing. Check that the Git index is not locked and, if there are no uncommitted edits, that a resolver could start. The money for an update with a conflict is checked after the stop: an unreadable budget refuses it, and so does a reached global limit if the resolver or a reviewer may cost money. A refusal gives back the edits and the work.
+**Ask what can refuse before you stop anybody's work,** or the owner loses work for nothing. Check that the Git index is not locked and, for an update with a conflict but no uncommitted edits, that a resolver could start. The money for an update with a conflict is checked after the stop: an unreadable budget refuses it, and so does a reached global limit if the resolver or a reviewer may cost money. A refusal gives back the edits and the work.
 
 Code: `supervisor/update_merge.py`, `update_qualification.py`; `tests/test_update_qualification.py`.
 
@@ -32,7 +32,7 @@ Code: `supervisor/evolution_cleanup.py`; `tests/test_update_abort_retention.py`,
 
 **Put the edits back once.** Save the intent before `git stash apply` and the outcome after it, and close the transaction only when it is logged that the edits are back or safe in the stash. After an interruption never apply or reset again, because the files may be back and edited since: boot only verifies the stash and tells the owner that the outcome is uncertain.
 
-**An older version must not touch an unfinished return,** or its recovery could erase the files just returned. So while the edits return the transaction has schema 2, which an older version refuses. A rollback sets it even before the older code is checked out.
+**An older version must not touch an unfinished return,** or its recovery could erase the files just returned. So while the edits return the transaction has schema 2, which an older version refuses. A rollback with stashed work sets it before the older code is checked out.
 
 Code: `supervisor/update_candidate.py`; `tests/test_update_stash_recovery.py`.
 

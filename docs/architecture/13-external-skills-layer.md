@@ -39,7 +39,7 @@ Code: `skill_review.py`, `tools/review_skill.py`, `skill_review_status.py` (`gat
 
 ### Replacing a skill while the old one works
 
-I can have a replacement reviewed while the installed version goes on working. `skill_update(mode="activate")` then switches to it. It needs a review with an independent answer from somebody who could read all files; what a FAIL allows is in the table above. A saved Off stays. If the packages fail, the old version comes back. After a crash the next start completes or reverts the switch, and the skill does not run before that (`activation_unsettled`).
+I can have a replacement reviewed while the installed version goes on working. `skill_update(mode="activate")` then switches to it. It needs a PASS or FAIL review with an independent answer from somebody who could read all files; what a FAIL allows is in the table above. A saved Off stays. If the packages fail, the old version comes back. After a crash the next start completes or reverts the switch, and the skill does not run before that (`activation_unsettled`).
 
 Code: `skill_candidate.py`, `skill_candidate_activation.py`.
 

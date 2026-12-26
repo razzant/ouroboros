@@ -77,7 +77,7 @@ Before the write, the whole file is judged:
 - If calls of Main, of a role that follows it or of the Main chat would now go to an engine on another computer, my human has to confirm it first (CLIENT_CONTRACT §13).
 - A role that moves to another provider or engine loses, as a rule, the account and the window chosen for it.
 
-**Two edits at once.** An edit is bound to the file it was decided on. If the file has changed, the Settings page checks and saves once more; other endpoints as a rule answer 409. At the endpoint for the Safety level (`POST /api/owner/safety-mode`) the later of two edits wins.
+**Two edits at once.** An edit is bound to the file it was decided on. If the file has changed, the Settings page checks and saves once more; other endpoints as a rule answer 409 and save nothing. At the endpoint for the Safety level (`POST /api/owner/safety-mode`) the later of two edits wins.
 
 Many saves write an event to `events.jsonl`, never with the value of a secret. The file is written first, so a missing event does not prove that nobody chose a value. If a save did not come from the app's own page, Main as a rule gets a notice; Access, granting and effort changed through their own endpoints give none.
 
@@ -141,13 +141,13 @@ Code: `provider_models.py` (`parse_model_route`), `llm_routing.py`, `openrouter_
 Where a provider has fewer levels of effort, mine is translated and the usage row says so (`reasoning_effort_clamped`). When each fact was observed stands beside the code and in DEVELOPMENT "External facts".
 
 - **DeepSeek** refuses thinking together with a demanded tool, so thinking is then off.
-- **Z.ai** cannot switch thinking off, so `none` becomes `low`. The key goes only to the address of the plan in Settings. `No credits` in Test may mean the other plan.
+- **Z.ai** always thinks: `none` becomes `low`. The key goes only to the address of the plan in Settings. `No credits` in Test may mean the other plan.
 - **AI/ML API** chooses who serves a request, and I do not ask for zero retention. The price comes from the reply; no manual tariff applies, because a tariff of zero would let paid work pass a spent budget.
 - **GigaChat** goes through its vendor's library and makes at most one tool call per reply. `GIGACHAT_ACCESS_TOKEN` comes only from the environment and is never saved.
 - **OpenCode Go** is recognised by its exact address. Only `usage.cost` is money; without it the price is unknown, and a manual tariff has no effect.
 - **QwenCloud:** `insufficient_quota` means requests come too fast; `Arrearage` and `PostpaidBillOverdue` mean missing money.
 - **Hopscotch** refuses its own keys a cache mark of one hour, so my marks last at most five minutes there.
-- **Kimi:** a key of one plan fails on the other. The membership reports neither price nor what is left, a manual tariff has no effect, and nothing is retried by itself while its window is spent. As Main it also carries every role that follows Main, background work included, though Kimi's terms cover personal interactive use only. The card says so, and my human decides.
+- **Kimi:** a key of one plan fails on the other. The membership reports neither price nor what is left, a manual tariff has no effect, and while its window is spent the host retries nothing on this key. As Main it also carries every role that follows Main, background work included, though Kimi's terms cover personal interactive use only. The card says so, and my human decides.
 
 **Reasoning that has to come back.** The Kimi plans and direct Z.ai get the reasoning of an earlier reply back only at the address, connection, model and key it came from. That of DeepSeek and MiniMax may go to any key of the same provider.
 

@@ -255,7 +255,7 @@ Most presses carry an id; sent again with it, a press joins the first. Resume, K
 | POST | `/api/tasks` | Starts a task; never resend under a new `task_id` |
 | GET | `/api/tasks` | The queue and the newest tasks |
 | GET | `/api/tasks/{task_id}` | One task |
-| GET | `/api/tasks/{task_id}/window-preview` | Picture of the window it works in |
+| GET | `/api/tasks/{task_id}/window-preview` | Picture of its window, only for my human on this computer |
 | POST | `/api/tasks/{task_id}/window-preview` | My human points there or takes control |
 | GET | `/api/tasks/{task_id}/reviews` | Its saved reviews |
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | One skill review |
@@ -387,7 +387,7 @@ A skill's own process calls a second listener on this computer with its token (Â
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/open` | Joins a call, with `presence` starts one |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/{call_id}/peer` | Its sound and pictures |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | State of a place |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Whether my human's private chat still takes my words |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Whether my message may still go to my human's private chat |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/turn` | An event from a place |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/delivery` | What became of my words |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/history` | Imports old messages |

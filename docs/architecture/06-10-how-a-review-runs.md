@@ -12,7 +12,7 @@ I pay for a review in rounds, at most `OUROBOROS_REVIEW_MAX_CYCLES`, and read it
 
 **No other reviewer steps in.** If the chosen way cannot serve, this one seat is refused. The host puts no other model, agent or paid API in its place, because my human chose who receives this material and who is paid. Only my human may put another model or account on a seat, and only on a seat at a model API. The host asks the engine to run no other model than the row names; an engine that does not know this wish makes no promise, and the record says so.
 
-A packet is sent at most twice in one round: again only after a failure that may pass, an empty answer or a refused form of the request. A question about a plan is sent once. An answer in the wrong form buys no second review: a native seat is asked once more, in the same conversation, for the same answer in the right form. If this brings no form that counts, and always for an outside agent, my Light model, the small one for side work, puts the words into the form, once.
+A packet is sent at most twice in one round: again only after a failure that may pass, an empty answer or a refused form of the request. A question about a plan is sent once. An answer in the wrong form buys no second review. From a packet it counts as no answer. A native seat is asked once more, in the same conversation, for the same in the form. If none comes that counts, and always for an outside agent, my Light model, the small one for side work, tries once to put the words into the form.
 
 **What a hosted reviewer may do.** By default it has full access, so that it can try things out, and works as a rule in a copy of its own, apart from me and the other reviewers. Full access needs the engine's trust in that folder and does not confine the agent to it (DELEGATED_ADMISSION §3). If the copy cannot be made, the seat is refused before anything is paid and is not given my folder or fewer rights instead. Its changes and what it leaves in `.review-evidence/` are evidence and applied nowhere. Once a receipt says what was saved and what was not, the copy is removed, unless the reviewer may still go on in it, my human set a Keep or nobody knows what became of its start.
 
@@ -48,7 +48,7 @@ Code: `tools/governance_context.py`, `tools/book_matches.py` (which sections mat
 
 **What a reviewer sees.** A brief about a change carries my intention, my human's words, my replies to earlier findings and the history of the reviews. A packet also carries the diff and the whole text of the touched files as the reviewed tree holds them. For some files, such as one that is binary, larger than 1 MiB or named like a store of credentials, only a line stands there, but the diff still has the changed lines of a text file. If the diff is too large, a seat with tools gets it as a file.
 
-**What has to be read whole** is listed for a change of my body: touched prompts and protected files, all files of a family such as the Git operations, and both places of a value declared twice, such as the version or a limit that the browser repeats. Whoever changes this list raises `SCOPE_REQUIRED_SOURCES_POLICY`, or old answers are reused. What was really read is only noted: it changes no answer or count and stops no commit.
+**What has to be read whole** is listed for a change of my body: touched prompts and protected files, all files of a family such as the Git operations, and both files that hold the version or a limit that the browser repeats. Whoever changes this list raises `SCOPE_REQUIRED_SOURCES_POLICY`, or old answers are reused. What was really read is only noted: it changes no answer or count and stops no commit.
 
 Code: `tools/parallel_review.py`, `tools/review_brief_coupling.py` (Part 2), `tools/review_admission.py`, `tools/review_file_pack.py` (touched files), `tools/scope_required_sources.py` (what must be read).
 
@@ -96,7 +96,7 @@ Code: `review_continuation.py`, `review_waiting.py`, `owner_wait.py`.
 
 **For a hosted seat** the exact request is saved first, then the stamp, then the request goes out. Right before the engine creates the run the host looks once more at Stop, Pause, Restart, the time and, where credits are used, at the money and my human's consent.
 
-**Who may close a seat.** The row names the process that owns each seat. While that process lives, no other closes its seats, because time alone proves nothing. When it is proven dead, saved answers are kept, a start at the engine stays open to be collected, and a reviewer that ran in the dead process is lost. Any other seat whose fate is unknown is `custody_lost` and never sent again. Neither a death nor a late answer changes a settled verdict.
+**Who may close a seat.** The row names the process that owns each seat. While that process lives, no other declares its seats lost, because time alone proves nothing. When it is proven dead, saved answers are kept, a start at the engine stays open to be collected, and a reviewer that ran in the dead process is lost. Any other seat whose fate is unknown is `custody_lost` and never sent again. Neither a death nor a late answer changes a settled verdict.
 
 If a crash destroyed the proof that a commit review sent nothing, only a changed request gets a new round.
 
@@ -131,7 +131,7 @@ Code: `review_custody.py`, `review_operation.py`, `review_wave.py`, `review_paus
 
 ### Late completion and typed refusals
 
-**What counts as a vote.** A vote is read only from an answer that is, as a whole, the form that was asked for; a bare list from a seat asked both parts answers Part 1. Any other text is the reviewer's words: unless the reviewer gives the form when asked once more, or my Light model reads a verdict from the text, it counts neither for nor against the change, but I get it to weigh. If such words of a counted reviewer hold a critical finding, the round forms no PASS. A PASS of a seat needs every question answered; one FAIL among them fails the seat. The outcome is saved once and never scored again, because parsing an answer twice could give two verdicts.
+**What counts as a vote.** A vote is read only from an answer that is, as a whole, the form that was asked for; a bare list from a seat asked both parts answers Part 1. Any other text is the reviewer's words: unless the form still follows or my Light model reads a verdict from the text, it counts neither for nor against the change, but I get it to weigh. If such words of a counted reviewer hold a critical finding, the round forms no PASS. A PASS of a seat needs every question answered; one FAIL among them fails the seat. The outcome is saved once and never scored again, because parsing an answer twice could give two verdicts.
 
 If an outside agent wrote its findings first and its last message is no complete all-clear, my Light model reads both together, so that the last message does not hide a blocker. For a plan or a report only the last message is read.
 

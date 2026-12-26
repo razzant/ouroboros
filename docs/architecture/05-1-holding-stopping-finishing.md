@@ -18,7 +18,7 @@ The queue lives in the server's memory, and after a change one thread as a rule 
 
 **What may spend.** `state/queue_dispatch.json` tells every sender of a model call which trees a limit has stopped (§6.2 "Monetary authority and projections"). A change that only stops more is written before the queue, one that allows more after it, so nobody spends on a permission whose queue was never saved. While this file is missing beside a saved queue or cannot be read, no task sends a model call.
 
-**What a start restores.** Queued and paused work comes back, however old the Pause is. A Stop or a finished result outranks everything restored. As a rule a root that was cut off unsaved is cancelled, and so are its helpers, which would otherwise work for nobody. This spares only a helper that was itself paused at a saved point and one whose start was still being prepared. A parent whose work was saved keeps its helpers, with one gap: if any running helper was cut off unsaved, those that had not started are cancelled too. A damaged file is copied aside and named in a warning in Main.
+**What a start restores.** Queued and paused work comes back, however old the Pause is. A Stop or a finished result outranks everything restored. As a rule a root that was cut off unsaved is cancelled, and so are its helpers, which would otherwise work for nobody. This spares only a helper that was itself paused at a saved point. A parent whose work was saved keeps its helpers, with one gap: if any running helper was cut off unsaved, those that had not started are cancelled too. A damaged file is copied aside and named in a warning in Main.
 
 If a task that shall come back cannot be read, it may still exist, so as a rule the start stops with "The saved task queue could not be restored": the server shows its pages, assigns nothing, and only a Restart tries again.
 
@@ -50,7 +50,7 @@ Code: `supervisor/unfinished_work.py`, `stay_awake.py`.
 
 **Two limits end running work.** One is its deadline, a calendar time. The other, on running time, is the narrower of its own limit and `OUROBOROS_TASK_ABS_CEILING_SEC` and ends no root that already has its result. That ceiling is off by default and does not bind a turn in the conversation lane. At a limit the task is asked once for its final answer, with a model call, and gets 120 seconds for it (`OUROBOROS_FINALIZATION_GRACE_SEC`; 0 leaves out both). Then its worker is killed, unless the limit was raised meanwhile. A result or an answer already saved wins; otherwise the task fails as `deadline` or `absolute_ceiling` and is never tried again. If the exit of the worker cannot be confirmed, the task gets no result and no retry, because a process that lives can still act and spend, and my human hears that a Restart is the next step. One gap: the repair of stale records can later write `failed` while that process still lives. In the queue only the deadline counts.
 
-**A pause can outlive its deadline.** Work that was paused after it had run, and everything that my human paused, stays when its deadline passes. It can no longer resume, but only a Stop or the button Close ends it, because a clock has no right to throw saved work away. Close keeps the saved material.
+**A pause can outlive its deadline.** Work that was paused after it had run, and everything that my human paused, stays when its deadline passes. It can no longer resume, but only a Stop or a Close ends it, because a clock has no right to throw saved work away. My human or the parent task can choose Close, which keeps the saved material.
 
 Code: `supervisor/queue_timeouts.py`, `supervisor/task_reaper.py` (the kill), `supervisor/expired_park_close.py`, `parked_deadline.py`.
 
@@ -80,7 +80,7 @@ Code: `agent_task_pipeline.py`, `headless.py` (files), `supervisor/events_task_d
 
 **One task or its whole tree.** Stop in the app and my `cancel_task` cover everything below the task too, because nobody would read what its helpers still work out. Running work is ended first. A request can be widened and never narrowed, and the tree takes no new helper.
 
-**How running work is ended.** One handler claims the request, kills the worker and waits until its exit is confirmed; a worker that survives leaves the request open. A running turn in an outside chat is not killed but ends itself at its next check. A turn inside the server has no process to kill. It ends at its next step without another model call; the button Stop now also ends a command that it runs.
+**How running work is ended.** One handler claims the request, kills the worker and waits until its exit is confirmed; a worker that survives leaves the request open. A running turn in an outside chat is not killed but ends itself at its next check. A turn inside the server has no process to kill. It ends at its next step without another model call; an immediate Stop (Stop now) also ends a command that it runs.
 
 **Which ending stays.** An ending that the work reached by itself stays, with its answer. The Stop still puts the related follow-ups of the work on hold until my human restores them.
 
@@ -106,7 +106,7 @@ Code: `owner_stop_receipt.py` (the list), `owner_hurry.py`, `gateway/task_hurry.
 
 The host asks in this order whether the attempt left a saved ending, was paused, or had its final answer in the outbox, and the first yes decides; a paused task waits for Resume. If one of these cannot be read, the case waits, as a rule without a time limit.
 
-**One retry.** A death may be followed by one retry; a Restart or a Resume uses up none. The retry keeps the id and goes on from the newest saved working state that is still whole. If the host finds all of them lost at the death, the retry starts from the original request. Without a retry a cycle of Evolution that was switched off meanwhile ends as `cancelled`, any other task as `failed` with `infra_failed` and the reason: `worker_crash_retry_exhausted`, `worker_crash_owner_wait` (it had waited in place), `worker_crash_budget_pausing` (its state from a Pause or Resume is lost) or `worker_crash_retry_admission_blocked` (the queue refused it).
+**One retry.** A death may be followed by one retry; a Restart or a Resume uses up none. The retry keeps the id and goes on from the newest saved working state that is still whole. If the host finds all of them lost at the death, the retry as a rule starts from the original request. Without a retry a cycle of Evolution that was switched off meanwhile ends as `cancelled`, any other task as `failed` with `infra_failed` and the reason: `worker_crash_retry_exhausted`, `worker_crash_owner_wait` (it had waited in place), `worker_crash_budget_pausing` (its state from a Pause or Resume is lost) or `worker_crash_retry_admission_blocked` (the queue refused it).
 
 **What the dead attempt had started outside.** After an ordinary exit the retry takes over the task's own delegated runs. After a death by a signal the host first asks for their cancellation. Without a retry they go on as a rule, because a crash is not a decision to stop paid work.
 

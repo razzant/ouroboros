@@ -32,7 +32,7 @@ Code: `server.py`, `server_liveness.py`, `server_boot.py`, `gateway/health_contr
 
 ### An update that is still open at boot
 
-After an update the new code has to prove itself before it stays (DEVELOPMENT §7). It is rolled back at the second start in which it does not get ready. A merge with conflicts goes to the **resolver**, a task of mine, which waits for a model provider; the update is rolled back at the fourth start in a row that finds it no further along. A start under a Pause, or one that puts the check off (`boot_deferred`), does not count. When the state of the merge cannot be read, nothing is rolled back or counted, and the next start tries again.
+After an update the new code has to prove itself before it stays (DEVELOPMENT §7). It is rolled back at the second start in which it does not get ready. A merge with conflicts goes to the **resolver**, a task of mine, once a model provider is set up; the update is rolled back at the fourth start in a row that finds it no further along. A start under a Pause, or one that puts the check off (`boot_deferred`), does not count. When the state of the merge cannot be read, nothing is rolled back or counted, and the next start tries again.
 
 My human ends that wait with Stop or by withdrawing the update. If they stopped the resolver before it could be queued again, the update is rolled back, and the resolver's edits stay in the rescue. A rollback needs no model, so an installation without access can still go back.
 
@@ -84,7 +84,7 @@ Code: `launcher_bootstrap.py`, `launcher.py`, `server.py`, `launcher_window_chro
 
 ### Built-in skills at boot
 
-A new installation gets the starter skills chosen in Setup that run on its system. An upgrade installs each new default once, without asking, and switches it on as soon as its review, permissions and packages allow it; what was switched off or removed stays so. When a built-in changes, the version in its manifest must rise, because only then does a start replace the copies nobody edited; permissions carry over only if the new one asks for the same. An edited copy waits for my human's choice, unless it is so old that its original was never noted: then it can be replaced. The server, never the launcher, prepares the skills in the background of every start; what fails is tried again at the next (§13).
+A new installation gets the starter skills chosen in Setup that run on its system. An upgrade installs each new default once, without asking, and switches it on as soon as its review, permissions and packages allow it; what was switched off or removed stays so. When a built-in changes, the version in its manifest must rise, because only a new version makes a start replace the copies nobody edited; permissions carry over only if the new one asks for the same. An edited copy waits for my human's choice, unless it is so old that its original was never noted: then it can be replaced. The server, never the launcher, prepares the skills in the background of every start; what fails is tried again at the next (§13).
 
 Code: `skill_builtin.py`.
 

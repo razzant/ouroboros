@@ -50,7 +50,7 @@ Code: `process_scope.py`, `owned_shutdown.py`, `workspace_executor.py`, `launche
 
 **Except in Panic, which ends the engine too, end the tree of a worker only through `kill_worker_tree`** (`supervisor/worker_pool_lifecycle.py`). A worker can be the parent of the shared engine, and an ordinary tree kill would end everybody's paid runs. This function spares the engine and all that runs under it, unless the ledger cannot be read. Spare no other process this way. Pass `keep_services=True` only when a task is cancelled or runs out of time or an idle worker is retired. A call of `kill_pid_tree` anywhere else in `supervisor/` is a defect (`tests/test_claudexor_custody_lifetime.py`).
 
-**The launcher spares the engine too when it ends a server.** A recorded birth must prove that server or, if it cannot be compared, the server must hold the lock of this data folder. Only for an old record without a birth do path, command and, on POSIX, group decide; never copy that into new code. The launcher starts no new server until the signalled one is seen to exit.
+**The launcher spares the engine too when it ends a server.** It signals a server from its record only if the recorded birth proves it or, if no birth can be compared, the server holds the lock of this data folder. Only for an old record without a birth do path, command and, on POSIX, group decide; never copy that into new code. The launcher starts no new server until the signalled one is seen to exit.
 
 **A port gives no right to a signal,** a skill companion's port included (`tests/test_companion_tree_stop.py`).
 

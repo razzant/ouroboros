@@ -100,7 +100,7 @@ Code: `search_routes.py`, `search_sources.py` (a skill as the source), `tools/co
 
 **Old pictures become notes** with the path, so each can be seen again. They leave in batches, because each removal breaks the prompt cache.
 
-**Whether my rounds send pixels** is set by `OUROBOROS_IMAGE_INPUT_MODE`: Auto sends them unless the route's own catalog says no, Inline even then; Caption sends a caption or a note, Off a note. Image tools and calls for a caption send them in every mode. The built-in local model and GigaChat get none. If nobody knows whether a model takes pictures, they are sent, because one refusal or its name proves nothing.
+**Whether my rounds send pixels** is set by `OUROBOROS_IMAGE_INPUT_MODE`: Auto sends them unless the route's own catalog says no, Inline even then; Caption sends a caption or a note, Off a note. Image tools and calls for a caption send them in every mode. The built-in local model and GigaChat get none. If nobody knows whether a model takes pictures, Auto sends them, because one refusal or its name proves nothing.
 
 **If a provider refuses the pictures,** my round is usually tried once more on the same route, with notes, or in Auto captions, in place of the pictures new to that route. A refusal about money, access, policy or length, an unknown outcome, the last answer of a forced ending and a call of an image tool are not repeated.
 

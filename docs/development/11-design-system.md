@@ -75,7 +75,7 @@ The overlay (`i18n.js`) translates the English words of the page where they stan
 
 - **A fixed label** needs nothing.
 - **A phrase that holds a value** goes through `fmt('Use {name} in rotation', { name })`, and you escape the result as usual. If the value is itself a word of the page, pass it as `{ date: { own: '3 Nov' } }`, or it stays English.
-- **A phrase next to other words** is joined to them by ` · `, is a sentence of its own or stands inside one more `fmt`; otherwise the whole line counts as a new label. A plain sentence beside it goes through `tx`; inside another `fmt` pass it as `{ own: … }`.
+- **A phrase next to other words** is joined to them by ` · `, is a sentence of its own or stands inside one more `fmt`; otherwise the whole line counts as a new label. A plain sentence beside it goes through `tx`; inside another `fmt` pass it as `{ own: … }`, between ` · ` as it is.
 - **A bare name, path, id or error text** stands in an element marked `data-i18n-authored`, also inside a sentence. `setResult` takes `authored`, and `showToast` takes `translate: false`.
 - **An answer of the server** stands in an element marked `data-i18n-server` (`setResult` takes `authored: 'server'`, `showToast` `translate: 'server'`, a phrase takes `failureValue`). It is translated only if the host's own files spell the whole of it, so one with a name in it stays as it came. An answer of a skill keeps the mark `data-i18n-authored`.
 - **A name in the `title`, `aria-label` or `placeholder`** of an element whose own words are translated needs `data-i18n-skip-attrs` on that element.

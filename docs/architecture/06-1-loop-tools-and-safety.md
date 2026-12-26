@@ -45,7 +45,7 @@ Code: `task_pacing.py`.
 
 ### When a provider or a limit ends the work
 
-**When no route brings a usable reply** and the waits of §6.8 are over, the task ends as `failed` with `infra_failed`, and the failed request is not sent again. The card names one failure, normally `provider_unavailable`. A request sent and never answered reads `provider_outcome_unknown`; to repeat it could do the work twice. As a rule the result is then my kept answer or last visible text, never hidden reasoning. After a spent quota that last text is not used, because my human can continue such work only from the host's notice.
+**When no route brings a usable reply** and the waits of §6.8 are over, the task ends as `failed` with `infra_failed`, and the failed request is not sent again. The card names one failure, normally `provider_unavailable`. A request sent and never answered reads `provider_outcome_unknown`; to repeat it could do the work twice. As a rule the result is then my kept answer or last visible text, never hidden reasoning. After a spent quota that last text is as a rule not used, because my human can continue such work only from the host's notice.
 
 **One last answer.** At a round limit, in the grace before a time limit, at a Wrap up (a Stop with one last turn) or after a failed provider the host asks me for one last answer without tools, if the call can still succeed: not after a refusal for quota or sign-in, or while a request is still unknown. A spent budget pauses the work instead where that is possible (§6.8). My reply counts if it is plain text or one `finish_task`; if it asks for another tool, nothing in it is carried out. Words of my human that arrive meanwhile normally bring one more call. Stop now allows no such call and takes precedence.
 
@@ -172,7 +172,7 @@ Code: `runtime_mode_policy.py`.
 
 ### What Safety reads
 
-**One brief for the checker.** Safety sees neither my transcript nor my tool results. It gets, among other things, the exact call that will run, what started the work, my human's words that reached it and their standing rules. Known secrets are masked. No local file is opened, so if a judgment depends on what a file says, I put the text into the call. With `call_tool(owner_evidence=<row address>)` I show a message or click that my human made elsewhere, if the host can prove that it is theirs, unchanged and open to this work. The message grants nothing. Words from an outside chat count as my human's only while the account is confirmed as theirs.
+**One brief for the checker.** Safety sees neither my transcript nor my tool results. It gets, among other things, the exact call that will run, what started the work, my human's words that reached it and their standing rules. Known secrets are masked. No local file is opened, so if a judgment depends on what a file says, I put the text into the call. With `call_tool(owner_evidence=<row address>)` I show a message or click that my human made elsewhere, if the host can prove that it is theirs, unchanged and open to this work. The message or click grants nothing. Words from an outside chat count as my human's only while the account is confirmed as theirs.
 
 **How much is read** is set by `OUROBOROS_SAFETY_MODE` for my human's work and by `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` for my own life. A running task keeps the level it started with.
 

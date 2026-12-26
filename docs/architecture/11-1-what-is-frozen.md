@@ -2,7 +2,7 @@
 
 I read this before I change a shape that others rely on: which files own it, which tests pin it, and what it promises.
 
-`query_code` compares changed paths with the last two columns, so a new contract file is named there by full path, and the table stays one table. The text above the table names no file, or `query_code` would count it as an owner.
+`query_code` compares changed paths with the last two columns, so a new contract file is named there by full path, and the table stays one table. The text above the table names no file path, or `query_code` would count that file as an owner.
 
 | Contract | File | Anchored by |
 |---|---|---|
@@ -59,7 +59,7 @@ I read this before I change a shape that others rely on: which files own it, whi
 
 ### Money
 
-`tracked_amount` is a number only if a ledger row in its `scope` has a price or an upper bound. So `$0` is a measured zero, and `has_unpriced` says that a part is unknown. In `cost_custody` the two `closed_…` lists name costs that will stay unknown; any other unrecorded run may still bring a cost. With `status` `unavailable` the lists prove nothing. `accounted_upper_bound_usd` is a bound only if all work has a price (`cost_projection.py`, `cost_breakdown.py`, §6.2).
+`tracked_amount` is a number only if a ledger row in its `scope` has a price or an upper bound. So `$0` is a measured zero, and `has_unpriced` says that a part is unknown. In `cost_custody` the two `closed_…` lists name runs and starts whose cost will stay unknown; any other unrecorded run may still bring a cost. With `status` `unavailable` the lists prove nothing. `accounted_upper_bound_usd` is a bound only if all work has a price (`cost_projection.py`, `cost_breakdown.py`, §6.2).
 
 ### Works, rooms and the lines on a card
 
@@ -73,7 +73,7 @@ When a root task ends in the room of a Project, the host as a rule owes Main a l
 
 A root task asks with `escalate`; a helper's question goes to the nearest living task above it. A secret an installed skill declares is asked with `showSecretHitl`, and only `POST /api/decisions/secret` takes its value (CLIENT_CONTRACT §7).
 
-- **The first answer or closure wins.** A later one is refused; a repeated `request_id` gets its outcome. A question expires only when the task that asked has ended and waits no more; a late answer is still taken.
+- **The first answer or closure wins.** A later one is refused; a repeated `request_id` gets its outcome. A question expires only when the task that asked has ended; its wait ends then too, but a late answer is still taken.
 - **Closing.** My human can close any unanswered question, a root task its own, one of an ended task, or one of the task it continues or retries by record. A closure is neither an answer nor a consent and wakes no task that has ended.
 - **An answer is owed** until the task that asked, or its Continue, has read it and history has its row. If neither is alive, the host takes it as a message from my human into the chat of the question; without proof of that chat it stays owed (`owner_quiz.py`, `question_answers.py`).
 

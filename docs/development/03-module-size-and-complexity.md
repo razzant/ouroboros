@@ -82,7 +82,7 @@ Whatever carries memory, results or reviews from one mind to the next works in t
 
 **A view says what it lacks,** whether that was kept, and whether and how this reader can open it. When a tool result is cut for the mind, its exact text, with secrets already masked, is saved and read back first. If that fails, the cut text is still delivered, marked `FULL_RESULT_SOURCE_UNAVAILABLE=true` and without an address. An answer of a skill's own process larger than `_RESULT_CAP` (`extension_process_runner.py`) is not cut but lost: the call ends as an error.
 
-**Whoever decides opens the original.** Whoever is about to give a PASS, to rewrite destructively or to replace a contract opens the named source first and abstains when that is impossible. The host takes no vote away for what a reviewer did not open (chapter 05). The exception is a reviewer who has only a packet: it judges the text shown and names what stays unverified, and such a gap alone does not fail a result. One with tools reads the kept copies, because a live file may have changed.
+**Whoever decides opens the original.** Whoever is about to give a PASS, to rewrite destructively or to replace a contract opens the named source first and abstains when that is impossible. The host takes no vote away for what a reviewer did not open (chapter 05). A reviewer who has only a packet judges the text shown and names what stays unverified, and such a gap alone does not fail a result. One with tools reads the kept copies, because a live file may have changed.
 
 **Cleanup comes last.** Before a work folder is deleted, everything that a result, a review, an identity decision or a summary refers to is kept or copied to its lasting home.
 

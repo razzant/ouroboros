@@ -238,7 +238,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_PREFLIGHT_KEEP | unset | `1` keeps their checkout; never leave it on, or an old red test fails the run |
 | OUROBOROS_PRE_PUSH_TESTS | 1 | Env: anything but `1` skips the tests around a commit, except for updates and after a commit of Evolution |
 | OUROBOROS_PREFLIGHT_TEST_WORKERS | unset | Tests side by side (`test_parallelism.py`) |
-| OUROBOROS_OBSERVABILITY_KEEP_RAW | unset | `1` keeps secrets unmasked in private records, as those of Claudexor's calls always are; only for a fault on a trusted computer |
+| OUROBOROS_OBSERVABILITY_KEEP_RAW | unset | `1` as a rule keeps secrets unmasked in private records, as those of Claudexor's calls always are; only for a fault on a trusted computer |
 | OUROBOROS_CHROMIUM_SANDBOX | unset | `off`: my browser runs without Chromium's sandbox |
 
 #### Skills and MCP servers

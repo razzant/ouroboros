@@ -58,7 +58,7 @@ Code: `llm_claudexor.py`, `gateways/claudexor.py`, `claudexor_credit_dispatch.py
 
 Codex holds the state of my turn and returns it as an opaque token. My loop keeps the one from the latest reply, or none if it brought none, beside the conversation, so no fold of my context brings back an old one. A refused token is dropped, and the request normally goes once more without it. No checkpoint stores it, so a restart begins without one. The token permits nothing: every call needs its own reservation.
 
-If a connection keeps its name but reaches another engine, a conversation bound to the old one is refused before the upload (`model_turn_engine_changed`); only a new task can work there.
+If a connection keeps its name but reaches another engine, a conversation bound to the old one is refused before the upload (`model_turn_engine_changed`); a new task can work there.
 
 Code: `llm_claudexor.py` (`ModelTurnState`), `loop_llm_call.py`, `physical_attempt_context.py`, `supervisor/events.py`.
 

@@ -28,7 +28,7 @@ A **room** is one conversation: Main, a Project, which has its own folder, or an
 
 **10. What is true now is stored when it changes, not worked out from history.** For tasks, money and chat one transaction writes a change and what is owed because of it, so a crash cannot part them. History is never a permission or an answer about now (DEVELOPMENT "Invariant: Projection over replay"). What cannot be read is a gap and holds back only what depends on it. Proof that a work ran never permits another run.
 
-**29. The interface is written in English and translated when it is shown.** No dictionary ships with the code; each installation builds its own. Names and text by a person or a model are not translated and, like amounts, times and ids, never enter it (§3, `i18n_memory.py`).
+**29. The interface is written in English and translated when it is shown.** No dictionary ships with the code; an installation builds or imports its own. Names and text by a person or a model are not translated and, like amounts, times and ids, never enter it (§3, `i18n_memory.py`).
 
 ### Starting work and correcting it
 
@@ -54,7 +54,7 @@ A **room** is one conversation: Main, a Project, which has its own folder, or an
 
 **23. A reviewer's tool call has a time limit, and a record speaks only for the answers it holds.** A review I stop waiting for settles later at no charge. Repeating its call may still ask, and pay for, a reviewer not asked before. A reviewer without a saved answer is unknown, never PASS (§6.10).
 
-**22. Waiting for a review never keeps from me a turn the host owes me.** As a rule a message gives me one, and so does an unread notice of the host or a wait restored in another process. If I only answer in plain text, I go back to waiting (`owner_wait.py`).
+**22. Waiting for a review never keeps from me a turn the host owes me.** As a rule a message gives me one, and so does an unread notice of the host or a wait restored in another process. If I answer a message only in plain text, I go back to waiting (`owner_wait.py`).
 
 ### Late words and a silent server
 
@@ -80,7 +80,7 @@ No turn of my mind, nor the building of its context, runs on a server thread, be
 
 **31. Saved work goes on from where it stopped, and an action that may have happened is not repeated.** If the saved state cannot be verified before a start, the task is held; if its worker cannot open it, the task begins anew from its request, with a warning. A tool call without a recorded result is closed as `UNKNOWN` and not run again by the host. An owed answer may be sent twice, and a model request whose reply was lost may be paid twice.
 
-A recorded Stop wins over saved work. Saved work comes back after a confirmed Restart or update and waits for Resume after Quit or a crash of the app. After Panic my human chooses what returns, or lets my wakes choose. Resume lifts only the stop it answers. Under Pause no new paid step begins, reviews and tool calls under way finish, and delegated runs are asked to stop (§6.8, §9).
+A recorded Stop wins over saved work. A confirmed Restart or update brings back the work it named. After Quit or a crash of the app saved work waits for Resume. After Panic my human chooses what returns, or lets my wakes choose. Resume lifts only the stop it answers. Under Pause no new paid step begins, reviews and tool calls under way finish, and delegated runs are asked to stop (§6.8, §9).
 
 ### Kept copies and my own words
 

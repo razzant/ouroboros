@@ -42,7 +42,7 @@ A plan is read in the folder where its task works. If that folder is missing the
 
 Whoever changes the interface needs the section "Design bible" of DESIGN before the first change, not only the headings. So in every context mode the first request of work on the body carries this section whole, from the copy it works on (`context_layout.author_design_source`). Other work gets the installed text if it has no folder or declares `context_requires_self_body_docs=true`, otherwise as a rule only the address in the Body Map. A tight request holds at most the headings instead of the section, so look at what you hold.
 
-A delegated run, a session of an outside coding agent, gets the same in its start instructions (`session_design_navigation`). Reviewers judge by the installed DESIGN. The council on a body plan gets only its headings, so attach the sections your plan rests on.
+A delegated run, a session of an outside coding agent, gets the same for its own working folder in its start instructions (`session_design_navigation`). Reviewers judge by the installed DESIGN. The council on a body plan gets only its headings, so attach the sections your plan rests on.
 
 ### Old reviews in Ouroboros's view
 

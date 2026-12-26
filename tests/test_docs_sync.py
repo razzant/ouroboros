@@ -115,6 +115,7 @@ def test_architecture_component_map_covers_every_live_runtime_module():
         if not path.endswith("__init__.py")
         and path not in arch
         and not _names_basename(arch, pathlib.PurePosixPath(path).name)
+        and not _names_basename(arch, path.removeprefix("ouroboros/"))  # the books leave that folder out
     )
     assert not missing, (
         "docs/ARCHITECTURE.md names no owner for these live modules: "

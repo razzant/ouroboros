@@ -12,7 +12,7 @@ Code: `model_concurrency.py`, `local_model_server.py`, `llm_probe.py` and `local
 
 ### Local servers: what they can reuse
 
-A model with recurrent layers, such as Qwen3.5, cannot go back to an earlier place in a prompt; a server resumes it only from a saved state, as a rule where a user message starts. So the host sends the part of my context that changes from turn to turn, my notice, as several user messages, the pages. The next turn can then read only what is new. Where pages cannot be used, for example in a small window, at a gateway to Claude or on a route that refuses two user messages in a row, the notice goes as one message. Code that reads a sent request finds the pages by the record `local_notice`, never by their headers.
+A model with recurrent layers, such as Qwen3.5, cannot go back to an earlier place in a prompt; a server resumes it only from a saved state, as a rule where a user message starts. So the host sends the changing part of my context, my notice, as several user messages, the pages. The next turn can then read only what is new. Where pages cannot be used, as in a small window or on a route that refuses two user messages in a row, the notice goes as one message; a gateway to Claude gets it in the system message. Code that reads a sent request finds the pages by the record `local_notice`, never by their headers.
 
 The built-in server keeps at most three such states, in memory only, up to `OUROBOROS_LOCAL_CACHE_MAX_MIB` (0 switches them off). If a chat with another system text comes between, it drops them, and my next turn is read whole. When memory runs short the server gives states up and the call still works. `GET /extras/cache_stats` shows what was reused.
 
@@ -34,7 +34,7 @@ Code: `kimi_code.py`, `kimi_payg.py`, `zai_chat.py`, `hopscotch.py`, `request_wi
 
 ### Proxies and certificates
 
-Calls to a model over an API go through the proxy that the environment or the computer's settings name; loopback and the exceptions, as in `NO_PROXY`, are reached directly. A process forked on macOS knows only the proxy that the environment names, because asking the system there would kill it. The check whether a provider is back never asks a plain `http://` address through a proxy, which could answer in its place. A proxy setting blocks nothing that goes around it, so isolation must be enforced outside. SOCKS5 works for model calls, SOCKS4 as a rule does not, and requests through Python's `urllib`, such as the check for an update, know no SOCKS. If a proxy fails, the message names it by host and port alone.
+Calls to a model over an API go through the proxy that the environment or the computer's settings name; loopback and the exceptions, as in `NO_PROXY`, are reached directly. A process forked on macOS knows only the proxy and exceptions that the environment names, because asking the system there would kill it. The check whether a provider is back never asks a plain `http://` address through a proxy, which could answer in its place. A proxy setting blocks nothing that goes around it, so isolation must be enforced outside. SOCKS5 works for model calls, SOCKS4 as a rule does not, and Python's `urllib`, used for example to check for an update, knows no SOCKS. If a request cannot get through a proxy, the message names only the proxy's host and port.
 
 Model clients trust the certificates that `SSL_CERT_FILE` and similar variables name. With `OUROBOROS_EXTRA_CA_BUNDLE` they trust the standard roots plus that file and ignore those variables.
 
