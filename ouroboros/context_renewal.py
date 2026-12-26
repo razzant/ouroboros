@@ -107,17 +107,21 @@ def units_since_note(messages: Sequence[Dict[str, Any]], observation: Any, *, us
     rule), also one the mind may not fold (an image its viewing call attached before the results), by the same
     positional, hash-bound address as a unit. The facts are ``context_source_view._unit_facts`` without error texts
     (the physical floor stays lean; each reader keeps them one read away); exposure is the usable-send evidence
-    (``_exposed_units``); unknown exposure reads as never shown.
+    (``_exposed_units``); unknown exposure reads as never shown. Behind them each picture whose pixels leave with the
+    view, by the line that stands for a removed picture (``image_placeholder``), so its original opens again.
     """
+    from ouroboros.context_images import image_placeholder
     from ouroboros.context_source_view import _exposed_units, _unit_facts, chosen_read_rows
 
     newest = _newest_note(messages)
     spans = {start: end for start, end in _protocol_spans(messages).items() if start > newest}
-    kept = chosen_read_rows(messages, spans, usable_input=usable_input, density=density)
+    kept = chosen_read_rows(messages, _whole_exchanges(messages), usable_input=usable_input, density=density)
     units = [_exchange_unit(messages, start, end) for start, end in spans.items() if start not in kept]
     shown = _exposed_units(list(messages), units, observation if isinstance(observation, dict) else {})
-    return "\n".join(f"{_unit_facts(messages, unit, error_text=False)}\n  {'shown to me' if unit.unit_id in shown else 'never shown to me'}"
-                     for unit in units)
+    pictures = [image_placeholder(block)["text"] for i, row in enumerate(messages) if i > newest and i not in kept
+                and _image_attachment(row) for block in row["content"] if block["type"] in ("image_url", "image")]
+    return "\n".join([*(f"{_unit_facts(messages, unit, error_text=False)}\n  {'shown to me' if unit.unit_id in shown else 'never shown to me'}"
+                        for unit in units), *pictures])
 
 
 def _exchange_unit(messages, start, end):
@@ -141,8 +145,8 @@ def _exchange_unit(messages, start, end):
 def _image_attachment(row):
     """An image a tool of a batch attached (``tools/vision.attach_local_image_to_context``): an
     untyped user row of image blocks (or their exact ``context_images.image_placeholder`` forms, in either reader
-    rendering), each beside the caption block it records itself (``_caption``). Any other key, block or text makes it a
-    row of its own that stays: a notice the host writes before closing an interrupted call
+    rendering), each beside the caption block it records itself (``_caption``). Any other key than a send's cache mark,
+    any other block or text makes it a row of its own that stays: a notice the host writes before closing an interrupted call
     (a Resume's ``budget_pause._resume_disclosure``), a reply merged into the row, a row of another producer, an altered
     placeholder."""
     from ouroboros.context_images import image_placeholder
@@ -153,7 +157,7 @@ def _image_attachment(row):
         return any(block == image_placeholder(block, reader_available=available) for available in (True, False))
 
     content = row.get("content")
-    if row.get("role") != "user" or set(row) != {"role", "content"} or not isinstance(content, list):
+    if row.get("role") != "user" or set(row) - {"cache_control"} != {"role", "content"} or not isinstance(content, list):
         return False
     images = [block for block in content if isinstance(block, dict) and block.get("type") in ("image_url", "image")]
     placeholders = [block for block in content if _floor_placeholder(block)]
@@ -167,8 +171,8 @@ def _image_attachment(row):
 def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None,
                  density: float = 1.0) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """``(kept rows in order, counts of the rows that leave the view)``; pure, no I/O. A chosen read stays when it fits
-    known usable input alone (every chosen read when that is unknown), as at the address rungs. With a leaving exchange
-    only the images its tools attached leave (``_whole_exchanges``); any other row inside or behind it stays."""
+    known usable input alone (every chosen read when that is unknown), as at the address rungs. The images tools
+    attached leave unless their exchange stays (``_whole_exchanges``); any other row inside or behind one stays."""
     from ouroboros.anthropic_native_custody import custody_private_key
     from ouroboros.context_budget import host_row_intact
     from ouroboros.context_compaction import _capsule_metadata
@@ -182,8 +186,6 @@ def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None
 
     spans = _whole_exchanges(messages)
     keep_read = chosen_read_rows(messages, spans, usable_input=usable_input, density=density)
-    attached = {i for start, end in spans.items() if start not in keep_read for i in range(start + 1, end + 1)
-                if _image_attachment(messages[i])}
     resent = _restated_host_kinds() | {CONTEXT_FACTS_NAME, CLOCK_ROW_NAME, RENEWAL_RECORD_NAME}
 
     note = _is_note
@@ -214,8 +216,8 @@ def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None
             left["host_rows"] += 1  # older addresses, superseded review copies, state the host sends afresh
         elif role == "assistant" and i <= newest_note:
             left["covered_replies"] += 1
-        elif i in attached:
-            left["tool_rows"] += 1  # an image a leaving batch's tool attached
+        elif _image_attachment(row):
+            left["tool_rows"] += 1  # its exchange leaves here, or an earlier pass or fold took it
         else:
             kept.append(row)  # every delivered message and my replies since my newest note
     return kept, left
@@ -703,7 +705,8 @@ def _current_feedback_positions(messages):
 def _cut_tier(messages, group, superseded, listed=()):
     """The order a physical cut spends a whole unit in, by who produced it as far as typed metadata its producer can
     still vouch for shows (never text): superseded host copies, then host rows still bound to their text and address
-    records with valid metadata, then tool exchanges and recorded review disputes bound to their source, then a
+    records with valid metadata, then tool exchanges, the images tools attached, also one whose exchange left earlier,
+    and recorded review disputes bound to their source, then a
     concluded record's review part (``listed``: it stays, shown as its decision list; owner 1A, 28.11), then the mind's
     prose, and outward dialogue with the owner's and principals' words last, together with any delivered row whose
     provenance cannot rule out human words: an untyped row, a typed row whose text no longer matches its binding (an
@@ -727,7 +730,7 @@ def _cut_tier(messages, group, superseded, listed=()):
     capsule, meta = _capsule_metadata(head)
     if capsule:  # a host address record (the mind's notes and restored reads are protected)
         return 1 if meta is not None else 5
-    if any(row.get('role') == 'tool' or row.get('tool_calls') for row in rows):
+    if any(row.get('role') == 'tool' or row.get('tool_calls') or _image_attachment(row) for row in rows):
         return 2
     if head.get(REVIEW_HISTORY_MESSAGE_KEY):
         return 2 if _review_source_ref(head) is not None else 5

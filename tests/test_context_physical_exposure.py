@@ -317,7 +317,6 @@ def test_a_part_this_reader_cannot_encode_leaves_its_whole_unit_unproven(monkeyp
     other = source("near", "neighbour evidence") + _unencodable(part, "other.py", two_calls=two_calls)
     for label, sent in (("other content", other), ("same send", canonical)):
         assert cc.exposed_context_units(canonical, sent) == (_ref(near),), label
-        assert cc.exposed_context_units(canonical, sent) == (_ref(near),), label
     assert canonical == before
 
 

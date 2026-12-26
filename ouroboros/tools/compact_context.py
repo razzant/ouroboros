@@ -461,13 +461,15 @@ def view_notes(messages: list, *, own: bool = False) -> list:
 
 
 def _body_source(messages: list, unit) -> str:
-    """What a removed unit was, as inspect names its kind; a tool unit adds each call's name and argument head."""
+    """What a removed unit was, as inspect names its kind; a tool unit adds each call's name and argument head, pictures
+    a tool attached their captions."""
     from ouroboros.context_compaction import _BODY_ARGUMENT_CHARS, unit_kind
+    from ouroboros.context_images import attached_captions
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
     kind = unit_kind(messages, unit)
     if kind != "tool":
-        return kind
+        return " ".join([kind, *attached_captions(messages[unit.start])])
     calls = []
     for call in messages[unit.start].get("tool_calls") or ():
         function = call.get("function") if isinstance(call.get("function"), dict) else {}
@@ -940,6 +942,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     ``not_applied`` names the note and selectors this call carried: inspection lists the view and applies none."""
     from ouroboros.context_compaction import (_capsule_metadata, _first_line, context_units, note_written,
                                               owner_protected_unit_ids, unit_kind)
+    from ouroboros.context_images import attached_captions
     from ouroboros.context_review_menu import bounded_review_menu
     from ouroboros.context_renewal import native_visible_source_rows
     from ouroboros.review_history_view import attachment_transfer_options, review_note_options
@@ -1011,6 +1014,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         elif kind == "tool":  # one model turn: how many calls it made, of which tools (fold_last_n counts turns)
             names = turn_calls(messages, unit.start)
             row.update(calls=len(names), tools=turn_shape(names))
+        elif captions := attached_captions(messages[unit.start]):  # a row of its own: naming its turn does not keep it
+            row["pictures"] = captions
         if exposed is not None:
             row["exposed"] = (unit.unit_id, unit.raw_sha256) in exposed
             if field := exposed.get((unit.unit_id, unit.raw_sha256)):  # a prior reasoning carrier not plainly replayed
@@ -1062,7 +1067,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         "origin_totals": origin,
         "schema_names": [s["function"]["name"] for s in observed["tool_schemas"]],
         "rule": ("This revision names the observed messages; schemas are listed separately. Units are complete tool "
-                 "units, earlier records, your own completed replies (kind assistant) and completed prose rows (kind user; "
+                 "units, earlier records, your own completed replies (kind assistant), completed prose rows and pictures a "
+                 "tool attached, apart from its turn (both kind user; "
                  "eligibility distinguishes governing owner words); a unit with eligible=false carries protected dialogue "
                  "and stays whole, or stands (stands says why) until an explicit keep_unit_ids list omits it or its note is replaced. units is one page in transcript order (offset, total; next_offset while more remain: "
                  "call inspect again with that offset; a later page repeats only view_revision, restore_checkpoint and "

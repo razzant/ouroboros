@@ -122,8 +122,9 @@ def _append_or_merge_user_content(
     proves the tail absent; an unknown or sent tail stays intact. ``kind`` types
     the row at delivery (``context_budget.OWNER_WORDS_KIND``): a typed row is its
     own row, and nothing merges into a typed tail or into pictures a tool attached
-    (they leave with its turn), so provenance never has to be recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: that typed row is
-    also bound to its text (``bound_host_row``), so a reader can prove no words joined it.
+    (they leave with its turn), so provenance never has to be recovered from text.
+    ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: that typed
+    row is also bound to its text (``bound_host_row``), so a reader can prove no words joined it.
     """
     from ouroboros.context_compaction import _capsule_metadata
     from ouroboros.context_renewal import _image_attachment

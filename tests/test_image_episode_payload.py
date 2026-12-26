@@ -60,6 +60,7 @@ def test_a_turn_that_looked_at_a_picture_folds_with_it_and_the_source_names_the_
     from ouroboros.context_budget import OWNER_WORDS_KIND
     from ouroboros.context_compaction import context_units, unit_kind
     from ouroboros.loop_messages import _append_or_merge_user_content
+    from ouroboros.tools.compact_context import _body_source, _inspect
     from tests._context_view_fold import _calls, _fold
 
     messages, path = _looked(tmp_path, monkeypatch, producer)
@@ -70,11 +71,16 @@ def test_a_turn_that_looked_at_a_picture_folds_with_it_and_the_source_names_the_
     units = context_units(messages, scope="dialogue")
     assert [(unit_kind(messages, unit), unit.start, unit.end) for unit in units] == [("tool", 2, 4), ("user", 5, 5)]
     assert path in units[1].source_text and pixels not in units[1].source_text
+    caption = messages[5]["content"][0]["text"]
+    assert _body_source(messages, units[1]) == f"user {caption}"
+    view = {"messages": messages, "tool_schemas": [], "revision": "seen", "memory_facts": {}}
+    listed = json.loads(_inspect(SimpleNamespace(), view, offset=0))["units"]
+    assert [(row["kind"], row.get("pictures")) for row in listed if "unit_id" in row] == [("tool", None), ("user", [caption])]
     monkeypatch.setattr("ouroboros.transcript_prefix.unsent_in_previous_send", lambda *_a: True)
     joined = messages[:6]
     _append_or_merge_user_content(joined, "A letter that came with the answers.", slot=SimpleNamespace())
     assert joined[5] == messages[5] and len(joined) == 7  # later words never join the picture's row
-    messages[5]["cache_control"] = {"type": "ephemeral"}  # the newest row of a send carries its mark
+    messages[5]["cache_control"] = {"type": "ephemeral"}  # a send marks its newest row
     assert len(context_units(messages, scope="dialogue")) == 2
     folded = _fold(tmp_path, monkeypatch, SimpleNamespace(active_context_mode="low"), messages, "fold", keep_last_n=0)
     assert not {"c1", "c2"} & _calls(folded) and pixels not in json.dumps(folded)
@@ -113,6 +119,8 @@ def test_completed_episode_keeps_tool_before_image_after_real_eviction(tmp_path,
     original = copy.deepcopy(messages)
     before = _wire(messages, provider)
     assert messages == original  # serializers never repair canonical history
+    # An earlier history still holds the picture between the call and its answer; its send says the same.
+    assert _wire([*original[:2], original[3], original[2]], provider) == before
     from ouroboros import vision_routing as vision
     usage = {}
     monkeypatch.setattr(vision, "image_route_key", lambda *_a, **_k: "fixture-route")

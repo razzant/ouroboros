@@ -402,7 +402,7 @@ def _is_dialogue_prose_row(message: Any) -> bool:
     from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY as ECHO  # host-only, never shown; raw_sha keeps it
     if not isinstance(message, Mapping) or message.get(HOST_CONTEXT_KIND_KEY) == PROGRAM_HISTORY_KIND:
         return False
-    if _image_attachment({key: value for key, value in message.items() if key != "cache_control"}):
+    if _image_attachment(message):
         return True
     role = str(message.get("role") or "")
     allowed = {"assistant": _ASSISTANT_PROSE_KEYS | {DISPLAY_KEY, ECHO}, "user": _PLAIN_ROW_KEYS}.get(role, frozenset())
