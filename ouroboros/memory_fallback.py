@@ -472,6 +472,8 @@ class _Row:
 
 def _rows(root: pathlib.Path, read_rows: List[Tuple[Dict[str, Any], Dict[str, Any]]],
           positions: Dict[str, int]) -> List[_Row]:
+    from ouroboros.tools.plan_dialogue import late_act
+
     lineage = row_lineage(root)  # one lineage lookup for the pass
     items = []
     for address, row in read_rows:
@@ -486,7 +488,7 @@ def _rows(root: pathlib.Path, read_rows: List[Tuple[Dict[str, Any], Dict[str, An
             continue
         task = str(row.get("task_id") or "")
         spoken = cls["lane"] == 1
-        line = (render_memory_row(address, row, author=author, indent=INDENT, model_reply=True, root=root)
+        line = (render_memory_row(address, late_act(row), author=author, indent=INDENT, model_reply=True, root=root)
                 if spoken or not task else "")
         pointer = ""
         if spoken and cls["author"].get("kind") not in {"human", "agent"}:

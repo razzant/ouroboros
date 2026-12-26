@@ -181,7 +181,8 @@ def test_an_answers_letter_reaches_the_council_as_the_hosts_word_about_the_task_
     before = {key: value for key, value in kept.items() if key != "mailbox_deliveries"}
     assert _quiz_text(before, provenance=True) == (
         "[answer q1] chose (2) six (the choice is my human's; the option's words are the asking task's)")
-    assert _quiz_text(kept) == _quiz_text(before) == "[answer q1] chose (2) six"  # a room's own view adds nothing
+    # A room's own view adds the question it answered, and nothing of the letter.
+    assert _quiz_text(kept) == _quiz_text(before) == "[answer to my question «Five or six slides?»] chose (2) six"
 
 
 def test_every_view_names_files_sent_alone_and_the_council_who_wrote_a_question():

@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import pathlib
+import re
 import subprocess
 from bisect import bisect_right
 from functools import cached_property
@@ -305,22 +306,58 @@ def _addressed_choice(row: Mapping[str, Any]) -> str:
     if (index is None or quiz.get("state") != "answered" or quiz.get("secret_outcome")
             or not isinstance(options := quiz.get("options"), list) or not 0 <= index < len(options)):
         return ""
-    return f"[answer {str(quiz.get('quiz_id') or '')}] " + option_answer(
-        quiz, index, quiz.get("comment"), asker=asker, model_input=True)
+    said = f"[answer {str(quiz.get('quiz_id') or '')}] " + option_answer(quiz, index, quiz.get("comment"), asker=asker, model_input=True)
+    return "\n".join(filter(None, (said, _question(quiz, whole=True))))
+
+
+def _question(quiz: Mapping[str, Any], *, whole: bool = False) -> str:
+    """The question of a card beside its answer: the sentence that asks, or the opening of one that asks nothing, as it was
+    written, with "…" where more of it stands at the row's address; ``whole``: all of it, in a line of its own. "" where
+    none was kept."""
+    from ouroboros.answer_facts import host_written_card
+    from ouroboros.text_sentences import first_whole_sentence
+
+    text = str(quiz.get("question") or "").strip()
+    whose = "the host's question" if host_written_card(quiz) else "my question"
+    if whole or not text:
+        return text and f"[{whose}] {text}"
+    asks = re.search(r"[?？][^\w\s]*(?=\s|$)", text)  # with the bold or the quotes it closes; a link's mark is followed by a word
+    start, end = 0, asks.end() if asks else len(first_whole_sentence(text))
+    while after := text[start + len(first_whole_sentence(text[start:end])):end].lstrip():
+        start = end - len(after)
+    return f"{whose} «{'… ' if start else ''}{text[start:end]}{' …' if end < len(text) else ''}»"
+
+
+def late_act(row: Any, *, addressed: bool = False) -> Any:
+    """The message that carried a late answer to the work it woke, as my history reads it: the act and its question in the
+    place of the button's label, which stood there as if my human had typed it. Any other row as it came."""
+    from ouroboros.quiz_input_facts import bound_late_answer, is_late_answer_row
+
+    if not is_late_answer_row(row) or row.get("text_placeholder"):
+        return row
+    if (late := bound_late_answer(row)) is None:  # its text may be a label or an old host's frame
+        return {**row, "text": f"[an answer to a card; its question is not proved from this row] {row.get('text') or ''}"}
+    answer = {"type": "quiz_answer", "quiz": late["answer_snapshot"]["quiz"], "task_id": late["task_id"]}
+    return {**row, "text": addressed and _addressed_choice(row) or _quiz_text(answer, addressed=addressed)}
 
 
 def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: bool = False) -> str:
-    if addressed:
-        if choice := _addressed_choice(row):
-            return choice
-        if row.get("type") not in {"quiz", "quiz_answer", "quiz_closed"}:
-            return ""  # a late row without proved selected terms keeps its ordinary rendering
+    from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON, closing_words
+
+    if addressed and (choice := _addressed_choice(row)):
+        return choice
     quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
+    # The council's snapshot holds the question's own row; an addressed read names the card's id and gives the question whole.
+    asked, whole = "" if provenance or addressed else _question(quiz), _question(quiz, whole=True) if addressed else ""
     options = [str(o) for o in quiz.get("options") or []] if isinstance(quiz.get("options"), list) else []
     qid = str(quiz.get("quiz_id") or "")
     if row.get("type") == "quiz_closed":
         actor = "owner" if quiz.get("closed_actor") == "owner" else f"task {quiz.get('closed_by_task_id')}"
-        return f"[question closed without answer {qid}] by {actor}: {quiz.get('closed_reason') or ''}. No approval recorded."
+        what = f"{asked} closed without answer" if asked else f"question closed without answer {qid}"
+        reason = str(quiz.get("closed_reason") or "")
+        why = ("" if reason.strip() in ("", OWNER_CLOSE_REASON)  # the host's own sentence for a closing without words
+               else f': "{reason}"' if closing_words(row) else f": {reason}")
+        return "\n".join(filter(None, (f"[{what}] by {actor}{why}. No approval recorded.", whole)))
     if row.get("type") == "quiz_answer" and quiz.get("secret_request") and isinstance(quiz.get("secret_outcome"), dict):
         from ouroboros.owner_quiz import secret_outcome_summary
 
@@ -363,6 +400,7 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
                   if files_only and received
                   else "answered without words or a choice; attachments unavailable"
                   if files_only
+                  else f"chose option {index + 1}, whose label is not recorded" if type(index) is int and not quiz.get("comment")
                   else f'own answer: "{quiz.get("comment") or row.get("text") or ""}"')
         comment = str(quiz.get("comment") or "")
         # Beside a press or written words the answer's files are named by the host, never in owner words.
@@ -380,7 +418,8 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         to = f"task {asker}, which asked" if asker else "the task that asked"
         return "\n".join(part for part in (
             # Their words once: beside a press, or as the own answer itself.
-            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""), note, *missed, *about,
+            f"[answer {f'to {asked}' if asked else qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""), note,
+            *missed, *about, whole,
             f"[recorded by the host, to {to}] {row.get('text')}" if addressed and files_only else "") if part)
     from ouroboros.answer_facts import host_written_card, question_text
 
