@@ -397,8 +397,27 @@ def test_a_servers_line_names_its_card_with_a_sign_in_only_where_the_server_aske
     assert keyed.startswith("keyed_api: calls not answered since ") and keyed.endswith(
         "; signed out; its card: send_links place mcp-server/keyed_api (sign-in open there)")
     assert local == ("local_files: its listed tools could not be published (two tools share one name); "
-                     "its card: send_links place mcp-server/local_files (settings; no sign-in open); to ask it for its "
-                     "tools again: python -m ouroboros.cli mcp refresh --server-id local_files (run_command, cwd system_repo)")
+                     "its card: send_links place mcp-server/local_files (settings; no sign-in open)")  # asked again, the same
+
+
+def test_only_a_server_that_did_not_answer_is_said_with_the_command_that_asks_it_again(tmp_path):
+    manager, command = _manager(("demo", True), ("later", True)), "mcp refresh --server-id"
+    runtime = manager._servers["later"]
+    runtime.catalog = None  # its first listing has not come
+
+    def error(server):
+        note = [{"surface": "mcp", "reason": "catalog_provenance", "servers": [{"id": server}], "error": "noted"}]
+        return next(row["error"] for row in breakage.start_notice_rows(_work(tmp_path), note) if row["reason"] == "catalog_provenance")
+
+    # A list that came, with a note on it: asked again it would come the same.
+    assert error("demo") == "noted; its card: send_links place mcp-server/demo (settings; no sign-in open)"
+    assert command in error("later")
+    _call(manager, "demo", TimeoutError("slow"))
+    assert command in error("demo")
+    manager.refresh_server("demo")  # a whole list ends the unanswered call
+    assert command not in error("demo")
+    _relist(manager, "connection refused")
+    assert command in error("demo")
 
 
 def test_the_command_a_broken_servers_line_names_is_the_refresh_of_its_card(monkeypatch, tmp_path):

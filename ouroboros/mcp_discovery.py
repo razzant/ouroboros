@@ -220,7 +220,7 @@ class Discovery:
     def _run(self):
         while True:
             with self._lock:
-                settle, refresh, reason, servers = self._settle, self._refresh, self._reason, dict(self._servers)
+                settle, refresh, reason, servers = self._settle, self._refresh, self._reason, self._servers
                 self._settle, self._refresh, self._servers = "", 0, {}
                 if not settle and not refresh and not servers:
                     self._running = False
