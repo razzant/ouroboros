@@ -211,7 +211,7 @@ then sequence order for the same money reduction. The open-set indexes
 (`_usage_open_sets.py`) distinguish:
 
 - Recovery's working index excludes non-attempts, review custody, `system:*`
-  scopes without task results, and abandoned engine rows with current terminal/gone
+  and empty `task_id` scopes without task results, and abandoned engine rows with current terminal/gone
   evidence. Import and writes stamp the revision hint; boot refreshes it from open
   engine rows. Older writes invalidate it by advancing revision. Without it or the
   index, use the recovery record. The hint stays local and changes no amount,

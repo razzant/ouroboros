@@ -12,8 +12,8 @@ ACTIVE = "state IN ('reserved','dispatched','unresolved')"
 AWAITING_ANSWER = "state IN ('dispatched','unresolved')"
 OPEN = f"({ACTIVE} OR (state='settled' AND settle_reason='abandoned'))"
 BOUND_RECEIVER = "COALESCE(local_answer_consumer_id, '') <> '' AND task_attempt IS NOT NULL"
-# `validate_task_id` rejects the `:` in system scopes. A NULL typed ID can still name a legacy task in extra.
-_TASK_RESULT_SCOPE = "COALESCE(task_id, '') NOT GLOB 'system:*'"
+# `validate_task_id` rejects the `:` in system scopes and empty IDs. A NULL typed ID can still name a legacy task in extra.
+_TASK_RESULT_SCOPE = "(task_id IS NULL OR (task_id <> '' AND task_id NOT GLOB 'system:*'))"
 # Zero is only the lookup bucket for an untyped PID; the full row still supplies the witness.
 RECEIVER_PID_KEY = "COALESCE(local_answer_owner_pid, 0)"
 # An abandoned row can still name a bound receiver, with a legacy PID in extra.
@@ -40,9 +40,9 @@ _COST_CLOSED = (f"CASE WHEN NOT ({_DUTY_ROWS}) OR ({ABANDONED_ENGINE} AND {CLOSE
 
 ROOT_INDEX = "attempts_open_root"
 HANDOFF_ROOT_INDEX = "attempts_open_handoff_root"
-RECEIVER_PID_INDEX = "attempts_open_receiver"
-RECEIVER_ROOT_INDEX = "attempts_open_receiver_root"
-WORKING_INDEX = "attempts_open_working_v2"
+RECEIVER_PID_INDEX = "attempts_open_receiver_v2"
+RECEIVER_ROOT_INDEX = "attempts_open_receiver_root_v2"
+WORKING_INDEX = "attempts_open_working_v3"
 WORKING_DDL = (f"CREATE INDEX {WORKING_INDEX} ON attempts({_COST_CLOSED}, provider, seq, task_id, attempt_id)"
                f" WHERE {WORKING}")
 PROJECTION_TASK_INDEX = "attempts_projection_task"
