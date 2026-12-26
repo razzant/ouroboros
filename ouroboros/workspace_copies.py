@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from ouroboros.launch_roots import packaged_body
 from ouroboros.platform_layer import IS_WINDOWS
 
 
@@ -46,6 +47,8 @@ def source_is_system_repo(source: Any, system_repo: Any, *, require_known: bool 
     source, system = Path(source).resolve(), Path(system_repo).resolve()
     if same_directory(source, system):
         return True
+    if packaged_body(system):  # it has no repository, so no copies: the one its library lies in is its owner's project
+        return source.is_relative_to(system)
 
     def common(root, *, plain_install_ok=False):
         try:

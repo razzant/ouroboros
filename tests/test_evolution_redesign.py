@@ -1145,6 +1145,33 @@ def test_cli_evolve_start_refused_in_light_mode(monkeypatch):
     assert fake.posts == []
 
 
+@pytest.mark.parametrize("target_packaged", [True, False])
+def test_cli_evolve_start_reads_the_target_servers_installation(monkeypatch, target_packaged):
+    """#6067: `/evolve on` answers "ok" before the server refuses it, so the CLI says the target's own cause and sends
+    nothing. The target decides, never the installation this command runs from."""
+    from ouroboros import cli, launch_roots
+
+    monkeypatch.setattr(launch_roots, "packaged_body", lambda *_a: not target_packaged)
+    evolution = ({"enabled": False, "status": "packaged_installation", "detail": lifecycle.PACKAGED_BLOCK}
+                 if target_packaged else {"enabled": False, "status": "disabled", "detail": "Evolution mode is off."})
+    said, posts = [], []
+
+    def request(method, path, body=None):
+        if method == "GET":
+            assert path == "/api/state"
+            return {"runtime_mode": "pro", "evolution_state": evolution}
+        posts.append((path, body))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(cli, "_client", lambda _args: SimpleNamespace(request=request))
+    monkeypatch.setattr(cli, "_print_json", said.append)
+    code = cli._evolve_command(SimpleNamespace(evolve_command="start", objective=["tidy", "up"]))
+    if target_packaged:
+        assert (code, posts, said) == (1, [], [{"error": lifecycle.PACKAGED_BLOCK, "runtime_mode": "pro"}])
+    else:
+        assert (code, posts, said) == (0, [("/api/command", {"cmd": "/evolve on tidy up"})], [{"status": "ok"}])
+
+
 def test_assign_tasks_cancels_pending_evolution_in_light_mode(tmp_path, monkeypatch):
     import supervisor.workers as workers
     import supervisor.queue as queue
@@ -1238,6 +1265,90 @@ def test_light_mode_cancel_states_its_own_cause_over_the_pause_a_row_still_carri
     assert execution["cancel_policy_reason"] == "evolution_disabled_in_light_mode" and "earlier_stop" not in execution
     assert _completion_verdict(stored, {}) == "Evolution is off while Access is Light."
     assert continuation_eligibility(stored, "evo1")["refusal"] == "interruption_cause_unrecorded"
+
+
+@pytest.fixture
+def queued_cycle(tmp_path, monkeypatch):
+    """An admitted Evolution task on a real queue and store beside one free worker: what the worker is given, what the
+    owner is told and why the queue is saved."""
+    from supervisor import queue, state, workers
+    from ouroboros.task_results import write_task_result
+    from tests.worker_pool_support import affirm_ready, fixed_pool
+
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
+    state.init(tmp_path)
+    state.save_state({**state.load_state(), "spent_usd": 0.0, "owner_chat_id": 1})
+    write_task_result(tmp_path, "evo1", "scheduled")
+    pending, given, said, saved = [{"id": "evo1", "type": "evolution", "text": "x", "admitted_dispatch": "none"}], [], [], []
+    free = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, in_q=SimpleNamespace(put=given.append)))
+    for module in (workers, queue):
+        monkeypatch.setattr(module, "DRIVE_ROOT", tmp_path)
+        monkeypatch.setattr(module, "PENDING", pending)
+        monkeypatch.setattr(module, "RUNNING", {})
+    monkeypatch.setattr(workers, "WORKERS", {0: free})
+    fixed_pool(monkeypatch)
+    monkeypatch.setattr(queue, "QUEUE_SNAPSHOT_PATH", tmp_path / "state" / "queue_snapshot.json")
+    monkeypatch.setattr(workers, "send_with_budget", lambda _chat, text, **_fields: said.append(text))
+    persist = queue.persist_queue_snapshot
+    monkeypatch.setattr(queue, "persist_queue_snapshot",
+                        lambda reason="", **fields: (saved.append(reason), persist(reason=reason, **fields))[1])
+    return SimpleNamespace(queue=queue, workers=workers, pending=pending, given=given, said=said, saved=saved)
+
+
+@pytest.mark.parametrize("packaged, cause", [(False, "Access is Light"), (True, "separate source checkout")])
+def test_a_refused_cycle_leaves_the_queue_only_with_its_saved_cancel(tmp_path, monkeypatch, queued_cycle, packaged, cause):
+    """#6067: a cancel the store refuses to save was lost with its row, and the task stayed `scheduled` for good. The row
+    now waits, no worker gets it and nobody is told it ended; the next pass that can save the cancel ends it once."""
+    from ouroboros import task_results
+    from supervisor import dispatch_choice
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro" if packaged else "light")
+    monkeypatch.setattr(lifecycle, "packaged_body", lambda *_a: packaged)
+    failing, patch_document = [True], task_results.patch_document
+
+    def store(*args, **kwargs):
+        if failing[0]:
+            raise OSError("disk I/O error")
+        return patch_document(*args, **kwargs)
+
+    monkeypatch.setattr(task_results, "patch_document", store)
+    cycle = queued_cycle
+    for _pass in range(2):
+        cycle.workers.assign_tasks()
+        assert [row["id"] for row in cycle.pending] == ["evo1"] and not (cycle.given or cycle.said or cycle.saved)
+        assert task_results.load_task_result(tmp_path, "evo1")["status"] == "scheduled"
+        assert dispatch_choice.choose(cycle.queue, 100.0) == []
+    with monkeypatch.context() as allowed:  # the refusal alone holds it back
+        allowed.setattr(lifecycle, "evolution_block_reason", lambda: "")
+        allowed.setattr(cycle.workers, "_evolution_assignment_error", lambda _row: "")
+        assert [row["id"] for row in dispatch_choice.choose(cycle.queue, 100.0)] == ["evo1"]
+
+    failing[0] = False
+    for _pass in range(2):
+        cycle.workers.assign_tasks()
+    ended = task_results.load_task_result(tmp_path, "evo1")
+    assert ended["status"] == "cancelled" and cause in ended["result"], ended
+    assert not cycle.pending and not cycle.given
+    assert len(cycle.said) == 1 and cycle.saved.count("evolution_blocked_light") == 1
+
+
+def test_a_stop_on_a_refused_cycle_ends_it_itself(tmp_path, monkeypatch, queued_cycle):
+    """Its Stop's custody saves what the task left and says who stopped it: the refusal writes nothing over it."""
+    from ouroboros import cancel_intents
+    from ouroboros.task_results import load_task_result
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
+    done = []
+    monkeypatch.setattr(queued_cycle.workers, "get_event_q", lambda **_kw: SimpleNamespace(put=done.append))
+    cancel_intents.request_cancel(tmp_path, "evo1", source="http_single", requested_by="owner")
+    queued_cycle.workers.assign_tasks()
+    assert [row["id"] for row in queued_cycle.pending] == ["evo1"] and not (queued_cycle.given or queued_cycle.said)
+    assert load_task_result(tmp_path, "evo1")["status"] == "scheduled"
+    queued_cycle.queue.drive_cancel_intent_scope("evo1")
+    ended = load_task_result(tmp_path, "evo1")
+    assert ended["status"] == "cancelled" and not queued_cycle.pending and [event["task_id"] for event in done] == ["evo1"]
+    assert ended["cancel_origin"]["source"] == "http_single" and "light" not in ended["result"].lower(), ended
+    assert "evolution_disabled_in_light_mode" not in str(ended)
 
 
 def test_toggle_evolution_tool_blocked_in_light_mode(monkeypatch):

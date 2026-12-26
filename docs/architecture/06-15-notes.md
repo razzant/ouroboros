@@ -14,7 +14,7 @@ A Project is one room with its own chat, journal, workpad and knowledge, and usu
 
 **Background trees take turns in a folder.** `ouroboros/project_lease.py` makes trees in the background take turns only where they would write in the same real folder, whichever rooms they belong to. A root with its helpers holds its folder, and the next root that needs it waits in the queue, where `lane_wait` names what it waits for. Everything else runs side by side, because the host does not guess that one tree depends on another. This orders the start of background work and does not lock files.
 
-**Which folder counts.** The folder of a tree is the one that the root's record names as its workspace, whatever its `workspace_mode` says. Where my body is not a Git repository, a root whose record names no workspace but says `system_repo` has the checkout I run from as its folder. `start_task`, `/api/tasks` and a schedule write `system_repo` for a root that belongs to no Project and is given no folder. Whether the checkout is such a body is read once in each process.
+**Which folder counts.** The folder of a tree is the one that the root's record names as its workspace, whatever its `workspace_mode` says. Where my body is edited in place without Git, a root whose record names no workspace but says `system_repo` has the checkout I run from as its folder. `start_task`, `/api/tasks` and a schedule write `system_repo` for a root that belongs to no Project and is given no folder. Whether the checkout is such a body is read once in each process.
 
 A folder inside another one is a different folder here, so trees in the two run side by side. Two spellings of one folder count as one folder. Whenever some background work could start, the dispatcher first rereads the spellings and ids under which the volume knows the folders of the tasks that run, sleep or wait; it does so outside the queue lock. This rereading, like the one before a sleep (below), serves only to compare: the path in a task's record stays as it was written, its tools use it and `lane_wait` names it.
 
@@ -28,9 +28,9 @@ A folder inside another one is a different folder here, so trees in the two run 
 | A turn of a conversation | It is not counted: it neither waits for the folder of its Project nor holds it, so it can write there beside a background root. |
 | A turn that I took to the background (`continue_in_background`) | While it works in the folder of its room, trees that start later wait for that folder, and those that already held it go on. When it starts, or returns from a cold sleep or a Pause, it waits for one thing only: that no other turn I took to the background, and no helper of such a turn, is at work in that folder. Asleep, paused, or while it waits for my human, it holds nothing, so two of them never wait for each other; if its process stayed, it goes on at once when the wait ends, even beside another one. |
 
-**What the lease does not see.** A root that turns to the checkout I run from only after it has started is not counted, and two such roots can meet there. These are:
+**What the lease does not see.** A root that turns to the checkout I run from only after it has started is not counted, so two such roots can meet there:
 
-- on a body that is not a Git repository, a root outside every Project whose record names neither a folder nor `system_repo`, and a root of a Project without a folder whose tools name `system_repo` as the `root` they write in;
+- on a body edited in place without Git, a root outside every Project whose record names neither a folder nor `system_repo`, and a root of a Project without a folder whose tools name `system_repo` as the `root` they write in;
 - on a Git body, a root in Cyber Pro that chose `in_place`. Every other work on such a body has a body candidate of its own.
 
 **Sleep, Pause and the folder.**

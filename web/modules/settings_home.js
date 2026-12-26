@@ -41,7 +41,7 @@ import { onAutostartRead, readAutostart } from './settings_autostart.js';
 import { modelNeedsRead, onSettingsRead, settingsReadMessage, settingsReadSnapshot, settingsSnapshot } from './settings_controls.js';
 import { readSkills, skillForms } from './settings_extension_forms.js';
 import { extensionsPageOf, isDoorId, settingsDoorName, settingsPageFor } from './settings_pages.js';
-import { policyValueLabel } from './settings_policy.js';
+import { installedPackage, policyValueLabel } from './settings_policy.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from './settings_rows.js';
 import { getSpeech } from './speech_providers.js';
 import { routeKeyProblem } from './route_editor_primitives.js';
@@ -278,8 +278,9 @@ const fold = (text) => String(text ?? '').normalize('NFKC').toLocaleLowerCase().
 
 /** Everything search can find, each with the words it answers to: the home's rows and the doors to pages no home row
  *  opens, every settings row (its name, meta, aliases, keys and its page's title, a title the page had included) and
- *  the forms skills registered. */
-export function searchEntries({ rows = ROWS, handWritten = HAND_WRITTEN, home = HOME_ROWS, doors = SEARCH_DOORS, forms = skillForms(), title = settingsTitle } = {}) {
+ *  the forms skills registered. What an installed package's pages leave out is not found there either. */
+export function searchEntries({ rows = installedPackage(settingsSnapshot()) ? ROWS.filter((row) => !['managedDeployment', 'installedPackage'].includes(row.hiddenWhen)) : ROWS,
+    handWritten = HAND_WRITTEN, home = HOME_ROWS, doors = SEARCH_DOORS, forms = skillForms(), title = settingsTitle } = {}) {
     const entries = [...home, ...doors].map((row) => ({ id: row.id, name: row.name, where: row.where || '', to: row.to, row: '', glyph: row.glyph,
         words: [row.name, ...(row.was || []), ...(row.aliases || [])] }));
     // A row of a page of Extensions (MCP servers, Skill sources) says where it lives now and is a door there.
@@ -469,6 +470,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     let current = '';
     let needs = [];
     let shownQuery = '';
+    let shownPackage = false;  // the same query can lead to different rows after a read or a restart
     let handed = '';  // the words `search` put into the field, until the owner types there
     let busy = '';
     let needsHtml = '';
@@ -561,10 +563,19 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
 
     function paintList() {
         const query = String(searchEl.value || '').trim();
-        if (query !== shownQuery) {
+        const packaged = installedPackage(settingsSnapshot());
+        if (query !== shownQuery || (query && packaged !== shownPackage)) {
             shownQuery = query;
+            shownPackage = packaged;
+            const active = root.ownerDocument?.activeElement;
+            const held = listEl.contains?.(active) ? active : null;
             listEl.innerHTML = query ? resultsHtml(query, searchSettings(query)) : homeGroupsHtml();
             if (query) listEl.dataset.searching = '1'; else delete listEl.dataset.searching;
+            // The same result, or the line that asks, keeps the focus the redraw took from it.
+            const result = held?.dataset.settingsResult;
+            const again = result ? [...listEl.querySelectorAll('[data-settings-result]')].find((row) => row.dataset.settingsResult === result)
+                : held?.hasAttribute('data-settings-ask') && listEl.querySelector('[data-settings-ask]');
+            again?.focus?.({ preventScroll: true });
         }
         paintRows();
     }

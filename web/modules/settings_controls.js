@@ -6,6 +6,7 @@ import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { doorSignHtml } from './page_icons.js';
 import { CLAUDE_USAGE_NOTICE, rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
+import { installedPackage, removalWords } from './settings_policy.js';
 import { fmt, tx } from './i18n.js';
 import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
 import { apiRouteParts, failureSentence } from './harness_presentation.js';
@@ -253,10 +254,12 @@ async function readSettingsDocument(epoch, order, signal) {
             if (!state.busy) confirmModelWrite(state.row.id, data);
             return;
         }
+        if (!state.busy && state.outcome?.removed && currentValue(state.row, data)) state.outcome = null;
         if (state.busy || state.outcome?.state !== 'unknown' || !showsWrite(data, state.sent)) return;
         settlePair(state, state.sent.pair);
         settleTyped(state, state.sent.value);
-        Object.assign(state, { outcome: { ...state.outcome, state: 'saved', message: '', details: '' }, reread: false, seen: false });
+        const outcome = isSecret(state.row) ? seenAlready(state.row, true) : { ...state.outcome, state: 'saved', message: '', details: '' };
+        Object.assign(state, { outcome, reread: false, sent: null, seen: false });
     });
     repaintAll();
     SETTINGS_READS.forEach(({ listener }) => listener(data));
@@ -528,7 +531,8 @@ export const GUARDED_WRITERS = new Set(['generic', 'checker']);
 
 /** Rows a page leaves out: each reads the last settings document. */
 export const HIDDEN_WHEN = {
-    managedDeployment: (settings) => Boolean(settings?._meta?.policy_state?.deployment),
+    managedDeployment: (settings) => Boolean(settings?._meta?.policy_state?.deployment || installedPackage(settings)),
+    installedPackage,
 };
 
 const optionRank = (row, value) => (controlOf(row).options || []).findIndex((option) => String(option.value) === String(value));
@@ -611,7 +615,9 @@ export const CONFIRMS = {
         ].join('\n\n'), confirmLabel: 'Turn on' });
     },
     removeEntry(row, next, current, ask = openConfirmDialog) {
-        return ask({ title: fmt('Remove {name}?', { name: row?.name || { own: 'this entry' } }), body: 'It is removed at once. There is no Undo.', confirmLabel: 'Remove', danger: true });
+        const left = settingsSnapshot()?._meta?.removal_warnings?.[row?.id];
+        return ask({ title: fmt('Remove {name}?', { name: row?.name || { own: 'this entry' } }), confirmLabel: 'Remove', danger: true,
+            ...removalWords('It is removed at once. There is no Undo.', left) });
     },
     // `refused` is the server's empty_review_pool refusal; its sentence says what would be left.
     emptyReviewPool(row, refused, current, ask = openConfirmDialog) {
@@ -758,7 +764,9 @@ async function settleKey(id) {
 }
 
 // What was to be written stands already: nothing is sent for it.
-const seenAlready = (row) => ({ state: 'saved', observed: true, effect: effectOf(row), withheld: '', message: '', code: '' });
+// For a secret only absence can be confirmed by reading (showsWrite). A lost reply may have held a warning.
+const seenAlready = (row, lost = false, message = isSecret(row) && lastSettingsRead?._meta?.removal_warnings?.[row.id] || '') =>
+    ({ state: 'saved', observed: true, effect: effectOf(row), withheld: '', code: '', message, removed: Boolean(message), lost });
 
 async function writeOnce(state, job) {
     const { row, options, pair } = job;
@@ -773,8 +781,8 @@ async function writeOnce(state, job) {
             return { state: 'unknown', effect: effectOf(row), withheld: '', message: failureSentence(error), code: '' };
         }
         state.reread = false;
-        if (showsWrite(lastSettingsRead, state.sent)) settlePair(state, state.sent.pair);
-        if (!pair && showsWrite(lastSettingsRead, job)) return seenAlready(row);
+        if (showsWrite(lastSettingsRead, state.sent)) { settlePair(state, state.sent.pair); state.sent = null; }
+        if (!pair && showsWrite(lastSettingsRead, job)) return seenAlready(row, true);
     }
     if (agreed) {
         try { await settleKey(row.id); } catch (error) {
@@ -817,7 +825,7 @@ async function writeOnce(state, job) {
         if (state.reread && fresh && showsWrite(fresh, state.sent)) {
             Object.assign(state, { reread: false, sent: null });
             outcome = row.codec === 'modelKeys' ? { ...seenWrite(job, fresh), observedRead: fresh }
-                : { ...outcome, state: 'saved', observed: true, message: '', details: '' };
+                : isSecret(row) ? seenAlready(row, true) : { ...outcome, state: 'saved', observed: true, message: '', details: '' };
         }
         if (pair && outcome.state === 'changed_elsewhere') outcome = refusal(row, outcome.message, outcome.code);
     }
@@ -849,6 +857,7 @@ async function drain(state, first) {
                 outcome = { ...outcome, message: outcome.message || 'The current value could not be read again.' };
             }
         }
+        if (outcome.state === 'saved' && isSecret(row) && job.value === '' && outcome.message) outcome.removed = true;
         if (saved || outcome.state === 'unchanged') settlePair(state, job.pair);
         if (saved && state.typed === job.value) state.typed = null;  // a saved text is no draft, whatever waits behind it
         // The answer stands as the row's result unless a newer value is already on its way.
@@ -1062,6 +1071,7 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
 export function outcomeLine(row, outcome) {
     if (!outcome || outcome.state === 'unchanged') return null;
     const say = (text, tone, more = {}) => ({ text, tone, undo: false, note: '', details: '', ...more });
+    if (outcome.removed) return say(outcome.lost ? 'No value is saved · the reply was lost' : 'No value is saved', 'warn', { note: outcome.message });
     if (outcome.state === 'refused') return say(fmt('Not saved. {message}', { message: outcome.message }), 'danger', { details: outcome.details || '' });
     if (outcome.state === 'unknown') return say('Not confirmed yet', 'warn');
     if (outcome.state === 'observed') return say('Current choice confirmed. The Save reply was lost.', 'neutral');
@@ -1231,11 +1241,17 @@ export function settingsRow(row, ctx = {}) {
 }
 
 // The row's result line: the sentence, then Undo as a link inside it, then a warning the server sent. No timer ends it.
-function paintResult(result, line) {
+function paintResult(result, line, row) {
     const signature = line ? `${line.tone}|${line.undo}|${line.text}|${line.note}|${line.details}` : '';
     if (!result || (result.dataset.settingLine || '') === signature) return;
     result.dataset.settingLine = signature;
-    setResult(result, line ? { ...line, text: line.undo ? `${line.text} · ` : line.note ? fmt('{line}. {message}', { line: { own: line.text }, message: line.note }) : line.text } : {});
+    let text = line?.undo ? `${line.text} · ` : line?.text;
+    if (line?.note && !line.undo) {
+        const { body, bodyParams } = isSecret(row) ? removalWords(line.text, line.note, ' ')
+            : { body: '{line}. {message}', bodyParams: { line: { own: line.text }, message: line.note } };
+        text = fmt(body, bodyParams);
+    }
+    setResult(result, line ? { ...line, text } : {});
     if (!line?.undo) return;
     const doc = result.ownerDocument;
     const undo = doc.createElement('button');
@@ -1348,7 +1364,7 @@ function paintRow(node, row, ctx) {
     const note = showsUnlimitedBudget(control, stored) ? 'No limit set' : noted || row.meta || '';
     const meta = unread || (waits ? `Running: ${valueWords(row, running)} · after restart: ${valueWords(row, stored)}` : note);
     setRowMeta(node.querySelector('[data-setting-meta]'), meta);
-    paintResult(node.querySelector('[data-setting-result]'), state.readbackUnknown ? null : outcomeLine(row, state.outcome));
+    paintResult(node.querySelector('[data-setting-result]'), state.readbackUnknown ? null : outcomeLine(row, state.outcome), row);
     if (state.outcome) state.seen = true;
     const settled = !state.outcome || ['saved', 'saved_then_failed', 'unchanged', 'changed_elsewhere'].includes(state.outcome.state);
     if (control.kind !== 'custom' || (!state.busy && state.typed === null && settled)) ctx.onPaint?.(lastSettings, row, node);

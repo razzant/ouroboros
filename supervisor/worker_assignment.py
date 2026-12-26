@@ -964,6 +964,7 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     from ouroboros.project_placement import placement_blocked, refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
     from supervisor.conversation_lane import resumes_on_lane
+    from supervisor.evolution_lifecycle import evolution_block_reason
     from supervisor.pool_admission import acting_children
     from supervisor.task_lifecycle import root_cancellation_fenced
     from supervisor.consciousness_carriers import autonomous_work_enabled
@@ -980,6 +981,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
         return True
     if _pool()._invalid_depth_deferred(candidate, unresolved_invalid_id_set):
         return True
+    if str(candidate.get("type") or "") == "evolution" and evolution_block_reason():
+        return True  # it cannot run here: queued until its cancel is saved, or kept for its checkout
     from ouroboros.deployment_extensions import queue_held
 
     if queue_held():  # a deployment's hold: queued work waits for its required extensions; the carrier rechecks
@@ -1107,12 +1110,13 @@ def _a_stop_ends_it(task: Dict[str, Any]) -> bool:
         return True
 
 
-def _end_unless_stopped(task: Dict[str, Any], result_root: pathlib.Path, **fields: Any) -> bool:
-    """Write the end of a queued row that ran, and nothing where a Stop owns it. The look and the write hold the Stops'
-    own lock, so none is accepted between them; a lock or a store that is busy leaves the row to the next pass."""
+def _end_unless_stopped(task: Dict[str, Any], result_root: pathlib.Path, status: str, *,
+                        _field_projector: Callable = lambda _current, end: end, **fields: Any) -> bool:
+    """Write a queued row's end, and nothing where a Stop owns it. The look and the write hold the Stops' own lock, so
+    none is accepted between them; a lock or a store that is busy raises and leaves the row to the next pass."""
     from ouroboros.cancel_intents import cancellation_projection_lock
     from ouroboros.store import acquisition_budget
-    from ouroboros.task_results import STATUS_FAILED, write_task_result
+    from ouroboros.task_results import write_task_result
 
     stopped = [True]
 
@@ -1121,15 +1125,16 @@ def _end_unless_stopped(task: Dict[str, Any], result_root: pathlib.Path, **field
             stopped[0] = _a_stop_ends_it(task)
             return write(*args, **kwargs)
 
-    write_task_result(result_root, str(task.get("id") or ""), STATUS_FAILED, _publication=publish,
-                      _field_projector=lambda _current, end: None if stopped[0] else end, **fields)
+    write_task_result(result_root, str(task.get("id") or ""), status, _publication=publish,
+                      _field_projector=lambda current, end: None if stopped[0] else _field_projector(current, end),
+                      **fields)
     return not stopped[0]
 
 
 def _assign_before_capacity():
     """Return None to stop the tick, _CONVERSATION_ONLY for the project fence, else the project pass."""
     from ouroboros.store_hot_facts import statuses_ahead
-    from ouroboros.task_results import (STATUS_CANCELLED, STATUS_SCHEDULED,
+    from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
                                         observed_cancel_axes, write_task_result)
     from supervisor import queue
     from supervisor.conversation_lane import note_returns_waiting, resumes_on_lane
@@ -1251,7 +1256,7 @@ def _assign_before_capacity():
                             **cost_fields,
                         )
                     elif _end_unless_stopped(
-                            task, result_root, reason_code="budget_exhausted", resource_limit=pause,
+                            task, result_root, STATUS_FAILED, reason_code="budget_exhausted", resource_limit=pause,
                             result="Budget exhausted after prior dispatch; cancel or start a new run.", **cost_fields):
                         _pool()._emit_task_done_terminal(
                             task, task_id, "failed", reason_code="budget_exhausted",
@@ -1288,25 +1293,42 @@ def _assign_before_capacity():
                 queue.persist_queue_snapshot(reason="budget_paused_before_dispatch")
             # Selection still runs (and repairs stale grants); capacity upkeep stays possible at zero money.
 
-        # Evolution is hard-blocked in light runtime mode here too: a restored or pre-switch row never runs.
-        from supervisor.evolution_lifecycle import evolution_block_reason, evolution_light_notice
+        # Evolution is hard-blocked in light runtime mode and in an installed package here too: a restored or
+        # pre-switch row never runs. It leaves the queue once its cancel is saved: until then no launch takes it
+        # (``_candidate_ineligible``) and the next pass writes it again; a Stop on it ends it itself.
+        # In a package that end is for a cycle that never started. One that ran or saved work is its checkout's: it
+        # stays queued under its own id and that same gate until the checkout returns or a Stop ends it.
+        from supervisor.evolution_lifecycle import evolution_block_reason, evolution_block_notice
+        from supervisor.restart_retention import never_started
+        evo_block = "" if fenced else evolution_block_reason()
+        # An installed package's cause is its own sentence: no light-mode policy refused it.
+        light = bool(evo_block) and evolution_block_notice()["notice"]["code"] == "evolution_light_mode"
         # Its own cause, never a budget pause the row still carries; its other axes stay.
         def light_mode_cancel(row, fields):
             return {**fields, "outcome_axes": observed_cancel_axes(
                 row.get("outcome_axes"), status=STATUS_CANCELLED, reason_code=STATUS_CANCELLED,
-                cancel_policy_reason="evolution_disabled_in_light_mode")}
-        evo_block = "" if fenced else evolution_block_reason()
-        blocked_ids = _pool()._drop_assignable_evolution_tasks(unresolved_invalid_id_set) if evo_block else []
-        if blocked_ids:
-            for tid in blocked_ids:
-                try:
-                    write_task_result(_pool().DRIVE_ROOT, tid, STATUS_CANCELLED, _cancel_observed=True,
-                                      reason_code=STATUS_CANCELLED, _field_projector=light_mode_cancel,
-                                      result="Evolution is off while Access is Light.")
-                except Exception:
-                    log.debug("Failed to cancel light-mode evolution task %s", tid, exc_info=True)
+                **({"cancel_policy_reason": "evolution_disabled_in_light_mode"} if light else {}))}
+        kept_ids = set(unresolved_invalid_id_set)
+        for task in list(_pool().PENDING) if evo_block else ():
+            if str(task.get("type") or "") != "evolution" or _pool()._invalid_depth_deferred(task, kept_ids):
+                continue
+            task_id = str(task.get("id") or "").strip() or "<missing-task-id>"
+            if not light and (int(task.get("_attempt") or 1) > 1 or not never_started(task)):
+                kept_ids.add(task_id)  # a later attempt ran before, even if its launch came back
+                continue
+            try:
+                if not _end_unless_stopped(task, _pool().DRIVE_ROOT, STATUS_CANCELLED, _cancel_observed=True,
+                                           reason_code=STATUS_CANCELLED, _field_projector=light_mode_cancel,
+                                           result="Evolution is off while Access is Light." if light
+                                           else evo_block.removeprefix("🧬 ")):
+                    kept_ids.add(task_id)
+            except Exception:
+                kept_ids.add(task_id)
+                log.warning("Evolution task %s stays queued and unstarted: its cancel is not saved yet", task_id,
+                            exc_info=True)
+        if evo_block and _pool()._drop_assignable_evolution_tasks(kept_ids):
             if st.get("owner_chat_id"):
-                _pool().send_with_budget(int(st["owner_chat_id"]), evo_block, progress_meta=evolution_light_notice(),
+                _pool().send_with_budget(int(st["owner_chat_id"]), evo_block, progress_meta=evolution_block_notice(),
                                          role="system", system_type="evolution_notice")
             queue.persist_queue_snapshot(reason="evolution_blocked_light")
 

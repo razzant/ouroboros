@@ -197,7 +197,7 @@ def engine_floor_notice(record: dict, *, wanted: bool = True):
             from ouroboros.claudexor_served_runtime import read_served
             from ouroboros.claudexor_startup_failure import start_failure_detail
             from ouroboros.config import DATA_DIR
-            from ouroboros.deployment_policy import body_replacement_refusal
+            from ouroboros.deployment_policy import newer_version_step
             from ouroboros.host_notice import phrase
             from supervisor import worker_chat_lane
             from supervisor.schedule_notes import owner_chat_id
@@ -206,7 +206,7 @@ def engine_floor_notice(record: dict, *, wanted: bool = True):
             served = read_served()
             text, said = phrase("engine_floor_notice", "Main cannot answer: Claudexor {version}, the engine this version "
                                 "of Ouroboros starts, cannot open data a newer Claudexor already used.",
-                                step="deploy_newer_ouroboros" if body_replacement_refusal() else "update_ouroboros",
+                                step=newer_version_step(),
                                 details=start_failure_detail(record), version=record["pin_version"])
             delivery_id = (f"engine_floor:{record['pin_version']}:{str(record['pin_build'])[:12]}:"
                            f"{served['version'] if served else 'none'}")

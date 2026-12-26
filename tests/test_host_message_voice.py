@@ -63,7 +63,7 @@ EXCEPTIONS = {
 
 # --- #5639: a host row the reader can see in its language ---------------------------------------
 # Recognize the existing carrier shapes rather than require one spelling of a send.
-META_CALLS = {"fields", "notice_meta", "evolution_light_notice", "owner_evolution_start", "lines_fields"}
+META_CALLS = {"fields", "notice_meta", "evolution_block_notice", "owner_evolution_start", "lines_fields"}
 KWARG_CALLS = {"with_notice", "boot_outcome_notice"}
 NOTICE_PAIRS = {"phrase", "composed", "owed_notice_parts", "_hold_notice", "settings_change_notice", "lifecycle_progress_notice",
                 "routing_refusal_notice", "_restart_intake_refusal", "environment_review_notice", "boot_notice",

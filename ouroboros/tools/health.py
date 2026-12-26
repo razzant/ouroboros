@@ -5,6 +5,7 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 import logging
 import pathlib
 
+from ouroboros.launch_roots import packaged_body
 from ouroboros.tools.registry import ToolContext, ToolEntry
 
 log = logging.getLogger(__name__)
@@ -48,7 +49,8 @@ def _codebase_health(ctx: ToolContext) -> str:
         lines.extend(size_headroom_lines(inventory))
         from ouroboros.reference_books import SIZE_RULE, book_balances, render_book_balance
 
-        books = book_balances(repo_dir)
+        no_history = packaged_body(repo_dir)  # growth and the ratchet compare with commits an installed package lacks
+        books = [] if no_history else book_balances(repo_dir)
         if books:
             lines.append("\n### Text growth (information; contribution-base measurement)")
             lines.extend(f"  {render_book_balance(balance)}" for balance in books)
@@ -137,6 +139,8 @@ def _codebase_health(ctx: ToolContext) -> str:
         try:
             from ouroboros.review import validate_size_ratchet
 
+            if no_history:
+                raise LookupError("an installed package has no Git history to compare with")
             ratchet_findings = validate_size_ratchet(repo_dir, inventory=inventory)
         except Exception as ratchet_exc:
             lines.append(f"\n### Size-Ratchet Findings\n  ⚠️ validator unavailable: {ratchet_exc}")

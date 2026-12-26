@@ -112,12 +112,16 @@ def sleep_reason(sleep: Any, names: Mapping[str, str], **base: Any) -> Dict[str,
 # A queued root another tree keeps out of its folder's lane now (``dispatch_choice.lane_waits``),
 # said by that work's name. Browser twin: work_status.js reasonText (the web fixture pins both).
 QUEUED_BEHIND = "behind “{name}”"
+CHECKOUT_WAIT = "Waiting for Ouroboros to run from its source checkout"
 
 
-def queued_reason(wait: Any, names: Mapping[str, str]) -> Dict[str, Any]:
+def queued_reason(wait: Any, names: Mapping[str, str], *, checkout: bool = False) -> Dict[str, Any]:
     """The ``queued`` reason. When the queue says which tree keeps this row out of its lane now and the list names
     that tree's work (``names``: tree id to the work's shown name), it says so by that name, with ``behind`` (its id,
-    lane and, for a folder, the path) for the details; otherwise no cause, never a free worker, a position or a time."""
+    lane and, for a folder, the path) for the details; otherwise no cause, never a free worker, a position or a time.
+    ``checkout``: an Evolution cycle no worker of this Python package takes (``waits_for_checkout``)."""
+    if checkout:
+        return {"code": "evolution_packaged_body", "text": CHECKOUT_WAIT}
     entry = reason("queued")
     wait = wait if isinstance(wait, Mapping) else {}
     holder, lane = str(wait.get("task_id") or ""), str(wait.get("lane") or "")
@@ -375,7 +379,7 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
         return state
     if phase == "queued":
         state["activity"] = "queued"
-        state["reasons"].append(queued_reason(raw.get("lane_wait"), works or {}))
+        state["reasons"].append(queued_reason(raw.get("lane_wait"), works or {}, checkout=raw.get("checkout_wait") is True))
         return state
     if phase == "finalizing":
         state.update(activity="working", transition="finalizing", live=True)

@@ -22,7 +22,7 @@ import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from '../m
 import { HAND_WRITTEN, ROWS, rowById } from '../modules/settings_rows.js';
 import { bindSecretRows, secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
 import { SAVE_ACK_MS } from '../modules/ui_primitives.js';
-import { pendingMisses } from '../modules/i18n.js';
+import { fmt, pendingMisses } from '../modules/i18n.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { Stub } from './helpers/settings_dom.js';
 import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
@@ -283,6 +283,224 @@ test('GitHub code copy returns to this computer after one question, as the owner
     page.unmount();
 });
 
+test('an installed package offers no code copy to connect: its page and its row point to a source checkout', async (t) => {
+    const world = server(t);
+    let saved = 'studio/prior';
+    world.state.githubOrigin = () => ({ token_saved: true, saved_repo: saved, current: '', local_only: false, packaged_installation: 'how' });
+    const page = await world.mount('accounts/github-code');
+    const lead = world.find('.settings-page-lead'), guide = lead.querySelector('a');
+    assert.match(lead.textContent, /source checkout/i);
+    assert.match(guide.getAttribute('href'), /README\.md#run-from-source$/);
+    assert.deepEqual([world.find('[data-github-copy-form]').hidden, world.find('[data-github-copy-local]').parentElement.hidden], [true, true]);
+    const current = world.find('[data-github-copy-current]');
+    assert.match(current.textContent, /studio\/prior/);
+    assert.equal(current.parentElement.hidden, false);
+    saved = '';
+    world.show('accounts/github-code');
+    await settle();
+    assert.equal(current.parentElement.hidden, true, 'without a saved copy only the way to one is said');
+    assert.equal(lead.querySelector('a'), guide, 'a later read keeps the link where the keyboard may stand');
+    page.unmount();
+    const said = async () => {
+        const list = await world.mount('accounts');
+        const words = world.find('[data-code-copy]').textContent;
+        list.unmount();
+        return words;
+    };
+    assert.equal(await said(), 'studio/home', 'a checkout names its saved copy');
+    const checkout = world.state.document;
+    world.state.document = () => { const read = checkout(); read._meta.policy_state = { packaged_installation: 'how' }; return read; };
+    assert.match(await said(), /source checkout/i);
+});
+
+const checkoutCopy = { token_saved: true, saved_repo: 'studio/home', current: 'studio/home', local_only: false };
+const packageCopy = (saved = '') => ({ ...checkoutCopy, saved_repo: saved, current: '', packaged_installation: 'how' });
+
+test('the open code copy page follows a restart between a package and a checkout, and always shows a failed read', async (t) => {
+    const world = server(t);
+    const path = 'accounts/github-code';
+    world.state.githubOrigin = () => packageCopy();
+    const page = await world.mount(path);
+    const [lead, form, local, current] = ['.settings-page-lead', '[data-github-copy-form]', '[data-github-copy-local]', '[data-github-copy-current]'].map(world.find);
+    const submits = form.querySelectorAll('button');
+    const seen = async (answer) => {
+        world.state.githubOrigin = () => { if (answer instanceof Error) throw answer; return answer; };
+        world.show(path);
+        await settle();
+        return { form: !form.hidden, local: !local.parentElement.hidden, status: !current.parentElement.hidden,
+            guide: Boolean(lead.querySelector('a')), live: [local, ...submits].some((button) => !button.disabled) };
+    };
+    const asPackage = { form: false, local: false, status: false, guide: true, live: false };
+    const asCheckout = { form: true, local: true, status: true, guide: false, live: true };
+    assert.deepEqual(await seen(packageCopy()), asPackage);
+    assert.deepEqual(await seen(new Error('unavailable')), { ...asPackage, status: true });
+    const unread = current.textContent;
+    assert.ok(unread, 'a read that failed says so');
+    assert.deepEqual(await seen(checkoutCopy), asCheckout);
+    assert.match(current.textContent, /studio\/home/);
+    const target = form.querySelector('[name="target"]');
+    target.value = 'studio/draft';
+    assert.deepEqual(await seen(packageCopy('studio/home')), { ...asPackage, status: true });
+    assert.match(current.textContent, /studio\/home/);
+    // Nothing the checkout allowed is left to press, by Enter in the hidden form either.
+    const sent = () => world.state.calls.filter((call) => call.method === 'POST').length;
+    await form.fire('submit', { preventDefault() {}, submitter: submits[0] });
+    await local.fire('click');
+    await settle();
+    assert.deepEqual([sent(), world.asked.length], [0, 0]);
+    assert.deepEqual(await seen(new Error('unavailable')), { ...asPackage, status: true });
+    assert.equal(current.textContent, unread);
+    assert.deepEqual(await seen(checkoutCopy), asCheckout);
+    assert.equal(target.value, 'studio/draft', 'the typed draft waited');
+    page.unmount();
+});
+
+test('the question before a removal says what the server says it leaves behind, for that key alone and with no read of its own', async (t) => {
+    const world = server(t);
+    const left = 'A copy may stay elsewhere.\n\nRevoke it there.';
+    const checkout = world.state.document;
+    let warnings = { GITHUB_TOKEN: left };
+    world.state.document = () => { const read = checkout(); if (warnings) read._meta.removal_warnings = warnings; return read; };
+    const row = (id) => world.all('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+    const press = async (id) => {
+        const from = world.state.calls.length;
+        await row(id).parentElement.fire('click', { target: row(id).querySelector('[data-secret-remove]') });
+        await settle();
+        const { body, bodyParams } = world.asked.at(-1);
+        return { body: fmt(body, bodyParams || {}), calls: world.state.calls.slice(from) };  // as the dialog fills it
+    };
+    world.state.answer = false;
+    let list = await world.mount('accounts');
+    const [token, other] = [await press('GITHUB_TOKEN'), await press('TEAM_HOOK')];
+    assert.ok(token.body.startsWith(`${other.body}\n\n`) && token.body.endsWith(left), token.body);
+    assert.deepEqual([token.calls, other.calls], [[], []]);
+    list.unmount();
+    warnings = null;  // a checkout, or an older server
+    list = await world.mount('accounts');
+    assert.equal((await press('GITHUB_TOKEN')).body, other.body);
+    // A token an administrator fixes on a package is neither replaced nor removed from here.
+    world.state.document = () => { const read = checkout(); read._meta.removal_warnings = { GITHUB_TOKEN: left };
+        read._meta.policy_state = { packaged_installation: 'how', deployment: { extensions: { required: [{ name: 'org', settings: ['GITHUB_TOKEN'] }] } } };
+        return read; };
+    list.unmount();
+    list = await world.mount('accounts');
+    assert.deepEqual(['[data-secret-open]', '[data-secret-field]'].map((part) => row('GITHUB_TOKEN').querySelector(part).hidden), [true, true]);
+    world.state.document = () => { const read = checkout(); read._meta.removal_warnings = warnings; return read; };
+    // The save landed and its answer, with the warning, did not: the readback must repeat what the question said.
+    warnings = { GITHUB_TOKEN: left };
+    list.unmount();
+    list = await world.mount('accounts');
+    const fetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+        const answer = await fetch(url, init);
+        if (init.method === 'POST') throw new TypeError('connection lost');
+        return answer;
+    };
+    world.state.answer = true;
+    assert.ok((await press('GITHUB_TOKEN')).body.endsWith(left));
+    assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }], 'the lost answer is not sent for again');
+    assert.equal(row('GITHUB_TOKEN').querySelector('[data-secret-remove]').hidden, true);
+    const result = row('GITHUB_TOKEN').querySelector('[data-setting-result]');
+    assert.equal(result.dataset.tone, 'warn', 'an absence seen after a lost answer is no plain success');
+    assert.ok(result.textContent.includes(left.replace('\n\n', ' ')), result.textContent);
+    list.unmount();
+});
+
+for (const [when, pressAgain] of [['at the next press', true], ['at the next read of the page', false]]) {
+    test(`a Remove left unconfirmed shows the absence ${when}, with what it leaves behind and no second write`, async (t) => {
+        const world = server(t);
+        const left = 'A copy may stay elsewhere.';
+        const checkout = world.state.document;
+        world.state.document = () => { const read = checkout(); read._meta.removal_warnings = { GITHUB_TOKEN: left }; return read; };
+        const list = await world.mount('accounts');
+        const row = () => world.all('[data-setting-row]').find((node) => node.dataset.settingRow === 'GITHUB_TOKEN');
+        const part = (name) => row().querySelector(name);
+        const press = async () => { await row().parentElement.fire('click', { target: part('[data-secret-remove]') }); await settle(); };
+        const send = globalThis.fetch;
+        let down = false;
+        globalThis.fetch = async (url, init = {}) => {
+            if (down) throw new TypeError('offline');
+            const answer = await send(url, init);
+            if (init.method === 'POST') { down = true; throw new TypeError('connection lost'); }
+            return answer;
+        };
+        await press();
+        assert.equal(part('[data-secret-remove]').hidden, false, 'nothing could be read, so the key still shows');
+        assert.equal(part('[data-setting-result]').textContent.includes(left), false);
+        down = false;
+        if (pressAgain) await press(); else { await readSettings(); await settle(); }
+        assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }]);
+        assert.equal(part('[data-secret-remove]').hidden, true);
+        assert.equal(part('[data-setting-result]').dataset.tone, 'warn');
+        assert.ok(part('[data-setting-result]').textContent.includes(left));
+        world.state.values.GITHUB_TOKEN = 'ghp_other';  // saved from another window
+        await readSettings();
+        await settle();
+        assert.deepEqual([part('[data-secret-remove]').hidden, part('[data-setting-result]').textContent], [false, ''],
+            'the absence seen is no longer true, so its line goes');
+        list.unmount();
+    });
+}
+
+test('what a removal leaves behind goes to the translator as the server\'s sentences, in the question and on the row', async (t) => {
+    const world = server(t);
+    const checkout = world.state.document;
+    world.state.document = () => { const read = checkout();
+        read._meta.removal_warnings = { GITHUB_TOKEN: 'A second copy may remain.\n\nRevoke that one.' }; return read; };
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const list = await world.mount('accounts');
+    const row = world.all('[data-setting-row]').find((node) => node.dataset.settingRow === 'GITHUB_TOKEN');
+    world.state.refuse = [{ status: 'saved', no_changes: true, changes: {}, warnings: ['The first copy stays.'] }];
+    await row.parentElement.fire('click', { target: row.querySelector('[data-secret-remove]') });
+    await settle();
+    const { body, bodyParams } = world.asked.at(-1);
+    fmt(body, bodyParams);  // as the dialog fills it
+    const asked = pendingMisses('server');
+    for (const said of ['A second copy may remain.', 'Revoke that one.', 'The first copy stays.']) assert.ok(asked.includes(said), said);
+    list.unmount();
+});
+
+test('Remove of a key another window already cleared is sent once, and the row then shows what is stored', async (t) => {
+    const world = server(t, { values: { MY_SPARE: 'example' } });
+    const list = await world.mount('accounts');
+    t.after(() => list.unmount());
+    const row = (id) => world.all('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+    const press = async (id, part) => { await row(id).parentElement.fire('click', { target: row(id).querySelector(part) }); await settle(); };
+    const left = 'A copy may stay elsewhere.';
+    const nothing = [{ status: 'saved', no_changes: true, changes: {}, warnings: [left] }];
+    const doc = row('GITHUB_TOKEN').ownerDocument, send = globalThis.fetch;
+    globalThis.fetch = (url, init = {}) => {
+        if (init.method === 'POST') doc.activeElement = doc.body;  // a browser takes the caret from a button once it is disabled
+        return send(url, init);
+    };
+    const remove = async (id) => { row(id).querySelector('[data-secret-remove]').focus(); await press(id, '[data-secret-remove]'); };
+    await press('TEAM_HOOK', '[data-secret-open]');
+    const draft = row('TEAM_HOOK').querySelector('[data-setting-control]');
+    Object.assign(draft, { value: 'typed-only' }).dataset.settingDirty = '1';
+    await press('GITHUB_TOKEN', '[data-secret-open]');
+    world.state.values.GITHUB_TOKEN = '';
+    world.state.refuse = nothing;
+    await remove('GITHUB_TOKEN');
+    assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }]);
+    const part = (name) => row('GITHUB_TOKEN').querySelector(name);
+    assert.deepEqual([part('[data-secret-state]').textContent, part('[data-secret-open]').textContent], ['', 'Add']);
+    assert.deepEqual([part('[data-secret-remove]').hidden, part('[data-secret-field]').hidden], [true, true]);
+    assert.ok(part('[data-setting-result]').textContent.includes(left), 'what the removal leaves behind stays said');
+    assert.equal(doc.activeElement, part('[data-secret-open]'), 'the caret is on Add');
+    assert.equal(row('TEAM_HOOK').querySelector('[data-setting-control]'), draft);
+    assert.deepEqual([draft.value, row('TEAM_HOOK').querySelector('[data-secret-field]').hidden], ['typed-only', false], 'another row keeps its draft');
+    // A custom key without a draft disappears; the unsaved text in the neighbouring row stays.
+    await press('MY_SPARE', '[data-secret-open]');
+    world.state.values.MY_SPARE = '';
+    world.state.refuse = [{ status: 'saved', no_changes: true, changes: {} }];
+    await remove('MY_SPARE');
+    assert.equal(row('MY_SPARE'), undefined);
+    assert.equal(row('TEAM_HOOK').querySelector('[data-setting-control]').value, 'typed-only');
+    assert.ok(world.all('[data-setting-row]').some((node) => node.contains(doc.activeElement)), 'the caret stays in the list');
+    assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: '' }, { MY_SPARE: '' }]);
+});
+
 test('an unanswered creation names the previewed repository and checks the local connection', async (t) => {
     const world = server(t);
     const calls = [];
@@ -303,20 +521,23 @@ test('an unanswered creation names the previewed repository and checks the local
     page.unmount();
 });
 
-test('what GitHub or the browser said about a code copy stands as it came; the page\'s own refusal translates', async (t) => {
+test('code copy distinguishes server replies, browser errors and the page’s own refusal', async (t) => {
     const world = server(t);
     let answer = null;
     world.state.githubOrigin = (method) => { if (method === 'GET') return { token_saved: true, saved_repo: '', current: '', local_only: false }; if (answer instanceof Error) throw answer; return answer; };
     const page = await world.mount('accounts/github-code');
     const form = world.find('[data-github-copy-form]'), result = world.find('[data-github-copy-result]');
     const marked = [];
-    for (answer of [Object.assign(new Error('no'), { status: 409, body: { error: 'quill has no such repository' } }), Object.assign(new Error('HTTP 502 from quill'), { status: 502 }), {}]) {
+    for (answer of [Object.assign(new Error('no'), { status: 409, body: { error: 'quill has no such repository' } }),
+        Object.assign(new Error('HTTP 502 from quill'), { status: 502 }), new TypeError('network down'), {}]) {
         form.querySelector('[name="target"]').value = 'personal';
         await form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="connect"]') });
         await settle();
-        marked.push([result.textContent, result.children[0]?.dataset.i18nServer === '']);
+        const markers = result.children[0]?.dataset;
+        marked.push([result.textContent, markers?.i18nServer === '', markers?.i18nAuthored === '']);
     }
-    assert.deepEqual(marked, [['quill has no such repository', true], ['HTTP 502 from quill', true], ['GitHub did not confirm the destination.', false]]);
+    assert.deepEqual(marked, [['quill has no such repository', true, false], ['HTTP 502 from quill', true, false],
+        ['network down', false, true], ['GitHub did not confirm the destination.', false, false]]);
     page.unmount();
 });
 

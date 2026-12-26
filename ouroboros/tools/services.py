@@ -65,6 +65,7 @@ from ouroboros.tools.kept_service_outputs import (
     KEPT_DECLARATION, KEPT_DIRECTORY, consume_own_declaration, declare_kept, executor_launch, retire_kept_declaration,
     retire_kept_declarations,
 )
+from ouroboros.workspace_admission import package_git_env
 from ouroboros.workspace_executor import executor_ref_from_ctx
 from ouroboros.workspace_executor import overlay_env, resolve_process_env, service_env
 from ouroboros.workspace_executor import kill_all_services as executor_kill_all_services
@@ -793,7 +794,7 @@ def _start_service(
     # Inside the bound candidate a failure to isolate refuses the start on either backend
     # (the registry types CandidateRefused); it never falls back to the serving environment.
     candidate_env = body_candidate.process_environment(ctx, workdir)
-    service_base_env = candidate_env if candidate_env is not None else _service_env()
+    service_base_env = candidate_env if candidate_env is not None else package_git_env(workdir, _service_env())
 
     log_path, log_fh = open_local_service_log(pathlib.Path(ctx.drive_root), task_id, service_name, scope_marker,
                                               keep_alive=keep_alive)

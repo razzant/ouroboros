@@ -176,7 +176,7 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
     serving = "http://127.0.0.1:45679" if fallback else loopback
     data = tmp_path.resolve() / "model-free data"
     monkeypatch.setattr(launch_roots, "data_dir", lambda: data)
-    monkeypatch.setattr(launch_roots, "direct_data_dir", lambda: data)
+    monkeypatch.setattr(launch_roots, "direct_data_dir", lambda *_: data)
     port_file = data / "state" / "server_port"
     port_file.parent.mkdir(parents=True)
     port_file.write_text("45678", encoding="utf-8")

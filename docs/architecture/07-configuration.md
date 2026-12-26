@@ -338,7 +338,7 @@ One row for each key, with the default that ships in `ouroboros/settings_default
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| GITHUB_TOKEN | "" | Token for the GitHub tools. Without one they use `GH_TOKEN` from the environment, and without that the sign-in of the program `gh` on this computer, if there is one; publishing a skill always needs `GITHUB_TOKEN` itself. Saving or clearing it also changes the credential with which the app uses Git, but connects no copy of my code. A running task acts with the saved token from its next call on. |
+| GITHUB_TOKEN | "" | Token for the GitHub tools. Without one they use `GH_TOKEN` from the environment, and without that the sign-in of the program `gh` on this computer, if there is one; publishing a skill always needs `GITHUB_TOKEN` itself. In a source checkout, saving or clearing it also updates the app's Git credential without connecting a code copy. In a wheel, Remove warns about copies left in Git (§8). A running task acts with the saved token from its next call on. |
 | GITHUB_REPO | "" | Repository that receives a copy of my code. A missing key and an old saved blank take the launch value. If my human stops the copy, this decision is recorded and keeps the code here (§8). |
 
 #### First setup

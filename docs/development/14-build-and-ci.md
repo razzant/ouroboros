@@ -295,7 +295,9 @@ To change a dependency, edit `pyproject.toml`, run `uv lock`, then the `uv expor
 
 uv itself has a fixed version, so that the resolver changes only when somebody decides it. `tool.uv.required-version` makes every other version of uv refuse to work, and CI takes the `setup-uv` action by its commit hash. A new version also has to be entered in the CI files, the Dockerfile, the build scripts and the install instructions.
 
-Documentation may show `uv tool install` with a Git address, which needs no checkout, and may put a full commit SHA into the address. It must not promise locked packages, a release package or a development environment. The command does not read `uv.lock`, and the SHA fixes only the source of Ouroboros, not its dependencies (README "Headless CLI with uv").
+Documentation may show `uv tool install` with a Git address, which needs no checkout, and may put a full commit SHA into the address. It must not promise locked packages, a release package or a development environment. The SHA fixes the source alone. The command resolves `pyproject.toml` without `uv.lock`, so cap incompatible major versions there (README "Headless CLI with uv").
+
+**The Python wheel** (ARCHITECTURE §8). Declare new shipped folders in `include` and `sources` under `[tool.hatch.build.targets.wheel]`, new root files in `packaging/wheel/build_hook.py`. `tests/test_wheel_layout.py` checks the contents; S48 installs and serves the wheel. For Git reads of the serving body, use `work_domain.run` or check `launch_roots.packaged_body` first: no Git should start in the installed folder (§2, `tests/test_packaged_installation.py`).
 
 ### Release sync
 

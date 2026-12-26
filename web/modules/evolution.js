@@ -22,6 +22,7 @@ import { doorSignNode, fluentIcon } from './page_icons.js';
 import { formatBytes, number, whenLabel } from './storage_format.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { CODECS, GUARDED_WRITERS, WRITERS, commitSetting } from './settings_controls.js';
+import { SOURCE_GUIDE_HTML } from './settings_policy.js';
 import { rowById } from './settings_rows.js';
 import { mountTabSettings } from './dashboard.js';
 import { liveDoor, livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
@@ -87,10 +88,12 @@ export function campaignView(runtime, now = new Date()) {
         : runtime.bg_consciousness_enabled ? 'sleeping' : 'disabled');
     // Evolution is self-modification work, so it is hard-blocked in light mode.
     const lightMode = String(runtime.runtime_mode || '') === 'light';
-    const off = status === 'disabled';
+    // An installed package's code is its installer's: no campaign runs there, and the server says where one can.
+    const packaged = status === 'packaged_installation';
+    const off = status === 'disabled' || packaged;
     // The program paused it (its own restart was refused, Access is Light): the next Start continues it. One its owner
-    // stopped is closed, and what stands of it is its last.
-    const paused = enabled === false && campaign.status === 'paused', last = off && !paused;
+    // stopped is closed, and what stands of it is its last. One in a package's data goes on in its checkout.
+    const paused = !packaged && enabled === false && campaign.status === 'paused', last = off && !packaged && !paused;
     const budget = evolution.budget_remaining_usd;
     const facts = off ? [] : [
         evolution.cycle ? fmt('Cycle {n}', { n: evolution.cycle }) : '',
@@ -103,9 +106,9 @@ export function campaignView(runtime, now = new Date()) {
     const wakeAt = new Date(bgStatus === 'sleeping' && consciousness.next_wake_at || NaN);  // today's by its clock alone
     const wake = wakeAt.toDateString() === now.toDateString() ? wakeAt.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : whenLabel(wakeAt, now);
     return {
-        status, enabled, lightMode, paused,
+        status, enabled, lightMode, paused, packaged,
         chip: { text: capital(shortStatusLabel(off && paused ? 'paused' : status, 'off')), tone: runtimeTone(status) },
-        note: off ? (lightMode ? NEEDS_ACCESS
+        note: off && !packaged ? (lightMode ? NEEDS_ACCESS
             : paused ? 'The campaign is paused. Start campaign continues it.' : 'Improvement cycles run only during a campaign.') : String(evolution.detail || ''),
         authored: Boolean(evolution.detail) && evolution.detail === campaign.active_transaction?.restart_guidance,  // it names a task and a commit
         lines: [paused && campaign.pause_reason ? fmt(PAUSED_BY[campaign.pause_reason] || 'Paused: {reason}', { reason: campaign.pause_reason, detail: campaign.pause_detail }) : '',
@@ -562,11 +565,14 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     chip.hidden = true;
     head.append(name, chip);
     const note = element('p', 'evo-meta', { id: 'evo-campaign-note' }, 'Reading the runtime state…');
+    const guide = element('p', 'evo-meta', { id: 'evo-campaign-guide' });  // only an installed package's: where a campaign can run
+    guide.innerHTML = SOURCE_GUIDE_HTML;
+    guide.hidden = true;
     const lines = element('div', 'evo-campaign-lines');
     // A failed read never passes an earlier answer off as current: it says how old the shown state is.
     const freshness = element('p', 'ui-status', { id: 'evo-campaign-freshness', 'data-tone': 'warn' });
     freshness.hidden = true;
-    main.append(head, note, lines, freshness);
+    main.append(head, note, guide, lines, freshness);
     const side = element('div', 'evo-campaign-side');
     // Consciousness once, as a quiet pointer to its own tab (U071): its detail and allowance are that tab's.
     // Its name is its visible state and the door's sign that opens the tab (M16: a label over it would hide the state).
@@ -657,6 +663,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     let painted = '';          // what the chart and the detail show: an equal answer repaints only the status line
 
     const visible = () => !document.hidden && Boolean(livePageShown('evolution'));
+    const packaged = () => Boolean(campaignView(runtime)?.packaged);
 
     // ---- Campaign ----
     function paintCampaign() {
@@ -693,12 +700,15 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         startBtn.disabled = lightMode || commandPending || !facts || runtimeError;
         stopBtn.disabled = commandPending || !stoppable;
         startBtn.title = lightMode ? NEEDS_ACCESS : '';
+        startBtn.hidden = stopBtn.hidden = Boolean(facts?.packaged);
+        guide.hidden = !facts?.packaged;
     }
 
     // One state answer, or null for a failed read: an earlier answer stays on screen, marked with its age, until a
     // later one replaces it.
     function hydrateStateSnapshot(answer) {
         if (disposed) return;
+        const before = packaged();
         if (answer && typeof answer === 'object') {
             runtime = answer;
             runtimeAt = new Date().toISOString();
@@ -706,6 +716,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
             if (campaignView(runtime).enabled === true || Date.now() - startUnconfirmed >= START_WINDOW_MS) startUnconfirmed = 0;
         } else runtimeError = true;
         paintCampaign();
+        if (packaged() !== before) paintHistory();  // an empty history says why, and a package's reason is its own
     }
 
     async function loadRuntime(openEvent) {
@@ -797,13 +808,15 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         } else if (model?.savedAt) {
             parts.push(`<span class="evo-meta">${esc(fmt('Saved {when}', { when: whenLabel(model.savedAt) }))}</span>`);
         }
-        // Versions whose commit could not be read keep "Not measured" and are said here; Try again re-measures just them.
+        // Versions whose commit could not be read keep "Not measured" and are said here. Try again re-measures just them, in a
+        // checkout: a package has only its saved copy, so there it can only ask again for an answer that did not come.
         const partial = !historyError && refresh.state !== 'running' && refresh.unmeasured > 0;
         if (partial) {
             const said = { versions: count(refresh.unmeasured, 'version'), reason: String(refresh.unmeasured_error || '') };
             parts.push(`<span class="ui-status" data-tone="warn">${esc(fmt(said.reason ? '{versions} couldn’t be measured: {reason}' : '{versions} couldn’t be measured', said))}</span>`);
+            if (packaged()) parts.push('<span class="evo-meta">Measuring them again needs a source checkout.</span>');
         }
-        if (historyError || refresh.state === 'failed' || partial) parts.push('<button type="button" class="evo-link ui-hit-area" data-retry>Try again</button>');
+        if (historyError || (!packaged() && (refresh.state === 'failed' || partial))) parts.push('<button type="button" class="evo-link ui-hit-area" data-retry>Try again</button>');
         return parts.join('<span class="evo-meta" aria-hidden="true">·</span>');
     }
 
@@ -839,7 +852,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
             const reason = historyError || refresh.error || '';
             words = `<p class="evo-empty-line">The version history didn’t load, and there is no saved copy on this install yet. The campaign controls above don’t depend on it.</p>`
                 + (reason ? `<p class="evo-meta"${AUTHORED}>${esc(reason)}</p>` : '');
-        } else words = '<p class="evo-empty-line">No versions yet: this repository has no release tags.</p>';
+        } else words = `<p class="evo-empty-line">${packaged() ? 'No versions to show: an installed package has no release tags to read.' : 'No versions yet: this repository has no release tags.'}</p>`;
         body.innerHTML = `<div class="evo-empty">${words}</div>`;
     }
 

@@ -1506,10 +1506,10 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
             return {"finalized": False, "reason": "deferred_assisted_transaction_changed"}
     if status == "absent":
         return {"finalized": False, "reason": "no pending update"}
-    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.deployment_policy import body_owner, body_replacement_refusal
 
-    if refusal := body_replacement_refusal():  # neither finalized nor rolled back here: the administrator's tree
-        return {"finalized": False, "reason": "managed_by_deployment", "message": refusal}
+    if refusal := body_replacement_refusal():  # neither finalized nor rolled back here: the body owner's tree
+        return {"finalized": False, "reason": body_owner(), "message": refusal}
     if status == "unreadable":
         _log_supervisor({"type": "managed_update_tx_corrupt_on_boot", "unreadable": True})
         return {"finalized": False, "reason": "unreadable tx marker — left for owner (fail closed)"}

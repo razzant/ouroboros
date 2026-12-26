@@ -1,6 +1,6 @@
 # 6.4 Agent Core — Self-Modification & Review Stack
 
-Outside Light I change my body in a copy (`prepare_self_change`), have it reviewed by the installed rules, commit it (`commit_reviewed`) past Git and preflight checks and adopt it at a restart; Cyber Pro also allows live edits (`in_place`). `review_change` judges a change or a result or, as `/review`, reads the whole system without a verdict; `skill_review` judges a skill, `plan_task` a plan.
+In a checkout, outside Light I change a copy (`prepare_self_change`), review and commit it (`commit_reviewed`) past Git and preflight, then adopt it at Restart. Cyber Pro allows live edits (`in_place`); a package belongs to its installer. `review_change` judges changes or results; `/review` reads the system without a verdict. `skill_review` judges a skill, `plan_task` a plan.
 
 ### Own-body candidates
 
@@ -14,7 +14,8 @@ I make a candidate with `prepare_self_change`. The host makes one by itself (`bo
 - A helper works in the folder that its parent chose and is refused a candidate (`CANDIDATE_NOT_APPLICABLE`). If it may write and Access is Cyber Pro, it is offered `prepare_self_change` too, but the answer only names that folder, and it may take over no other candidate (`resume=`).
 - The resolver of a managed update, the task that settles the conflicts of an official update, is refused in the same way and finishes its merge in the running checkout.
 - In Cyber Pro I may choose `prepare_self_change(in_place=true)` before the work has a candidate, and then edit the running files.
-- A body that Git confirms to be no repository, such as an installed package or an image, is edited in place, and `prepare_self_change` answers `CANDIDATE_UNAVAILABLE`.
+- In a Python package (§1) the host refuses a candidate and an edit in place before starting Git, even in Cyber Pro (`PACKAGED_INSTALLATION`). Sharing data with a checkout, it leaves candidates and pending adoption for that checkout to resume.
+- A body that Git confirms to be no repository, such as a source image without `.git`, is edited in place, and `prepare_self_change` answers `CANDIDATE_UNAVAILABLE`.
 
 `CANDIDATE_UNAVAILABLE`, with other words, also refuses the edit if the running checkout lies inside another repository or if Git could not answer: a failed check must not turn into an edit of live files. If an organisation manages this installation, the host refuses every adoption and every edit of the running checkout by my file and Git tools (`MANAGED_BY_DEPLOYMENT`), in Cyber Pro too, but it stops no shell command; in a candidate I can still prepare a change, for example for a pull request.
 

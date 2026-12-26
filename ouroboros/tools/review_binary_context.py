@@ -6,6 +6,9 @@ import os
 import pathlib
 import subprocess
 
+from ouroboros import work_domain
+from ouroboros.git_observation import host_git_env
+
 
 class StagedDiffUnavailable(RuntimeError):
     """The canonical staged diff could not be captured.
@@ -27,16 +30,17 @@ def capture_staged_diff(repo_dir: pathlib.Path, *, unified: int = 3) -> str:
     taken as BYTES and decoded strictly; non-UTF-8 staged text is rendered with
     ``backslashreplace`` plus an explicit note, so it reaches the reviewer in a
     readable form instead of raising or being flattened into U+FFFD.
+    Git finds the repository as it does for ``review_subject.freeze_subject``.
     """
-    env = {k: v for k, v in os.environ.items() if k != "GIT_DIFF_OPTS"}
+    env = host_git_env({k: v for k, v in os.environ.items() if k != "GIT_DIFF_OPTS"})
     try:
-        result = subprocess.run(
+        result = work_domain.run(
             ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none",
              "--src-prefix=a/", "--dst-prefix=b/", f"--unified={int(unified)}"],
             cwd=repo_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=300, env=env,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise StagedDiffUnavailable(f"staged diff capture failed: {exc!r}") from exc
     if result.returncode != 0:
         detail = (result.stderr or b"").decode("utf-8", "replace").strip()
@@ -56,14 +60,15 @@ def capture_staged_diff(repo_dir: pathlib.Path, *, unified: int = 3) -> str:
 
 def _git_run(repo_dir: pathlib.Path, args: list[str]) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(
+        return work_domain.run(
             ["git", *args],
             cwd=repo_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=10,
+            env=host_git_env(),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 

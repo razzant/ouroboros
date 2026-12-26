@@ -14,13 +14,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.settings_defaults import GITHUB_LOCAL_REVISION
-from ouroboros.deployment_policy import choice_refusal
+from ouroboros.deployment_policy import PACKAGED_BODY, body_owner, body_replacement_refusal, body_status, choice_refusal
 from ouroboros.gateway._helpers import request_json_or, run_sync_to_completion
 from ouroboros.gateway.owner_settings import (
     MANAGED_BY_DEPLOYMENT, CommitBoundary, _owner_update_settings, fields_on_saved_document, owner_audit, owner_write_guard,
     post_commit_failure_response, record_settings_change, settings_document_digest, settings_document_mutation, settings_read_view,
     settings_receipt, settings_write_refusal, unsaved_error,
 )
+from ouroboros.launch_roots import packaged_body
 from ouroboros.repo_remotes import (
     GitHubHTTPError, GitHubRemoteClient, OriginEndpoints, automatic_push_off, check_github_origin_url, github_repo_slug,
     github_copy_transport_refusal, origin_endpoints, read_created_private_repo, remote_repo_identity,
@@ -39,6 +40,7 @@ class GitHubOriginStatus(TypedDict):
     saved_repo: str
     current: str
     local_only: bool
+    packaged_installation: NotRequired[str]  # an installed package has no code copy: its body owner's words
 
 
 class GitHubOriginRequest(TypedDict):
@@ -102,6 +104,9 @@ def _local_copy_status() -> JSONResponse:
     token, saved, _ = _read_choice()
     try:
         repo_dir = git_ops.current_repo_dir()
+        if packaged_body(repo_dir):  # no Git of its own, so no copy of its code
+            return JSONResponse({"token_saved": bool(token), "saved_repo": github_repo_slug(saved), "current": "",
+                                 "local_only": False, PACKAGED_BODY: body_status()})
         current = origin_endpoints(repo_dir)
         effective = "" if personal_copy_refusal(current) else OriginEndpoints(current.push, current.push).display
         return JSONResponse({"token_saved": bool(token), "saved_repo": github_repo_slug(saved), "current": effective,
@@ -282,8 +287,28 @@ def commit_local_code_choice(commit) -> bool:
     return True
 
 
+def _packaged_refusal() -> JSONResponse | None:
+    """An installed package has no Git of its own, so no copy of its code to connect, create or keep local; whoever
+    replaces that package, its installer or an administrator, says so."""
+    from supervisor import git_ops
+
+    return (unsaved_error(body_replacement_refusal(), 403, code=body_owner())
+            if packaged_body(git_ops.current_repo_dir()) else None)
+
+
+def unconfirmed_code_copy_refusal(current: dict, saved: dict) -> JSONResponse | None:
+    """Clearing the code copy is the owner's choice like any other (``local_code_choice_refusal``). A save that names
+    another one needs its GitHub preview first, which an installed package does not have."""
+    code_copy = _setting_text(current, "GITHUB_REPO")
+    if not code_copy or code_copy == _setting_text(saved, "GITHUB_REPO"):
+        return None
+    return _packaged_refusal() or unsaved_error(
+        "Preview and confirm a GitHub code copy first: Settings › Accounts and keys, or "
+        "POST /api/settings/github-origin.", 409, code="github_origin_confirmation_required")
+
+
 def local_code_choice_refusal(request: Request) -> JSONResponse | None:
-    if (refusal := _reset_interrupted_response(request, settings_write=True)) is not None:
+    if (refusal := _reset_interrupted_response(request, settings_write=True) or _packaged_refusal()) is not None:
         return refusal
     if reason := choice_refusal("GITHUB_REPO", ""):
         return unsaved_error(reason, 403, code=MANAGED_BY_DEPLOYMENT)
@@ -330,6 +355,8 @@ def github_origin_request_kind(body: object) -> Literal["preview", "write"] | No
 def _github_origin(request: Request, body: dict) -> JSONResponse:
     from supervisor import git_ops
 
+    if (refusal := _packaged_refusal()) is not None:
+        return refusal
     action = body["action"]
     if action == "local_only":
         return _keep_local_only(request)
