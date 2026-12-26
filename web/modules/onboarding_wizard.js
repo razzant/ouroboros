@@ -402,14 +402,13 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const facts = { connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
             read: catalogReadState(sourceRead), checking: discovery.pending, readErrors: summarizeReadErrors(sourceRead.errors),
             previewError: agentsStep?.previewError, continueBlocked: Boolean(next?.disabled) };
-        const access = accessRowState({ ...facts, configured: hasApiAccess() || hasLocalModel() });
-        const { badge } = accessRowState({ ...facts, configured: Boolean(provenApi()) || hasLocalModel() });
+        const access = accessRowState({ ...facts, configured: hasApiAccess() || hasLocalModel(), proven: Boolean(provenApi()) || hasLocalModel() });
         const note = document.getElementById('onboarding-access-note');
         if (note) Object.assign(note, { textContent: access.note, hidden: !access.note });
         const retry = document.getElementById('onboarding-access-retry');
         if (retry) Object.assign(retry, { hidden: access.retryHidden, disabled: false });
         const optional = root.querySelector('[data-collapse="api-access"] > summary .selection-badge');
-        if (optional) Object.assign(optional, { textContent: badge, hidden: !badge });
+        if (optional) Object.assign(optional, { textContent: access.badge, hidden: !access.badge });
         keyChecks.paint();
         for (const [id, set] of [['wizard-more-providers-badge', moreProvidersConfigured()], ['wizard-local-model-badge', hasLocalModel()]]) {
             Object.assign(document.getElementById(id) || {}, { textContent: set ? 'Configured' : 'Optional' });

@@ -315,6 +315,9 @@ test('the access row never offers what Continue refuses, and calls the API secti
     assert.equal(row({ connected: ['codex'], sources: [], read: 'failed' }).badge, 'Optional');
     assert.equal(row({ connected: ['codex'] }).badge, 'Optional');
     assert.equal(row({ connected: ['claude'], configured: true }).badge, 'Configured');
+    // A key entered and not answered yet is not Configured, yet it is access the list can be read again for.
+    const entered = { connected: ['claude'], configured: true, proven: false };
+    assert.deepEqual([row(entered).badge, row(entered).retryHidden], ['', false]);
     // Retry: hidden with nothing connected and after a healthy agents-only read; a failed preview brings it back.
     assert.equal(row({ connected: [] }).retryHidden, true);
     assert.equal(row({ connected: ['claude'] }).retryHidden, true);
