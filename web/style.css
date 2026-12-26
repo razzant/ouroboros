@@ -4530,6 +4530,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     column-gap: var(--space-3);
     block-size: calc(1em * var(--line-meta));
     overflow: hidden;
+    overflow: clip;   /* a word found in that second line (the browser's own search) scrolls no box */
     color: var(--text-meta);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
@@ -4749,7 +4750,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
         background: Highlight;
         color: HighlightText;
     }
-    :is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { text-decoration: underline; }
+    :is(.task-map-row, .task-map-member)[aria-pressed="true"] :is(.task-map-name, .task-map-tail) { text-decoration: underline; }
 }
 @media (prefers-reduced-motion: reduce) {
     .task-map-token, .task-map-name, .task-map-tail, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }

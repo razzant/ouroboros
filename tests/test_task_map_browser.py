@@ -4675,10 +4675,11 @@ def _readers(n, phases=None, root=True):
 
 # From now on: every place a row and what it says stands at, frame by frame, and every element put into the rows.
 WATCH_ROWS = """root => { const rows = document.querySelector(`.task-map[data-map-for="${root}"] .task-map-rows`);
-    const n = (v) => Math.round(v * 100) / 100, at = (el) => { const b = el.getBoundingClientRect(); return [n(b.left), n(b.top), n(b.width), n(b.height)]; };
+    const n = (v) => Math.round(v * 100) / 100, at = (el) => { const b = el.getClientRects().length && el.getBoundingClientRect();
+        return b ? [n(b.left), n(b.top), n(b.width), n(b.height)] : null; };   // null: not drawn (a narrow card's model)
     const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${root}"]`);
     const places = () => JSON.stringify([at(card), ...[...rows.children].map((b) => [b.dataset.member || b.dataset.kind, ...[b,
-        b.querySelector('.task-map-token'), b.querySelector('.task-map-name'), b.querySelector('.task-map-line')].map(at)])]);
+        ...['token', 'name', 'line', 'model'].map((part) => b.querySelector(`.task-map-${part}`))].map(at)])]);
     const w = window.rowsWatch = {places: new Set([places()]), made: [], first: [...rows.children], look: () => w.places.add(places())};
     new MutationObserver((list) => list.forEach((m) => m.addedNodes.forEach((el) => {
         if (el.nodeType === 1) w.made.push(el.className); }))).observe(rows, {childList: true, subtree: true}); }"""
@@ -4709,8 +4710,8 @@ SAY_EACH = """async ([root, rows]) => { const out = [], map = document.querySele
 @pytest.mark.parametrize("engine,width,height,coarse", [("chromium", 1100, 750, False), ("webkit", 390, 844, True)])
 def test_fifty_phrases_a_wait_and_an_ending_move_no_row_and_make_none_anew(engine, width, height, coarse):
     """Fifty phrases of two readers, short, long and in another script: each stands in its row at once, before a frame is
-    drawn, and in all that time no row, token, name or line moves by a hundredth of a pixel, no element is put into the
-    rows and the card keeps its box. Where nothing but the words changed (the minute their card's clock says is the same)
+    drawn, and in all that time no row, token, name, line or model moves by a hundredth of a pixel, no element is put into
+    the rows and the card keeps its box. Where nothing but the words changed (the minute their card's clock says is the same)
     the map measures nothing of itself. A Pause and an ending then say themselves in the same row: its box, its name and
     its line stand, and only the token that marks the state is drawn again. The accessible name says the words too."""
     playwright = _skip_without_smoke()
@@ -4751,7 +4752,7 @@ def test_fifty_phrases_a_wait_and_an_ending_move_no_row_and_make_none_anew(engin
         _at_rest(page, "p-root")
         seen = page.evaluate(ROWS_WATCHED, "p-root")
         # The card itself may change its height with its own line; the rows keep their places in it.
-        inside = {json.dumps([[row[0], *([x - card[0], y - card[1], w, h] for x, y, w, h in row[1:])] for row in rows])
+        inside = {json.dumps([[row[0], *(box and [box[0] - card[0], box[1] - card[1], *box[2:]] for box in row[1:])] for row in rows])
                   for card, *rows in map(json.loads, seen["places"])}
         assert len(inside) == 1 and seen["same"], seen
         assert {part.split()[0] for part in seen["made"]} <= {"task-map-token"}, seen["made"]
@@ -4951,6 +4952,9 @@ def test_a_rows_line_keeps_its_height_without_words_and_its_model_leaves_it_firs
             assert nodes["p-b"]["said"] == "Working" and nodes["p-c"]["model"] == "deepseek-v4.1-flash-experimental-1017", nodes
             boxes = page.evaluate("""() => [...document.querySelectorAll('.task-map-row')].map((b) => b.getBoundingClientRect().height)""")
             assert len(set(boxes)) == 1, boxes
+            # Nothing brings the model that has no room there to light: not the browser's own search either, which scrolls to it.
+            assert page.evaluate("""() => { const line = document.querySelector('.task-map-row[data-member="p-c"] .task-map-line');
+                line.scrollTop = 99; return line.scrollTop; }""") == 0
         assert seen == {561: ["glm-5.3", "glm-5.3", ""], 560: ["", "", ""]}, seen
         # With no words at all the line still holds its place.
         height = page.evaluate("""() => { const said = document.querySelector('.task-map-row[data-member="p-b"] .task-map-said');
