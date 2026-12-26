@@ -289,7 +289,7 @@ A protected reply is my last one or one my human answered. Only a window that is
 **What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then come the first words of each message of theirs elsewhere, which would else stand as a bare address, the newest first. They take turns with all the rest together, so where room is short this first pass gives them no more than half of it. Then six sides take turns, each but the fourth from its newest end:
 
 1. the rows of this conversation, whole;
-2. a line with the gist for each of its finished works, beside my notes here;
+2. a line with the gist for each of its finished works, then my notes here, whole;
 3. my human's words elsewhere, whole;
 4. the same words once more, from those that need the least room: so a fresh message stands whole though it is long, and of the older ones as many as can;
 5. my story: the accounts I selected, then my newest tellings, each whole beside this conversation;

@@ -442,7 +442,7 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
 
 def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside=False):
     """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
-    conversation's own rows; a line for each of its finished works, beside my notes here; my human's words elsewhere, from
+    conversation's own rows; a line for each of its finished works, then my notes here; my human's words elsewhere, from
     the newest, and the same words from those that need the least room, so that a fresh message stands whole though it is
     long, and of the older ones as many as can; my story, the accounts I selected and then my newest tellings; a line for
     each of my other conversations, then its earlier results. A piece is ``(the forms to lift together, what then stands in
@@ -457,7 +457,7 @@ def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside
             line[ident] = line.get(ident, whole) - short + unread.get(ident, 0)
         elif step in ("F5l", "F5"):
             text.setdefault(ident, whole)
-    talk, results, notes, theirs, records, others, earlier = {}, [], [], {}, {}, [], []
+    talk, results, labels, notes, theirs, records, others, earlier = {}, [], [], [], {}, {}, [], []
     for pair, saving in added:
         step, ident = pair
         if step in ("F2", "F7p"):
@@ -473,7 +473,9 @@ def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside
         elif step == "F1" and table.stages[pair] not in TELLING_STAGES:
             results.append((form["tasks"][ident]["last_pos"], ([pair], price(form["tasks"][ident]["line"]), False)))
         elif step == "F8a" or step == "F8" and not saving:  # labels that weigh more than their notes go back with the list
-            notes.append((pair, saving))
+            labels.append((pair, saving))
+        elif step == "F8":
+            notes.append(([pair], saving, True))
         elif step == "F7":
             theirs.setdefault(ident.removeprefix("bare:"), []).append((pair, saving))
         elif (step == "F5l" or step == "F5" and ident not in table.positions.get("F5l", ())) and (  # one sentence: only an address
@@ -486,8 +488,8 @@ def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside
             earlier.append(([pair], saving, True))
     talk = [(pairs, sum(price(r["line"]) for r in rows), told)
             for rows, pairs, told in sorted(talk.values(), key=lambda piece: piece[0][-1]["pos"])]
-    results = [piece for _pos, piece in sorted(results, key=lambda entry: entry[0])] + (
-        [([pair for pair, _saving in notes], sum(saving for _pair, saving in notes), False)] if notes else [])
+    results = notes + [piece for _pos, piece in sorted(results, key=lambda entry: entry[0])] + (
+        [([pair for pair, _saving in labels], sum(saving for _pair, saving in labels), False)] if labels else [])
     theirs = [([pair for pair, _saving in forms], sum(saving for _pair, saving in forms), False)
               for _ident, forms in sorted(theirs.items(), key=lambda item: form["words"][item[0]]["pos"])]
     records.update({ident: ([(BESIDE, ident)], text[ident], True) for _step, ident in laid if ident in text})
