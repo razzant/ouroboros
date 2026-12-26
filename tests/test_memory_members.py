@@ -273,8 +273,10 @@ def test_no_address_and_other_modes_are_argument_errors(tmp_path):
                  {"room_id": "1", "rows": True}, {"node_id": page, "revision": page}, {"room_id": "1", "after_seq": 2},
                  {"room_id": "1", "story": True}, {"room_id": "1", "from": "row:1@x#abc"}):
         assert "TOOL_ARG_ERROR" in members(ctx, **args), args
-    refused = _memory_read(ctx, room_id="1", words=["build"])  # words filter a members listing; messages have their own reader
-    assert "TOOL_ARG_ERROR" in refused and "chat_history(words=[…], room_id=…)" in refused
+    for args in ({"room_id": "1", "node_id": page}, {"room_id": "Main"}, {"rows": True}, {"story": True}, {"after_seq": 2}):
+        assert "TOOL_ARG_ERROR" in _memory_read(ctx, words=["build"], **args), args  # words alone have their own list
+    assert "words is its own mode" in _memory_read(ctx, words=["build"], rows=True)
+    assert _memory_read(ctx, node_id=page, words=["build"]) == members(ctx, node_id=page, words=["build"])
     for args in ({"room_id": "1"}, {"node_id": page}, {"room_id": "1", "start": 3}):
         assert "TOOL_ARG_ERROR" not in members(ctx, **args), args
 
@@ -324,11 +326,11 @@ def test_the_schema_carries_members_and_words_and_its_lead_names_them():
     properties = schema["parameters"]["properties"]
     assert properties["members"] == {"type": "boolean"}
     assert properties["words"]["type"] == "array" and properties["words"]["items"] == {"type": "string"}
-    assert properties["words"]["description"] == "Only with members=true; matches any item (word prefixes, any order; quotes exact)."
+    assert properties["words"]["description"] == "Matches any item (word prefixes, any order; quotes exact)."
     assert ("members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; "
             "with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its "
-            "opening and readers. With members=true, words keeps the records whose own text or one correction matches; "
-            "runs of rows are not filtered, and chat_history finds words in messages.") in schema["description"]
+            "opening and readers. words alone searches my own records and notes, in all rooms or one (room_id); with "
+            "members it keeps matching records, never filtering rows; chat_history(words) reads messages too.") in schema["description"]
     assert "members=true" in _memory_read(ctx_for(pathlib.Path("/nonexistent")), node_id="x", rows=True)
 
 

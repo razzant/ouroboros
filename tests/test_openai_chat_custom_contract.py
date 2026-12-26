@@ -978,7 +978,7 @@ _MEMORY_TEXT_WORDS = {
     "workpad_read": ["revision", "memory_read(source='workpad')"],
     "memory_read": ["source=identity, world, workpad or workpad:<project id>", "version=<revision>",
                     "newest first", "need no chronicle", "members=true with room_id",
-                    "runs of rows are not filtered"],
+                    "words alone searches my own records and notes"],
 }
 
 
