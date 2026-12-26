@@ -10,8 +10,8 @@ into an exact set before the publication lock, in this order:
    a row or record is taken when its author was shown it whole or read it; the author's own work's rows and the
    opening that work was delivered are its own; a finished work's task rows and established replies are taken
    through that work's gist when the gist was carried whole, and the host's facts of a finished work with its end;
-   both are recorded as such (``over.through_gist``), never as rows read. A delegated author takes no row of running work. What is not taken is left where it stood
-   and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
+   both are recorded as such (``over.through_gist``), never as rows read. A delegated author takes no row of running
+   work. What is not taken is left where it stood and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
 3. *My human's words* (``memory_coverage.owner_words``): a telling over them alone stands beside them. ``told`` without
    ``over`` is the later act: it closes what it names in every room where that stands, and its scope is its home's.
 4. *Publication* (``ChronicleStore.publish_telling``): quotes verified as a page's are, each covered task stamped
@@ -249,17 +249,12 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     # --- the read floor ------------------------------------------------------------------------------------------
     sorted_rows = coverage.sort_rows(root, reading, author, [(key[0], entry) for key, entry in picked.items()
                                                              if key not in sealed], lineage, opening_refs(ctx), selected)
-    left_rows = {name: _by_room(sorted_rows[name], stream_order=False) for name in (coverage.UNREAD, coverage.RUNNING)}
-    coverage.order_reader_groups(root, (*held_rows.values(), *(entries for rooms in left_rows.values()
-                                                              for entries in rooms.values())),
-                                 position=lambda entry: entry[2])
+    coverage.order_reader_groups(root, held_rows.values(), position=lambda entry: entry[2])
     for (holder, room), entries in held_rows.items():
         left.setdefault("held", []).append(_span(room, entries, holder=holder))
     for room, note in notes:
         if (room, "note:" + note) in sealed:
             left.setdefault("held", []).append({"id": note, "kind": "note", "holder": sealed[room, "note:" + note]})
-    for name, rooms in left_rows.items():
-        left.setdefault(name, []).extend(_span(room, entries) for room, entries in rooms.items())
     rooms_out: Dict[str, List[str]] = {}
     busy = set()
     if notes and coverage.delegated(author):  # a delegated author seals no note of running work either
@@ -336,8 +331,14 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     if hidden := [each for found in held_records if found["id"] in accept for each in coverage.untold(root, found, lineage)]:
         return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=hidden)
     taken, standing, quotes, fact = coverage.owner_words(
-        root, author, lineage, sorted_rows[coverage.READ] + sorted_rows[coverage.GIST] + sorted_rows[coverage.ENDED], quotes=quotes, told=told,
+        root, author, lineage, sorted_rows[coverage.READ] + sorted_rows[coverage.GIST], quotes=quotes, told=told,
         held=[found["id"] for found in held_records], unread=sorted_rows[coverage.UNREAD])
+    taken = coverage.with_facts(sorted_rows, taken, standing, beside=bool(members))
+    left_rows = {name: _by_room(sorted_rows[name], stream_order=False) for name in (coverage.UNREAD, coverage.RUNNING)}
+    coverage.order_reader_groups(root, (entries for rooms in left_rows.values() for entries in rooms.values()),
+                                 position=lambda entry: entry[2])
+    for name, rooms in left_rows.items():
+        left[name] = [*(_span(room, entries) for room, entries in rooms.items()), *left.get(name, ())]
     for room, entries in _by_room(taken).items():
         rooms_out[room] = [entry[0]["row_sha256"] for entry in entries] + rooms_out.get(room, [])
     # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however

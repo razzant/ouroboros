@@ -685,10 +685,10 @@ def test_the_hosts_facts_of_a_finished_work_go_with_its_end_and_a_told_conversat
         unread += [end] if name == "gist" else []
         task = {"id": f"tell{n:04d}", "type": "task", "chat_id": chat}
 
-        def write(ctx, start):
+        def write(ctx, start, text="The crates were counted.", **told):
             upto = {"from": _addr(start), "to": _addr(end)}
-            return (tell(ctx, text="The crates were counted.", room_id=str(chat), over=[upto], told=tag(asked)) if kind == "telling"
-                    else old(ctx, "page", text="The crates were counted.", room_id=str(chat), covers=upto, told=tag(asked)))
+            return (tell(ctx, text=text, room_id=str(chat), over=[upto], **told) if kind == "telling"
+                    else old(ctx, "page", text=text, room_id=str(chat), covers=upto, **told))
         if name == "report":  # never past something unread alone: who read nothing of it takes nothing
             alone = write(ctx_for(tmp_path, "blind001", room=chat), unread[0])
             assert (alone["ok"], alone["reason"]) == (False, "not_read") and sha(end) not in store.sealed_row_refs(str(chat))
@@ -696,7 +696,10 @@ def test_the_hosts_facts_of_a_finished_work_go_with_its_end_and_a_told_conversat
         ctx = ctx_for(tmp_path, task["id"], room=chat)
         ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
         reading.note_view(ctx, None, [{"role": "system", "content": mv.render_room(snapshot).replace("Forty crates.", "Forty")}])
-        told = write(ctx, asked)
+        if name == "silent":  # nor past the words of my human's that the record leaves open
+            beside = write(ctx, asked, "They asked for a count.")
+            assert beside["ok"] is (kind == "telling") and sha(end) not in store.sealed_row_refs(str(chat)), beside
+        told = write(ctx, asked, told=tag(asked))
         assert told["ok"], told
         record, sealed = store.get(told["node_id"]), store.sealed_row_refs(str(chat))
         assert {sha(row) for row in (asked, *said, *([] if name == "gist" else [end]))} <= sealed

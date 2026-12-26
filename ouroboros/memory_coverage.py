@@ -4,8 +4,8 @@ One floor for every writer and every kind (``sort_rows``, ``knows``): a record t
 whole or read, a row of the author's own work (its own bound output) and the opening that work was delivered; a
 finished work's task rows and established replies it takes through that work's gist when the gist was carried whole
 (``record["gists"]``), the host's facts of a finished work with its end, both kept apart from the rows read;
-everything else is left where it stood, and only a delegated author is kept from running work. ``bound`` applies it to a page's covers and names what stayed open with its exact
-readers; ``restrict`` rebuilds covers over exactly what is kept; a telling sorts its own rows the same way
+everything else is left where it stood, and only a delegated author is kept from running work. ``bound`` applies it
+to a page's covers and names what stayed open with its exact readers; ``restrict`` rebuilds covers over exactly what is kept; a telling sorts its own rows the same way
 (``tools.chronicle_telling``). ``foldable`` names the records a delegated part may not fold because they are another
 writer's.
 
@@ -151,9 +151,9 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     groups = sort_rows(
         root, record, author, placed, lineage, opening,
         selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
-    free, *words = owner_words(root, author, lineage, groups[READ] + groups[GIST] + groups[ENDED], quotes=quotes, told=told,
+    free, *words = owner_words(root, author, lineage, groups[READ] + groups[GIST], quotes=quotes, told=told,
                                unread=groups[UNREAD])
-    taken = {id(entry) for _room, entry in free}
+    taken = {id(entry) for _room, entry in with_facts(groups, free, words[0])}
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if delegated(author) and notes else set()
     kept = [entry for entry in rows if id(entry) in taken]
@@ -184,6 +184,19 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     if through := told_through(record, groups):
         out["through_gist"] = through
     return out, kept, left, words
+
+
+def with_facts(groups: Dict[str, Any], taken: List[_Placed], standing: Sequence[_Placed], *, beside: bool = False) -> List[_Placed]:
+    """The rows a record takes: ``taken`` and the host's facts of ended work (``ENDED``), which then leave ``UNREAD``. They go
+    beside something it tells (``taken``, or ``beside`` a record it stands over), or where nothing else it names stays open:
+    never past something unread, nor past my human's words it leaves ``standing``."""
+    facts = set(map(id, groups[ENDED]))
+    others = [placed for placed in groups[UNREAD] if id(placed) not in facts]
+    if not (taken or beside) and (others or groups[RUNNING] or standing):
+        groups[ENDED] = []
+        return taken
+    groups[UNREAD] = others
+    return taken + groups[ENDED]
 
 
 def told_through(record: Mapping[str, Any], groups: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -227,7 +240,7 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
               lineage: Optional[Mapping[str, Any]] = None, opening: Iterable[str] = (),
               selected: Optional[Mapping[str, Iterable[str]]] = None
               ) -> Dict[str, Any]:
-    """Each ``(room, (address, row, pos))`` under one of five names, for any writer:
+    """Each ``(room, (address, row, pos))`` under one of four names, for any writer, and some of the last under a fifth:
 
     - ``running``: a row of running work, for a delegated writer only (as ``bound_delegated`` keeps it): by the
       row's own task, or, for a row that names no task (the opening a work was given, found through its binding),
@@ -240,11 +253,10 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
     - ``gist``: a row of a finished work whose gist the writer was carried whole, at or before that gist: one that
       stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read, nor
       one another attempt of that work wrote (a Retry): that gist does not tell it;
-    - ``ended``: any other fact of the host's about a work that has ended (``ends`` says how), but the row that holds its
-      gist. Nobody retells these and no view draws them as rows, so nobody was ever shown one: they stayed open for good
-      after all of their conversation had been told, and its line with them. They go beside what the record tells, or
-      where nothing else it names stays open: never past something unread;
-    - ``unread``: the rest, a human row of such a work among them."""
+    - ``unread``: the rest, a human row of such a work among them;
+    - ``ended``: of these, the host's facts about a work that has ended (``ends`` says how), but the row that holds its gist.
+      Nobody retells them and no view draws them as rows, so nobody was ever shown one: they stayed open for good after all
+      of their conversation had been told, and its line with them (``with_facts`` says where they go)."""
     from ouroboros.dialogue_provenance import row_class
     from ouroboros.memory_inventory import membership_facts, row_meta, rooms_of_row
     from ouroboros.project_completion_facts import recorded_attempt
@@ -252,8 +264,8 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
 
     entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
     busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
-    gists, out, facts_beside = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}, []
-    projects, facts = _project_chats(root), cache(lambda: membership_facts(root))
+    gists, out, facts = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}, []
+    projects, members = _project_chats(root), cache(lambda: membership_facts(root))
     for room, entry in entries:
         address, row, pos = entry
         tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
@@ -265,7 +277,7 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
                 (selected or {}).get(address.get("row_sha256"), ())):
             name = RUNNING
         elif ((own and own in tasks and cls["author"].get("kind") != "human") or address.get("row_sha256") in first
-              or any(_shown_row(record, each, entry, cls["lane"], projects) for each in {room, *rooms_of_row(row_meta(row), facts())})):
+              or any(_shown_row(record, each, entry, cls["lane"], projects) for each in {room, *rooms_of_row(row_meta(row), members())})):
             name = READ  # in any room where it stands
         elif told is not None and (cls["lane"] != 1 or cls["author"].get("kind") == "ouroboros"
                                    and pos in (told.get("replies") or {}).get(room, ())):
@@ -274,12 +286,9 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
             name = UNREAD
         out[name].append((room, entry))
         if name == UNREAD and cls["lane"] != 1 and cls["author"].get("kind") == "host" and not row.get("wake_summary"):
-            facts_beside.append(out[name][-1])
-    beside = out[READ] or out[GIST] or len(facts_beside) == len(out[UNREAD]) and not out[RUNNING]
-    ends = _ended(root, {_work(entry[1]) for _room, entry in facts_beside} if beside else ())
-    ended = [placed for placed in facts_beside if _work(placed[1][1]) in ends]
-    gone = set(map(id, ended))
-    return {**out, ENDED: ended, UNREAD: [placed for placed in out[UNREAD] if id(placed) not in gone], "ends": ends}
+            facts.append(out[name][-1])
+    ends = _ended(root, {_work(entry[1]) for _room, entry in facts})
+    return {**out, ENDED: [placed for placed in facts if _work(placed[1][1]) in ends], "ends": ends}
 
 
 def message_code(address: Any) -> str:
