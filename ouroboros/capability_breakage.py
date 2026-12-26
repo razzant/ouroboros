@@ -90,11 +90,14 @@ def _root(tool_ctx: Any) -> pathlib.Path:
                         or getattr(tool_ctx, "drive_root", "") or ".")
 
 
-def _card(server_id: Any, sign_in: bool) -> str:
+def _card(server_id: Any, sign_in: bool, *, listable: bool = False) -> str:
     """Where the owner acts on one server: its card as a ``send_links`` place (``link_actions``), and whether a sign-in
-    is open there; without one, the card is its settings."""
+    is open there; without one, the card is its settings. ``listable``: nothing but the server's answer is missing, so
+    the line also names the card's Refresh as a command of the mind's own."""
     where = "sign-in open there" if sign_in else "settings; no sign-in open"
-    return f"its card: send_links place mcp-server/{server_id} ({where})"
+    way = (f"; to ask it for its tools again: python -m ouroboros.cli mcp refresh --server-id {server_id} "
+           "(run_command, cwd system_repo)") if listable else ""
+    return f"its card: send_links place mcp-server/{server_id} ({where}){way}"
 
 
 def _server_line(cfg: Any, catalog: dict, mcp_oauth: Any, facts: Dict[str, Any]) -> Tuple[List[str], str, str]:
@@ -130,7 +133,8 @@ def _server_line(cfg: Any, catalog: dict, mcp_oauth: Any, facts: Dict[str, Any])
         f"listed at {_utc(attempt.get('at'))}" if attempt.get("ok") is True else "",
         ("signed out" if signed_out else f"signed in {_since(sign_in.get('since'))}") if sign_in else "",
     ))) or "no current failure recorded"
-    return problems, positive, _card(cfg.id, bool(sign_in) and facts.get("sign_in_supported", False))
+    refused = required or sign_in.get("reason") == "insufficient_scope" or getattr(cfg, "skill_error", "")
+    return problems, positive, _card(cfg.id, bool(sign_in) and facts.get("sign_in_supported", False), listable=not refused)
 
 
 def _mcp_facts(*, refresh: bool = True) -> Observed:
