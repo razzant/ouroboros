@@ -1,4 +1,6 @@
-"""Cold dispute inputs over the existing review ledger and attempt state.
+"""Gathers the earlier review rounds of a task, from any checkout and from the works it continues.
+
+Cold dispute inputs over the existing review ledger and attempt state.
 
 One dispute per task (owner decision 6A, 09.10): every review record of this exact
 task, from any checkout or repository, each keeping its own subject as attribution;

@@ -674,9 +674,11 @@ def _stop_repo_writers(reason: str) -> list[str]:
         drain_repo_writers,
         kill_workers_for_update,
         open_repo_writer_admission,
+        repo_writer_gate_held,
     )
 
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
+    held = repo_writer_gate_held()  # an earlier refused stop still holds work: this one opens nothing it did not close
     close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
     blocked = [f"active:{label}" for label in drain_repo_writers()]
@@ -688,8 +690,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
     if blocked:
         open_repo_writer_admission()
         return blocked
-    from supervisor import workers as worker_state
-    from supervisor import restart_retention as returns
+    from supervisor import restart_retention as returns, workers as worker_state
 
     try:
         with worker_state._queue_lock:
@@ -737,6 +738,8 @@ def _stop_repo_writers(reason: str) -> list[str]:
         preserve_running_task_ids=preserve_running_task_ids,
     )
     if survivors:
+        if not held and survivors[0].startswith("services: "):
+            open_repo_writer_admission()  # refused before any work was asked to end: the gate stays as this stop found it
         return survivors
     update_returns["quiesced"] = True  # every author ended: its saved work may go back, whatever service does not end
     try:
@@ -813,7 +816,7 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
                  "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
                  "name what may still be running.")
     else:
-        error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
+        error = ("Nothing was applied: background maintenance, a handoff or a service's record had not settled. This attempt stopped "
                  f"no work.{files} Try again later.")
     return JSONResponse(
         {
@@ -1165,7 +1168,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
     if not ensure_assisted_resolver_ready(base_sha):
         blockers = kill_workers_for_update(
             result_reason="Assisted update resolver did not become ready.",
-            terminal_status="interrupted",
+            terminal_status="interrupted", goes_on=True,
         )
         if blockers:
             # Even with hung writers the tree itself was never touched: bring the

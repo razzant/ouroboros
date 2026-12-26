@@ -1,4 +1,6 @@
-"""Visible lifecycle import of current boot state, never a reader fallback.
+"""Brings what an earlier version saved up to date at a start (state/migrations.json).
+
+Visible lifecycle import of current boot state, never a reader fallback.
 
 Run before producers on every startup door: ``ensure_current_store`` opens or creates
 ``state/current.sqlite`` (the one importer; legacy reconcile is a named job in
