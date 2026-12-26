@@ -276,24 +276,35 @@ The receipt then says what later starts will hold: each telling in place of what
 | 3 | `work_final` * | All replies of a finished focus in this room, if none of them is protected | The gist, if this is shorter. |
 | 3 | `remote_last` | The gists there | At most the first sentence of the last one. Numbers and my human's words stay. |
 | 4 | `story_ordinary` * | The records of my story that have a lead | Their first sentences. |
-| after 4 | `story_openings` | Unmarked records of my story | Their openings. |
-| then | `story_openings`, its second step | The pages, parts and tellings of my story, marked ones too, except tellings across conversations | Their bare addresses. |
-| then | `room_emergency` | The old retellings of each room | One line for each room. |
-| then | `room_emergency` to `protected_replies` | Ordinary rows in this room, then task lines that alone still hold a gist, then the protected replies: my last one and those my human answered | Openings of the rows, the number of the tasks, and for a protected reply the gist of its focus or, without a shorter one, its opening. |
-| after that | `remote_count` to `room_ranges` | My other conversations, the list of my story, and the rows again | Numbers, bare addresses and ranges. |
-| last | `owner` | My human's words | See "My human's words come last". |
+| after 4 | `story_openings` | What of my story is not at its shortest yet, the oldest first | An opening for a record without a lead, an account too, then bare addresses for pages, parts and tellings of one conversation. |
+| then, all at once | `room_emergency` to `room_ranges`, and my human's words elsewhere | All that is left but my human's quotes on my records and their words in this room | Openings, addresses, numbers and ranges. |
+| last | `owner` | Those quotes, then those words | See "My human's words come last". |
 
-The steps after 4 reach my tellings and the lines of conversations too. Only a window that is too small or the target of a chosen Nano goes that far.
+A protected reply is my last one or one my human answered. Only a window that is too small or the target of a chosen Nano goes past step 4.
 
-**The short pass.** If the forms that keep a telling of mine or a fact of the host are enough on their own, only these are used (`ORDINARY_STAGES`, the rows marked * above). This pass stops as soon as the view fits, so my story may be reduced to first sentences while untold words elsewhere stay whole.
+**A range** stands for rows of this room in one line: their number by kind, their time and a reader. It takes in the rows that stand by their address, the finished works that stand by theirs, and rows shorter than their address would be. A work that still stands by its gist stays beside it.
+
+**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then five sides take turns, each from its newest end:
+
+1. the rows of this conversation, whole;
+2. a line with the gist for each of its finished works, beside my notes here;
+3. my human's words elsewhere;
+4. the accounts I selected;
+5. a line for each of my other conversations, then its earlier results.
+
+The next piece goes to the side that has got the least so far. So each may have an equal part of the room, and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an equal part waits behind its side: a huge paste holds up nothing. The other forms return last. Past step 4 nothing of my story returns while a side still waits, because its crumbs would change the beginning of every request.
+
+Where my tellings fit, the room beside them therefore goes to fresh replies, to earlier results elsewhere and to accounts before old pages. Where they do not fit, little changes at first: what stood by a telling of mine, such as whole replies of a finished work and accounts, takes back no more than was missing when words told nowhere began to go. The tighter the window, the more equal the parts. So a room silent for weeks still shows its own talk, a room loses the results of its works one by one, the oldest first, and neither old words from elsewhere nor a busy chat pushes out the rest. What the target of a chosen Low took stays short where the window cuts further. A running work narrows by the same rule, and what it showed shorter does not grow back.
+
+**The short pass.** If the forms that keep a telling of mine or a fact of the host are enough on their own, only these are used (`ORDINARY_STAGES`, the rows marked * above). So my story may be reduced to first sentences while untold words elsewhere stay whole.
 
 **Within a stage** one kind of thing yields after another, for example all replies of mine in this room before the words of other people here. Among things of one kind the one untouched for longest yields first, and a record of the story counts by its newest row. Notes of this room that no page holds yield with the story and after it. A note in another conversation shrinks with the line of that conversation.
 
 **My human's words come last.** Inside this last group the order is:
 
 1. A message of mine in this room that passes their words on verbatim. It counts as theirs and yields first in this group. In another room such a message may yield with my own untold words. Nowhere does a gist stand for it.
-2. Their open words in other rooms, the word they said earliest first. Such a word becomes one line with its time, id and size, unless it is itself no longer than that line.
-3. Their quotes on my records, again the earliest first. A quote leaves no line, because the record that carried it still opens it. A quote counts by the time of its own row, not by the page that carries it, and until this stage quotes stay beside the pointers of my story. What a record only keeps from records below it (`told.kept`) yields here as well, on an account and on a telling across conversations.
+2. Their open words in other rooms. They become one line each with its time, id and size and come back by turns, the newest first. Where these lines would weigh more than the words, the words stay.
+3. Their quotes on my records, the earliest first and only as many as it takes when all else is taken. A quote leaves no line, because the record that carried it still opens it. A quote counts by the time of its own row, not by the page that carries it, and until this stage quotes stay beside the pointers of my story. What a record only keeps from records below it (`told.kept`) yields here as well, on an account and on a telling across conversations.
 4. Their open words in this room and the sealed ones of a Project. They yield only when the window itself cannot hold them.
 
 **The last form, in Nano alone** (`last_forms`), shows these words by their number, with a reader. It is tried in two situations:
