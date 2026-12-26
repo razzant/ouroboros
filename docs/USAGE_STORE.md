@@ -856,7 +856,8 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
   empty key the rest of `global`. So a writer in between loses nothing and is counted
   once, and of two counts at a time only one lands. Older days stay as they are, and
   `since` never moves forward. A count that fails or is cut short changes nothing that
-  was counted and is owed to the next start.
+  was counted and is owed to the save of a first monthly sum or to the next start. The
+  page says "Counting" only while one runs in the server's process (`count_runs`).
 - **Before it lands.** The save of a first monthly sum counts the days before it is
   written (`sum_zone`). After a return from an older version the gates go on with the
   days as they stand. A month nobody counted, as in another data root an older version

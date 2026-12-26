@@ -16,6 +16,7 @@ writers and adds what the stored rows lack (``recount``).
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import json
 import logging
@@ -23,7 +24,7 @@ import threading
 import time
 from dataclasses import replace
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from ouroboros._usage_money import ZERO_CASH, change_cash, exact_money
 from ouroboros._usage_rows import Bucket, _with_limit, row_ts_epoch, spend_delta
@@ -55,6 +56,7 @@ _CALLS_SQL = """SELECT kind, state, provider, final, known, flags, COUNT(*) AS c
     f"substr({stamp}, 1, 14) || (substr({stamp}, 15, 2) / 15) || substr({stamp}, -6)"
     for stamp in ("ts_reserved", "ts_dispatched", "ts_last"))
 _PAGE_ROWS = 5_000  # the rows of one capture (``store_capture``)
+_AT_WORK: List[None] = []  # one entry for each count this process is making now (``count_runs``)
 
 
 def machine_zone() -> str:
@@ -212,6 +214,22 @@ def born_days() -> Dict[str, Any]:
     return {"zone": zone, "since": _first_month(zone), "counted": utc_now_iso()}
 
 
+def count_runs(days: Optional[Mapping[str, Any]]) -> bool:
+    """Whether these days (``days_meta``'s answer) wait for a first count that this process is making now. One that failed
+    is waited for by nobody: the save of a first sum makes its own (``sum_zone``)."""
+    return bool(_AT_WORK) and not (days or {}).get("counted")
+
+
+@contextlib.contextmanager
+def _at_work() -> Iterator[None]:
+    _AT_WORK.append(None)
+    try:
+        yield
+    finally:
+        _AT_WORK.pop()
+
+
+@_at_work()
 def recount(drive_root: Any, zone: str = "") -> bool:
     """Bring the day rows to what the calls say, cut in ``zone`` (else the zone in force), beside live writers; True
     when this count landed.
@@ -267,7 +285,7 @@ def recount(drive_root: Any, zone: str = "") -> bool:
 def start_count(drive_root: Any) -> threading.Thread:
     """``recount`` on a thread of its own beside a start, which never waits for it: the first start of this version and
     a return from an older one read two months of calls, any other finds nothing owed. A failure is logged and leaves
-    the count to the next start."""
+    the count to the save of a first monthly sum or to the next start."""
 
     def count() -> None:
         began = time.time()
@@ -308,7 +326,7 @@ def month_facts(drive_root: Any) -> Dict[str, Any]:
 
     - ``key`` str: the month now, ``"2026-12"``, in ``zone`` str, the IANA name every date here is shown in;
     - ``limit_usd`` float or None: the monthly sum; None while no month rules, and the rest is said all the same;
-    - ``counting`` bool: the first count has not landed, so the four amounts below are None for a moment;
+    - ``counting`` bool: the first count runs now, so the four amounts below are None for a moment (``count_runs``);
     - ``spent_usd`` float or None: the month's known spend, confirmed and estimated;
     - ``left_usd`` float or None: what the limit still admits, 0.0 once it is reached; None without a limit;
     - ``unpriced`` int or None: this month's paid calls without a known price, which are in no sum;
@@ -327,7 +345,7 @@ def month_facts(drive_root: Any) -> Dict[str, Any]:
         with usage_store.read(drive_root, allow_stale=True) as txn:
             days = txn.days_meta()
             sums = txn.day_sums(month_key(now, zone_in_force(days)))
-        counting = sums is None
+        counting = count_runs(days)
     except (UsageAccountingError, OSError):
         pass  # the readers of the limit beside this one log the same failure; here it is an unknown amount
     zone, limit = zone_in_force(days), monthly.limit_usd if monthly else None

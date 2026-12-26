@@ -282,7 +282,9 @@ def test_a_count_midnight_and_a_new_month_each_make_a_new_state_without_a_write_
     monkeypatch.setattr(publication, "time", SimpleNamespace(time=lambda: clock.time(), time_ns=time.time_ns))
     counted(None)
     first = publication._usage_revision(str(install))
-    assert publication._usage_revision(str(install)) == first
+    with usage_days._at_work():
+        assert publication._usage_revision(str(install)) != first, "the page says that a count runs"
+    assert publication._usage_revision(str(install)) == first, "and no longer says it of one that failed"
     counted("2026-12-22T00:20:01+03:00")
     landed = publication._usage_revision(str(install))
     assert landed != first and landed[:2] == first[:2], "the count wrote no call"

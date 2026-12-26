@@ -200,19 +200,19 @@ def test_the_months_facts_are_said_with_and_without_a_limit(root):
     assert (facts(root)["left_usd"], facts(root)["lasts_until"]) == (0.0, None)
 
 
+UNKNOWN = dict.fromkeys(("spent_usd", "left_usd", "unpriced", "lasts_until"))
+
+
+def busy(*_args, **_kwargs):
+    raise UsageLockUnavailable("busy", reason="contention")
+
+
 def test_an_amount_nobody_can_know_yet_is_none_and_never_zero(root, monkeypatch):
-    store_days(root, {}, counted=None)
     set_month(root, 20)
-    unknown = dict.fromkeys(("spent_usd", "left_usd", "unpriced", "lasts_until"))
-    said = facts(root)
-    assert said["counting"] is True and said["limit_usd"] == 20.0 and {key: said[key] for key in unknown} == unknown
-
-    def busy(*_args, **_kwargs):
-        raise UsageLockUnavailable("busy", reason="contention")
-
+    store_days(root, {}, counted=None)
+    assert {**facts(root), **UNKNOWN} == facts(root) and facts(root)["limit_usd"] == 20.0
     monkeypatch.setattr(usage_store, "read", busy)
-    said = facts(root)
-    assert said["counting"] is False and {key: said[key] for key in unknown} == unknown
+    assert {**facts(root), **UNKNOWN, "counting": False} == facts(root)
 
 
 def test_a_sum_is_frozen_in_the_zone_of_the_page_that_first_saved_it(root, monkeypatch):
@@ -451,7 +451,6 @@ def test_a_count_that_died_is_owed_whole_and_gates_read_the_calls_until_it_lands
     set_month(root, 20)
     with usage_store.read(root) as txn:
         assert txn.days_meta() == {**DAYS, "counted": None} and txn.limit_bucket().cash[0] == Decimal("15")
-    assert usage_days.month_facts(root)["counting"] is True
     clock[0] = instant("2027-02-05T10:00:00+03:00")  # nobody started it again before February
     assert usage_days.recount(root) is True
     assert spent(root) == {**BEFORE, "2026-12|21": 1}
@@ -524,6 +523,24 @@ def test_no_start_waits_for_the_count_and_a_failed_one_is_left_to_the_next(uncou
     assert steps.index('("usage_store", _usage_store)') < steps.index('usage_days.start_count(lifespan_drive_root)')
 
 
+def test_counting_is_said_while_a_count_runs_and_after_a_failed_one_a_first_sum_can_be_set(uncounted, monkeypatch):
+    """Otherwise one busy moment at a start would leave the page at "Counting…", taking no sum, until the next start."""
+    root, count, seen = uncounted, usage_days._count_calls, []
+
+    def fails(*_args):
+        seen.append(facts(root))
+        busy()
+
+    assert facts(root)["counting"] is False, "nobody counts yet"
+    monkeypatch.setattr(usage_days, "_count_calls", fails)
+    usage_days.start_count(root).join(20)
+    during, after = seen.pop(), facts(root)
+    assert during == {**after, "counting": True} and after == {**after, **UNKNOWN, "counting": False}
+    monkeypatch.setattr(usage_days, "_count_calls", count)
+    assert usage_days.sum_zone(root, "Europe/Moscow") == "Europe/Moscow"  # what the save of a first sum does
+    assert (facts(root)["counting"], facts(root)["spent_usd"]) == (False, 14.0)
+
+
 # ---- what the limit in force is measured against ------------------------------------------------------------------
 
 def test_without_a_monthly_sum_the_days_change_no_answer(uncounted):
@@ -593,6 +610,23 @@ def test_a_late_price_corrects_the_day_and_month_that_admitted_the_call(root, cl
         assert txn.limit_bucket().rows == 0 and txn.month_bucket("2026-12").cash[0] == 3
 
 
+def test_a_delegated_sessions_dollars_count_in_the_month_they_were_written_down(root, clock):
+    """A session has no reservation: its one row comes at the end, and beside a subscription it can carry real cash."""
+    def session(run, usd):
+        ua.record_subscription_session(run, drive_root=root, route="claude-code", task_id="r", root_task_id="r", spend_usd=usd)
+
+    set_month(root, 20)
+    clock[0] = instant("2026-12-31T23:59:59+03:00")
+    session("on the plan", None)
+    session("on credits", 18.5)
+    said = usage_days.month_facts(root)
+    assert (said["spent_usd"], said["left_usd"], said["unpriced"]) == (18.5, 1.5, 0)
+    clock[0] += 1
+    session("next month", 3)
+    assert spent(root) == {"2026-12|31": 18.5, "2027-01|01": 3}
+    assert (usage_days.month_facts(root)["left_usd"], ua.usage_projection(root)["remaining_known_usd"]) == (17.0, 17.0)
+
+
 def test_a_month_before_the_first_counted_one_is_read_from_the_calls(root, clock):
     """A clock set back by months names a month the days do not hold; its money is not nothing."""
     write_call(root, "october", "2026-10-03T10:00:00+00:00", 7)
@@ -601,15 +635,14 @@ def test_a_month_before_the_first_counted_one_is_read_from_the_calls(root, clock
     write_call(root, "today", "2026-10-15T07:00:00+00:00", 4)
     with usage_store.read(root) as txn:
         assert txn.limit_bucket().cash[0] == 11
-    assert usage_days.month_facts(root)["counting"] is True
+    said = usage_days.month_facts(root)
+    assert said == {**said, **UNKNOWN, "counting": False}, "not nothing: unknown, and nothing is being counted"
 
 
 def _asks_for_the_limits_money(node):
-    """``txn.summary()``, ``txn.totals()`` or ``txn.exceeds_limit(limit)``: no root and no group named."""
-    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name) and node.func.value.id in ("txn", "view")
-            and (node.func.attr in ("summary", "totals") and not node.args or node.func.attr == "exceeds_limit" and len(node.args) == 1)
-            and not node.keywords)
+    """``.summary()``, ``.totals()`` or ``.exceeds_limit(limit)`` of anything: no root and no group named."""
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and not node.keywords
+            and (node.func.attr, len(node.args)) in {("summary", 0), ("totals", 0), ("exceeds_limit", 1)})
 
 
 def test_only_readers_of_the_limit_ask_the_store_without_an_address():
@@ -618,8 +651,8 @@ def test_only_readers_of_the_limit_ask_the_store_without_an_address():
     callers = {}
     for path in (path for folder in ("ouroboros", "supervisor", "scripts") for path in sorted((REPO / folder).rglob("*.py"))):
         source = path.read_text(encoding="utf-8")
-        if not any(name in source for name in (".summary(", ".totals(", ".exceeds_limit(")):
-            continue
+        if not any(name in source for name in ("usage_store", "exceeds_limit")):
+            continue  # its words of these names belong to something else than the ledger
         for function in ast.walk(parse(source)):
             if isinstance(function, ast.FunctionDef) and any(_asks_for_the_limits_money(node) for node in ast.walk(function)):
                 callers.setdefault(path.relative_to(REPO).as_posix(), set()).add(function.name)

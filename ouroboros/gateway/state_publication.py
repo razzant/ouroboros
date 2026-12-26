@@ -182,19 +182,19 @@ def _store_revision(root: str) -> Any:
 
 
 def _usage_revision(root: str) -> Any:
-    """The ledger's marker and what moves the month's facts without a write of a call: a landed count of the days, and
-    the local day itself (at midnight a day is complete, on the first the month is another one)."""
+    """The ledger's marker and what moves the month's facts without a write of a call: a count of the days that runs,
+    lands or fails, and the local day itself (at midnight a day is complete, on the first the month is another one)."""
     from ouroboros import store, usage_store
     from ouroboros.budget_period import day_key
     from ouroboros.store_access import published_usage_reads
-    from ouroboros.usage_days import zone_in_force
+    from ouroboros.usage_days import count_runs, zone_in_force
 
     try:
         if published_usage_reads() and store.file_identity(pathlib.Path(root) / usage_store.STORE_REL) is None:
             return ()  # An absent ledger is not a failed marker read; publication changes the key.
         with usage_store.read(root, allow_stale=True) as txn:
             days = txn.days_meta()
-            return (*txn.marker(), (days or {}).get("counted"), day_key(time.time(), zone_in_force(days)))
+            return (*txn.marker(), (days or {}).get("counted"), count_runs(days), day_key(time.time(), zone_in_force(days)))
     except Exception:
         return None
 
