@@ -1023,13 +1023,12 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
     from supervisor.update_recovery import stash_recovery_details
 
     result = restore_stash_with_marker(tx, context)
-    note = result.note
-    if result.complete:
-        cleared = clear_update_tx()
-        if cleared is None:
-            note = (note + "; " if note else "") + "the update transaction marker remains while another transition is active"
-        elif not cleared:
-            note = (note + "; " if note else "") + "the update transaction marker could not be cleared"
+    cleared = clear_update_tx() if result.complete else False
+    note = result.note if cleared is True else result.as_recorded(str(tx.get("stash_sha") or "")).note
+    if result.complete and cleared is not True:
+        reason = ("the update transaction marker remains while another transition is active" if cleared is None
+                  else "the update transaction marker could not be cleared")
+        note = "; ".join(filter(None, (note, reason)))
     return stash_recovery_details(tx, note)
 
 

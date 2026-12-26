@@ -24,8 +24,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.git_observation import local_git_objects
 from supervisor import git_ops as _g
 from supervisor.update_recovery import (
-    StashRestoreResult, carrier_projection_inventory, inert_boot_stash, recorded_stash_note, stash_recovery_note,
-    stash_recovery_command as stash_recovery_command,
+    StashRestoreResult, carrier_projection_inventory, inert_boot_stash, partial_apply_refusal, present_stash_files,
+    recorded_stash_note, stash_recovery_note, stash_recovery_command as stash_recovery_command,
 )
 
 _MERGE_NEUTRAL_FLAGS = ("-c", "rerere.enabled=false")
@@ -575,6 +575,8 @@ def restore_update_stash(
     if refusal := check_ignored():
         return StashRestoreResult("preserved", f"Automatic restore stopped: {refusal}\n{recovery}.",
                                   {"ignored_transition_refusal": refusal})
+    stash_files = partial(present_stash_files, _git_run, _g.current_repo_dir(), stash_sha)
+    before = stash_files()
     rc, stdout, stderr = _g.git_capture(["git", "stash", "apply", stash_sha])
     evidence = {"apply_returncode": rc, "stdout": stdout, "stderr": stderr}
     if rc == 0:
@@ -607,7 +609,12 @@ def restore_update_stash(
         return StashRestoreResult("incomplete", f"{note}\nPartial-apply cleanup was not verified: {status_error or dirty}", evidence)
     if refusal := check_ignored():
         evidence["ignored_transition_refusal"] = refusal
-        return StashRestoreResult("preserved", f"{note}\nManual restore not offered: {refusal}", evidence)
+    partial_refusal, leftovers = partial_apply_refusal(before, stash_files())
+    if partial_refusal:
+        evidence.update(partial_apply_refusal=partial_refusal, leftover_stash_paths_hex=leftovers)
+    if refusal or partial_refusal:
+        why = "\n".join(filter(None, (refusal, partial_refusal)))
+        return StashRestoreResult("preserved", f"{note}\nManual restore not offered: {why}", evidence)
     note = note.replace(recovery, stash_recovery_note(stash_sha, offer_apply=True), 1)
     return StashRestoreResult("preserved", note, evidence, manual_apply_safe=True)
 
