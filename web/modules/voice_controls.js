@@ -18,6 +18,7 @@ import { setDictationOffer } from './composer_plus.js';
 import { createDictation } from './dictation.js';
 import { openDictationChooser } from './dictation_chooser.js';
 import { registerReadAloud } from './read_aloud.js';
+import { takesTyping } from './selection_lifecycle.js';
 import { getSpeech } from './speech_providers.js';
 
 const ACTIVE = new Set(['permission', 'recording', 'transcribing']);
@@ -81,10 +82,13 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
         return { value: input.value, revision, start, end: input.selectionEnd ?? start };
     };
 
-    function insertAt(text, start, end) {
-        input.setSelectionRange?.(start, end);
-        composer.insertAtCursor(spacedWords(input.value.slice(0, start) + input.value.slice(end), start, text));
+    function insertAt(text, start, end, focus = true) {
+        composer.insertAtCursor(spacedWords(input.value.slice(0, start) + input.value.slice(end), start, text), { start, end, focus });
     }
+
+    /** Words that come once their transcription ends are nobody's press: they take the cursor to the draft unless the
+     *  person types elsewhere by now (those keys, and their Enter, must not land here) or something covers the room. */
+    const cursorFree = () => !covered() && (doc.activeElement === input || !takesTyping(doc.activeElement));
 
     function closeOffer() {
         disposeOfferFade?.();
@@ -194,7 +198,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
             render(stream);
         },
         onTranscript(result) {
-            if (result.kind === 'insert') insertAt(result.text, result.start, result.end);
+            if (result.kind === 'insert') insertAt(result.text, result.start, result.end, cursorFree());
             else if (result.kind === 'offer') showOffer(result.text);
         },
     });

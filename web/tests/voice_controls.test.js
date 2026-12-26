@@ -1,7 +1,7 @@
 // The dictation mic in a room's composer (voice_controls.js): present only while the chosen engine can run here, the
-// recording face, words at the caret saved at Stop or an Insert/Copy offer when the draft moved, Esc / Panic / the
-// room hiding or covered / the engine leaving, the engine menu, "+" → Add dictation… and the gesture order with the
-// real dictation controller.
+// recording face, words at the caret saved at Stop or an Insert/Copy offer when the draft moved, the cursor they take or
+// leave, Esc / Panic / the room hiding or covered / the engine leaving, the engine menu, "+" → Add dictation… and the
+// gesture order with the real dictation controller.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindComposerPlus } from '../modules/composer_plus.js';
@@ -29,10 +29,11 @@ function room() {
     const wrap = el('div', { className: 'chat-input-wrap' }, el('div', { className: 'chat-text-row' }, plus, input, slot));
     const page = el('div', { className: 'page active' }, wrap);
     doc.body.append(page);
-    const composer = { input, voiceSlot: slot, insertAtCursor(text) {
-        const { selectionStart: start, selectionEnd: end } = input;
+    const composer = { input, voiceSlot: slot, insertAtCursor(text, { start = input.selectionStart, end = input.selectionEnd, focus = true } = {}) {
         input.value = input.value.slice(0, start) + text + input.value.slice(end);
-        input.selectionStart = input.selectionEnd = start + text.length;
+        // An engine leaves the caret at the end of a value written without one.
+        input.selectionStart = input.selectionEnd = focus ? start + text.length : input.value.length;
+        if (focus) input.focus();
     } };
     return { ...env, input, slot, wrap, page, composer };
 }
@@ -261,6 +262,40 @@ test('a covered room lets the microphone go at once, though its field keeps its 
         assert.equal(r.input.value, 'Milk');
         dispose();
         assert.equal(r.page.listenerCount(), 0, 'a room taken down leaves nothing listening on its root');
+    } finally { r.restore(); }
+});
+
+test('words that come late take the cursor from no other field and into no covered room; Insert is a press and takes it', () => {
+    const r = room();
+    try {
+        const { doc, el, input } = r;
+        const fake = fakeDictation();
+        bindVoiceControls({ composer: r.composer, speech: speechHub([LIVE], LIVE.key), makeDictation: fake.make });
+        const find = el('input', { attrs: { type: 'search' } }), answer = el('textarea'), frame = el('iframe'), pin = el('button');
+        r.page.append(answer);
+        doc.body.append(find, frame, pin);
+        const lands = (at) => {
+            input.value = 'Buy  today';
+            at.focus();
+            fake.opts.onTranscript({ kind: 'insert', text: 'milk', start: 4, end: 4 });
+            assert.equal(input.value, 'Buy milk today', 'the words go in at the caret saved at Stop');
+            return doc.activeElement;
+        };
+        for (const [name, field] of [['the room\'s own answer', answer], ['a field outside it', find], ['a frame', frame]]) {
+            assert.equal(lands(field), field, `${name} keeps the cursor, and with it the next keys and Enter`);
+        }
+        for (const at of [input, pin, doc.body]) {
+            assert.equal(lands(at), input, 'typed nowhere else: the draft takes the cursor, as ever');
+            assert.equal(input.selectionStart, 8, 'the caret after the words');
+        }
+        coverRoom(r.page);
+        assert.equal(lands(pin), pin, 'a covered room calls no focus behind what covers it');
+        coverRoom(r.page, false);
+        find.focus();
+        fake.opts.onTranscript({ kind: 'offer', text: 'and eggs' });
+        assert.equal(doc.activeElement, find, 'an offer waits');
+        r.wrap.querySelector('.voice-offer-actions').children[0].click();
+        assert.equal(doc.activeElement, input, 'its Insert is a press for the draft');
     } finally { r.restore(); }
 });
 
