@@ -1991,14 +1991,15 @@ def _folder_copy(tmp_path, layout):
     return root, area, "turn-1"
 
 
-@pytest.mark.parametrize("layout", ["skill", "thread", "thread_home_gone"])
-def test_a_folders_copy_leaves_with_its_ended_task_on_its_own_capture(tmp_path, monkeypatch, layout):
+@pytest.mark.parametrize("layout, own_run", [("skill", False), ("thread", False), ("thread_home_gone", False),
+                                             ("thread_home_gone", True)])
+def test_a_folders_copy_leaves_with_its_ended_task_on_its_own_capture(tmp_path, monkeypatch, layout, own_run):
     """No Git holds such a copy, so its seat's own capture is its save, against the view it was copied from. It gets it as a
     Git tree's copy does: past the retention term, once its task is over, with a receipt where the operation's reader
-    looks."""
+    looks. A copy whose own run ended goes the same way when a cleanup removed the home that run's capture needs."""
     root, area, operation = _folder_copy(tmp_path, layout)
     seed_result(root, TASK, {"status": "completed"})
-    _custody(monkeypatch)
+    _custody(monkeypatch, settled=[area] if own_run else [])
     assert _held(rp.prune_review_checkouts(root, set())) == ["younger_than_retention"] and rc._receipt(root, TASK, operation) == {}
     report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
     assert (report["released"], report["errors"]) == (1, []) and not area.exists()
@@ -2011,7 +2012,7 @@ def test_a_folders_copy_leaves_with_its_ended_task_on_its_own_capture(tmp_path, 
 @pytest.mark.parametrize("obstacle, reasons", [
     ("owner_live", ["capture_unproven"]), ("pseudo_owner", ["capture_unproven"]), ("remote_seat", ["capture_unproven"]),
     ("unknown_kind", ["capture_unproven"] * 2), ("run_open_elsewhere", ["run_open"]),
-    ("nothing_to_compare_with", ["capture_unproven", "capture_failed"])])
+    ("nothing_to_compare_with", ["capture_failed"] * 2)])
 def test_a_folders_copy_stays_while_it_can_be_used_or_its_capture_fails(tmp_path, monkeypatch, obstacle, reasons):
     """The same conditions hold a folder's copy as a Git tree's, and a capture that fails keeps it, pass after pass."""
     root, area, _operation = _folder_copy(tmp_path, "skill")

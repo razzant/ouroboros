@@ -275,7 +275,7 @@ def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, ma
     elif not (auto := prepare_review_seat_release(pathlib.Path(data_root), task_id, area, reader, marker=named)).get("ok"):
         return {}, str(auto.get("reason") or CAPTURE_UNPROVEN)
     receipt = _receipt(data_root, task_id, operation)  # only what the pass itself will read counts
-    return receipt, "" if receipt.get("status") in _RECEIPTED else CAPTURE_UNPROVEN
+    return receipt, "" if receipt.get("status") in _RECEIPTED else str(receipt.get("status") or CAPTURE_UNPROVEN)
 
 
 def _checkout_entries(base: pathlib.Path) -> list:
@@ -822,19 +822,21 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             # author's staged candidate for the reviewer's work.
             basis, local = marker.get("source") or {}, not marker.get("remote")
             local_git = local and basis.get("kind") == "git_tree" and bool(basis.get("tree"))
+            folder = local and basis.get("kind") in ("directory", "workspace")
             if (over or receipt.get("status") == "capture_failed") and operation and not (
                     unmade or receipt.get("status") in _RECEIPTED):
                 _capture_locked(data_root, task_id, operation, release=False)  # the run ended unobserved
                 receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts
-                if not receipt and not (over and local_git):  # nothing was saved (a full volume): a later pass
+                homeless = not (seat_dir(data_root, task_id, operation) / "checking.json").exists()  # a cleanup removed it
+                if not receipt and not (over and (local_git or folder and homeless)):  # a full volume: a later pass
                     return stays("capture_failed")
             saved = unmade or receipt.get("status") in _RECEIPTED  # nothing of a reviewer's is left to save
-            folder = local and basis.get("kind") in ("directory", "workspace") and not receipt  # a failed save: retried above
+            folder = folder and not receipt  # a failed save was retried above
             ended, since = (None, "") if saved or over or not (local_git or folder) else _ended_task_hold(
                 data_root, home, marker, snapshot, proven, lambda task: task in live())  # "": nobody can use the copy
             if ended:
                 return stays(ended, since)
-            if saved or over and local_git or ended == "":
+            if saved or over and (local_git or folder) or ended == "":
                 if not saved and _last_use(area) >= cutoff:
                     return stays("younger_than_retention")
                 with gate(data_root, task_id, timeout_sec=0) as held:  # the owner's keep holds a captured copy too
