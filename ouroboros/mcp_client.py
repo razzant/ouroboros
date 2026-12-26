@@ -134,6 +134,7 @@ class MCPServerConfig:
     skill_settings: str = ""  # digest of the granted settings its start receives (never their values)
     skill_error: str = ""
     skill_installation: str = ""
+    window_preview: bool = False  # derived exclusively by skill_mcp from the admitted payload
 
     def has_auth(self) -> bool:
         return bool(self.auth_token.strip())

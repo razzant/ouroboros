@@ -5,7 +5,7 @@ release runs under its condition. An AX tree collected after a sample's display 
 
 A survey (one bounded tree read, its ``boundary`` the host time after the read) vouches for a sample in two ways.
 The sample was already the held picture when the survey began and was still the window's content after the boundary:
-an ``idle`` report displayed then says so, or one more sample of the window asked then shows the same pixels
+an ``idle`` report or a repeat of the sample displayed then says so, or one more sample asked then shows the same pixels
 (``confirm_still``). The tree was then read wholly while that picture was on screen. Or the stream displayed the
 sample after the boundary, at most ``PAIR_S`` after it (for a survey read before the stream started, after that
 start): the tree precedes the picture, by no more than that. A survey taken before an action or a drop of the
@@ -128,7 +128,7 @@ class Tree:
             pending.extend((child, hit_path) for child in node.children)
         return False
 
-    def compare(self, ax, chain, index, point, context_at, signature, contains, press, *, check):
+    def compare(self, ax, chain, index, point, context_at, signature, contains, press, *, check, point_read=False):
         """Return (reason, context frame, issued survey incomplete). A live read failure is not a defect in this tree."""
         if self.closed:
             return 'ax_frame_unproven', None, False
@@ -151,11 +151,12 @@ class Tree:
             if press in names:
                 press_at = depth
                 break
-        if press_at != index or len(path) != len(chain):
+        selected = len(path) - 1 if point_read and press_at is None else press_at
+        if selected != index or len(path) != len(chain):
             return 'target_changed', None, False
         for depth, ((ref, _owned, facts), then) in enumerate(zip(chain, path)):
             # Descendant labels can re-render without replacing the control; compare their facts, not their refs.
-            if signature(facts) != signature(then.facts) or (depth <= index and not equal(ax, ref, then.ref)):
+            if signature(facts) != signature(then.facts) or ((point_read or depth <= index) and not equal(ax, ref, then.ref)):
                 return 'target_changed', None, False
         levels = item_levels(path, index)
         for n in levels:
@@ -415,7 +416,7 @@ def ask_still(still, now, earliest, wait, settled, cancelled):
     return value, asked
 
 
-def confirm_still(store, still, crop, now, rect_of, lease, wait, settled, cancelled):
+def confirm_still(store, still, crop, now, bounds, lease, wait, settled, cancelled):
     """Ask ``still(handler)`` for one more sample of the window (the stream's own filter and configuration) after
     ``lease``'s survey, while the picture it was read under is held. The same pixels over the served content, sampled
     after the request (``now``: the host clock of display times), are kept on that picture as an ``idle`` report is
@@ -428,7 +429,7 @@ def confirm_still(store, still, crop, now, rect_of, lease, wait, settled, cancel
         discards = store.discards
     if lease is None or frame is None or frame['seq'] != lease.seq or discards != lease.discards:
         return False
-    rect = rect_of(frame)
+    rect = pixel_rect(frame, bounds)
     box = None if rect is None else content_box(frame, rect)
     if box is None or box[2] <= 0 or box[3] <= 0:
         return False
@@ -458,6 +459,34 @@ def still_pixels(still, crop, now, after, size, areas, served, sample, wait, set
     except Exception:  # noqa: BLE001 - a copy that fails is no proof
         return 'unanswered', None
     return 'unchanged', None
+
+
+def pixel_rect(frame, bounds):
+    """The SCK image content in encoded pixels, or None for an ambiguous mapping."""
+    reported = frame["reported"]
+    rect = reported.get("content_rect")
+    factor = reported.get("scale_factor")
+    scale = reported.get("content_scale")
+    if rect is None or factor is None or scale is None or not all(
+        math.isfinite(n) for n in (*rect, factor, scale)
+    ) or not (factor > 0 and scale > 0):
+        return None
+    x, y, w, h = (v * factor for v in rect)
+    # Attachment sizes can round at the output edge. Allow a pixel of rounding,
+    # but never extend the admitted pixel domain outside the PNG.
+    if not (x >= 0 and y >= 0 and w > 0 and h > 0
+            and x + w <= frame["width"] + 1 and y + h <= frame["height"] + 1
+            and abs(w - bounds[2] * factor * scale) <= 1
+            and abs(h - bounds[3] * factor * scale) <= 1):
+        return None
+    return x, y, w, h
+
+
+def pixel_point(pixel, rect, bounds):
+    """Where a served pixel lies in the window's points: its top-left corner. A click presses there and a viewer's
+    question asks there, so where two controls meet both mean the same one."""
+    (sx, sy, sw, sh), (ox, oy, w, h) = rect, bounds
+    return ox + (pixel[0] - sx) * w / sw, oy + (pixel[1] - sy) * h / sh
 
 
 def content_box(frame, rect):
@@ -529,7 +558,7 @@ def crop_bytes(box, pixels, sample):
     return b''.join(pixels[i:i + 3 * w] for i in (((row - sy) * sw + x - sx) * 3 for row in range(y, y + h)))
 
 
-def live_pixels(store, crop, image, box, served, sample, context, mapping):
+def live_pixels(store, crop, image, box, served, sample, context, bounds):
     """Compare the control and context against one settled live frame without holding its native surface afterwards."""
     extra = {} if context is None or context == box else {'context_box': list(context)}
     facts = {'box': list(box), **extra}
@@ -540,7 +569,7 @@ def live_pixels(store, crop, image, box, served, sample, context, mapping):
         if current['seq'] != seq:
             return False, {**facts, 'anchor': 'unsettled', 'live_seq': seq}
     if (current['mapping_epoch'] != image[4] or (current['width'], current['height']) != image[3]
-            or mapping(current) != image[2]):
+            or pixel_rect(current, bounds) != image[2]):
         return False, {**facts, 'anchor': 'mapping_changed'}
     failure = {}
     try:

@@ -3671,11 +3671,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .remote-session-line, > .chat-live-model:not([hidden]), > .chat-live-meta > *, > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .remote-session-line, > .chat-live-model:not([hidden]), > .chat-live-meta > *, > .chat-live-window-toggle:not([hidden]), > .chat-live-window-note:not([hidden]), > .chat-live-foot-end > .chat-live-actions > *)) {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .remote-session-line, ~ .chat-live-foot > .chat-live-model:not([hidden]), ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .remote-session-line, ~ .chat-live-foot > .chat-live-model:not([hidden]), ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-window-toggle:not([hidden]), ~ .chat-live-foot > .chat-live-window-note:not([hidden]), ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
     padding-bottom: var(--space-4);
 }
 
@@ -3718,6 +3718,254 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    name gives way first. */
 .chat-live-foot-end:has(> .chat-live-bound-pointer) { flex-wrap: nowrap; }
 .chat-live-foot-end > .chat-live-bound-pointer ~ .chat-live-actions { flex-shrink: 0; }
+
+/* App Cast (window_preview.js, window_preview_view.js): a running task's windows, closed by default. Its door is the
+   shared quiet control at the end of the facts row, after the telemetry line, so its coming and going moves no fact
+   before it; like the model's fact its body shows only under the pointer and the press, offset into the gutter so a
+   wrapped door keeps the facts' edge. Its caret turns with the panel, as Details' does. */
+button.chat-live-window-toggle.btn-ghost {
+    --control-pad-x: var(--space-2);
+    position: relative;
+    inset-inline-start: calc(-1 * var(--space-2));
+    flex: 0 0 auto;
+    font-weight: 500;
+}
+/* Where the windows cannot open here (a browser tab, an older desktop app), the card says where they can: a fact of
+   the row in meta ink, no control. */
+.chat-live-window-note {
+    flex: 0 1 auto;
+    min-width: 0;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+.chat-live-window-glyph { display: inline-flex; color: var(--text-secondary); }
+
+/* The panel: the card's windows one under another inside the card, under its foot; each window its pictures, its
+   commands, what a command said and the owner's point. */
+.chat-live-window {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    padding: 0 var(--live-card-inset-inline) var(--space-4);
+}
+.chat-live-window-view {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    min-width: 0;
+}
+.chat-live-window-heading {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-weight: 600;
+}
+/* Live and Guide side by side while the card holds both, one under the other where it does not. The box keeps one
+   shape (16:10), so frames, a changed window or a blank never move the card; the picture is contained and centred in
+   it, never larger than its own pixels (window_preview_view.js fitStage), and the box's fill stands where nothing is
+   shown. Expand gives each the card's width and a steady box, half the app's height, that scrolls (scroll_fade.js),
+   with the picture at its own pixels or 1.4 times its fitted size, whichever is more (1.4 × 480px still fits the
+   widest card). */
+.chat-live-window-figures {
+    --figure-max: 480px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    min-width: 0;
+}
+.chat-live-window-figure {
+    display: flex;
+    flex: 1 1 220px;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-inline-size: 0;
+    max-inline-size: var(--figure-max);
+    margin: 0;
+}
+.chat-live-window-view[data-expanded="1"] .chat-live-window-figure { flex-basis: 100%; max-inline-size: none; }
+.chat-live-window-box {
+    position: relative;
+    display: flex;
+    inline-size: 100%;
+    aspect-ratio: 16 / 10;
+    border-radius: var(--radius-inner);
+    background: var(--surface-tray);
+    overflow: hidden;
+}
+.chat-live-window-view[data-expanded="1"] .chat-live-window-box {
+    block-size: max(300px, calc(var(--vvh) * 0.5));
+    aspect-ratio: auto;
+    overflow: auto;
+    overscroll-behavior-x: contain;
+}
+.chat-live-window-stage {
+    --frame-fit: min(var(--frame-w) * 1px,
+        min(100%, var(--figure-max)) * min(1, var(--frame-w) / var(--frame-h) / 1.6));
+    position: relative;
+    flex: none;
+    inline-size: var(--frame-fit);
+    aspect-ratio: var(--frame-w) / var(--frame-h);
+    margin: auto;
+}
+.chat-live-window-view[data-expanded="1"] .chat-live-window-stage {
+    inline-size: max(var(--frame-w) * 1px, 1.4 * var(--frame-fit));
+}
+.chat-live-window-frame {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+}
+/* Pointing: either picture takes a press as a place to check, never as a click in the window. Keyboard focus is drawn
+   on the picture's box, which clips what lies past the picture; its fade steps aside for the ring. */
+.chat-live-window-view[data-pointing="1"] .chat-live-window-frame { cursor: crosshair; }
+.chat-live-window-frame:focus { outline: none; }
+.chat-live-window-box:has(> .chat-live-window-stage > .chat-live-window-frame:focus-visible) {
+    outline: 2px solid var(--focus-accent-border);
+    outline-offset: 2px;
+    -webkit-mask-image: none;
+    mask-image: none;
+}
+/* The marks over a picture are hollow rings, never pressable, so what lies under them stays readable: where Ouroboros
+   points without clicking (Guide), where it acted on the frame shown (Live, for a moment) and the keyboard's pin while
+   pointing. Their words are in the captions, never over the picture. The accent's ring has a light core so it reads
+   over any picture; the owner's pin is drawn in the ink. */
+.chat-live-window-point,
+.chat-live-window-action,
+.chat-live-window-pin,
+.chat-live-window-crop-pin {
+    position: absolute;
+    inline-size: 0;
+    block-size: 0;
+    pointer-events: none;
+}
+.chat-live-window-point-ring,
+.chat-live-window-action::before,
+.chat-live-window-pin::before,
+.chat-live-window-crop-pin::before {
+    position: absolute;
+    inset-inline-start: -12px;
+    inset-block-start: -12px;
+    inline-size: 24px;
+    block-size: 24px;
+    box-sizing: border-box;
+    border-radius: var(--pill-radius);
+    border: 2px solid var(--tone-crimson);
+    box-shadow: 0 0 0 1px var(--tone-crimson-ink), inset 0 0 0 1px var(--tone-crimson-ink);
+}
+.chat-live-window-action::before,
+.chat-live-window-pin::before,
+.chat-live-window-crop-pin::before { content: ''; }
+.chat-live-window-action::before { inset-inline-start: -16px; inset-block-start: -16px; inline-size: 32px; block-size: 32px; }
+.chat-live-window-pin::before,
+.chat-live-window-crop-pin::before {
+    border-color: var(--text-primary);
+    box-shadow: 0 0 0 1px var(--surface-object), inset 0 0 0 1px var(--surface-object);
+}
+/* A caption has two lines of room at every state: changing the age, target or status does not move the pictures or
+   the commands. The live word takes the room's live ink; the owner's hold takes the primary ink. */
+.chat-live-window-status {
+    margin: 0;
+    min-width: 0;
+    block-size: calc(2 * var(--type-meta) * var(--line-meta));
+    color: var(--text-secondary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-weight: 500;
+    overflow-wrap: anywhere;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+}
+.chat-live-window-status[data-state="live"] > .chat-live-window-lead { color: var(--tone-crimson-word); }
+.chat-live-window-control-status { color: var(--text-primary); margin: 0; }
+.chat-live-window-control-status:not([hidden]) { display: block; overflow-wrap: anywhere; }
+.chat-live-window-control-status[hidden] { display: none; }
+.chat-live-window-guide-caption {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    min-width: 0;
+}
+.chat-live-window-guide-caption > .chat-live-window-status { flex: 1 1 auto; }
+.chat-live-window-guide-caption > button { flex: 0 0 auto; }
+.chat-live-window-clear-receipt {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.chat-live-window-commands,
+.chat-live-window-located-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+.chat-live-window-command[aria-pressed="true"] { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }
+/* What a command said is the shared status sentence (.ui-status, its ink and a warning's dot); this places it. */
+.chat-live-window-said {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+.chat-live-window-located-meta {
+    margin: 0;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    overflow-wrap: anywhere;
+}
+/* The owner's point: the crop it would attach, the owner's pin on it and the control the window described there, with
+   what can be done with it. A tray in the card; its crop is drawn on it without a fill of its own. */
+.chat-live-window-located {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    border-radius: var(--radius-inner);
+    background: var(--surface-tray);
+}
+.chat-live-window-crop {
+    position: relative;
+    flex: 0 0 auto;
+    max-inline-size: 100%;
+    line-height: 0;
+    overflow: hidden;
+}
+.chat-live-window-crop-frame {
+    display: block;
+    inline-size: auto;
+    block-size: auto;
+    max-inline-size: min(240px, 100%);
+    max-block-size: 150px;
+}
+.chat-live-window-crop-bounds {
+    position: absolute;
+    box-sizing: border-box;
+    border: 2px solid var(--tone-crimson);
+    box-shadow: 0 0 0 1px var(--tone-crimson-ink);
+    pointer-events: none;
+}
+.chat-live-window-located-text {
+    display: flex;
+    flex: 1 1 200px;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+}
+.chat-live-window-match {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: var(--type-body);
+    line-height: var(--line-body);
+    font-weight: 500;
+    overflow-wrap: anywhere;
+}
+.chat-live-window-located[data-match="pending"] .chat-live-window-match { color: var(--text-secondary); }
+.chat-live-window-toggle[hidden],
+.chat-live-window-note[hidden],
+.chat-live-window[hidden],
+.chat-live-window [hidden] { display: none; }
 
 /* Episodes of one work (Continue): one meta line each under the title, never a chip column. */
 .chat-live-episodes {
@@ -8029,7 +8277,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 .storage-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 /* A busy action keeps its focus (aria-disabled, not disabled) but stops looking pressable. */
-:is(.storage-actions, .storage-summary-actions, .storage-free-picks) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
+:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
 .storage-progress {
     display: flex;
     align-items: baseline;

@@ -618,10 +618,12 @@ def test_pending_seats_settle_from_the_custody_hook_and_wake_the_mailbox(harness
     # A pending ask holds no ending; a reply after the task ends stays in its plan record and shows as late feedback
     # only where the room is known (``late_review_marks``): neither text promises an answer "before your final".
     # The mail needs the process that sent the ask, so neither promises it for as long as the task runs.
+    # The answer to the ask says it all while a reply is owed; the description, read before any ask, says the rule.
+    for fact in ("after a restart", "a pending ask holds no ending", "kept in its plan record", "when the room is known"):
+        assert fact in text, fact
+    for fact in ("neither a pending ask nor an open objection holds my ending", "READ (no arguments, free) collects ready replies"):
+        assert fact in pr._SCHEMA["description"], fact
     for words in (text, pr._SCHEMA["description"]):
-        for fact in ("after a restart", "a pending ask holds no ending", "kept in its plan record",
-                     "when the room is known"):
-            assert fact in words, fact
         assert "while this task runs" not in words
         assert "before your final" not in words and "before an unhurried finish" not in words
     from ouroboros.context_health import _plan_review_note
