@@ -378,15 +378,14 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # Nano view of the list test's snapshot whose tool names come as a one-shot iterator or generator: the first level's
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
-# UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account stands
-# whole, so one more page steps to its first sentence (owner, 25.12.2026); the note names no ledger of its own; an account's
-# heading no longer says "across rooms", and in the room it left one more line of another conversation stays whole; a
-# mark names its target before who placed it and stands under a heading of whose words it is about, which costs two more lines.
-# Re-derived together, from the render without the memo.
-ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 220}, "by_budget": 418,
-                   "note": "320038f07add3bb927fae14b5e60ea472a85daa027dedd345cdf570a4b3a309f",
-                   "facts": "2c0baa431da28ef45febdded5a73575ca415285837df5cf77926f5c384d758f1",
-                   "room": "b4fe6fcb3b6e55202b7612a7461f39e9392ba7bdd6cf1324bbde3dbf6a2b541d"}
+# UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account steps to its first
+# sentence as the pages beside it do (owner, 22.12.2026) and its heading no longer says "across rooms"; the note names no
+# ledger of its own; a mark names its target before who placed it, under a heading of whose words it is about, which costs two
+# more lines. Re-derived together, from the render without the memo.
+ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 228}, "by_budget": 425,
+                   "note": "8d55ee5f2bb4fe66dde368ba532b759311c07b6d2429c52fe48a64f5c38f770b",
+                   "facts": "3f0ee67b4a05bc5e99edad5d3d49e2f4c9b1e2f8d9477e1afb73396aa25f369e",
+                   "room": "5b726ca53362741ff9acb7d8c487ca1d9ca8d6f37ab6f3a346e3a072ca7cb025"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():

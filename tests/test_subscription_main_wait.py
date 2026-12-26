@@ -91,6 +91,189 @@ def test_quota_auto_wait_rejoins_same_round_then_repairs_changed_account(main_ca
     assert [row["state"] for row in ledger(ctx.drive_root)].count("settled") == 1
 
 
+def _rotating_main(main_call, monkeypatch, sent_mode="max", fallback=False, narrow=130_000):
+    """A Main whose first account holds the whole view and whose answering account, for a Max send, only ``narrow``:
+    its tools, the Map line only Max shows, and the route that answers."""
+    from ouroboros import capability_evidence as ce, context, context_fit
+    from tests._native_model_testing import SIBLING, SIBLING_C, _loop_tools
+    from tests._reference_book_fixtures import _core
+
+    ctx, _gateway, owner, _events, _decide, _observations = main_call
+    for key, value in {"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off",
+                       "OUROBOROS_SAFETY_MODE": "off", "MCP_ENABLED": "false",
+                       "OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_FALLBACKS": SIBLING if fallback else "",
+                       MODEL_ACCOUNTS_KEY: '{"main":"account-a","fallback":[""]}' if fallback else "{}"}.items():
+        monkeypatch.setenv(key, value)
+    for key in ("USE_LOCAL_MAIN", "USE_LOCAL_FALLBACK"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(loop, "_maybe_inject_finalization_nudges", lambda *_args: False)
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+
+    answered_route = SIBLING_C if fallback else ROUTE_B
+    answering_model = SIBLING if fallback else MODEL
+
+    def evidence(task, **_kw):
+        model = task.get("model", MODEL)
+        served = task.get("model_route") or {}
+        moved = model == answering_model and served.get("credentialProfileId") == answered_route["credentialProfileId"]
+        binding = answered_route if moved else ROUTE_B if model == SIBLING else ROUTE
+        window = (narrow if sent_mode == "max" else 800_000) if moved else 1_000_000
+        options = {"source_id": "codex", "credential_profile_id": binding["credentialProfileId"],
+                   "account_fingerprint": binding["accountFingerprint"]}
+        scope = ce.route_fingerprint(provider="claudexor", model=model, options=options)
+        now = ce.utc_now_iso()
+        return ({"model": model, "provider": "claudexor", "options": options}, ce.CapabilityEvidence(
+            window, "confirmed", ce.SOURCE_PROVIDER_METADATA, scope, model, "claudexor", ts=now,
+            account_window=(scope, window, "total", now), **options))
+
+    monkeypatch.setattr(context, "_context_fit_route", evidence)
+    # Price a long whole Map and a short address-only one. The engine can accept a request for which the
+    # host's new account estimate is too large; omit usage on that reply so no density witness changes this fit.
+    marker = "Whole-map marker."
+    core = replace(_core(ctx.drive_root, arch_words=1, page_chars=800),
+                   body_map="## Body map\n\n" + " Internationalization" * 35_000 + "\n" + marker)
+    plan = context_fit.build_context_fit_plan(None, core, {"id": ctx.task_id, "type": "task"}, preferred_mode="max",
+                                              route_resolver=lambda *_a, **_kw: evidence({}))
+    assert plan.initial_mode == "max"
+    ctx.context_fit_plan = replace(plan, initial_mode=sent_mode)
+    ctx.messages[:] = ctx.context_fit_plan.messages_for(sent_mode)
+    return _loop_tools(ctx, owner), marker, answered_route
+
+
+@pytest.mark.parametrize(("sent_mode", "fallback"), [
+    pytest.param("max", False, id="view-narrows"),
+    pytest.param("low", False, id="same-low"),
+    pytest.param("max", True, id="fallback-auto-view-narrows"),
+])
+def test_an_auto_account_rotation_records_the_view_the_answer_actually_read(main_call, monkeypatch, sent_mode, fallback):
+    from ouroboros.llm_substitution import answered_continuation
+    from ouroboros.tools import compact_context
+    from ouroboros.tools.compact_context import _max_recipient
+    from tests._main_loop import call
+    from tests._native_model_testing import _BAD, _bounded_creates, _run_denial_loop
+
+    ctx, gateway, _owner, events, _decide, _observations = main_call
+    tools, marker, answered_route = _rotating_main(main_call, monkeypatch, sent_mode, fallback)
+    (ctx.drive_root / "source.txt").write_text("Source retained through the rotation.", encoding="utf-8")
+    first = result(route=answered_route)
+    first["message"].update(call("read_file", {"path": "source.txt"}, "read"))
+    first["usage"].update(input_tokens=None, cached_input_tokens=None)
+    final = result(route=answered_route)
+    final["message"] = {"role": "assistant", "content": "done"}
+    gateway.results, gateway.dispatch = [first, final], ["response_received"] * 2
+    if fallback:
+        refusal, dispatch = deepcopy(_BAD)
+        gateway.results.insert(0, refusal)
+        gateway.dispatch.insert(0, dispatch)
+    sends = len(gateway.results)
+    _bounded_creates(monkeypatch, gateway, sends)
+    accepted_plans, observed_at_next_send, create = [], [], gateway.create_model_operation
+    published, publish = [], compact_context.publish_context_observation
+
+    def record_view(tool_ctx, observation):
+        published.append(observation.get("physical_attempt_id"))
+        return publish(tool_ctx, observation)
+
+    def record(*args, **kwargs):
+        if len(gateway.creates) == sends - 2:
+            accepted_plans.append(tools._ctx.context_fit_plan)
+        elif len(gateway.creates) == sends - 1:
+            observed_at_next_send.append((tools._ctx._last_context_observation, tools._ctx.context_fit_plan))
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(compact_context, "publish_context_observation", record_view)
+    monkeypatch.setattr(gateway, "create_model_operation", record)
+    assert _run_denial_loop(ctx, tools, events)[0] == "done"
+    *rejected, sent, following = dispatched_attempts(ctx.drive_root)
+    assert len(rejected) == int(fallback)
+    assert published == [sent["attempt_id"], following["attempt_id"]]
+    assert [row["physical_context"]["rendered_mode"] for row in (sent, following)] == [sent_mode, "low"]
+    *prior, (wire, _), (next_wire, _) = gateway.uploads
+    assert wire["account"].get("mode") == next_wire["account"].get("mode") == "auto"
+    assert wire["account"].get("preferredProfileId") == ("account-b" if fallback else "account-a")
+    assert next_wire["account"].get("preferredProfileId") == answered_route["credentialProfileId"]
+    assert "Source retained through the rotation." in json.dumps(next_wire["messages"])
+    [(observed, next_plan)] = observed_at_next_send
+    assert next_plan.model_route == answered_route
+    assert observed["memory_mode"] == sent_mode and observed["physical_attempt_id"] == sent["attempt_id"]
+    [accepted_plan] = accepted_plans
+    if fallback:
+        [(primary_wire, _)] = prior
+        assert [payload["model"] for payload in (primary_wire, wire, next_wire)] == ["exact-model", "sibling-model", "sibling-model"]
+        assert next_plan.model_role == "fallback:0"
+        [trial] = [row["content"] for row in observed["messages"] if row.get(HOST_CONTEXT_KIND_KEY) == "fallback_trial"]
+        assert sum(row.get("content") == trial for row in wire["messages"]) == 1
+        assert all(row.get("content") != trial for row in primary_wire["messages"])
+    assert observed["memory_facts"] == accepted_plan.projection(sent_mode).memory_facts
+    assert sorted(observed["tool_schemas"], key=lambda row: row["function"]["name"]) == wire["tools"]
+    assert (marker in str(observed["messages"][0]["content"])) == (marker in str(wire["messages"]))
+    if sent_mode == "max":
+        assert marker in str(wire["messages"]) and marker not in str(next_wire["messages"])
+        assert not observed.get("recipient") and _max_recipient(observed, next_plan, "low")[0] is None
+    else:
+        expected = answered_continuation(first["message"], ROUTE_B)
+        assert expected and observed["recipient"] == ["claudexor", MODEL, "", expected, next_plan.window_record.route_fp]
+        assert _max_recipient(observed, next_plan, "low")[0] == {"sent": observed["recipient"]}
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    pytest.param("fold", "applied", id="the-answer-that-rotated"),
+    pytest.param("inspected", "binding_mismatch", id="its-inspected-view-once-old-host-rows-left"),
+    pytest.param("source", "binding_mismatch", id="a-source-changed-since"),
+    pytest.param("frame", "binding_mismatch", id="another-memory-frame"),
+])
+def test_a_rotated_answers_fold_binds_to_its_own_view_and_to_no_later_change(main_call, monkeypatch, case, expected):
+    """After the answer the rebind rewrites only the host's memory frame, so a fold asked in that answer still applies.
+    What changes later refuses it: a source, a frame that rebind did not write, or, before a later fold cites the
+    revision inspected in that answer, the old host rows that leave where the next request departs."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._main_loop import call
+    from tests._native_model_testing import _bounded_creates, _reply, _run_denial_loop
+
+    ctx, gateway, _owner, events, _decide, _observations = main_call
+    tools, marker, answered_route = _rotating_main(main_call, monkeypatch, narrow=170_000)  # room for an inspect page in Low
+    (ctx.drive_root / "source.txt").write_text("Evidence read before the rotation.", encoding="utf-8")
+    fold = {"working_note": "The evidence is understood.", "keep_unit_ids": []}
+    calls = [(ROUTE, call("read_file", {"path": "source.txt"}, "read")),
+             *([(answered_route, call("compact_context", {"inspect": True}, "inspect"))] if case == "inspected" else []),
+             (answered_route, call("compact_context", fold, "fold"))]
+    gateway.results = [_reply(route, message) for route, message in calls]  # no continuation: only an answer names B
+    for row in gateway.results:
+        row["usage"].update(input_tokens=None, cached_input_tokens=None)  # no density witness, as above
+    gateway.results.append(_reply(answered_route, {"role": "assistant", "content": "done"}))
+    gateway.dispatch = ["response_received"] * len(gateway.results)
+    _bounded_creates(monkeypatch, gateway, len(gateway.results))
+    create, boundary = gateway.create_model_operation, loop._run_round_compaction
+
+    def answer(*args, **kwargs):
+        if case == "inspected" and len(gateway.creates) == 2:  # the third answer cites the revision the second inspected
+            gateway.results[2]["message"] = call("compact_context", {
+                **fold, "expected_view_revision": tools._ctx._inspected_context_view["revision"]}, "fold")
+        return create(*args, **kwargs)
+
+    def at_boundary(messages, limit):
+        if getattr(tools._ctx, "_pending_compaction", None):
+            if case == "source":
+                next(row for row in messages if row.get("tool_call_id") == "read")["content"] = "Changed evidence."
+            elif case == "frame":
+                messages[0]["content"][-1]["text"] += " A later memory frame."
+        return boundary(messages, limit)
+
+    monkeypatch.setattr(gateway, "create_model_operation", answer)
+    monkeypatch.setattr(loop, "_run_round_compaction", at_boundary)
+    assert _run_denial_loop(ctx, tools, events)[0] == "done"
+    modes = [row["physical_context"]["rendered_mode"] for row in dispatched_attempts(ctx.drive_root)]
+    assert modes == ["max", "max"] + ["low"] * (len(gateway.results) - 2)  # the second answer moved the account
+    receipt = tools._ctx._context_view_receipt
+    assert receipt["status"] == expected, receipt
+    third = json.dumps(gateway.uploads[2][0]["messages"])  # the first request after the rotation
+    assert ("superseded host rows (" in third) is (case == "inspected")  # old host rows left inside the inspected view
+    assert any(row.get("tool_call_id") == "read" for row in gateway.uploads[-1][0]["messages"]) is (expected != "applied")
+    if expected == "applied":
+        saved = json.loads(read_actor_source_bytes(ctx.drive_root, "task-one", receipt["checkpoint_ref"]))
+        assert marker in str(saved["messages"][0])  # the checkpoint keeps the view that answer read
+
+
 def linked_rows(ctx, tool_ctx=None):
     """Two invented rows of a linked conversation (``held_note_relay``) appended to ``ctx``'s acting list, their
     record on the work's context (``tool_ctx``, else the round's own): one an accepted request carried (KEPT_WORDS),
@@ -206,22 +389,32 @@ def test_main_authored_checkpoint_after_a_real_projected_image_wait(main_call, m
 def test_reprepare_selected_vision_route_preserves_source_and_accounts_caption(main_call, monkeypatch, inline_first):
     from ouroboros import vision_routing
     from ouroboros.loop_llm_call import _prepare_main_messages
+    from ouroboros.llm_observability import SendRefusals
     from ouroboros.llm_attempt import single_physical_send, single_physical_send_active, track_physical_attempts
+    from ouroboros.physical_attempt_context import observe_dispatch
     from ouroboros.transport_custody import (note_standard_retry_answer, physical_attempt_tracker, standard_retry_attempt,
                                              standard_retry_sink)
 
-    ctx, _gateway, _controller, _events, _decide, _observations = main_call
+    ctx, _gateway, _controller, events, _decide, _observations = main_call
+    ctx.accumulated_usage.update(execution_id="vision-reprepare", _rewrite_sends=0)
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}
     ctx.messages[-1]["content"] = [deepcopy(image)]
     monkeypatch.setattr(vision_routing, "get_image_input_mode", lambda: "auto")
     monkeypatch.setattr(vision_routing, "supports_vision", lambda model, **kw: (model == MODEL) == inline_first)
     monkeypatch.setattr(vision_routing, "resolve_vision_caption_model", lambda *a, **kw: "fixture/vision")
     captions, marked = [], []
+
+    def rendered(model, text, usage, *, main=False):
+        return ua.execute_physical_attempt(ua.AttemptRequest(
+            model=model, provider="openai", reservation_usd=0.0, allow_live_fetch=False,
+            physical_context=ua.current_physical_attempt_context()),
+            lambda: (text, usage), task_receiver=main, extractor=lambda reply: (reply[1], reply[1]["cost"], True))
+
     def caption(*args, **kwargs):
         assert ua.current_physical_attempt_context() is None
         captions.append((single_physical_send_active(), physical_attempt_tracker(), standard_retry_attempt()))
         note_standard_retry_answer()  # an answered Standard retry of the caption's own: never Main's mark
-        return "A complete caption", {"prompt_tokens": 2, "completion_tokens": 3, "cost": 0.01}
+        return rendered("fixture/vision", "A complete caption", {"prompt_tokens": 2, "completion_tokens": 3, "cost": 0.01})
     def solve_mark():  # Main's solve-send sink, as ``llm_observability.solve_send_mark`` binds it
         marked.append(1)
     solve_mark.task_attempt = 1
@@ -231,19 +424,31 @@ def test_reprepare_selected_vision_route_preserves_source_and_accounts_caption(m
         task_id=ctx.task_id, event_queue=ctx.event_queue, use_local=False, task_attempt=1, deadline_ts=None)
     assert (sent[-1]["content"] == [image]) is inline_first
     physical = loop._physical_context_for_fit(loop._measure_round_main_fit(ctx, automatic_pass_used=False))
-    tracker = object()  # no Main send happens in this probe; only its scope is read
-    with (ua.bind_physical_attempt_context(physical), single_physical_send(lambda _reservation: None),
-          track_physical_attempts(tracker), standard_retry_sink(solve_mark)):
-        prepared = _reprepare_waiting_main(ctx, {"messages": sent, "model": "openai::vision-route",
-                                                "model_role": "main", "tools": []})
-        # Main's scopes resume after helper preparation, its Standard retry sink too
-        assert single_physical_send_active() and physical_attempt_tracker() is tracker and standard_retry_attempt() == 1
+    round_id = physical.round_id
+    tracker = SendRefusals(None, ctx.drive_logs, events, {"round_id": round_id}, ctx.accumulated_usage)
+    identity = (ctx.task_id, 1, "switched-main", "vision-reprepare", round_id, 1)
+    with track_physical_attempts(tracker), observe_dispatch(tracker.dispatch_observer(identity, set())):
+        with (ua.bind_physical_attempt_context(physical), single_physical_send(lambda _reservation: None),
+              standard_retry_sink(solve_mark)):
+            prepared = _reprepare_waiting_main(ctx, {"messages": sent, "model": "openai::vision-route",
+                                                    "model_role": "main", "tools": []})
+            # Main's scopes resume after helper preparation, its Standard retry sink too.
+            assert single_physical_send_active() and physical_attempt_tracker() is tracker and standard_retry_attempt() == 1
+        with ua.bind_physical_attempt_context(prepared.physical_context):
+            rendered("openai::vision-route", "Usable Main answer", {"prompt_tokens": 20, "completion_tokens": 3, "cost": 0.02},
+                     main=True)
     prepared_source = _without_context_facts(prepared.kwargs["messages"])
     assert (prepared_source[-1]["content"] == [image]) is not inline_first
     assert "image caption" in str(prepared_source[-1]["content"] if inline_first else sent[-1]["content"])
     assert _without_context_facts(ctx.messages)[-1]["content"] == [image] and captions == [(False, None, None)]
     assert marked == []
     assert ctx.accumulated_usage["cost"] == 0.01
+    vision, main = dispatched_attempts(ctx.drive_root)
+    assert vision["model"] == "fixture/vision" and not vision.get("physical_context")
+    assert main["model"] == "openai::vision-route" and main["physical_context"]["round_id"] == round_id
+    assert [event["context_attempt"]["attempt_id"] for event in events.queue
+            if event.get("type") == "main_llm_call_state" and event.get("phase") == "dispatched"] == [main["attempt_id"]]
+    assert ctx.accumulated_usage["_rewrite_sends"] == 1  # the caption's separate ledger row is not a second Main send
 
 
 @pytest.mark.parametrize("destination,ceiling", [

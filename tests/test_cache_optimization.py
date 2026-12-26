@@ -856,13 +856,13 @@ _PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAIBAQ
 
 
 @pytest.mark.parametrize("change", [None, "another_account", "a_caption_at_last", "an_hour_now"])
-def test_a_refused_retry_without_room_marks_nothing_of_its_own(change, main_call, monkeypatch, tmp_path):
+def test_a_refused_retry_without_room_marks_nothing_after_its_story(change, main_call, monkeypatch, tmp_path):
     """A round whose raised reply no longer fits beside its input is refused with the total's number and sent again at
     the reply reserve: the same view, with no room for another round. It keeps the shared start's marks, whose entries
-    other works read, and marks neither its rows nor the end of its system part: an hour's entry would be written for
-    one request, and reading the one its route's last request wrote would need proof of the account, the bytes after
-    the wire's own retries and the tier it was written under (reviews r3, r4) — a key changed since, an image whose
-    caption succeeds only now, five minutes then and an hour now."""
+    other works read, and one that ends its story, and marks neither its rows nor the end of its system part: an hour's
+    entry would be written for one request, and reading the one its route's last request wrote would need proof of the
+    account, the bytes after the wire's own retries and the tier it was written under (reviews r3, r4) — a key changed
+    since, an image whose caption succeeds only now, five minutes then and an hour now."""
     from ouroboros import context_measurement, llm_helper_window
     from ouroboros.llm import LLMClient
 
@@ -899,7 +899,8 @@ def test_a_refused_retry_without_room_marks_nothing_of_its_own(change, main_call
     assert [entry["kind"] for entry in (paid, refused, retry)] == ["answered", "refused", "answered"], record["log"]
     start = paid["start_elements"]  # what the answered request before it marked: one row and the end of its system part
     assert len([mark for mark in paid["marks"] if mark >= start]) == 1 and start - 1 in paid["marks"]
-    assert [mark for mark in retry["marks"] if mark >= start - 1] == [] and [mark for mark in retry["marks"] if mark < start - 1]
+    story = retry["start_elements"] - 2  # the block before the last of its system part
+    assert [mark for mark in retry["marks"] if mark >= story] == [story] and [mark for mark in retry["marks"] if mark < story]
 
 
 def test_a_refused_retrys_room_is_what_its_endpoint_just_said_not_only_its_routes_window(main_call, monkeypatch, tmp_path):
@@ -914,4 +915,5 @@ def test_a_refused_retrys_room_is_what_its_endpoint_just_said_not_only_its_route
     taken, refused, retry, later = record["log"][3:7]
     assert [entry["kind"] for entry in (taken, refused, retry, later)] == ["answered", "refused", "answered", "refused"]
     assert taken["tokens"] > 250_000 > retry["tokens"]
-    assert not [mark for mark in retry["marks"] if mark >= retry["start_elements"] - 1], retry["marks"]
+    story = retry["start_elements"] - 2  # the block before the last of its system part
+    assert [mark for mark in retry["marks"] if mark >= story] == [story], retry["marks"]

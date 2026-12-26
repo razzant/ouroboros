@@ -300,6 +300,7 @@ def test_a_sourceless_pausing_seed_is_completed_from_the_same_attempts_working_s
     from ouroboros.artifacts import read_actor_source_bytes
 
     _ctx, limit_ctx = _loop_ctx(tmp_path)
+    limit_ctx.accumulated_usage["_rewrite_sends"] = 0
     write_task_result(tmp_path, "pause-task", "running")
     wc.save_round(limit_ctx, "pre_effect")
     seed = {"pause_id": "p1", "state": budget_pause.STATE_PAUSING, "reason": "budget", "rail": "global_exhausted",
@@ -309,6 +310,8 @@ def test_a_sourceless_pausing_seed_is_completed_from_the_same_attempts_working_s
     assert row["source_ref"] and row["exact_continuation"] and row["resume_point"]["unanswered_tool_call_ids"] == ["call_b"]
     state = json.loads(read_actor_source_bytes(tmp_path, "pause-task", row["source_ref"]))
     assert state["pause_id"] == "p1" and state["messages"] == limit_ctx.messages
+    assert state["usage"]["cost"] == 1.25
+    assert "_rewrite_sends" not in state["usage"], "the dead worker may have sent more after that save"
     assert budget_pause.budget_pause_row(tmp_path, "pause-task")["source_ref"] == row["source_ref"]
 
 
