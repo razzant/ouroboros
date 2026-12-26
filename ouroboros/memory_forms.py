@@ -8,7 +8,7 @@ from itertools import groupby
 
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
 from ouroboros.memory_view_work import works, work_line, task_gist_line, task_line, told_by_count
-from ouroboros.memory_form_facts import form_counts as form_counts, holding_room as holding_room
+from ouroboros.memory_form_facts import form_counts as form_counts
 
 LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7", "F7a", "F8", "F8a", "F6a")
 # The owner's order A keeps work_final before remote_last.
@@ -373,15 +373,17 @@ def take_shortest_prefix(pairs, taken, current, target, level, measure):
         _return_counted_prefix([(pair, 0) for pair in reversed(pairs)], taken, least, target, current, level, measure)
 
 
-def restore(snapshot, table, taken, added, target, current, level, measure, price):
+def restore(snapshot, table, taken, added, target, current, level, measure, price, only=None):
     """Probe a stage's affordable prefix together; a failed batch searches its prefix lengths (``_return_counted_prefix``).
 
     Return order and blocking stay local to a stage. The accumulated price is
     only an estimate (a record that returns from a count costs its whole line, not its line less an address): every
     accepted batch has its complete price checked, and a failed one restores its choices before a shorter prefix.
+    ``only``: the forms that may return here, all of them without it.
     """
     if target is None:
         return current
+    added = added if only is None else [entry for entry in added if entry[0] in only]
     for _stage, entries in groupby(reversed(added), key=lambda item: table.stages[item[0]]):
         extra = _unread_return_prices(snapshot, price) if _stage == "remote_count" and ("F6a", "unread") in taken else {}
         pending = deque((pair, delta + extra.get(pair[1], 0)) for pair, delta in entries)
@@ -425,6 +427,30 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                 current = _return_counted_prefix(batch, taken, current, target, actual, level, measure)
             break
     return current
+
+
+def work_room_replies(snapshot, table):
+    """The forms of my replies here that may spend the work's room beside my human's words: one that passes those words
+    on, my last one, and each that their protected words answer."""
+    own = {r["address"] for r in (snapshot.room or {}).get("lane1", ()) if r.get("protected_reply") or r.get("owner_quoted")}
+    return {("F2", i) for i in table.ids.get("F2", ())
+            if i.removeprefix("bare:") in own or table.stages["F2", i] == "protected_replies"}
+
+
+def idle_addresses(snapshot, taken, old):
+    """The addresses this walk took for rows of this room no longer than them. Such an address says less in more
+    characters, so it stands only under the room's range, where a row costs nothing."""
+    return [pair for pair in snapshot.__dict__.get("_idle_addresses", ()) if pair in taken and pair not in old]
+
+
+def price_without(pairs, taken, price):
+    """``price()`` of the view with ``pairs`` given back for that moment."""
+    for pair in pairs:
+        taken.discard(pair)
+    priced = price()
+    for pair in pairs:
+        taken.add(pair)
+    return priced
 
 
 def list_elements(snapshot):
@@ -491,6 +517,10 @@ def list_elements(snapshot):
               if step in ("F1", "F5a", "F7a", "F8", "F8a", "F6a") or len(short) < len(whole)]
     stages = {(step, ident): stage_of(snapshot, step, ident) for step, ident, *_ in listed}
     object.__setattr__(snapshot, "_form_stages", stages)
+    lines = {r["address"]: r["line"] for r in lane1}
+    object.__setattr__(snapshot, "_idle_addresses", frozenset(
+        (step, ident) for step, ident, _whole, short in listed if step in ("F2", "F7p") and ident.startswith("bare:")
+        and mv.json_chars(short) >= mv.json_chars(lines[ident[5:]])))
     order = {stage: n for n, stage in enumerate(STAGES)}
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
 

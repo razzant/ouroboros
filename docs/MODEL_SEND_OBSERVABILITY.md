@@ -58,16 +58,19 @@ returns the same manifest reference, so both directions below apply to it unchan
 
 - **Forward (`sent ⟹ logged`)**: every physical attempt persists a sealed
   durable record of its exact send copy BEFORE dispatch.
-- **Reverse (`logged ⟹ sent`)**: every sealed `model_send` record joins
-  exactly one accounting attempt (dispatched, refused, or released). The
-  reverse direction is asserted only for `model_send` records, not
-  for any other log plane (events, chat, progress are narrations,
-  not send truth).
+- **Reverse (`logged ⟹ accounted`)**: every sealed `model_send` record joins
+  exactly one accounting attempt (dispatched, refused, or released). It is
+  asserted only for `model_send` records, not for any other log plane (events,
+  chat, progress are narrations, not send truth).
+- **`logged` means sealed before dispatch**. A deadline can release an attempt before its
+  first send or after a GigaChat 401, before a repeat. `request_written`
+  ([Send facts](USAGE_STORE.md#3-writes)) confirms only that the local network stack
+  took the whole request, not that the provider received it.
 - **Everything else is out of the byte domain by typed exclusion, never by
   silence** (§4).
 
-"Model-visible" means *what the provider-hosted model receives*, i.e. the
-send payload (`system`/`messages`/`tools`/params). It does not mean UI
+"Model-visible" means *what the host hands over for the provider's model*, i.e.
+the send payload (`system`/`messages`/`tools`/params). It does not mean UI
 rendering, and it does not mean the response side: what the model "sees" of
 its own previous answers is whatever the host replays into the NEXT send, so
 response-assembly truth is covered transitively by the next round's
@@ -88,8 +91,8 @@ An identity gate that compares only two **in-memory** serializations cannot
 establish whether the durable record matches either copy.
 `model_send_seal.verify_sealed_candidate` checks that separate question by
 **reconstructing from the durable record** and byte-comparing that
-reconstruction against the wire-bound serialization, emitting a **typed durable
-fact** on any inequality (§3.2 — a fact, not a refusal).
+reconstruction against an original candidate when one is supplied, emitting a
+**typed durable fact** on any inequality (§3.2 — a fact, not a refusal).
 
 ### Claudexor
 
@@ -291,10 +294,11 @@ unless a unique acknowledged choice after the saved prefix proves it was ordinar
 Reconstruction can never reproduce secret bytes. Contract: equality is split
 into the two existing labelled domains — byte equality on the redacted
 projection, digest equality on the pre-redaction canonical bytes — and the
-seal records which redaction rules fired where. A mismatch that disappears
-when the redaction map is applied is `redaction_divergence` (a redaction-rule
-change mid-flight, e.g. a hot-reloaded pattern), distinct from
-`content_divergence`.
+seal records where redaction fired. A supplied original whose digest agrees but
+whose fresh projection differs from an intact stored one is a
+`reconstruction_divergence` of class `redaction` (the rules changed since),
+distinct from `content_divergence`. The owner-started audit has no original to
+supply, so it never reports that class.
 
 ### 5.2 Streaming (response side)
 
@@ -316,9 +320,8 @@ stripped replayed reasoning, rerouted endpoint). Contract: the invariant is
 **per physical attempt** — each rung's product is a NEW candidate with its own
 seal and its own attempt id; identity across rungs is a logical-call concern
 the invariant deliberately does not claim. Corollary: every ladder transform
-must run ABOVE the seam; a transport that mutates the payload after the seal
-is a `content_divergence` by construction, which is exactly the bug class the
-byte compare exists to catch.
+must run ABOVE the seam; no comparison here sees what a transport changes
+after the seal (§5.5).
 
 ### 5.4 Serialization nondeterminism
 
@@ -330,10 +333,12 @@ per-record (`basis` names the rules), never heuristic.
 
 ### 5.5 In-place payload mutation below the host (SDK)
 
-An SDK that mutates the dict it was handed (adding `stream: true`, coercing
-types) after the seal was computed. This is the historical reason the
-pre-dispatch identity re-check exists; explicit audit (§3.2) checks its retained record
-from "our two copies agree" to "the durable record agrees with the wire".
+An SDK can change the dict it was handed (adding `stream: true`, coercing
+types) after the seal. That is below the seam (`transport_envelope`, §4) and
+nothing here observes it. The pre-dispatch re-check refuses a candidate changed
+between its measurement and the seal. The audit's `content_divergence` (class
+`sdk_mutation`) compares the seal's digest with the attempt's, both taken before
+the send: it finds records that disagree, never a changed wire.
 
 ## 6. Non-goals
 
@@ -409,8 +414,7 @@ memory is two scopes: its head (identity, the catalogue, the connections map) fo
 memory, the mode and the forms the host gave its sections, while my story after it is one
 text only until a work has it narrowed for its window. On Anthropic routes the block goes
 as those two texts. A whole story keeps the mark at its end; a narrowed one goes after the
-changing context's common opening, and the mark other works can use ends the head on a
-work's first request and that opening on later ones
+changing context's common opening, and `departs` below places the mark other works can use
 (`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.12 "Prompt caching"). The
 order and the cuts are the transport's: the canonical messages, and with them the
 comparison below, do not see them; `sent` records them. Before
@@ -461,10 +465,10 @@ start with the candidate that waited for it; a send adds its own later rows, as 
 clock line), or an answer the loop did not accept (an empty or output-limited reply was
 still written and charged), counted as the round goes on (`count_processed_send`) or at
 the next measurement; the waiting candidate and the answer ride a continuation
-checkpoint. A candidate never answered moves no base; an
-answer of another route, or a route sent unmeasured, ends its wait. A retry inside one
-call after its own answer extends that answered request (`refresh_attempt_prefix`);
-a retry after a failed send keeps its call's fact. Seams named after the measurement
+checkpoint. Unanswered candidates move no base. Another route's answer or an
+unmeasured send ends the wait. After a reply, an in-call retry extends that request
+(`refresh_attempt_prefix`). Main shows no change beside a same-route `append`,
+even without counts. After failure the retry keeps the call's fact. Later seams
 stay for the next request.
 A context without a measured candidate's fact carries `sent` alone; the forced final takes
 its fact from the input it measured. A route's base also keeps what its sender made of the
@@ -481,12 +485,12 @@ description or parameter rewrites every running task's start once), `system_chan
 row's `prompt_cache_ttl` names, so the previous start was longer ago still:
 arithmetic over recorded facts, said as time, never as "expired", and never derived
 for `default`, an absent lifetime or an undispatched row), `returned_to_model`,
-`append`; a row without a comparison is `not_recorded`. Nothing decides by the class. Two facts
-decide where a send's cache marks stand, and never what it says: `departs`, whether the mark
-other works can use ends the memory's head (`first`, `route`) or the common opening (any later
-request; without the route's record, one with an answer in view), and `bare_retry`, a size-refused
-retry without room for another round: it marks neither a row nor its system part's end, buys no
-entry and keeps its rows in the form marked requests gave them.
+`append`; without comparison, `not_recorded`. Two facts place
+marks without changing content: `departs` puts the shared mark at memory's head (`first`,
+`route`) or the common opening (later; without a route record, with an answer in view).
+`bare_retry` keeps the marked requests' row shape after a size refusal leaves no room for
+another round. It omits the rolling row and system-tail marks; an Anthropic builder can
+use a spare mark to end a narrowed story (ARCHITECTURE §6.12).
 
 The Costs page's period view (`gateway/cost_period.py`,
 `GET /api/cost-breakdown?period=24h|7d|30d`) reads the calls reserved in a period

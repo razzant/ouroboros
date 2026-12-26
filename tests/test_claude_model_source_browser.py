@@ -24,9 +24,11 @@ from ouroboros.model_slots import MODEL_ROLE_SETTINGS, ROLE_FOLLOWS
 from tests._model_choice_browser import _SHEET, _capsule_ready, _close_sheet, _open_sheet
 from tests._subscription_browser_shared import (
     capture,
+    recovery_refusal,
     role_ui as role_ui,
     subscription_ui as subscription_ui,
 )
+from tests.test_onboarding_layout_browser import ABSENT_AGY, OLD_PROGRAM
 from tests.settings_browser_helpers import open_entry, open_settings, press_editor_save, settings_page
 
 pytestmark = [pytest.mark.ui_browser]
@@ -48,7 +50,18 @@ SWITCH_EFFECT = "applies when Ouroboros next starts Claudexor"
 OWED = "The running Claudexor was started without it. Restart Claudexor above to apply it."
 OWED_IN_MODELS = ("Claude Code is turned on. The running Claudexor was started without it. "
                   "Restart Claudexor in Settings › Accounts and keys › Claude Code to apply it.")
-RECOVERING = "Claudexor is still recovering after its start. Its model sources are read here when it is ready."
+RECOVERING = "What Claudexor offers is read here once it is ready."
+STARTING = "Claudexor is recovering after its start and takes no new work until it is ready. "
+RECOVERING_LINE = STARTING + "This page updates by itself."
+IMPORTING_LINE = ("Claudexor is moving its saved data to a new format after its start: 3 of 9 parts, 3.0 of 9.0 MiB. "
+                  "It takes no new work until it is ready. No need to restart it; this page updates by itself.")
+IMPORT_FAILED = ("Claudexor could not move its saved data to a new format and takes no new work. Restart Claudexor, on a "
+                 "provider’s page under Subscriptions, tries again. If it fails again, look in "
+                 "daemon/claudexord.log in its home folder.")
+OWED_IN_RECOVERY = ("The running Claudexor was started without it. Restart Claudexor above to apply this choice; "
+                    "that can wait until it has recovered.")
+MODELS_WAIT = "Subscription models are read here once Claudexor is ready."
+PROGRAMS_WAIT = "Programs to install are read here once Claudexor is ready."
 FOREIGN = "ownership marker names a different data plane (/elsewhere/data); this home is not ours to manage"
 
 
@@ -175,6 +188,9 @@ def arrange(ui, *, saved: bool = False, given: bool = False):
     def quota_refresh(route):
         # Refresh also re-reads the accounts' quota (claudexor_quota.py: the engine's snapshots and absences).
         ui["posts"].append(("/api/claudexor/quota/refresh", route.request.post_data_json))
+        if engine.recovering:
+            route.fulfill(status=503, json=recovery_refusal("/api/claudexor/quota/refresh"))
+            return
         route.fulfill(json={"snapshots": engine.status.get("quota", []),
                             "absences": engine.status.get("quota_absences", [])})
 
@@ -566,11 +582,13 @@ def test_a_start_that_recovers_past_the_wait_is_followed_until_it_serves(role_ui
     engine.slow_start = True
     restart_claudexor(ui, "claude-r2-restart", width, lists="example-project",
                       says="Restarting Claudexor ends 1 run: 0 of Ouroboros, 1 of other programs.",
-                      outcome="Claudexor restarted. 1 run ended. It is still recovering and takes no new work yet.")
+                      outcome="Claudexor restarted. 1 run ended.")
     note = page.locator("#harness-accounts-error")
     expect(note).to_have_attribute("data-tone", "muted")
     expect(line).to_have_text(RECOVERING)
-    expect(card.locator("xpath=..")).to_contain_text("Agents, accounts and limits await recovery")
+    header = page.locator("#agents-service-banner")
+    expect(header).to_have_text(RECOVERING_LINE)
+    expect(header).to_have_attribute("data-tone", "muted")
     fits(card)
     shot(page, "claude-r3-recovering", width, card, themes=("light", "dark"))
 
@@ -589,13 +607,154 @@ def test_a_start_that_recovers_past_the_wait_is_followed_until_it_serves(role_ui
     engine.recovering = True
     engine.publish()
     role, step, listed = main_role()
-    expect(step).to_have_text(f"Claude Code is turned on. {RECOVERING}", timeout=20_000)
-    shot(page, "claude-r5-main-recovering", width, step, themes=("light", "dark"))
+    expect(role.locator("[data-model-role-status]")).to_have_text(MODELS_WAIT, timeout=20_000)
+    # What this engine refuses is read again by itself: opened afresh, the page calls it no failure and offers no press.
+    ui["errors"].watch(page)
+    page.reload()
+    role, step, listed = main_role()
+    expect(role.locator("[data-model-role-status]")).to_have_text(MODELS_WAIT, timeout=20_000)
+    expect(step).to_be_hidden()  # one sentence says the wait
+    expect(role.get_by_role("button", name="Read again")).to_be_hidden()
+    expect(role).not_to_contain_text("could not be read")
+    expect(role).not_to_contain_text("press Read again")
+    fits(role)
+    shot(page, "claude-r5-main-recovering", width, role.locator("[data-model-role-status]"), themes=("light", "dark"))
     engine.recovering = False
     engine.publish()
-    expect(step).to_be_hidden(timeout=20_000)
-    expect(listed).to_have_count(1)
+    expect(listed).to_have_count(1, timeout=20_000)
+    expect(step).to_be_hidden()
     assert [path for path, _ in ui["posts"]].count("/api/claudexor/restart") == 1
+
+
+@pytest.mark.parametrize("width,height", SIZES)
+def test_a_recovery_is_said_once_and_a_real_fault_keeps_its_own_words(role_ui, width, height):
+    """The engine refuses its program list and the account refresh while it recovers. Neither page shows that as a
+    fault, a press of Refresh included; a failed store and a lost connection stay what they are. The header asks
+    not to restart only while an import runs and nothing else is wrong, and names the restart only for a failed one."""
+    from playwright.sync_api import expect
+
+    ui = role_ui
+    page = ui["page"]
+    page.set_viewport_size({"width": width, "height": height})
+    engine = arrange(ui, saved=True, given=True)
+    ui["backend"]["programs"] = [{**OLD_PROGRAM, "harness": "claude"}, ABSENT_AGY]
+    engine.recovering = True
+    engine.publish()
+    asked = lambda: [url for url in ui["reads"] if "/maintenance/harnesses" in url]  # noqa: E731
+    page.goto(ui["url"] + "/#settings")
+    card, _row, _switch, line = claude_page(ui)
+    header, note = page.locator("#agents-service-banner"), page.locator("#harness-accounts-error")
+    groups = page.locator("#harness-accounts-groups")
+    expect(header).to_have_text(RECOVERING_LINE)
+    before = len(ui["reads"])
+    refresh = page.locator("#btn-harness-refresh")
+    refresh.click()
+    expect(refresh).to_be_enabled()
+    page.wait_for_timeout(300)  # an answer that would paint a failure has arrived by now
+    expect(header).to_have_text(RECOVERING_LINE)
+    expect(header).to_have_attribute("data-tone", "muted")
+    expect(note).to_be_hidden()
+    expect(line).to_have_text(RECOVERING)
+    expect(groups).not_to_contain_text("Program inspection unavailable")
+    assert [url for url in ui["reads"][before:] if "/api/claudexor/status" in url]
+    assert not ui["posts"], ui["posts"]
+    shot(page, "recovery-1-refreshed", width, header, themes=("light", "dark"))
+
+    # The list of providers waits for its programs with one sentence, and reads them when the engine serves.
+    open_settings(page, "accounts")
+    programs, engine_line = page.locator("[data-programs-unknown]"), page.locator("[data-accounts-engine]")
+    expect(programs).to_have_text(PROGRAMS_WAIT)
+    expect(engine_line).to_have_text(RECOVERING_LINE)
+    shot(page, "recovery-2-list", width, programs, themes=("light", "dark"))
+    early = len(asked())
+    engine.recovering = False
+    engine.publish()
+    expect(programs).to_be_hidden(timeout=20_000)
+    expect(engine_line).to_have_text("Claudexor ready")
+    providers = page.locator("[data-provider-rows]")
+    expect(providers.locator('[data-entry-id="claude"]')).to_contain_text("program update: 0.60.0 available")
+    expect(providers.locator('[data-entry-id="agy"] [data-program-install]')).to_have_text("Install & connect")
+    assert ["fresh=true" in url for url in asked()[early:]] == [True]
+    shot(page, "recovery-3-list-ready", width, engine_line, themes=("light", "dark"))
+
+    # The program's own row, read once the engine serves.
+    card, _row, _switch, line = claude_page(ui)
+    expect(groups).to_contain_text("0.60.0 available")
+    shot(page, "recovery-4-program-ready", width, groups.locator(".harness-maintenance-row").first, themes=("light", "dark"))
+
+    # What the engine says of its store decides what the header says of a restart; the card agrees each time.
+    engine.recovering = True
+    parts = {"completedPartitions": 3, "totalPartitions": 9, "processedBytes": 3 * 2**20, "totalBytes": 9 * 2**20,
+             "currentPartition": None}
+    sound = {"integrity": "ok", "flusher": {"state": "up"}}
+    moving = {"migration": {"phase": "importing", **parts}}
+    for name, store, tone, words in (
+            ("importing", {**sound, **moving}, "muted", IMPORTING_LINE),
+            ("import-failed", {**sound, "migration": {"phase": "failed", **parts}}, "warn", IMPORT_FAILED),
+            ("import-and-fault", {**sound, **moving, "flusher": {"state": "down"}}, "warn", "Store flusher down"),
+            ("store-failed", {**sound, "integrity": "failed"}, "warn", "Store integrity failed")):
+        engine.publish()
+        engine.status["daemon"]["store"] = store
+        refresh.click()
+        expect(header).to_contain_text(words)
+        expect(header).to_have_attribute("data-tone", tone)
+        if tone == "warn":
+            expect(header).not_to_contain_text("No need to restart")
+        if name == "import-failed":
+            expect(header).not_to_contain_text("until it is ready")
+            expect(header).not_to_contain_text("updates by itself")
+        expect(line).to_have_text(RECOVERING)
+        fits(card)
+        shot(page, f"recovery-5-{name}", width, header, themes=("light", "dark"))
+    # A choice still owed names the restart without hurrying it.
+    engine.given = False
+    engine.publish()
+    refresh.click()
+    expect(header).to_have_text(RECOVERING_LINE)
+    expect(line).to_contain_text(OWED_IN_RECOVERY)
+    shot(page, "recovery-6-choice-owed", width, header, themes=("light", "dark"))
+    page.route("**/api/claudexor/status*", lambda route: route.fulfill(status=503, json={"error": "Fixture engine unavailable"}))
+    refresh.click()
+    expect(header).to_contain_text("Could not read your agents, accounts and limits (Fixture engine unavailable)")
+    expect(header).to_have_attribute("data-tone", "error")
+    expect(header).not_to_contain_text("is recovering")
+    shot(page, "recovery-7-lost", width, header, themes=("light", "dark"))
+
+
+@pytest.mark.parametrize("width,height", SIZES)
+def test_the_first_run_step_waits_for_a_recovering_engine(subscription_ui, width, height):
+    """Setup opened during a recovery says so once, keeps the draft, and reads the accounts by itself afterwards."""
+    from playwright.sync_api import expect
+
+    ui = subscription_ui
+    page = ui["page"]
+    page.set_viewport_size({"width": width, "height": height})
+    engine = Engine(ui)
+    profiles, ui["fixture"]["status"]["profiles"]["profiles"] = ui["fixture"]["status"]["profiles"]["profiles"], []
+    engine.recovering = True
+    engine.publish()
+    page.goto(ui["url"] + "/onboarding")
+    note, outcome = page.locator("#agents-status-note"), page.locator("#agents-outcome")
+    expect(note).to_contain_text("Claudexor is recovering after its start")
+    expect(note).to_have_attribute("data-tone", "muted")
+    expect(outcome).to_have_text("Your draft is kept.")
+    # Continue stays blocked until an access is confirmed, and says so in the words and the tone of the wait above it.
+    reason, onward = page.locator(".wizard-error"), page.locator("#next-btn")
+    expect(reason).to_have_text("Wait until Claudexor is ready, enter an API key, or choose a local model before continuing.")
+    assert reason.evaluate("(el, other) => getComputedStyle(el).color === getComputedStyle(other).color", outcome.element_handle())
+    expect(onward).to_be_disabled()
+    expect(page.locator("#agents-accounts")).not_to_contain_text("could not be")
+    expect(page.locator("#agents-family-list")).not_to_contain_text("once Claudexor is ready")  # said by the note
+    shot(page, "first-run-recovering", width, note, themes=("light", "dark"))
+    shot(page, "first-run-recovering-draft", width, outcome, themes=("light", "dark"))
+    engine.recovering = False
+    engine.status["profiles"]["profiles"] = profiles
+    engine.publish()
+    expect(outcome).to_contain_text("Signed in to", timeout=20_000)
+    expect(note).not_to_contain_text("is recovering")
+    expect(reason).to_have_text("")
+    expect(onward).to_be_enabled()
+    shot(page, "first-run-ready", width, outcome, themes=("light", "dark"))
 
 
 def test_saved_off_is_not_a_report_from_the_running_engine(role_ui):

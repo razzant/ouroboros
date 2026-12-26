@@ -377,13 +377,18 @@ _SNAPSHOT_EXCLUDE_PATHS = frozenset({
 
 
 def discover_repo_root(path: pathlib.Path) -> pathlib.Path:
-    """Return nearest directory containing .git, else resolved input path."""
+    """Return nearest directory containing .git, else resolved input path. In an installed package's library and data
+    the search ends where Git's own does (``package_git_ceiling``)."""
+    from ouroboros.workspace_admission import package_git_ceiling
+    from ouroboros.workspace_copies import same_directory
+
     resolved = path.resolve()
     current = resolved if resolved.is_dir() else resolved.parent
+    ceiling = package_git_ceiling(current)
     while True:
         if (current / ".git").exists():
             return current
-        if current.parent == current:
+        if current.parent == current or (ceiling and same_directory(current.parent, ceiling)):
             return resolved if resolved.is_dir() else resolved.parent
         current = current.parent
 

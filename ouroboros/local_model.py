@@ -770,7 +770,7 @@ class LocalModelManager:
             if self._gpu_note:
                 log.warning("Local model runs on the processor: %s", self._gpu_note)
             cmd = [
-                sys.executable, "-m", "ouroboros.local_model_server",
+                sys.executable, local_model_launch.RUN_OWN_MODULE, "ouroboros.local_model_server",
                 "--model", model_path,
                 "--port", str(port),
                 "--n_gpu_layers", str(n_gpu_layers if self._served_gpu_layers is None else self._served_gpu_layers),
@@ -797,7 +797,7 @@ class LocalModelManager:
             # Bind the owner's selection to the file the downloader actually handed this launch, even when it
             # resolved an HF subfolder. CONFIG_FILE owns the vendor's model instead of argv and proves no such link.
             selection = configured_local_model(self._launch_settings)
-            model_path = cmd[4] if len(cmd) > 4 and cmd[1:4] == ["-m", "ouroboros.local_model_server", "--model"] else ""
+            model_path = cmd[4] if len(cmd) > 4 and cmd[2:4] == ["ouroboros.local_model_server", "--model"] else ""
             self._model_launch = ({"selection": list(selection), "artifact": local_artifact_key(model_path=model_path)}
                                   if selection and model_path and not kwargs["env"].get("CONFIG_FILE") else None)
             self._proc = proc = subprocess.Popen(argv, **_with_hidden_subprocess(kwargs))

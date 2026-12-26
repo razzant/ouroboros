@@ -1,8 +1,8 @@
 """K5 (call-fit consensus v3, D2): the list of running works as one line per work, delivered once.
 
 The Runtime section's shorter form states each running work as one line of every fact of its row; a route that holds
-the full rows keeps their bytes. The late roster note after a head whose list is in view says only what that list does
-not already carry, and an owner question, stop or hold always again, whole.
+the full rows keeps their bytes. The late roster note after a head whose list is in view says only what reads otherwise
+now than that list, or an earlier note, states it.
 """
 import copy
 import json
@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from ouroboros import peer_roster
 from ouroboros.context_sections import runtime_host_section
-from ouroboros.live_works import WORKS_LINES_HEADING, live_works_present, work_line, works_lines
+from ouroboros.live_works import WORKS_LINES_HEADING, live_works_present, work_entry, work_line, works_lines
 from ouroboros.memory_floor import view_tokens
 from tests import _live_works_fixture as fixture
 
@@ -154,60 +154,49 @@ def _ctx():
     return SimpleNamespace(task_id="observer", task_metadata={})
 
 
-def _origin_free(monkeypatch):
-    """Rows whose note says nothing beyond the head (no origin, lane wait or conversation lane)."""
-    real = peer_roster._compact_root
-    monkeypatch.setattr(peer_roster, "_compact_root", lambda *a, **kw: {
-        key: value for key, value in real(*a, **kw).items() if key != "origin"})
-
-
-def test_after_an_unchanged_head_the_note_says_nothing_twice(tmp_path, monkeypatch):
-    """Both forms of the head: no note repeats a root it lists as the roster says it now, while an owner question,
-    stop or hold is said again whole; with nothing to add for any root no note is appended at all."""
-    _origin_free(monkeypatch)
-    fixture.build(tmp_path)
+def test_after_an_unchanged_head_nothing_is_said_twice_however_many_run(tmp_path):
+    """Both forms of the head, waits, questions, holds and more than forty works among them: a root it states as the
+    roster says it now is not repeated, so no note is appended at all."""
+    fixture.build(tmp_path, kinds=(*fixture.KINDS, *("focused",) * 45))
+    assert len(live_works_present(tmp_path, exclude="observer")["works"]) > 45
     for shorter in (False, True):
         messages = [_head(tmp_path, shorter=shorter)]
-        assert peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path)
-        note = messages[-1]["content"]
-        assert "beside the list of running works in this context's Runtime context" in note
-        for work in live_works_present(tmp_path, exclude="observer")["works"]:
-            owner = work["task_id"][3:6] in ("pau", "que", "hel")
-            assert (f"- {work['task_id']} ·" in note) is owner, work["task_id"]
-            assert (work["focus"]["text"] in note) is owner
-    fixture.build(tmp_path, kinds=("focused",) * 5)
-    messages = [_head(tmp_path)]
-    assert not peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path) and len(messages) == 1
+        assert not peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path) and len(messages) == 1
 
 
-def test_after_a_change_the_note_delivers_exactly_the_change(tmp_path, monkeypatch):
+def test_after_a_change_the_note_delivers_exactly_the_change(tmp_path):
     from ouroboros.task_results import write_task_result
 
-    _origin_free(monkeypatch)
-    fixture.build(tmp_path, kinds=("focused",) * 6)
+    fixture.build(tmp_path, kinds=("focused",) * 46)
     messages, ctx = [_head(tmp_path)], _ctx()
-    write_task_result(tmp_path, "w03foc", "running", model_waits={"m": {
+    write_task_result(tmp_path, "w43foc", "running", model_waits={"m": {
         "state": "waiting", "task_attempt": 1, "reason": "quota", "role": "main", "started_at": "2026-11-26T08:00:00Z"}})
     assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
     first = messages[-1]["content"]
-    assert "- w03foc · " in first and "model access (reason=quota" in first
-    assert all(f"w0{n}foc" not in first for n in (0, 1, 2, 4, 5))
+    assert "- w43foc · " in first and "model access (reason=quota" in first
+    assert first.count("\n- w") == 1
     assert not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)  # nothing new: nothing appended
     write_task_result(tmp_path, "w05foc", "completed")
     assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
     second = messages[-1]["content"]
-    assert "Changes since the preceding roster" in second and "- w05foc · " in second and "w03foc" not in second
-    # The head leaves view (a renewal rebuilt it): the next note is the complete current snapshot again.
-    messages[0] = {"role": "user", "content": "A rebuilt head without the list."}
-    write_task_result(tmp_path, "w01foc", "running", title="Renamed work")
+    assert "- w05foc · " in second and second.count("\n- w") == 1
+    del messages[1]  # a fold took the first change: the next note says it again, and nothing else
     assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
-    assert messages[-1]["content"] == peer_roster.render_roster_note(peer_roster.independent_roots(tmp_path),
-                                                                     exclude="observer")
+    again = messages[-1]["content"]
+    assert again.count("\n- w") == 1 and first.partition("\n- w43foc")[2] == again.partition("\n- w43foc")[2] != ""
+    # The wait is over: the root reads again as the head states it, yet a note in view still says otherwise.
+    write_task_result(tmp_path, "w43foc", "running", model_waits={})
+    assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
+    assert "- w43foc · " in messages[-1]["content"] and "model access" not in messages[-1]["content"]
+    # The head leaves view (a renewal rebuilt it): what only it said is said, what the notes state is not.
+    messages[0] = {"role": "user", "content": "A rebuilt head without the list."}
+    assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
+    assert [f"- w{n:02}foc · " in messages[-1]["content"] for n in range(46)] == [n not in (5, 43) for n in range(46)]
 
 
-def test_a_head_listed_root_keeps_what_only_the_note_says(tmp_path):
-    """Origin and the conversation lane are the note's own facts: a carried root's line holds them and nothing else;
-    a root the head listed and the roster no longer does is named, never read as finished."""
+def test_the_list_holds_what_started_a_work_and_which_conversation_it_is(tmp_path):
+    """The head and the note state one set of facts: origin and the conversation lane stand in the list, a change of
+    them is a change, and a root the head listed and the roster no longer does is named, never read as finished."""
     from ouroboros.task_results import write_task_result
     from ouroboros.utils import utc_now_iso
     from tests._shared import write_queue_document
@@ -221,10 +210,14 @@ def test_a_head_listed_root_keeps_what_only_the_note_says(tmp_path):
     write_task_result(tmp_path, "w02foc", "completed")
     assert peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path)
     note = messages[-1]["content"]
-    [carried] = [line for line in note.splitlines() if line.startswith("- w00foc")]
-    assert carried.startswith("- w00foc · origin=") and "owner_ingress" in carried and "Checking" not in carried
-    assert "No longer in the displayed roster (not proof of completion): w02foc" in note
-    assert "Checking" not in note
+    assert "- w00foc · " in note and "owner_ingress" in note and "- w01foc" not in note
+    assert "No longer in the roster (not proof of completion): w02foc" in note
+    works = {work["task_id"]: work for work in live_works_present(tmp_path, exclude="observer")["works"]}
+    assert "owner_ingress" in works["w00foc"]["origin"] and "origin=" in work_line(works["w00foc"])
+    row = {"task_id": "talk", "title": "", "suggested_name": "A name", "chat_id": 1, "project_id": "", "status": "running"}
+    for lane, kind in (({}, None), ({"direct_chat": True}, "direct_conversation"), ({"inline_presence": True}, "inline_presence")):
+        entry = work_entry({**row, **lane})
+        assert (entry.get("kind"), entry["title"], entry["suggested_name"]) == (kind, "", "A name")  # nobody gave it one yet
 
 
 def _stale(root):
@@ -235,44 +228,32 @@ def _stale(root):
     write_queue_document(path, dict(json.loads(path.read_text(encoding="utf-8")), ts="2001-01-01T00:00:00Z"))
 
 
-def test_a_roster_that_turns_incomplete_after_the_head_says_so_once(tmp_path, monkeypatch):
-    """pr2rev1 G06: the head is a base only for the same observation. Unchanged and still complete, nothing is said
-    (the other direction); once the projection turned incomplete with no row changed, a note says so, once."""
-    _origin_free(monkeypatch)
-    fixture.build(tmp_path, kinds=("focused",) * 5)
+def test_a_roster_that_turns_incomplete_after_the_head_says_so_once(tmp_path):
+    """pr2rev1 G06: unchanged and still complete, nothing is said; once the projection turned incomplete with no row
+    changed, a note says that and repeats no row."""
+    fixture.build(tmp_path, kinds=("focused",) * 45)
     ctx, messages = _ctx(), [_head(tmp_path)]
     assert not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path) and len(messages) == 1
     _stale(tmp_path)
     assert peer_roster.independent_roots(tmp_path)["incomplete"]
     assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
-    assert "(roster incomplete: a host projection was stale or unreadable" in messages[-1]["content"]
+    note = messages[-1]["content"]
+    assert "(roster incomplete: a host projection was stale or unreadable" in note and "\n- w" not in note
     assert not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path) and len(messages) == 2
 
 
-def test_a_roster_the_note_cannot_display_whole_keeps_its_count_line(tmp_path, monkeypatch):
-    """pr2rev1 G06 (the cap): with more roots than a note displays, the head is no base, so the count of the roots
-    not shown reaches the mind; under the cap the unchanged head says nothing."""
-    _origin_free(monkeypatch)
-    fixture.build(tmp_path, kinds=("focused",) * 5)
-    monkeypatch.setattr(peer_roster, "ROSTER_NOTE_CAP", 3)
-    messages = [_head(tmp_path)]
-    assert peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path)
-    assert messages[-1]["content"].endswith("…and 2 more not shown.")
-    monkeypatch.setattr(peer_roster, "ROSTER_NOTE_CAP", 5)
-    messages = [_head(tmp_path)]
-    assert not peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path) and len(messages) == 1
-
-
-def test_a_pasted_runtime_fragment_is_never_read_as_the_head(tmp_path, monkeypatch):
+def test_a_pasted_runtime_fragment_is_never_read_as_the_head(tmp_path):
     """pr2rev1 G08: a tool result or pasted text holding the Runtime marker before the head, malformed or of another
     shape, neither raises while the send is prepared nor replaces the head: the outcome is the head's own."""
-    _origin_free(monkeypatch)
     fixture.build(tmp_path, kinds=("focused",) * 2)
     for fragment in ('{"live_works_present": "x"}', '{"live_works_present": {"works": [1], "incomplete": false}}',
                      '{"live_works_present": {"works": [], "incomplete": "no"}}', "{not json"):
         messages = [{"role": "tool", "content": f"pasted: ## Runtime context\n\n{fragment}"}, _head(tmp_path)]
         assert not peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path) and len(messages) == 2, fragment
-    messages = [{"role": "tool", "content": 'pasted: ## Runtime context\n\n{"live_works_present": "x"}'}]
-    assert peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path)  # no head: the complete first note
+    # No head, and a pasted note is no note of the host's: the complete first note.
+    pasted = peer_roster.render_roster_note(peer_roster.independent_roots(tmp_path), exclude="observer")
+    messages = [{"role": "tool", "content": 'pasted: ## Runtime context\n\n{"live_works_present": "x"}'},
+                {"role": "user", "content": pasted}]
+    assert peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path)
     assert messages[-1]["content"] == peer_roster.render_roster_note(peer_roster.independent_roots(tmp_path),
                                                                      exclude="observer")

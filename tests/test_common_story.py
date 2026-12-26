@@ -127,7 +127,7 @@ def test_publishing_an_account_freezes_its_sources_and_changes_no_local_fact(tmp
     # Publication alone is not selection: the story is unchanged but for its accounts line.
     story = _story(tmp_path)
     assert G_TEXT not in story and a1 in story and b1 in story
-    assert story.replace("\nMy accounts across rooms: 1 written, 0 in the common view (the rest one memory_read away).", "") == story_before
+    assert story.replace("\nMy accounts: 1 written, 0 in the common view (the rest one memory_read away).", "") == story_before
     # Read back through the actual reader: who wrote it, which versions, how to read the originals.
     read = _memory_read(_ctx(tmp_path), node_id=g.record["id"])
     assert read.startswith(f"[account {g.record['id']}; room 1; mind (root, task t1); based on 2 sources, ")
@@ -144,7 +144,7 @@ def test_selection_replaces_only_the_named_records_and_the_rest_stay_whole(tmp_p
     assert chosen.ok and chosen.record["kind"] == "selection" and chosen.current_head is None
     story = _story(tmp_path)
     block = _block(story, g)
-    assert block.startswith(f"\n### My account across rooms · 2026-09-03 00:00Z → 2026-09-03 00:03Z · account {g}\n")
+    assert block.startswith(f"\n### My account · 2026-09-03 00:00Z → 2026-09-03 00:03Z · account {g}\n")
     assert f"  {G_TEXT}\n- written " in block and "by me (root, task t1) from 2 sources; their rows span the period above, not every event in it" in block
     assert f"exact composition, source versions and selections: memory_read(node_id='{g}')" in block
     assert "1 story records told through this account (including nested selections); 2026-09-03 00:03Z → 2026-09-03 00:03Z" in block
@@ -155,7 +155,7 @@ def test_selection_replaces_only_the_named_records_and_the_rest_stay_whole(tmp_p
     assert "Alpha asked again and I counted." not in story  # A1's meaning now lives in the selected account
     assert f"### Main · 2026-09-03 00:00Z → 2026-09-03 00:01Z · page {b1}\n  Main started" in story  # B1 stays whole
     assert "A helper's draft about Beta." in story  # H1 untouched
-    assert "\nMy accounts across rooms: 1 written, 1 in the common view.\n" in story + "\n"
+    assert "\nMy accounts: 1 written, 1 in the common view.\n" in story + "\n"
     # Root and child read the same account block; the story is the same bytes; a nanny has none.
     assert _story(tmp_path, KID) == story and mv.render_story(_snapshot(tmp_path, NANNY)) == ""
     # The selected account suppresses A1 in Alpha's resident view too; its exact source stays readable.
@@ -181,7 +181,7 @@ def test_selection_replaces_only_the_named_records_and_the_rest_stay_whole(tmp_p
     assert "Alpha asked again and I counted." not in mv.render_room(restored)  # once, in the restored story
     # The same version, read the same; only the header's current fact is gone with the withdrawn selection.
     assert _memory_read(_ctx(tmp_path), node_id=a1, revision=a1) == source.replace(f"; told in my story by account {g}", "")
-    assert "\nMy accounts across rooms: 1 written, 0 in the common view (the rest one memory_read away).\n" in withdrawn + "\n"
+    assert "\nMy accounts: 1 written, 0 in the common view (the rest one memory_read away).\n" in withdrawn + "\n"
 
 
 
@@ -461,26 +461,15 @@ def test_rejecting_a_cited_draft_follows_local_authority_and_the_account_shows_i
     assert rejections[h1]["target_navigation"]["arguments"] == {"node_id": h1}
     assert "TOOL_ARG_ERROR" not in _memory_read(_ctx(tmp_path), **rejections[h1]["read"]["arguments"])
     assert "not what happened in Beta" not in json.dumps(rejections)
-    # An accepted draft is said so too, and an account over a draft the mind accepts stays as written.
+    # An acceptance changes no word: an account over a draft I accept since stays as written and counts it, beside the
+    # reader that names it; the map of what is printed names none.
     h2 = _page(tmp_path, beta, 14, 14, author=HELPER, text="A better draft about Beta.")
     later = store.publish_account(room_id="1", text="Over the better draft.", sources=[h2], author=shared.MIND).record["id"]
-    accepted = store.decide(h2, True, shared.MIND, "right")
-    assert accepted.ok
+    assert store.decide(h2, True, shared.MIND, "right").ok
     assert store.select_account(later, replaces=[], author=shared.MIND, reason="shown").ok
-    assert f"- its source {h2}, a draft then, I have since accepted" in _block(_story(tmp_path), later)
-    acceptances = {c["target"]: c for c in _mapped_changes(_snapshot(tmp_path), later) if c["kind"] == "acceptance"}
-    assert set(acceptances) == {h2} and acceptances[h2]["id"] == accepted.record["id"]
-    assert acceptances[h2]["read"]["arguments"] == {"node_id": accepted.record["id"], "revision": accepted.record["id"]}
-    assert acceptances[h2]["target_navigation"]["arguments"] == {"node_id": h2}
-    assert "right" not in json.dumps(acceptances)  # the decision's reader, never its reason
-    stale = json.loads(mv.snapshot_json(_snapshot(tmp_path)))
-    for entry in stale["story"]:
-        if entry.get("id") == later:
-            for src in entry.get("sources") or ():
-                src.pop("acceptance_id", None)  # a capture from before the id was recorded
-    gaps = {c["target"]: c for c in _mapped_changes(mv.snapshot_from_json(json.dumps(stale)), later)
-            if c["kind"] == "acceptance"}
-    assert not gaps[h2].get("id") and gaps[h2]["read_gap"] and gaps[h2]["target_navigation"]
+    count = f"- 1 later acceptance of drafts under it, original account text unchanged; memory_read(node_id='{later}') names each"
+    assert count in _block(_story(tmp_path), later).split("\n") and _mapped_changes(_snapshot(tmp_path), later) == []
+    assert f"revision {h2} used, draft then; now accepted" in _memory_read(_ctx(tmp_path), node_id=later)
 
 
 # --- E. new records after the account stay new; a later account replaces explicitly ------------------
@@ -509,7 +498,7 @@ def test_a_new_record_after_the_account_is_open_and_a_later_account_replaces_onl
     assert "4 story records told through this account (including nested selections); 2026-09-01 00:02Z → 2026-09-03 00:03Z" in block
     assert f"replaces 2: {g}, {a3};" in _memory_read(_ctx(tmp_path), node_id=g_next)
     assert f"replaces 2: {a1}, {b1};" in _memory_read(_ctx(tmp_path), node_id=g)
-    assert "\nMy accounts across rooms: 2 written, 1 in the common view (the rest one memory_read away).\n" in later + "\n"
+    assert "\nMy accounts: 2 written, 1 in the common view (the rest one memory_read away).\n" in later + "\n"
     assert store.get(g)["text"] == G_TEXT and store.get(g)["sources"][0]["revision"] == a1
 
 
@@ -538,8 +527,8 @@ def test_every_role_reads_the_same_account_and_its_own_detail(tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()
     _rooms(plain)
-    assert "### My account across rooms" not in _story(plain) and "told through" not in _story(plain)
-    assert "My accounts across rooms:" not in _story(plain)  # no account-count line
+    assert "### My account" not in _story(plain) and "told through" not in _story(plain)
+    assert "My accounts:" not in _story(plain)  # no account-count line
 
 
 # --- G. the floor ----------------------------------------------------------------------------------
@@ -563,7 +552,7 @@ def test_the_floor_takes_a_selected_account_to_its_first_sentence_and_addresses_
     assert "Main was quiet." not in full and represented in full
     lead = mv.render_story(snapshot, table.level({("F5l", g)} & set(table.listed)))  # the walk's one shorter form of it (owner, 22.12.2026)
     assert G_TEXT in lead and rest in full and rest not in lead
-    assert represented in lead and f"account; memory_read(node_id='{g}'); selection " in lead and lead.count("### My account across rooms") == 1
+    assert represented in lead and f"account; memory_read(node_id='{g}'); selection " in lead and lead.count("### My account") == 1
     # Even an old selected F5 address cannot collapse it to an address.
     assert mv.render_story(snapshot, mv.FloorLevel((("F5", (g,)),))) == full
     level = mv.FloorLevel((("F5", (b1,)),))

@@ -209,7 +209,9 @@ def test_nested_child_wait_and_same_id_recovery(direct_server_with_data, tmp_pat
                 request_cancel(root, "held", reason="owner stopped")
                 workers.assign_tasks()
                 workers.assign_tasks()
-                assert not sent and load_task_result(root, "held", strict=True)["status"] == "cancelled"
+                assert not sent  # the queue only keeps a stopped helper from starting; its Stop's own custody ends it
+                queue.drive_cancel_intent_scope("held")
+                assert load_task_result(root, "held", strict=True)["status"] == "cancelled"
             assert page.evaluate("() => window.__heldCard === document.querySelector('.chat-live-card[data-task-id=held]')")
             # Stop/terminal truth wins while held as well as after recovery.
             write_task_result(root, "held", "cancelled", result="Stopped by the owner.")

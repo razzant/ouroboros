@@ -26,8 +26,13 @@ def _handle_preflight_review(
     review_rebuttal: str = "", paths: Optional[List[str]] = None, deterministic_only: bool = False,
     source: str = "",
 ) -> str:
+    from ouroboros.deployment_policy import body_status
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.tools.commit_gate import commit_preflight_choice_error, release_diagnostics
 
+    if packaged_body(ctx.repo_dir):  # before any Git, whose answer would be about the repository the library lies in
+        return ("⚠️ PACKAGED_INSTALLATION: Ouroboros has no worktree or index here to look at. " + body_status()
+                + " review_change(workspace_root='<its folder>') reviews a change in a source checkout.")
     if deterministic_only:
         return json.dumps(release_diagnostics(ctx, paths, source), ensure_ascii=False, indent=2)
     reviewer = str(reviewer or "").strip()
@@ -43,9 +48,13 @@ def _handle_preflight_review(
                                  review_rebuttal=review_rebuttal)
 
 
-def _next_step() -> str:
+def _next_step(packaged: bool) -> str:
     from ouroboros.tools.review_helpers import cyber_review_authority
 
+    if packaged:  # its commit tools refuse, while a checkout that shares this data goes on with its own attempts
+        return ("This installation is an installed package without a checkout of its own, so nothing is committed here. "
+                "The reviews recorded in this data stay readable, and a recorded commit attempt continues in its own "
+                "source checkout. review_change(workspace_root='<its folder>') reviews a change in one.")
     if cyber_review_authority():
         return ("Cyber Pro: whether and how to commit is your judgment; findings, missing evidence and pending "
                 "operations stay recorded, and this is not a PASS.")
@@ -186,6 +195,7 @@ def _handle_review_status(
     ctx: ToolContext, repo_key: str = "", tool_name: str = "", task_id: str = "",
     attempt: Optional[int] = None, include_raw: bool = False,
 ) -> str:
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_state import make_repo_key
     from ouroboros.review_status_projection import build_review_projection, build_review_status_payload
@@ -218,7 +228,11 @@ def _handle_review_status(
         # commit gate reads it (canonical root, no migration); a filter for another checkout, another kind of review
         # or another task reads nothing more for it.
         projection.update(allowance_field(ctx, resolve_root_task_id(ctx), "commit_reviewed"))
-    payload = build_review_status_payload(projection, next_step=_next_step(), include_raw=include_raw)
+    packaged = packaged_body(repo_dir or None)
+    step = _next_step(packaged)
+    payload = build_review_status_payload(projection, next_step=step, include_raw=include_raw)
+    if packaged and (payload.get("review_reference") or {}).get("surface") == "commit":
+        payload["next_step"] = step  # a checkout's attempt: the commit it would go on to is refused here
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     wave = payload.get("wave_record") or {}
     if (payload.get("review_reference") or {}).get("surface") == "result" and wave.get("aggregate"):

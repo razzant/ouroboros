@@ -266,7 +266,7 @@ def test_what_a_helper_tells_the_owner_still_arrives(bridge, monkeypatch):
                                           "system_type": "cancel_receipt"}, bridge.host)
     assert bridge.outbound[-1]["delegation_role"] == "subagent"  # it reached the bridge as the helper's row
     assert _sent_texts(bridge)[-1] == "Stopped the helper."
-    # A child's typed incident waits for its root, then goes, as before.
+    # A child's typed incident stays out until its root has finished; one published after that goes.
     incident = {"type": "send_message", "chat_id": 1, "task_id": "kid-3", "role": "system",
                 "system_type": "terminal_incident", "text": "The helper's run ended unexpectedly."}
     data = bridge.tmp / "state"  # the bridge's data dir (``_Api.get_runtime_info``)

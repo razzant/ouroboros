@@ -47,7 +47,7 @@ RECENT_REVIEWS = 20
 _SCAN_LIMIT = 5000
 _TABLE_TTL_SEC = 1800.0
 # The published table's own version changes with sample eligibility; the ledger keeps every row.
-_TABLE_SCHEMA = 3
+_TABLE_SCHEMA = 4
 
 
 @dataclass(frozen=True)

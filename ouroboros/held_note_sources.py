@@ -388,6 +388,7 @@ def render(root: Any, room: int, link: Mapping[str, Any], lower: int, upper: int
     from ouroboros.dialogue_provenance import memory_row_header, row_author
     from ouroboros.memory_view_events import route_names
     from ouroboros.memory_view_legacy import INDENT
+    from ouroboros.memory_view_rows import row_name
 
     rows: List[Row] = []
     unproven, lineage = 0, None
@@ -402,7 +403,8 @@ def render(root: Any, room: int, link: Mapping[str, Any], lower: int, upper: int
             continue
         text = chat_chain.format_address(address)
         drawn = shown(text)
-        header = flat(memory_row_header(address, row, author=author))
+        # A row the view shows is named as the view names it.
+        header = flat(memory_row_header(address, row, author=author, named=row_name((address, row), author) if drawn else ()))
         if drawn:
             line = f"{header} is shown whole {where}" + (
                 f"; {reader(room, text, text)} reads it" if reader else "")

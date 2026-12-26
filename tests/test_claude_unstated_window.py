@@ -367,6 +367,56 @@ def test_a_stated_size_stays_with_the_sign_in_and_the_source_that_stated_it(sett
     assert _start(core, model=KIMI).window_tokens == 0  # a source that names accounts proves a size by its account
 
 
+@pytest.mark.parametrize("row,window", [
+    pytest.param(_stated(1_000_000, age=2), 1_000_000, id="stated"),
+    pytest.param(_stated(1_000_000, age=30), None, id="a-day-old"),
+    pytest.param({"contextWindow": 1_000_000, "maxOutputTokens": 128_000}, None, id="numbers-no-reply-dated"),
+])
+def test_settings_shows_the_window_the_last_reply_stated_and_leaves_the_route_as_asked(settings, row, window):
+    from ouroboros import config
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+
+    root = ce.canonical_evidence_root()
+
+    def preview(**draft):
+        route = _active_main_route({"OUROBOROS_MODEL": ALIAS}, model_override=ALIAS, use_local_override=False)
+        return response_limit_preview(root, route, settings=config.runtime_settings(), **draft)
+
+    settings.model = ALIAS
+    unstated = preview()
+    assert unstated["window"]["tokens"] is None and "from_reply" not in unstated["window"]
+    settings.catalog = _catalog(**row)
+    shown = preview()
+    assert (shown["window"]["tokens"], shown["window"].get("from_reply", False)) == (window, bool(window))
+    if window:
+        assert (shown["window"]["source"], shown["window"]["observed_at"]) == (
+            "provider_metadata", row["limitsObservation"]["observedAt"])
+    # The reply sizes the reading only: saved numbers keep the key of the route as it was asked, and nothing is written.
+    assert [shown[key] for key in ("route", "window_route", "response_limit", "response_ceiling", "window_ack")] == [
+        unstated[key] for key in ("route", "window_route", "response_limit", "response_ceiling", "window_ack")]
+    assert not ce._store_path(root).exists()
+    typed = preview(window=700_000)["window"]
+    assert (typed["tokens"], typed["source"], "from_reply" in typed) == (700_000, "user_setting", False)
+    assert (typed["contradiction"] or {}).get("tokens") == window
+    settings.catalog["models"] = [{**item, "id": item["id"] + "-other"} for item in settings.catalog["models"]]
+    assert preview()["window"]["tokens"] is None  # another model's numbers are never shown for this one
+
+
+@pytest.mark.parametrize("maximum", [64_000, 128_000])
+def test_settings_names_the_input_main_really_leaves_beside_a_stated_reply_limit(settings, maximum):
+    from ouroboros import config
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+
+    settings.model, settings.catalog = ALIAS, _catalog(**{**_stated(1_000_000), "maxOutputTokens": maximum})
+    main = _start(_core(4, conversations=2), model=ALIAS).window_record
+    route = _active_main_route({"OUROBOROS_MODEL": ALIAS}, model_override=ALIAS, use_local_override=False)
+    shown = response_limit_preview(ce.canonical_evidence_root(), route, settings=config.runtime_settings())
+    assert main.usable and (shown["window"]["usable"], shown["window"]["reserve"]) == (main.usable, main.reserve)
+    assert not shown["response_limit"]["max_output_tokens"]  # the reply's limit is not said of the route as asked
+
+
 def test_a_lead_shares_no_size_with_a_main_that_names_no_model():
     """Such a Main runs on the built-in default model, another route than the lead's."""
     from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY

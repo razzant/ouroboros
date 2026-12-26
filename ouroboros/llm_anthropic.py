@@ -745,7 +745,7 @@ class _AnthropicLaneMixin:
             def _post():
                 from urllib.request import getproxies
 
-                from ouroboros.net_transport import reaches_directly, requests_verify_kwargs
+                from ouroboros.net_transport import answer_hook, reaches_directly, requests_verify_kwargs
                 from ouroboros.utils import transport_no_proxy
 
                 reject_redirects = single_physical_send_active() or target.get("follow_redirects") is False
@@ -781,6 +781,7 @@ class _AnthropicLaneMixin:
                     try:
                         out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)},
                                              json=candidate, timeout=physical_dispatch_timeout(request_timeout),
+                                             hooks=answer_hook(follows_redirects=not reject_redirects),
                                              **({"allow_redirects": False} if reject_redirects else {}),
                                              **requests_verify_kwargs(),
                                              **({"stream": True} if candidate.get("stream") else {})))
@@ -910,13 +911,13 @@ def anthropic_web_search_server_tool(
         messages=[{"role": "user", "content": query}],
     )
     apply_processing_preference(target, payload)
-    from ouroboros.net_transport import trust_ssl_context
+    from ouroboros.net_transport import observe_sends, trust_ssl_context
     trust = trust_ssl_context()
     http_cls = getattr(anthropic, "DefaultHttpxClient", None)
     if trust is not None and http_cls is not None:
         # The SDK's own Default client keeps env proxies and takes the trust bundle as ``verify``.
         client_kwargs["http_client"] = http_cls(verify=trust)
-    client = anthropic.Anthropic(**client_kwargs)
+    client = observe_sends(anthropic.Anthropic(**client_kwargs))
     def send(**candidate):
         # The stable Messages SDK exposes beta speed only through extra_body.
         # The merged HTTP body still equals the sealed native candidate above.

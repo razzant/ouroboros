@@ -650,7 +650,6 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
     limit, spent, available = snap["limit"], snap["spent"], snap["accounting_available"]
     # A read that is not current never renders its controls as known (#1307).
     state_read = st.get(STATE_READ_KEY) if isinstance(st.get(STATE_READ_KEY), dict) else {}
-    evolution_known, evolution_enabled = control_value(st, "evolution_mode_enabled")
     bg = snap.get("bg_state")
     if not bg:
         from ouroboros.consciousness_view import describe_consciousness_state
@@ -667,7 +666,7 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         # supervisor's recorded pair, whole, only when that checkout names none (``state._runtime_repo_identity``).
         "branch": runtime_branch,
         "sha": (runtime_sha or "")[:8],
-        "evolution_enabled": bool(evolution_enabled) if evolution_known else None,
+        "evolution_enabled": snap["evolution_state"].get("enabled"),
         # Older clients read only the effective position; a saved On is not an effective On.
         "bg_consciousness_enabled": bg.get("enabled"),
         "state_quality": {"quality": str(state_read.get("quality") or "current"),

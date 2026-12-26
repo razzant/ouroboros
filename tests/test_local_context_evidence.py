@@ -525,7 +525,7 @@ def test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
     real_popen, real_run = subprocess.Popen, subprocess.run
 
     def popen(cmd, **kwargs):  # Only the vendor server is replaced; the launched argv is kept.
-        assert cmd[1:3] == ["-m", "ouroboros.local_model_server"]
+        assert cmd[2] == "ouroboros.local_model_server"
         return real_popen([cmd[0], str(stand_in), *cmd[3:]], **kwargs)
 
     def run(cmd, **kwargs):  # llama-cpp-python is not installed here.

@@ -1559,7 +1559,7 @@ export function createChatInstance({
             const changed = applyEarlierChildLine(record, summary, _historyRow, ts, rawTs);  // a saved row merges by its source
             reanchorTaskCard(record, rawTs);
             if (changed) { renderLiveCardTimeline(record); updateLiveCardCount(record); }
-            if (newest) syncCardHeadline(record);
+            if (newest || summary.lent) syncCardHeadline(record);
             return changed || liveCardProjectionChanged(before, record);
         }
         const call = summary.toolCall;

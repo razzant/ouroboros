@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import re
 
 import pytest
 
@@ -14,6 +15,7 @@ from ouroboros import (
     review_model_routes,
     runtime_limits,
     settings_defaults,
+    settings_integrity,
     settings_scales,
     safety_config,
 )
@@ -210,6 +212,7 @@ _ADDED_OWNERS = {
     # Subscription pins and windows belong to the role's configured source on its engine.
     "_authored_role_option": model_slots,
     "_configured_option_route": model_slots,
+    "_check_frozen_pin": model_slots,
     # The reviewer's own slot role, and the catalog id Main's reviewer carries.
     "reviewer_model_role": model_slots,
     "_CATALOG_MAIN_REVIEW_ROLE": model_slots,
@@ -290,6 +293,8 @@ _ADDED_OWNERS = {
     "MCP_STDIO_STDERR_NOTE_BYTES": runtime_limits,
     "MCP_OAUTH_HTTP_TIMEOUT_SEC": runtime_limits,
     "MCP_OAUTH_LOCK_WAIT_SEC": runtime_limits,
+    "RESTART_NOTICE_SAVE_WAIT_SEC": runtime_limits,
+    "RESTART_NOTICE_SAVE_POLL_SEC": runtime_limits,
 }
 
 _MOVED_OWNERS = {
@@ -444,18 +449,39 @@ def _top_level_names(path: pathlib.Path) -> set[str]:
     return names
 
 
+def _imports(nodes) -> set[str]:
+    """These files all live directly in ouroboros. Check every name independently of the test selector."""
+    names = set()
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "ouroboros" or (node.level == 1 and node.module is None):
+                names.update(f"ouroboros.{alias.name}" for alias in node.names)
+            elif node.module:
+                names.add(f"ouroboros.{node.module}" if node.level else node.module)
+    return names
+
+
 def test_settings_leaves_never_import_their_parent():
+    # A negative check alone stays green if the reader stops recognising one spelling.
+    for spelling in ("import os, ouroboros.config as cfg, sys", "from ouroboros import utils, config as cfg, loop",
+                     "from . import config", "from ouroboros.config import load_settings", "from .config import load_settings"):
+        assert "ouroboros.config" in _imports(ast.parse(spelling).body), spelling
     for module in _LEAVES:
         tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
-        assert not any(
-            isinstance(node, ast.ImportFrom) and node.module == "ouroboros.config"
-            for node in ast.walk(tree)
-        ), module.__name__
-        assert not any(
-            isinstance(node, ast.Import)
-            and any(alias.name == "ouroboros.config" for alias in node.names)
-            for node in ast.walk(tree)
-        ), module.__name__
+        if module is safety_config:
+            # Its functions may reach config through the package, but never import from config directly.
+            assert not any(
+                (isinstance(node, ast.ImportFrom) and (node.module == "ouroboros.config"
+                                                       or (node.level == 1 and node.module == "config")))
+                or (isinstance(node, ast.Import) and any(a.name == "ouroboros.config" for a in node.names))
+                for node in ast.walk(tree)
+            ), module.__name__
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    node.body = []
+        assert "ouroboros.config" not in _imports(ast.walk(tree)), module.__name__
 
 
 def test_provider_models_reads_the_shared_leaves_instead_of_importing_config():
@@ -463,16 +489,9 @@ def test_provider_models_reads_the_shared_leaves_instead_of_importing_config():
     fallback chain and the shipped defaults, and could only reach them by importing
     its own importer at call time. Both now live in leaves both sides import."""
     tree = ast.parse(pathlib.Path(provider_models.__file__).read_text(encoding="utf-8"))
-    assert not any(
-        isinstance(node, ast.ImportFrom) and node.module == "ouroboros.config"
-        for node in ast.walk(tree)
-    )
-    top_level = {
-        node.module
-        for node in tree.body
-        if isinstance(node, ast.ImportFrom) and node.module
-    }
-    assert {"ouroboros.model_slots", "ouroboros.settings_defaults"} <= top_level
+    assert "ouroboros.config" not in _imports(ast.walk(tree))
+    # Preserve the direct module-body imports; do not count imports in TYPE_CHECKING or call-time code.
+    assert {"ouroboros.model_slots", "ouroboros.settings_defaults"} <= _imports(tree.body)
     assert provider_models.parse_fallback_chain is model_slots.parse_fallback_chain
     assert provider_models.SETTINGS_DEFAULTS is settings_defaults.SETTINGS_DEFAULTS
     assert provider_models.OPENROUTER_DEFAULTS is settings_defaults.OPENROUTER_DEFAULTS
@@ -482,14 +501,31 @@ def test_provider_models_reads_the_shared_leaves_instead_of_importing_config():
 
 def test_execution_bound_resolution_keeps_leaf_and_facade_defaults_separate(monkeypatch):
     task = {"execution_timeout_sec": 900}
-    monkeypatch.setattr(runtime_limits, "get_task_abs_ceiling_sec", lambda: 300)
-    monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: 600)
+    ceiling = "OUROBOROS_TASK_ABS_CEILING_SEC"
+    reads: list[str] = []
+
+    def observed_setting(key, default=None):
+        reads.append(key)
+        return settings_integrity.runtime_setting(key, default)
+
+    monkeypatch.setattr(runtime_limits, "get_task_abs_ceiling_sec", lambda: reads.append(ceiling) or 300)
+    monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: reads.append(ceiling) or 600)
+    for module in (runtime_limits, config):
+        monkeypatch.setattr(module, "runtime_setting", observed_setting)
     assert runtime_limits.resolve_task_execution_timeout_sec(task) == 300
+    assert runtime_limits.resolve_task_execution_timeout_sec({"execution_timeout_sec": 100}) == 100
     assert config.resolve_task_execution_timeout_sec(task) == 600
+    assert config.resolve_task_execution_timeout_sec({"execution_timeout_sec": 100}) == 100
+    monkeypatch.setenv(ceiling, "50")  # A direct environment lookup must not lower the supplied snapshot.
+    reads.clear()
     for resolver in (runtime_limits.resolve_task_execution_timeout_sec, config.resolve_task_execution_timeout_sec):
         assert resolver(task, global_ceiling=None) == 900
         assert resolver(task, global_ceiling=120) == 120
+        # An explicit snapshot is not lowered by the current setting, and a shorter task budget still binds.
+        assert resolver(task, global_ceiling=750) == 750
+        assert resolver({"execution_timeout_sec": 100}, global_ceiling=120) == 100
         assert resolver({}, global_ceiling=None) is None
+    assert ceiling not in reads  # whoever passes a snapshot has already read the setting
     monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: None)
     assert config.resolve_task_execution_timeout_sec(task) == 900
 
@@ -527,17 +563,43 @@ def test_settings_extraction_owner_inventory_is_exact():
 
 @pytest.mark.parametrize("value", [None, "0", " 0 "])
 def test_the_helper_input_reserve_is_off_only_when_unset_or_zero(monkeypatch, value):
-    monkeypatch.delenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, raising=False)
+    key = runtime_limits.HELPER_INPUT_RESERVE_KEY
+    monkeypatch.delenv(key, raising=False)
     if value is not None:
-        monkeypatch.setenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, value)
+        monkeypatch.setenv(key, value)
     assert runtime_limits.helper_input_reserve_bytes() == 0
+
+    # The host can change the floor after a task took its snapshot.
+    snapshot = settings_integrity.task_settings_snapshot({}, {key: "8192"})
+    with settings_integrity.task_settings_scope(snapshot):
+        assert settings_integrity.runtime_setting(key) == "8192"
+        assert runtime_limits.helper_input_reserve_bytes() == 0
+        if value is None:
+            for floor in (1, 4097, (64 << 30) + 1):  # below a block, across a block and beyond 32 bits
+                monkeypatch.setenv(key, str(floor))
+                assert runtime_limits.helper_input_reserve_bytes() == floor
+            monkeypatch.delenv(key)
+            assert runtime_limits.helper_input_reserve_bytes() == 0
 
 
 @pytest.mark.parametrize("value", ["", " ", "\t\n ", "-1", "1MB", "1.5"])
 def test_a_blank_or_malformed_helper_input_reserve_is_refused_by_name_and_never_echoed(monkeypatch, value):
     """A supplied blank would otherwise turn a chosen floor off without a word."""
-    monkeypatch.setenv(runtime_limits.HELPER_INPUT_RESERVE_KEY, value)
-    with pytest.raises(ValueError, match=runtime_limits.HELPER_INPUT_RESERVE_KEY) as caught:
-        runtime_limits.helper_input_reserve_bytes()
-    if value.strip():
-        assert value not in str(caught.value)
+    key = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"  # written out: the reader's constant would follow a mistaken rename
+    assert runtime_limits.HELPER_INPUT_RESERVE_KEY == key
+
+    def refusal(raw: str) -> str:
+        monkeypatch.setenv(key, raw)
+        with pytest.raises(ValueError) as caught:
+            runtime_limits.helper_input_reserve_bytes()
+        message = str(caught.value)
+        assert re.search(rf"\b{key}\b", message)
+        if raw.strip():
+            assert raw.casefold() not in message.casefold()
+        return message
+
+    message = refusal(value)
+    if value and not value.strip():  # Compare whitespace variants; an empty value may have its own diagnostic.
+        assert message == refusal(value + " ")
+    elif value == "-1":
+        refusal("-2")  # -1 alone would also match the reader's sentinel for a failed conversion

@@ -36,6 +36,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.config import WORKER_READY_CEILING_SEC, WORKER_READY_MAX_ATTEMPTS, WORKER_READY_WINDOW_SEC
+from ouroboros.launch_roots import package_git_answer
 from ouroboros.process_identity import same_birth
 from ouroboros.review_owner_custody import reconcile_confirmed_dead_review_owners
 from supervisor.state import append_jsonl
@@ -585,6 +586,8 @@ def _worker_sha_relation(expected_sha: str, observed_sha: str) -> Dict[str, Any]
         return {"relation": "unavailable", "relation_error": "missing_observed_sha"}
     if observed_sha == expected_sha:
         return {"relation": "equal"}
+    if said := package_git_answer(("git",), _pool().REPO_DIR):  # a package upgraded under its running server
+        return {"relation": "unavailable", "relation_error": said.strip()}
     options = dict(cwd=_pool().REPO_DIR, capture_output=True, text=True,
                    timeout=_WORKER_SHA_LOOKUP_TIMEOUT_SEC,
                    env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})

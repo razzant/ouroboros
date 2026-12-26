@@ -135,6 +135,7 @@ ouroboros/quiz_input_facts.py — reads the facts a late answer carries, without
 ouroboros/answer_facts.py — words an answered card for every reader; a press without text is an act (`owner_press`, §6.7 "Owner routing verbs")
 ouroboros/owner_source.py — finds the exact message, answer or press of my human that a task refers to (§6.7 "Owner routing verbs")
 ouroboros/model_wait.py — lets a live task wait for quota or a login and keeps the one clock of its running time (§6.8 "Quota and auth waits")
+ouroboros/reply_wait.py — tells the chat that asked what its reply waits for, and once that the model answers (§6.8 "Quota and auth waits")
 ouroboros/owned_shutdown.py — stops what `state/owned_processes.json` lists when the server ends and says why in `state/shutdown_entry.json` (§9 "Process custody")
 ouroboros/process_custody.py — starts long-lived processes (`spawn_supervised`, `state/process_ledger.jsonl`), ends orphans except `retained_purposes` (§9 "Process custody")
 ouroboros/launch_custody.py — joins the records of a service start into what still runs, stops a kept service by its id (§9 "Process custody")
@@ -385,6 +386,7 @@ ouroboros/markdown_source.py — reads Markdown with exact byte positions (`mark
 ouroboros/reference_books.py — puts ARCHITECTURE and DEVELOPMENT together from their chapters, checks and maps them (DEVELOPMENT "Documentation contract")
 ouroboros/text_sentences.py — cuts a text at the end of its first sentence, for memory views and cards
 ouroboros/git_observation.py — asks Git what has changed without writing to its index (§3 "Updates")
+ouroboros/tree_reading.py — lists and hashes a folder's changed files without waiting for one that does not answer (DEVELOPMENT "Mutation Attribution Rule")
 ouroboros/verified_download.py — downloads a file, keeps it only if size and SHA-256 are as expected
 ouroboros/force_remove.py — deletes a folder tree even if its files are read-only (`force_rmtree`)
 ouroboros/unindexed.py — ends the names of new machine-made copies in `.noindex`, so that Spotlight skips them
@@ -445,7 +447,7 @@ supervisor/update_recovery.py — restores one exact commit, moves the stable br
 ouroboros/config.py — reads and writes the settings document; is the one import for settings, folders, Access and the PID lock (§7.1 "How a setting gets its value", §10)
 ouroboros/settings_defaults.py — lists every setting with the value of a new installation, and the retired ones (§7 "Default settings")
 ouroboros/settings_scales.py — defines the closed scales, such as effort and runtime mode (§6.7 "Reasoning effort, and what a room's choice reaches")
-ouroboros/runtime_limits.py — reads the numeric limits; a malformed value becomes the shipped one (§7 "Default settings")
+ouroboros/runtime_limits.py — reads limits; typos usually give the default (exceptions: §7, §7.1)
 ouroboros/model_slots.py — tells which model, account, window and processing tier each role uses, and the order of fallbacks (§6.2 "Roles, accounts and context")
 ouroboros/review_model_routes.py — says how many reviewers of a panel must answer and builds a reviewer's exact target (§7 "Review pool")
 ouroboros/settings_integrity.py — gives each task a fixed view of the settings; `OUROBOROS_SETTINGS_SHA256` forbids writes (§7.1 "When a change takes effect")

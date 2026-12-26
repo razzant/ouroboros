@@ -4,7 +4,7 @@ import { fmt, tx } from './i18n.js';
 import { startSurface } from './client_surface.js';
 import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
 import {
-    accessRowState, agentsStepHtml, mainSourceReason,
+    ENGINE_WAIT_REASON, accessRowState, agentsStepHtml, mainSourceReason,
     EARLIER_SAVE_KEPT_TEXT,
     EARLIER_SAVE_OTHER_VALUES_TEXT,
     completionAttemptId,
@@ -387,6 +387,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
             error.firstElementChild.toggleAttribute('data-i18n-server', Boolean(said.raw));
             error.toggleAttribute('data-empty', !text);
+            error.toggleAttribute('data-waits', text === ENGINE_WAIT_REASON);
         }
         const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
             read: catalogReadState(sourceRead), checking: discovery.pending, readErrors: summarizeReadErrors(sourceRead.errors),
@@ -498,7 +499,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             const hasRemote = hasApiAccess();
             if (!hasRemote && !localSource && !hasModelSubscription()) {
                 return mainSourceReason(state.agentsConnected, sourceRead.model_sources || [],
-                    { models: state.modelsConnected, snapshot: agentsStep?.snapshot, catalogKnown: agentsStep?.catalogKnown });
+                    { models: state.modelsConnected, snapshot: agentsStep?.snapshot, catalogKnown: agentsStep?.catalogKnown, recovering: agentsStep?.recovering });
             }
             if (trim(state.minimaxRegion) && !['global_en', 'cn_zh'].includes(trim(state.minimaxRegion).toLowerCase())) {
                 return 'MiniMax Region must be global_en or cn_zh.';
@@ -846,12 +847,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 onSetupPreview: applySetupPreview,
                 onPreviewStatus: refreshSummary,  // pending or refused: Summary's agents rows say so, in place
                 onStatus: ({ catalogChanged } = {}) => {
-                    if (catalogChanged) {
-                        if (state.agentsConnected.length) void discovery.sources({ force: true });
-                        if (state.currentStep === 'models' && discovery.allowed()) refreshShownCatalogs({ accounts: true });
-                    }
+                    if (catalogChanged && state.agentsConnected.length) void discovery.sources({ force: true });
+                    if (catalogChanged && state.currentStep === 'models' && discovery.allowed()) refreshShownCatalogs({ accounts: true });
                     const quota = document.getElementById('wizard-subscription-quota');
                     if (quota && state.currentStep === 'budget') quota.innerHTML = subscriptionQuotaHtml();
+                    if (state.currentStep === 'accounts') syncCurrentStepActionState();  // the reason beside Continue follows the engine
                 },
             });
         }

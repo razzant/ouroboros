@@ -454,7 +454,7 @@ def test_primary_choice_survives_shared_cold_continuation(main_call, monkeypatch
     monkeypatch.setattr(ctx.tools, "schemas", lambda: [], raising=False)
     monkeypatch.setenv("OUROBOROS_MODEL", MODEL)  # the primary follows Main: its current slot is this model
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "decoy", "fallback": ["account-b"]}))
-    owner.overrides["main"] = {"model_account_override": primary_account}
+    owner.overrides["main"] = {"model": MODEL, "use_local": False, "model_account_override": primary_account}
     inner = ctx.tools._ctx
     inner.model_wait_context = owner
     inner.active_effort, inner.active_use_local = "high", False

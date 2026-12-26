@@ -80,8 +80,8 @@ def counting(counts):
 
 @contextlib.contextmanager
 def whole(calls=None):
-    """The fit without step two's incremental path: a level's room is drawn whole to price it, its form counts and
-    holding prices count and price every source from its text, and the owner probe's level is ``level_with``'s. Run it
+    """The fit without step two's incremental path: a level's room is drawn whole to price it, its form counts count
+    every source from its text, and the owner probe's level is ``level_with``'s. Run it
     on a view of its own (``fit(fresh=True)``: a copy with none of the prices an earlier fit stored on the core's one
     instance), so no stored number answers it and none it stores reaches a later one. ``calls[name]`` counts how often each
     from-scratch maker ran: ``room`` (whole room draws), ``kept`` (per-source numbers made), ``owners``."""
@@ -107,7 +107,7 @@ def whole(calls=None):
 
 @contextlib.contextmanager
 def _scratch():
-    """A reference count or holding price made from every source's text (``memory_form_facts._kept`` keeps nothing)."""
+    """A reference count made from every source's text (``memory_form_facts._kept`` keeps nothing)."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ff, "_kept", lambda _snapshot, _key, make: make())
         yield
@@ -116,17 +116,13 @@ def _scratch():
 def _scratch_counts(snapshot, level):
     with _scratch():
         fresh = replace(snapshot)
-        return ff._count_forms(fresh, level), fresh.__dict__["_telling_emergency"][level.addressed]
-
-
-def _scratch_holding(snapshot, level):
-    with _scratch():
-        return ff._holding_room(replace(snapshot), level)
+        return ff._count_forms(fresh, level)
 
 
 def _owner_levels(patch, choose):
     """Route the owner probe's levels through ``choose(incremental, from_scratch)``: from scratch is
-    ``memory_floor.level_with`` of the level and every uncovered owner row not in it, as the receipt asked before."""
+    ``memory_floor.level_with`` of the level and every form not in it that may spend the work's room (uncovered owner
+    rows, my replies beside them), as the receipt asked before."""
     tables, elements, real = {}, mf._elements, mf.NormalizedLevels
 
     def listed(snapshot):
@@ -137,12 +133,13 @@ def _owner_levels(patch, choose):
     class Probe:
         def __init__(self, table, extra):
             self.snapshot, self.incremental = tables[id(table)], real(table, extra)
-            self.uncovered = mf.uncovered_owner_rows(self.snapshot)  # read again here, not from what the floor passed
+            self.owned = [("F7", ident) for _step, ident, *_ in mf.uncovered_owner_rows(self.snapshot)]
+            self.owned += forms.work_room_replies(self.snapshot, table)  # read again here, not from what the floor passed
 
         def __call__(self, level):
-            shown = dict(level.addressed).get("F7", ())
+            shown = dict(level.addressed)
             return choose(lambda: self.incremental(level), lambda: mf.level_with(self.snapshot, level, [
-                f"F7:{ident}" for _step, ident, *_ in self.uncovered if ident not in shown], owner_note=True))
+                f"{step}:{ident}" for step, ident in self.owned if ident not in shown.get(step, ())], owner_note=True))
     patch.setattr(mf, "_elements", listed)
     patch.setattr(mf, "NormalizedLevels", Probe)
 
@@ -156,18 +153,16 @@ def _ordered(value):
 def oracle(checked):
     """Every number the floor prices, recomputed from scratch on a fresh copy of its snapshot (``replace``: none of the
     snapshot's stored prices; ``_scratch``: no per-source number kept within the recount either) and asserted equal: a level's room against its whole drawn text, floor note included;
-    its form counts (key order included) and holding room against their whole recount. ``checked[name]`` counts the
-    distinct values compared."""
+    its form counts (key order included) against their whole recount. ``checked[name]`` counts the distinct values
+    compared."""
     room_chars, seen = mv.room_chars, set()
-    counts, holding = mf.form_counts, mf.holding_room
+    counts = mf.form_counts
 
     def counted(snapshot, level):
         got = counts(snapshot, level)
         if ("counts", id(snapshot), level) not in seen:
             seen.add(("counts", id(snapshot), level))
-            counts_now, emergency = _scratch_counts(snapshot, level)
-            assert _ordered(got) == _ordered(counts_now), level
-            assert snapshot.__dict__["_telling_emergency"][level.addressed] == emergency
+            assert _ordered(got) == _ordered(_scratch_counts(snapshot, level)), level
             checked["counts"] += 1
         return got
 
@@ -175,14 +170,6 @@ def oracle(checked):
         got = incremental()
         assert got == scratch()
         checked["owners"] += 1
-        return got
-
-    def held(snapshot, level):
-        got = holding(snapshot, level)
-        if ("holding", id(snapshot), level) not in seen:
-            seen.add(("holding", id(snapshot), level))
-            assert _ordered(got) == _ordered(_scratch_holding(snapshot, level)), level
-            checked["holding"] += 1
         return got
 
     def room(snapshot, level=mv.FULL_VIEW, *, floor_note=""):
@@ -195,7 +182,6 @@ def oracle(checked):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(mv, "room_chars", room)
         patch.setattr(mf, "form_counts", counted)
-        patch.setattr(mf, "holding_room", held)
         _owner_levels(patch, owner)
         yield
 
@@ -298,7 +284,7 @@ def test_the_fit_reads_alike_with_and_without_the_memo(installs, shape, route, m
         assert outcome(fit) == now
     with whole() as calls:  # the same fit without step two's incremental path, on a view of its own
         assert outcome(functools.partial(fit, fresh=True)) == now
-    assert checked["room"] > 0 and checked["counts"] > 0 and checked["holding"] > 0
+    assert checked["room"] > 0 and checked["counts"] > 0
     assert calls["room"] > 0 and calls["kept"] > 0, calls  # the from-scratch makers really ran
 
 
@@ -334,7 +320,7 @@ def test_the_heavy_install_reads_alike_priced_from_scratch(tmp_path, window, con
         assert outcome(fit) == now
     with whole() as calls:
         assert outcome(functools.partial(fit, fresh=True)) == now
-    assert min(checked["room"], checked["counts"], checked["holding"], checked["owners"]) > 0, checked
+    assert min(checked["room"], checked["counts"], checked["owners"]) > 0, checked
     assert min(calls["room"], calls["kept"], calls["owners"]) > 0, calls
 
 
@@ -393,11 +379,13 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
 # UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account steps to its first
-# sentence as the pages beside it do (owner, 22.12.2026). Re-derived together, from the render without the memo.
-ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 215}, "by_budget": 413,
-                   "note": "954f6f071435feb8cf66b5f42f1c05dd4b99270417ae4cc9a04816ef53816b15",
-                   "facts": "2812b3112af5cd4af84d00627bfe6915c9fa5f7cec01a6f322793b8213c3ff34",
-                   "room": "80502ea29c8017853c8b50b4249a7f84917e457b971e226fd0be7c47b6bd98e1"}
+# sentence as the pages beside it do (owner, 22.12.2026) and its heading no longer says "across rooms"; the note names no
+# ledger of its own; a mark names its target before who placed it, under a heading of whose words it is about, which costs two
+# more lines. Re-derived together, from the render without the memo.
+ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 228}, "by_budget": 425,
+                   "note": "8d55ee5f2bb4fe66dde368ba532b759311c07b6d2429c52fe48a64f5c38f770b",
+                   "facts": "3f0ee67b4a05bc5e99edad5d3d49e2f4c9b1e2f8d9477e1afb73396aa25f369e",
+                   "room": "5b726ca53362741ff9acb7d8c487ca1d9ca8d6f37ab6f3a346e3a072ca7cb025"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():
@@ -424,8 +412,8 @@ def test_one_shot_tool_names_are_read_where_each_note_read_them():
 
 def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(tmp_path):
     """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036), the
-    story list naming every current id (#5102) and my account at its first sentence, both paths refuse at 82,278 by one
-    token and fit with a runtime source at 82,279 and 120,000. Skipping the Low walk would meet it in Nano and refuse the
+    story list naming every current id (#5102) and my account at its first sentence, both paths refuse at 82,244 by one
+    token and fit with a runtime source at 82,245 and 120,000. Skipping the Low walk would meet it in Nano and refuse the
     fitted start (K14REV1 Astra 1)."""
     from ouroboros import artifacts, task_source_store as tss
 
@@ -466,13 +454,13 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
         assert len(failed) == 1
         return result
 
-    for window in (82_278, 82_279, 120_000):
+    for window in (82_244, 82_245, 120_000):
         fit = fit_on(_env(core), core, window=window, mode="low")
         now = faulted(lambda: outcome(fit))
         with cold():
             then = faulted(lambda: outcome(fit))
         assert now == then, window
-        if window == 82_278:
+        if window == 82_244:
             assert now[0] == 'refused' and now[4] == 1, window
             continue
         assert now[0] == "plan" and now[1].initial_mode == "nano", window
@@ -617,31 +605,26 @@ def test_a_room_priced_by_its_runs_equals_its_whole_text_as_rows_enter_leave_and
 
 
 @pytest.mark.parametrize("seed", range(8))
-def test_form_counts_and_the_holding_room_from_their_sources_equal_the_whole_recount(seed):
+def test_form_counts_from_their_sources_equal_the_whole_recount(seed):
     """Over the same random level sequences, a level's form counts (with their key order, which the floor note's words
-    follow) and its holding room, made from the per-source numbers this snapshot keeps, equal their whole recount on a
-    fresh copy (every source counted and priced from its text) at every level and again after others."""
+    follow), made from the per-source numbers this snapshot keeps, equal their whole recount on a fresh copy (every
+    source counted from its text) at every level and again after others."""
     import random
 
     snapshot = _changing_room(seed)
     levels = _random_levels(snapshot, random.Random(seed))
     assert {"F3", "F5", "F5a", "F8", "F7a"} & {step for level in levels for step, _ids in level.addressed}
     for level in levels + levels[::-3]:
-        counts_now, emergency = _scratch_counts(snapshot, level)
-        assert _ordered(ff._count_forms(snapshot, level)) == _ordered(counts_now), level
-        assert snapshot.__dict__["_telling_emergency"][level.addressed] == emergency
-        assert _ordered(ff._holding_room(snapshot, level)) == _ordered(_scratch_holding(snapshot, level)), level
+        assert _ordered(ff._count_forms(snapshot, level)) == _ordered(_scratch_counts(snapshot, level)), level
 
 
 def test_a_row_range_priced_again_reads_its_new_members():
     """One aggregate row range (F7a) over three rows, then over a hundred and fifty, then three again: its count line
-    grows by at least four escaped characters (a token), so each priced holding room and room equals its whole recount
-    only if the range's price follows its members."""
+    grows, so each priced room equals its whole recount only if the range's price follows its members."""
     snapshot = scale.snapshot(rows=158, pages=4)
     rows = [row["address"] for row in snapshot.room["lane1"] if not row.get("immune")]
     for k in (3, 150, 3):
         level = mv.FloorLevel((("F2", tuple(rows[:k])), ("F7a", ("1",))))
-        assert _ordered(ff._holding_room(snapshot, level)) == _ordered(_scratch_holding(snapshot, level)), k
         gone = dict(level.addressed)
         assert mv.room_block_chars(snapshot, gone) == mv.json_chars(mv._room_text(snapshot.room, gone)), k
 
@@ -695,8 +678,8 @@ def test_the_window_takes_by_halves_the_rows_of_my_human_a_measure_a_row_took(se
 
 def test_a_row_range_ending_at_rows_with_a_recorded_structured_timestamp_is_priced_and_starts(tmp_path, monkeypatch):
     """A reply imported from an older archive can keep its recorded timestamp as an object (``minute`` prints what is
-    no date as it is). A row range ending at such rows is priced as its line is drawn, in the room and in the holding
-    room, and a start whose walk prices that range reads as the fit without the memo (it does not fail on the key)."""
+    no date as it is). A row range ending at such rows is priced as its line is drawn, and a start whose walk prices
+    that range reads as the fit without the memo (it does not fail on the key)."""
     snap = _snapshot(marks=12)
     room = dict(snap.room)
     lane1 = [dict(row) for row in room["lane1"]]
@@ -710,7 +693,6 @@ def test_a_row_range_ending_at_rows_with_a_recorded_structured_timestamp_is_pric
         text = mv._room_text(view.room, gone)
         assert ("{'seconds': 1700000000} → {'seconds': 1700000600}" in text) is (view is odd)
         assert mv.room_block_chars(view, gone) == mv.json_chars(text)
-        assert _ordered(ff._holding_room(view, level)) == _ordered(_scratch_holding(view, level))
     spans, real = [], mv.rows_span
     monkeypatch.setattr(mv, "rows_span", lambda items: spans.append(len(items)) or real(items))
     core = _core(tmp_path, connections=2_000, snap=odd)
@@ -801,15 +783,14 @@ def _pinned_cases():
 
 def _room_digests(snap, level):
     """SHA-256 of the room block as delivered (``render_room``) and as a send carries it (``model_room``: system and
-    program data, joined by a NUL), and of the level's form counts and holding room (their JSON, key order kept)."""
+    program data, joined by a NUL), and of the level's form counts (their JSON, key order kept)."""
     import hashlib
 
     from ouroboros.memory_view_work import model_room
 
     system, data = model_room(snap, level)
     return [hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-            for text in (mv.render_room(snap, level), system + "\0" + data, _ordered(ff.form_counts(snap, level)),
-                         _ordered(ff.holding_room(snap, level)))]
+            for text in (mv.render_room(snap, level), system + "\0" + data, _ordered(ff.form_counts(snap, level)))]
 
 
 # The room bytes of ``_pinned_cases`` as the development renderer drew them (origin/ouroboros 2e75e2575, before the room
@@ -817,46 +798,46 @@ def _room_digests(snap, level):
 # tree's ``render_room`` and ``model_room`` in a scratch process (the export and render scripts are named in the call-fit
 # K14 step-two report, FIX 1). An intentional change of the room's format re-derives them the same way, from the tree
 # before the change, and says so in its commit.
-# UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together.
-# The story list line names every current id (#5102): two tokens more in the holding room of the eight levels that list
-# story pages, so their fourth digests are re-derived on that change; room bytes, send form and form counts stand.
+# UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together. ``room-0`` alone names a
+# record homed elsewhere: its bytes moved with that one line, compared line by line.
+# ``room-1`` alone holds marks: its bytes moved with how a mark is drawn; drawn as before, all five cases keep theirs.
 PINNED_ROOMS = {
     'room-0': [
-        ["b2f24b9cb8ecd1b4", "3563b592737111f2", "a8962d74f576d549", "11b53028cbe0f00b"],
-        ["cef0318b8e434835", "aafb84621a1bba7d", "4d476a7cfdd8f3d9", "3c0473f905665724"],
-        ["bd05a5f4a994ab8e", "9e76667fcb28a46b", "0951b0c98756b99f", "47e5a193facbe137"],
-        ["1332901b921b4986", "a3c0efa4bb60d5e1", "41c99f5d1c67b856", "df208918de0d7f90"],
-        ["98223a1145cc7b4e", "727c64b09e2b63e1", "cd13c1a1b0ef0141", "12d72bc29e2d3e57"],
-        ["4a16ce66711381af", "cbefd7340ae47213", "ee10ec2e50bd31f8", "0d554c0685866fc4"],
+        ["4a024a205e319fe7", "afa9e13c5144b7c5", "a8962d74f576d549"],
+        ["b76607e26aa12622", "5c35771cfa2a5835", "4d476a7cfdd8f3d9"],
+        ["5137131bd2eb7e1b", "b4df44a3493f83f1", "0951b0c98756b99f"],
+        ["88de2f851d7b392c", "db5a14c12f1fce1a", "41c99f5d1c67b856"],
+        ["a9faabb5e84ed763", "9265e56f0a551b02", "cd13c1a1b0ef0141"],
+        ["1703f06bb70e3683", "36f6a412e7f2dc7d", "ee10ec2e50bd31f8"],
     ],
     'room-1': [
-        ["192d9db288a776bc", "c83da0b878bebc35", "a8962d74f576d549", "c8a12b3cb1605a92"],
-        ["136fa1b3821d84e3", "44d32badc71aa4bc", "1188db0b0bf900c6", "383b14fe13654987"],
-        ["0e79c456768966f4", "028b1afbce10f75e", "d2e973ea64b7010d", "156fbdbd3e6f0f1a"],
-        ["3cdbbc753ac377fb", "4ac17c0eb7d68de7", "1c18ed9329800745", "d04dc74469b5db33"],
-        ["e673adac4acce4bd", "808b068b399295ff", "498d7d94589f6d0c", "87333274cef5427b"],
-        ["233e45d54b95490e", "d4e129892264d4b9", "ca5ca8509152151c", "694ad492baffe3b6"],
+        ["4c9d1a7c420af34a", "26d86b41564361ce", "a8962d74f576d549"],
+        ["d3d2eefb913b044c", "06a0bd53b07b0de5", "1188db0b0bf900c6"],
+        ["bc265c621d2dc780", "2a8d6a017403a6ac", "d2e973ea64b7010d"],
+        ["edf8838ac3a57432", "c4f09d975d8084f1", "1c18ed9329800745"],
+        ["4e41ca0ce3f886c0", "12873bcbacf10735", "498d7d94589f6d0c"],
+        ["c4d34a01515b5298", "88733cfe8a952037", "ca5ca8509152151c"],
     ],
     'room-3': [
-        ["248fee2d45f8d67e", "81a8290b6b7c868a", "a8962d74f576d549", "0e2d025081bd4491"],
-        ["48bd48c6796cb04e", "05876397991d2200", "eee0b93057125ed4", "87af7a8288f6e4a1"],
-        ["759277c97af099a4", "b94c99f0e8d5c7a0", "e1eb16c37a20e79b", "ea531aa35aad2217"],
-        ["c18433f123a8f737", "7ed91bcc1cdf5076", "1b93c06f619f1bc3", "9a2553d466176e71"],
-        ["8496eb84c3eff749", "dff290115684fbc0", "111b11ffe9611d64", "557bd9dbe9edfc1f"],
-        ["908e2eef24e05587", "d931cf34490f8d71", "f595be5017e5f83c", "4b9ab10636052f70"],
+        ["248fee2d45f8d67e", "81a8290b6b7c868a", "a8962d74f576d549"],
+        ["48bd48c6796cb04e", "05876397991d2200", "eee0b93057125ed4"],
+        ["759277c97af099a4", "b94c99f0e8d5c7a0", "e1eb16c37a20e79b"],
+        ["c18433f123a8f737", "7ed91bcc1cdf5076", "1b93c06f619f1bc3"],
+        ["8496eb84c3eff749", "dff290115684fbc0", "111b11ffe9611d64"],
+        ["908e2eef24e05587", "d931cf34490f8d71", "f595be5017e5f83c"],
     ],
     'colliding-works': [
-        ["70f98227f8564423", "3985d5e925caa67a", "a8962d74f576d549", "f2ec029436850e0a"],
-        ["19a1c27953c486f0", "9c6bbebadee3f9de", "45d422a513dde13c", "f3f07a01a38eabc5"],
-        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
-        ["5b32bb53254406d8", "6efc298c4196042b", "9bec456aff9b4c26", "7415233473e4d305"],
-        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
-        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
+        ["70f98227f8564423", "3985d5e925caa67a", "a8962d74f576d549"],
+        ["19a1c27953c486f0", "9c6bbebadee3f9de", "45d422a513dde13c"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e"],
+        ["5b32bb53254406d8", "6efc298c4196042b", "9bec456aff9b4c26"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e"],
     ],
     'empty': [
-        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "9b5256476fc0ddb0"],
-        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "9b5256476fc0ddb0"],
-        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "9b5256476fc0ddb0"],
+        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549"],
+        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549"],
+        ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549"],
     ],
 }
 
@@ -870,7 +851,7 @@ def test_the_room_draws_the_development_bytes_where_its_runs_move():
         assert [_room_digests(snap, level) for level in levels] == PINNED_ROOMS[name], name
         for level in levels:
             text = mv.render_room(snap, level)
-            seen |= {marker for marker in ("### Transferred memory", "sealed with the page", "## Late review feedback",
+            seen |= {marker for marker in ("### Transferred memory", "rows of this room stand under page ", "## Late review feedback",
                                            "## Marks I keep in view", "earlier rows, oldest first", "notes not yet sealed, ",
                                            "Nothing open", "; work t", "; work B]", "Completed work replies may stand",
                                            "### Retold before the update") if marker in text}
@@ -937,7 +918,7 @@ def test_a_pickled_or_copied_snapshot_prices_a_new_level_as_a_fresh_one():
     snap = _changing_room(5)
     levels = _random_levels(snap, __import__("random").Random(5), count=40)
     for level in levels[:20]:
-        mv.room_chars(snap, level), ff.form_counts(snap, level), ff.holding_room(snap, level)
+        mv.room_chars(snap, level), ff.form_counts(snap, level)
     stored = {name for name in vars(snap) if name.startswith("_")}
     assert {"_room_runs", "_form_numbers", "_pieces"} <= stored
     for moved in (pickle.loads(pickle.dumps(snap)), copy.copy(snap), copy.deepcopy(snap), replace(snap)):
@@ -945,8 +926,7 @@ def test_a_pickled_or_copied_snapshot_prices_a_new_level_as_a_fresh_one():
         for level in levels[20:]:
             fresh = replace(snap)
             assert mv.room_chars(moved, level) == mv.room_chars(fresh, level)
-            assert _ordered(ff.holding_room(moved, level)) == _ordered(_scratch_holding(snap, level))
-            assert _ordered(ff.form_counts(moved, level)) == _ordered(_scratch_counts(snap, level)[0])
+            assert _ordered(ff.form_counts(moved, level)) == _ordered(_scratch_counts(snap, level))
 
 
 def test_a_works_fold_is_looked_up_never_searched_in_the_levels_ids():

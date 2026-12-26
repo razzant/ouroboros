@@ -1297,16 +1297,15 @@ def target_kinds(repo_dir: Any, target_sha: str) -> Optional[frozenset]:
     if not target_sha:
         return None
     try:
-        if subprocess.run(["git", "cat-file", "-e", f"{target_sha}^{{commit}}"], cwd=str(repo_dir),
-                          capture_output=True).returncode != 0:
-            return None  # an unresolvable target is unread, never "reads nothing"
-        def holds(rel: str) -> bool:
-            return subprocess.run(["git", "cat-file", "-e", f"{target_sha}:{rel}"], cwd=str(repo_dir),
+        def holds(what: str) -> bool:
+            return subprocess.run(["git", "cat-file", "-e", f"{target_sha}{what}"], cwd=str(repo_dir),
                                   capture_output=True).returncode == 0
 
-        if holds(CAPABILITY_MARKER):  # its marker decides; one that cannot be read is no guarantee
+        if not holds("^{commit}"):
+            return None  # an unresolvable target is unread, never "reads nothing"
+        if holds(f":{CAPABILITY_MARKER}"):  # its marker decides; one that cannot be read is no guarantee
             return capability_kinds(target_file_bytes(repo_dir, target_sha, CAPABILITY_MARKER))
-        return _ROUTE_READS if holds(_ROUTE_READER) else frozenset()
+        return _ROUTE_READS if holds(f":{_ROUTE_READER}") else frozenset()
     except Exception:
         log.warning("The capability of %s could not be read", target_sha, exc_info=True)
         return None
@@ -1314,13 +1313,14 @@ def target_kinds(repo_dir: Any, target_sha: str) -> Optional[frozenset]:
 
 def next_generation_kinds() -> Tuple[str, Optional[frozenset]]:
     """Ordinary restart: the bound adoption's candidate, otherwise the landed commit, never a pending intent."""
-    from ouroboros import body_adoption, config, store_switch
+    from ouroboros import body_adoption, config, launch_roots, store_switch
 
+    if launch_roots.packaged_body(config.REPO_DIR):  # it restarts the files in its folder: the marker shipped there answers
+        shipped = pathlib.Path(config.REPO_DIR) / CAPABILITY_MARKER
+        return "package", capability_kinds(shipped.read_bytes() if shipped.is_file() else None)
     state, raw = body_adoption.candidate_file_state(config.DATA_DIR, CAPABILITY_MARKER)
-    if state == "changed":
+    if state in ("changed", "unknown"):  # an unknown file carries no bytes: no guarantee
         return "adoption", capability_kinds(raw)
-    if state == "unknown":
-        return "adoption", None
     head = store_switch.rev_parse(config.REPO_DIR, "HEAD")
     return ("adoption" if state == "untouched" else head or "checkout"), target_kinds(config.REPO_DIR, head)
 

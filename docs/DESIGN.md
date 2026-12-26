@@ -2759,6 +2759,10 @@ voice… lists Automatic (a voice on this device) and every voice, "On
 this device" only when the browser marks it local, otherwise "Online voice".
 
 Live Conversation keeps the glass wave, phone controls and collapsed transcript.
+The call's status line says "Speaking" from an answer's first sound to its end,
+pauses included; after about a second of silence inside it, a person who talks
+is shown instead. An interruption shows in the next frame. The clock and the
+start of the wave keep their place as the speaker changes.
 Talk occupies empty Send only when Calls (beta) is enabled and the server confirms
 the selected engine is loaded and its credential grants are current. Until a page's
 first read answers, the answer this device last got stands from the first frame; a
@@ -3609,12 +3613,12 @@ mark of its source and `Source · how it pays`, and a chevron; one line under th
 running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
 role of a list (Other work) is a row: its name over what it does, its value at the end.
 
-**No page-wide Save, no page draft.** Switches (including entries'), strips and choices write on press; typed
-values write on leaving the field. The line shows `Saved`, the prior value and `Undo` (secrets: `Saved` only).
-It names delays from the server: next model call or wake, new tasks (and the next owned Claudexor start), app or
-local model restart. Pending restart shows both values. A refusal keeps the typed text and says why. Raising
-Access, lowering a Safety level, opening to the network, turning automatic grants on, updating the local runtime
-past the verified version and removal ask first. Multi-field editors, a choice over a whole list (§5 “List
+**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur.
+Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy elsewhere even
+if a read replaces a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
+owned Claudexor start), app or local model restart. Pending restart shows both values. Refusal keeps text and
+says why. Ask before raising Access, lowering Safety, opening to the network, enabling automatic grants,
+updating the local runtime past the verified version or removing. Multi-field editors, whole lists (§5 “List
 editors”) and the owner's rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
@@ -3720,7 +3724,7 @@ app. It never claims approval. Missing promised output, unresolved work, deliver
 uncertainty and unmet or unknown review obligations remain material. This phone
 projection never shortens full card reasons or rewrites outcomes. The status-only
 Main mirror follows the toggle too, but preserved intermediate content does not.
-Ordinary replies, files and questions remain independent. Telegram's Silent Mode sends replies, the final answer and progress, the host's typed technical notes included, without sound and never merges authored messages: only a progress note replaces the progress note before it, and questions, files and problems (a typed incident among them) keep their sound (owner decision 27.10: keep every message, muted). An answer to a question card, tapped or written, is confirmed in that card by the host's record and delivery; only a conflict, an error or a card that could not be updated adds a message (owner decision 27.10: the card confirms, a message says only a problem). A refused request is told once, replying to the owner's message: its target and the host's reason, then any choice of target and the files not attached. Telegram shows the web's System row for it only when no acknowledgement carried the reason; that row answers the owner's message, or none, never the origin of the task it names. An accepted request stays silent. Unrecoverable old mirrors keep their text rather than guessing it is status-only. There is no new mode, cross-channel deduplication or retroactive rewrite.
+Ordinary replies, files and questions remain independent. Telegram's Silent Mode sends replies, the final answer and progress, the host's typed technical notes included, without sound and never merges authored messages: only a progress note replaces the one before it, and questions, files, problems (a typed incident among them) and a reply that waits for the owner keep their sound (owner decision 27.10: keep every message, muted). An answer to a question card, tapped or written, is confirmed in that card by the host's record and delivery; only a conflict, an error or a card that could not be updated adds a message (owner decision 27.10: the card confirms, a message says only a problem). A refused request is told once, replying to the owner's message: its target and the host's reason, then any choice of target and the files not attached. Telegram shows the web's System row for it only when no acknowledgement carried the reason; that row answers the owner's message, or none, never the origin of the task it names. An accepted request stays silent. Unrecoverable old mirrors keep their text rather than guessing it is status-only. Channels are not deduplicated.
 
 **Telegram typing means a reply is being prepared for that chat.** It is a
 native header cue, not a notification. While a reply the owner asked for is
@@ -3738,11 +3742,14 @@ timer- or mail-only wait, a
 run queued or paused on its own question, Pause or Stop now renews nothing; a
 handed-off answer stops the subagents too, and background work nobody asked for
 and unknown state never count. The chat has no card to say why it fell silent, so
-when a minute of redials does not bring the model back, a reply asked for in
-Telegram says there, and only there, that it waits, and once more that the model
-answers; a shorter break says nothing. An action already sent when the answer leaves
-may still be accepted after it, and Telegram may show the last action for up
-to five seconds more; no message, card, percentage or Stop button is added.
+a reply asked for in Telegram says there, and only there, what it waits for (a
+quota and its reset, a sign-in, a connection, an engine) and what the owner can
+do: at once when it needs the owner or is to last a minute or more, else after a
+minute. In a wait already told, a new step is said at once, another cause or a
+later reset once it has lasted a minute, or at once before an outage's long pause;
+and once that the model answers. Only the owner's private chat names the account
+to sign in to. An action sent as the answer leaves may land after it, and Telegram
+may show it for five seconds; no message, card, percentage or Stop button is added.
 
 **When the client runs.** Notifications are a property of a running client, and
 there is no push channel. On the desktop the Telegram bridge runs inside the same
@@ -3754,8 +3761,7 @@ on, its event notifies whether or not the window has focus and whether or not
 the relevant chat is open. A Project's question reaches the owner even when that
 Project was never opened in this session — which is the whole point, and the
 reason the subscription belongs to the client rather than to a room. That is
-deliberate for the first version: we measure how it feels before adding clever
-exceptions.
+deliberate: we measure how it feels before adding exceptions.
 
 **Two authorities, one surface.** Every category is one of two kinds:
 
@@ -3775,10 +3781,10 @@ is stated below.
 *LLM-first* costs no extra model call and needs no new host field: the signal is
 that Ouroboros already chose to speak outside its answer
 (`send_user_message`) or to ask something optional. The decision to send is the
-mind's; the client only carries it. Stated precisely because the tool contract
-asks for such a message at the START of long work as well: this category means
-"Ouroboros said something while working", not a claim that it weighed whether
-to interrupt you. Judge it by use and turn it off if it is too chatty.
+mind's; the client only carries it. The tool contract asks for such a message at
+the START of long work as well, so this category means "Ouroboros said something
+while working", not that it weighed whether to interrupt you. Judge it by use and
+turn it off if it is too chatty.
 
 **What never notifies.** Progress, a transient failure, one tool's error and a
 reviewer's finding are not notifications; they stay in the transcript. A child
@@ -3846,8 +3852,7 @@ toast, without the launcher's balloon, Dock mark or window raise.
 **Each open window is its own client.** Settings, permission and the
 duplicate-collapsing that keeps one event to one notification all belong to one
 running page. Two windows of the same device — the desktop shell and a browser
-tab — are two clients and can each notify for the same event. That is the
-honest consequence of per-client settings, not a bug we have hidden.
+tab — are two clients and can each notify for the same event.
 
 **Click goes to the source.** A notification opens the question or the result it
 is about (a toast: Open) — the Project room and the exact question when it
@@ -3876,8 +3881,7 @@ window is never raised by an alert: Windows may show a silent indicator banner,
 macOS marks and bounces the Dock icon; the indicator or Dock opens the window.
 With browser notifications allowed, the page asks this bridge first because a
 browser click cannot unhide the window. A visible window keeps the browser banner.
-Attention cues prove no system delivery; unsupported and legacy launchers fall
-back as described above.
+Attention cues prove no system delivery.
 
 **Settings.** The controls are **Settings → Notifications**, stored per address: the desktop window and each browser keep their
 own, another port starts from the defaults, and nothing reaches the server. Under Sound,
@@ -3886,15 +3890,15 @@ fallback requires a client that can report positive system permission and sound
 settings (currently macOS); elsewhere the control affects Preview only. Moving
 it is silent; **Preview tone** explicitly plays the chosen tone, even without
 notification permission, but not with Sound or notifications off. A test
-button is the honest way to see what this system actually does with a
-notification, including a denied permission, and in the desktop app it is the
+button shows what this system actually does with a notification, a denied
+permission included, and in the desktop app it is the
 gesture that lets the system ask. The status line names the surface this client
 is using — the system's notifications, a browser banner or the in-app toast —
 keeps the system's permission apart from what became of the last alert (taken,
 unconfirmed or fallen back), and names a missing desktop method without
 prescribing an update or reinstall.
 
-**Known limits of this version**, stated rather than discovered later:
+**Known limits:**
 
 - A task retried under the same id has one conclusion as far as notifications
   are concerned; a second terminal for that id stays quiet.
@@ -3909,8 +3913,7 @@ prescribing an update or reinstall.
   first observed frame is its terminal — it would notify once.
 - An event that happens while the socket is down never rings: reconnect replays
   history, and history is deliberately silent.
-- On Windows a click opens the newest balloon's source whichever entry was
-  clicked, and a balloon stays in Windows' list at most until the app quits;
+- On Windows a balloon stays in Windows' list at most until the app quits;
   nothing is shown again. An exit removes the icon within a bounded wait: a
   shell that does not confirm in time can leave it until the pointer passes,
   and an updated launcher's own icon can briefly appear beside it.

@@ -880,12 +880,14 @@ def _close_project(ctx: ToolContext, project_id: str, note: str, reopen: bool = 
         return f"OK: project {project['id']} is already {state}."
     action = "reopened" if reopen else "closed"
     from ouroboros.host_notice import phrase
+    from ouroboros.memory_fold_receipt import left_with_a_room
 
     # The mind's own note is put back as written, never translated; which work did it is the notice's detail.
     text, said = phrase(f"project_{action}", f"Ouroboros {action} this project." + (" {note}" if note.strip() else ""),
                         step="" if reopen else "reopen_project", details=f"by task {task_id}",
                         **({"note": note.strip()} if note.strip() else {}))
-    page = "" if reopen else _closing_page(ctx, root, project, note.strip(), notice)
+    page = "" if reopen else _closing_page(ctx, root, project, note.strip(), notice) + "".join(
+        f"\n{line}" for line in left_with_a_room(root, str(project["chat_id"])))
     try:
         delivery = outbox.enqueue_terminal_delivery_outcome(root, {
             "type": "send_message", "chat_id": project["chat_id"],

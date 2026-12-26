@@ -464,6 +464,14 @@ test('an unread account facet claims nothing — a gap is not a zero', () => {
     assert.ok(rows.includes('Not checked'));
     assert.doesNotMatch(rows, /No account connected|Signed in/);
     assert.match(agentsOutcomeText([], { accountsKnown: false }), /could not be checked/i);
+    // A recovering engine's accounts are read by themselves later: no failed check and no Refresh is named.
+    assert.equal(agentsOutcomeText([], { accountsKnown: false, recovering: true }), 'Your draft is kept.');
+    // Beside Continue: until an access is confirmed, waiting is one of the ways, whatever was read of the accounts.
+    for (const connected of [[], ['codex']]) {
+        const reason = mainSourceReason(connected, [], { recovering: true });
+        assert.match(reason, /^Wait until Claudexor is ready, enter an API key, or choose a local model/);
+        assert.notEqual(mainSourceReason(connected, []), reason);
+    }
 });
 
 test('the owner skip produces a declaration that asks for NO preset', () => {

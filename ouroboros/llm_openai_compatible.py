@@ -17,7 +17,7 @@ import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
-from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
+from ouroboros.credit_admission_evidence import drop_host_facts
 from ouroboros.llm_attempt import (
     ROUTING_REFUSED, RoutingRefusal, _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt,
     body_error_facts, gemini_family_route, openai_family_route, sent_openrouter_routing, supports_message_cache_control,
@@ -622,7 +622,8 @@ class _OpenAICompatibleLaneMixin:
             reported = details if isinstance(details, dict) else {}
             resp_dict, responses_facts = completion_view(resp_dict)
         usage = dict(resp_dict.get("usage") or {})
-        for host_key in (*REPLY_FACT_KEYS, *HOST_USAGE_FIELDS):  # provider extensions cannot state host evidence
+        drop_host_facts(usage)  # provider extensions cannot state host evidence
+        for host_key in REPLY_FACT_KEYS:
             usage.pop(host_key, None)
         if is_go_chat_route(target.get("provider"), target.get("base_url")):
             normalize_go_price(usage)

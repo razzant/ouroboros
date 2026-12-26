@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 from collections import Counter
+from datetime import date
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -41,6 +42,10 @@ RATING_ARCHIVES = {
     "2026.11": ("November", NOVEMBER_CARD_SHA256, ("Edition 2026.11", "11 models", "32 kinds of work")),
     "2026.12": ("December", DECEMBER_CARD_SHA256, ("Edition 2026.12", "15 models", "6 columns")),
 }
+# The abstract in the arXiv record of 2608.08311, version 3 (the PDF words its own differently), its white space folded.
+ARXIV_ABSTRACT_SHA256 = "b3262b6e7ee5ea4fc6d5dfc3b3a96e95c7e465db47391ee582f712539045c506"
+SWARM_REVIEW = ("https://awesome-agent-swarms.ai/paper/",
+                "On the Dynamics of LLM Agent Swarms: Scaling, Coordination, and Collective Behavior")
 RATING_GRADES = {"S", "A", "B", "C"}
 # Separate digits from word boundaries: a unit touching a number is still a unit (15руб., GBP25).
 _RATING_UNITS = (
@@ -72,9 +77,10 @@ INDEXABLE = {
     "/guide/": SITE / "guide" / "index.html",
     "/guide/ru/": SITE / "guide" / "ru" / "index.html",
     "/benchmarks/": SITE / "benchmarks" / "index.html",
-    "/benchmarks/frontierharness/": SITE / "public" / "benchmarks" / "frontierharness" / "index.html",
+    "/benchmarks/frontierharness/": SITE / "benchmarks" / "frontierharness" / "index.html",
     "/history/first-48-hours/": SITE / "history" / "first-48-hours" / "index.html",
     "/llm-rating/": SITE / "public" / "llm-rating" / "index.html",
+    "/llm-rating/ru/": SITE / "public" / "llm-rating" / "ru" / "index.html",
     "/llm-rating/editions.html": SITE / "public" / "llm-rating" / "editions.html",
 }
 
@@ -102,9 +108,10 @@ def test_llms_file_is_a_small_absolute_navigation_map():
     assert f"{ORIGIN}/install/" in linked_urls
     assert f"{ORIGIN}/benchmarks/" in linked_urls
     assert f"{ORIGIN}/paper/" in linked_urls
+    assert f"{ORIGIN}/llm-rating/ru/" in linked_urls
     assert linked_urls[0] == f"{ORIGIN}/install/"
     for url in linked_urls:
-        assert url == "https://claudexor.ai/" or url.startswith(
+        assert url in ("https://claudexor.ai/", SWARM_REVIEW[0]) or url.startswith(
             (ORIGIN, "https://github.com/", "https://api.github.com/")
         )
 
@@ -962,13 +969,20 @@ def _assert_rating_static_publication(source, data):
     home = (source / "index.html").read_text(encoding="utf-8")
     archive = (source / "editions.html").read_text(encoding="utf-8")
     for html, tag, targets, message in (
-        (home, "p", ["editions.html"], "static rating must link the editions list"),
-        (archive, "ul", ["index.html" if eid == edition else f"{eid}.html" for eid in rows],
+        (home, "p", ["editions.html", "./ru/"], "static rating must link the editions list and the Russian page"),
+        (archive, "ul", ["./" if eid == edition else f"{eid}.html" for eid in rows],
          "static editions list must link every edition page"),
     ):
         links = re.findall(rf'<{tag}\b[^>]*\bid="edition-links"[^>]*>(.*?)</{tag}>', html, re.S)
         assert len(links) == 1 and [a.get("href") for a in _tags(links[0], "a")] == targets, message
-        assert all((source / target).is_file() for target in targets), message
+        assert all((source / target / ("index.html" if target.endswith("/") else "")).is_file() for target in targets), message
+    routes = {"en": f"{ORIGIN}/llm-rating/", "ru": f"{ORIGIN}/llm-rating/ru/"}
+    for language, page in (("en", "index.html"), ("ru", "ru/index.html")):
+        tags = _tags((source / page).read_text(encoding="utf-8"))
+        links = {tag.get("hreflang"): tag.get("href") for tag in tags if tag.get("rel") == "alternate"}
+        assert links == {**routes, "x-default": routes["en"]}, f"{page} must name both language pages"
+        assert [tag.get("href") for tag in tags if tag.get("rel") == "canonical"] == [routes[language]], page
+        assert tags[0].get("lang") == language, page
 
     pairs = data["votes"]["pairs"]
     disagreements = [p for p in pairs if p["verdict"] == "disagree"]
@@ -1002,7 +1016,8 @@ def _assert_rating_wrappers_and_asset_versions(source):
         prefix, suffix = f"window.{variable}=", ";\n"
         assert text.startswith(prefix) and text.endswith(suffix), wrapper
         assert json.loads(text[len(prefix):-len(suffix)]) == json.loads((source / payload).read_text(encoding="utf-8")), f"{wrapper} payload differs from {payload}"
-    for page, data_js in (("index.html", "data/latest.js"), ("editions.html", "data/editions.js")):
+    for page, own, data_js in (("index.html", "en", "data/latest.js"), ("ru/index.html", "ru", "data/latest.js"),
+                               ("editions.html", "en", "data/editions.js")):
         html = (source / page).read_text(encoding="utf-8")
         tags = _tags(html)
         preview = [tag for tag in tags if tag.get("property") == "og:image"]
@@ -1011,7 +1026,7 @@ def _assert_rating_wrappers_and_asset_versions(source):
             card = source / f"card/og-{language}.png"
             assert preview[0][f"data-v-{language}"] == hashlib.sha256(card.read_bytes()).hexdigest()[:10], (page, card)
         social = [tag["content"] for tag in tags if tag.get("property") == "og:image" or tag.get("name") == "twitter:image"]
-        assert social == [f"{ORIGIN}/llm-rating/card/og-en.png?v={preview[0]['data-v-en']}"] * 2, page
+        assert social == [f"{ORIGIN}/llm-rating/card/og-{own}.png?v={preview[0][f'data-v-{own}']}"] * 2, page
         _assert_rating_relative_asset_versions(source, page, tags, data_js)
 
 
@@ -1024,9 +1039,10 @@ def _assert_rating_relative_asset_versions(source, page, tags, data_js=None):
             continue
         params = parse_qs(parsed.query, keep_blank_values=True)
         if "v" in params:
-            digest = hashlib.sha256((source / parsed.path.lstrip("/")).read_bytes()).hexdigest()[:10]
+            asset = ((source / page).parent / parsed.path.lstrip("/")).resolve()
+            digest = hashlib.sha256(asset.read_bytes()).hexdigest()[:10]
             assert params["v"] == [digest], f"{page}: {url} does not carry asset digest {digest}"
-            versioned.add(parsed.path)
+            versioned.add(asset.relative_to(source.resolve()).as_posix())
     required = {"assets/site.css", "assets/app.js", "assets/strings.js"}
     if data_js:
         required.add(data_js)
@@ -1184,18 +1200,146 @@ def test_readme_and_benchmark_page_keep_claim_values_in_sync():
         assert claim in page
 
 
+def _frontierharness_data(folder):
+    text = (folder / "data.js").read_text(encoding="utf-8")
+    return json.loads(text.removeprefix("window.FH = ").rstrip().removesuffix(";"))
+
+
+class _TableRows(HTMLParser):
+    """The rows of a page's one ``<table class="figures">`` as their cells' words, each with its data-harness; the
+    (colspan, rowspan) of each row's cells; the open tags the table stands in; the attributes of the table's own tags."""
+
+    def __init__(self, page):
+        super().__init__()
+        self.rows, self.spans, self.inside, self.cell = [], [], False, None
+        self.open, self.around, self.own = [], [], []
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "table" and attrs.get("class") == "figures":
+            assert not self.rows, "one table of figures"
+            self.inside, self.around = True, list(self.open)
+        elif self.inside and tag == "tr":
+            self.rows.append((attrs.get("data-harness"), []))
+            self.spans.append([])
+        elif self.inside and tag in ("td", "th"):
+            self.cell = []
+            self.spans[-1].append((int(attrs.get("colspan", 1)), int(attrs.get("rowspan", 1))))
+        if self.inside:
+            self.own.append(attrs)
+        self.open.append((tag, attrs))
+
+    def handle_endtag(self, tag):
+        while self.open and self.open.pop()[0] != tag:
+            pass  # a tag without an end, such as <br>
+        if tag == "table":
+            self.inside = False
+        elif self.cell is not None and tag in ("td", "th"):
+            self.rows[-1][1].append(" ".join("".join(self.cell).split()))
+            self.cell = None
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data)
+
+
+def test_frontierharness_table_states_every_harness_of_its_data_without_scripts():
+    """The served page carries all harnesses as plain HTML: each row's rank, name, version, pass rate, cost, cache hits,
+    passes and pass rate on each model are those of data.js, best first and equal rates sharing a rank. The source has
+    only the table's place, and the page still loads the scripts of its interactive board."""
+    data = _frontierharness_data(DOCS / "benchmarks" / "frontierharness")
+    meta, models = data["meta"], data["models"]
+    source = INDEXABLE["/benchmarks/frontierharness/"].read_text(encoding="utf-8")
+    served = (DOCS / "benchmarks" / "frontierharness" / "index.html").read_text(encoding="utf-8")
+    assert source.count("<!-- harness table -->") == 1 and "<table" not in source
+    before, after = source.split("<!-- harness table -->")
+    assert served.startswith(before) and served.endswith(after), "outside the table the served page is its source"
+
+    table = _TableRows(served)
+    groups, names, *rows = table.rows
+    assert groups[1] == ["#", "Harness", "Pass rate", "Cost per task", "Cache hits", f'Passes of {meta["trials"]:,}', "Pass rate on each model"]
+    assert names[1] == [model["label"] for model in models]
+    harnesses = {row["id"]: row for row in data["harnesses"]}
+    assert len(rows) == len(harnesses) == meta["harnesses"] == 23 and {key for key, _ in rows} == set(harnesses)
+    rates = [harnesses[key]["all"]["p"] for key, _ in rows]
+    assert rates == sorted(rates, reverse=True)
+    for key, cells in rows:
+        harness, total = harnesses[key], harnesses[key]["all"]
+        label, version = harness["label"], harness["version"]
+        assert total["n"] == meta["trials"], key
+        assert cells == [
+            str(1 + sum(rate > total["p"] for rate in rates)),
+            label if label.endswith(version) else f"{label} {version}",
+            f'{total["p"]:.2f}%', f'${total["cost"]:.2f}', f'{total["cache"]:.1f}%', str(total["clean"]),
+            *(f'{harness["per"][model["id"]]["p"]:.2f}%' for model in models),
+        ], key
+
+    assert table.spans == [[(1, 2)] * 6 + [(len(models), 1)], [(1, 1)] * len(models)] + [[(1, 1)] * (6 + len(models))] * len(rows)
+    # nothing hides it: neither its markup, nor what it stands in, nor the page's own stylesheet
+    assert [tag for tag, _ in table.around] == ["html", "body", "main", "section", "div"]
+    for attrs in [attrs for _, attrs in table.around] + table.own:
+        assert not {"hidden", "aria-hidden", "inert", "style"} & attrs.keys(), attrs
+    assert [attrs.get("class") for attrs in table.own if "class" in attrs] == ["figures", "visually-hidden"], "only the caption is for screen readers"
+    assert [attrs.get("class") for _, attrs in table.around] == [None, None, None, "frame white", "figures-wrap"]
+    css = (DOCS / "benchmarks" / "frontierharness" / "fh.css").read_text(encoding="utf-8")
+    for selector, rule in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        if re.search(r"\.figures(-wrap)?(?![-\w])|#every|\.frame|\.white(?![-\w])", selector):
+            assert not re.search(r"display:\s*none|visibility:\s*hidden|opacity:\s*0(?![.\d])", rule), selector
+
+    # the conditions beside the table
+    section = served.split('id="every"', 1)[1].split("</section>", 1)[0]
+    strict = meta["cleanPasses"] - 3  # the three counted passes whose lookup flag was a false match
+    assert 100 * strict / meta["trials"] > rates[1], "the page says it is first by the strict count too"
+    for words in (f'{meta["trials"]:,} attempts', f'{meta["tasks"]} terminal tasks', f'{meta["attempts"]} times each', f'{meta["cleanPasses"]} include three',
+                  f'{strict} ({100 * strict / meta["trials"]:.2f}%)', "results are self-reported", f'other {len(rows) - 1} rows are the official v1.1 results'):
+        assert words in section, words
+    # above the table, the day data.js was made and the export its 22 official rows come from; in the page's head, month and status
+    day = date.fromisoformat(meta["generated"][:10])
+    above = section.split("<table", 1)[0]
+    for words in (f'<time datetime="{day}">{day.day} {day:%B %Y}</time>', "version 1xhh2cu", "self-reported"):
+        assert words in above, words
+    assert f"As of {day:%B %Y}. Ouroboros' results are self-reported." in served.split('<p class="hero-note">', 1)[1].split("</p>", 1)[0]
+    scripts = [urlsplit(tag["src"]).path for tag in _tags(served, "script")]
+    assert scripts == [f"/benchmarks/frontierharness/{name}" for name in ("data.js", "marks.js", "fh.js")]
+    assert served.count('href="#every"') == 2, "each part drawn by a script points to the table while it waits"
+
+
+def test_paper_page_quotes_the_arxiv_abstract_word_for_word():
+    """The quotation, and beside it whose it is: the record's version, dates and license, the same as in the page's metadata."""
+    first, revised, license_url = date(2026, 8, 8), date(2026, 8, 31), "https://creativecommons.org/licenses/by/4.0/"
+    source = (f'<p>Abstract quoted in full from the <a href="https://arxiv.org/abs/2608.08311v3">arXiv record, version 3</a> ({revised.day} {revised:%B %Y}; '
+              f'first submitted {first.day} {first:%B %Y}), licensed under <a href="{license_url}">CC BY 4.0</a>.</p>')
+    for root in (SITE, DOCS):
+        page = (root / "paper" / "index.html").read_text(encoding="utf-8")
+        quoted = " ".join(unescape(re.sub(r"<[^>]+>", " ", page.split('<div id="abstract">', 1)[1].split("</div>", 1)[0])).split())
+        assert hashlib.sha256(quoted.encode()).hexdigest() == ARXIV_ABSTRACT_SHA256, root
+        article = json.loads(page.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
+        assert article["abstract"] == quoted
+        assert page.split('<div id="abstract">', 1)[1].split("</div>", 1)[1].lstrip().startswith(source), root
+        assert [article[key] for key in ("datePublished", "dateModified", "version", "license")] == [str(first), str(revised), "3", license_url]
+        assert '<p class="chapter-index">TECHNICAL REPORT / AUGUST 2026<span> / arXiv:2608.08311v3</span></p>' in page, root
+
+
+def test_home_paper_page_and_llms_file_link_the_swarm_review_by_its_full_title():
+    url, title = SWARM_REVIEW
+    for root in (SITE, DOCS):
+        for page in ("index.html", "paper/index.html"):
+            assert f'<a href="{url}">{title}</a>' in (root / page).read_text(encoding="utf-8"), (root, page)
+    assert f"- [{title}]({url}): " in (SITE / "public" / "llms.txt").read_text(encoding="utf-8")
+
+
 def test_frontierharness_page_ships_whole_and_states_its_own_data():
-    """The FrontierHarness page is published whole (each of its files byte-identical in docs/), and every place that
+    """The FrontierHarness page is published whole (its files byte-identical in docs/, the page as built), and every place that
     states the result reads as the page's data file does, where Ouroboros stands first of 23 harnesses by pass rate:
     the page's headline numbers, lead and saving, its method note's counts and costs, the README's paragraph, chart
     description and table row, and the benchmark page's row."""
     source = SITE / "public" / "benchmarks" / "frontierharness"
     files = sorted(path.relative_to(source) for path in source.rglob("*") if path.is_file())
-    assert {Path("index.html"), Path("data.js"), Path("og.png")} <= set(files)
+    assert {Path("data.js"), Path("fh.js"), Path("fh.css"), Path("og.png")} <= set(files)
     for rel in files:
         assert (source / rel).read_bytes() == (DOCS / "benchmarks" / "frontierharness" / rel).read_bytes(), rel
-    text = (source / "data.js").read_text(encoding="utf-8")
-    data = json.loads(text.removeprefix("window.FH = ").rstrip().removesuffix(";"))
+    data = _frontierharness_data(source)
     rows = sorted(data["harnesses"], key=lambda row: -row["all"]["p"])
     assert len(rows) == 23 and rows[0]["id"] == "ouroboros" and rows[0]["all"]["p"] > rows[1]["all"]["p"]
     stats = {row["id"]: row["all"] for row in rows}
@@ -1206,7 +1350,7 @@ def test_frontierharness_page_ships_whole_and_states_its_own_data():
     def cost(harness: str) -> str:
         return f'${stats[harness]["cost"]:.2f}'
 
-    page = (source / "index.html").read_text(encoding="utf-8")
+    page = (DOCS / "benchmarks" / "frontierharness" / "index.html").read_text(encoding="utf-8")
     headline = page.split('<ul class="numbers">', 1)[1].split("</ul>", 1)[0]
     assert re.findall(r"<li><b>([^<]+)</b>", headline) == [
         rate("ouroboros"), cost("ouroboros"), f'{stats["ouroboros"]["cache"]:.1f}%']
