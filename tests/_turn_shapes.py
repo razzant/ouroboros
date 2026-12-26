@@ -33,7 +33,7 @@ WIDE_WINDOW = 1_000_000  # tokens: more than any view measured here fills, so a 
 #                             Re-picked 04.12.2026 after #4818 cut the standing Low/Max schemas (~28K tokens): 126,000 then
 #                             kept Max at both sizes; Max still held at 109,000 and 112,000, 90,000 ran Nano, and both sizes
 #                             walked Max -> Low at 95,000, 100,000 and 106,000, so the middle of that band.
-#                             Re-picked 26.12.2026, before it failed: shorter tool texts had left Max's gate 596 tokens above
+#                             Re-picked 26.12.2026, before it failed: shorter tool texts had left Max's gate 567 tokens above
 #                             100,000 at both sizes. Max held at 101,500, 88,000 ran Nano, and both sizes walked Max -> Low at
 #                             every step from 89,000 to 100,500, so the middle of that band.
 
