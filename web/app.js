@@ -237,13 +237,13 @@ async function showPage(name, options = {}) {
 function commitPage(pageName, options = {}) {
     const changingPage = state.activePage !== pageName;
     if (changingPage) {
-        // Main behind another page: a document it opened closes, what it plays goes on; a Project over it keeps its
-        // selection now, as the page shown next takes focus (which ends a selection in WebKit).
-        if (state.activePage === 'chat') { mainChat?.closeTransient?.(); rooms.suspend(mainChat); rooms.rememberSelection(projectInstances.get(navState.activeProjectId)); }
+        // Main behind another page: a document it opened closes, what it plays goes on.
+        if (state.activePage === 'chat') { mainChat?.closeTransient?.(); rooms.suspend(mainChat); }
         restorePlaces.take();  // the scrolls of the page going, still waiting for their frame (page_places.js)
         document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
         document.getElementById(`page-${pageName}`)?.classList.add('active');
         state.activePage = pageName;
+        coverRooms();  // before the page shown next takes the focus, which ends a selection in WebKit
         window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: pageName, reveal: Boolean(options.reveal) } }));
         updateUnreadBadge();  // Main's number shows only away from Main
     }
@@ -416,6 +416,7 @@ function syncNavigationState(resample = false) {
     const focused = document.activeElement; // before a closing layer hides or restores its focus
     const activeProjectId = navState.activeProjectId;
     syncMainLifetime();
+    coverRooms();
     const drawerOpen = Boolean(navState.mobileDrawerOpen);
     const scene = { page: state.activePage, project: activeProjectId || null };
     const exposureChanged = shellMotion.syncScene(scene, drawerOpen, projectPanel);
@@ -749,6 +750,10 @@ function covered(room) {
 }
 function mayLive(room) {
     return !covered(room);
+}
+// Both rooms on screen hear whether something covers them (room_retire.js `cover`); one away hears it as it is shown again.
+function coverRooms() {
+    for (const room of [mainChat, projectInstances.get(navState.activeProjectId)]) rooms.cover(room, covered(room));
 }
 
 // Main is away while nothing of it shows; back, it returns. A hidden window changes neither: Main shown in it stays live
