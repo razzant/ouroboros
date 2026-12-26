@@ -937,8 +937,8 @@ def _manuals_readable(ctx: Any, task: Any = None) -> bool:
     return _actor_reads(ctx, task, "system_repo", BOOK_ENTRYPOINTS["architecture"])
 
 
-def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False) -> Tuple[str, str]:
-    """This actor's connections map (``tool_connections``): Low/Max form, then Nano form."""
+def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False, light: bool = False) -> Tuple[str, str]:
+    """This actor's connections map (``tool_connections``): Low/Max form, then Nano form; ``light``: ``connection_views``."""
     if tool_registry is None:
         return "", ""
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -946,6 +946,8 @@ def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False) 
     try:
         from ouroboros.tool_connections import connection_views
 
+        if light:  # the two maps of ``start_frames.TOOL_FRAMES``
+            return tuple(connection_views(tool_registry, helper=named, light=True)[0] for named in (False, True))
         return connection_views(tool_registry, helper=helper, voice=voice)
     except Exception as exc:
         log.warning("Failed to build the connections map", exc_info=True)
@@ -1511,6 +1513,7 @@ def _record_memory_view(env: Any, memory: Memory, task: Dict[str, Any], ctx: Any
     job = vars(view).get("_job") if view is not None else None  # its job's measures, or why it was captured here
     if not append_jsonl(root / "logs/events.jsonl", {"ts": utc_now_iso(), "type": "context_memory_view", "code": _running_code(),
                                                      "task_id": str(task.get("id") or ""), **facts,
+                                                     **({"tool_frame": frame} if (frame := getattr(plan, "tool_frame", "")) else {}),
                                                      **(evidence if kind else {}), **section_spans(),
                                                      **({"view_job": job} if job else {})}):
         log.warning("Context memory view receipt could not be written")

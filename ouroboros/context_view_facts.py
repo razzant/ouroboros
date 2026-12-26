@@ -384,7 +384,7 @@ def mode_words(plan, mode):
     return mode
 
 
-#: Why a first send was lowered by what its connection refused before (``context_fit._prefer_first_contact``).
+#: Why a first send was lowered by what its connection refused before (``start_frames._prefer_first_contact``).
 FIRST_SEND_REFUSED = "a larger request was refused on this connection before, and the refusal stated no window"
 _LOW_START_WHY = {
     "memory": "my memory did not fit the window beside the work's room even in its shortest tellings",
