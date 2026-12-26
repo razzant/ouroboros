@@ -851,7 +851,7 @@ test('the rows are data: they survive JSON, ids are unique, and every key has ex
         assert.ok(Array.isArray(row.aliases), row.id);
     }
     assert.deepEqual(rowsOf('costs', { fold: false }).map((row) => row.id),
-        ['TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD']);
+        ['TOTAL_BUDGET', 'OUROBOROS_MONTHLY_BUDGET_USD', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD']);
     assert.deepEqual(rowsOf('costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
     assert.deepEqual(ROWS.filter((row) => isDoorId(row.page)).map((row) => row.id), [], 'a row\'s home is a page Settings opens, never a door out of it');
     assert.equal(rowById('TOTAL_BUDGET').control.from, 'setup:totalBudget', 'the setup contract describes the budget fields');

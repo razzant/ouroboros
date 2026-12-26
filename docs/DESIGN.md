@@ -372,8 +372,8 @@ caps with `text-transform`.
 **A secondary page orders by meaning, not paint** (audit №9, owner
 2026-10-28T22:09Z). Costs leads with the known spend and, in that card,
 whether it is final, its unresolved upper bound and what is unknown; composition,
-hold and technical counts follow, quieter. Budget leads with Total budget and Consciousness, last 24 hours (§5 "A
-limit's card"), then the three limits' edit rows; a card whose limit holds a wake names it with its door and “If its
+hold and technical counts follow, quieter. Budget leads with the limit in force (Total budget, or This month under a monthly
+limit) and Consciousness, last 24 hours (§5 "A limit's card"), then the limits' edit rows; a card whose limit holds a wake names it with its door and “If its
 charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). New own-clock
 wakes that hit Total budget or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
 observation window for the next scheduled wake once budget or allowance returns); if a pre-upgrade or per-task-cap wake
@@ -3271,12 +3271,17 @@ start or exit after Stop; the Stop request does not wait.
 the spend beside the limit (`$42,088 of $42,500`) with what is left at its end (`$412 left`), then a bar of that
 share in the crimson, then at most one quiet line `Not counted: …` naming what the spend cannot include (calls
 without a known price with their upper bound, calls still open); `Details` and a door to the limit's own page
-follow. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
+follow. While a monthly limit is set the first card is `This month`: under its bar one line says how long the rest
+lasts and when the count starts over (`Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).`), and what
+was spent in all stays in its fold, named `All time`. Every date of the month is said in the zone the month turns in,
+which is named, wherever the reader is; while its days are not counted yet the place of the amount says so in words
+(`Counting this month…`). Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
 dollars, the spend rounded up and what is left rounded down, so the two add up to the limit and the room is never
 overstated; a positive amount below a dollar is said in words (`less than $1`); a limit set with cents keeps cents;
 an amount that is not known is a dash, never `$0`. A task's or a call's cost keeps cents (Conversation activity
 block). A row that names the limit elsewhere (Settings' Costs, Dashboard's list, Main's bar) shows the same
-reading written the same way (`web/modules/costs.js`).
+reading written the same way (`web/modules/costs.js`). An emptied field lifts no limit: that is an act of its own
+in the row's line, in its own words (`Remove the monthly limit`), there only while a limit is set.
 
 ## 6. Account group / row anatomy
 

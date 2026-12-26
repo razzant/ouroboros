@@ -7,7 +7,8 @@ import test from 'node:test';
 import { APP_SETTINGS_ORIGIN } from '../modules/api_client.js';
 import { initCosts } from '../modules/costs.js';
 import { forgetSettingRows } from '../modules/settings_controls.js';
-import { rowsOf } from '../modules/settings_rows.js';
+import { rowById, rowsOf } from '../modules/settings_rows.js';
+import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { setup } from './dashboard_dom_fixture.js';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -25,7 +26,7 @@ const OLD_COSTS_EXCERPT = `
         else if (data.immediate_changed && nextTask) {
         if (data.restart_required) text = 'Saved. Restart required.';`;
 
-function costsPage(t, values = {}, meta = {}) {
+function costsPage(t, values = {}, meta = {}, app = {}) {
     forgetSettingRows();
     const env = setup(t);
     const stored = { TOTAL_BUDGET: 200, OUROBOROS_PER_TASK_COST_USD: 50, OUROBOROS_CONSCIOUSNESS_DAILY_USD: 20,
@@ -35,7 +36,7 @@ function costsPage(t, values = {}, meta = {}) {
     env.routes.set('/api/consciousness', response({ enabled: true, spent_24h_usd: 1, daily_usd: 20 }));
     env.routes.set('/api/settings', (_url, init = {}) => {
         if (init.method !== 'POST') {
-            return response({ ...stored, _meta: { ...meta, effects: { TOTAL_BUDGET: 'now' }, setup_contract: { budgetFields: [
+            return response({ ...stored, _meta: { ...meta, effects: { TOTAL_BUDGET: 'now', OUROBOROS_MONTHLY_BUDGET_USD: 'now' }, setup_contract: { budgetFields: [
                 { stateKey: 'totalBudget', settingKey: 'TOTAL_BUDGET', min: '0.01', note: 'Budget limits use known spend: the root task tree.' },
                 { stateKey: 'perTaskCostUsd', settingKey: 'OUROBOROS_PER_TASK_COST_USD', min: '0.01' }] } } });
         }
@@ -45,7 +46,7 @@ function costsPage(t, values = {}, meta = {}) {
         Object.assign(stored, body);
         return response({ status: 'saved', changes });
     });
-    initCosts({ mount: env.mount, state: { activePage: 'dashboard' } });
+    initCosts({ mount: env.mount, state: { activePage: 'dashboard' }, ...app });
     const card = env.mount.querySelector('.costs-budget');
     return {
         ...env, stored, posts, card,
@@ -105,6 +106,7 @@ test('the limits card is the data module\'s Costs rows, each with its name, its 
     assert.deepEqual(fold.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
     for (const [key, label, meta, notes] of [
         ['TOTAL_BUDGET', 'Total budget', /Paid work stops/, ['costs-budget-help']],
+        ['OUROBOROS_MONTHLY_BUDGET_USD', 'Limit for each month', /the month’s known spend/, ['costs-budget-help']],
         ['OUROBOROS_PER_TASK_COST_USD', 'One task', /A task and its subagents stop/, ['costs-budget-help']],
         ['OUROBOROS_CONSCIOUSNESS_DAILY_USD', 'Consciousness per 24 hours', /wake-ups, replies in places and the work they start/,
             ['costs-allowance-spend', 'costs-allowance-state', 'costs-allowance-help']]]) {
@@ -120,15 +122,17 @@ test('the limits card is the data module\'s Costs rows, each with its name, its 
     assert.match(page.mount.querySelector('#costs-budget-help').textContent, /root task tree/);
     assert.doesNotMatch(page.mount.querySelector('#costs-allowance-help').textContent, /root task tree/);
     assert.equal(page.card.querySelector('#btn-save-budget'), null, 'no Save: each row saves itself');
-    assert.equal(page.card.querySelectorAll('[data-setting-no-limit]').length, 2, 'the two bounds that may be unlimited offer "No limit"');
+    assert.deepEqual(page.card.querySelectorAll('[data-setting-no-limit]').map((button) => button.textContent),
+        ['Remove the monthly limit', 'No limit', 'No limit'], 'a month\'s limit is lifted by its own words; the two bounds that may be unlimited offer "No limit"');
 });
 
 test('one writer: Costs posts nothing to /api/settings itself and reads nothing of a save\'s answer', () => {
     assert.ok(privateWrites(OLD_COSTS_EXCERPT).length >= 3, 'the check sees the private writer Costs used to be');
     assert.deepEqual(privateWrites(costsJs), []);
     // What Costs takes from the one writer's module: the rows it draws and binds, a read, and the painting of what the
-    // newest accepted document says (`paintWithRow`, `settingsSnapshot`); no function of it writes.
-    assert.match(costsJs, /import \{ bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot \} from '\.\/settings_controls\.js'/);
+    // newest accepted document says (`paintWithRow`, `settingsSnapshot`); no function of it writes. Its monthly row names an
+    // entry in two of that module's registries: what goes with the sum, and which server has no such row.
+    assert.match(costsJs, /import \{ CODECS, HIDDEN_WHEN, bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot \} from '\.\/settings_controls\.js'/);
     assert.doesNotMatch(costsJs, /budgetSavePresentation|btn-save-budget|budget-save-status|Saving…/);
 });
 
@@ -276,4 +280,148 @@ test('the limits line and a conditional price register their closed words as mis
     } finally {
         language({ language: '', english: true, revision: 72, entries: {} });
     }
+});
+
+/* ---- The limit for each month --------------------------------------------------------------------------------------- */
+
+const [TOTAL, MONTH, ZONE] = ['TOTAL_BUDGET', 'OUROBOROS_MONTHLY_BUDGET_USD', 'OUROBOROS_BUDGET_TIMEZONE'];
+// Another reader's clock and calendar: the dates of the month never follow it.
+const deviceZone = (t, zone) => {
+    const prior = process.env.TZ;
+    process.env.TZ = zone;
+    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
+};
+// `accounting.month` of a state body (usage_days.month_facts): every key is always there.
+const monthFacts = (more = {}) => ({ key: '2026-12', zone: 'Europe/Moscow', limit_usd: null, counting: false, spent_usd: 27799.996,
+    left_usd: null, unpriced: 2, lasts_until: null, starts_at: '2026-11-30T21:00:00+00:00', resets_at: '2026-12-31T21:00:00+00:00',
+    since: '2026-11', ...more });
+const RULES = { limit_usd: 40000, left_usd: 12200.004, lasts_until: '2026-12-31T02:24:00+00:00' };
+// The totals the breakdown reports are of all time, whatever limit is in force.
+const ALL_TIME = { total_calls: 8, by_model: {}, accounting: { available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0,
+    settled_usd: 93932.52, confirmed_usd: 93932.52, estimated_usd: 0, reserved_usd: 0, unresolved_upper_bound_usd: 0, limit_usd: 94800, remaining_known_usd: 867.48 } };
+
+/** The page beside a server that knows the monthly limit: `month` is what its state body says, `save(body)` its answer to a
+ *  save, and `poll()` one of the app's own reads of the state. `month: undefined` with no stored key is an older server. */
+async function monthPage(t, { month = monthFacts(), stored = month?.limit_usd ?? 'unlimited', knows = true } = {}) {
+    const snapshots = createStateSnapshotSequencer(() => {});
+    const page = costsPage(t, knows ? { [MONTH]: stored } : {}, {}, { stateSnapshots: snapshots,
+        state: { activePage: 'dashboard', dashboardActiveSubtab: 'costs' } });
+    const server = { month, reads: 0, answer: null };
+    page.routes.set('/api/cost-breakdown', response(ALL_TIME));
+    page.routes.set('/api/state', () => { server.reads += 1; return response({ accounting: { available: true, ...(server.month ? { month: server.month } : {}) } }); });
+    const document = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', (url, init = {}) => {
+        if (init.method !== 'POST') return document(url, init);
+        const body = JSON.parse(init.body);
+        page.posts.push({ body });
+        if (server.answer) return server.answer(body);
+        const old = page.stored[MONTH], sum = body[MONTH];
+        page.stored[MONTH] = sum;  // the zone is the server's to keep: its receipt names the one key the person changed
+        server.month = monthFacts(sum === 'unlimited' ? {} : { ...RULES, limit_usd: sum, left_usd: sum - 27799.996 });
+        return response({ status: 'saved', changes: { [MONTH]: { old, new: sum, token: `${MONTH}@${page.posts.length}` } } });
+    });
+    const text = (selector) => page.mount.querySelector(selector).textContent;
+    const row = page.mount.querySelector(`[data-setting-row="${MONTH}"]`);
+    await page.refresh();
+    return { ...page, server, snapshots, row, text,
+        meta: (key) => text(`#setting-${key}-meta`),
+        act: row.querySelector('[data-setting-no-limit]'),
+        lead: () => ['#costs-meter-total', '#cost-spent', '#cost-of', '#cost-left'].map(text),
+        // A line no one is told is hidden, whatever it holds.
+        when: () => (page.mount.querySelector('#cost-when').hidden ? null : text('#cost-when').replace(/\u00a0/g, ' ')),
+        fold: () => [page.mount.querySelector('#cost-details').querySelector('summary').textContent, page.mount.querySelector('#cost-facts').children[0].textContent],
+        async poll() { await readStateSnapshot(snapshots, await snapshots.gate()); await settle(); },
+        async type(key, words) {
+            const field = page.field(key);
+            field.value = words;
+            await page.card.fire('input', { target: field });
+            await page.card.fire('change', { target: field });
+            await settle();
+        },
+        async press(target) { await page.card.fire('click', { target }); await settle(); },
+    };
+}
+const TODAY = ['Total budget', '$93,933', 'of $94,800', '$867 left'];
+
+test('before a monthly sum the page is today\'s and one row, which says what the month has spent, dated in the month\'s own zone', async (t) => {
+    deviceZone(t, 'America/New_York');
+    const page = await monthPage(t);
+    assert.deepEqual([page.row.hidden, page.meta(MONTH), page.field(MONTH).value, page.field(MONTH).disabled],
+        [false, rowById(MONTH).meta, '', false], 'no state read yet: the row says what it is for');
+    await page.poll();
+    assert.equal(page.meta(MONTH), '$27,800 spent since December 1');
+    assert.deepEqual(page.lead(), TODAY);
+    assert.deepEqual([page.when(), page.fold(), page.meta(TOTAL)], [null, ['Details', 'Final'], rowById(TOTAL).meta]);
+    assert.equal(page.act.hidden, true, 'nothing to remove yet');
+    // A state the page could not read leaves the words of the last one.
+    page.routes.set('/api/state', response({}, 503));
+    await page.poll();
+    assert.equal(page.meta(MONTH), '$27,800 spent since December 1');
+});
+
+test('a sum goes with the page\'s zone, the first card turns to the month at once, and Undo gives the total its place back', async (t) => {
+    deviceZone(t, 'Europe/Moscow');
+    const page = await monthPage(t);
+    await page.poll();
+    const reads = page.server.reads;
+    await page.type(MONTH, '40000');
+    assert.deepEqual(page.posts.map(({ body }) => body), [{ [MONTH]: 40000, [ZONE]: 'Europe/Moscow' }]);
+    assert.equal(page.line(MONTH), 'Saved · was no limit · Undo');
+    assert.equal(page.server.reads, reads + 1, 'the month is read again without waiting for the app\'s clock');
+    assert.deepEqual(page.lead(), ['This month', '$27,800', 'of $40,000', '$12,200 left']);
+    assert.equal(page.when(), 'Lasts until about Dec 31. Starts over on January 1 (Europe/Moscow).');
+    assert.equal(page.text('#cost-open'), 'For 2 usage records without a complete price, only known amounts count.', 'the month\'s own calls');
+    assert.deepEqual(page.fold(), ['All time', 'Spent']);
+    assert.match(page.text('#cost-facts'), /\$93,932\.52/, 'what was spent in all stays on the page, by its name');
+    assert.deepEqual([page.meta(MONTH), page.meta(TOTAL)], [rowById(MONTH).meta, 'Used when no monthly limit is set.']);
+    assert.deepEqual([page.act.hidden, page.act.textContent, page.act.hasAttribute('aria-pressed')], [false, 'Remove the monthly limit', false]);
+    await page.press(page.row.querySelector('[data-setting-undo]'));
+    assert.deepEqual(page.posts[1].body, { [MONTH]: 'unlimited', if_unchanged: { [MONTH]: `${MONTH}@1` } }, 'no zone goes with "no limit"');
+    assert.deepEqual([page.lead(), page.when(), page.fold()], [TODAY, null, ['Details', 'Final']]);
+    assert.deepEqual([page.meta(TOTAL), page.act.hidden], [rowById(TOTAL).meta, true]);
+});
+
+test('the monthly limit is removed by its own words and comes back by Undo; an emptied field is the server\'s to refuse', async (t) => {
+    deviceZone(t, 'Europe/Moscow');
+    const page = await monthPage(t, { month: monthFacts(RULES) });
+    await page.poll();
+    assert.deepEqual([page.field(MONTH).value, page.act.hidden], ['40000', false]);
+    await page.type(MONTH, '0');
+    assert.deepEqual([page.posts.length, page.line(MONTH)], [0, 'Not saved. Enter a number, 0.01 or more.'], 'zero is no monthly limit and no removal');
+    page.server.answer = () => response({ error: 'Enter a sum above zero.', saved: false }, 400);
+    await page.type(MONTH, '');
+    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: '' }, 'an empty field is never taken for "no limit"');
+    assert.equal(page.line(MONTH), 'Not saved. Enter a sum above zero.');
+    assert.equal(page.lead()[0], 'This month');
+    page.server.answer = null;
+    await page.press(page.act);
+    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited' });
+    assert.deepEqual([page.line(MONTH), page.field(MONTH).value, page.act.hidden], ['Saved · was 40000 · Undo', '', true]);
+    assert.deepEqual(page.lead(), TODAY);
+    await page.press(page.row.querySelector('[data-setting-undo]'));
+    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 40000, [ZONE]: 'Europe/Moscow', if_unchanged: { [MONTH]: `${MONTH}@2` } },
+        'the sum that comes back is a first sum again');
+    assert.equal(page.lead()[0], 'This month');
+});
+
+test('while the days are counted the row says so and takes no sum; a sum that already rules is not held', async (t) => {
+    const counting = { counting: true, spent_usd: null, unpriced: null, since: '' };
+    const page = await monthPage(t, { month: monthFacts(counting) });
+    await page.poll();
+    assert.deepEqual([page.meta(MONTH), page.field(MONTH).disabled, page.field(TOTAL).disabled], ['Counting this month…', true, false]);
+    assert.deepEqual(page.lead(), TODAY);
+    page.server.month = monthFacts();
+    await page.poll();
+    assert.deepEqual([page.meta(MONTH), page.field(MONTH).disabled], ['$27,800 spent since December 1', false]);
+    const ruled = await monthPage(t, { month: monthFacts({ ...counting, limit_usd: 40000 }) });
+    await ruled.poll();
+    assert.deepEqual([ruled.lead(), ruled.when()], [['This month', 'Counting this month…', '', ''], 'Starts over on January 1 (Europe/Moscow).']);
+    assert.equal(ruled.field(MONTH).disabled, false);
+});
+
+test('an older server sends no month and knows no such setting: the page is today\'s, without the row', async (t) => {
+    const page = await monthPage(t, { month: null, knows: false });
+    await page.poll();
+    assert.equal(page.row.hidden, true);
+    assert.deepEqual([page.lead(), page.when(), page.fold(), page.meta(TOTAL)], [TODAY, null, ['Details', 'Final'], rowById(TOTAL).meta]);
 });
