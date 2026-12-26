@@ -814,7 +814,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             if continuation or thread_home and task_id in live():
                 return stays("task_live")
             # Its maker marks a copy before the first byte and takes the mark off once it is whole, before anybody is
-            # told its path, all under this lock: a marked one is being made by nobody and was never worked in.
+            # told its path, all under this lock: a marked one was given to nobody, and its maker is gone.
             unmade = bool(marker.get("materializing"))
             receipt = _receipt(data_root, task_id, operation) if operation else {}
             # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host,

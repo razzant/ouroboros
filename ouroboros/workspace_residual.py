@@ -918,9 +918,9 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
     saved whole; else ``{}``. Git names a tree by its content, so the copy's own files answer without one object of that
     repository. They are read as Git reads them, by the tree's own attributes, for a checkout may write other line endings
     than the tree holds; the attributes that would hide words (``$Id$``, another encoding) are switched off. Git only
-    warns about what it leaves out (a folder it cannot open, a repository inside, a name it refuses), so any word of it
-    leaves the copy unproven. That reads the whole copy, so a process that could not prove it does not ask again: neither
-    the copy nor the tree moves any more."""
+    warns about what it leaves out (a folder it cannot open, a repository inside, a name it refuses), so any word of its
+    listing or its reading leaves the copy unproven. That reads the whole copy, so a process that could not prove it does
+    not ask again: neither the copy nor the tree moves any more."""
     from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME
     from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS
     from ouroboros.subagent_worktrees import payload_capture_git_env
