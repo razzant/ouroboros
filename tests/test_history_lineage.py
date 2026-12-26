@@ -44,10 +44,10 @@ def _helper(root, task_id, *, parent="work", tree="work", status="running", own_
     return task_id
 
 
-def _team(root, quiet, **fields):
+def _team(root, quiet, own_store=False, **fields):
     """A working task whose first helpers fill the page's rows about helpers while ``quiet`` others said nothing there."""
     seed_result(root, "work", {"task_id": "work", "status": "running", "chat_id": 1, "root_task_id": "work"})
-    names = [_helper(root, f"kid-{index:03d}", own_store=True, created_at=_at(index % 60, index // 60),
+    names = [_helper(root, f"kid-{index:03d}", own_store=own_store, created_at=_at(index % 60, index // 60),
                      **(fields if index >= CHATTY else {})) for index in range(CHATTY + quiet)]
     lineage = {"delegation_role": "subagent", "parent_task_id": "work", "root_task_id": "work", "subagent_event": "progress"}
     write(root / "logs" / "progress.jsonl",
@@ -99,7 +99,7 @@ def test_the_missing_helpers_cost_two_reads_however_many_they_are(tmp_path, monk
     costs = {}
     for quiet in (2, 48):
         root = tmp_path / str(quiet)
-        names = _team(root, quiet)
+        names = _team(root, quiet, own_store=True)
         with monkeypatch.context() as patch:
             _without_the_quiet(patch)
             before = _opens(monkeypatch, root)
