@@ -40,8 +40,14 @@ def bound_numbers(*ends):
 
 
 def rows_upto(entries):
-    """The day of a block's newest dated row, which its times without a year count back from; "" when none is dated."""
-    return max((shown[:10] for _address, meta, _pos in entries if _DATED.fullmatch(shown := minute(meta.get("ts")))), default="")
+    """The day of a block's newest dated row, which its times without a year count back from, "" where none is dated. None
+    where no row of it has a number: it prints full addresses and whole times, and needs no word on how they read."""
+    numbered, day = False, ""
+    for address, meta, _pos in entries:
+        numbered = numbered or bool(row_facts(address))
+        if _DATED.fullmatch(shown := minute(meta.get("ts"))):
+            day = max(day, shown[:10])
+    return day if numbered else None
 
 
 def row_time(ts, upto=""):
@@ -110,10 +116,12 @@ def room_name(room):
 
 
 def rows_legend(block):
-    """The line a block of rows opens with, once for all of them; none for a view saved before it named rows so (no
-    ``rows_upto``)."""
-    upto = block.get("rows_upto")
-    return [] if upto is None else [
-        f"Row times are UTC{f'; one without a year is the latest such date up to {upto}' if upto else ''}. r<number>#<hex> is "
-        "a row's short address: every built-in tool takes it, and the host writes the full one in its place in what I write. "
-        "get_task_result(task_id=<task>) reads a task's result."]
+    """The line a block of rows opens with, once for all of them: how their times and short ids read, where one of them has
+    a number (``rows_upto``), and what reads a task's result; none for a view saved before its lines left that to it."""
+    if "rows_upto" not in block:
+        return []
+    upto = block["rows_upto"]
+    return [("" if upto is None else
+             f"Row times are UTC{f'; one without a year is the latest such date up to {upto}' if upto else ''}. r<number>#<hex> is "
+             "a row's short address: every built-in tool takes it, and the host writes the full one in its place in what I write. ")
+            + "get_task_result(task_id=<task>) reads a task's result."]

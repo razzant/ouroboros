@@ -560,7 +560,7 @@ def _all_bodies(root, addresses, *, stream="chat"):
     return found
 
 
-def _lines_of_all_bodies(shown, event_rooms, texts, root):
+def _lines_of_all_bodies(shown, event_rooms, texts, root, upto):
     """``memory_view_conversations._write_lines`` as it was, over every body at once."""
     from ouroboros.host_notice import coalesce_room_host_items
     from ouroboros.unanswered_owner_mail import annotate_unanswered_words
@@ -568,17 +568,8 @@ def _lines_of_all_bodies(shown, event_rooms, texts, root):
     for room in event_rooms:
         mve.finish_capture(room["events"], texts)
     by_room = {}
-    for item, entry, author, earlier in shown:
-        heading = {**author, "label": author["in_room"]} if "in_room" in author else None
-        word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
-        if earlier is not None:
-            first, where = cc.format_address(earlier[0]), earlier[1] or item["room_id"]
-            same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
-            word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
-                        f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")
-        built = {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
-                 "counted": author.get("counted", False)}
-        by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
+    for place in shown:
+        by_room.setdefault(id(place[0]), (place[0], []))[1].append((place[1][0]["row_sha256"], mvc._word(mv, place, texts, root, upto)))
     annotate_unanswered_words(root, [word for _item, pairs in by_room.values() for _sha, word in pairs])
     for item, pairs in by_room.values():
         item["words"].extend(coalesce_room_host_items(pairs, texts))

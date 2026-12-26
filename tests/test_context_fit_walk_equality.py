@@ -379,12 +379,13 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
 # UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account stands
-# whole, so one more page steps to its first sentence (owner, 25.12.2026); the note names no ledger of its own.
+# whole, so one more page steps to its first sentence (owner, 25.12.2026); the note names no ledger of its own; an account's
+# heading no longer says "across rooms", and in the room it left one more line of another conversation stays whole.
 # Re-derived together, from the render without the memo.
-ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 219}, "by_budget": 417,
-                   "note": "162a49e1b9ce57e47656f9cdde60dc2a1ab432fa6b150e67d2df2c33fc5de87b",
-                   "facts": "ef7d9517e3c070f4c36024ddee2139c7bcfb6f4aef0732d1655afc3985b4cecc",
-                   "room": "1781b1f92b857eefd6478718d382cc1cdcbe88df3d5d4b81bc09bcefe6b3f000"}
+ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 218}, "by_budget": 416,
+                   "note": "807eb0bdefd7b90ec99b63e3d6712d00310ee83395fb1463c0c17562e0dff40d",
+                   "facts": "318f77247141544f68629a1b47da032f9ce056fcd523abadd62f16b9b225b5dc",
+                   "room": "32edb69ffb543a85e8cf64661da6df693409dc7331b2a4bc1608100290801298"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():
@@ -411,8 +412,8 @@ def test_one_shot_tool_names_are_read_where_each_note_read_them():
 
 def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(tmp_path):
     """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036), the
-    story list naming every current id (#5102) and my account at its first sentence, both paths refuse at 82,259 by one
-    token and fit with a runtime source at 82,260 and 120,000. Skipping the Low walk would meet it in Nano and refuse the
+    story list naming every current id (#5102) and my account at its first sentence, both paths refuse at 82,253 by one
+    token and fit with a runtime source at 82,254 and 120,000. Skipping the Low walk would meet it in Nano and refuse the
     fitted start (K14REV1 Astra 1)."""
     from ouroboros import artifacts, task_source_store as tss
 
@@ -453,13 +454,13 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
         assert len(failed) == 1
         return result
 
-    for window in (82_259, 82_260, 120_000):
+    for window in (82_253, 82_254, 120_000):
         fit = fit_on(_env(core), core, window=window, mode="low")
         now = faulted(lambda: outcome(fit))
         with cold():
             then = faulted(lambda: outcome(fit))
         assert now == then, window
-        if window == 82_259:
+        if window == 82_253:
             assert now[0] == 'refused' and now[4] == 1, window
             continue
         assert now[0] == "plan" and now[1].initial_mode == "nano", window
