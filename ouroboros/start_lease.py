@@ -203,7 +203,8 @@ def lease_record(ctx: Any, plan: Any) -> dict:
                   "drawn_from": shown_core(plan, mode), "memory_facts": shown.memory_facts,
                   "memory_line": memory_facts(plan, mode), "witnesses": shown.assembly_witnesses,
                   "book_placement": placed and [placed.block, placed.note_span],
-                  "reports": shown.reports if isinstance(shown, KeptStart) else _shown_reports(core, shown)}
+                  "reports": shown.reports if isinstance(shown, KeptStart) else _shown_reports(core, shown),
+                  "boundary": getattr(getattr(ctx, "model_turn_state", None), "boundary", None)}
         return {LEASE_KEY: json.loads(json.dumps(record))}
     except Exception:  # a sleep is never refused for it
         log.warning("A cold sleep's start could not be described; its return captures the start again", exc_info=True)
@@ -424,11 +425,14 @@ def rebind_kept(ctx: Any, state: Mapping[str, Any], sent: Sequence[dict], added:
 def _count_from(ctx: Any, record: Mapping[str, Any]) -> None:
     """A capture notes on the work's context what later changes are told from, and no request carries this process's
     capture: the kept start takes back how far its view reaches (``return_facts``) and the skills' files as it first saw
-    them (``skill_readiness``), of which this capture was a later look."""
+    them (``skill_readiness``), of which this capture was a later look. The new loop's turn slot takes back where Claude
+    Code's last answered request ended (``claudexor_model_source.keep_within_reach``)."""
     from ouroboros.return_facts import REACH_KEY
 
     (first, changed), now = record["skills"], getattr(ctx, "_skill_digests_at_start", None) or {}
     setattr(ctx, REACH_KEY, record["reach"])
+    if record.get("boundary") and getattr(ctx, "model_turn_state", None) is not None:  # a record of before has none
+        ctx.model_turn_state.boundary = tuple(record["boundary"])
     if first is not None:
         ctx._skill_digests_at_start = first
         ctx._skill_changes_observed = {*changed, *(name for name in first.keys() & now.keys() if first[name] != now[name])}

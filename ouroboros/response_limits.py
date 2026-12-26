@@ -538,7 +538,8 @@ def apply_context_role_window(evidence, route: dict, settings: dict):
 # run with the 1M window by default, with no [1m] suffix needed" (https://code.claude.com/docs/en/model-config#extended-context,
 # read 25 Dec 2026), and the provider names no larger one ("up to 1M tokens, depending on the model",
 # https://platform.claude.com/docs/en/build-with-claude/context-windows). This is a preparation bound, never the
-# login's capacity. It refuses nothing, is reported separately and gives way to any stated size. Some logins have
+# login's capacity. Before a refusal it stops nothing; after one it holds back what is far above it for the rest of the
+# round (``context_anchor.refused_limit``). It is reported separately and gives way to any stated size. Some logins have
 # 200K: a typed size refusal then costs a smaller attempt. Recheck when the documented maximum changes.
 CLAUDE_CODE_MAXIMUM = 1_000_000
 

@@ -478,6 +478,8 @@ def test_primary_choice_survives_shared_cold_continuation(main_call, monkeypatch
     assert any("after an explicit Resume (" in str(row.get("content")) for row in ctx.messages)  # a grant naming nobody
     model, local, effort, plan, _mode = loop_routes._apply_round_route_overrides(
         inner, ctx.tools, ctx.messages, (model, local, effort), restored_plan, mode, "max", [])
+    # The restored route itself: ``route_binding`` below reads the card's model over whatever stands here.
+    assert (model, local) == (MODEL, False)
     assert plan.model_role == "main" and inner.route_wait_on_primary is (choice == "wait")
     assert route_binding(model, local, plan.model_role, overrides=owner.overrides) == (MODEL, False, primary_account)
     assert inner.primary_route == {"model": MODEL, "use_local": False, "role": "main"}

@@ -861,6 +861,8 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     # Only an explicitly stamped tier names a TTL; a bare marker's is unknown.
     ttl = str(usage.get("_last_prompt_cache_ttl") or "").strip()
     stamped = f", cache TTL {ttl}" if cache_ttl_seconds(ttl) is not None else ""
+    if not stamped and previous.get("requested_cache_ttl"):
+        stamped = f", cache TTL {previous['requested_cache_ttl']} requested, not confirmed"
     if previous:
         kind = "account" if previous.get("served_account") else "upstream"  # an engine's account, else an API upstream
         name, moved = previous.get(f"served_{kind}"), previous.get(f"previous_served_{kind}")
