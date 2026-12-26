@@ -653,6 +653,74 @@ def test_the_last_backup_keeps_its_quota_for_the_rounds_own_outage_wait(main_cal
         assert seen == [("openai::one", True), ("openai::two", False)]
 
 
+@pytest.mark.parametrize("second", ["openai::two", "anthropic::two"], ids=["same-family", "other-family"])
+def test_a_change_no_acting_request_carried_is_counted_once_across_the_walk(main_call, monkeypatch, second):
+    """The acting rows hold a change no request of this lap prepared (a held primary). The walk counts it before any
+    route copies those rows, so neither a refused route nor the route after it counts that change again."""
+    from ouroboros import transcript_prefix as prefix
+    from tests.test_reasoning_binding import TOOLS, history
+
+    ctx, _gateway, owner, _events, _decide, _observations = main_call
+    tools, _waiter, _reconciled = _two_route_walk(ctx, owner, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"openai::one,{second}")
+    slot, ctx.tools, ctx.active_model, ctx.round_idx = tools._ctx, tools, "openai::acting", 2
+    ctx.messages[:], ctx.tool_schemas[:] = history(), TOOLS
+    prefix.observe_send(slot, ctx.messages, round_idx=1, tools=ctx.tool_schemas)
+    prefix.sanction_rewrite(slot, "image_eviction")
+    ctx.messages[5]["content"] = "The result after image eviction."
+
+    def candidate(call):
+        prefix.retire_main_reasoning(call)  # as every dispatch does first
+        if call.active_model == "openai::one":
+            call.accumulated_usage["_last_llm_error_kind"] = "bad_request"
+            return None, 0.0, "max"
+        prefix.count_accepted_send(slot, call.messages, call.tool_schemas, round_idx=2, usage=call.accumulated_usage)
+        return {"role": "assistant", "content": "done"}, 0.0, "max"
+
+    monkeypatch.setattr(loop, "_call_round_model", candidate)
+    message, model, *_rest = _recover(ctx, tools, "bad_request")
+    assert message["content"] == "done" and model == second
+    assert prefix.rewrite_tally_fact(ctx.accumulated_usage) == "history changes this task: image_eviction 1"
+    assert ctx.accumulated_usage["prompt_prefix_breaks"] == 1
+
+
+@pytest.mark.parametrize("acting, kept", [("max", True), ("low", False)], ids=["kept-row", "rebuilt-row"])
+def test_a_fallbacks_rebind_names_only_the_system_row_it_changed(main_call, monkeypatch, acting, kept):
+    """The walk's real rebind, over a held round whose rebuilt system row is retired and counted before the trial. A
+    route that keeps that row carries the change already counted; one that shows another view made a change of its own.
+    Both drop the cached splits and stay in the next ledger row's origins."""
+    from ouroboros import transcript_prefix as prefix
+    from tests.test_reasoning_binding import TOOLS, history
+
+    ctx, _gateway, owner, _events, _decide, _observations = main_call
+    rebind, dropped = loop._rebind_context_fit_plan, []
+    tools, _waiter, _reconciled = _two_route_walk(ctx, owner, monkeypatch)
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", rebind)  # the real one again, not the walk helper's stub
+    monkeypatch.setattr(ua, "invalidate_task_cache_splits", dropped.append)
+    slot, ctx.tools, ctx.active_model, ctx.round_idx = tools._ctx, tools, "openai::acting", 2
+    shown = ctx.context_fit_plan.messages_for(acting)[0]  # the walk goes on in Max: only a Low row is rebuilt
+    ctx.messages[:], ctx.tool_schemas[:] = [shown, *history()[1:]], TOOLS
+    before = {"role": "system", "content": "The view sent before Resume."}
+    prefix.observe_send(slot, [before, *ctx.messages[1:]], round_idx=1, tools=TOOLS)
+    prefix.sanction_rewrite(slot, "continuation_restored", scope="system")
+
+    def candidate(call):
+        prefix.retire_main_reasoning(call)  # as every dispatch does first
+        return {"role": "assistant", "content": "done"}, 0.0, call.active_context_mode
+
+    monkeypatch.setattr(loop, "_call_round_model", candidate)
+    message, model, *_rest = _recover(ctx, tools, "bad_request")
+    assert message["content"] == "done" and model == "openai::one"
+    assert (ctx.messages[0] == shown) is kept
+    assert len(dropped) == 2 and "route_rebind" in getattr(slot, prefix.ORIGINS_ATTR)  # the trial and its adoption
+    # As ``loop._record_answered_request`` does once the route is adopted.
+    prefix.count_accepted_send(slot, ctx.messages, ctx.tool_schemas, round_idx=2, usage=ctx.accumulated_usage)
+    causes = ["continuation_restored", *([] if kept else ["route_rebind"])]
+    assert ctx.accumulated_usage["prompt_prefix_breaks"] == len(causes)
+    assert prefix.rewrite_tally_fact(ctx.accumulated_usage) == "history changes this task: " + "; ".join(
+        f"system view rebuilt ({cause}) 1" for cause in causes)
+
+
 @pytest.mark.parametrize("answer", ["switch", "retry", "earlier_switch", "reselect_same", "switch_in_its_call"])
 def test_an_owners_switch_stays_the_owners_choice_after_the_backup_answers(main_call, monkeypatch, answer):
     """A configured route's quota refusal reaches the owner after the walk (or, for the last route, in its own

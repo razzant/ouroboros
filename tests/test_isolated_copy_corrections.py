@@ -1543,6 +1543,93 @@ def test_ordinary_decision_then_late_capture_is_undecided_for_continue(case, mon
     assert marks(case[2], "parent")["patch_verdicts"][-1]["child_result_sha256"] == consumed
 
 
+@pytest.mark.parametrize("helper_ended_first", [False, True])
+def test_a_run_its_engine_proves_absent_does_not_hold_the_helper_capture(case, monkeypatch, helper_ended_first):
+    """The engine's own store does not know the run, so no terminal observation of it will ever come: its proven absence
+    is its end, as ``live_direct_writers`` reads it. Its closure brings the ended helper's owed capture up to date, holding
+    no decision lock meanwhile; a later look at the closed run makes no second capture."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_custody as custody, headless
+    from ouroboros.delegate_directory import live_direct_writers
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
+    from tests._shared import run_absent_in
+
+    folder, task = admit(case, "native", "parent")
+    data = case[2]
+    write_task_result(data, "native", "running", **{k: v for k, v in task.items() if k != "id"})
+    assert custody.record_started(data, custody.RunCustody(
+        run_id="gone", task_id="native", route_id="fake", invocation_id="gone-start", execution_root=str(folder),
+        target_root=str(folder), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
+    (folder / "run.txt").write_text("the run's edit\n")
+    if helper_ended_first:
+        write_task_result(data, "native", "completed")
+        headless.finalize_task_artifacts(data, task)
+        assert load_task_result(data, "native")["native_capture_pending"] and live_direct_writers(data, "native", folder)
+    locked, under, refresh, decision = [], [], headless.refresh_in_place_native_capture, custody.actor_decision_lock
+
+    @contextmanager
+    def decided(*args, **kwargs):
+        with decision(*args, **kwargs):
+            locked.append(True)
+            try:
+                yield
+            finally:
+                locked.pop()
+
+    def refreshed(*args):
+        under.append(bool(locked))  # best effort swallows a raise, so it is recorded
+        return refresh(*args)
+
+    monkeypatch.setattr(custody, "actor_decision_lock", decided)
+    monkeypatch.setattr(headless, "refresh_in_place_native_capture", refreshed)
+    custody.close_absent_run(data, SimpleNamespace(store_identity="", remove_project=lambda _project: None),
+                             custody.replay(data)["gone"], "no such run",
+                             absence=run_absent_in(""))
+    assert under == [False] and live_direct_writers(data, "native", folder) == []
+    if not helper_ended_first:
+        assert not load_task_result(data, "native").get("native_capture_pending")  # a helper at work owes no capture yet
+        write_task_result(data, "native", "completed")
+        headless.finalize_task_artifacts(data, task)
+    row = load_task_result(data, "native")
+    assert row["artifact_status"] == "ready_with_changes" and not row["native_capture_pending"], row
+    capture_terminal_patch_for_drive(data, custody.replay(data)["gone"])
+    assert load_task_result(data, "native")["artifacts"] == row["artifacts"]
+    assert "✅ Integrated" in _integrate_subagent_patch(parent_context(case), task_id="native")
+    assert (case[1] / "run.txt").is_file()
+
+
+def test_a_stopped_helper_is_written_no_capture_debt_back(case):
+    """Its Stop met a live run in its copy: nothing could be captured, and the cancelled row dropped the debt, which would
+    only hold the copy. The run's end, here its proven absence, writes none back."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_custody as custody, headless
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.cancel_publication import _cancel_result_fields
+    from tests._shared import run_absent_in
+
+    folder, task = admit(case, "native", "parent")
+    data = case[2]
+    write_task_result(data, "native", "running", **{k: v for k, v in task.items() if k != "id"})
+    assert custody.record_started(data, custody.RunCustody(
+        run_id="gone", task_id="native", route_id="fake", invocation_id="gone-start", execution_root=str(folder),
+        target_root=str(folder), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
+    headless.finalize_task_artifacts(data, task)
+    owed = load_task_result(data, "native")
+    assert owed["native_capture_pending"]
+    write_task_result(data, "native", "cancelled", **_cancel_result_fields(
+        task, existing=owed, result="stopped", artifact_capture="attempted"))
+    stopped = load_task_result(data, "native")
+    assert not stopped["native_capture_pending"]
+    custody.close_absent_run(data, SimpleNamespace(store_identity="", remove_project=lambda _project: None),
+                             custody.replay(data)["gone"], "no such run", absence=run_absent_in(""))
+    after = load_task_result(data, "native")
+    assert not after["native_capture_pending"] and after["artifacts"] == stopped["artifacts"], after
+
+
 @pytest.mark.parametrize("writer", ["live", "unknown", "other_invocation"])
 def test_covered_in_place_writer_does_not_hide_new_or_unknown_work(case, writer):
     import json

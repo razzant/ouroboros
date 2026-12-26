@@ -210,7 +210,7 @@ def beyond_main_and_light(asked: str = "") -> str:
             found += f" No {route.kind} connection serves here now: Settings → Accounts and keys adds one."
     except ValueError as exc:  # a role's name, or words that known routes match
         found = str(exc)
-    return f"⚠️ Nothing was switched: a call without anyone's word takes only {near}. {roads} {found}"
+    return f"Nothing was switched: a call without anyone's word takes only {near}. {roads} {found}"
 
 
 def _new_room_choice(ctx, choice: dict, scope: str, cited: bool) -> tuple[dict, str]:
