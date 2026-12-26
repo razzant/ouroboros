@@ -27,6 +27,7 @@ import { MODEL_PROCESSING_PREFERENCES_KEY,
 import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
 import { bindCompatibleModelLoader, createOnboardingCatalog, localCapabilityHold, setupCapabilityHold } from './onboarding_catalog.js';
 import { quotedHtml } from './account_resources.js';
+import { createKeyChecks, providerFieldHtml } from './onboarding_key_check.js';
 import { accountRows } from './claudexor_status_store.js';
 import { accountRowFacts } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
@@ -164,7 +165,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     const QUICK = STEP_ORDER.filter((id) => ['consciousness', 'skills', 'summary'].includes(id));  // Review & start's own steps, in order
     const consciousness = createConsciousnessStep(bootstrap.consciousnessOffer); // its position rides the one completion request
     const summary = createSummaryStep({ contract: SETUP_CONTRACT, state, consciousness, localSlot, accessLabel: runtimeModeLabel,
-        keyWords: (key) => keyChoices.words(key),
+        keyWords: (key) => keyChoices.words(key), keySaid: (key) => keyChecks.said(key),
         reads: () => ({ api: hasApiAccess(), subscription: hasModelSubscription(), quota: quotaOnly(), local: hasLocalModel(), profile: activeProviderProfile(),
             connected: modelSources, sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: catalogDraft(),
             agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats,
@@ -208,6 +209,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return { ...onboardingSettingsDraft({ state, providerFields: PROVIDER_FIELDS,
             budgetFields: BUDGET_FIELDS, modelSlots: MODEL_SLOTS, trim }), ...keyChoices.draft() };
     }
+    // What each provider said of a key typed here, under its field; only a refused key holds Continue.
+    const keyChecks = createKeyChecks({ root, providerFields: PROVIDER_FIELDS, saved: savedSettings, draft: draftSettings,
+        changed: () => { if (!disposed) syncCurrentStepActionState(); } });
     function previewDraft() {
         const draft = draftSettings(), main = MODEL_SLOTS.find((slot) => slot.slot === 'main');
         const slots = MODEL_SLOTS.filter(mayProposeModel);
@@ -343,12 +347,15 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return PROVIDER_FIELDS.filter((field) => (field.group === 'more') === more && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && !keyChoices.owns(field));
     }
 
-    // Any typed value holds the section open; "Configured" needs a credential that makes an enabled connection ready,
+    // "Configured" stands for access that answered or was saved: a key typed here counts once its provider took it.
+    const provenApi = (settings = draftSettings()) => configuredApiProviders(settings, PROVIDER_PROFILES)
+        .map(({ id }) => id).filter((id) => keyChecks.stands(id)).join();
+
+    // Any typed value holds the section open; its badge needs a credential that makes an enabled connection ready,
     // which a region or plan next to no key does not.
     function moreProvidersConfigured() {
         const draft = draftSettings();
-        const ready = (settings) => configuredApiProviders(settings, PROVIDER_PROFILES).map(({ id }) => id).join();
-        return ready(draft) !== ready({ ...draft, ...Object.fromEntries(providerFields(true).map((field) => [field.settingKey, ''])) });
+        return provenApi(draft) !== provenApi({ ...draft, ...Object.fromEntries(providerFields(true).map((field) => [field.settingKey, ''])) });
     }
 
     function activeProviderProfile() {
@@ -359,8 +366,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             return RUNTIME_MODES.find((item) => item.value === mode)?.label || 'Advanced';
         }
 
+    // Accounts and Models say why Continue is held for as long as it is: a press there keeps no copy that would outlive it.
+    const saysWhy = () => ['accounts', 'models'].includes(state.currentStep);
+
     function nextButtonShouldBeDisabled() {
-        if (state.saving || state.preparingRecovery) return true;
+        if (state.saving || state.preparingRecovery || keyChecks.waiting) return true;
         if (state.currentStep === 'summary') return false;
         return Boolean(validateCurrentStep());
     }
@@ -383,21 +393,24 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (quick) quick.hidden = !hasModelSubscription();
         const error = root.querySelector('.wizard-error');
         if (error) {
-            const said = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : ''), text = said.raw ?? said;
+            const said = state.error || (keyChecks.waiting ? 'Checking the key…' : saysWhy() ? validateCurrentStep() : ''), text = said.raw ?? said;
             if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
             error.firstElementChild.toggleAttribute('data-i18n-server', Boolean(said.raw));
             error.toggleAttribute('data-empty', !text);
-            error.toggleAttribute('data-waits', text === ENGINE_WAIT_REASON);
+            error.toggleAttribute('data-waits', keyChecks.waiting || text === ENGINE_WAIT_REASON);
         }
-        const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
+        const facts = { connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
             read: catalogReadState(sourceRead), checking: discovery.pending, readErrors: summarizeReadErrors(sourceRead.errors),
-            previewError: agentsStep?.previewError, configured: hasApiAccess() || hasLocalModel(), continueBlocked: Boolean(next?.disabled) });
+            previewError: agentsStep?.previewError, continueBlocked: Boolean(next?.disabled) };
+        const access = accessRowState({ ...facts, configured: hasApiAccess() || hasLocalModel() });
+        const { badge } = accessRowState({ ...facts, configured: Boolean(provenApi()) || hasLocalModel() });
         const note = document.getElementById('onboarding-access-note');
         if (note) Object.assign(note, { textContent: access.note, hidden: !access.note });
         const retry = document.getElementById('onboarding-access-retry');
         if (retry) Object.assign(retry, { hidden: access.retryHidden, disabled: false });
         const optional = root.querySelector('[data-collapse="api-access"] > summary .selection-badge');
-        if (optional) Object.assign(optional, { textContent: access.badge, hidden: !access.badge });
+        if (optional) Object.assign(optional, { textContent: badge, hidden: !badge });
+        keyChecks.paint();
         for (const [id, set] of [['wizard-more-providers-badge', moreProvidersConfigured()], ['wizard-local-model-badge', hasLocalModel()]]) {
             Object.assign(document.getElementById(id) || {}, { textContent: set ? 'Configured' : 'Optional' });
         }
@@ -417,6 +430,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function markStepEdited({ refreshPreview = false } = {}) {
         state.error = '';
+        keyChecks.release();
         // After the preview refused this draft, a model edit asks again while Main awaits its first proposal: Continue
         // cannot ask then. A provider's failure waits for Retry model discovery or a status change, never for each edit.
         const askAgain = refreshPreview && agentsStep?.previewFailure?.code === 'invalid_onboarding_settings'
@@ -485,17 +499,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         function validateProvidersStep() {
             const connectionError = connectionsEditor?.validate()[0];
             if (connectionError) return connectionError.message;
-            const keyValues = PROVIDER_FIELDS.map((field) => [field, trim(state[field.stateKey])]);
+            const refusedKey = keyChecks.refusal();
+            if (refusedKey) return refusedKey;
             const localSource = trim(state.localSource);
             const localFilename = trim(state.localFilename);
-            // Only a credential the owner authored in THIS form is length-checked —
-            // the same authorship rule validate_setup_payload applies server-side.
-            // The wizard prefills every provider field from disk, so a stored value
-            // the owner never touched arrives here unchanged; rejecting it blocks
-            // Next/Save on the providers step and the offending value becomes the
-            // one value the wizard can never replace.
-            const shortKey = keyValues.find(([field, value]) => !['OPENAI_COMPATIBLE_API_KEY', 'GIGACHAT_PASSWORD'].includes(field.settingKey) && value && (field.inputType || 'password') === 'password' && value.length < 10 && value !== trim(INITIAL_STATE[field.stateKey]));
-            if (shortKey) return `${shortKey[0].label.replace(' API Key', '')} API key looks too short.`;
             const hasRemote = hasApiAccess();
             if (!hasRemote && !localSource && !hasModelSubscription()) {
                 return mainSourceReason(state.agentsConnected, sourceRead.model_sources || [],
@@ -554,8 +561,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function nextStep() {
         const error = validateCurrentStep();
-        state.error = error;
-        if (error) return syncCurrentStepActionState();
+        state.error = saysWhy() ? '' : error;
+        if (error || (state.currentStep === 'accounts' && keyChecks.holds(nextStep))) return syncCurrentStepActionState();
         if (state.currentStep === 'accounts' || state.currentStep === 'models') applyModelDefaults();
         // Preview is enrichment, never a navigation or model-discovery gate. Refresh (also Retry) in the background
         // after a valid draft; it replaces generated rows only and keeps owner-edited models, reviewers and subagents.
@@ -744,20 +751,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
     function mainBinding() { return setupMainBinding(state); }
 
-        function providerKeyField({ id, label, placeholder, stateKey, note, inputType, settingKey }) {
-            const type = inputType || 'password', fixed = checkerFieldsNote(checkerReads(bootstrap.deployment, settingKey) ? [label] : []);
-            return `
-                <div class="field ui-field">
-                <div class="field-label-row">
-                    <label for="${escapeHtml(id)}">${escapeHtml(label)}</label>
-                    ${fixed ? '' : `<button class="field-clear" data-clear="${escapeHtml(id)}" type="button" aria-label="Clear ${escapeHtml(label)}">Clear</button>`}
-                </div>
-                <input id="${escapeHtml(id)}" class="ui-control" type="${escapeHtml(type)}"${fixed || note ? ` aria-describedby="${escapeHtml(id)}-help"` : ''} placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(state[stateKey])}"${fixed ? ' readonly' : ''}>
-                ${fixed || note ? `<div id="${escapeHtml(id)}-help" class="${fixed ? 'wizard-inline-note' : 'field-note ui-field-help'}" data-checker-field="${fixed ? '1' : ''}">${escapeHtml(fixed || note)}</div>` : ''}
-                ${keyChoices.html(settingKey)}
-            </div>
-            `;
-        }
+        const providerKeyField = (field) => providerFieldHtml(field, { value: state[field.stateKey], choices: keyChoices.html(field.settingKey),
+            fixed: checkerFieldsNote(checkerReads(bootstrap.deployment, field.settingKey) ? [field.label] : []) });
 
         function localInputField([id, stateKey, label, placeholder, note, className, type = 'text', min = '', step = '']) {
             const clear = ['local-source', 'local-filename', 'local-chat-format'].includes(id)
@@ -869,15 +864,15 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 <button id="onboarding-access-retry" class="btn btn-default" type="button" hidden>Retry model discovery</button>
             </div>
             <details class="wizard-collapse" data-collapse="api-access" ${state.apiAccessOpen || hasApiAccess() || hasLocalModel() ? 'open' : ''}>
-                <summary><span>API keys and local models</span><span class="selection-badge">${hasApiAccess() || hasLocalModel() ? 'Configured' : 'Optional'}</span></summary>
+                <summary><span>API keys and local models</span><span class="selection-badge">${provenApi() || hasLocalModel() ? 'Configured' : 'Optional'}</span></summary>
                 <div class="wizard-collapse-body">${renderProvidersStep()}</div>
             </details>
         `;
     }
 
     async function reviewAndStart() {
-        if (validateProvidersStep()) return;
         state.error = '';
+        if (validateProvidersStep() || keyChecks.holds(reviewAndStart)) return syncCurrentStepActionState();
         applyModelDefaults();
         const originStep = state.currentStep;
         const ready = await agentsStep.refreshSubagentsPreview({ force: true });
@@ -1064,6 +1059,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function render() {
+        keyChecks.release();
         disposeErrorFade?.();
         connectionsEditor?.destroy();
         connectionsEditor = null;

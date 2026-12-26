@@ -664,12 +664,19 @@ def test_an_agent_only_subscription_reads_what_it_runs_and_retry_stays_wherever_
     with page.expect_response('**/api/onboarding/model-catalog'):
         retry.click()
     page.wait_for_function("() => document.querySelector('#onboarding-access-retry').hidden")
-    # A key is another way to Main: Continue opens, and the button is the catalog's manual refresh again.
+    # A key is another way to Main: Continue opens, and the button is the catalog's manual refresh again. The badge waits
+    # for the provider's answer about the key.
+    from playwright.sync_api import expect
+
+    page.route('**/api/providers/test', lambda route: route.fulfill(json={'ok': True}))
     page.locator('[data-collapse="api-access"] > summary').click()
     page.locator('#openai-key').fill('fixture-api-credential')
     page.wait_for_selector('#next-btn:not([disabled])')
     assert retry.is_visible() and reason.inner_text() == ''
-    assert optional.is_visible() and optional.inner_text() == 'Configured', 'the badge follows what is entered'
+    assert optional.is_hidden(), 'a typed key is not Configured yet'
+    page.locator('#openai-key').blur()
+    expect(optional).to_have_text('Configured')
+    assert retry.is_visible()
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts'])
 
 

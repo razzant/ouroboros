@@ -713,8 +713,8 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
         value = _string(raw_value)
         # An untouched credential field posts back the marker it was prefilled
         # with. It means "keep the stored secret" and NEVER "store this string":
-        # resolving it to the stored value here — before the length check, the
-        # has-remote gate and the prepared merge — is what keeps the marker out
+        # resolving it to the stored value here — before the has-remote gate
+        # and the prepared merge — is what keeps the marker out
         # of settings.json on every host, since every save path (the atomic
         # completion endpoint, the desktop bridge) shares this validator. With
         # nothing stored the marker resolves to empty, so it cannot become a key.
@@ -744,8 +744,8 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     Consciousness and Fallback are not validated, so empty keeps its inheritance
     semantics. Enforcement and runtime mode are closed enums, budgets finite and
     positive, the MiniMax region is closed, and a Hugging Face local source needs a
-    filename. Credential length is checked only on fields changed in the payload,
-    so an unchanged short stored value cannot discard the whole form."""
+    filename. A key is taken as it is: whether it is right only its provider can say,
+    and the wizard asks before Continue (``web/modules/onboarding_key_check.js``)."""
     subscriptions_connected, skip_presets = parse_subscription_intent(data)
     pending_subscription = subscriptions_connected and not skip_presets
     if not isinstance(data.get(CONSCIOUSNESS_CHOICE_FIELD, False), bool):
@@ -765,25 +765,6 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     local_routing_mode = _string(data.get("LOCAL_ROUTING_MODE")) or "cloud"
     raw_runtime_mode = _string(data.get("OUROBOROS_RUNTIME_MODE"))
     runtime_mode = raw_runtime_mode.lower() if raw_runtime_mode else _string(current_settings.get("OUROBOROS_RUNTIME_MODE")) or str(SETTINGS_DEFAULTS["OUROBOROS_RUNTIME_MODE"])
-
-    for field in _PROVIDER_FIELDS:
-        setting_key = field["settingKey"]
-        value = keys[setting_key]
-        # Only a credential the owner authored in THIS payload is length-checked.
-        # build_initial_setup_state prefills every provider field from disk, so a
-        # stored value the owner never touched arrives here unchanged; rejecting it
-        # deadlocks the wizard, because the rejection discards the WHOLE payload —
-        # including the replacement key typed in the same form. The value that
-        # triggers the error then becomes the one value that can never be replaced.
-        if value == _string(current_settings.get(setting_key)):
-            continue
-        if (
-            value
-            and setting_key not in {"OPENAI_COMPATIBLE_API_KEY", "GIGACHAT_PASSWORD"}  # API keys only
-            and (field.get("inputType") or "password") == "password"
-            and len(value) < 10
-        ):
-            return {}, f"{field['label'].replace(' API Key', '')} API key looks too short."
 
     has_remote = any(
         value

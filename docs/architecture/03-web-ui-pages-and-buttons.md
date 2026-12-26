@@ -65,6 +65,7 @@ Settings and accounts (§3.2)
   harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — accounts of outside coding agents, their quota, their sign-in
 First start (§2)
   onboarding_agents_step.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js — steps of setup, the connection card and its QR code
+  onboarding_key_check.js — the key fields of setup and what a provider said of a key typed there
   onboarding_overlay.js — the sandbox of the setup frame, the one place that sets it
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js — headers and tabs, dialogs and menus, the fade at an edge, small helpers ("Navigation and shared UI contracts")
