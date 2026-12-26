@@ -28,33 +28,34 @@ import { createHarnessMaintenanceController, currentMissing, knownProgram, maint
     maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml,
     wakeWords } from './harness_maintenance.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { fmt, fmtInto } from './i18n.js';
-import { patchMarkupRows, writeHtml } from './kept_rows.js';
+import { fmt } from './i18n.js';
+import { patchMarkupRows, patchRows, writeHtml } from './kept_rows.js';
 import { doorNameHtml, strokeIcon } from './page_icons.js';
 import { apiConnections, modelKeyCounts } from './route_editor_primitives.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { editorLine, keyHeads, keyPath, keyTitle, mountKeyPage, parseKeyPath, referencesLine, setKeyEnabled } from './settings_connections.js';
-import { bindSettingRows, doorSign, onSettingsRead, settingsRow, settingsSnapshot } from './settings_controls.js';
+import { bindSettingRows, doorSign, landed, onSettingsRead, outcomeLine, settingsReadSnapshot, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { GITHUB_CODE_PATH, mountGitHubOrigin } from './settings_github_origin.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
-import { readSkills } from './settings_extension_forms.js';
+import { installedSkills, onSkillsRead, readSkills } from './settings_extension_forms.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { PROVIDER_SECRET_KEYS, providerIconHtml } from './settings_provider_cards.js';
+import { READ_STATE, bindReadState } from './settings_read_state.js';
 import { rowById } from './settings_rows.js';
-import { bindSecretRows, mountCustomKeyPage, secretRowHtml, storedKeyRow } from './settings_secrets.js';
+import { CUSTOM_KEY_PATH, bindSecretRows, mountCustomKeyPage, savedLine, sayAway, secretRowHtml, storedKeyRow } from './settings_secrets.js';
 import { skillTitle } from './skill_presentation.js';
 import { statusMarkHtml } from './status_mark.js';
+import { showToast } from './toast.js';
 import { revealNewRow } from './ui_helpers.js';
 import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
-const CUSTOM_KEY_PATH = 'accounts/key/custom';
 const API_KEYS_LEAD = 'Paid by use. A role or an agent names the key it uses.';
 // A membership key draws on its plan, not on a bill by use; at the plan's usage limit a chosen Fallback goes first, else the work waits for the owner's retry.
 const MEMBERSHIP_KEYS_LEAD = 'API keys are billed by use; a membership key uses your plan. At its usage limit, a Fallback you chose is tried first; with none, the work waits until you try again after the reset. A role or an agent names the key it uses.';
+const KEYS_AS_LAST_READ = 'Could not be read again. This shows the keys as last read.';
 const CHEVRON = doorSign();
 const chipHtml = (chip) => (chip ? `<span class="ui-chip settings-chip" data-tone="${chip.tone}">${escapeHtml(chip.text)}</span>` : '');
-const landed = (outcome) => outcome?.state === 'saved' || outcome?.state === 'saved_then_failed';
 /** Whether this surface may treat the engine as answering: it answered its own status, and the store carries no live
  *  read error behind that row. A `running` an earlier visit left, kept under a refusal, is no proof it still serves
  *  (harness_accounts.js expires a wake's error on this same pair), so the press that follows an error is the labelled
@@ -263,7 +264,8 @@ const doorHtml = (card) => `<button type="button" class="ui-row settings-row" da
 /**
  * The other stored keys of a settings document, as row descriptors in the page's order: the GitHub token and its
  * repository, the keys installed skills asked for (each once, under who asked), then the owner's own keys. A provider's
- * key is never listed here: it has its own head above.
+ * key is never listed here: it has its own head above. Neither is a list a skill asked for (MCP servers, connections):
+ * it is no key, and its own page edits it.
  */
 export function otherKeyRows(settings = {}, skills = []) {
     const base = new Set(['GITHUB_TOKEN', ...PROVIDER_SECRET_KEYS]);
@@ -271,16 +273,20 @@ export function otherKeyRows(settings = {}, skills = []) {
     for (const skill of Array.isArray(skills) ? skills : []) {
         for (const raw of skill?.grants?.requested_keys || []) {
             const key = String(raw || '').trim();
-            if (key && !base.has(key)) askers.set(key, [...(askers.get(key) || []), String(skillTitle(skill) || '')]);
+            if (key && !base.has(key) && !(settings?.[key] instanceof Object)) askers.set(key, [...(askers.get(key) || []), String(skillTitle(skill) || '')]);
         }
     }
     const asked = [...askers.keys()].sort((a, b) => a.localeCompare(b))
         .map((key) => [key, askers.get(key).filter(Boolean).join(', ')])
-        .map(([key, names]) => storedKeyRow(key, names ? fmt('Asked by {names}', { names }) : 'Asked by a skill'));
+        .map(([key, names]) => storedKeyRow(key, names ? fmt('Asked by {names}', { names }) : 'Asked by a skill', true));
     const own = (Array.isArray(settings?._meta?.custom_secret_keys) ? settings._meta.custom_secret_keys : [])
         .filter((key) => !askers.has(key) && !base.has(key)).map((key) => storedKeyRow(key, 'Your own key'));
     return [rowById('GITHUB_TOKEN'), rowById('GITHUB_REPO'), ...asked, ...own];
 }
+
+// What a key's page did stands over the rows it changed: a warning with its Details is long, and in the card's head it
+// took Add key off the title's line. Empty, a card's note takes no line.
+const resultHtml = (hook) => `<div class="ui-result settings-card-note" ${hook} role="status" aria-live="polite"></div>`;
 
 function mountList(container, { ctx = {} }) {
     const store = claudexorStatus;
@@ -294,24 +300,24 @@ function mountList(container, { ctx = {} }) {
         </section>
         <section class="ui-card settings-card" data-setting-row="OUROBOROS_CONNECTIONS">
             <div class="settings-card-head"><h3 class="settings-card-title" data-model-keys-title>API keys</h3>
-                <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
                 <button type="button" class="btn btn-default btn-sm" data-open-path="accounts/key/new">Add key</button></div>
             <p class="settings-card-lead" data-model-keys-lead>Paid by use. A role or an agent names the key it uses.</p>
-            <div class="settings-rows" data-key-rows></div>
+            ${resultHtml('data-entry-result')}
+            ${READ_STATE}<div class="settings-rows" data-key-rows></div>
             <details class="ui-disclosure" data-settings-fold hidden><summary>More providers</summary><div class="settings-rows" data-more-rows></div></details>
         </section>
         <section class="ui-card settings-card">
             <div class="settings-card-head"><h3 class="settings-card-title">Other keys</h3>
-                <span class="ui-result" data-other-result role="status" aria-live="polite"></span>
                 <button type="button" class="btn btn-default btn-sm" data-open-path="${CUSTOM_KEY_PATH}">Add key</button></div>
             <p class="settings-card-lead">Tokens Ouroboros and its skills use to reach your services.</p>
-            <div class="settings-rows" data-other-rows></div>
+            ${resultHtml('data-other-result')}
+            ${READ_STATE}<div class="settings-rows" data-other-rows></div>
         </section>`;
     const find = (selector) => container.querySelector(selector);
     const [providersEl, keysEl, moreEl, otherEl, fold] = ['[data-provider-rows]', '[data-key-rows]', '[data-more-rows]', '[data-other-rows]', '[data-settings-fold]'].map(find);
     const switching = new Map();   // a key whose switch is in flight → the value pressed
-    let settings = null;
-    let skills = [];
+    let settings = settingsSnapshot();
+    let keyless = false;
     const otherRows = new Map();  // each row keeps its field, caret and result while the skills list arrives
     let reveal = '';
     let gone = false;
@@ -462,26 +468,43 @@ function mountList(container, { ctx = {} }) {
         if (!settings) return;
         const counts = modelKeyCounts(settings);
         // A card that offers paid providers beside membership keys never calls itself the membership keys alone.
-        fmtInto(find('[data-model-keys-title]'), counts?.membership ? 'API and membership keys' : 'API keys');
-        fmtInto(find('[data-model-keys-lead]'), counts?.membership ? MEMBERSHIP_KEYS_LEAD : API_KEYS_LEAD);
+        writeText(find('[data-model-keys-title]'), counts?.membership ? 'API and membership keys' : 'API keys');
+        writeText(find('[data-model-keys-lead]'), counts?.membership ? MEMBERSHIP_KEYS_LEAD : API_KEYS_LEAD);
         const { keys, more } = keyHeads(settings);
         patchMarkupRows(keysEl, keys.length ? keys.map(keyHeadHtml) : ['<p class="settings-card-note">No API key yet.</p>']);
         keys.forEach(({ id, enabled }, i) => {
             const input = keysEl.children[i].querySelector('[data-entry-switch]');
             if (input) paintKeySwitch(input, switching.get(id) ?? enabled, switching.has(id));
         });
-        writeHtml(moreEl, more.map(doorHtml).join(''));
+        patchMarkupRows(moreEl, more.map(doorHtml));
         fold.hidden = !more.length;
-        if (!keys.length) fold.open = true;
+        if (!keys.length && !keyless) fold.open = true;  // offered once; the owner may put it away
+        keyless = !keys.length;
         const added = reveal && [...keysEl.querySelectorAll('[data-entry-id]')].find((node) => node.dataset.entryId === reveal);
-        if (added) { reveal = ''; revealNewRow(added, added.querySelector('[data-entry-open]')); }
+        if (added) {
+            reveal = '';
+            // A read may bring it late: the caret comes from where the way back left it (nowhere, this page, the control
+            // that opened the key's page) or from a Retry, never from what the owner has gone on to, here or beside.
+            const active = container.ownerDocument?.activeElement;
+            if (!active || active.contains(container) || (container.contains(active)
+                && (active.closest('[data-models-reading]') || active.matches('[data-open-path], [data-entry-open]')))) {
+                revealNewRow(added, added.querySelector('[data-entry-open]'));
+            }
+        }
     }
 
     function paintOther() {
         if (!settings) return;
-        const next = otherKeyRows(settings, skills);
-        const keep = new Set(next.map((row) => row.id));
         const before = [...otherEl.children].map((node) => otherRows.get(node.firstElementChild.dataset.settingRow));
+        // Each listed key, and the rows that stay right after it: a key that left the list while something typed for it
+        // stands in its field keeps its row, in its place, until the owner saves or discards that.
+        const places = new Map(otherKeyRows(settings, installedSkills()).map((row) => [row.id, [row]]));
+        let place = places.values().next().value;
+        for (const { row, secrets } of before) {
+            if (places.has(row.id)) place = places.get(row.id);
+            else if (secrets.unsaved()) place.push({ ...row, meta: '', asked: false });
+        }
+        const next = [...places.values()].flat(), keep = new Set(next.map((row) => row.id));
         const focused = before.findIndex(({ node }) => node.contains(container.ownerDocument.activeElement));
         for (const [id, mounted] of otherRows) {
             if (keep.has(id)) continue;
@@ -490,24 +513,25 @@ function mountList(container, { ctx = {} }) {
             mounted.node.remove();
             otherRows.delete(id);
         }
-        next.forEach((row, index) => {
+        next.forEach((row) => {
             let mounted = otherRows.get(row.id);
             if (!mounted) {
                 const node = otherEl.ownerDocument.createElement('div');
                 node.className = 'settings-rows';
                 node.innerHTML = row.control.kind === 'secret' ? secretRowHtml(row)
                     : settingsRow(row, { doorValue: () => '<span class="settings-row-value" data-code-copy></span>' });
-                otherEl.insertBefore(node, otherEl.children[index] || null);
-                mounted = { node, row, handle: bindSettingRows(node, { rows: [row], ask: ctx.ask }),
-                    secrets: bindSecretRows(node, { rowOf: () => row, ask: ctx.ask }) };
+                otherEl.append(node);
+                mounted = { node, row, handle: bindSettingRows(node, { rows: [row], ask: ctx.ask, over: (id) => mounted.secrets.over(id), onTyped }),
+                    secrets: bindSecretRows(node, { rowOf: () => row, ask: ctx.ask, dropped: () => paintOther(), onTyped }) };
                 otherRows.set(row.id, mounted);
             } else {
                 Object.assign(mounted.row, row);
-                if (otherEl.children[index] !== mounted.node) otherEl.insertBefore(mounted.node, otherEl.children[index] || null);
                 mounted.handle.paint();
             }
             mounted.secrets.paint(settings);
         });
+        // The others move around the row in focus: a field taken out of the page loses the caret and writes half a key.
+        patchRows(otherEl, next, { key: ({ id }) => id, make: ({ id }) => otherRows.get(id).node });
         // The saved choice; which address Git uses now is read on the copy's own page.
         const copy = otherEl.querySelector('[data-code-copy]'), repo = String(settings.GITHUB_REPO || '');
         if (copy && copy.dataset.codeCopy !== (repo || '-')) {
@@ -523,19 +547,20 @@ function mountList(container, { ctx = {} }) {
             revealNewRow(neighbour?.node, control);
         }
     }
-    const paint = () => { paintProviders(); paintKeys(); paintOther(); };
+    // A key that was not saved keeps its text and says why in its row; to the owner who has left the page a notice says it.
+    const onTyped = (row, outcome) => {
+        if (['refused', 'unknown'].includes(outcome.state)) sayAway(ctx, 'accounts', row.verbatim ? row.name : { own: row.name }, outcomeLine(row, outcome));
+    };
+    const paintStored = () => { paintKeys(); paintOther(); };
 
-    async function read({ withSkills = false } = {}) {
-        // Skills enrich the page independently: their read cannot hold up a key or erase a field being edited.
-        if (withSkills) void readSkills().then((extensions) => {
-            if (gone || !Array.isArray(extensions?.skills)) return;
-            skills = extensions.skills;
-            paintOther();
-        }).catch(() => {});
+    async function read() {
+        const before = settingsReadSnapshot();
         const document = await Promise.resolve().then(() => ctx.readSettings()).catch(() => null);
         if (gone) return;
+        paintProviders();
+        if (settingsReadSnapshot() !== before) return;  // accepted, it has painted the keys already (`onSettingsRead`)
         settings = settingsSnapshot() || document || settings;  // landed switch state can paint, but only a GET issues a new edit revision
-        paint();
+        paintStored();
     }
 
     async function switchKey(input) {
@@ -557,23 +582,26 @@ function mountList(container, { ctx = {} }) {
         if (!gone && now && held && [input, doc.body, null].includes(doc.activeElement ?? null)) restoreFocusWithoutReveal(now);
     }
 
+    // A page opens with the button it is opened by, where Back returns the focus: WebKit does not focus a pressed button.
     const onClick = (event) => {
         const hit = (selector) => event.target?.closest?.(selector);
-        if (hit('[data-setting-row="GITHUB_REPO"]')) { ctx.openSettings?.(GITHUB_CODE_PATH); return; }
+        const copy = hit('[data-setting-row="GITHUB_REPO"]');
+        if (copy) { ctx.openSettings?.(GITHUB_CODE_PATH, { opener: copy }); return; }
         if (hit('[data-accounts-check]')) { void store.refresh(); void readPrograms({ fresh: true }); paintProviders(); return; }
         if (hit('[data-program-action="find"]')) { void findPrograms(); return; }
         const install = hit('[data-program-install]');
         if (install && container.contains(install)) {
             const harness = install.dataset.programInstall;
             pressed = { harness, action: install.hasAttribute('data-connect') ? 'connect' : 'install' };
-            ctx.openSettings?.(`accounts/${encodeURIComponent(harness)}`);
+            ctx.openSettings?.(`accounts/${encodeURIComponent(harness)}`, { opener: install });
             if (pressed) familyAction(harness, pressed.action);  // the page stood open: shown again, not mounted anew
             pressed = null;
             return;
         }
         if (hit('.ui-switch')) return;
         const door = hit('[data-open-path]');
-        if (door && container.contains(door)) ctx.openSettings?.(door.dataset.openPath);
+        // A head opens from anywhere on it, but only its title is a button.
+        if (door && container.contains(door)) ctx.openSettings?.(door.dataset.openPath, { opener: door.querySelector('[data-entry-open]') || door });
     };
     const onChange = (event) => { if (event.target?.matches?.('[data-entry-switch]')) void switchKey(event.target); };
     // The engine line says that this page follows a start by itself: the list on screen keeps the status poll that long.
@@ -581,39 +609,51 @@ function mountList(container, { ctx = {} }) {
     const onShown = (event) => {
         if (event.detail?.path !== 'accounts') return;
         if (followsStart()) void store.refresh();  // a list returned to arms that poll again
-        void read({ withSkills: true });
+        void readSkills().catch(() => {});  // who asks for a key: that read holds up no key
+        void read();
         if (!readAwaited()) void readPrograms();
     };
     // One of the keys here was written (a row of this page, a key's page): the document is read again, and a stored
-    // key whose write landed puts its field away.
+    // key whose own write landed puts its field away. New key's write is not the text its row may still hold.
     const onSaved = (event) => {
-        if (event.detail?.source !== 'settings-row' || event.detail.page !== 'accounts') return;
-        otherRows.get(event.detail.row)?.secrets.close(event.detail.row);
-        void read();
+        const { source, page, row } = event.detail || {}, own = page === 'accounts';
+        if (source !== 'settings-row' || !(own || page === CUSTOM_KEY_PATH)) return;
+        otherRows.get(row)?.secrets.close(row, own);
+        ctx.releaseAside?.('accounts');  // left while that write was out: nothing keeps the page now
+        if (!gone) void read();
     };
     const onPage = (event) => { if (event.detail?.page !== 'settings') otherRows.forEach(({ handle }) => handle.leave()); };
     const offStore = store.subscribe((view) => { readAwaited(); paintProviders(view); }, { visible: followsStart });
-    const stopFollowing = onSettingsRead((doc) => { settings = doc; paintKeys(); });
+    const stopFollowing = onSettingsRead((doc) => { settings = doc; paintStored(); });
+    const stopAskers = onSkillsRead(paintOther);  // any surface's read of the skills says who asks for a key
+    // A failed read is always said here: over nothing it is why the groups are empty, over rows that they are older.
+    const offReading = bindReadState(container, 'accounts', read, () => false, () => true, KEYS_AS_LAST_READ);
     const win = globalThis.window;
     container.addEventListener('click', onClick);
     container.addEventListener('change', onChange);
     win?.addEventListener?.('ouro:settings-page-shown', onShown);
     win?.addEventListener?.('ouro:settings-updated', onSaved);
     win?.addEventListener?.('ouro:page-shown', onPage);
-    paintProviders();  // the settings are read when the list is shown, as the shell says it is
+    // From what this session already read; the settings are read when the list is shown, as the shell says it is.
+    paintProviders();
+    paintStored();
     const mine = list = {
         // What a key's page did, said where it stands (or stood): the head just added takes the caret.
-        say(note, { added = '', other = false, warning = '' } = {}) {
+        say(note, { added = '', other = false, warning = '', details = '' } = {}) {
             reveal = added;
-            setResult(find(other ? '[data-other-result]' : '[data-entry-result]'),
-                warning ? { text: fmt('{note} {warning}', { note, warning }), tone: 'warn' } : { text: note, tone: 'ok' });
+            setResult(find(other ? '[data-other-result]' : '[data-entry-result]'), savedLine(note, warning, details));
         },
     };
-    return { unmount() {
+    // Left while something stands typed in a key's field, the page is kept as it stands (section_levels.js): the row asks
+    // about that text, its write is still out, or it was refused.
+    const unsaved = () => [...otherRows.values()].some(({ secrets }) => secrets.unsaved());
+    return { unsaved, unmount() {
         gone = true;
         if (list === mine) list = null;
         offStore();
         stopFollowing();
+        stopAskers();
+        offReading();
         programs.dispose();
         otherRows.forEach(({ handle, secrets }) => { handle.dispose(); secrets.dispose(); });
         container.removeEventListener('click', onClick);
@@ -682,15 +722,21 @@ function mountProvider(container, { path, ctx }) {
 /* ---- The family ---------------------------------------------------------------------------------------------------- */
 
 /** A key's page tells the list what it did and returns there. */
-const backToList = (ctx, other = false) => (note, added = '', warning = '') => {
+const backToList = (ctx, other = false) => (note, added = '', warning = '', details = '') => {
     ctx.openSettings?.('accounts');
-    list?.say(note, { added, other, warning });
+    list?.say(note, { added, other, warning, details });
 };
 
 function mount(container, { path, row, ctx = {} }) {
     if (path === 'accounts') return mountList(container, { ctx, row });
     if (path === GITHUB_CODE_PATH) return mountGitHubOrigin(container, ctx);
-    if (path === CUSTOM_KEY_PATH) return mountCustomKeyPage(container, { ctx, left: backToList(ctx, true) });
+    // Saved after the owner went elsewhere, a key moves nobody: the list says it where it stands. With no list left, only
+    // a notice can still say what was wrong with that save.
+    if (path === CUSTOM_KEY_PATH) return mountCustomKeyPage(container, { ctx, left: (note, warning, details) => {
+        if (ctx.onScreen?.(path) !== false) backToList(ctx, true)(note, '', warning, details);
+        else if (list) list.say(note, { other: true, warning, details });
+        else if (warning) showToast(savedLine(note, warning).text, 'warn', { translate: false });
+    } });
     if (path.startsWith('accounts/key/') || path === 'accounts/key') {
         const key = parseKeyPath(path);
         if (key) {

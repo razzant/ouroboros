@@ -735,7 +735,7 @@ The list itself releases nothing. After explicit owner selection, send **only** 
 
 ## 9. Settings
 
-**Reading.** `GET /api/settings` (`SettingsReadResponse`) returns all settings and `_meta` (`SettingsMeta`):
+**Reading.** `GET /api/settings` (`SettingsReadResponse`) returns settings and `_meta` (`SettingsMeta`):
 - **`unreadable: true`:** the stored document could not be read. Settings retries on request; defaults must not replace a known choice, bind an edit or confirm a save. A missing file allows defaults.
 - **Network facts:** `bind_host` and `recommended_url`.
 - **`restart_state`:** saved settings awaiting restart; `running` holds each pending key's value still in force.
@@ -746,7 +746,7 @@ The list itself releases nothing. After explicit owner selection, send **only** 
 - **`from_environment`:** on/off keys an operator's launch variable decides because the document leaves them unset, `null` included (`settings_launch_inputs.launch_seeded_flags`); empty while `unreadable`. The Claude Code source switch identifies this origin; saving it stores the choice.
 - **Other facts:** policy (`policy_state`: Access; `supervisor` for your work and `consciousness_supervisor` for its own life) and agent roster. Supervisor axes distinguish process coverage from `next_task`; sources are `saved`, `environment`, `default`, `legacy` (an existing document without the own-life key; both paths agree), `deployment_policy`, and `unknown`. Locked boot or task admission can save the compatibility value. If that would change the level, `after_legacy_upgrade` and `without_legacy_upgrade` name the alternatives. The flat setting matches `next_task`; both are omitted if unverified. An unreadable document or unstable process observation supplies no Safety tokens, but deployment policy alone can still determine a level. An explicit coverage save omits an unknown receipt side; reread Settings after success.
 
-Secrets are masked: password types use the configured placeholder; others a short prefix plus `...`.
+Secrets are masked: password types use the configured placeholder; others a short prefix plus `...`. A custom key set to `""` is absent: `ouroboros settings get KEY` prints `null`.
 
 `websearch_sources` (`WebSearchSource`) lists the skills that can answer built-in web search, including the saved one when off or missing. `reason` is empty for `ready` and the first `needs_confirmation`, explains a changed binding on renewal, and gives the next step when `unavailable`. `recipient` shows the scheme, host and port, with `(path hidden)` when the address has more. Older cores omit the list.
 

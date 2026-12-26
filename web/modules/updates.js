@@ -484,7 +484,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             if (choice.dataset.settingValue === chosen && choice.getAttribute('aria-pressed') !== 'true') queueMicrotask(() => { if (channelSaved(chosen)) render(); }); // the mark moves: this read names the channel, once the page is set up
             choice.setAttribute('aria-pressed', String(choice.dataset.settingValue === chosen));
         }),
-        custom: (row) => `<div class="settings-choices" role="group" aria-labelledby="setting-${row.id}-name">${row.control.options.map((option) =>
+        custom: (row, named) => `<div class="settings-choices" role="group" ${named}>${row.control.options.map((option) =>
             `<button type="button" class="settings-choice dashboard-choice" data-setting-value="${option.value}" aria-pressed="false"><span class="settings-choice-name"><span class="settings-choice-label">${option.label}</span></span>`
             + `<span class="settings-choice-note">${option.note}</span></button>`).join('')}</div>` });
 

@@ -926,16 +926,16 @@ def _settings_get_response(request: Request) -> JSONResponse:
     from ouroboros.deployment_policy import fixed_settings
     from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 
-    fixed, custom_secrets = fixed_settings(), []
-    for key, value in list(safe.items()):
-        if key in SECRET_SETTING_KEYS or key in _SETTINGS_DEFAULTS:
-            continue
-        if custom_secret := value and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS):
-            custom_secrets.append(key)
+    fixed = fixed_settings()
+    own = [key for key in settings if key not in SECRET_SETTING_KEYS
+           and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS)]
+    for key in own:
         if key in fixed:  # the organization's value: not even a prefix of it is shown
             safe[key] = CONFIGURED_SECRET_PLACEHOLDER
-        elif custom_secret:
-            safe[key] = mask_settings_secret(key, value)
+        elif settings[key]:
+            safe[key] = mask_settings_secret(key, settings[key])
+        elif settings[key] == "":  # Remove leaves a blank in the file: the name is free to add again
+            del safe[key]
     try:
         port = int(_port_file(request).read_text().strip()) if _port_file(request).exists() else _default_port(request)
     except (ValueError, OSError):
@@ -956,7 +956,7 @@ def _settings_get_response(request: Request) -> JSONResponse:
             safe[key] = level
         else:
             safe.pop(key, None)
-    meta["custom_secret_keys"] = sorted(custom_secrets)
+    meta["custom_secret_keys"] = sorted(key for key in own if settings[key])
     meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY)}  # a Fallback Save may write it
     token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
     from ouroboros.config import retained_tier_fact

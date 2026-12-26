@@ -71,6 +71,9 @@ const PAUSED_BY = {
 };
 const NEEDS_ACCESS = 'Campaigns need Access above Light. Choose a higher level in Settings › Permissions and checks and restart Ouroboros.';
 
+/** Whether a campaign is on, by one state body: the campaign's own word, else the flag beside it; null where neither says. */
+export const evolutionOn = (runtime) => [runtime.evolution_state?.enabled, runtime.evolution_enabled].find((on) => typeof on === 'boolean') ?? null;
+
 /** What the campaign object says about one `/api/state` answer (pure; `null` before the first answer). */
 export function campaignView(runtime, now = new Date()) {
     if (!runtime) return null;
@@ -79,8 +82,7 @@ export function campaignView(runtime, now = new Date()) {
     const consciousness = runtime.bg_consciousness_state || {};
     const status = evolution.status || (runtime.evolution_enabled === null ? 'state_unknown'
         : runtime.evolution_enabled ? 'idle_ready' : 'disabled');
-    const enabled = typeof evolution.enabled === 'boolean' ? evolution.enabled
-        : typeof runtime.evolution_enabled === 'boolean' ? runtime.evolution_enabled : null;
+    const enabled = evolutionOn(runtime);
     const bgStatus = consciousness.status || (runtime.bg_consciousness_enabled === null ? 'unknown'
         : runtime.bg_consciousness_enabled ? 'sleeping' : 'disabled');
     // Evolution is self-modification work, so it is hard-blocked in light mode.

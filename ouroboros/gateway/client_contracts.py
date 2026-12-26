@@ -313,9 +313,9 @@ class SettingsRestartState(TypedDict, total=False):
 
 
 class SettingsReadResponse(TypedDict, total=False):
-    """``GET /api/settings``: every effective setting key with its value (secrets masked: a
-    password-class key reads as the configured placeholder, others as a short prefix plus
-    ``...``) and ``_meta``. Sending a masked value back means "unchanged"; ``""`` clears."""
+    """``GET /api/settings``: effective settings (no custom key set to ``""``), secrets masked (password-class
+    keys as the configured placeholder, others as a short prefix plus ``...``), and ``_meta``. Sending a
+    masked value back means "unchanged"; ``""`` clears."""
 
     _meta: _contracts.SettingsMeta
     websearch_sources: List[WebSearchSource]  # skills Settings can offer as the web search Source, the saved one always
