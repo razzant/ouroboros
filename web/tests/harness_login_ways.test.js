@@ -185,6 +185,19 @@ test('a cancel that finds the sign-in just finished leaves it standing: no secon
         assert.match(host.innerHTML, /data-login-verdict>Signed in\.</);
         assert.deepEqual(calls.slice(1), ['cancel job-1']);
     });
+    await t.test('the retry of a cancel nobody answered: the note that it may still be running goes', async (st) => {
+        let away = true;
+        const { ctl, host, calls, poll } = signIn(st, { app: true, cancel: () => (away ? json(503, { error: 'no answer' }) : finished()) });
+        await ctl.start('codex', '');
+        await poll();
+        await host.press(OTHER);
+        assert.match(host.innerHTML, /Could not cancel the active sign-in/);
+        away = false;
+        await host.press(RETRY);
+        assert.match(host.innerHTML, /data-login-verdict>Signed in\.</);
+        assert.doesNotMatch(host.innerHTML, /Could not cancel|data-login-retry/);
+        assert.deepEqual(calls.slice(1), ['cancel job-1', 'cancel job-1']);
+    });
     await t.test('another account asked for goes on', async (st) => {
         const { ctl, calls, poll } = signIn(st, { app: true, cancel: finished });
         await ctl.start('codex', 'work');

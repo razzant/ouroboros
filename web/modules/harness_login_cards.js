@@ -1281,7 +1281,7 @@ export function createLoginCardController({
             // The same account: a Close pressed meanwhile ends it here, and a sign-in the cancel found just finished stands.
             const end = prev.harness === harness && prev.profile === profile ? loginVerdict(prev.envelope || {}) : null;
             if (end && prev.closing) return;
-            if (end?.kind === 'success') { stopJobPolling(); await settleVerdict(prev, end); answer(); return; }
+            if (end?.kind === 'success') { stopJobPolling(); dropError(prev); await settleVerdict(prev, end); answer(); return; }
             block = refusalToStart(harness, { profile, named });
             if (block?.location) {
                 // The cancel proved release. Retire its controls; the local refusal needs no new card or read.
