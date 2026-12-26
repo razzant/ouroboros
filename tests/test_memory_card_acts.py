@@ -87,7 +87,8 @@ def test_a_late_answer_without_its_card_is_never_their_words(tmp_path, late_answ
 
 
 @pytest.mark.parametrize("question, shown", [
-    ("Ship it?", "«Ship it?»"), ("2.0 is ready. Which version\nshould ship? I wait.", "«… Which version should ship? …»"),
+    ("Ship it?", "«Ship it?»"), ("2.0 is ready.\n\nWhich version\nshould ship? I wait.", "«… Which version\nshould ship? …»"),
+    ('Replace tabs with "    "?', '«Replace tabs with "    "?»'),
     ("Two are ready. **Ship 2.0?** See [notes](https://notes.example/a?b=1).", "«… **Ship 2.0?** …»"),
     ("Hi. _draft.md (e.g. the short one) or final.md?", "«… _draft.md (e.g. the short one) or final.md?»"),
     ("Pick the version. I wait.", "«Pick the version. …»"), ("", "")])

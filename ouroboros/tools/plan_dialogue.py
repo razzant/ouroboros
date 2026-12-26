@@ -321,11 +321,10 @@ def _question(quiz: Mapping[str, Any], *, whole: bool = False) -> str:
     whose = "the host's question" if host_written_card(quiz) else "my question"
     if whole or not text:
         return text and f"[{whose}] {text}"
-    text = " ".join(text.split())
     asks = re.search(r"[?？][^\w\s]*(?=\s|$)", text)  # with the bold or the quotes it closes; a link's mark is followed by a word
     start, end = 0, asks.end() if asks else len(first_whole_sentence(text))
-    while (step := len(first_whole_sentence(text[start:end])) + 1) < end - start:
-        start += step
+    while after := text[start + len(first_whole_sentence(text[start:end])):end].lstrip():
+        start = end - len(after)
     return f"{whose} «{'… ' if start else ''}{text[start:end]}{' …' if end < len(text) else ''}»"
 
 
