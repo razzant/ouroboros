@@ -221,6 +221,9 @@ def _state_costs(drive_root, configured_limit):
             log.exception("Physical-attempt accounting unavailable for /api/state")
             available, breakdown, accounting = False, {}, {}
         month = month_facts(drive_root)
+        if available and accounting.get("period") == month["key"]:
+            # One body names one number, though a call may land between its reads: what the limit in force counts.
+            month.update(spent_usd=accounting["settled_usd"], left_usd=accounting["remaining_known_usd"])
         # Evolution uses the supervisor's ledger, so reuse only a successful read of that same root.
         budget_projection = None
         if available and configured_limit is not None:

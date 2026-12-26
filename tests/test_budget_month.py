@@ -246,7 +246,28 @@ def test_the_state_says_the_months_facts_with_and_without_a_limit_and_beside_an_
     assert said["available"] is False and said["month"]["spent_usd"] is None and said["month"]["limit_usd"] == 20.0
 
 
-def test_a_landed_count_midnight_and_a_new_month_each_make_a_new_state_without_a_write_of_a_call(install, monkeypatch):
+def test_one_state_names_one_number_of_the_month(install, monkeypatch):
+    """The header reads the accounting and Costs its month, out of one body made of two readings of the ledger."""
+    facts = usage_days.month_facts
+
+    def numbers():
+        said = _state(install)
+        return (said["settled_usd"], said["remaining_known_usd"]), (said["month"]["spent_usd"], said["month"]["left_usd"])
+
+    def after_one_more_call(root):
+        write_call(root, "between", "2026-12-21", "1")
+        return facts(root)
+
+    save_limits(install, month=20)
+    with monkeypatch.context() as busy:
+        busy.setattr(usage_days, "month_facts", after_one_more_call)
+        assert numbers() == ((2.0, 18.0), (2.0, 18.0))
+    with usage_store.hold(install) as txn:  # days nobody has counted yet: the limit is answered from the calls
+        txn.set_meta(usage_days.DAYS_META, None)
+    assert facts(install)["left_usd"] is None and numbers() == ((3.0, 17.0), (3.0, 17.0))
+
+
+def test_a_count_midnight_and_a_new_month_each_make_a_new_state_without_a_write_of_a_call(install, monkeypatch):
     from ouroboros.gateway import state_publication as publication
 
     def live():
