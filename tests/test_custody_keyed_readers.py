@@ -16,7 +16,8 @@ before, every custody row decoded (``delegate_custody.replay``):
   two-transaction read lets the start through; live, unsettled-disposed,
   closed-undisposed and pending holders refuse, settled-and-disposed and terminal-owner
   holders release, nonfinite facts never hide a holder and a failed read refuses typed;
-* by-id readers (retry, orphan, continuation, hand-over, apply, sleep) preserve their
+* by-id readers (retry, orphan, continuation, hand-over, apply, sleep, the receipt of a read
+  answer, the refresh after a disposition, a refused start's folder copy) preserve their
   absence outcomes and the one existing memo seed; a continuation binds one addressed row;
 * Python decodes stay equal at 10 and 5,000 unrelated closed rows (SQL still visits them).
 """
@@ -729,8 +730,8 @@ def test_orphan_disposition_keeps_its_one_memo_seed(tmp_path, monkeypatch, run_i
 
 
 def test_a_terminal_owners_orphan_is_rejected_through_by_id_reads(tmp_path, monkeypatch):
-    """The apply gate (orphan status, its re-check and the hand-over refusal) reads the one
-    row it names; only the post-disposition disclosure refresh still reads every row."""
+    """The apply gate (orphan status, its re-check, the hand-over refusal and the disclosure
+    refresh after the disposition) reads the one row it names."""
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
     from tests.test_delegated_run_isolation_orphans import _captured_flat, _disposer
 
@@ -745,9 +746,59 @@ def test_a_terminal_owners_orphan_is_rejected_through_by_id_reads(tmp_path, monk
     monkeypatch.setattr(custody, "replay", spy)
     out = _integrate_delegated_patch(disposer, "run-read", "reject", "abandoned by its terminal owner")
     assert "🚫 Rejected" in out, out
-    assert set(replayed_by) <= {"refresh_disposed_reconciliation"}, replayed_by
+    assert not replayed_by
     custody._CUSTODY.clear()
     assert custody.replay(custody.custody_root(disposer))["run-read"].patch_disposed == "rejected"
+
+
+def _read_answer(root, run_id="run-answer"):
+    """A mind's own ``read_file`` of the answer a run left, in a process that never held that run."""
+    from ouroboros import delegate_output
+    from ouroboros.tools.core_file_tools import _read_file
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=root / "repo", drive_root=root, task_id="own")
+    text = f"The whole answer of {run_id}.\n"
+    staged = delegate_output.retain_terminal_bytes(root, "own", run_id, text, text.encode("utf-8"))
+    _put_many(root, [(run_id, {"task_id": "own", **SETTLED, "output_artifact": staged["path"], "output_complete": True,
+                               "output_source": staged["source"]})])
+    delegate_output._READ_COVERAGE.clear()
+    custody._CUSTODY.clear()
+    assert text.strip() in str(_read_file(ctx, staged["abs_path"], root="artifact_store"))
+
+
+@pytest.mark.parametrize("run_id", ["run-answer", "run/odd id", ".run-dotted."])
+def test_a_read_answer_is_credited_to_its_run_by_the_name_of_its_file(tmp_path, run_id):
+    """Also where the file system could not carry the run's id; a file that names no run credits none."""
+    _seed_health(tmp_path)
+    before = _stored(tmp_path)
+    _read_answer(tmp_path, run_id)
+    assert current.run(tmp_path, run_id).output_consumed is True
+    assert [row for row in _stored(tmp_path) if row[0] != run_id] == before
+    from ouroboros import delegate_output
+
+    assert not list(delegate_output._runs_named(tmp_path, "run-own.0123456789ab.interactions"))
+
+
+def _refused_start(root, snapshot_id):
+    """A start refused before it was sent: whether the folder copy it named went."""
+    from ouroboros import subagent_worktrees
+    from ouroboros.tools.delegate import _retire_orphaned_registration
+    from ouroboros.tools.registry import ToolContext
+
+    removed = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(subagent_worktrees, "remove_execution_snapshot", removed.append)
+        _retire_orphaned_registration(ToolContext(repo_dir=root / "repo", drive_root=root, task_id="own"), None, "",
+                                      definite_refusal=True, reason="auth_required", snapshot_id=snapshot_id)
+    return removed
+
+
+def test_a_refused_start_removes_only_a_folder_copy_no_run_names(tmp_path):
+    _seed_health(tmp_path)
+    assert _refused_start(tmp_path, "snap-new") == ["snap-new"]
+    assert _refused_start(tmp_path, "snap-") == ["snap-"], "an id inside another's text is no run's own"
+    assert _refused_start(tmp_path, "snap-1") == [], "a continuation's copy stays its predecessor's"
 
 
 def _own_readonly(root, run_id="run-c", **facts):
@@ -875,6 +926,7 @@ def _consumer_decodes(root):
     from ouroboros import delegate_continuation as continuation
     from ouroboros import model_sleep
     from ouroboros.delegate_shared import orphan_disposition_status, retry_result_status
+    from ouroboros.delegate_terminal import refresh_disposed_reconciliation
     from ouroboros.tools.registry import ToolContext
 
     reader = ToolContext(repo_dir=root / "repo", drive_root=root)
@@ -887,6 +939,9 @@ def _consumer_decodes(root):
         "orphan": lambda: orphan_disposition_status(reader, root, "run-snapshot"),
         "continuation": lambda: continuation.bind_continuation(own, root, "run-own", **_CONTINUE),
         "hand-over": lambda: _hand_over(root, {"continuation_of": "run-snapshot", "snapshot_id": "snap-1"}),
+        "read answer": lambda: _read_answer(root),
+        "disposed refresh": lambda: refresh_disposed_reconciliation(root, "run-disposed", reader_task_id="owner"),
+        "refused start": lambda: _refused_start(root, "snap-1"),
         "payload inventory": lambda: current.payload_snapshot(root),
         "every row (old input)": lambda: custody.replay(root),
     }
@@ -917,5 +972,5 @@ def test_python_decodes_do_not_grow_with_unrelated_closed_rows(tmp_path):
     assert many[oracle] - few[oracle] == 4990, "the spy sees every decode of the old input"
     assert {name: count for name, count in many.items() if name != oracle} == \
         {name: count for name, count in few.items() if name != oracle}, (few, many)
-    assert few["retry"] == few["continuation"] == 1
+    assert few["retry"] == few["continuation"] == few["disposed refresh"] == few["refused start"] == 1
     assert few["orphan"] == 2, "its named row, then ``lookup``'s fresh durable read of the same row"

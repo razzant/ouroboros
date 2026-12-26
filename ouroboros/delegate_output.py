@@ -809,6 +809,18 @@ def _staged_source_candidate(resolved: pathlib.Path) -> bool:
             and resolved.parent.parent.name == "source_handles")
 
 
+def _runs_named(drive: Any, name: str):
+    """The durable rows of the runs a staged file is named for, one at a time: the run of that very id, then any whose
+    id the file system could not carry (``_safe_run_filename``). A mind reads one answer, never every run's facts."""
+    from ouroboros.delegate_custody_current import run, run_ids
+
+    if (row := run(drive, name)) is not None:
+        yield row
+    for run_id in run_ids(drive):
+        if run_id != name and _safe_run_filename(run_id) == name and (row := run(drive, run_id)) is not None:
+            yield row
+
+
 def _names_staged_source(drive: Any, entry: _RunCustody, resolved: pathlib.Path) -> bool:
     if not entry.output_source:
         return False
@@ -865,8 +877,9 @@ def _acknowledge_staged_output(ctx: ToolContext, read_view: Any, original: str,
             return next((c for c in candidates if _is(c)), None)
 
         # Memo first; a restarted worker (empty or unrelated memo) falls through to the
-        # durable replay, the same authority every other custody question consults.
-        entry = _match(list(custody._CUSTODY.values())) or _match(custody.replay(drive).values())
+        # durable rows, the same authority every other custody question consults.
+        named = path.name.removesuffix(".json").removeprefix(_STAGED_SOURCE_PREFIX).removesuffix(f"-{source_sha}")
+        entry = _match(list(custody._CUSTODY.values())) or _match(_runs_named(drive, named))
         if entry is None:
             return
         successor = entry.task_id != task_id

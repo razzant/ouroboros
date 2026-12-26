@@ -383,6 +383,12 @@ def run(root, run_id: str):
     return None if facts is None else _decode(facts)
 
 
+def run_ids(root) -> List[str]:
+    """The id of every run, from the key's own index: no fact of a run is read."""
+    with store.open_store(root, write=False) as txn:
+        return [record["run_id"] for record in txn.conn.execute("SELECT run_id FROM custody_runs ORDER BY run_id")]
+
+
 def tree_task_ids(root, tree_id: str) -> List[str]:
     """Every task of a tree that ever delegated (a bound run, a pending or a refused request) —
     the census the root's sleep check needs for members whose result row is gone (one SQL pass
