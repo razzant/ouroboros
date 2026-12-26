@@ -1,4 +1,4 @@
-"""Light memory operations: the Light transport.
+"""Sends the prompt of `memory_fallback.py` to the Light model and returns the answer.
 
 ``_call_consolidation_llm`` sends one complete prompt, without tools, on the
 configured Light route and account: a request the route's known window cannot hold

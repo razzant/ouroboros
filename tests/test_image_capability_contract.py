@@ -827,6 +827,20 @@ def test_browser_screenshot_is_stored_and_attached_for_an_unknown_route(cold, tm
     assert _image_urls(_main_send_copy(UNKNOWN)) == [IMAGE_URL]
 
 
+def test_two_browser_screenshots_of_one_second_keep_a_file_and_a_caption_each(cold, monkeypatch, tmp_path):
+    """The path is what opens a picture again once its pixels left my view: a later capture must not stand behind it."""
+    from ouroboros.tools.browser import _inject_native_screenshot
+
+    monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: "2026-12-26T19:10:11.250000+00:00")
+    pictures = [b"first pixels", b"second pixels"]
+    ctx = SimpleNamespace(active_model=UNKNOWN, task_metadata={}, drive_root=tmp_path, messages=[])
+    for picture in pictures:
+        assert _inject_native_screenshot(ctx, base64.b64encode(picture).decode())
+    blocks = [block for row in ctx.messages for block in row["content"] if block["type"] == "image_url"]
+    assert [pathlib.Path(block["_source_path"]).read_bytes() for block in blocks] == pictures
+    assert len({block["_caption"] for block in blocks}) == 2
+
+
 def test_browser_screenshot_stays_canonical_when_the_route_says_no(cold, monkeypatch, tmp_path):
     from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
 

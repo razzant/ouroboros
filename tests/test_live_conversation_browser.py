@@ -83,7 +83,7 @@ FAKES = r"""(() => {
         get() {return this.__testStream || null;}, set(stream) {this.__testStream = stream;}});
     HTMLMediaElement.prototype.play = async function() {};
     window.AudioWorkletNode = class {
-        constructor() { this.port = { postMessage() {}, close() {}, onmessage: null }; }
+        constructor() { this.port = { postMessage() {}, close() {}, onmessage: null }; fixture.port = this.port; }
         connect() {} disconnect() {}
     };
     const NativeSocket = window.WebSocket;
@@ -374,6 +374,136 @@ def test_long_captions_read_whole_while_the_call_goes_on(subscription_ui, monkey
     page.locator("#page-chat .call-mute").click()
     expect(page.locator("#page-chat .call-state")).to_have_text("Listening")
     assert_live(page)
+    page.locator("#page-chat .call-end").click()
+    assert_ended(page)
+    assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()
+
+
+def test_one_answer_keeps_its_words_and_place_and_a_cut_shows_at_once(subscription_ui, monkeypatch):
+    page, _ = open_call_ui(subscription_ui, monkeypatch, width=1280, scheme="light", engine="gemini")
+    start_call(page)
+    seen = page.evaluate("""async assets => {
+        const { encodeFrame } = await import(assets + 'call_worklet.js');
+        const socket = __callFixture.sockets.at(-1), bar = document.querySelector('#page-chat .call-capsule');
+        const wave = bar.querySelector('.call-wave');
+        const frame = () => new Promise(done => requestAnimationFrame(() => {
+            const task = new MessageChannel(); task.port1.onmessage = done; task.port2.postMessage(0); }));
+        const seen = [], starts = {};
+        // The wave's first painted column, once in a phase that lasts.
+        const start = (phase) => {
+            const { width, height } = wave, { data } = wave.getContext('2d').getImageData(0, 0, width, height);
+            const painted = x => Array.from({ length: height }, (_, y) => data[(y * width + x) * 4 + 3]).some(alpha => alpha >= 8);
+            starts[phase] = Array.from({ length: width }, (_, x) => x).find(painted);
+        };
+        const look = (phase) => {
+            const words = bar.querySelector('.call-state').textContent, line = bar.querySelector('.call-sub').textContent;
+            const clock = bar.querySelector('.call-time').getBoundingClientRect();
+            seen.push({ phase, words: words + ' / ' + line, clock: [clock.x, clock.y].map(Math.round).join() });
+        };
+        const level = (playing, mic, epoch) => __callFixture.port.onmessage({
+            data: { type: 'level', mic, out: playing ? .18 : 0, playing, epoch } });
+        const during = async (phase, ms, playing, mic, epoch = 0) => {
+            const end = performance.now() + ms;
+            do { level(playing, mic, epoch); await frame(); look(phase); } while (performance.now() < end);
+        };
+        const voice = (final, text, item_id = 'question') => socket.emit({ type: 'caption', speaker: 'owner', text, final, item_id });
+        const sounds = (item_id, epoch = 0) => {  // the first frame of an answer's sound reaches the page
+            socket.emit({ type: 'caption', speaker: 'ouroboros', text: '', final: false, item_id, stream: 1, epoch });
+            socket.onmessage({ data: encodeFrame({ kind: 2, epoch, rate: 24000, stream: 1, pcm: new Int16Array(480) }) });
+        };
+        await during('rest', 200, false, 0); start('rest');
+        await during('owner', 400, false, .3); start('owner');
+        voice(true, 'A synthetic question.'); socket.emit({ type: 'turn', turn: 'awaiting' });
+        await during('closing', 1300, false, 0);
+        await during('thinking', 100, false, 0); start('thinking');
+        voice(false, ' And more');  // an unfinished caption, and a microphone that hears a voice throughout
+        socket.emit({ type: 'turn', turn: 'answering' }); sounds('first');
+        await during('start', 100, true, .3);
+        for (const gap of [40, 360]) { await during('answer', gap, false, .3); await during('answer', 150, true, .3); }
+        await during('answer', 1100, false, 0);
+        voice(false, ' And a word');  // in a long silence of the answer, from a microphone that hears nothing
+        await during('answer', 100, false, 0); await during('answer', 150, true, .3); start('answer');
+        socket.emit({ type: 'flush', epoch: 1 });
+        await frame(); look('cut');
+        await during('after', 200, true, .3);  // playback measured before the flush
+        await during('closing', 1100, false, 0, 1);
+        await during('quiet cut', 100, false, 0, 1);
+        const another = () => { for (const turn of ['idle', 'answering']) socket.emit({ type: 'turn', turn }); };
+        another(); sounds('second', 1); await during('start', 100, true, 0, 1);
+        another(); await during('answer', 100, true, 0, 1);  // a third answer's turn, under the second one's sound
+        await during('ending', 300, false, 0, 1); await during('thinking', 100, false, 0, 1);
+        sounds('third', 1);
+        await during('start', 100, true, 0, 1);
+        await during('answer', 400, false, 0, 1); await during('answer', 100, true, 0, 1);
+        voice(false, 'Stop', 'another question');  // the first words can come before the flush, over the answer
+        socket.emit({ type: 'flush', epoch: 2 });  // somebody else interrupts: this microphone is silent
+        await frame(); look('quiet cut');
+        await during('quiet cut', 200, false, 0, 2);
+        voice(false, ', please', 'another question');  // the next ones: an answer to them is awaited
+        await during('thinking', 200, false, 0, 2);
+        voice(true, 'Stop, please.', 'another question');  // finished before the cut answer's turn closes
+        socket.emit({ type: 'turn', turn: 'idle' });
+        await during('thinking', 200, false, 0, 2);
+        another(); sounds('fourth', 2);
+        socket.emit({ type: 'flush', epoch: 3 });  // cut before any of it was heard
+        await during('quiet cut', 100, false, 0, 3);
+        socket.emit({ type: 'turn', turn: 'idle' });
+        socket.emit({ type: 'caption', speaker: 'ouroboros', text: 'A synthetic ans', final: true, item_id: 'fourth' });
+        voice(true, 'Never mind.', 'one more question');
+        await during('thinking', 100, false, 0, 3);
+        return { seen, starts };
+    }""", ASSETS)
+    seen, starts = seen["seen"], seen["starts"]
+    words = {}
+    for row in seen:
+        words.setdefault(row["phase"], set()).add(row["words"])
+    yours = "Listening / You’re speaking"
+    assert words["owner"] <= {yours, "Listening / Speak whenever you’re ready"} and yours in words["owner"]
+    assert words["thinking"] == {"Thinking / "}
+    assert words["answer"] == {"Ouroboros / Speaking"}
+    assert words["cut"] == words["after"] == {yours}
+    assert words["rest"] == {"Listening / Speak whenever you’re ready"}
+    assert words["quiet cut"] == {"Listening / "}, "the words that cut it may be on their way: no invitation yet"
+    assert len({row["clock"] for row in seen}) == 1, "the clock stands still under changing words"
+    assert set(starts) == {"owner", "thinking", "answer", "rest"}
+    assert max(starts.values()) - min(starts.values()) <= 2, f"so does the wave's beginning: {starts}"
+    page.locator("#page-chat .call-end").click()
+    assert_ended(page)
+    assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()
+
+
+def test_the_clock_has_one_place_in_a_narrow_window_in_german_and_under_a_pinned_wording(subscription_ui, monkeypatch):
+    page, _ = open_call_ui(subscription_ui, monkeypatch, width=820, scheme="light", engine="gemini")
+    change, _ = _call_locale(page)
+    start_call(page)
+    german = {"Listening": "Hört aufmerksam zu", "Thinking": "Denkt darüber nach", "Ouroboros": "Ouroboros"}
+    pinned = {"Thinking\u001f.call-state": "Weighs every word you have said"}
+    seen = {}
+    for name, width, tag, words in (("narrow", 820, "en", {}), ("german", 820, "de", german), ("pinned", 1280, "en", pinned)):
+        page.set_viewport_size({"width": width, "height": 800})
+        change(tag, words)
+        seen[name] = page.evaluate("""async name => {
+            const socket = __callFixture.sockets.at(-1), bar = document.querySelector('#page-chat .call-capsule');
+            const seen = [];
+            const look = async (playing, wait = 0) => {
+                __callFixture.port.onmessage({ data: { type: 'level', mic: 0, out: playing ? .18 : 0, playing, epoch: 0 } });
+                await new Promise(done => setTimeout(done, wait));
+                for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);
+                seen.push([bar.querySelector('.call-state').textContent, Math.round(bar.querySelector('.call-time').getBoundingClientRect().x)]);
+            };
+            await look(false);
+            socket.emit({ type: 'caption', speaker: 'owner', text: 'A synthetic question.', final: true, item_id: name });
+            await look(false);
+            socket.emit({ type: 'turn', turn: 'answering' });
+            await look(true);
+            socket.emit({ type: 'turn', turn: 'idle' });
+            await look(false, 400);
+            return seen;
+        }""", name)
+        listening, thinking = words.get("Listening", "Listening"), words.get("Thinking", "Thinking")
+        thinking = words.get("Thinking\u001f.call-state", thinking)
+        assert [said for said, _ in seen[name]] == [listening, thinking, "Ouroboros", listening]
+    assert {name: len({x for _, x in looks}) for name, looks in seen.items()} == dict.fromkeys(seen, 1), seen
     page.locator("#page-chat .call-end").click()
     assert_ended(page)
     assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()

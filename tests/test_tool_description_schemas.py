@@ -29,8 +29,8 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
         "in my human's language; in a tight window it stands for this work's replies. "
         "Its first sentence says what the run did, found or decided: a clean finish shows it on the card, "
         "room row and portal, and that sentence represents this work in my other conversations. "
-        "Further sentences, when the work needs them, keep what a later reader needs without the rows: "
-        "numbers, paths, decisions, promises, what remains and whose step it is."
+        "Further sentences, when needed, keep what a later reader needs without the rows: numbers, paths, decisions, "
+        "promises, what became of my human's asks, what remains and whose step it is."
     )
     assert GIST_RULE == expected  # shrinking the constant cannot weaken this delivery check
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
@@ -206,7 +206,7 @@ def _without_prose(value):
 
 @pytest.mark.parametrize("profile", ["readonly", "acting"])
 def test_a_helpers_finish_offers_only_what_its_ending_has(tmp_path, profile):
-    """A helper reports to its parent. Silence, a gist for my human, folded words, a review's choice and whose work the
+    """A helper reports to its parent. Silence, a gist for my human, the messages it settled, folded words, a review's choice and whose work the
     final is about belong to a root's ending: the helper's form shows none of them, in no field and no sentence. A call
     that sends one all the same is answered by the tool as before, never refused as an unknown argument."""
     from ouroboros.tools.control import GIST_RULE
@@ -216,7 +216,7 @@ def test_a_helpers_finish_offers_only_what_its_ending_has(tmp_path, profile):
     registry._ctx.task_constraint = _PROFILES[profile]
     form = registry.get_schema_by_name("finish_task")["function"]
     assert set(whole["parameters"]["properties"]) - set(form["parameters"]["properties"]) == {
-        "pending_review", "about_work", "silent", "summary", "fold_read"}
+        "pending_review", "about_work", "silent", "summary", "told", "fold_read"}
     assert "silent" in whole["description"] and GIST_RULE in whole["description"]
     said = json.dumps(form)
     assert not [word for word in ("silent", "summary", "gist", "visible", "Continue", "escalate", "\\n\\n\\n") if word in said], said

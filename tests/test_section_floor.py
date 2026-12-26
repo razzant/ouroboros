@@ -662,7 +662,7 @@ def test_an_integrating_low_start_keeps_the_body_map_while_the_window_holds_it_b
     """#3649 (owner 17.11.2026: keep both maps whole; one Body Map since 25.11.2026). A new start of the owner's Low
     keeps the whole Map while the window's start bound holds the request with it beside my shortest telling:
     neither the owner's Low target nor the start's own room shortens it, while other host forms still pay the
-    target. A delegated child's Map answers to the physical window alone too. A Max the window lowers runs in Low, temporarily, for the
+    target. A delegated child's Map answers to the physical window alone too. A Max the window lowers runs in Low for this
     window, and there the Map stands at its parts before any memory goes below a telling."""
     talk = [syn.conversation(i, words=20, word_chars=1_000) for i in range(150)]  # whole far above Low's target
     core = booked(_core(tmp_path, [_service(size=20_000)], snapshot=syn.snapshot(conversations=talk)), tmp_path,

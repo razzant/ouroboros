@@ -13,8 +13,8 @@
  * stays. Words composed here (`data-i18n-fmt`) are this page's: a language change says them again in place
  * (`ouro:language-changed`), and nothing else of the call moves.
  */
-import { chromeAttributeSource, chromeTextSource, fmt, patchChromeAttribute, translateNow, tx, withPassiveLookups }
-    from '/static/modules/i18n.js';
+import { chromeAttributeSource, chromeTextSource, fmt, lookupString, patchChromeAttribute, translateNow, translateString,
+    tx, withPassiveLookups } from '/static/modules/i18n.js';
 import { noticeWords } from '/static/modules/host_notice_text.js';
 import { bindMenu } from '/static/modules/ui_interactions.js';
 import { createCallStage } from './call_stage.js';
@@ -200,22 +200,28 @@ export function callPresentation(view, live = {}) {
     if (state === 'connecting') return { ...phase, title: 'Connecting…' };
     if (state === 'reconnecting') return { ...phase, title: 'Reconnecting…', sub: RECONNECT_WORDS[reason(view.code).base] || '' };
     if (state === 'closing') return { ...phase, voice: '', title: 'Ending the call…' };
+    // One answer is one Speaking, its pauses included: the light holds it from its first sound to its end or a cut.
     const heard = Boolean(live.heard);
     const base = { mode: 'live', light: 'listen', voice: heard ? 'ouroboros' : 'owner', sub: '' };
     if (view.muted) return { ...base, light: 'muted', title: 'Muted', sub: 'Ouroboros can’t hear you' };
     if (heard) return { ...base, title: 'Ouroboros', sub: 'Speaking', voiced: true };
     // The owner's voice, from the microphone gate at once (a caption arrives later).
     if (live.owner || live.ownerSpeaking) return { ...base, title: 'Listening', sub: 'You’re speaking', voiced: true };
-    // One answer is one Speaking, its pauses included: the engine says when it ends (`turn`).
-    if (view.turn === 'answering' && live.answered) return { ...base, voice: 'ouroboros', title: 'Ouroboros', sub: 'Speaking',
-        voiced: true };
     // The running tools' own names (the driver's label) are data: shown as they are, never looked up.
     if (view.activity?.working) return { ...base, light: 'think', work: true, title: 'Working',
         sub: view.activity.label || 'Using a tool', subFormatted: Boolean(view.activity.label) };
-    // An answer is awaited (the owner finished, a result or an addressed fact went in) or begun but not yet heard.
-    if (live.thinking || view.turn === 'awaiting' || view.turn === 'answering') return { ...base, light: 'think', title: 'Thinking' };
-    return { ...base, title: 'Listening', sub: 'Speak whenever you’re ready' };
+    // An answer is awaited (the owner finished, a result or an addressed fact went in) or begun but not yet heard; the
+    // engine's turn may still name one that was cut.
+    if (live.thinking || view.turn === 'awaiting' || (view.turn === 'answering' && !live.cut)) {
+        return { ...base, light: 'think', title: 'Thinking' };
+    }
+    const rest = { ...base, title: 'Listening', sub: 'Speak whenever you’re ready' };
+    // After a cut the words that made it may still be on their way: no invitation to speak before the next answer.
+    return live.cut ? { ...rest, sub: '' } : rest;
 }
+
+/** The words one answer passes through, with the line at rest last: the capsule keeps their place (`hold`). */
+const PASSED = [{ heard: true }, { owner: true }, { thinking: true }, {}].map(live => callPresentation({ state: 'live' }, live));
 
 function ending(view) {
     const { kind, detail: codeDetail } = reason(view.code);
@@ -244,37 +250,51 @@ function ending(view) {
         tone: entry.calm ? '' : entry.sheet ? 'notice' : 'error', light: entry.calm || entry.sheet ? 'still' : 'error' };
 }
 
-/** Who is talking, from the captions and the light. Thinking runs from the owner's final words to
- * the first heard answer; an answer whose item is already named (Gemini can finish the owner's
- * caption after its answer began) leaves no thinking behind it. */
+/** Who is talking, from the captions and the light. Thinking runs from the owner's final words, after
+ * a cut from the first ones, to the first heard answer; an answer whose item is already named (Gemini can
+ * finish the owner's caption after its answer began) leaves no thinking behind it. */
 export function createTalkFacts() {
     const facts = { ownerSpeaking: false, thinking: false, answered: false };
     let speaking = null;  // the owner item whose words set ownerSpeaking
+    let cut = false;      // the answer was cut, and neither the next one's turn nor a new sound has come since
     return {
         facts,
+        get cut() { return cut; },
         caption(msg, heardNow = false) {
             if (msg.speaker === 'owner' && msg.final && !String(msg.text || '').trim()) {  // a recognition with no words
                 if (msg.item_id === speaking) facts.ownerSpeaking = false;  // its own words ended with none
                 return;  // it asks and answers nothing
             }
             if (msg.speaker === 'owner') {
-                if (!msg.final && msg.text) {
+                // Words await an answer once they are finished, and after a cut from the first one on: an engine may
+                // finish them only when it already answers. There, and over a held answer, a caption may be late, or an
+                // echo: only the microphone says that the owner speaks.
+                if (msg.final || cut) {
+                    if (String(msg.text || '').trim()) Object.assign(facts, { ownerSpeaking: false,
+                        thinking: !facts.answered && !heardNow });
+                } else if (msg.text && !heardNow) {
                     speaking = msg.item_id;
                     Object.assign(facts, { ownerSpeaking: true, thinking: false, answered: false });
                 }
-                if (msg.final) Object.assign(facts, { ownerSpeaking: false,
-                    thinking: Boolean(String(msg.text || '').trim()) && !facts.answered && !heardNow });
-            } else {
+            } else if (!cut) {
                 facts.answered = true;
                 if (msg.final) facts.thinking = false;  // an answer that was never heard still ends thinking
             }
         },
         /** The owner's voice began (the light's microphone onset): the next answer is a new one. */
         voice() { facts.answered = false; },
-        /** The engine's turn: an awaited answer or an ended one starts the next answer unheard. */
-        turn(next) { if (next !== 'answering') facts.answered = false; },
-        heard(now) { if (now) Object.assign(facts, { thinking: false, answered: true }); },
-        reset() { Object.assign(facts, { ownerSpeaking: false, thinking: false, answered: false }); },
+        /** The engine's turn: an answer's own says from then on that it is awaited, and ends what a cut one left; an
+         * awaited answer or an ended one starts the next answer unheard. */
+        turn(next) {
+            if (next === 'answering') { cut = false; facts.thinking = false; }
+            else facts.answered = false;
+        },
+        /** An answer began to sound: the owner's words before it are over, finished or not. */
+        heard(now) { if (now) { cut = false; Object.assign(facts, { ownerSpeaking: false, thinking: false, answered: true }); } },
+        /** The answer was cut: what is left of it (its captions, its turn) changes no words, and new words await an answer.
+         * A caption may have said before its first sound that the owner speaks: from here only the microphone says so. */
+        cutShort() { cut = true; Object.assign(facts, { ownerSpeaking: false, answered: false }); },
+        reset() { cut = false; Object.assign(facts, { ownerSpeaking: false, thinking: false, answered: false }); },
     };
 }
 
@@ -292,7 +312,8 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
     capsule.hidden = true;
     capsule.innerHTML = `<button type="button" class="call-btn call-size" aria-expanded="false">${GROW}${SHRINK}<span class="call-size-word">Minimise</span></button>
         <span class="call-visual"></span>
-        <span class="call-words" role="status" aria-live="polite"><span class="call-state"></span><span class="call-time" aria-hidden="true" hidden></span><span class="call-sub"></span><span class="call-small"></span></span>
+        <span class="call-words" role="status" aria-live="polite"><span class="call-state"></span><span class="call-time" aria-hidden="true" hidden></span><span class="call-sub"></span><span class="call-small"></span>
+            ${['state', 'sub'].map(line => `<span class="call-hold call-hold-${line}" aria-hidden="true">${'<span></span>'.repeat(PASSED.length)}</span>`).join('')}</span>
         <span class="call-buttons">
             <button type="button" class="call-btn call-action"></button>
             <button type="button" class="call-btn call-action"></button>
@@ -305,6 +326,7 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
     row.prepend(capsule);
     const $ = selector => capsule.querySelector(selector);
     const words = { state: $('.call-state'), sub: $('.call-sub'), small: $('.call-small') };
+    const held = ['state', 'sub'].map(line => [...$(`.call-hold-${line}`).children]);
     const actions = [...capsule.querySelectorAll('.call-action')];
     const visualHandle = visual.mount({ slot: $('.call-visual'), row, wrap, doc, env });
     const mark = visual.mark(doc);
@@ -527,7 +549,10 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
             if (element.textContent !== text) element.textContent = text;
         } else {
             if (was) delete element.dataset.i18nFmt;
-            if (was || chromeTextSource(element) !== text) element.textContent = text;
+            if (was || chromeTextSource(element) !== text) {
+                element.textContent = text;
+                translateNow(element);  // the overlay's own pass comes a frame later: never a frame of English
+            }
         }
         element.hidden = !text;
     }
@@ -554,6 +579,22 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
         return { text: presented.sub, formatted: Boolean(presented.subFormatted) };
     }
 
+    // As the overlay says it in this element, where a translation may be pinned: the whole line, else fact by fact.
+    function saidIn(element, text) {
+        const whole = lookupString(text, element);
+        return whole.found ? whole.text : text.split(' · ').map(fact => translateString(fact, element)).join(' · ');
+    }
+
+    // Unseen copies of the words a live answer passes through, in the same cells as the real ones (call.css): the
+    // browser gives the clock and the wave the place after the longest, in the language and the font at hand.
+    function hold(current) {
+        const live = current.state === 'live';
+        PASSED.forEach((passed, index) => {
+            setWords(held[0][index], live ? saidIn(words.state, passed.title) : '', true);
+            setWords(held[1][index], live ? saidIn(words.sub, subLine(current, passed).text) : '', true);
+        });
+    }
+
     function render() {
         const current = view();
         if (!current.active) keyboard = false;
@@ -561,8 +602,9 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
             talking.reset();
             note = null;
         }
+        if (current.state === 'permission') talking.reset();  // Try again comes here straight from a failure's sheet
         if (current.turn !== lastTurn) { talking.turn(current.turn); lastTurn = current.turn; }
-        const heardFacts = { ...talking.facts, heard: light.heard(), owner: light.speaking?.() };
+        const heardFacts = { ...talking.facts, cut: talking.cut, heard: light.heard(), owner: light.speaking?.() };
         painted = { current, facts: heardFacts };
         presented = callPresentation(current, heardFacts);
         // A call that ends, or a room that leaves it, takes the big view back to the composer at once.
@@ -589,6 +631,7 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
         paintState(presented);
         const sub = subLine(current, presented);
         setWords(words.sub, sub.text, sub.formatted);
+        hold(current);
         // The words' second line on a phone's chip (call.css): the wave's while a voice speaks (the line only
         // names who, and the wave's colour says it) or while it has nothing to say; else its words.
         const followUp = note?.kind === 'copied' || note?.kind === 'copy_failed';
@@ -635,6 +678,7 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
                 paintState(presented);
                 const sub = subLine(painted.current, presented);
                 setWords(words.sub, sub.text, sub.formatted);
+                hold(painted.current);
             });
         });
     }
@@ -656,6 +700,7 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
         minimise,
         get big() { return big; },
         caption(msg) { talking.caption(msg, light.heard()); render(); },
+        cut() { talking.cutShort(); render(); },
         voice() { talking.voice(); },
         heard(now) { talking.heard(now); render(); },
         note(kind, url = '') { note = kind ? { kind, url } : null; render(); },

@@ -1,4 +1,6 @@
-"""Cooperative repository checkpoints taken when a task tree goes quiescent.
+"""Commits a host-made Project folder once the whole tree of tasks has ended.
+
+Cooperative repository checkpoints taken when a task tree goes quiescent.
 
 A checkpoint runs off the supervisor loop under a per-root in-flight latch. A
 trigger that arrives while a run is in flight is remembered and replayed once

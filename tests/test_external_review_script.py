@@ -35,9 +35,12 @@ from scripts.run_external_review import (
     _write_contributor_packet,
 )
 from tests import _contributor_packet_shared as shared
+from tests._review_registration_shared import _review_once, registered_review as __registered_review
+from tests._review_session_route_shared import fake_route as __fake_route
 from tests._socket_seal import block_network_except_socketpair
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+fake_route, registered_review = __fake_route, __registered_review  # fixtures named by test parameters, without an F811
 
 
 @pytest.fixture(autouse=True)
@@ -1354,6 +1357,26 @@ def test_packet_seats_carry_each_seats_one_saved_text(tmp_path, monkeypatch):
     answers = {seat["seat_id"]: seat["answer"] for seat in _seat_records(record, tmp_path)}
     assert answers == {"ok": "Received answer\nEND", "refused": refusal, "open": "Still running."}
     assert len(reads) == 3  # one selected text per seat, nothing else read
+
+
+def test_the_wrapper_ends_a_missed_registration_from_the_looks_saved_record(tmp_path, registered_review):
+    """The real hand-off: the record the wrapper reads back from the ledger is what its cleanup releases by."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.delegate_custody_usage import project_preparation
+    from ouroboros.delegate_registration_policy import engine_facts
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.run_external_review import _review_checkout_ctx, _write_preflight_record
+
+    engine = registered_review
+    with project_preparation(tmp_path, "proj-new", engine_facts(engine), "neighbour"):  # no release at the save itself
+        _, _, actor = _review_once(tmp_path, review_request_task_id(None))
+    look = ledger.build_wave_record({"triad_raw": [actor]}, surface="preflight", drive_root=tmp_path)
+    ledger.write_record(tmp_path, look)
+    assert actor["quorum_contribution"] and not engine.removals
+    ctx = _review_checkout_ctx(tmp_path, tmp_path)
+    ctx._commit_preflight = {"status": "performed", "record_id": look.record_id}
+    assert engine.final in _write_preflight_record(tmp_path, ctx, tmp_path)
+    assert engine.removals == ["proj-new"] and len(engine.start_requests) == 1
 
 
 @pytest.mark.parametrize(("cost", "status"), [(0.01, "pending"), (0.0, "responded"), (None, "pending")])

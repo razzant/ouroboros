@@ -90,7 +90,7 @@ export function memberWords(record, member) {
 
 /** What a helper's ending says has the line from then on: its report to its parent, or why it stopped, in the host's words
  *  too. An ending that says neither leaves its last words there, unless another attempt's ending had the line
- *  (`clearsChildPreview`, chat_history_replay.js). */
+ *  (`clearsChildPreview`, chat_row_placement.js). */
 export function endWords(record, summary, at) {
     const words = boundActivityPreview(summary.activityPreview ?? (summary.human === false ? '' : summary.body));
     record.standingCause = '';

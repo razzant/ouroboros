@@ -281,17 +281,23 @@ test('collapsed subagent defers DOM writes and reconciles when opened', () => {
     assert.equal(f.record._timelineDirty, false);
 });
 
+// A delegated row as the card draws it: its words over a source link, or its folded slot.
+const delegatedRow = (item) => {
+    const view = item.activity && delegatedLineView(item);
+    const attrs = { 'data-live-line-key': item.lineKey };
+    if (view?.hidden) return JSON.stringify(['DIV', { ...attrs, hidden: '' }]);
+    const said = view?.parts.map(part => part.text + (part.answer && !part.answer.folded ? ' (open)' : '')).join('');
+    const count = view?.technical?.count;
+    const shown = said ? said + (count ? `×${count}` : '') : item.headline;
+    return JSON.stringify(['DIV', attrs, [['P', {}, [text(shown)]], ['A', {}, [text('Read source')]]]]);
+};
 for (const hold of ['selection', 'focus', 'retained selection']) {
 test(`an older delegated fragment leaves the mounted completion under ${hold} until release`, async t => {
     const words = 'Exact completed words';
     let renders = 0, retained = null;
     const f = rendererFixture({ retainedRanges: () => retained, buildTimelineItemHtml(item) {
         renders += 1;
-        const view = item.activity && delegatedLineView(item);
-        const attrs = { 'data-live-line-key': item.lineKey };
-        if (view?.hidden) return JSON.stringify(['DIV', { ...attrs, hidden: '' }]);
-        const shown = view?.parts.map(part => part.text).join('') || item.headline;
-        return JSON.stringify(['DIV', attrs, [['P', {}, [text(shown)]], ['A', {}, [text('Read source')]]]]);
+        return delegatedRow(item);
     } });
     const feed = new EventTarget();
     feed.ownerDocument = f.doc;
@@ -358,6 +364,261 @@ test(`an older delegated fragment leaves the mounted completion under ${hold} un
     assert.equal(renders, beforeRetry + 3, 'a later release cannot repaint an already settled remap');
 });
 }
+
+// One live frame of a run, drawn as chat.js draws it, or a page of its history, and the words its rows show.
+function liveRun(f) {
+    const { record } = f;
+    const summarize = (parts, technical, from) => {
+        const through = (parts.at(-1)?.[3]?.last_seq ?? parts.at(-1)?.[0] ?? from - 1) + technical;
+        return { phase: 'working', headline: 'Count', dedupeKey: `delegated:run-1:${from}`, activity: { run_id: 'run-1',
+            after_seq: from - 1, through_seq: through, source: { kind: 'run_events', read_through: through, events: through - from + 1 },
+            parts: parts.map(([seq, words, speech, typed]) => ({ kind: 'message', actor: 'claude/a01', text: words, seq, last_seq: seq, speech, ...typed })),
+            ...(technical && { technical: { count: 1, labels: [['Edit', 1]], seqs: [[through, through]] } }) } };
+    };
+    const hear = (parts, technical = 0, from = parts[0][0]) => {
+        const summary = summarize(parts, technical, from);
+        const { timelineUpdate } = updateLiveTimelineItem(record, summary,
+            { ts: '12:00', rawTs: `2026-12-15T00:00:0${from}Z`, syntheticKey: summary.dedupeKey, headline: summary.headline });
+        if (timelineUpdate === 'render') f.renderLiveCardTimeline(record);
+        else f.appendTimelineItem(record.items.at(-1), record);
+    };
+    const page = (offset, parts, technical = 0, from = parts[0][0]) => {
+        mergeHistoricalTimelineItem(record, summarize(parts, technical, from), { history_id: `progress:${offset}`,
+            history_position: { source: 'progress', offset }, ts: `2026-12-15T00:00:0${offset}Z` }, '12:00');
+        f.renderLiveCardTimeline(record);
+    };
+    // A page leaves with the rows it drew: a folded slot bears no address and stays for the next paint.
+    const leave = (offset) => {
+        const { lineKey } = record.items.find(item => item.historyId === `progress:${offset}`);
+        record.timelineEl.children.find(node => node.dataset.liveLineKey === lineKey && !node.hasAttribute('hidden'))?.remove();
+        record.items = record.items.filter(item => item.lineKey !== lineKey);
+        f.renderLiveCardTimeline(record);
+    };
+    // A helper's closed card draws nothing until it opens.
+    const closed = (arrive) => {
+        [record.isSubagent, record.root.dataset.expanded] = [true, '0'];
+        arrive();
+        record.root.dataset.expanded = '1';
+        f.renderLiveCardTimeline(record);
+    };
+    const shown = () => record.timelineEl.children.filter(node => !node.hasAttribute('hidden'))
+        .map(node => node.firstElementChild.childNodes[0].nodeValue);
+    const together = (arrive) => f.replayTimelines(arrive, () => {}), project = () => reconcileDelegatedItems(record);
+    return { hear, page, leave, closed, together, project, shown };
+}
+
+// Live, the text that joins two drafts (`speech.joined`) changes rows the reader may hold: it takes the words of the second
+// one's row, or completes the first one's in the frame that brings the second. A page back from hiding draws its frames at once.
+for (const hold of ['', 'selection', 'focus', 'retained selection']) {
+for (const [change, { count = 0, own = false, kept = false }] of [["takes the second one's row", {}],
+    ["takes the second one's row with its count", { count: 1 }], ["completes the first one's row", { own: true }],
+    ["completes the first one's row, drawn with a later frame", { own: true, kept: true }]]) {
+test(`a live text joining two drafts ${change}${hold && `, held by ${hold}, once it is let go; what follows it shows at once`}`, async t => {
+    let retained = null, selected = null;
+    const f = rendererFixture({ retainedRanges: () => retained, buildTimelineItemHtml: delegatedRow });
+    const feed = Object.assign(new EventTarget(), { ownerDocument: f.doc });
+    t.after(f.bindHeldTimelines(feed, () => true));
+    const { record } = f, { hear, shown } = liveRun(f);
+    const second = [2, ' Part two.', { key: 'two', op: 'fragment' }];
+    hear([[1, 'Part one.', { key: 'one', op: 'fragment' }]]);
+    if (!own) hear([second], count);
+    const line = record.timelineEl.lastElementChild, [paragraph, source] = line.children, leaf = paragraph.childNodes[0];
+    const before = shown(), words = leaf.nodeValue;
+    f.doc.getSelection = () => selected;
+    f.doc.createRange = () => ({ setStart() {}, setEnd() {}, collapsed: false, intersectsNode: node => node.contains(leaf) });
+    if (hold === 'selection') selected = { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: leaf,
+        endContainer: leaf, startOffset: 0, endOffset: 5, intersectsNode: node => node.contains(leaf) }) };
+    if (hold === 'retained selection') retained = [[leaf, 0, leaf, 5]];
+    if (hold === 'focus') source.focus();
+
+    const arrive = () => {
+        hear([...(own ? [second] : []), [4, 'Part one. Part two.', { key: 'one', op: 'complete', joined: ['one', 'two'] }]]);
+        for (const [seq, piece] of [[5, 'Rea'], [6, 'ding'], [7, ' on.']]) hear([[seq, piece, { key: 'three', op: 'fragment' }]]);
+        hear([[8, 'Bash failed.', undefined, { kind: 'problem', label: 'Bash' }]]);
+        hear([[9, 'Done.', undefined, { final: true }]]);
+    };
+    if (kept) f.replayTimelines(arrive, () => {});
+    else arrive();
+    const later = ['Reading on.', 'Bash failed.', 'Done.'], joined = ['Part one. Part two.', ...(count ? ['Count'] : []), ...later];
+    assert.deepEqual(shown(), hold ? [...before, ...later] : joined, 'a held row keeps its words, said nowhere else meanwhile');
+    if (!hold) return;
+    assert.deepEqual([leaf.isConnected, leaf.nodeValue, f.doc.activeElement], [true, words, hold === 'focus' ? source : null]);
+
+    selected = retained = f.doc.activeElement = null;
+    if (hold === 'retained selection') notifyRetainedSelectionReleased(f.doc);
+    else (hold === 'focus' ? feed : f.doc).dispatchEvent(new Event(hold === 'focus' ? 'focusout' : 'selectionchange'));
+    await Promise.resolve();
+    assert.deepEqual(shown(), joined, 'let go, the rows read as if nobody had held them');
+    assert.equal(line.hasAttribute('hidden'), !count && !own);
+});
+}
+}
+
+test('a row said while another is held goes on changing until the reader holds it too', () => {
+    let selected = null;
+    const f = rendererFixture({ buildTimelineItemHtml: delegatedRow }), { hear, shown } = liveRun(f);
+    f.doc.getSelection = () => selected;
+    hear([[1, 'One.', { key: 'one', op: 'fragment' }]]);
+    hear([[2, ' Two.', { key: 'two', op: 'fragment' }]]);
+    f.record.timelineEl.lastElementChild.lastElementChild.focus();
+    hear([[3, 'One. Two.', { key: 'one', op: 'complete', joined: ['one', 'two'] }]]);
+    hear([[4, 'Thr', { key: 'three', op: 'fragment' }]]);
+    hear([[5, 'ee.', { key: 'three', op: 'fragment' }], [6, ' Four.', { key: 'four', op: 'fragment' }]]);
+    assert.deepEqual(shown(), ['One.', ' Two.', 'Three.', ' Four.']);
+    const leaf = f.record.timelineEl.children[3].firstElementChild.childNodes[0];
+    selected = { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: leaf, endContainer: leaf,
+        startOffset: 0, endOffset: 5, intersectsNode: node => node.contains(leaf) }) };
+    hear([[7, 'Three. Four.', { key: 'three', op: 'complete', joined: ['three', 'four'] }]]);
+    hear([[8, 'Five.', { key: 'five', op: 'fragment' }]]);
+    assert.deepEqual([leaf.isConnected, ...shown()], [true, 'One.', ' Two.', 'Three.', ' Four.', 'Five.']);
+
+    selected = f.doc.activeElement = null;
+    f.renderLiveCardTimeline(f.record);
+    assert.deepEqual(shown(), ['One. Two.', 'Three. Four.', 'Five.']);
+});
+
+// The reader holds `A B `, the text that joined a draft of an older page, while C begins the next reply. The older page and
+// what the run says then change no row he has seen: what a row shows leaves it for another only once the held one is let go.
+const piece = (seq, words, key, typed) => [seq, words, { key, op: 'fragment' }, typed];
+const joins = (seq, words, ...keys) => [seq, words, { key: keys[0], op: 'complete', joined: keys }];
+const codex = { actor: 'codex/a01' };
+const selectionOf = (nodes) => ({ isCollapsed: false, rangeCount: 1, removeAllRanges() {}, addRange() {}, getRangeAt: () => ({
+    startContainer: nodes[0], endContainer: nodes.at(-1), startOffset: 0, endOffset: 1,
+    intersectsNode: node => nodes.some(line => line.contains(node) || node.contains(line)) }) });
+// The same arrivals beside a held row (focused, or a list of rows selected) and with nobody holding one, then that row let go.
+const underHold = (draw, row, arrive, held, free) => {
+    for (const hold of [true, false]) {
+        const f = rendererFixture({ buildTimelineItemHtml: delegatedRow }), run = liveRun(f);
+        let selected = null;
+        f.doc.getSelection = () => selected;
+        f.doc.createRange = () => ({ setStart() {}, setEnd() {} });
+        draw(run);
+        const lines = f.record.timelineEl.children;
+        if (hold && Array.isArray(row)) selected = selectionOf(row.map(index => lines[index]));
+        else if (hold) lines[row].lastElementChild.focus();
+        arrive(run);
+        assert.deepEqual(run.shown(), hold ? held : free);
+        f.doc.activeElement = selected = null;
+        f.renderLiveCardTimeline(f.record);
+        assert.deepEqual(run.shown(), free, 'let go, the rows read as if nobody had held them');
+    }
+};
+for (const [name, { first = () => {}, then, held, free }] of Object.entries({
+    'words said since stay when a text joins them to held ones': {
+        then({ hear }) { hear([piece(5, 'D ', 'd')]); hear([joins(6, 'C D ', 'c', 'd')]); },
+        held: ['A B ', 'C ', 'D '], free: ['A B ', 'C D '] },
+    'words said since stay when a text joins them to held ones, though others in their row begin alike': {
+        then({ hear }) { hear([piece(5, 'D ', 'd'), piece(6, 'D too ', 'g', codex)]); hear([joins(7, 'C D ', 'c', 'd')]); },
+        held: ['A B ', 'C ', 'D D too '], free: ['A B ', 'C D ', 'D too '] },
+    'words that first come with the text joining them to held ones wait': {
+        then({ hear }) { hear([piece(5, 'D ', 'd'), joins(6, 'C D ', 'c', 'd')]); },
+        held: ['A B ', 'C '], free: ['A B ', 'C D '] },
+    'the reply after a held one goes on growing': {
+        then({ hear }) { hear([piece(5, 'D ', 'c'), piece(6, 'Rea', 'e')]); hear([piece(7, 'ding', 'e')]); hear([piece(8, ' on.', 'e')]); },
+        held: ['A B ', 'C ', 'Reading on.'], free: ['A B ', 'C D ', 'Reading on.'] },
+    'words said since stay when a lost frame comes back before them': {
+        then({ hear }) { hear([piece(6, 'E ', 'c')]); hear([piece(5, 'D ', 'c')]); },
+        held: ['A B ', 'C ', 'E '], free: ['A B ', 'C D E '] },
+    'words said since stay when another reader projects the frame that takes them before the paint': {
+        then({ hear, together, project }) { hear([piece(6, 'E ', 'c')]); together(() => { hear([piece(5, 'D ', 'c')]); project(); }); },
+        held: ['A B ', 'C ', 'E '], free: ['A B ', 'C D E '] },
+    'a draft said since settles to its whole text at once, and waits with one that corrects it': {
+        then({ hear }) {
+            for (const [seq, draft, whole] of [[5, 'D ', 'D'], [7, 'E ', 'F']]) {
+                hear([piece(seq, draft, draft)]);
+                hear([[seq + 1, whole, { key: draft, op: 'complete' }]]);
+            }
+        },
+        held: ['A B ', 'C ', 'D', 'E '], free: ['A B ', 'C ', 'D', 'F'] },
+    'a count said since stays when the held row before it gives its words away': {
+        first({ hear }) { hear([piece(5, 'D ', 'd')], 1); },
+        then({ hear }) { hear([], 1, 7); hear([joins(8, 'C D ', 'c', 'd')]); },
+        held: ['A B ', 'C ', 'D ×1', 'Count'], free: ['A B ', 'C D ', 'Count'] },
+    'a cut preview said since stays whole when an older read of its beginning waits': {
+        then({ hear, page }) {
+            hear([piece(5, 'D E F…', 'd', { last_seq: 7, cuts: [[6, 2], [7, 4]], truncated: true })]);
+            page(2, [piece(5, 'D E ', 'd', { last_seq: 6, cuts: [[6, 2]] })]);
+        },
+        held: ['A B ', 'C ', 'D E F…'], free: ['A B ', 'D E ', 'C ', 'F…'] },
+    // The space read alone beside D shows nothing yet: what it begins later takes neither D's place in the row nor the count's.
+    'words said since stay when a text joins them to held ones and a space beside them begins another': {
+        then({ hear }) {
+            hear([piece(5, 'D ', 'd'), piece(6, ' ', 'f', codex)]);
+            hear([joins(7, 'C D ', 'c', 'd'), piece(8, 'FF', 'f', codex)]);
+        },
+        held: ['A B ', 'C ', 'D '], free: ['A B ', 'C D ', ' FF'] },
+    'words said since stay when a lost frame comes back with the text a space beside them begins': {
+        then({ hear, together }) {
+            hear([piece(6, 'D ', 'c'), piece(7, ' ', 'f')]);
+            together(() => { hear([piece(5, 'X ', 'c')]); hear([piece(8, 'F ', 'f')]); });
+        },
+        held: ['A B ', 'C ', 'D '], free: ['A B ', 'C X D ', ' F '] },
+    'a count said since stays when a page that says it first comes with the text a space beside it begins': {
+        then({ hear, page, together }) {
+            hear([piece(5, 'D ', 'd'), piece(6, ' ', 'f')], 1);
+            together(() => { page(4, [], 1, 7); hear([piece(8, 'F ', 'f')]); });
+        },
+        held: ['A B ', 'C ', 'D ×1'], free: ['A B ', 'C ', 'Count', 'D  F '] },
+    'an answer said since stays open when a page brings an earlier message of its author': {
+        then({ hear, page }) { hear([[6, 'Done.', undefined, { ...codex, final: true }]]); page(5, [[5, 'Note.', undefined, codex]]); },
+        held: ['A B ', 'C ', 'Done. (open)'], free: ['A B ', 'C ', 'Note.', 'Done.'] },
+})) {
+test(`beside a held row ${name}`, () => underHold((run) => {
+    run.hear([piece(2, 'B ', 'b')]);
+    run.hear([joins(3, 'A B ', 'a', 'b')]);
+    run.hear([piece(4, 'C ', 'c')]);
+    first(run);
+}, 0, (run) => { run.page(1, [piece(1, 'A ', 'a')]); then(run); }, held, free));
+}
+
+// A plain frame projects the rows before their paint. An earlier piece of a draft, lost live and back since, gives its words to
+// the new row: the held one may only grow, and what stood beside it is what the last paint drew, also when several frames come at once.
+const twoDrafts = ({ hear }) => { hear([piece(1, 'A ', 'a')]); hear([piece(4, 'D ', 'd')]); };
+test('a held row grows with its draft and keeps its words when an earlier piece comes back', () => {
+    underHold(twoDrafts, 1, ({ hear }) => hear([piece(5, 'E ', 'd')]), ['A ', 'D E '], ['A ', 'D E ']);
+    underHold(twoDrafts, 1, ({ hear }) => hear([piece(3, 'C ', 'd')]), ['A ', 'D '], ['A ', 'C D ']);
+});
+
+test('frames drawn together leave the rows beside a held one as they were drawn', () => underHold(twoDrafts, 0,
+    ({ hear, together }) => together(() => { hear([piece(3, 'C ', 'd')]); hear([joins(5, 'A C D ', 'a', 'd')]); }),
+    ['A ', 'D '], ['A C D ']));
+
+test('an older page whose text says the held words again waits, though the run said that text later', () => {
+    const f = rendererFixture({ buildTimelineItemHtml: delegatedRow }), { page, shown } = liveRun(f);
+    f.doc.getSelection = () => null;
+    page(9, [piece(1, 'A ', 'a')]);  // a frame lost live, delivered again at the run's end
+    f.record.timelineEl.firstElementChild.lastElementChild.focus();
+    page(2, [piece(2, 'B ', 'b'), joins(3, 'A B ', 'a', 'b')]);
+    assert.deepEqual(shown(), ['A ']);
+    f.doc.activeElement = null;
+    f.renderLiveCardTimeline(f.record);
+    assert.deepEqual(shown(), ['A B ']);
+});
+
+// Pages leave and come back beside a held row. What stands frozen still shows the words of a page that left.
+const twoTexts = ({ page }) => {
+    page(2, [piece(2, 'B ', 'b')]);
+    page(3, [joins(3, 'A B ', 'a', 'b')]);
+    page(5, [piece(5, 'C ', 'c')]);
+    page(6, [piece(6, 'D ', 'd')]);
+    page(7, [joins(7, 'C D ', 'c', 'd')]);
+};
+const older = ({ page }) => page(1, [piece(1, 'A ', 'a')]), back = ({ page }) => page(6, [piece(6, 'D ', 'd')]);
+test('a page back beside a held row waits while a row still shows its words, though the page that joined them is away', () =>
+    underHold(twoTexts, 0, (run) => { older(run); run.leave(7); run.leave(6); back(run); }, ['A B ', 'C D '], ['A B ', 'C ', 'D ']));
+
+// In a closed card a folded slot outlives its page, and the page back finds it under its own key, yet nothing has drawn that row.
+for (const [order, rows, arrive, held, free = held] of [
+    ['after an older page', [0], (run) => { older(run); run.closed(() => { run.leave(6); back(run); }); }, ['A B ', 'C D ']],
+    ['before an older page', [0], (run) => run.closed(() => { run.leave(6); back(run); older(run); }), ['A B ', 'C D ']],
+    ['without the page that joined it, before a live frame and an older page', [0], (run) => run.closed(() => {
+        run.leave(7); run.leave(6); back(run); run.hear([piece(8, 'E ', 'e')]); older(run);
+    }), ['A B ', 'C D ', 'E '], ['A B ', 'C ', 'D ', 'E ']],
+    ['under a selection across its slot', [2, 3, 4], (run) => run.closed(() => { run.leave(6); back(run); }), ['A B ', 'C D ']],
+    ['under a selection across its slot, before a live frame', [2, 3, 4], (run) => run.closed(() => {
+        run.leave(6); back(run); run.hear([piece(8, 'E ', 'e')]);
+    }), ['A B ', 'C D ', 'E ']],
+]) test(`a page back in a closed card ${order} says no words twice when the card opens`, () => underHold(twoTexts, rows, arrive, held, free));
 
 // The child's own answer takes the report off the host's line, and gives it back when it leaves with its page
 // (chat_history_replay.js shownLine). The card draws both together.

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { newestMessage } from '../modules/delegated_activity.js';
+import { appendDelegatedItem, newestMessage, reconcileDelegatedItems } from '../modules/delegated_activity.js';
 import { endWords, executorWords, hearHelper, memberWords, offerWords, settleWords } from '../modules/helper_words.js';
 import { adoptCardAttempt, selectCardAttempt } from '../modules/settled_card.js';
 import { applyPayload } from '../modules/i18n.js';
@@ -182,11 +182,17 @@ test('a closed card keeps the words that closed it; a wordless ending takes away
         await room.refresh();
         assert.deepEqual([room.chip('kid'), room.line('kid')], ['Done', 'The second try.'], when);
     }
-    // An ending that named no attempt gives its line up to the numbered one, which has nothing to say.
+    // An ending that named no attempt gives its line up to a later attempt's, which has nothing to say.
     room.chat({ ...refused, ...said('old', 'Subagent failed.', 6), task_attempt: undefined, role: 'system', narration: false, subagent_event: 'failed' });
     assert.deepEqual([room.chip('old'), room.line('old')], ['Stopped', 'No disk.']);
-    room.log({ type: 'task_done', task_id: 'old', status: 'completed', ts: at(12), task_attempt: 1, outcome_axes: { lifecycle: { status: 'completed' } } });
+    room.log({ type: 'task_done', task_id: 'old', status: 'completed', ts: at(12), task_attempt: 2, outcome_axes: { lifecycle: { status: 'completed' } } });
     assert.deepEqual([room.chip('old'), room.line('old')], ['Done', '']);
+    // A carrier has no time of its own, yet the later attempt it ends is no other telling of that one: both stay to read.
+    room.chat({ ...refused, ...said('held', 'Subagent failed.', 6), task_attempt: undefined, role: 'system', narration: false, subagent_event: 'failed' });
+    messages = [rootRow(), carrier('held', { task_attempt: 2, ...ended('completed', 'done') })];
+    await room.refresh();
+    room.open('held');
+    assert.deepEqual(room.card('held').querySelector('[data-live-timeline]').children.map((line) => line.className.split(' ')[1]), ['cancelled', 'done']);
 });
 
 test('an ending the host words itself says why on the helper\'s line, whichever way it comes', async (t) => {
@@ -293,6 +299,29 @@ test('an abandoned draft is no message, and the newest message names its own tim
     const record = helper({ items, executorSpoke: true });
     assert.equal(executorWords(record), true);
     assert.equal(executorWords(record), false, 'nothing was said since');
+});
+
+test('a text that joins the blocks of an answer is read for the line before its rows are drawn again, and moves none of them', () => {
+    const record = helper(), whole = 'Part one. Part two.';
+    const arrive = (activity, second) => appendDelegatedItem(record, { activity, attempt: 1 }, { rawTs: at(second), syntheticKey: `run-9:${second}` });
+    const views = () => record.items.map((item) => item.delegatedView);
+    arrive(seqs(0, 1, [piece('Part one.', 1)]), 1);
+    arrive(seqs(1, 2, [piece(' Part two.', 2, 'k2')]), 2);
+    reconcileDelegatedItems(record, null);  // drawn
+    let before = views();
+    arrive(seqs(2, 3, [words(whole, 3, { last_seq: 3, speech: { key: 'k1', op: 'complete', joined: ['k1', 'k2'] } })]), 3);
+    assert.deepEqual(newestMessage(record), { text: whole, at: at(2), attempt: 1 }, 'the last block brought its latest words');
+    assert.deepEqual(views(), [...before, undefined]);
+    // The reader holds the first row, so the paint leaves the run's rows as drawn: the line goes on without them.
+    reconcileDelegatedItems(record, { holds: (item) => item === record.items[0], defer() {} });
+    before = views();
+    arrive(seqs(3, 4, [words('Now the tests.', 4)]), 4);
+    assert.deepEqual(newestMessage(record), { text: 'Now the tests.', at: at(4), attempt: 1 });
+    assert.deepEqual(views(), [...before, undefined]);
+    // The joined text's own event, read again without the keys it joined.
+    const copy = [seqs(0, 1, [piece('Part one.', 1)]), seqs(1, 2, [piece(' Part two.', 2, 'k2')]), record.items[2].activity,
+        seqs(2, 3, [words(whole, 3, { last_seq: 3 })])].map((activity, i) => ({ activity, attempt: 1, sourceTs: at(i + 1) }));
+    assert.equal(newestMessage({ items: copy }).at, at(2));
 });
 
 /* --- why a helper stands --- */
@@ -417,6 +446,26 @@ test('opening a helper that a carrier ended reads its result: its report, or why
     await room.refresh();
     assert.deepEqual(shown(), whole, 'the same carriers again say less than the cards know');
     assert.deepEqual(ids.map((id) => room.reads.filter((url) => url === `/api/tasks/${id}`).length), [1, 1, 1], 'and ask for nothing');
+});
+
+test('a helper\'s end is one line of its card and keeps its report, whichever of its notice, a carrier and its result tells it first', async (t) => {
+    const facts = { status: 'completed', result: 'All three hold.', outcome_axes: { lifecycle: { status: 'completed' } } };
+    const quiet = [rootRow(), carrier('kid', { last_line: 'Reading.', last_line_at: at(5), ...ended('completed', 'done') })];
+    for (const attempt of [1, undefined]) for (const order of [['notice', 'page', 'quiet', 'open'], ['quiet', 'page', 'quiet', 'open'], ['quiet', 'open', 'page', 'quiet']]) {
+        await t.test(`${order} ${attempt}`, async (t) => {
+            const notice = said('kid', 'Subagent done.', 20, { role: 'system', narration: false, system_type: 'subagent_terminal_notice',
+                subagent_event: 'completed', ...facts, task_attempt: attempt });
+            let messages = [rootRow()];
+            const room = helperRoom(t, () => ({ messages }), { kid: { task_id: 'kid', task_attempt: 1, updated_at: at(20), ...facts } });
+            const read = (rows) => { messages = rows; return room.refresh(); };
+            const step = { notice: () => room.chat(notice), page: () => read([rootRow(), row(said('kid', 'Reading.', 5), 5), row(notice, 9)]), quiet: () => read(quiet),
+                open: async () => { room.open('kid'); for (let n = 0; n < 30; n += 1) await new Promise((resolve) => setTimeout(resolve, 0)); } };
+            await room.refresh();
+            for (const name of order) await step[name]();
+            const lines = room.card('kid').querySelector('[data-live-timeline]').children.filter((line) => line.classList.contains('done'));
+            assert.deepEqual([lines.length, room.chip('kid'), room.lead('kid'), room.line('kid')], [1, 'Done', 'Report to parent', 'All three hold.']);
+        });
+    }
 });
 
 test('an older server sends none of it: a helper says what this page heard, else its state', async (t) => {

@@ -1,4 +1,4 @@
-"""Relationship admission over the existing schedule/result/control owners.
+"""Decides by followup_relation whether a follow-up shares the limits of its source.
 
 Provenance is host-authored; relationship is an explicit model decision. A row
 written before relationships were recorded (no ``followup_relation`` at all)
