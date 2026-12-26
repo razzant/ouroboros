@@ -1356,7 +1356,9 @@ export function createClaudexorStatusStore({
             // read's failure to another read's subject is the misattribution
             // this whole derivation exists to prevent.
             // Deliberately NOT attached to `not_read`: the stopped-daemon line
-            // stays calm on purpose (a crashed daemon also lands in `stale`).
+            // stays calm on purpose (a crashed daemon also lands in `stale`). A
+            // `not_read` with an error of its own was no such calm: the engine ran
+            // and its handshake failed, so that read failed.
             //
             // `subject` widens the noun for a caller that speaks for SEVERAL
             // facets at once (the Agents tab's single banner). It rides through
@@ -1367,12 +1369,12 @@ export function createClaudexorStatusStore({
             // A failed facet's own typed error (`facets.<name>.error`) is the exact detail;
             // a backend without it leaves the daemon's last_error as before. The
             // retired account model is no read failure and says why in its own words.
-            const state = facet(name);
+            const own = String(inner.snapshot?.facets?.[name]?.error || '');
+            const state = facet(name) === READ_NOT_READ && own ? READ_FAILED : facet(name);
             if (name === FACET_ACCOUNTS && state === READ_FAILED && accountModelUnsupported(inner.snapshot)) {
                 return { tone: 'warn', text: accountModelUnsupportedText(inner.snapshot) };
             }
             const daemonError = String(inner.snapshot?.daemon?.last_error || '');
-            const own = String(inner.snapshot?.facets?.[name]?.error || '');
             const detail = (state === READ_TRANSPORT ? inner.error : '')
                 || (state === READ_FAILED ? own || daemonError : state === READ_INDETERMINATE ? daemonError : '');
             return statusUnavailableNote(state, { error: detail, facet: name, subject });

@@ -856,6 +856,11 @@ test('accounts that could not be read are said once, with Try again that reads t
     assert.match(note.textContent, /were not read for this view/);
     assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'a read the host discarded for a sign-in made meanwhile did not fail either');
 
+    // Our own engine runs, and its handshake for this read got no answer: that read did fail.
+    await read(200, unread({ state: 'unreachable', self_started: true }, 'not_read', 'daemon_timeout'));
+    assert.match(note.textContent, /could not be read \(daemon_timeout\)/);
+    assert.equal(retry.hidden, false);
+
     await read(200, unread({ state: 'running' }, 'failed', 'daemon_unreachable'));
     assert.match(note.textContent, /could not be read \(daemon_unreachable\)/);
     assert.deepEqual([row.hidden, retry.hidden, outcome.textContent], [false, false, ''], 'one sentence, with its way on');

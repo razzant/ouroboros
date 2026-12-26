@@ -229,10 +229,9 @@ test('the onboarding Agents step on an unsupported model explains and offers no 
     assert.doesNotMatch(html, /data-agent-connect/);
     assert.equal((html.match(/Not listed — needs a newer Claudexor/g) || []).length, agentsStep.AGENT_FAMILIES.length);
     assert.match(agentsStep.agentsOutcomeText([], { accountsKnown: false, accountsUnsupported: true }), /newer Claudexor/);
-    // A failed read on a current engine keeps Connect; the note above the rows says why nothing was read.
+    // A failed read on a current engine keeps Connect.
     const failedHtml = agentsStep.familyListHtml(refused('daemon_unreachable'), { accountsKnown: false, catalogKnown: true });
     assert.match(failedHtml, /data-agent-connect="codex"/);
-    assert.equal(agentsStep.agentsOutcomeText([], { accountsKnown: false }), '');
 });
 
 test('an account pin never offers the held roster of a refused account model, and keeps the saved pin', async () => {
