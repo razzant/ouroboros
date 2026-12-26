@@ -836,6 +836,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/merge_receipts.py" = "D10"
 "ouroboros/memory_inventory.py" = "D15"  # open rows and the one folded rule of old memory, shared by the view and the writers
 "ouroboros/memory_members.py" = "D15"  # memory_read(members=true): what stands under a room or record, by recorded relation
+"ouroboros/memory_occasion.py" = "D15"  # when what is new to my memory opens a work of mine
 "ouroboros/memory_fallback.py" = "D15"  # signed acting drafts only with consciousness off
 "ouroboros/memory_sealing.py" = "D15"  # terminal links and the seals a conversation consumes
 "ouroboros/memory_nomination_receipts.py" = "D15"

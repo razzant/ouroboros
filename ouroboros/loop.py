@@ -1019,11 +1019,9 @@ def run_llm_loop(
     append_opening_reply(messages, ctx, _initialize_owner_directives(ctx, messages))  # beside the opening words
     (active_model, active_effort, active_use_local, _preferred_context_mode, active_context_mode,
      context_fit_plan) = _initial_round_route(ctx, llm, initial_effort)
-    llm_trace: Dict[str, Any] = {"reasoning_notes": [], "tool_calls": []}
-    if isinstance(getattr(ctx, "memory_view_facts", None), dict):  # this task's view fact (read back as a memory shortage)
-        from ouroboros.memory_inventory import VIEW_TRACE_KEY
+    from ouroboros.memory_occasion import start_trace
 
-        llm_trace[VIEW_TRACE_KEY] = dict(ctx.memory_view_facts)
+    llm_trace: Dict[str, Any] = {"reasoning_notes": [], "tool_calls": [], **start_trace(ctx)}
     accumulated_usage: Dict[str, Any] = {"_task_attempt": getattr(ctx, "task_attempt", None)}
     ctx._accumulated_usage = accumulated_usage
     ctx._reasoning_retirement_progress = emit_progress
