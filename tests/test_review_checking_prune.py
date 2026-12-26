@@ -1820,18 +1820,22 @@ def _broken_off(tmp_path, monkeypatch, kind):
 
 
 @pytest.mark.parametrize("live", [{TASK}, set()], ids=["live_task", "ended_task"])
-@pytest.mark.parametrize("kind", ["git_tree", "directory"])
-def test_a_copy_whose_making_broke_off_goes_at_once_and_can_be_made_again(tmp_path, monkeypatch, kind, live):
+@pytest.mark.parametrize("kind, ended_run", [("git_tree", False), ("git_tree", True), ("directory", False)])
+def test_a_copy_whose_making_broke_off_goes_at_once_and_can_be_made_again(tmp_path, monkeypatch, kind, ended_run, live):
     """Nobody was ever given the path of a copy still marked as being made, so nothing in it is a reviewer's: the first pass
-    that finds its lock free removes it, saves nothing and claims nothing, whatever its task does. Git forgets the copy
-    too, and the same operation can still be prepared, whole."""
+    that finds its lock free removes it, saves nothing and claims nothing, whatever its task does: a capture would take the
+    files that were never written for a reviewer's removals, even beside a run of an earlier copy of the operation. Git
+    forgets the copy too, and the same operation can still be prepared, whole."""
+    from ouroboros import task_source_store as tss
+
     root, source, area = _broken_off(tmp_path, monkeypatch, kind)
     if not live:
         seed_result(root, TASK, {"status": "completed"})
-    _custody(monkeypatch)
+    _custody(monkeypatch, settled=[area] if ended_run else [])
     report = rp.prune_review_checkouts(root, live)
     assert (report["released"], report["errors"], report["holds"]) == (1, [], []) and not area.exists()
     assert rc._receipt(root, TASK, "op-1") == {} and not list(area.parent.glob("evidence*"))
+    assert not tss.container_path_for_task(root, TASK).exists()
     if kind == "git_tree":
         assert _git(tmp_path / "author", "worktree", "list", "--porcelain").count("worktree ") == 1
     again = Path(rc.prepare_seat_area(root, TASK, "op-1", source))
@@ -1875,13 +1879,15 @@ AWKWARD = ((".gitattributes", b"*.cmd text eol=crlf\n"), ("run.cmd", b"@echo off
            ("\u0437\u0430\u043c\u0435\u0442\u043a\u0430.txt", b"note\n"))
 
 
-def _orphaned(tmp_path):
-    """``(root, copy)``: the author's project, and with it the repository the copy was cut from, was deleted meanwhile."""
+def _orphaned(tmp_path, first=lambda copy: None):
+    """``(root, copy)``: the author's project, and with it the repository the copy was cut from, was deleted meanwhile, after
+    what FIRST did in the copy."""
     from ouroboros.subagent_worktrees import _force_rmtree
 
     root, source = _candidate(tmp_path, AWKWARD)
     area = Path(rc.prepare_seat_area(root, TASK, "op-1", source))
     assert (area / "run.cmd").read_bytes() == b"@echo off\r\n"
+    first(area)
     _force_rmtree(tmp_path / "author")
     return root, area
 
@@ -1916,7 +1922,8 @@ def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved
                                   "refused_name", "unlistable"])
 def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path, monkeypatch, left):
     """What a reviewer left in such a copy cannot be told from the frozen files any more, so it stays with its typed reason,
-    whatever its age. Reading it whole again would give the same answer: a process does that once."""
+    whatever its age. Reading it whole again would give the same answer, so the process does that once, and not at all
+    while the task lives."""
     from ouroboros import subagent_worktrees as sw
 
     if left == "unlistable" and (os.name == "nt" or os.geteuid() == 0):
@@ -1953,6 +1960,16 @@ def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path
             (area / "closed").chmod(0o700)
 
 
+def test_a_copy_without_a_repository_goes_on_the_receipt_it_has_unread(tmp_path, monkeypatch):
+    """Its seat's own capture saved the work while the repository stood: nothing about the copy is left to prove."""
+    root, area = _orphaned(tmp_path, first=lambda copy: ((copy / "candidate.txt").write_bytes(b"edited\n"),
+                                                         rc._capture_locked(tmp_path / "data", TASK, "op-1", release=False)))
+    _custody(monkeypatch)
+    monkeypatch.setattr("ouroboros.workspace_residual._frozen_work", _boom)
+    assert rp.prune_review_checkouts(root, {TASK})["released"] == 1 and not area.exists()
+    assert "M\tcandidate.txt" in rc._receipt(root, TASK, "op-1")["changed"]
+
+
 def _folder_copy(tmp_path, layout):
     """``(root, copy, operation)`` of a seat that reviews no Git tree, a reviewer's work in it: a skill's folder, or a plan
     thread's own folder beside an ordinary one (``..._home_gone``: a cleanup removed the home of its operation)."""
@@ -1987,7 +2004,7 @@ def test_a_folders_copy_leaves_with_its_ended_task_on_its_own_capture(tmp_path, 
 
 @pytest.mark.parametrize("obstacle, reasons", [
     ("owner_live", ["capture_unproven"]), ("pseudo_owner", ["capture_unproven"]), ("remote_seat", ["capture_unproven"]),
-    ("unknown_kind", ["capture_unproven"]), ("run_open_elsewhere", ["run_open"]),
+    ("unknown_kind", ["capture_unproven"] * 2), ("run_open_elsewhere", ["run_open"]),
     ("nothing_to_compare_with", ["capture_unproven", "capture_failed"])])
 def test_a_folders_copy_stays_while_it_can_be_used_or_its_capture_fails(tmp_path, monkeypatch, obstacle, reasons):
     """The same conditions hold a folder's copy as a Git tree's, and a capture that fails keeps it, pass after pass."""

@@ -909,7 +909,7 @@ def _seat_commit_base(
     return "__root__" if source.get("kind") == "git_tree" else None
 
 
-_READ_WHOLE: set = set()  # the copies without a repository that this process has read (``_frozen_work``)
+_NOT_FROZEN: set = set()  # copies this process could not prove unchanged (``_frozen_work``)
 
 
 def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any]:
@@ -918,23 +918,24 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
     Git names a tree by its content, so the copy's own files, read as Git reads them (by the tree's own attributes),
     answer without one object of that repository. Git only warns about what it leaves out (a folder it cannot open, a
     repository inside, a name it refuses), so any word of it leaves the copy unproven. That reads the whole copy, so a
-    process asks it once: neither the copy nor the tree moves any more."""
+    process that could not prove it does not ask again: neither the copy nor the tree moves any more."""
     from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME
     from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS
     from ouroboros.subagent_worktrees import payload_capture_git_env
 
-    if str(area) in _READ_WHOLE:
+    if str(area) in _NOT_FROZEN:
         return {}
-    _READ_WHOLE.add(str(area))
+    _NOT_FROZEN.add(str(area))  # until proven below: a read that fails or runs out of time is not repeated every pass either
     apart = [f"--exclude=/{name}/" for name in (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)]
     with payload_capture_git_env(area) as env:
         _git(area, "read-tree", "--empty", env=env)
         listed = _git(area, "ls-files", "--others", "-z", *apart, env=env)
-        read = _git(area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, check=False, input_bytes=listed.stdout)
+        read = _git(area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, input_bytes=listed.stdout)
         tree = _git(area, "write-tree", "--missing-ok", env=env).stdout.decode("ascii", "replace").strip()
-    whole = ((area / ".git").is_file() and not (listed.stderr or read.stderr or read.returncode)  # not a repository of its own
-             and tree == (marker.get("source") or {}).get("tree"))
-    return {"tracked": [], "untracked": [], "ignored": [], "tip": tree} if whole else {}
+    if listed.stderr or read.stderr or tree != (marker.get("source") or {}).get("tree") or not (area / ".git").is_file():
+        return {}  # the last: a reviewer made the copy a repository of its own
+    _NOT_FROZEN.discard(str(area))
+    return {"tracked": [], "untracked": [], "ignored": [], "tip": tree}
 
 
 def prepare_review_seat_release(
