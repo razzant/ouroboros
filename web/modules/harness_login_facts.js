@@ -149,15 +149,19 @@ export function failureText(reason) {
 }
 
 // ChatGPT refuses on its own page and the engine never hears why: a sign-in whose link or code the person had only fails or
-// runs out of time, and what the engine then says is a guess for Details. Ended before either came, its sentence is the reason.
+// runs out of time, refused or simply left, and what the engine then says is a guess for Details. Ended before either came, its
+// sentence is the reason.
 const UNEXPLAINED_ENDS = ['command_failed', 'timed_out'];
 export const loginEndUnexplained = (active) => active.verdict?.kind === 'failure' && Boolean(active.linkShown && loginWay(active))
     && UNEXPLAINED_ENDS.includes(active.verdict.reason);
 
-/** What a failed sign-in says: for a code that signed nobody in the likeliest cause, else the engine's typed reason. */
-export const loginFailureText = (active) => (loginEndUnexplained(active) && loginByCode(active)
-    ? fmt('The code did not work; some ChatGPT accounts do not allow codes until they are turned on in ChatGPT’s settings.')
-    : failureText(active.verdict.reason));
+/** What a failed sign-in says: the engine's typed reason; where that explains nothing, only what holds for a refused and an unused one. */
+export function loginFailureText(active) {
+    if (!loginEndUnexplained(active)) return failureText(active.verdict.reason);
+    return loginByCode(active)
+        ? fmt('Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on in ChatGPT → Settings → Security.')
+        : fmt('The sign-in through ChatGPT’s page was not finished.');
+}
 
 // A bounded re-check that RAN OUT is not a failure. The verdict it re-checks
 // was already judged unproven (a verification race), and the account row it

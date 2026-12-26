@@ -406,7 +406,7 @@ def test_a_browser_starts_with_the_code_and_a_refused_one_says_why_with_both_way
     card = page.locator(f"{LOGIN_HOST} [data-login-card]")
     expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"])
     expect(card.locator("[data-login-verdict]")).to_have_text(
-        "The code did not work; some ChatGPT accounts do not allow codes until they are turned on in ChatGPT’s settings.",
+        "Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on in ChatGPT → Settings → Security.",
         timeout=20_000)
     expect(card.get_by_text(REFUSED)).to_be_hidden()
     card.locator(OTHER_WAY).scroll_into_view_if_needed()

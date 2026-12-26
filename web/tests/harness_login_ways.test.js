@@ -1,5 +1,5 @@
 // ChatGPT's two ways to sign in: its ordinary page, which comes back to the computer where Ouroboros runs, and a one-time
-// code. Which one a sign-in starts by, the press to the other, and what a code that did not work says. The engine is
+// code. Which one a sign-in starts by, the press to the other, and what one that signed nobody in says. The engine is
 // invented and follows the pinned engine's wire: `loginFlow` device_auth | browser_callback in the create, the disclosed
 // flow chatgptDeviceCode | chatgpt in the snapshot, no disclosure once the job has ended. Local fakes, as each login
 // suite keeps its own.
@@ -19,6 +19,15 @@ const WAITS = { state: 'waiting_for_input', phase: 'awaiting_user' };
 const ended = (state, reason, message = '') => ({ job: { state, phase: 'completed', outcome: { reason }, message } });
 /** Each job's first poll shows its link or code, the next one says how it ended. */
 const shownThen = (end) => { const seen = new Set(); return (job) => (seen.has(job.id) ? end : void seen.add(job.id)); };
+/** The two ends of a sign-in nobody finished, each in the pinned engine's own words: its advice about codes comes with every failed
+ *  command, the ordinary page's too, and never with a time-out. */
+const UNFINISHED = [
+    ['failed', 'command_failed', 'codex login command failed. Last output: codex reported the device-code login did not succeed If the sign-in page'
+        + ' rejected your one-time code, enable ChatGPT → Settings → Security → "Allow device code login" and retry.'],
+    ['timed_out', 'timed_out', 'codex login timed_out.'],
+];
+const behindDetails = (host) => (host.innerHTML.match(/<details[^>]*data-login-engine-said>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p><\/details>/)?.[1] || '')
+    .replaceAll('&quot;', '"');
 
 const OTHER = '[data-login-other-way]';
 const RETRY = '[data-login-retry]';
@@ -197,18 +206,17 @@ test('a cancel that proves nothing leaves the sign-in standing, and its other wa
     assert.match(host.innerHTML, /data-open-signin[\s\S]*data-login-other-way>Sign in with a code</);
 });
 
-test('a code that did not work says so in one sentence, with Try again, the other way and the engine\'s words behind Details', async (t) => {
-    const said = 'codex login command failed. If the sign-in page rejected your one-time code, enable "Allow device code login".';
-    for (const [state, reason] of [['failed', 'command_failed'], ['timed_out', 'timed_out']]) {
+test('a code nobody signed in with says so, true of a refused one and of one left unused alike, with Try again, the other way and the engine\'s words behind Details', async (t) => {
+    for (const [state, reason, said] of UNFINISHED) {
         await t.test(reason, async (st) => {
             const { ctl, host, calls, poll } = signIn(st, { snapshot: shownThen(ended(state, reason, said)) });
             await ctl.start('codex', 'work');
             await poll();
             assert.match(host.innerHTML, /WDJB-MJHT/);
             await poll();
-            assert.match(host.innerHTML, /data-login-verdict data-i18n-fmt>The code did not work; some ChatGPT accounts do not allow codes until they are turned on in ChatGPT’s settings\.</);
+            assert.match(host.innerHTML, /data-login-verdict data-i18n-fmt>Nobody signed in with this code\. Some ChatGPT accounts do not allow codes until they are turned on in ChatGPT → Settings → Security\.</);
             assert.match(host.innerHTML, /data-login-retry>Try again<[\s\S]*data-login-other-way>Sign in without a code</);
-            assert.match(host.innerHTML, /<details[^>]*data-login-engine-said>[\s\S]*Allow device code login[\s\S]*<\/details>/);
+            assert.equal(behindDetails(host), said);
             assert.doesNotMatch(host.innerHTML, /data-login-detail|Sign-in failed/);
             await host.press(RETRY);
             assert.deepEqual(calls.at(-1), { harness: 'codex', login_flow: 'device_auth', profile_id: 'work' }, 'the same way again');
@@ -219,18 +227,28 @@ test('a code that did not work says so in one sentence, with Try again, the othe
             assert.ok(!calls.some((call) => typeof call === 'string'), 'an ended job is not cancelled');
         });
     }
-    await t.test('the page\'s failure and any other reason keep the typed reason, both ways beside it', async (st) => {
-        for (const [app, reason, detail] of [[true, 'timed_out', /data-login-engine-said/], [false, 'launch_failed', /data-login-detail/]]) {
-            const { ctl, host, poll } = signIn(st, { app, snapshot: shownThen(ended('failed', reason, said)) });
+    await t.test('ChatGPT\'s page, cancelled there or left open, speaks of the page and not of a code', async (st) => {
+        for (const [state, reason, said] of UNFINISHED) {
+            const { ctl, host, poll } = signIn(st, { app: true, snapshot: shownThen(ended(state, reason, said)) });
             await ctl.start('codex', '');
             await poll();
             await poll();
-            assert.match(host.innerHTML, new RegExp(`Sign-in failed — ${reason.replace('_', ' ')}\\.`));
-            assert.doesNotMatch(host.innerHTML, /The code did not work/);
-            assert.match(host.innerHTML, detail);
-            assert.match(host.innerHTML, app ? /data-login-retry[\s\S]*Sign in with a code</ : /data-login-retry[\s\S]*Sign in without a code</);
+            assert.match(host.innerHTML, /data-login-verdict data-i18n-fmt>The sign-in through ChatGPT’s page was not finished\.</);
+            assert.match(host.innerHTML, /data-login-retry>Try again<[\s\S]*data-login-other-way>Sign in with a code</);
+            assert.equal(behindDetails(host), said);
+            assert.doesNotMatch(host.innerHTML, /data-login-detail|Sign-in failed/);
             st.mock.timers.reset();
         }
+    });
+    await t.test('any other reason keeps its typed words and the engine\'s sentence in view, both ways beside it', async (st) => {
+        const why = 'codex login could not start its helper.';
+        const { ctl, host, poll } = signIn(st, { snapshot: shownThen(ended('failed', 'launch_failed', why)) });
+        await ctl.start('codex', '');
+        await poll();
+        await poll();
+        assert.match(host.innerHTML, /Sign-in failed — launch failed\.[\s\S]*data-login-retry[\s\S]*Sign in without a code</);
+        assert.ok(host.innerHTML.includes(`data-login-detail data-i18n-skip>${why}<`), host.innerHTML);
+        assert.doesNotMatch(host.innerHTML, /Nobody signed in|data-login-engine-said/);
     });
     await t.test('one that ended before its link or code came keeps the engine\'s own reason in view', async (st) => {
         const why = 'codex login command failed. Last output: codex app-server refused account/login/start: no route to host';
@@ -240,7 +258,7 @@ test('a code that did not work says so in one sentence, with Try again, the othe
             await poll();
             assert.match(host.innerHTML, /Sign-in failed — command failed\.[\s\S]*data-login-retry[\s\S]*data-login-other-way/);
             assert.ok(host.innerHTML.includes(`data-login-detail data-i18n-skip>${why}<`), host.innerHTML);
-            assert.doesNotMatch(host.innerHTML, /The code did not work|data-login-engine-said/);
+            assert.doesNotMatch(host.innerHTML, /Nobody signed in|was not finished|data-login-engine-said/);
             st.mock.timers.reset();
         }
     });
@@ -264,7 +282,7 @@ test('the way the engine disclosed wins over the one asked for, and outlives the
     assert.match(host.innerHTML, /WDJB-MJHT[\s\S]*data-login-other-way>Sign in without a code</);
     over = true;
     await poll();
-    assert.match(host.innerHTML, /The code did not work/);
+    assert.match(host.innerHTML, /Nobody signed in with this code/);
     await host.press(RETRY);
     assert.equal(calls.at(-1).login_flow, 'device_auth');
 });
@@ -302,7 +320,7 @@ test('no other way beside a sign-in the engine is checking, one only followed, o
         await ctl.start('codex', '', 'client_pty');
         await poll();
         assert.match(host.innerHTML, /Sign-in failed — command failed\./);
-        assert.doesNotMatch(host.innerHTML, /data-login-other-way|The code did not work/);
+        assert.doesNotMatch(host.innerHTML, /data-login-other-way|Nobody signed in/);
     });
 });
 
