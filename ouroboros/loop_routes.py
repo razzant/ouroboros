@@ -902,7 +902,7 @@ def refit_unsent_api(ctx: Any, disposition: Any) -> Any:
 # (``take_max``; the round limit's last one too, ``final_send``), each attempt carrying it is checked (``max_unfit``),
 # and at the call's end a send no release disproves keeps it (``max_heard``, ``_keep_max``).
 _TOLD = "[Context mode] My human's Max, which I asked back with compact_context mode:max,"
-_STAYS = "It stays Low, temporarily, for the window."
+_STAYS = "It stays Low for this window."
 # The forced rail's request in flight and its reason (``final_request``): only the round limit's decides my ask.
 _FINAL_REASON: contextvars.ContextVar[str] = contextvars.ContextVar("ouroboros_final_request", default="")
 

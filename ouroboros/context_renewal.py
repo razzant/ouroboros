@@ -249,8 +249,15 @@ def notes_as_input(ctx: Any) -> int:
     final's, which a resumed work may send first) before it is fitted, sealed and observed: only the working copy's
     role changes (text, metadata, ``view:`` id and visible hash stay; the positional ``unit:`` id moves as it must),
     published as any rewrite is, so the next send's prefix record names it; no stored checkpoint, artifact or chat row
-    is rewritten."""
+    is rewritten.
+
+    A batch saved with its picture between the call and the answers takes the order every send gives it anyway, so a
+    provider sees the same words. Left so, the picture would fold alone, and the note in its place would keep the call
+    and its answers apart for the rest of the work."""
+    from ouroboros.llm_messages import _MessageShapingMixin
+
     rows = [{**row, "role": "user"} if row.get("role") == "assistant" and _is_note(row) else row for row in ctx.messages]
+    rows = _MessageShapingMixin._order_complete_tool_episodes(rows)
     if moved := sum(new is not old for new, old in zip(rows, ctx.messages)):
         publish_reclaimed_transcript(ctx, rows, by="notes_as_input")
     return moved

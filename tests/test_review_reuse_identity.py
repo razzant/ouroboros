@@ -729,8 +729,8 @@ def test_the_commit_gate_and_a_change_review_of_the_body_see_one_contract(staged
 
 @pytest.mark.parametrize("module, owner, rendered", [
     ("skill", "_PREAMBLE", True), ("skill_packs", "_INSTALL_ORIGIN_RULE", False),
-    ("skill", "_AUTHOR_WORDS", False), ("skill", "_PACKET_NOT_DELIVERED", False),
-    ("skill_packs", "install_origin_text", False), ("skill", "_REREVIEW_RULES[diff_cut]", False),
+    ("skill", "_AUTHOR_WORDS", False), ("skill_packs", "install_origin_text", False),
+    ("skill", "_REREVIEW_RULES[diff_cut]", False),
 ])
 def test_a_changed_skill_instruction_buys_one_new_wave_and_the_new_contract_then_replays_free(harness, module, owner,
                                                                                              rendered):
@@ -775,7 +775,7 @@ def _final_seam(h, requests: dict, *, sends: bool = False):
 
 
 @pytest.mark.parametrize("retrieving_module, retrieving_owner, packet_module, packet_owner", [
-    ("skill", "_PAYLOAD_SOURCES", "skill", "_PACKET_NOT_DELIVERED"), ("nav", "skill.retrieving", "nav", "skill.packet"),
+    ("skill", "_PAYLOAD_SOURCES", "skill", "SKILL_USER_TURN"), ("nav", "skill.retrieving", "nav", "skill.packet"),
     ("skill", "_retrieving_task", "skill", "_packet_prompt"),
 ])
 def test_each_delivery_serialization_joins_the_skill_contract_only_while_such_a_seat_sits(
