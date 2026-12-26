@@ -675,16 +675,10 @@ def list_elements(snapshot):
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
 
 
-def beside(snapshot):
-    """What may stand whole beside the talk while my story holds it shorter, the longest untouched first."""
-    return [(BESIDE, r["id"]) for r in sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", ())))
-            if r.get("kind") in ("page", "part", "telling", "account") and not r.get("told_by") and r.get("text", "").strip()
-            ] if snapshot.holds("story") and snapshot.holds("marks") else []  # ``_room_parts`` draws nothing without the marks
-
-
 def beside_held(table, old, floor):
-    """What a view held whole beside the talk (``old``) and a walk may take from there: all of it, or, where the walk stops at my
-    tellings (``floor``), what my story also holds by one: of any other record that whole text is the only one in view."""
+    """What a view held whole beside the talk (``old``) and a walk takes from there before all else, to give back by turns what
+    still fits: all of it, or, where the walk stops at my tellings (``floor``), what my story also holds by one: of any other
+    record that whole text is the only one in view."""
     return [(step, i) for step, i in old if step == BESIDE and (
         floor is None or ("F5", i) not in old and table.stages["F5l", i] in floor)]
 

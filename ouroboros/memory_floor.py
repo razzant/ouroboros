@@ -25,7 +25,7 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
-                                    take_last_forms, work_room_replies, by_turns, BESIDE, beside, beside_held)
+                                    take_last_forms, work_room_replies, by_turns, BESIDE, beside_held)
 from ouroboros.memory_form_facts import addressed_text, forms_text
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
@@ -140,7 +140,7 @@ class _Elements:
     addresses and every element's token prices, so a level is one pass over its own steps. The texts priced here are
     not kept (the snapshot holds what they are drawn from): ``floor_elements`` draws them again."""
 
-    def __init__(self, listed: List[Tuple[str, str, str, str]], stages, last=(), laid=()):
+    def __init__(self, listed: List[Tuple[str, str, str, str]], stages, last=(), beside=False):
         priced, whole_prices = [], {}
         for step, ident, whole, short in listed:
             if step in ("F5l", "F5", "F6g", "F6a"):
@@ -154,7 +154,8 @@ class _Elements:
             priced.append((step, ident, whole_price, view_tokens(short)))
         self.priced = tuple(priced)
         self.listed, self.ids, self.last = tuple((step, ident) for step, ident, *_ in listed), {}, last
-        self.stages = {**{pair: "window_count" for group in last for pair in group}, **{pair: "story_ordinary" for pair in laid}, **stages}
+        laid = {(BESIDE, ident): "story_ordinary" for step, ident in self.listed if beside and step == "F5l"}  # whole beside the talk
+        self.stages = {**{pair: "window_count" for group in last for pair in group}, **laid, **stages}
         for step, ident in dict.fromkeys((*self.listed, *(pair for group in last for pair in group), *laid)):
             self.ids.setdefault(step, []).append(ident)
         self.ids = {s: tuple(ids) for s, ids in self.ids.items()}
@@ -207,7 +208,7 @@ def _elements(snapshot: mv.MemoryViewSnapshot) -> _Elements:
     ladder, table = snapshot.__dict__.get("_floor_elements") or ((), None)
     if ladder != LADDER:
         listed = [element for element in _list_elements(snapshot) if element[0] in LADDER]
-        table = _Elements(listed, snapshot.__dict__.get("_form_stages", {}), last_forms(snapshot), beside(snapshot))
+        table = _Elements(listed, snapshot.__dict__.get("_form_stages", {}), last_forms(snapshot), snapshot.holds("marks"))  # ``_room_parts`` draws that only then
         object.__setattr__(snapshot, "_floor_elements", (LADDER, table))
     return table
 
@@ -577,7 +578,6 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     bound = min((b for b in (allowances.get(name) for name in ("margin", "budget", "physical")) if b is not None), default=None)
     target = min(bound if bound is not None else current, current - saving) if saving else bound
     budget = allowances.get("budget") is not None and allowances.get("budget") == bound
-    # What a view held whole beside the talk (``BESIDE``) goes first, and comes back by turns as far as it fits.
     laid = beside_held(table, old, floor if floor_bound is None or current <= floor_bound else None) if target is not None and current > target else []
     taken = Selection(table, old.difference(laid), old=old, aggregates=_LIST_FORMS)
 

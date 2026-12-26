@@ -241,6 +241,10 @@ def test_a_message_no_longer_than_its_address_never_stands_as_one():
             word["line"] = f"{word['head']} [Reply to a long message of mine: «{'m' * 90}»] {said}"
         assert [ident for ident, _whole, _short in forms.floor_steps([group])["F7"]] == ["bare:" + ident for ident in (*yields, long["id"])]
     assert forms.owner_pointer(short) == pointer
+    # An answer on a card has no first words of theirs: its text begins with the host's frame.
+    long.update(text="[Owner quiz answer] Question was: " + "which way? " * 60, chars=700, act=True)
+    assert forms.owner_opening(long) == "" and [ident for ident, *_ in forms.floor_steps([group])["F7"]][-1] == "bare:" + long["id"]
+    assert forms.owner_opening({**{key: value for key, value in long.items() if key != "act"}}).endswith("…")
 
 
 def test_a_shorter_form_says_the_route_a_rooms_messages_came_by():
