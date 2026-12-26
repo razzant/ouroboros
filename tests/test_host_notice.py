@@ -498,9 +498,7 @@ def test_the_same_dictionary_localizes_live_and_active_skill_progress(
 
 def test_a_refused_turn_keeps_its_step_in_the_result_and_the_key_in_details():
     """RV4 4: the result is the canonical record (phrase and step); the setting's key is the notice's detail."""
-    from supervisor.worker_chat_lane import _budget_spent_notice
-
-    said = _budget_spent_notice()
+    said = host_notice.budget_spent()
     assert said["record"] == f"{said['text']} {host_notice.STEPS['raise_total_budget']}"
     assert said["notice"] == {"code": "budget_exhausted", "step": "raise_total_budget", "details": "setting: TOTAL_BUDGET"}
 

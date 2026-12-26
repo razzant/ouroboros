@@ -488,6 +488,15 @@ def test_paid_router_at_reached_limit_keeps_the_ordinary_unpaid(world):
     assert world.calls == [] and ctx.model_routing_result["reason"] == route_rules._WORDS["limit"]
 
 
+def test_the_routers_refusal_names_the_monthly_limit_while_one_rules(world, monkeypatch, tmp_path):
+    (tmp_path / "month.json").write_text('{"OUROBOROS_MONTHLY_BUDGET_USD": 20}', encoding="utf-8")
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", tmp_path / "month.json")
+    world.pays = True
+    ctx, task, metadata = _work()
+    route_rules.decide(ctx, task, metadata)
+    assert ctx.model_routing_result["reason"] == "The monthly limit is reached, and the router's model would be paid."
+
+
 @pytest.mark.parametrize("has_grant", [False, True])
 def test_router_source_acquisition_uses_its_publication_permissions(world, has_grant):
     world.publication = {"permissions": frozenset({"read_sources"} if has_grant else ())}

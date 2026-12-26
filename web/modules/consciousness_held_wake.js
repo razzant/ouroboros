@@ -14,7 +14,8 @@
  * is down, and every press re-checks those facts as they are then.
  */
 import { catalogChrome, catalogLabel, isEnglish, patchChromeText, tr, translateNow } from './i18n.js';
-import { allowanceHold, clockText, costsMove, heldWake, heldWakeState, mountedAdvice, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
+import { allowanceHold, clockText, costsMove, heldWake, heldWakeState, monthRules, mountedAdvice, totalBudgetNow,
+    wakeResumeRoomWords } from './consciousness_words.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { doorSignNode } from './page_icons.js';
 import { openTaskReference, sayTaskReferenceAgain, taskReferenceHtml } from './task_reference.js';
@@ -24,6 +25,7 @@ import { writeTextInPlace } from './selection_lifecycle.js';
 import { deadlineExpiredIn, workCloseOffer, workControls, workOfEpisode } from './work_status.js';
 
 // The Costs row each limit's door opens; the limit a wake started with is not one row, so its door opens the tab.
+const MONTH_ROW = 'OUROBOROS_MONTHLY_BUDGET_USD';  // the shared limit's own while a month rules
 const COSTS_ROWS = Object.freeze({ allowance: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD',
     allowance_and_cap: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD', total_budget: 'TOTAL_BUDGET' });
 const SEP = ' · ';
@@ -50,8 +52,9 @@ export function heldWakeView(snapshot, data = null) {
     const close = work ? workCloseOffer(work, taskId) : '';
     const expired = Boolean(close) || deadlineExpiredIn(data, taskId);
     const cause = snapshot.holdCause;
+    const month = monthRules(data?.accounting);
     const budget = !expired && cause === 'total_budget' ? totalBudgetNow(data?.accounting, mountedAdvice) : null;
-    const room = !expired && allowanceHold(snapshot) ? wakeResumeRoomWords(snapshot, { render: mountedAdvice }) : '';
+    const room = !expired && allowanceHold(snapshot) ? wakeResumeRoomWords(snapshot, { render: mountedAdvice, month }) : '';
     const costs = !expired && costsMove(snapshot);
     return {
         taskId, ...(expired ? { mark: { shape: work?.mark || 'pause', hue: 'ink' }, word: catalogChrome(deadlineExpiredWord) }
@@ -61,7 +64,8 @@ export function heldWakeView(snapshot, data = null) {
         text: !expired && snapshot.detail ? snapshot.detail : '',
         note: !expired && snapshot.detailNote ? snapshot.detailNote : '',
         sayAdvice: room || budget?.words || null,
-        costs, costsRow: COSTS_ROWS[cause] || '', costsLeads: costs && cause === 'total_budget' && budget?.room !== true,
+        costs, costsRow: (cause === 'total_budget' && month ? MONTH_ROW : COSTS_ROWS[cause]) || '',
+        costsLeads: costs && cause === 'total_budget' && budget?.room !== true,
         resume: controls?.resume || '', stop: controls?.stop || [], close, unboundStart: work?.unbound_start === true,
     };
 }

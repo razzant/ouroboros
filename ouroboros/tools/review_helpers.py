@@ -421,14 +421,17 @@ def review_wave_binding_fence(admission: dict) -> tuple[str, str]:
     """Name every binding global/root/group fence and its actual remedy."""
     if (authority := review_wave_authority_clause(admission)) is not None:
         return authority
+    from ouroboros.settings_setup_contract import limit_key
+
     usd = lambda key: "unknown" if admission.get(key) is None else f"${float(admission[key]):.6f}"  # noqa: E731
     axes = list(admission.get("binding_axes") or ([admission["binding_axis"]] if admission.get("binding_axis") else []))
     fences, remedies = [], []
     for axis in axes:
         if axis == "global":
-            fences.append(f"global budget TOTAL_BUDGET {usd('global_limit_usd')}, known spend {usd('global_known_usd')} "
+            limit = limit_key()
+            fences.append(f"global budget {limit} {usd('global_limit_usd')}, known spend {usd('global_known_usd')} "
                           "across every task")
-            remedies.append("raise TOTAL_BUDGET")
+            remedies.append(f"raise {limit}")
         elif axis in {"root", "group"}:
             fence, remedy = _review_wave_work_clause(admission, usd)
             fences.append(fence)

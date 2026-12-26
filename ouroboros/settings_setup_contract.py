@@ -193,6 +193,11 @@ def resolve_total_budget_usd() -> Optional[float]:
     return saved.monthly.limit_usd if saved.monthly else _total_budget(saved, answered)
 
 
+def limit_key() -> str:
+    """The setting that holds the limit in force, so nobody is sent to raise a number that no longer decides."""
+    return MONTHLY_BUDGET_KEY if budget_month() else "TOTAL_BUDGET"
+
+
 def limit_identity() -> Tuple[Optional[float], str]:
     """What an answer held about the limit has to match to be used again: the limit and the month it counts. The number
     alone does not tell December's $200 from January's."""
@@ -544,6 +549,14 @@ def model_defaults_for_profile(profile: str) -> dict:
     return dict(_MODEL_DEFAULTS.get(profile) or _MODEL_DEFAULTS["openrouter"])
 
 
+def _budget_note() -> str:
+    """How the limits in force count: the month's stands in the total's place while one rules."""
+    if not budget_month():
+        return _BUDGET_NOTE
+    return _BUDGET_NOTE.replace("The Total Budget covers all work: once known spend reaches it,",
+                                "The limit for each month covers all work: once the known spend of the month reaches it,")
+
+
 def build_setup_contract(host_mode: str = "desktop") -> dict:
     """The choices Settings and the wizard offer: under a deployment policy only the Access levels it allows,
     and a Supervisor slot its checker fixes is ``managed`` (shown, never edited or written)."""
@@ -566,7 +579,7 @@ def build_setup_contract(host_mode: str = "desktop") -> dict:
         "runtimeModes": [dict(item) for item in _RUNTIME_MODES
                          if not choice_refusal("OUROBOROS_RUNTIME_MODE", item["value"])],
         "localRoutingModes": [dict(item) for item in _LOCAL_ROUTING_MODES],
-        "budgetFields": [dict(item) for item in _BUDGET_FIELDS],
+        "budgetFields": [{**item, "note": _budget_note()} for item in _BUDGET_FIELDS],
         "subscriptionFields": [dict(item) for item in _SUBSCRIPTION_FIELDS],
     }
 

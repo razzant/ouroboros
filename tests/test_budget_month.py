@@ -316,6 +316,123 @@ def test_the_full_breakdown_keeps_all_time_beside_its_own_total(install):
     assert costs() == before
 
 
+# ---- the words ------------------------------------------------------------------------------------------------------
+
+def test_every_sentence_names_the_limit_that_can_be_raised(install):
+    """Without a monthly sum each is today's text to the letter; with one nobody is sent to the total."""
+    from ouroboros import budget_pause, consciousness_hold, host_notice, task_pacing, work_stop
+    from ouroboros.tools.review_helpers import review_wave_binding_fence
+
+    ceiling = task_pacing.CostCeiling(state=task_pacing.COST_CEILING_DISABLED)
+    wave = {"binding_axes": ["global"], "global_limit_usd": 20.0, "global_known_usd": 20.0}
+
+    def said():
+        return {
+            "turn": host_notice.budget_spent()["record"], "task": host_notice.budget_spent(1)["record"],
+            "wake": host_notice.budget_spent(2)["record"], "notice": host_notice.budget_spent()["notice"],
+            "resume": work_stop.resume_outcome({"ok": False, "error": "budget_still_exhausted"})["message"],
+            "tariff": work_stop.resume_outcome({"ok": False, "error": "tariff_reading"})["message"],
+            "held": consciousness_hold.held_sentence({"cause": "total_budget"}),
+            "wrapup": task_pacing.wrapup_last_fit_text(1.0, ceiling, 0.5),
+            "beside": task_pacing.wrapup_last_fit_text(1.0, task_pacing.CostCeiling(state="active", root_cap_usd=2.0), 9.0),
+            "review": review_wave_binding_fence(wave),
+            "resumed": budget_pause._ceiling_words({"additional_usd": 5.0, "available_now_usd": 1.0}),
+        }
+
+    assert said() == {
+        "turn": "The total budget is spent, so this turn did not start. Raise Total budget in Dashboard → Costs.",
+        "task": "The total budget is spent, so this task stopped before its next paid call. Raise Total budget in Dashboard → Costs.",
+        "wake": "Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for "
+                "the next wake. Raise Total budget in Dashboard → Costs.",
+        "notice": {"code": "budget_exhausted", "step": "raise_total_budget", "details": "setting: TOTAL_BUDGET"},
+        "resume": "Resume refused: the total budget has nothing left; raise it, then press Resume.",
+        "tariff": "Resume refused: the total budget has nothing left and the price of its next call is being read; press "
+                  "Resume again in a moment.",
+        "held": ("Its own wake-up stopped when the total budget was spent.",
+                 "Raising Total budget alone resumes nothing. Stop now ends it and frees the clock for its next check."),
+        "wrapup": "The shared Total budget is nearly used up: $0.50 left across all tasks. This task's tree spent $1.00. One "
+                  "wrap-up call still fits and another work call of this size would not, so the task is finishing now with its "
+                  "best current answer. Raise Total budget in Dashboard → Costs.",
+        "beside": "This task's tree spent $1.00 of its own $2.00 cap; the shared Total budget still has $9.00. One wrap-up "
+                  "call still fits and another work call of this size would not, so the task is finishing now with its best "
+                  "current answer.",
+        "review": ("global budget TOTAL_BUDGET $20.000000, known spend $20.000000 across every task", "raise TOTAL_BUDGET"),
+        "resumed": "; the owner granted $5.00 of additional known room for this wake (the total budget leaves $1.00 of it now)",
+    }
+    save_limits(install, month=20)
+    month = said()
+    assert month["turn"] == "The monthly limit is reached, so this turn did not start. Raise the limit for each month in Dashboard → Costs."
+    assert month["notice"] == {"code": "budget_exhausted", "step": "raise_monthly_limit",
+                               "details": "setting: OUROBOROS_MONTHLY_BUDGET_USD"}
+    assert month["resume"] == "Resume refused: the monthly limit is reached; raise it, then press Resume."
+    # The total may have stopped it before the month was set, so the past stop names neither.
+    assert month["held"] == ("Its own wake-up stopped when the spending limit was reached.", "Raising the monthly limit alone "
+                             "resumes nothing. Stop now ends it and frees the clock for its next check.")
+    assert month["review"] == ("global budget OUROBOROS_MONTHLY_BUDGET_USD $20.000000, known spend $20.000000 across every task",
+                               "raise OUROBOROS_MONTHLY_BUDGET_USD")
+    assert "total budget" not in json.dumps(month).lower() and "TOTAL_BUDGET" not in json.dumps(month)
+    assert month["wrapup"].startswith("The shared monthly limit is nearly used up") and "the shared monthly limit still has $9.00" in month["beside"]
+
+
+def test_the_commit_gate_names_the_setting_that_can_be_raised(install, monkeypatch):
+    from ouroboros.tools import review_admission, review_helpers
+
+    monkeypatch.setattr(review_helpers, "review_wave_budget_gate", lambda *_a, **_k: {
+        "binding_axes": ["global"], "global_limit_usd": 20.0, "global_known_usd": 20.0, "remaining_usd": 0.0, "limit_usd": None})
+    seat = {"surface": "commit", "slot_id": "s1", "model": "m", "prompt_chars": 1, "max_completion_tokens": 1}
+    for month, key in ((None, "TOTAL_BUDGET"), (20, "OUROBOROS_MONTHLY_BUDGET_USD")):
+        save_limits(install, month=month)
+        refused = review_admission.admit_commit_gate_wave(SimpleNamespace(), [seat])
+        assert f"Known spend has reached the global budget {key} $20.000000" in refused and f"raise {key}, then" in refused
+
+
+def test_the_note_under_the_limits_explains_the_one_in_force(install):
+    def notes():
+        return {field["note"] for field in contract.build_setup_contract("web")["budgetFields"]}
+
+    assert notes() == {contract._BUDGET_NOTE}
+    save_limits(install, month=20)
+    (note,) = notes()
+    assert "The limit for each month covers all work: once the known spend of the month reaches it, new paid calls are" in note
+    assert "Total Budget" not in note and note.endswith(contract._BUDGET_NOTE[-300:])
+
+
+def test_new_sentences_are_known_words_and_the_old_ones_keep_their_place():
+    """A saved notice is recognised by its exact English, a writer picks a sentence by its place."""
+    from ouroboros import host_notice, pause_notices
+
+    known = host_notice.legacy_fixed_sources()
+    assert [host_notice.fixed_source("budget_exhausted", place)[:20] for place in (0, 1, 2)] == [
+        "The total budget is ", "The total budget is ", "Background conscious"]
+    assert {host_notice.fixed_source("budget_exhausted", place) for place in range(6)} <= known
+    assert {f"Resume refused: {text}" for text in pause_notices.MONTH_REFUSAL_WORDS.values()} <= known
+    assert "raise_monthly_limit" in host_notice.step_catalog()
+
+
+# ---- the mind's own facts -------------------------------------------------------------------------------------------
+
+def _budget_block(root):
+    from ouroboros.context_runtime_facts import _runtime_budget_info
+
+    return _runtime_budget_info(SimpleNamespace(drive_root=root), {"id": "t"}, SimpleNamespace(
+        task_metadata={}, task_contract=None, _cost_ceiling=None, budget_drive_root=str(root), task_id="t", root_task_id="t"))
+
+
+def test_the_mind_reads_whose_money_its_budget_is_and_when_it_starts_over_at_the_old_length(install):
+    old = _budget_block(install)
+    assert "month" not in old and old["spent_basis"] == "known_settled_incl_estimates"
+    assert "new paid calls at the shared Total budget" in old["in_task_cost_ceiling"]["rule"]
+    # The same amounts in both, so that only the words are measured: what a mind is sent first must not grow.
+    save_limits(install, month=100)
+    new = _budget_block(install)
+    amounts = ("total_usd", "spent_usd", "remaining_usd")
+    assert new["month"] == "2026-12 until 2027-01-01 +03:00" and "spent_basis" not in new
+    assert "new paid calls at the shared monthly limit" in new["in_task_cost_ceiling"]["rule"]
+    assert "known spend (confirmed and estimated" in new["in_task_cost_ceiling"]["rule"], "what the dropped basis said"
+    measured = {key: value for key, value in new.items() if key not in amounts} | {key: old[key] for key in amounts}
+    assert len(json.dumps(measured, indent=2)) <= len(json.dumps(old, indent=2))
+
+
 # ---- /status --------------------------------------------------------------------------------------------------------
 
 def _status(monkeypatch):
