@@ -144,7 +144,7 @@ When you fold several cases into one test, keep every case and every real proces
 
 CI, the commit gate and the local battery of `scripts/run_tests.py` run the default suite in two passes, that is, two runs of pytest. All three take the commands from the same constants in `ouroboros/preflight_runner.py`, so that a test meets the same rules everywhere.
 
-**The two passes.** The first runs everything except tests marked `serial("exclusive")` on several worker processes (pytest-xdist). Tests whose `serial` mark names the same resource form one group, and a group runs on one worker, one test after another. The tests of one file or class also stay together. The groups with the longest recorded time start first. The second pass runs the `serial("exclusive")` tests alone in one process.
+**The two passes.** The first runs everything except tests marked `serial("exclusive")` on several worker processes (pytest-xdist). Tests whose `serial` mark names the same resource form one group, and a group runs on one worker, one test after another. The tests of one file or class also stay together, except in a file marked `spread`, whose tests are handed out one by one. Give this mark only to a file of long tests that share nothing. The groups with the longest recorded time start first. The second pass runs the `serial("exclusive")` tests alone in one process.
 
 In both passes a test may run for 300 seconds unless it sets a limit of its own. On Linux and macOS only that test fails. On Windows the process that runs it ends, which is one worker in the first pass and the whole pass in the second. A pass that holds none of the chosen tests is green (`DEFAULT_PASS_EMPTY`). If no pass holds any, the run is red.
 
