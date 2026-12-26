@@ -65,6 +65,7 @@ def measure(marks, notes, conversations=(), drafts=None):
                            "in_rooms": len({room for room, _ts in drafts if room})}} if drafts is not None else {}),
             **({} if conversations is None else {"conversations": {
                 **facts(debts, lambda item: str(item["earliest"])[:10]),
+                "chars": sum(item["chars"] for item in debts),
                 "largest": [[item["group"]["label"], item["chars"]] for item in  # JSON-stable pairs
                             sorted(debts, key=lambda item: -item["chars"])[:3]]}})}
 
@@ -81,6 +82,8 @@ def text(waiting):
                            *(f"{label} ~{chars} chars" for label, chars in facts.get("largest", ()))])
         held = facts.get("in_rooms")  # absent in a view captured before the count existed
         where = f" in {held} room{'' if held == 1 else 's'}" if held else ""
+        if total := facts.get("chars"):  # every open row of theirs, as the three largest are measured
+            where += f", ~{total} chars in all"
         if without := facts.get("without_room"):
             where += f", {without} without a room"
         # Late reviews: how many say PASS with nothing to read and, while any remain, how many keep no outcome on
