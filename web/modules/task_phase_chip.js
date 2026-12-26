@@ -18,7 +18,7 @@ export function liveCardCountBits(notes, children) {
     return bits;
 }
 
-// The count beside Details says those bits for the card's own notes and its direct child cards (a nested card
+// Details' accessible name says those bits for the card's own notes and its direct child cards (a nested card
 // counts its own), written only on change.
 export const isSubagentCard = card => card.classList?.contains('chat-live-card') && card.classList.contains('subagent');
 function directSubagentCount(record) {
@@ -42,17 +42,6 @@ export function updateLiveCardCount(record) {
     const text = bits.join(' · ');
     if (record.countEl.hidden !== hidden) record.countEl.hidden = hidden;
     if (record.countEl.textContent !== text) record.countEl.textContent = text;
-    // Beside a subagent map its number of notes stands after Details (`Details 36`, style.css), the words above its name.
-    const notes = record.items.length >= 2 ? String(record.items.length) : '';
-    let shown = record.toggleEl?.nextElementSibling;
-    if (!shown?.classList.contains('chat-live-notes')) {
-        if (!notes || !record.toggleEl) return;
-        shown = document.createElement('span');
-        shown.className = 'chat-live-notes';
-        shown.setAttribute('aria-hidden', 'true');
-        record.toggleEl.after(shown);
-    }
-    if (shown.textContent !== notes) shown.textContent = notes;
 }
 const translateChip = tr;
 const CHIP = {

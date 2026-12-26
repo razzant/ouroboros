@@ -2586,21 +2586,23 @@ LEDGERS = [*[_say("c-root", f"Comparing the two delivery ledgers, pass {i + 1}: 
            _kid("c-b", "c-root", "c-root", "Ledger reader B", "running", "Reading the southern ledger.", _at("22:44:10"),
                 model="glm-5.3"),
            _done("c-root", _at("22:45"), **_cost(3.25))]
-# The root's card around its map: its layout state, its head (with its status row, its title, the number its Details door
-# counts) and its foot, its line, its Details facts, where the map stands, the fork's rows where they stand, and its team's
-# list.
+# The root's card around its map: its layout state, its head (with its status row, its title, the words of its Details
+# door, seen and heard) and its foot, its line, its Details facts, where the map stands, the fork's rows where they stand,
+# and its team's list.
 CARD = """id => { const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
     const r = (el) => { if (!el || !el.getClientRects().length) return null; const b = el.getBoundingClientRect();
         return {l: b.left, t: b.top, r: b.right, b: b.bottom, w: b.width, h: b.height}; };
     const head = card.querySelector(':scope > .chat-live-summary-button');
     const map = card.querySelector(':scope > .task-map, :scope > .chat-live-summary-button > .task-map');
-    const notes = head.querySelector('.chat-live-notes'), owner = map?.querySelector('.task-map-owner');
+    const door = head.querySelector('[data-live-disclosure]'), owner = map?.querySelector('.task-map-owner');
+    const seen = (el) => Boolean(el.getClientRects().length) && el.getBoundingClientRect().width > 2;
     return {state: card.dataset.taskMap || '', band: card.dataset.band || '', expanded: card.dataset.expanded === '1',
         card: r(card), head: r(head),
         row: r(head.querySelector(':scope > .chat-live-summary')), seat: !map ? '' : map.parentElement === head ? 'head' : 'card',
         title: r(head.querySelector('[data-live-title]')), foot: r(card.querySelector(':scope > .chat-live-foot')), map: r(map),
         line: card.querySelector(':scope > .chat-live-foot > [data-live-meta]').textContent,
-        notes: notes?.getClientRects().length ? notes.textContent : '',
+        door: [[...door.children].filter((el) => el.tagName === 'SPAN' && seen(el)).map((el) => el.textContent.trim()).join(' '),
+            door.textContent.replace(/\\s+/g, ' ').trim()],
         facts: Object.fromEntries([...card.querySelectorAll(':scope > .chat-live-details [data-live-facts] > .chat-live-fact')]
             .map((f) => [f.querySelector('dt').textContent, f.querySelector('dd').textContent])),
         rows: [...(map?.querySelectorAll('.task-map-rows > .task-map-row') || [])].map((b) => [b.dataset.member, r(b)]),
@@ -2619,11 +2621,11 @@ def _rows_stay(before, after):
 
 @pytest.mark.parametrize("engine,theme,width,height,coarse", [("chromium", "dark", 1100, 750, False),
                                                              ("webkit", "light", 390, 844, True)])
-def test_the_roots_card_keeps_its_words_money_and_notes_beside_its_fork(engine, theme, width, height, coarse):
+def test_the_roots_card_keeps_its_words_and_money_beside_its_fork(engine, theme, width, height, coarse):
     """The root's words flow around its fork on a wide card, its commands in the band under both (or beside the fork in
     the words' column, where the fork overhangs them by more than a command), and stand over the fork on a narrow one.
-    While the fork stands, its money says itself in its Details, never on its line, and its compact Details door counts
-    its notes. Its Details opening and its words growing move no row of the fork beside them;
+    While the fork stands, its money says itself in its Details, never on its line, and its Details door says that word
+    alone, its count of notes only heard. Its Details opening and its words growing move no row of the fork beside them;
     a member picked under its open Details comes into view above the composer. Its team's list opens across the card
     under the root, which names it, so the list names no owner of its own."""
     playwright = _skip_without_smoke()
@@ -2643,8 +2645,7 @@ def test_the_roots_card_keeps_its_words_money_and_notes_beside_its_fork(engine, 
                   and (first["foot"]["r"] <= first["map"]["l"] if first["band"] == "beside"
                        else first["foot"]["t"] >= first["map"]["b"]) if wide
                   else first["seat"] == "card" and first["map"]["t"] >= first["foot"]["b"] - 1)
-        seen = {"first": [first["state"], beside, "3.25" in first["line"], first["notes"].isdigit() and int(first["notes"]) >= 2,
-                          [m for m, _ in first["rows"]]]}
+        seen = {"first": [first["state"], beside, "3.25" in first["line"], first["door"], [m for m, _ in first["rows"]]]}
         # Its Details open: its money stands there; the rows beside its words stay where they were.
         press(page.locator(f"{card} > .chat-live-summary-button [data-live-disclosure]"))
         page.wait_for_function(f"() => document.querySelector('{card}').dataset.expanded === '1'")
@@ -2676,7 +2677,7 @@ def test_the_roots_card_keeps_its_words_money_and_notes_beside_its_fork(engine, 
                         "3.25" in listed["line"]]
         if shot := _evidence(f"task-map/{engine}-{width}-root-card-team.png"):
             page.screenshot(path=shot)
-        want = {"first": ["fork", True, False, True, ["c-a", "c-b"]], "details": [True, False],
+        want = {"first": ["fork", True, False, ["Details", "4 notes · 2 children Details"], ["c-a", "c-b"]], "details": [True, False],
                 "picked": ["c-b", True, True], "team": ["team", True, False, ["c-a", "c-b"], False]}
         if wide:
             want["still"] = [True, True, True]

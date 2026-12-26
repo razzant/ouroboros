@@ -4418,17 +4418,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
         .chat-live-card[data-task-map] > .chat-live-foot:has(> .chat-live-model:not([hidden])) { row-gap: var(--space-2); }
     }
 }
-/* Beside an open map the compact Details door counts its notes (`Details 36`, task_phase_chip.js), the number its
-   accessible name already says. */
-.chat-live-notes { display: none; }
-.chat-live-card[data-task-map] > .chat-live-summary-button .chat-live-notes:not(:empty) {
-    display: inline;
-    margin-inline-start: calc(var(--space-1) * -1);
-    color: var(--text-meta);
-    font-size: var(--type-meta);   /* its door's size, never the title's */
-    line-height: var(--line-meta);
-    font-variant-numeric: tabular-nums;
-}
 
 .task-map {
     --task-map-under: var(--voice-ouroboros-card);
