@@ -472,8 +472,7 @@ def _count_forms(snapshot, level):
             if step == "F5" and entry["id"] in gone.get(step, ()):
                 add("emergency", label + " pointers", 1, 1)
             elif entry["id"] in gone.get("F5l" if step == "F5" else step, ()):
-                lead = ("lead_rule" in entry and entry.get("kind") != "account"  # one sentence tells no months
-                        and bool(entry.get("text", "").strip()))
+                lead = "lead_rule" in entry and bool(entry.get("text", "").strip())
                 lines = _kept(snapshot, ("label lines", step, id(entry)), lambda: len(
                     (mv._page_label(entry) if step == "F5" else mv._note_pointer(entry)).splitlines()))
                 add("retold" if lead else "emergency", label + (" leads" if lead else " openings"), lines, 1)
