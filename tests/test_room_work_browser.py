@@ -2612,8 +2612,8 @@ def test_a_phone_capsule_is_never_empty_and_keeps_a_fingers_reach(room_ui):
 
 
 # A markless status in a tight bar: the word's box and the name's, each beside what its own font needs for a start (three
-# letters and an ellipsis, or a shorter whole) and for one letter and an ellipsis (`part`), and Panic whole, its letters'
-# own width, inside the bar's own content box and the one a press reaches.
+# letters and an ellipsis, or a shorter whole), and Panic whole, its letters' own width, inside the bar's own content box
+# and the one a press reaches. `panel`: the Project panel inside its border. `lane`: the scrollbar the room's feed draws.
 # `reach`: the status and Panic answer a finger's 44 px across. `rows`: the start inset of Main's folded Restart and of the
 # list's own command beside it.
 _TIGHT_START = """(root) => {
@@ -2622,9 +2622,8 @@ _TIGHT_START = """(root) => {
     const start = (el) => { const s = getComputedStyle(el), r = el.getBoundingClientRect();
         pen.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
         const letters = Array.from(el.textContent.trim()), wide = (text) => pen.measureText(text).width;
-        const first = (n) => Math.min(wide(letters.join('')), wide(`${letters.slice(0, n).join('')}\u2026`));
-        return { text: el.textContent, x: r.x, w: r.width, shown: el.getClientRects().length > 0,
-            whole: el.scrollWidth <= el.clientWidth, start: first(3), part: first(1) }; };
+        return { text: el.textContent, x: r.x, w: r.width, shown: el.getClientRects().length > 0, whole: el.scrollWidth <= el.clientWidth,
+            start: Math.min(wide(letters.join('')), wide(`${letters.slice(0, 3).join('')}\u2026`)) }; };
     const box = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, right: r.right, w: r.width, h: r.height }; };
     const trigger = bar.querySelector('.rw-trigger:not([hidden])'), panic = bar.querySelector('[data-chat-command="panic"]');
     const p = panic.getBoundingClientRect(), hit = document.elementFromPoint(p.x + p.width / 2, p.y + p.height / 2);
@@ -2633,6 +2632,8 @@ _TIGHT_START = """(root) => {
     const reach = (el) => { const r = el.getBoundingClientRect(), y = r.y + r.height / 2;
         return [-21, 21].map((dx) => el.contains(document.elementFromPoint(r.x + r.width / 2 + dx, y))); };
     const inset = (el) => el && getComputedStyle(el).paddingInlineStart;
+    const panel = bar.closest('.project-panel'), sheet = panel?.getBoundingClientRect();
+    const feed = [...document.querySelectorAll(`${root} [id$="-messages"]`)].find((el) => el.getClientRects().length);
     return { reach: { trigger: reach(trigger), panic: reach(panic) }, gaveName: bar.querySelector('.app-page-title-row').dataset.title === 'off',
         rows: [inset(bar.querySelector('.rw-extras > [data-chat-command="restart"]')), inset(bar.querySelector('.rw-extras > .rw-command'))],
         fit: bar.dataset.fit || '', chip: bar.querySelector('.cx-chip')?.dataset.fit || '', triggers: bar.querySelectorAll('.rw-trigger:not([hidden])').length,
@@ -2641,37 +2642,65 @@ _TIGHT_START = """(root) => {
         mark: [...trigger.querySelectorAll('.status-mark, .rw-question')].some((el) => el.getClientRects().length > 0),
         label: trigger.getAttribute('aria-label'),
         panic: { ...box(panic), whole: panic.scrollWidth <= panic.clientWidth, hit: panic.contains(hit), letters: ink.getBoundingClientRect().width },
-        panel: bar.closest('.project-panel')?.getBoundingClientRect().width || 0,
+        back: bar.querySelector('.shell-back')?.getBoundingClientRect().width || 0,
+        panel: sheet && { x: sheet.x + panel.clientLeft, right: sheet.right, w: sheet.width }, lane: feed.offsetWidth - feed.clientWidth,
         content: [edge.left + parseFloat(style.paddingLeft), edge.right - parseFloat(style.paddingRight)] }; }"""
 
 
-# What the tightest bars draw besides letters, in px whatever the font: insets, gaps, Back, the chip's mark and × (style.css
-# "Telegram's shared row", room_work.css `data-fit="tight"`). The rest of the bar is the letters' room: Panic's first.
+# What the tightest bars draw besides letters, in px whatever the font; the rest of the bar is the letters' room.
+# Telegram (style.css "Telegram's shared row"): the capsule's insets 4, the cut word's 4 and border 2, gap 8, Panic's insets
+# 16 and border 2 = 36. Main has one more: its commands are a .ui-chrome-group, whose transparent 1 px border stays at the
+# start where the row takes the group's padding and margin back; a Project's end group has no border.
+# A desk's panel (room_work.css `data-fit="tight"`): Back 30, gap 8, the capsule's insets 12, the cut word's 8 and border 2,
+# three gaps of 4, the chip's mark 30, Panic's insets 16 and border 2, and × 30 = 150.
 _TIGHT_FURNITURE = {"telegram-main": 37, "telegram-project": 36, "docked-project": 150}
 
 
 def assert_starts_read(seen, place):
-    """By the page's own widths: where the word's start and the name's both fit, both read. Where they don't, Telegram's
-    row gives the name up whole, a desk's bar keeps a part of each, and what is drawn takes all the room there is."""
-    word, name = seen["badge"], seen["title"]
-    room = seen["content"][1] - seen["content"][0] - seen["panic"]["letters"] - _TIGHT_FURNITURE[place]
-    assert word["shown"] and word["w"] >= word["part"], ("the word never disappears", room, seen)
-    drawn = [word, name]
+    """By the page's own widths: the word shows its start, or takes all the room there is; the name gets the rest, up to its
+    start, and Telegram's row gives a name with no room for one up whole."""
+    word, name, inside = seen["badge"], seen["title"], seen["content"][1] - seen["content"][0]
+    letters, furniture = seen["panic"]["letters"], _TIGHT_FURNITURE[place]
+    room = inside - letters - furniture
+    # One text: pytest shortens a tuple and would drop the numbers.
+    sums = (f"\n{place}: {inside:.2f} px inside the bar - {letters:.2f} Panic's letters - {furniture} furniture = {room:.2f} px of room; "
+            f"the word draws {word['w']:.2f} of its start's {word['start']:.2f}, the name {name['w']:.2f} of {name['start']:.2f}\n{seen}")
+    if place == "docked-project":
+        assert abs(seen["back"] - 30) <= 0.5, "the furniture counts Back" + sums
+    # Half a pixel is for the browser's rounding of the room, never for a start that fits: a fraction short drops a letter.
+    assert word["shown"] and (word["whole"] or word["w"] >= min(word["start"], room - 0.5)), "the word's start, or all the room" + sums
     if place.startswith("telegram") and word["start"] + name["start"] > room:
-        assert not name["shown"], ("a name given up is not drawn at all", room, seen)
-        drawn = [word]
-    assert all(one["shown"] and one["w"] >= one["part"] for one in drawn), ("neither disappears", room, seen)
-    if sum(one["start"] for one in drawn) <= room:
-        assert all(one["whole"] or one["w"] >= one["start"] for one in drawn), ("there is room, so each start shows", room, seen)
+        assert not name["shown"], "a name given up is not drawn at all" + sums
+        return
+    assert name["shown"] and (name["whole"] or name["w"] >= min(name["start"], room - word["w"] - 0.5)), "the name gets the rest" + sums
+    # A desk's cut word keeps one least width in every font, 34 px (room_work.css, 44 less its insets and border), so the bar
+    # fits alike in every state: up to 6 px more than a start of 28 px or wider.
+    assert name["w"] >= name["start"] or word["w"] <= word["start"] + 6, "the word takes no more than its start from a cut name" + sums
+
+
+def assert_outer_insets(seen, place):
+    """What the bar leaves outside its content box, by what is not the bar: a bar that pads itself more has less room and
+    would excuse the starts it cuts. Telegram's row at 360 px: the device's insets 20 and 12 and the reserves for Telegram's
+    controls, 124 beside its Close (Main), 104 beside its Back, 102 at the end. A desk's panel: 16 px and, on both sides, the
+    lane of the scrollbar its feed draws."""
+    if place == "docked-project":
+        inset = 16 + seen["lane"]
+        want = [seen["panel"]["x"] + inset, seen["panel"]["right"] - inset]
     else:
-        assert sum(one["w"] for one in drawn) >= room - 0.5, ("no room for each start, so no room is wasted", room, seen)
+        want = [20 + (124 if place == "telegram-main" else 104), 360 - 12 - 102]
+    assert all(abs(got - edge) <= 0.5 for got, edge in zip(seen["content"], want)), ("the bar's outer insets", place, seen["content"], want, seen)
+
+
+def assert_panic_whole(seen):
+    panic = seen["panic"]
+    assert panic["whole"] and panic["hit"] and panic["right"] <= seen["content"][1] + 0.5, ("Panic whole, in the bar and pressable", seen)
 
 
 def with_wide(places, wide):
-    """The places in the machine's own font, then `wide` ones in Verdana, so a desk with a narrow font meets the widths
-    Linux meets. Linux adds none: WebKit's own font there is a wide one already, and Verdana is not installed."""
+    """The places in the machine's own font, then on macOS `wide` ones in Verdana, so a Mac meets the widths Linux meets.
+    Linux adds none (WebKit's own font there is a wide one, and Verdana is not installed), nor does Windows, never tried."""
     return [pytest.param(place, False, id=place) for place in places] + [
-        pytest.param(place, True, id=f"{place}-wide") for place in wide if sys.platform != "linux"]
+        pytest.param(place, True, id=f"{place}-wide") for place in wide if sys.platform == "darwin"]
 
 
 def widen_type(page):
@@ -2690,10 +2719,40 @@ def assert_wide_type(page, seen):
     assert seen["panic"]["letters"] > narrow * 1.1, ("this machine drew no wide font", narrow, seen["panic"])
 
 
+def steady_bar(page, width=None):
+    """The shown Project's bar at rest, its panel `width` wide if asked: three readings in a row alike, two frames apart. The
+    bar refits a frame after its size changes, so the wait counts frames: a slow machine passes no fit of the width before."""
+    seen = []
+    for _ in range(60):
+        settle_frames(page)
+        seen.append(page.evaluate(_TIGHT_START, "#project-panel"))
+        applied = width is None or abs(seen[-1]["panel"]["w"] - width) <= 0.5
+        if applied and len(seen) > 2 and seen[-1] == seen[-2] == seen[-3]:
+            return seen[-1]
+    assert applied, f"the panel did not take the width asked, {width} px\n{seen[-1]}"
+    raise AssertionError(("the bar never came to rest", width, seen[-3:]))
+
+
+def loosening_widths(read):
+    """Where this font lets a desk's Project bar loosen, by widening the panel from its minimum: the last width that keeps
+    the gaps tight, and 4 px on the first with the gaps whole and the chip still yielded."""
+    narrowest, step, widest = 320, 4, 600
+    for width in range(narrowest, widest + 1, step):
+        seen = read(width)
+        if seen["fit"] != "tight":
+            break
+    assert seen["fit"] == "", f"in this font the bar is still tight at {widest} px\n{seen}"
+    assert width > narrowest, f"in this font the bar is not tight even at the panel's minimum, {narrowest} px\n{seen}"
+    assert seen["chip"] == "mark", f"at {width} px the bar loosens, but the chip has not yielded\n{seen}"
+    slack = seen["title"]["w"] - seen["title"]["start"]
+    assert 0 <= slack < step, f"the bar loosens as soon as the name's start fits, yet at {width} px it has {slack:.2f} px over\n{seen}"
+    return width - step, width
+
+
 @pytest.mark.parametrize("place,wide", with_wide(["telegram-main", "telegram-project", "docked-project"], ["telegram-main", "docked-project"]))
 def test_a_start_with_no_mark_still_reads_in_the_tightest_bars(room_ui, place, wide):
     """`Starting…` draws no mark, so its word is all the status shows: the tightest bars keep its start and the Project
-    name's (Telegram's row may give a whole name up for the word) wherever the font leaves room for them, a part of each
+    name's (Telegram's row may give a whole name up for the word) wherever the font leaves room for them, the word's first
     where it does not, and Panic whole; in Telegram Panic stays put once ready. Telegram's shared row at 360 px (its
     Close or Back, side insets 20 and 12), and a desk's Project at the panel's own minimum, 320 px, beside Main with a
     feed that scrolls (#5001)."""
@@ -2724,9 +2783,11 @@ def test_a_start_with_no_mark_still_reads_in_the_tightest_bars(room_ui, place, w
     if wide:
         assert_wide_type(page, seen)
     assert not seen["mark"], ("the case: a state with no mark", seen)
+    assert telegram or abs(seen["panel"]["w"] - 320) <= 0.5, ("the case: the panel's own minimum", seen)
+    assert_outer_insets(seen, place)
     assert_starts_read(seen, place)
     assert seen["label"].startswith("Starting…"), seen
-    assert seen["panic"]["whole"] and seen["panic"]["hit"] and seen["panic"]["right"] <= seen["content"][1] + 0.5, seen
+    assert_panic_whole(seen)
     assert seen["capsule"]["x"] >= seen["content"][0] - 0.5 and seen["capsule"]["right"] < seen["panic"]["x"], seen
     transport.body = ready
     transport.refresh()
@@ -2772,22 +2833,18 @@ def test_a_projects_bar_fits_alike_in_every_state_and_on_every_return(room_ui, p
         if width:
             page.evaluate("w => document.documentElement.style.setProperty('--project-panel-width', `${w}px`)", width)
         page.wait_for_timeout(rest)
-        settle_frames(page)
-        return page.evaluate(_TIGHT_START, "#project-panel")
+        return steady_bar(page, width)
 
     def fits(seen, *more):
         return {k: seen[k] for k in ("fit", "chip", "triggers", "panic", *more)}
     drawn = ("word", "gaveName", "badge", "title", "capsule")
     open_project(page, room)
-    tight = loose = None
-    if docked:  # The widths come from the page: widen the panel from its minimum until the bar loosens.
-        tight, loose = 316, 320
-        while (edge := read(loose, rest=0))["fit"] == "tight" and abs(edge["panel"] - loose) <= 1:
-            tight, loose = loose, loose + 4
-        assert tight >= 320 and edge["fit"] == "" and edge["chip"] == "mark" and abs(edge["panel"] - loose) <= 1, (
-            "this font offers no bar that is tight and, 4 px wider, loose with the chip yielded", tight, loose, edge)
-        assert 0 <= edge["title"]["w"] - edge["title"]["start"] < 4, ("the bar loosens as soon as the name's start fits", loose, edge)
+    tight, loose = loosening_widths(lambda width: read(width, rest=0)) if docked else (None, None)
     first = read(loose)
+    if wide:
+        assert_wide_type(page, first)
+    assert_outer_insets(first, f"{place}-project")
+    assert_panic_whole(first)
     open_project(page, other)
     read()
     open_project(page, room)
@@ -2804,9 +2861,8 @@ def test_a_projects_bar_fits_alike_in_every_state_and_on_every_return(room_ui, p
         assert fits(one, *drawn) == fits(first, *drawn), (when, one, first)
     if not docked:
         return
-    if wide:
-        assert_wide_type(page, first)
-    states = {w: {"starting": read(w)} for w in (tight, loose)}
+    # The loose width first: there a bar that is fitted state by state moves Panic.
+    states = {w: {"starting": read(w)} for w in (loose, tight)}
     transport.body = ready
     for name, rows in (("online", []), ("queued", [activity("fit-queued", "queued", chat_id=42, project_id=room["id"])]),
                        ("working", [activity("fit-working", "thinking", chat_id=42, project_id=room["id"])])):
@@ -2823,9 +2879,8 @@ def test_a_projects_bar_fits_alike_in_every_state_and_on_every_return(room_ui, p
         for name, one in got.items():
             assert fits(one) == fits(got["starting"]), (w, name, one, got["starting"])
             assert one["title"]["w"] >= one["title"]["start"], ("the name's start", w, name, one)
-    for w, got in states.items():
         word = got["starting"]["badge"]
-        assert word["shown"] and word["w"] >= word["part"], ("the word stays beside the name", w, got["starting"])
+        assert word["shown"] and word["w"] >= word["start"], ("the word's start beside the name's", w, got["starting"])
 
 
 def assert_hangs_under_capsule(shade, capsule, what):
