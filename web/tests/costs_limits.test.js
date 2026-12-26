@@ -363,11 +363,14 @@ test('a sum goes with the page\'s zone, the first card turns to the month at onc
     deviceZone(t, 'Europe/Moscow');
     const page = await monthPage(t);
     await page.poll();
-    const reads = page.server.reads;
+    const reads = page.server.reads, how = () => page.card.querySelector('[data-costs-how]').textContent;
+    const settingsReads = () => page.calls.filter((url) => url === '/api/settings').length - page.posts.length;
+    const documents = settingsReads();
     await page.type(MONTH, '40000');
     assert.deepEqual(page.posts.map(({ body }) => body), [{ [MONTH]: 40000, [ZONE]: 'Europe/Moscow' }]);
     assert.equal(page.line(MONTH), 'Saved · was no limit · Undo');
     assert.equal(page.server.reads, reads + 1, 'the month is read again without waiting for the app\'s clock');
+    assert.deepEqual([settingsReads(), how()], [documents + 1, 'How the monthly and per-task limits count'], 'and the server\'s note of how the limits count');
     assert.deepEqual(page.lead(), ['This month', '$27,800', 'of $40,000', '$12,200 left']);
     assert.equal(page.when(), 'Lasts until about Dec 31. Starts over on January 1 (Europe/Moscow).');
     assert.equal(page.text('#cost-open'), 'For 2 usage records without a complete price, only known amounts count.', 'the month\'s own calls');
@@ -378,7 +381,7 @@ test('a sum goes with the page\'s zone, the first card turns to the month at onc
     await page.press(page.row.querySelector('[data-setting-undo]'));
     assert.deepEqual(page.posts[1].body, { [MONTH]: 'unlimited', if_unchanged: { [MONTH]: `${MONTH}@1` } }, 'no zone goes with "no limit"');
     assert.deepEqual([page.lead(), page.when(), page.fold()], [TODAY, null, ['Details', 'Final']]);
-    assert.deepEqual([page.meta(TOTAL), page.act.hidden], [rowById(TOTAL).meta, true]);
+    assert.deepEqual([page.meta(TOTAL), page.act.hidden, how()], [rowById(TOTAL).meta, true, 'How the total and per-task limits count']);
 });
 
 test('the monthly limit is removed by its own words and comes back by Undo; an emptied field is the server\'s to refuse', async (t) => {
@@ -402,6 +405,22 @@ test('the monthly limit is removed by its own words and comes back by Undo; an e
     assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 40000, [ZONE]: 'Europe/Moscow', if_unchanged: { [MONTH]: `${MONTH}@2` } },
         'the sum that comes back is a first sum again');
     assert.equal(page.lead()[0], 'This month');
+});
+
+test('a sum set in another window reaches the open page whole: the card, the row and its act, with a half-typed total left alone', async (t) => {
+    const page = await monthPage(t);
+    await page.poll();
+    const total = page.field(TOTAL);
+    total.value = '95';
+    await page.card.fire('input', { target: total });
+    page.stored[MONTH] = 40000;
+    page.server.month = monthFacts(RULES);
+    await page.poll();
+    assert.deepEqual([page.lead()[0], page.field(MONTH).value, page.act.hidden, page.meta(TOTAL)], ['This month', '40000', false, 'Used when no monthly limit is set.']);
+    assert.deepEqual([total.value, page.posts], ['95', []]);
+    const reads = page.calls.length;
+    await page.poll();
+    assert.deepEqual(page.calls.slice(reads), ['/api/state'], 'an unmoved limit asks for nothing more');
 });
 
 test('while the days are counted the row says so and takes no sum; a sum that already rules is not held', async (t) => {

@@ -229,8 +229,8 @@ const NEW_STARTS = 'new wake-ups, replies in places and its own tasks';
  *  returns), a held wake (its proven cause, with its card's door) and the
  *  model its wake-ups think with when the host could read it, each its fact (`text`, in the line's tone) and what
  *  follows from it (`note`, quieter). Off, a $0 limit and an unreadable ledger say so instead. No time is guessed: a
- *  withheld or stale forecast says so. */
-export function allowancePresentation(snapshot, { now = Date.now(), timeZone, renderAdvice } = {}) {
+ *  withheld or stale forecast says so. `monthly`: a monthly sum is the limit all work shares, so a held wake's advice names it. */
+export function allowancePresentation(snapshot, { now = Date.now(), timeZone, renderAdvice, monthly = false } = {}) {
     const meter = allowanceMeter(snapshot);
     if (!snapshot) return { spend: 'What it spent in the last 24 hours could not be read.', lines: [], meter };
     const spend = allowanceText(snapshot) || 'What it spent in the last 24 hours is unknown.';
@@ -256,7 +256,7 @@ export function allowancePresentation(snapshot, { now = Date.now(), timeZone, re
         const facts = [snapshot.holdCeilingUsd !== null ? formatUsd(snapshot.holdCeilingUsd) : '',
             snapshot.holdCause === 'allowance_and_cap' ? 'the per-task cap too' : ''].filter(Boolean);
         lines.push({ wake, tone: 'warn', text: `The consciousness wake-up is paused at its allowance${facts.length ? ` (${facts.join(', ')})` : ''}.`,
-            note: wakeResumeRoomWords(snapshot, { costs: true, render: renderAdvice }) });
+            note: wakeResumeRoomWords(snapshot, { costs: true, render: renderAdvice, month: monthly }) });
     } else if (snapshot.liveWakeHeld && snapshot.holdCause === 'per_task_cap') {
         lines.push({ wake, tone: 'muted', text: 'The consciousness wake-up is paused at the per-task cost cap it started with; its card shows why.' });
     } else if (snapshot.liveWakeHeld && snapshot.holdCause === 'launch_ceiling') {
@@ -476,7 +476,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             <div class="costs-limits dashboard-settings">${limitRows(false)}</div>
             <p class="ui-field-help costs-gaps" id="costs-gaps" hidden></p>
             <details class="ui-disclosure">
-                <summary>How the total and per-task limits count</summary>
+                <summary data-costs-how>How the total and per-task limits count</summary>
                 <p class="costs-copy" id="costs-budget-help" role="note">${BUDGET_NOTE_FALLBACK}</p>
             </details>
             <details class="ui-disclosure">
@@ -641,7 +641,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             allowanceExpiry = setTimeout(loadAllowance, wait + 1000);
             allowanceExpiry?.unref?.();  // a test runner's clock is never kept alive by it
         }
-        const view = allowancePresentation(snapshot, { renderAdvice: mountedAdvice });
+        const monthly = Boolean(monthPresentation(month)?.lead);
+        const view = allowancePresentation(snapshot, { renderAdvice: mountedAdvice, monthly });
         const meter = view.meter;
         // The meter card of the 24 hours: the figure, its bar, what is left, what it leaves out.
         allowanceKnown = Boolean(meter.spent);
@@ -667,7 +668,6 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         sayAdvice = wakeLine?.note || null;
         // Its own wake held by the money all work shares is said under the first card, from this same snapshot. Its words are
         // one sentence, so the same wake said again keeps the line and its door (a reader's focus stays on it).
-        const monthly = Boolean(monthPresentation(month)?.lead);
         const total = totalBudgetHoldLine(snapshot, { monthly });
         const line = total ? `${total.wake} ${monthly}` : '';
         if (line !== heldLine) totalState.innerHTML = total ? lineHtml(total) : '';
@@ -800,6 +800,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const { lead = null, line = '', counting = false } = monthPresentation(month) || {};
         totalRow.meta = lead ? 'Used when no monthly limit is set.' : rowById(TOTAL_KEY).meta;
         Object.assign(monthRow, { meta: line || rowById(MONTH_KEY).meta, locked: counting && !lead });
+        write(page.querySelector('[data-costs-how]'), lead ? 'How the monthly and per-task limits count' : 'How the total and per-task limits count');
         const words = JSON.stringify([totalRow.meta, monthRow.meta, monthRow.locked]);
         if (words !== monthWords) limits.paint();
         monthWords = words;
@@ -807,7 +808,12 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     }
     function takeMonth() {
         const accounting = stateSnapshots?.latest?.()?.accounting;
-        if (accounting) month = accounting.month || null;
+        if (accounting) {
+            // A sum set, raised or removed, in this window or another: its row and the server's note of how the limits count
+            // are read again, so the card and the rows never tell of two limits.
+            if (month && month.limit_usd !== accounting.month?.limit_usd) loadLimits();
+            month = accounting.month || null;
+        }
         if (livePageShown('costs')) paintMonth();
     }
     /** A sum just saved and Refresh do not wait for the app's next state read. */
