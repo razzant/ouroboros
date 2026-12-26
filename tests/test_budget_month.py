@@ -327,7 +327,7 @@ def test_a_month_that_turns_while_a_decision_is_pinned_pins_it_again(install, mo
     assert len(pins) == 2, "December's limit was asked for and January's snapshot was read"
 
 
-def test_the_full_breakdown_keeps_all_time_beside_its_own_total(install):
+def test_the_full_breakdown_keeps_all_time_beside_its_own_total(install, monkeypatch):
     from ouroboros.gateway.cost_breakdown import make_cost_breakdown_endpoint
 
     def costs():
@@ -338,6 +338,8 @@ def test_the_full_breakdown_keeps_all_time_beside_its_own_total(install):
     save_limits(install, month=20)
     assert costs() == before
 
+    monkeypatch.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", "102")  # an isolated run has one limit for all its money
+    assert (costs()["accounting"]["limit_usd"], costs()["accounting"]["remaining_known_usd"]) == (102.0, 1.0)
 
 # ---- the words ------------------------------------------------------------------------------------------------------
 

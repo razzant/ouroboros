@@ -139,8 +139,8 @@ def _total_budget(saved: _SavedLimits, answered: bool) -> Optional[float]:
 
 
 def saved_total_budget_usd() -> Optional[float]:
-    """The total budget itself, whether or not a month rules: the limit that belongs beside all-time spending.
-    None when the owner set no limit.
+    """The total budget itself, whether or not a month rules: the limit that belongs beside all-time spending (in an
+    isolated run, whose ledger is its own, the run's cap). None when the owner set no limit.
 
     Lives beside this setting's owner-facing declaration below, because the
     question it answers is what the declared default MEANS at runtime. Every
@@ -152,7 +152,8 @@ def saved_total_budget_usd() -> Optional[float]:
     default here. A non-positive value IS an owner decision and keeps its
     historical meaning of no finite global budget.
     """
-    return _total_budget(*_saved_limits())
+    run_cap = run_cap_from_env()
+    return _total_budget(*_saved_limits()) if run_cap is None else run_cap
 
 
 def monthly_budget() -> Optional[MonthlyBudget]:

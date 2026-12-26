@@ -258,7 +258,7 @@ def test_an_isolated_runs_own_cap_knows_no_month(root, monkeypatch):
     for cap, limit in (("3", 3), ("broken", 0)):
         monkeypatch.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", cap)
         assert (contract.limit_identity(), contract.monthly_budget()) == ((limit, ""), None)
-    assert contract.saved_total_budget_usd() == 250
+        assert contract.saved_total_budget_usd() == limit, "its ledger is its own, so all of its money has this one limit"
 
 
 @pytest.mark.parametrize("failure", ["refused", "unreadable", "missing"])
