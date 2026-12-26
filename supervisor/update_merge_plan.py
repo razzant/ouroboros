@@ -392,6 +392,68 @@ def _ignored_merge_projection(tmp_wt: str, write_git) -> dict[str, Any]:
             "_ignored_displaced_paths": tuple(dict.fromkeys(displaced + unproved))}
 
 
+# Local-only commits worth scanning with ``git cherry`` before giving up on the
+# duplicate probe. Past this size the scan costs more than its disclosure is worth.
+_DUPLICATE_SCAN_CAP = 500
+
+
+def detect_duplicate_local_commits(
+    base_sha: str, target_sha: str, *, cwd: Optional[str] = None
+) -> Dict[str, Any]:
+    """Local-only commits whose diff already exists on the target side under another hash.
+
+    Managed updates conflict when upstream re-lands commits that are already local:
+    a rebased or squashed merge rewrites the hash, Git sees neither side as "already
+    applied" and produces a conflict surface built from work that is, semantically,
+    done twice (the 2026-12-26 incident: three locally landed PR commits re-applied
+    upstream produced seventeen conflicts resolved by a mechanical reset).
+    ``git cherry`` compares patch ids and marks every local-only commit whose
+    patch-equivalent exists on the target side with ``-``. This is best-effort
+    disclosure data for plan consumers — never a gate, and any Git failure or an
+    oversized range simply reports no duplicates (``scan`` says why). Exact patch-id
+    equivalence only: near-duplicates rewritten during review stay invisible here.
+    """
+    result: Dict[str, Any] = {
+        "scan": "ok", "duplicates": [], "local_non_merge_count": None, "all_duplicated": False,
+    }
+
+    def git(args: List[str]) -> Tuple[int, str]:
+        cmd = ["git", *(["-C", cwd] if cwd else []), *args]
+        try:
+            rc, out, _err = _g.git_capture(cmd, require_settled=True)
+        except Exception:
+            return 1, ""
+        return rc, out.strip()
+
+    rc_n, count_out = git(["rev-list", "--no-merges", "--count", f"{target_sha}..{base_sha}"])
+    if rc_n != 0 or not count_out.isdigit():
+        result["scan"] = "git_error"
+        return result
+    count = int(count_out)
+    result["local_non_merge_count"] = count
+    if count == 0:
+        return result
+    if count > _DUPLICATE_SCAN_CAP:
+        result["scan"] = "skip_cap"
+        return result
+    rc_c, cherry_out = git(["cherry", target_sha, base_sha])
+    if rc_c != 0:
+        result["scan"] = "git_error"
+        return result
+    dup_shas = {
+        parts[1]
+        for parts in (ln.split(maxsplit=2) for ln in cherry_out.splitlines())
+        if len(parts) >= 2 and parts[0] == "-"
+    }
+    if dup_shas:
+        rc_m, merge_out = git(["rev-list", "--merges", f"{target_sha}..{base_sha}"])
+        if rc_m == 0 and merge_out:
+            dup_shas -= set(merge_out.split())
+    result["duplicates"] = sorted(dup_shas)
+    result["all_duplicated"] = len(result["duplicates"]) == count
+    return result
+
+
 def plan_managed_update_merge(
     fetch: bool = False, branch: Optional[str] = None, build: bool = False
 ) -> Dict[str, Any]:
@@ -485,6 +547,11 @@ def plan_managed_update_merge(
             "error": target_error or head_error or "could not resolve target/HEAD",
             **pins,
         }
+    # Duplicate-commit detection rides along on EVERY plan outcome through ``pins``:
+    # consumers see which local-only commits upstream already re-landed under other
+    # hashes, so a conflict surface can be read as history-already-applied rather
+    # than fresh local work. Disclosure only — the strategy stays Git's decision.
+    pins["duplicate_local_commits"] = detect_duplicate_local_commits(base_sha, target_sha)
     if not _um().managed_update_constitution_present(target_sha):
         return {
             "available": False,
