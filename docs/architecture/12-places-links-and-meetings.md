@@ -14,7 +14,7 @@ A **place** is a conversation, or all conversations of one account, connected th
 | **Silent** | can wake me | nothing | my human or I |
 | **Paused** | does not wake me | nothing | my human or I |
 
-A place connected in the app or by me starts Silent, because my human may want me to listen first. An imported one starts Active, or Paused if it was switched off, and the place of a linked Ouroboros starts Paused until my human confirms the link. In a Silent or Paused place the host refuses every connector call that would write, react or change something, whichever work of mine makes it, and every such call whose place it cannot tell. It cannot refuse what goes around the connector, such as a script or a browser. Disconnecting removes my human's choices for the place and keeps the history of its room.
+A place connected in the app or by me starts Silent, because my human may want me to listen first. One imported from an older version starts Active, or Paused if it was switched off, and the place of a linked Ouroboros starts Paused until my human confirms the link. In a Silent or Paused place the host refuses every connector call that would write, react or change something, whichever work of mine makes it, and every such call whose place it cannot tell. It cannot refuse what goes around the connector, such as a script or a browser. Disconnecting removes my human's choices for the place and keeps the history of its room.
 
 **Whose words are my human's.** Only my human can confirm an account as their own. As a rule this counts in every place of the same connector and connected account, and withdrawing it works at once, also for earlier messages. What I post under their account through an outside tool server can still read as theirs. A sender whom the provider reports as unverified never counts as them, nor does a program that its connector marks as one. If the connector does not say whether a sender is verified, the sender counts as verified. Nothing an unverified sender writes can be cited as my human's order, and the Safety check is told who asks.
 
@@ -25,9 +25,10 @@ Code: `places.py`, `gateway/places_api.py`, `places_migration.py`, `place_projec
 ### What happens to an arrival
 
 1. **It is checked and saved.** The message and its files are recorded in the room before anything is decided, so a Paused place or an empty budget loses no message. An event for a place that is not connected, or with a file from outside the skill's own folder, is refused and not recorded.
-2. **Work that is already there may take it.** One **author** at a time speaks in a conversation, and a new event goes to that author, or else to the one unfinished work that still reads this conversation. It arrives as a message, without my human's authority unless it is theirs. The host gives no event to two receivers.
-3. **Otherwise a new turn may begin.** The event is only recorded, and does not come back later, if the place is Paused, Consciousness is Off (work letters of a linked Ouroboros are an exception), a Panic is in force, or it came from the account I write under and that is not my human's; then running work does not get it either. No new turn begins either if it needs paid requests and the total budget is spent or, as a rule, if the kind is not on the list. If the day's allowance is spent or the ledger cannot be read, the connector is asked to send it again later.
-4. **The connector gets a neutral answer:** wait, try again or let the event go.
+2. **Four cases end here.** The event is only recorded, reaches no running work and does not come back later, if the place is Paused, Consciousness is Off (work letters of a linked Ouroboros are an exception), a Panic is in force, or it came from the account I write under, unless that is my human's own.
+3. **Work that is already there may take it.** One **author** at a time speaks in a conversation, and a new event goes to that author, or else to the one unfinished work that still reads this conversation. It arrives as a message, without my human's authority unless it is theirs. The host gives no event to two receivers.
+4. **Otherwise a new turn may begin,** but not if it needs paid requests and the total budget is spent or, as a rule, if the kind is not on the list. If the day's allowance is spent or the ledger cannot be read, the connector is asked to send it again later.
+5. **The connector gets a neutral answer:** wait, try again or let the event go.
 
 A reaction to a message is only context and starts nothing.
 
@@ -45,13 +46,13 @@ Code: `presence_carrier.py`, `presence_runner.py`, `presence_recovery.py`, `conv
 
 ### Waiting without blocking the conversation
 
-While a turn waits for its reviewers or for my human's private answer, it can lend the conversation to others, if none of its tools, processes or services still runs. When the wait is over, it takes the conversation back first and reads what was said meanwhile. If Consciousness was switched off, it ends without another request. A Stop ends the wait at once. Silence on a question is not consent. As long as a turn stays in its place, it cannot sleep, go to the background or pause for lack of money.
+While a turn waits for its reviewers or for my human's private answer, it can lend the conversation to others, if none of its tools, processes or services still runs. When the wait is over, it takes the conversation back first and reads what was said meanwhile. If Consciousness was switched off, it ends without another request. A Stop ends the wait at once. Silence on a question is not consent. Unless a turn was moved to a Project, it cannot sleep, go to the background or pause for lack of money.
 
 Code: `presence_continuation.py`, `presence_carrier.py`, `presence_observations.py` (messages that a connector still holds).
 
 ### What I am shown and how I answer
 
-Among other things I see what the connector observed, the thread, the notes of the place and its circle with their authors, the open work and how my words reach this place.
+Among other things I see what the connector observed, the thread, the notes of the place and of its circle (a group of places on the Circles page) with their authors, the open work and how my words reach this place.
 
 **Work for my human.** A work or schedule that I begin from a place counts as my human's only if I cite their exact words, the button they pressed or their message (`owner_words`). Otherwise it is my own. When Consciousness goes off, work begun on their words goes on, and Main names it with those words.
 
@@ -64,7 +65,7 @@ The answer is held back if the place, or another one it would reach, is Silent, 
 
 **Writing in another place.** The notes for that place come with my first call that names it. If that call already sends, they come too late.
 
-**Delivery.** A connector may report what became of my words. A receipt proves that the provider took them, not that anybody read them. An unknown outcome is no reason to send again. Before a queued message leaves, the host checks its place again, and words for an old connection never go through a new one.
+**Delivery.** A connector may report what became of my words. A receipt proves that the provider took them, not that anybody read them. Before a queued message leaves, the host checks its place again, and words for an old connection never go through a new one.
 
 Code: `presence_context.py`, `prompts/FOCUS.md`, `place_reply.py`, `presence_delivery.py`, `place_guard.py`, `tool_effects.py`, `owner_citation.py`.
 
@@ -86,20 +87,20 @@ A linked Ouroboros is another installation, connected as a place. It is an agent
 
 **Letters** are messages, orders for work and answers. On one computer they travel over loopback, between two through SSH. Those from another computer arrive at the **letters door**, a separate listener that serves only letters and introductions, so a link's key never opens my interface.
 
-With `may_start` a work letter starts work even with Consciousness Off; a message is then only recorded. A Panic, or a record of one that cannot be read, holds it back, and so does a place that is not Active. Every text that leaves for the other side passes the Safety check in exactly the words that are sent. While the other side is away, ordinary messages wait; a work letter, or an answer to a question about one, is refused at once. Pausing a link stops ordinary letters, but a Stop and reading the state still pass.
+With `may_start` a work letter starts work even with Consciousness Off; a message is then only recorded. A Panic, or a record of one that cannot be read, holds the work letter back, and so does a place that is not Active. Every text that leaves for the other side passes the Safety check in exactly the words that are sent. While the other side is away, ordinary messages wait; a work letter, or an answer to a question about one, is refused at once. Pausing a link stops ordinary letters, but a Stop and reading the state still pass.
 
-On Windows another account could take over the port of the plain door and receive my letters. So the listener closes only after every `ssh.exe` that delivers to it has provably ended; whoever changes how links stop must keep this order.
+On Windows the letters door without encryption is a port that another account could take over to receive my letters. So its listener closes only after every `ssh.exe` that delivers to it has provably ended; whoever changes how links stop must keep this order.
 
 Code: `peer_links.py`, `cli_peer.py`, `peer_ssh_manager.py`, `peer_door.py`, `peer_channel_queue.py`.
 
 ### A Windows computer that accepts connections
 
-Another account on such a computer could listen on a loopback port. So this link speaks TLS 1.3 and knows the door by its certificate; another certificate stops the link. §3.2 "Host computer" tells how Windows is set up and who approves a change.
+Another account on such a computer could listen on a loopback port. So a link to such a computer speaks TLS 1.3 and knows its letters door by the certificate; another certificate stops the link. §3.2 "Host computer" tells how Windows is set up and who approves a change.
 
 Code: `peer_channel_tls.py`, `peer_remote_cli.py`.
 
 ### Live meeting peers
 
-From a connected place I can join a live meeting as a Live Conversation (§13.1). A call is speech, so the place must be Active, and Consciousness on and not set to Advises. The kind of event, for a bot `from_bot`, must be on the list, allowance must be left, Calls (beta) must be on, and the conversation and a slot must be free. The skill needs the grants `presence` and `call_peer`. Captions of others are kept as observations. My own words count as delivered only when nothing interrupted the reply and the meeting's client reports that it played the whole of it.
+From a connected place I can join a live meeting as a Live Conversation (§13.1). A call is speech, so the place must be Active, and Consciousness on and not set to Advises. The invitation must be of a kind on the place's list (from a bot, `from_bot`), allowance must be left, Calls (beta) must be on, and the conversation and a slot must be free. The skill needs the grants `presence` and `call_peer`. Captions of others are kept as observations. My own words count as delivered only when nothing interrupted the reply and the meeting's client reports that it played the whole of it.
 
 Code: `presence_call.py`, `call_peers.py`.

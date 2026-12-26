@@ -6,17 +6,17 @@ Where settings are kept, how a value is chosen and which key a call uses: §7.1.
 
 ### The model of a role that nobody chose
 
-For Main, Light and the fallbacks the host proposes models that fit the access an installation has. A saved role, even a blank one, and a variable of the launch that is not blank come before a proposal, so a new key changes no model my human chose. A blank saved in Settings means no fallback, or a Light that follows Main.
+For Main, Light and the fallbacks the host proposes models that fit the access an installation has. A saved role, even a blank one, and a variable of the launch that is not blank come before a proposal, so a new key replaces no chosen model. A blank saved in Settings means no fallback, or a Light that follows Main.
 
-**A new key can still change who is paid.** If my human adds an OpenRouter key only for web search, an unchosen Light and unchosen fallbacks as a rule run on it from then on; choosing them, even as blanks, prevents it. And a chosen `openai/…` runs on OpenAI's own key only while no other provider has one; then it becomes a model of OpenRouter, even without a key there.
+**A new key can still change who serves and is paid.** If my human adds an OpenRouter key only for web search, an unchosen Light and unchosen fallbacks as a rule run on it from then on; choosing them, even as blanks, prevents it. And a chosen `openai/…` runs on OpenAI's own key only while no other provider has a key; once one has, it is a model of OpenRouter, even without a key there.
 
 **Main on a subscription,** that is Claudexor or a membership of Kimi Code: an unchosen Light as a rule follows Main, and no paid fallback is proposed, whatever keys there are. This rule ends if my human ticks Local on this Main.
 
-**Which models are proposed.** With OpenRouter, the shipped ones. With one direct provider alone (its own API with its own key), models of that provider. With several, with a compatible server or with the built-in model alone, as a rule Light follows Main and there is no fallback. If Main names a removed connection, no other key starts to pay for these roles; if a key is cleared or switched off, the keys that are left may.
+**Which models are proposed.** With OpenRouter, the shipped ones. With one direct provider alone (its own API with its own key), models of that provider. With several, with a compatible server or with the built-in model alone, as a rule Light follows Main and there is no fallback. If Main names a removed connection, no other key starts to pay for these roles; if a key is cleared or switched off, another key may.
 
-**The box Local** says where a model runs, not its name, because the id of a network model may itself end in ` (local)`. Only places that hold a plain text, such as a row of the catalog of helpers, read that ending as the built-in model. On a subscription, Local ticked on an only fallback without a model makes the built-in model the only fallback.
+**The box Local,** not the model's name, says where a model runs, because the id of a network model may itself end in ` (local)`. Only places that hold a plain text, such as a row of the catalog of helpers, read that ending as the built-in model. With Main on a subscription, the only fallback may have Local ticked and no model; it is then the built-in model.
 
-**Consent to an engine on another computer** is given for each purpose. If Light or Safety follow Main there without it, their requests are refused before anything is sent (`remote_scope_unconfirmed`), and none moves to a paid route instead. A check of Safety then holds its action. My human gives it on the engine's page, under Review what goes there.
+**Consent to an engine on another computer** is given for each purpose. If Light or Safety follow Main there without it, their requests are refused before anything is sent (`remote_scope_unconfirmed`), and none moves to a paid route instead. A check of Safety then holds its action. My human consents on the engine's page, under Review what goes there.
 
 Code: `server_runtime.py` (the proposals), `provider_models.py`, `model_slots.py` and `route_choice.py` (the box Local).
 
@@ -29,7 +29,7 @@ My reviewers are the rows of the catalog of helpers (`OUROBOROS_SUBAGENTS`) that
 - **Naming one:** I can name any row that is on, for example in `review_change(reviewers=[…])`. An unmarked one is heard but does not count, so outside Cyber Pro a review also needs one of the pool. A name that is off or unknown is refused.
 - **Saving:** Settings asks before a save leaves helpers but no reviewer.
 
-**An installation that never set up a pool** gets one from its access until a pool is saved: three shipped models on OpenRouter, two on MiniMax, elsewhere as a rule Main alone, because copies of one model cost more and give no second opinion. These rows have a fixed effort, as a rule `high`, which the range does not move. As a rule it gets helpers too: a generalist on Main, a scout on Light and shipped models.
+**An installation that never set up a pool** gets one from its access until a pool is saved: three shipped models on OpenRouter, two on MiniMax, elsewhere as a rule Main alone, because copies of one model cost more and give no second opinion. These rows have a fixed effort, as a rule `high`, which the range does not move. As a rule such an installation gets helpers too: a generalist on Main, a scout on Light and shipped models.
 
 Code: `reviewer_slot_config.py`, `subscription_install_presets.py` (the proposed rows), `subagent_runtime.py`.
 
@@ -65,7 +65,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 |---|---|---|
 | OPENROUTER_API_KEY | "" | OpenRouter key |
 | OPENAI_API_KEY | "" | OpenAI key |
-| OPENAI_API_SURFACE | "" | `chat_completions` (blank) or `responses`, which a first key saves |
+| OPENAI_API_SURFACE | "" | `chat_completions` (blank) or `responses`, saved with the first key |
 | OPENAI_BASE_URL | "" | Older address of a compatible server; gets `OPENAI_API_KEY`, if the address below is blank |
 | OPENAI_COMPATIBLE_API_KEY | "" | Key for the next row's server |
 | OPENAI_COMPATIBLE_BASE_URL | "" | OpenAI-compatible server; gets only its own key |
@@ -115,7 +115,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_UPDATE_CHANNEL | `stable` | `stable`, `qa` or `development` (§8) |
 | OUROBOROS_MANAGED_UPDATE_FETCH_TIMEOUT_SEC | 300 | Fetching an update, 30–1,800 |
 | OUROBOROS_RESCUE_GIT_TIMEOUT_SEC | 300 | Each Git process that saves unfinished work, 30–1,800 |
-| OUROBOROS_DISABLE_MANAGED_UPDATES | unset | `1`: no start changes the version, no check for updates; one my human asks for still runs |
+| OUROBOROS_DISABLE_MANAGED_UPDATES | unset | `1`: no start changes the version, no check for updates; an update my human asks for still runs |
 | OUROBOROS_RESTART_DRAIN_MAX_SEC | 120 | How long my own restart waits for work, 0–1,800; my human's never waits |
 | OUROBOROS_DESKTOP_KEEP_RUNNING | false | Consent that the app runs on when its window closes, on Windows and macOS |
 
@@ -127,11 +127,11 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_MODEL_LIGHT | openai/gpt-6-luna | Small calls and memory drafts; blank follows Main |
 | OUROBOROS_MODEL_VISION | "" | Looks at pictures; blank: Main or another of my models that can (§6.14) |
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | My own life; blank follows Main |
-| OUROBOROS_MODEL_SAFETY | (empty) | Checks actions; blank follows Light, then Main. The launch sets it only while no settings file exists. My human only; as a rule a save of Main or Light that would move a blank one is refused |
+| OUROBOROS_MODEL_SAFETY | (empty) | Checks actions; blank follows Light, then Main. The launch sets it only while no settings file exists. My human only; as a rule a save of Main or Light that would change the model of a blank Safety is refused |
 | OUROBOROS_MODEL_SAFETY_RECHECK | (empty) | Second checker, never on an engine elsewhere; its verdict, if it gives one, replaces the first; blank is off as a rule. My human only |
 | OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT | (empty) | Its account. My human only |
 | OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING | (empty) | Its tier: `standard`, `fast`, `economy`. My human only |
-| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Asked in this order when a model fails, as a rule for Safety too (§6.1); any save may change it |
+| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Asked in this order when a model fails, as a rule for Safety too (§6.1), but unlike Safety's own model any save can change them |
 | OUROBOROS_MODEL_ACCOUNTS | {} | Subscription account of each role; without one the engine chooses, but Safety takes that of the role it follows |
 | OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Price tier of each role; only Main can be set to `ultrafast` |
 | OUROBOROS_PROCESSING_PREFERENCE | (retired) | The single tier, used where the map names none, never for a fallback |
@@ -150,7 +150,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_SERVED_MODEL_REDOS | 2 | Repeats when another model answered, 0–5 |
 | OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC | 2700 | Longest silence of a model call, 60–7,200; Anthropic's own API has 120 (§6.12) |
 | OUROBOROS_PROMPT_CACHE_TTL | 1h | Life of the prompt cache: `5m`, `1h`, `default` |
-| OUROBOROS_RETURN_REASONING | true | Asks OpenRouter to return reasoning; it thinks the same without |
+| OUROBOROS_RETURN_REASONING | true | Asks OpenRouter to return reasoning; the model thinks the same without it |
 | OUROBOROS_REASONING_SUMMARY | auto | `auto` shows returned reasoning on the card, `off` hides it |
 | OUROBOROS_PROJECT_NAMING_TIMEOUT_SEC | 60 | Naming a work or Project |
 | OUROBOROS_PROJECT_NAMING_ASYNC_TIMEOUT_SEC | 8 | Wait for the name when a card becomes a Project |
@@ -195,7 +195,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_SUPERVISOR_LIVENESS_DEADLINE_SEC | 90 | Silence of the supervisor before the watchdog reports it, ending nothing; 0 is off |
 | OUROBOROS_PRESENCE_MAX_ACTIVE | 2 | Turns in outside chats at once |
 | OUROBOROS_GC_RETENTION_DAYS | 7 | Days until what may be deleted is deleted, 1–365 (`retention.py`, PERSISTENCE) |
-| TOTAL_BUDGET | 200.0 | Known spending of the installation, checked before every paid call but those of a contributor's separate review (§6.4); zero is no limit, and Settings refuses to save it |
+| TOTAL_BUDGET | 200.0 | Known spending of the installation, checked before every paid call but those of a contributor's separate review (§6.4); zero is no limit, but Settings refuses to save zero |
 | OUROBOROS_PER_TASK_COST_USD | 50.0 | A new work with its helpers; zero is no limit; requests under way may end above it; once spent, no delegated run starts either |
 | OUROBOROS_MANUAL_PRICING | "" | My human's prices, JSON per million tokens (`manual_pricing.py`) |
 | OUROBOROS_PRICING_TTL_SEC | 21600 | Life of a price catalog, at least 60 |
@@ -238,7 +238,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_PREFLIGHT_KEEP | unset | `1` keeps their checkout; never leave it on, or an old red test fails the run |
 | OUROBOROS_PRE_PUSH_TESTS | 1 | Env: anything but `1` skips the tests around a commit, except for updates and after a commit of Evolution |
 | OUROBOROS_PREFLIGHT_TEST_WORKERS | unset | Tests side by side (`test_parallelism.py`) |
-| OUROBOROS_OBSERVABILITY_KEEP_RAW | unset | `1` keeps secrets unmasked in private records, where Claudexor's calls always keep them; only for a fault on a trusted computer |
+| OUROBOROS_OBSERVABILITY_KEEP_RAW | unset | `1` keeps secrets unmasked in private records, as those of Claudexor's calls always are; only for a fault on a trusted computer |
 | OUROBOROS_CHROMIUM_SANDBOX | unset | `off`: my browser runs without Chromium's sandbox |
 
 #### Skills and MCP servers

@@ -18,13 +18,13 @@ Words: §10. A **route** is a provider with its address, key and model, for a su
 
 ### OpenRouter serving controls & route awareness
 
-**Who may answer.** OpenRouter passes a request to one of several upstream providers. Four sources say to whom, the strongest first: two rules of the host, my human's Settings (`OUROBOROS_OR_PROVIDER` and the connection's own rules), words of my human that I cite, and my own choice. Outside Cyber Pro a lower source may only narrow what a higher one set. In Cyber Pro only the host's rules and cited words bind me, and Settings are defaults: if I name the allowed providers there, their list of excluded ones falls too.
+**Who may answer.** OpenRouter passes a request to one of several upstream providers. Four sources say to whom, the strongest first: two rules of the host, my human's Settings (`OUROBOROS_OR_PROVIDER` and the connection's own rules), words of my human that I cite, and my own choice. Outside Cyber Pro a lower source may only narrow what a higher one set. In Cyber Pro only the host's rules and cited words bind me; Settings are defaults. If my choice names allowed providers, Settings' list of excluded ones falls too.
 
-**My choice** is for one work (`switch_model(route_options=…)`) or standing (`state/serving_preferences.json`). A standing one applies to every Chat call on that connection and model and to video orders, whoever makes them, unless a helper was started with `route_options={}`. A root may save one, a wake and its work only at Full autonomy, and a helper or a reviewer never. My choice for one work reaches a helper only through `schedule_subagent`, and a Continue not at all. A choice made on cited words is replaced or cleared only on cited words or by my human, in Cyber Pro too. My human can clear choices in the Dashboard, and a Reset deletes the file.
+**My choice** is for one work (`switch_model(route_options=…)`) or standing (`state/serving_preferences.json`). A standing one applies to every Chat call on that connection and model and to video orders, whoever makes them, unless a helper was started with `route_options={}`. A root may save one, a wake and its work only at Full autonomy, and a helper or a reviewer never. My choice for one work reaches a helper only through `schedule_subagent`, and a Continue not at all. A choice made on cited words is replaced or cleared only on cited words or by my human, in Cyber Pro too. My human can clear choices in the Dashboard; a Reset deletes the file.
 
 **If the file cannot be read,** the host sends no Chat request and no video order through OpenRouter, because the file may say who must never receive my human's messages (`serving_preferences_unreadable`). An unusable provider rule in Settings stops them, and web search, for the same reason. Only my human's clearing of all choices starts the file anew. A single choice that cannot be used stops only its model.
 
-**My choice gives way** where it is proven to make a request fail, cut its input or shorten its reply: the host leaves it out and says so in `route_drop`. If OpenRouter refuses a request before any work, the host may repeat it once without my choice. Settings and cited words are never set aside for these reasons.
+**My choice gives way** where it is proven to make a request fail, cut its input or shorten its reply: the host drops it and says so in `route_drop`. If OpenRouter refuses a request before any work, the host may repeat it once without my choice. Settings and cited words are never set aside for these reasons.
 
 **What is known about a route.** `state/route_health.json` keeps up to 64 connections whose key, payment or access was refused, until a call is accepted or the connection changes. `inspect_route` shows the rules in force, who set each, that refusal and recent calls.
 
@@ -42,15 +42,15 @@ Code: `usage_ledger.py` (rules of a row), `usage_accounting.py` (reserve and set
 
 ### Caller-owned subscription model calls
 
-**My request, my subscription, the engine only carries it.** A model named `claudexor::<source>=<model>` is one model call and not an agent run. I write the whole request, and the engine adds no prompt and no tools. `claudexor@<engine>::<source>=<model>` names a server engine, and such a choice is never moved to another. Codex can answer so and, once my human has switched it on (`OUROBOROS_CLAUDE_MODEL_SOURCE`, after Restart Claudexor), Claude Code. The host copies no sign-in; it names only the account profile.
+**My request, my subscription, the engine only carries it.** A model named `claudexor::<source>=<model>` is one model call, carried by the engine as an operation, not an agent run. I write the whole request, and the engine adds no prompt and no tools. `claudexor@<engine>::<source>=<model>` names a server engine, and such a choice is never moved to another. Codex can answer so and, once my human has switched it on (`OUROBOROS_CLAUDE_MODEL_SOURCE`, after Restart Claudexor), Claude Code. The host copies no sign-in; it names only the account profile.
 
-**An operation is created once and generates once.** After a lost reply the host rejoins the operation or says that the outcome is unknown. Of all refusals of a create only `model_request_invalid` proves that no operation exists. Only my loop may later start a new attempt, and not while an accepted operation can still be read or the outcome of a create with credits is unknown. After a restart the host reads the kept answer or the operation, and creates nothing.
+**An operation is created once and generates once.** After a lost reply the host rejoins the operation or says that the outcome is unknown. Of all refusals to create one only `model_request_invalid` proves that no operation exists. Only my loop may later start a new attempt, and not while an accepted operation can still be read or the outcome of a create with credits is unknown. After a restart the host reads the kept answer or the operation, and creates nothing.
 
-**A refusal of content** is final for this round: no send of it asks the same model again, on any account, and no last answer is bought on that route. A new round or my human's later choice may ask it again.
+**A refusal of content** is final for this round: no send of the round asks the same model again, on any account, and no last answer is bought on that route. A new round or my human's later choice may ask it again.
 
 **What it costs.** The price stays unknown unless the engine states a charge or its own estimate, and only an exact charge is final.
 
-**Paying with account credits.** Credits pay for a task's text call to Codex on this computer only if my human has switched on a grant for the account (on Auto, any account with a grant can pay) and the money check allows it. The approval is saved beside the request and serves one send on one route. By contract the engine checks the consent again, uses the included quota first and never turns to an API key; nothing is bought or reset. The request is withheld if the approval cannot be saved, the check no longer allows credits or I now wait on my primary, and a Stop decides first. It may then go once more without credits, or the round ends (`host_dispatch_withheld`). If the reply to such a create is lost, the operation is only looked up and never created again, because a second one could be paid twice.
+**Paying with account credits.** Credits pay for a task's text call to Codex on this computer only if my human has switched on a grant for the account (on Auto, any account with a grant can pay) and the money check allows it. The approval is saved beside the request and serves one send on one route. By contract the engine checks the consent again, uses the included quota first and never turns to an API key; nothing is bought or reset. The request is withheld if the approval cannot be saved, the check no longer allows credits or I now wait on my primary; a Stop counts before all this. The call may then go once more without credits, or the round ends (`host_dispatch_withheld`). If the reply to such a create is lost, the operation is only looked up and never created again, because a second one could be paid twice.
 
 Code: `llm_claudexor.py`, `gateways/claudexor.py`, `claudexor_credit_dispatch.py`, `claudexor_model_recovery.py`, `claudexor_model_source.py` (Claude Code), `effort_evidence.py`, `llm_substitution.py` (the notice of a refused route), `tools/arg_feedback.py`.
 
@@ -58,7 +58,7 @@ Code: `llm_claudexor.py`, `gateways/claudexor.py`, `claudexor_credit_dispatch.py
 
 Codex holds the state of my turn and returns it as an opaque token. My loop keeps the one from the latest reply, or none if it brought none, beside the conversation, so no fold of my context brings back an old one. A refused token is dropped, and the request normally goes once more without it. No checkpoint stores it, so a restart begins without one. The token permits nothing: every call needs its own reservation.
 
-If a connection keeps its name but now reaches another engine, a conversation still bound to the old one is refused before the upload (`model_turn_engine_changed`), and a new task starts there.
+If a connection keeps its name but reaches another engine, a conversation bound to the old one is refused before the upload (`model_turn_engine_changed`); only a new task can work there.
 
 Code: `llm_claudexor.py` (`ModelTurnState`), `loop_llm_call.py`, `physical_attempt_context.py`, `supervisor/events.py`.
 
@@ -70,13 +70,13 @@ Code: `llm_claudexor.py` (`ModelTurnState`), `loop_llm_call.py`, `physical_attem
 
 **An account fits one source on one engine.** A subscription call to another one is refused before it leaves (`connection_unavailable`), and the host never exchanges a pinned account or turns it into Auto.
 
-**The window** that my human saved for a role wins over the catalogue, even when it is larger than the account advertises. Where the role's model or the send is a subscription and the two differ in source or engine, the window is Auto. It only decides how much of my context goes into a request.
+**The window** that my human saved for a role wins over the catalogue, even when it is larger than the account advertises. But if a request goes to another source or engine than the role's model, and either is a subscription, the window is Auto. A window only decides how much of my context goes into a request.
 
 **Settings are read at each call,** so a new Main reaches following work at its next call, and a key that my human cleared cannot come back from a reused worker.
 
-**On Auto** the engine chooses the account, and the host normally prefers the one that last answered this conversation, because its prompt cache is warm. If an account refuses for quota, the host asks for another, at most eight times and not once the whole pool has refused. If the engine reports another model than the one I asked for, none of its tool calls runs. The host tries at most `OUROBOROS_SERVED_MODEL_REDOS` more times and then refuses the call as `model_substituted`.
+**On Auto** the engine chooses the account, and the host normally prefers the one that last answered this conversation, because its prompt cache is warm. If an account refuses for quota, the host asks for another, at most eight times or until the whole pool has refused. If the engine reports another model than I asked for, none of its tool calls runs. The host tries at most `OUROBOROS_SERVED_MODEL_REDOS` more times and then refuses the call as `model_substituted`.
 
-**Asking about access** names my installation as a payer of credits only for a call about to be sent. A call that waits asks about the included quota alone, or the wait would end with a call my human pays for.
+**When the host asks the engine about access,** it names my installation as a payer of credits only for a call about to be sent. For a waiting call it asks about the included quota alone, or the wait would end with a call my human pays for.
 
 **Diagrams.** Before words of mine are shown, the host may make one call to the model that wrote them to repair broken `mermaid` diagrams. If that fails, the words go out as I wrote them.
 
@@ -86,7 +86,7 @@ Code: `model_slots.py` (who follows whom), `route_choice.py`, `credential_refusa
 
 **When the acting route fails,** the host tries the configured fallbacks, unless the work is bound to one route or I wait on my primary. As a rule the first that answers takes the work over; if it fails later, the primary is asked first.
 
-**My choice.** `switch_model` moves my work between the models of Main and Light. Another model needs my human's cited words or, in Cyber Pro, `primary="set"`. `primary="return"` sends the next request to the primary. `primary="wait"` holds the work there: overloads are repeated, a refusal of access waits on a card, and only a refusal of the request itself still goes to the fallbacks. The hold survives a restart. In Cyber Pro a primary of my own never replaces a model that my human chose for this very work, nor rules that keep the work on this computer.
+**My choice.** `switch_model` moves my work between the models of Main and Light. Another model needs my human's cited words or, in Cyber Pro, `primary="set"`. `primary="return"` sends the next request to the primary. `primary="wait"` holds the work there: overloads are repeated, a refusal of access waits on a card, and only a refusal of the request itself still goes to the fallbacks. The hold survives a restart. In Cyber Pro a primary of my own never replaces a model that my human chose for this very work, nor overrides rules that keep the work on this computer.
 
 **When a direct API refuses a key or a payment** and no fallback takes over, the work waits on a card with Retry, Switch and Stop, if the refusal proves that no work had begun and no earlier send of the call is unresolved.
 
@@ -98,21 +98,21 @@ Code: `loop_routes.py` (fallbacks and return), `route_choice.py`, `tools/control
 
 ### Routing rules
 
-**What they are.** My human can let rules of their own choose the model of new work (`By my rules` in a chat). A **router** is a skill that reads the rules and the work and names one of the options my human listed, or none. Helpers, outside chats, my own work and wakes are never routed.
+**What they are.** Rules of my human can choose the model of new work (`By my rules` in a chat). A **router** is a skill that reads the rules and the work and names one of the options my human listed, or none. Helpers, outside chats, my own work and wakes are never routed.
 
-**When it is decided.** The work is accepted with the chat's ordinary model and the revision of the rules. The worker decides once, before the first request. If the rules have changed or the router fails, is late or cannot be paid, the ordinary model runs, within the limit below. If the rules cannot be read, or the router's model or any option is not confirmed by my human now, the work does not start and ends, and my human sends it again. `model_routing_result` says how it ended: `selected`, `default` or `unavailable`.
+**When it is decided.** The work is accepted with the chat's ordinary model and the revision of the rules. The worker decides once, before the first request. If the rules have changed or the router fails, is late or cannot be paid, the ordinary model runs, within the limit below. If the rules cannot be read, or the router's model or any option is not confirmed by my human now, the work ends without starting, and my human must send it again. `model_routing_result` says how it ended: `selected`, `default` or `unavailable`.
 
 **Rules that keep the work here.** If every option is the built-in local model, the work may not leave this computer by itself, even if the rules change later: a model elsewhere is refused as ordinary model, as fallback, in my `switch_model` and for Vision. Ollama and LM Studio on this computer count as elsewhere. The limit does not cover the router's own model, which may run in the cloud, nor my helpers and other roles.
 
-**The approval names one recipient,** such as an API connection with its revision, and my own sends of the chosen model must match it. Editing the text of the rules leaves it in force. Turning the rules off, removing the last option with this model or changing the recipient or its key ends it, and then the work ends unsent and without a fallback.
+**My human approves each option for one recipient,** such as an API connection with its revision; my own sends of the chosen model must go to it. Editing the text of the rules leaves the approval in force. Turning the rules off, removing the last option with this model or changing the recipient or its key ends it, and then the work ends unsent and without a fallback.
 
-**My human's choice of a model** overrides the rules and ends that limit, but never a Stop. The work pays for the model of its router, so it can have spent money before its own first request.
+**My human's choice of a model** overrides the rules and ends that limit, but never lifts a Stop. The work pays for the model of its router, so it can have spent money before its own first request.
 
 Code: `route_rules.py` (the rules and the decision), `routing_policy.py` (what is confirmed).
 
 ### Budget tracking
 
-**The life of an attempt.** As a rule it goes from `reserved` to `dispatched` just before the request leaves, and then to `settled` or `unresolved`. One that was never sent is `released` without a charge, which after the mark needs proof that nothing was sent; a refusal by the provider is no such proof. An unresolved attempt takes one late receipt. Accounting never sends an attempt with an unknown outcome again; if the loop later starts a new one, both may be billed. While the store is only busy, the call waits ("Waiting for accounting access") and is not sent twice.
+**The life of an attempt.** As a rule it goes from `reserved` to `dispatched` just before the request leaves, and then to `settled` or `unresolved`. One that was never sent is `released` without a charge, after the mark `dispatched` only on proof that nothing was sent; a refusal by the provider is none. An unresolved attempt takes one late receipt. Accounting never sends an attempt with an unknown outcome again; if the loop later starts a new one, both may be billed. While the store is only busy, the call waits ("Waiting for accounting access") and is not sent twice.
 
 **What a card says about cost.** An amount without a priced row is unknown and never shown as $0. If some calls have no price, the known sum is shown as tracked and the total as unknown. The cost of a tree stays open while a delegated run is live or its receipt may still come, and while the work after a root's answer goes on. A run closed without a receipt leaves the total unknown for good. A run on another Ouroboros is left out, because that installation pays for it.
 
@@ -138,7 +138,7 @@ Code: `task_pacing.py`, `loop_budget.py`, `usage_admission.py`, `_usage_cache_sp
 
 **Views decide nothing.** `state.json`, results, `llm_usage` events, `/api/state` and `/api/cost-breakdown` are views of the ledger, and adding them up would count one charge several times.
 
-**Before work opens,** the entry point applies the same rule to its route, so work whose first call would be refused does not start. Work that goes on from a saved state is not refused there, because that state would be lost; it pauses instead. As a rule waiting work that never ran or was saved waits for Resume, and other work ends with `budget_exhausted`. Raising the limit resumes nothing by itself: only Evolution, my wakes and a sleep that is due check again. An unreadable ledger is never taken for a spent budget.
+**Before work opens,** the host applies the same rule to its first route, so work whose first call would be refused does not start. Work that goes on from a saved state is not refused there, because that state would be lost; it pauses instead. As a rule waiting work that never ran or was saved waits for Resume, and other work ends with `budget_exhausted`. Raising the limit resumes nothing by itself: only Evolution, my wakes and a sleep that is due check again. An unreadable ledger is never taken for a spent budget.
 
 Code: `settings_setup_contract.py` (the total), `usage_accounting.py`, `usage_admission.py`.
 

@@ -64,23 +64,23 @@ Shared
 
 ### SPA shape and host bridges
 
-The page is the same in the app, a browser and Docker. What a press achieved it learns from the server; its own timers and lists prove nothing (§4).
+The page learns from the server what a press achieved; its own timers and lists prove nothing (§4).
 
-**The language.** The interface is written in English, and `i18n.js` translates it on display from `state/i18n/<tag>.json`; a phrase without a translation stays English. My human's own wording wins (§10 invariant 29).
+**The language.** The interface is written in English, and `i18n.js` translates it on display from `state/i18n/<tag>.json`; a phrase without a translation stays English. My human's own wording of a phrase replaces any other (§10 invariant 29).
 
-**The desktop app** gives the page a bridge, `window.pywebview.api`. It asks in a native dialog before a change of Access or of automatic grants for reviewed skills, before a skill gets a key or permission, before Consciousness is switched on again after a Panic and before a prepared Windows hosting change. It also saves files from my server and opens them, shows alerts and offers Panic, which needs no server. A document opened from a chat gets one lasting copy in `data/opened_files`; a copy that my human changed is never cleaned up.
+**The desktop app** gives the page a bridge, `window.pywebview.api`. It asks in a native dialog before a change of Access or of automatic grants for reviewed skills, before a skill gets a key or permission, before Consciousness is switched on again after a Panic and before a prepared Windows hosting change. It also saves files from my server and opens them, shows alerts and offers Panic, which needs no server. A document opened from a chat gets one lasting copy in `data/opened_files`; one my human changed is never cleaned up.
 
-**In Telegram** the page comes through the bridge of the Telegram skill, which marks its requests (`X-Ouroboros-Telegram-MiniApp: 1`). The mark proves nobody's identity, but it limits this surface: among other things, the bot's owner and its server cannot be changed from there, and setup refuses the token or code of a connection card. Only a marked request from this computer can prepare a message for Telegram's share dialog.
+**In Telegram** the page comes through the bridge of the Telegram skill, which marks its requests (`X-Ouroboros-Telegram-MiniApp: 1`). The mark proves nobody's identity, but limits this surface: among other things, the bot's owner and its server cannot be changed from there, and setup refuses the token or code of a connection card. Only a marked request from this computer can prepare a message for Telegram's share dialog.
 
-A live call goes on while its room or window is hidden, whereas dictation stops (§13.1).
+A live call goes on while its room or window is hidden, but dictation stops (§13.1).
 
 Code: `web/app.js`, `i18n.js`, `i18n_memory.py`, `ui_translation.py`, `launcher.py` (the dialogs), `desktop_files.py`, `launcher_background.py`.
 
 ### Navigation and shared UI contracts
 
-The sidebar leads to the pages and Projects. `/api/state` sends a limited number of Projects but keeps pinned rooms and rooms that wait for my human; older ones load on demand. The width of the window decides between a wide and a narrow layout (DESIGN §10).
+The sidebar gets a limited number of Projects from `/api/state`, always with pinned rooms and rooms that wait for my human; older ones load on demand. The width of the window decides between a wide and a narrow layout (DESIGN §10).
 
-**What a restart of the app keeps.** Every `webview.start` passes `private_mode=False`, because pywebview's private mode erases the data of the page each time a window opens. On macOS the data also belongs to the identity of the app, so a handover to newer launcher code must keep it (§2).
+**What a restart of the app keeps.** Every `webview.start` passes `private_mode=False`, because pywebview's private mode erases the data of the page each time a window opens. On macOS the data also belongs to the identity of the app, so newer launcher code must keep that identity (§2).
 
 **Dialogs.** Questions of the page go through `openConfirmDialog`. Cancel, the backdrop, Escape, Back and a newer dialog never confirm. The native `window.prompt`, `window.confirm` and `window.alert` are forbidden in `web/modules`: they block the page, and in the macOS app `prompt` silently returns nothing.
 
@@ -90,7 +90,7 @@ Code: `pages.js`, `projects_nav.js`, `panel_widths.js`, `layout.js`, `web/style.
 
 ### Theme, frames and alerts
 
-My human chooses Light, Dark or System, and only that choice decides the palette. As a rule a cookie named after the installation keeps it, so it survives a change of port. The frame of a skill gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
+My human chooses Light, Dark or System, and only that choice decides the palette. As a rule a cookie named after the installation keeps the choice, so it survives a change of port. A skill's frame gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
 
 One subscription for the whole page raises the alerts. It hears only live messages, so neither history nor a reconnect raises one. The desktop app offers each alert to the system first; if the system did not take it, the page shows it. An accepted alert does not prove that it was shown, because macOS can accept one that it hides.
 
@@ -108,7 +108,7 @@ Code: `files.js`, `files_say.js`.
 
 **Extensions** holds Skills, MCP servers, Browse and Sources. *Browse* shows a saved catalog; Install checks that the release is still the one on the card and refuses files that do not match its digest.
 
-Merge, Replace, Keep, Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable, Uninstall and Repair name only the skill (CLIENT_CONTRACT §11–12). A later Off from my human wins over a change that still waits.
+Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable, Uninstall and Repair name only the skill (CLIENT_CONTRACT §11–12). Changes to skills wait in a queue; a later Off from my human wins over a waiting one.
 
 Code: `extensions.js`, `skills.js`, `mcp_recovery.js`, `host_modules.js` (held page modules).
 
@@ -116,7 +116,7 @@ Code: `extensions.js`, `skills.js`, `mcp_recovery.js`, `host_modules.js` (held p
 
 The board shows live widgets of skills and pinned cards; reading its list starts nothing. A widget's page or script runs in a frame that never gets `allow-same-origin`, so it cannot reach my page or its session.
 
-A widget that the page draws itself always starts when shown. For a widget in a frame the first that applies decides: my human stopped it on this device; the page did not survive its last start; my human's saved choice; the author's `render.start`. Without any, it waits for Start. The first two hold until Start is pressed; new files of the widget end the second too. Leaving the board ends a widget unless it is set to keep running. The widget **Beautiful Context** shows what a request to the model contained.
+A widget that the page draws itself always starts when shown. For a widget in a frame, the first of these that applies decides if it starts: my human stopped it on this device; the page did not survive the widget's last start; my human's saved choice; the author's `render.start`. Without any, it waits for Start. The first two keep it off until Start is pressed; new files of the widget also end the second. Leaving the board ends a widget unless it is set to keep running. The widget **Beautiful Context** shows what a request to the model contained.
 
 Code: `widget_card.js` (starting), `widget_list.js`, `widget_job.js`, `widget_module.js`, `masonry.js`, `extension_ui_validation.py`; `context_attempt_reader.py`, `context_report_archive.py`. Rules: WIDGET_HOST_PROTOCOL.
 
@@ -156,13 +156,13 @@ Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 
 **Logs** joins live rows with the last 150 of each log; older rows are only in the files. Clear empties only the view.
 
-**Activity** shows the queue, what tasks left running, and schedules. A partial answer does not mean idle. Of what a watching schedule reads, the page never gets the arguments or the values it found.
+**Activity** shows the queue, what tasks left running, and schedules. A partial answer does not mean idle. When a schedule watches something, the page gets neither the arguments of its reads nor the values found.
 
-**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names groups that the limits cannot count for sure. A new total budget applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards, not to a Continue of an earlier one. Raising a limit alone resumes no held wake.
+**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the models and tools whose spending the limits cannot fully count. A new total budget applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards, not to a Continue of an earlier one. Raising a limit alone resumes no held wake.
 
-**Storage** lists what can go, and *Remove* deletes only the chosen items, after checking each again; it names what it could not delete, and the host tries that again later. A Stop brings nothing back. Some choices accept a loss, so only my human can make them: everything that is discarded by hand, and the saved groups, such as reviewers' files of finished tasks. My tool `free_storage` uses only the ordinary list. The saved group of leftover environments also deletes temporary environments that were not chosen in the ordinary list; the page names them first.
+**Storage** lists what can go, and *Remove* deletes the items chosen in this ordinary list, after checking each again; what it could not delete is named and tried again later. Stop ends a removal but brings nothing back. Two other choices accept a loss, so only my human can make them, not my tool `free_storage`: discarding a copy by hand, and the saved groups, kinds of saved work that are never removed automatically, such as reviewers' files of finished tasks. One of these groups, leftover environments, also deletes the temporary environments of the ordinary list that were not chosen there; the page names them first.
 
-**Evolution** starts and stops campaigns. Stop campaign cancels the running cycle and closes the campaign for good. Start is disabled while Access is Light (§6.13).
+**Evolution.** Stop campaign cancels the running cycle and closes the campaign for good. Start is disabled while Access is Light (§6.13).
 
 Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
 

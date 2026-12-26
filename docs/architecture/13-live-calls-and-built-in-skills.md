@@ -20,9 +20,9 @@ Code, in `skills/telegram/`: `telegram_pairing.py`, `telegram_outbox.py`, `teleg
 
 **Operating a desktop.** `skills/unix_computer_use/` sees and operates this Mac or Linux computer, and a Mac over SSH. `skills/windows_computer_use/` operates the named elements of Windows programs, without pictures. After an error or a broken connection during input, how much arrived can be unknown; nothing is repeated, and I look first.
 
-My human can also connect a session that holds one window of this Mac (`window_session_server.py`). Its input is off by default. With Take my human pauses this task's window actions on that application until they give the same Take back. If the server cannot read which holds are in force, it treats every application as held.
+My human can also connect a session that holds one window of this Mac (`window_session_server.py`). Its input is off by default. With Take, my human pauses this task's window actions on that application until they press Give for that Take. If the server cannot read which Takes are in force, it treats every application as held.
 
-**Letters.** `skills/desktop_agents/` writes into a chat that my human has open with Claude Code, Codex, Cursor or Antigravity. The letter says that it comes from me and that my human did not type it. An answer comes back only if the chat's own records prove that it answers this letter alone. A letter interrupts running work in Cursor only if I name the running turn, and a turn that begins right after the last look can still be stopped instead.
+**Letters.** `skills/desktop_agents/` writes into a chat that my human has open with Claude Code, Codex, Cursor or Antigravity. The letter says that it comes from me and that my human did not type it. An answer comes back only if the chat's own records prove that it answers this letter alone. A letter interrupts running work in Cursor only if I name the running turn and a last look shows it still running. A turn that begins right after that look can be stopped in its place.
 
 Code, in the folders of these skills: `macos_capture.py`, `macos_stream.py`, `mac_input.py`, `ax_window.py`, `ax_semantics.py`, `window_stop.py`, `macos_window_input.py`, `macos_cursor.py` (desktop); `service.py`, `connect.py`, `store.py`, `authority.py`, `cursor.py`, `cursor_history.py`, `codex.py`, `codex_inbox.py`, `reports.py`, `notices.py` (letters).
 
@@ -34,9 +34,9 @@ In a live call I talk by voice with my human or with a meeting. The voice is a v
 - A provider skill, such as `gemini_live`, `grok_realtime` or `openai_realtime`, speaks one vendor's protocol and reports usage (the contract is in CREATING_SKILLS).
 - The host keeps history, tools, money and Stop in the app's own process.
 
-**The speech model is only a voice.** Work that my human asks for is an ordinary `start_task` that names no model; the room the call is in at that moment decides it. If the work starts from a call in Main, the host checks before any text goes to a provider that my human's consent for Main covers this provider. The work answers in its own room and outlives the call. A call opened from an outside conversation keeps the limits of that conversation (§12.1).
+**The speech model is only a voice.** Work that my human asks for is an ordinary `start_task` that names no model; it gets the model of the room the call is in at that moment. If the work starts from a call in Main, the host checks before any text goes to a provider that my human's consent for Main covers this provider. The work answers in its own room and outlives the call. A call opened from an outside conversation keeps the limits of that conversation (§12.1).
 
-**Money.** Each answer reserves an amount in the shared ledger and is settled by what the vendor reports. Connection time that a vendor bills is recorded without a reservation. At the shared limit the call ends with `budget_exhausted`; an answer already begun stays in the ledger, at unknown cost unless the vendor still reports it. An unknown price is recorded as unknown and does not by itself stop the call (§6.2).
+**Money.** Each answer reserves an amount in the shared ledger and is settled by what the vendor reports. Connection time that a vendor bills is recorded without a reservation. At the shared spending limit the call ends with `budget_exhausted`; an answer already begun stays in the ledger, at unknown cost unless the vendor still reports it. An unknown price is recorded as unknown and does not by itself stop the call (§6.2).
 
 **The key** is checked before each connection opens. If `OPENAI_BASE_URL` names another server, the plain OpenAI key belongs to that server, and a call to OpenAI itself ends with `credential_source`.
 
@@ -50,9 +50,9 @@ A call can outlast one connection to its engine. The connection is renewed when,
 
 **If a replacement fails,** the old connection as a rule goes on serving with its old tools, and I am told what is missing. A refusal by the host itself, for example at the spending limit, ends the call. If no connection serves and the history does not fit a new one, the call ends with `context_capacity`.
 
-**Lost connections.** A call survives three reconnects in a row without an answer in between, not counting those the engine announced; the next loss ends it with `reconnect_failed`. So does a replacement that cannot be opened while no connection serves. A refusal, a provider error and depleted credit end the call at once, unless they concern only a connection still being prepared.
+**Lost connections.** A call survives three reconnects in a row without an answer in between, not counting those the engine announced; the next loss ends it with `reconnect_failed`. The same code ends it if no connection serves and the next one cannot be opened. A refusal, a provider error and depleted credit end the call at once, unless they concern only a connection still being prepared.
 
-**My notes in a call.** The notes that concern the call stay in view (§6.15 "Held notes"). New rows of another conversation may go to the vendor only while a note of mine links it to this room. The host checks this before it sends them. A provider skill checks once more at the write if it declares `LiveSession.checks_rows_at_write`; one that does not gets a row that is new to this call only later, with an ordinary request.
+**My notes in a call.** The notes that concern the call stay in view (§6.15 "Held notes"). New rows of another conversation may go to the vendor only while a note of mine links it to this room. The host checks this before it sends them. A provider skill that declares `LiveSession.checks_rows_at_write` checks once more at the write; any other gets a row that is new to this call only later, with an ordinary request.
 
 Code: `live_connections.py`, `live_context_view.py`, `skills/live_conversation/driver.py` (when to renew), `skills/gemini_live/plugin.py` (Gemini's signals).
 
@@ -60,11 +60,11 @@ Code: `live_connections.py`, `live_context_view.py`, `skills/live_conversation/d
 
 Tools run while the conversation continues. A tool call that the engine repeats under the same id gets the saved result; under a new id it runs again. A different tool call under a used id ends the live call with `tool_identity`. When the live call ends, a tool that has begun is waited for and recorded.
 
-**When I speak.** My human's words, a typed message in the room, the answer of another work in this room and as a rule a tool's result ask for my answer at once. Smaller news waits for a quiet moment. I may also speak first or stay silent. `end_call` lets me say goodbye; End or Stop starts nothing new.
+**When I speak.** My human's words, a typed message in the room, the answer of another work in this room and as a rule a tool's result ask for my answer at once. Smaller news waits for a quiet moment. I may also speak first or stay silent. `end_call` lets me say goodbye; my human's End or Stop starts nothing new.
 
-**What I see.** With `attend` I choose when shared pictures reach me: the latest with each turn, every new one or only when I ask. An engine that sees no pictures as a rule gets the path of the saved file.
+**What I see.** With `attend` I choose when shared pictures reach me: the latest with each turn, every new one or only when I ask. An engine that sees no pictures usually gets the path of the saved file.
 
-**On a slow line** pictures and the microphone share one connection. So a picture is as a rule only as large as the line can carry while holding speech back for about 0.4 seconds, and on a very slow line pictures pause while speech goes on. I am told when that happens. The browser's own upload to the server is not covered (issue #4782).
+**On a slow line** pictures and the microphone share one connection. So a picture is usually only as large as the line can carry while holding speech back for at most about 0.4 seconds, and on a very slow line pictures pause while speech goes on. I am told when that happens. The browser's own upload to the server is not covered (issue #4782).
 
 Code: `live_tool_lane.py`, `live_timing.py`, `skills/live_conversation/attention.py`, `skills/live_conversation/uplink.py` (slow line).
 
@@ -72,6 +72,6 @@ Code: `live_tool_lane.py`, `live_timing.py`, `skills/live_conversation/attention
 
 A name from the meeting platform is only a label on a caption and grants nobody any authority. It is given only if the platform reported the same participant through the whole recording. In a call with a meeting, speech that cannot be attributed counts as something heard there, never as words of my human.
 
-The Safety check must know what was said. Once an answer and all its tool calls are finished and I begin to answer newer speech, the guests' words that this answer covered leave its view, marked as left out; my human's instructions always stay.
+The Safety check must know what was said. Once an answer and all its tool calls are finished and I begin to answer newer speech, the guests' words that this answer covered leave Safety's view, marked as left out; my human's instructions always stay.
 
 Code: `skills/live_conversation/input_source.py`, `skills/live_conversation/driver.py`.

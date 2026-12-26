@@ -4,7 +4,7 @@ I send events to an open page over one socket (`/ws`) and replay none.
 
 ### WebSocket protocol
 
-`/ws` carries live events to a page and chat, commands and skills' messages from it. A page that was away reads what it missed through the routes of §4. Nothing that must last is told by the socket alone.
+`/ws` carries live events to a page and, from the page, chat, commands and messages for skills. A page that was away reads what it missed through the routes of §4. Nothing that must last is told by the socket alone.
 
 Code: `gateway/ws.py`, `gateway/contracts.py` (`WS_MESSAGE_TYPES`).
 
@@ -20,7 +20,7 @@ Code: `gateway/ws.py`, `gateway/contracts.py` (`WS_MESSAGE_TYPES`).
 
 **Files.** A message names its files by their stored names, never by a path. The server records their checksums, and a file changed afterwards is refused.
 
-**Panic** waits for no message or upload, but in a browser a slow handler of a skill on the same socket can delay it. If the browser's socket is closed or busy, the page sends nothing and tells my human to look at the computer where I run. It is never repeated, because a late Panic could stop newer work.
+**Panic** waits for no message or upload, but in a browser a slow handler of a skill on the same socket can delay it. If the browser's socket is closed or busy, the page sends nothing and tells my human to look at the computer where I run. Panic is never repeated, because a late one could stop newer work.
 
 Whoever writes from the page counts as my human (§4 "Who is let in").
 
@@ -39,6 +39,6 @@ Code: `supervisor/log_addressing.py`, `web/modules/chat_activity.js`.
 After a break the page keeps its content and draft and tries again. It then checks two things:
 
 - **The page.** My built-in page reloads if its version has changed or can no longer be told, if another interface is served, and once if the server keeps answering while the socket stays closed. An interface that replaces it handles its own updates. A failed read never reloads a page; while the socket is closed, 401 leads to the sign-in form.
-- **The data.** Chat messages, the waiting ones included, leave only when the server has named the same data profile; a button's command goes out at once. If it is another one, for example after a reset, the page drops the waiting ones and reloads. The browser keeps the draft and the tab's copies until this address serves the old data again.
+- **The data.** Chat messages, the waiting ones included, leave only when the server has named the same data profile, the id of the data it serves; a button's command goes out at once. If the profile is another one, for example after a reset, the page drops the waiting messages and reloads. The browser keeps the draft and the tab's copies and offers them again once this address serves the old data again.
 
 Code: `web/modules/ws.js`.

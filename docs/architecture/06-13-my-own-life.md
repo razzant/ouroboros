@@ -6,7 +6,7 @@ I wake (`set_next_wakeup`), improve my code (`toggle_evolution`) and ask for res
 
 **A wake** is an ordinary turn of Main that nobody typed, with Main's prompt, memory and tools. I read what has happened since the last wake, think, perhaps start work or write to my human, and end, often in silence. Silence is refused while my human waits for a reply.
 
-**When the next one comes.** One interval after the last one ended. I choose the interval with `set_next_wakeup`, else it is 3,300 seconds; the host keeps it between `OUROBOROS_BG_WAKEUP_MIN` and `OUROBOROS_BG_WAKEUP_MAX`. Messages, finished tasks and an available update do not bring a wake forward; they wait for it as facts. After a failed wake the interval doubles, as a rule up to four hours. A wake that is paused or waits holds back the next one. If none came, `toggle_consciousness(action='status')` shows the next time and the last skip.
+**When the next one comes.** One interval after the last one ended. I choose the interval with `set_next_wakeup`, else it is 3,300 seconds; the host keeps it between `OUROBOROS_BG_WAKEUP_MIN` and `OUROBOROS_BG_WAKEUP_MAX`. Messages, finished tasks and an available update do not bring a wake forward; they wait for it as facts. After a failed wake the interval doubles, as a rule up to four hours. A wake that is paused or waits holds back the next one. If no wake came, `toggle_consciousness(action='status')` shows the next time and the last skip.
 
 **What it reads:** among other things my closing note of the previous wake, the notes I marked for every wake, new events with their author, open question cards, and works that failed and that nobody has taken up. What a wake was shown counts as seen even if the wake fails later, except at a spending limit. Gaps are named.
 
@@ -28,17 +28,17 @@ Below Full my own work runs in Light mode, even in a Cyber Pro installation: it 
 
 Any task may read the schedules, and only a root may change them; a turn in an outside chat, or work for one, sees only the follow-ups of that chat and may only withdraw them.
 
-**The allowance** covers what my own life spent in the last 24 hours, helpers included. Zero means that it may spend nothing, and this stops free calls too. If the ledger cannot be read, nothing of my own starts. The late spending of a helper in a tree older than two days can be missed. The queue has `OUROBOROS_CONSCIOUSNESS_MAX_TASKS` places for new roots of my own; wakes take none. A wake that itself reaches the allowance or the total budget as a rule ends as Stopped. If a helper reached the allowance first, or the limit for one task stopped it, the wake pauses. Changed settings do not resume it; only my human's Resume does, and it raises the ceiling once, but only if the allowance caused the pause.
+**The allowance** covers what my own life spent in the last 24 hours, helpers included. Zero means that it may spend nothing, and this stops free calls too. If the ledger cannot be read, nothing of my own starts. The late spending of a helper in a tree older than two days can be missed. The queue has `OUROBOROS_CONSCIOUSNESS_MAX_TASKS` places for new roots of my own; wakes take none. A wake that itself reaches the allowance or the total budget as a rule ends as Stopped. If a helper reached the allowance first, or the wake reached the limit for one task, the wake pauses. Changed settings do not resume it; only my human's Resume does. If the allowance caused the pause, that Resume also lets the wake spend more, once.
 
 Code: `consciousness_authority.py` (the levels), `consciousness_allowance.py`, `consciousness_hold.py` (the end at a limit), `tools/followup.py` (schedules).
 
 ### Asking for a restart
 
-`request_restart` only asks. After "Restart requested." new independent work is held, but the restart may still be refused; after `RESTART_UNCONFIRMED` I must not claim even that. My wakes and Evolution wait too, while my human's messages and outside chats start as usual.
+`request_restart` only asks. If the answer is "Restart requested.", new independent work is held, but the restart may still be refused. If it is `RESTART_UNCONFIRMED`, I must not even claim that work is held. My wakes and Evolution wait too, while my human's messages and outside chats start as usual.
 
-When my own task has ended, a message of my human is as a rule saved ("Saved for execution after Restart.") and runs once after the start. The supervisor waits for running tasks up to `OUROBOROS_RESTART_DRAIN_MAX_SEC`, but not for turns in outside chats. Then what has a saved state as a rule goes on after the start, and other work ends as interrupted (§9).
+Once the task that asked has ended, a message of my human is as a rule saved ("Saved for execution after Restart.") and runs once after the start. The supervisor waits for running tasks up to `OUROBOROS_RESTART_DRAIN_MAX_SEC`, but not for turns in outside chats. Then what has a saved state as a rule goes on after the start, and other work ends as interrupted (§9).
 
-The request is dropped and held work starts if the task that asked fails or is stopped, unless it is a cycle of Evolution whose commit still waits to run, or if the server refuses ("Restart skipped: …"), for example because the checkout has local changes that could be lost. One gap remains: after an error while the checkout is switched or the workers are stopped, new work waits until somebody restarts the server.
+The request is dropped and held work starts if the server refuses ("Restart skipped: …"), for example because the checkout has local changes that could be lost. The same happens if the task that asked fails or is stopped, unless it is a cycle of Evolution whose commit still waits to run. One gap remains: after an error while the checkout is switched or the workers are stopped, new work waits until somebody restarts the server.
 
 Code: `server_restart.py`.
 
@@ -48,9 +48,9 @@ Evolution is my work on my own code by campaigns. A cycle starts only while a ca
 
 **One cycle** is an ordinary task with the usual tests, review and limits: at most one reviewed commit, then one request for a restart, or an honest end without a change. Each step needs its claim: the record of the campaign must still name this cycle, and no Stop may stand. A commit made in a copy of my body stays on this computer; one made in the running checkout is pushed only if its tests are green. The commit counts as taken into my body only when a later start runs it. With `OUROBOROS_EVOLUTION_AUTO_RESTART=false` it waits for my human's own Restart.
 
-**Cleaning up.** After a cycle in the running checkout that landed nothing or was stopped, the host as a rule puts uncommitted work into a stash, which can hold edits of others, and commits on a branch `evolution-leftover-…`. The card names the way back. After a Panic nothing is cleaned up.
+**Cleaning up.** After a cycle in the running checkout that landed nothing or was stopped, the host as a rule puts uncommitted work into a stash, which can hold edits of others, and keeps commits on a branch `evolution-leftover-…`. The card names the way back. After a Panic nothing is cleaned up.
 
-**A proposal after a task.** If my human turned on `OUROBOROS_POST_TASK_EVOLUTION`, a chooser, one paid model call, may propose one improvement after a finished task. It reads, among other things, the result, my backlog and the outcomes of past cycles. A yes as a rule becomes a campaign of one cycle. It is not asked, among others, after helpers, outside chats, wakes below Full and most work in Projects.
+**A proposal after a task.** If my human turned on `OUROBOROS_POST_TASK_EVOLUTION`, a chooser, one paid model call, may propose one improvement after a finished task. It reads, among other things, the result, my backlog and the outcomes of past cycles. A yes as a rule becomes a campaign of one cycle. The chooser is not asked, for example, after helpers, outside chats, wakes below Full and most work in Projects.
 
 **Stopping it.** My human stops Evolution with `/evolve off` or Stop campaign; this ends every queued or running cycle and drops a waiting proposal. After a stop by my human or a Panic only my human can start it again; I may lift a stop that I placed with `toggle_evolution`. An `OK` of that tool means only that my request is queued. If my human starts a campaign that my own life began, it becomes theirs, and the levels and the allowance above no longer bind it. The host pauses a campaign, and keeps it, among other cases in Light and when its restart was refused. Failed cycles never stop it.
 

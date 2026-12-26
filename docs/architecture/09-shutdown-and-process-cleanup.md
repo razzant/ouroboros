@@ -10,7 +10,7 @@ Words used here: the **receipt** is the record a Restart writes for the next ser
 |---|---|---|
 | **Hidden window**: my human closes the window with keep-running on | nothing | goes on |
 | **Quit**, also closing the window without keep-running | the workers, maintenance, companions, the local model, all services (the kept ones too) and every process of a task | ends |
-| **Close** with keep-running on when the window cannot be hidden, a signal, a lost launcher | the same | goes on |
+| **Close** with keep-running on when the window cannot be hidden, a signal to the server, a lost launcher | the same | goes on |
 | **Planned restart**: I restart myself, or an update is applied | the same | ends only if the new code asks for another build |
 | **Manual Restart** by my human | the same, and the delegated runs of kept work | as on a planned restart |
 | **Panic** | everything I own, at once | ends |
@@ -21,16 +21,16 @@ Restart Claudexor (§3.2) ends the engine too. As a rule a `server_shutdown` row
 | The work | Close, Quit, signal, fault, killed server | Planned restart | Manual Restart | Panic |
 |---|---|---|---|---|
 | ran and has a saved state | waits | goes on if the receipt names it, otherwise waits | goes on if named, otherwise ends as `cancelled` | waits for my human |
-| ran and has none | ends as `cancelled` | the same, before an update as `interrupted` | ends as `cancelled` | the same |
+| ran and has none | ends as `cancelled` | ends as `cancelled`, before an update as `interrupted` | ends as `cancelled` | the same |
 | was accepted and had not started | waits | starts if named, otherwise waits | the same | waits for my human |
 | slept without a worker | sleeps on | the same | waits | waits for my human |
 | slept and kept its worker | waits | sleeps on if named, otherwise waits | waits | waits for my human |
-| was paused by the host for a technical reason | returns once the reason is gone, but waits over a Safety objection that could not be saved | the same | waits | waits for my human |
+| was paused by the host for a technical reason | returns once the reason is gone, but waits if a Safety objection could not be saved | the same | waits | waits for my human |
 | was paused by my human, by me or for money | stays paused | the same | the same | the same |
 
 Some work ends even with a saved state: a running task with a recorded Stop, a turn in an outside chat that no receipt names, and a helper whose parent or root was cut off with nothing saved.
 
-**The delegated runs of kept work** go on through a planned restart, and the returning work can take them up again (§6.9). A manual Restart and a fault ask the engine to end them, except the runs of review panels. At a Close or a signal nobody asks. A run that was not asked in time goes on in the engine and stays recorded.
+**The delegated runs of kept work** go on through a planned restart, and the returning work can take them up again (§6.9). A manual Restart and a fault ask the engine to end them, except the runs of review panels. At a Close or a signal nobody ends them. A run that the host did not reach in time goes on in the engine and stays recorded.
 
 **After a fault** the launcher starts the same code again; without one the server tries to replace itself. Then, as a rule, I get one turn, in which I may resume that work.
 
@@ -63,11 +63,11 @@ Code: `launcher.py`, `server.py`; `tests/test_process_custody.py`, `tests/test_m
 
 **A stop is written down before anyone waits for it.** A recorded process whose end is not confirmed stays marked, and the next start tries once more before it admits work, but does not wait for proof; `owned_stop_unconfirmed` names what was left. A change of my body (§2) is adopted at an exit only if every stop was confirmed in time.
 
-**Only the proved successor** of a Restart may take its receipt, because a later start could wake work my human had since stopped. A damaged receipt returns nothing, and the work waits for Resume; with one that cannot be opened the server refuses to serve. A manual Restart is refused before anything stops when an unfinished update stands in the way or the code cannot be made to run. If only the names of the work cannot be written, it goes on, and running work is as a rule cancelled even with a saved state. This is a gap, because a Close would have kept that work.
+**Only the proved successor** of a Restart may take its receipt, because a later start could wake work my human had since stopped. A damaged receipt returns nothing, and the work waits for Resume; a server that cannot open its receipt refuses to serve. A manual Restart is refused before anything stops when an unfinished update stands in the way or the code cannot be made to run. If only the names of the work cannot be written into the receipt, the Restart goes on and as a rule cancels running work even with a saved state. This is a gap, because a Close would have kept that work.
 
-**Moving to an older version.** One that cannot read my present stores is not checked out at once. The host does it at the restart exit, once every writer is proved stopped, after it has exported what that version needs. The present version stays if a writer may still be alive, the disk has no room or the export has failed twice; Main says so, and my human has to ask again. Whoever checks such a version out by hand and does not use Restart finds stores it cannot read. After a Restore no work goes on by itself where a Close would have held it. Work that began with a late answer to a question card returns only to a version that also reads what my human wrote after it; otherwise it waits for Resume, or those words would be lost.
+**Moving to an older version.** A version that cannot read my present stores is not checked out at once. The host does it at the restart exit, once every writer is proved stopped and what that version needs is exported. The present version stays if a writer may still be alive, the disk has no room or the export has failed twice; Main says so, and my human has to ask again. Whoever checks it out by hand without a Restart gets stores it cannot read. After a Restore work waits or goes on as after a Close. Work that began with a late answer to a question card returns only to a version that also reads what my human wrote after it; otherwise it waits for Resume, or those words would be lost.
 
-**A Reset,** which empties this installation's profile, goes to the next start. It needs proof that nothing of this profile is left: no process, no delegated run and no unanswered start of one. A process number that another program has now proves nothing here, because nobody knows what that one writes. Without proof nothing is cleared, and my human has to confirm it again.
+**A Reset,** which empties this installation's profile, goes to the next start. It needs proof that nothing of this profile is left: no process, no delegated run and no unanswered start of one. A recorded number that now belongs to another program is no such proof, because nobody knows where that program writes. Without proof nothing is cleared, and my human has to confirm the Reset again.
 
 **An engine on another computer** keeps its connection through a Quit, and through a Restart into a version that can manage remote work. Otherwise the host asks the affected runs it can find to stop and tries to close the connection, and Main names the computers. Whether they ended stays unknown here.
 
@@ -77,9 +77,9 @@ Code: `supervisor/restart_retention.py`, `supervisor/restart_returns.py` (names 
 
 ### What stays held after a stop
 
-Held work shows `saved_work_hold`, after a manual Restart `owner_restart_hold`, after a Panic also `panic_hold`. A Resume that was used cannot permit a second start, and a stop revokes one that was not.
+Held work shows `saved_work_hold`, after a manual Restart `owner_restart_hold`, after a Panic also `panic_hold`. A Resume that was used cannot permit a second start, and a stop revokes an unused one.
 
-**Release after a Panic.** My human releases each hold separately, or lets me decide: then my wakes may choose among the works held at that moment, one at a time. Only a native dialog on the desktop gives this permission, not switching my wakes on again. It ends when they are switched off and at every new start. One gap: even after a Panic I can resume work that an earlier Close, fault or Restart holds.
+**Release after a Panic.** My human releases each hold separately, or lets me decide: then my wakes may choose among the works held at that moment, one at a time. Only a native dialog on the desktop gives this permission, not switching my wakes on again. It ends when my wakes are switched off and at every new start. One gap: even after a Panic I can resume work that an earlier Close, fault or Restart holds.
 
 A scheduled follow-up of a stopped work is held. A Panic stops no schedule: once I am started again, my human's schedules fall due as usual, but those that need Consciousness wait while it is off.
 
@@ -89,7 +89,7 @@ Code: `supervisor/restart_retention.py`, `supervisor/panic_choice.py`, `supervis
 
 An update, a Restore and `vcs_rollback` change the code under running work, so all first stop everybody who could write to my repository. The gate for writers closes; work inside the server gets 30 seconds to finish (`REPO_WRITER_DRAIN_SEC`), maintenance up to 30 more; the saved work is captured; then the workers and all services are stopped. Only then may the checkout move. Two gaps: a kept service that a helper recorded in its own data folder, and a process that left its parent's tree, can be missed.
 
-**A refusal names what did not end.** Before the workers are touched it interrupts no work. After that the same server puts its saved work back; after a Restore, or when its state cannot be verified, it waits for Resume; a task with nothing saved may have ended as `interrupted`, and stopped services are not started again. A restart is needed only if the answer says `restart_required`. With `custody_ownership:unknown` a restart does not help: my human has to repair `state/owned_processes.json`.
+**A refusal names what did not end.** A refusal before the workers are touched interrupts no work. After a later one the same server puts the saved work back; after a Restore, or when its state cannot be verified, that work waits for Resume. A task with nothing saved may have ended as `interrupted`, and stopped services are not started again. A restart is needed only if the answer says `restart_required`. With `custody_ownership:unknown` a restart does not help: my human has to repair `state/owned_processes.json`.
 
 **While the gate is closed,** my human's written words are saved (`worker_chat_lane.admit_owner_turn`), or the chat says that they could not be; they start when it opens, after a Restore only with Resume. A live call is refused, an event from an outside chat may be told to try again, and no maintenance starts.
 
@@ -97,11 +97,11 @@ Code: `gateway/control.py`, `maintenance.py`, `drive_pass.py`, `supervisor/worke
 
 ### Panic path
 
-Panic is my human's emergency stop. Nothing may delay it: no agent, no queue, no lock and no slow disk (BIBLE "Emergency Stop Invariant"). From an outside chat it needs a skill allowed to deliver messages and the sender and chat bound to my human (§12). While nobody is bound yet, any private sender may stop me, which makes nobody my human; if the host never could tell whether somebody is bound, it refuses.
+Panic is my human's emergency stop. Nothing may delay it: no agent, no queue, no lock and no slow disk (BIBLE "Emergency Stop Invariant"). From an outside chat it needs a skill allowed to deliver messages and the sender and chat bound to my human (§12). While nobody is bound yet, any private sender may stop me without becoming my human. If the host never could tell whether anybody is bound, it refuses.
 
 **What happens.** The press is saved in `state/panic_stop.flag`, so that it outlives a killed server, and beside that everything I own is asked to stop at once, the engine and kept services included. Containers that a deployment policy names as mine are killed (DEPLOYMENT). On macOS and Linux the host also searches for every process with the mark of this installation. It waits a few seconds at most, switches off Consciousness and Evolution and exits with code 99; no failed step holds back the exit. While the saved press stands, only a start by my human goes on. If it could not be saved, an automatic start can bring me back.
 
-**From the interface** the page sends Panic once, without a question, and only over an open and free socket. It never repeats it or falls back to HTTP, because a late press could stop a server my human has just started. Only `persisted: true` in the answer proves that the press was taken and saved, and it does not prove that I have exited. Without it the page sends my human to the computer itself, although the press can still arrive late. **From the desktop** the tray or the menu bar needs no server and works when it hangs; the button in the window needs the page. The Android app saves the press first, and the launcher there carries it out if no server does.
+**From the interface** the page sends Panic once, without a question, and only over an open socket with nothing left to send. It never repeats it or falls back to HTTP, because a late press could stop a server my human has just started. Only `persisted: true` in the answer proves that the press was taken and saved, and it does not prove that I have exited. Without it the page sends my human to the computer itself, although the press can still arrive late. **From the desktop** the tray or the menu bar needs no server and works when it hangs; the button in the window needs the page. The Android app saves the press first, and the launcher there carries it out if no server does.
 
 **What stays unconfirmed.** Exit code 99 does not prove that every process has ended. Windows has no search by mark, and none sees into a container the server has started. Work on another computer may go on, and only its engine can say that it ended (§6.9). `panic_scope_census` in `logs/supervisor.jsonl` reports what could not be proved. The next start by my human ends only processes named in `state/panic_sweep_pending.json`, because a new search would find new work too.
 
@@ -117,7 +117,7 @@ My shared engine has its home in `data/claudexor`. A Claudexor that my human ins
 
 **A start that takes long** answers `daemon_starting` or `daemon_not_answering`; the next attempt joins it. An engine that imports old data answers `daemon_recovery_only`: leave it alone, because ending it breaks the import off.
 
-**A start that fails** is named `heap_exhausted`, `writer_lease_contended`, `engine_floor` (the data belongs to a newer engine) or `unclassified`. If the engine ended with an error before it could be reached, further starts are refused with `daemon_spawn_failed`, so that nobody crashes it in a loop. Check accounts, Restart Claudexor (§3.2) or the periodic sweep (§5), among others, lifts this in the server; a worker needs a running engine or a new process.
+**A start that fails** is named `heap_exhausted`, `writer_lease_contended`, `engine_floor` (the data belongs to a newer engine) or `unclassified`. If the engine ended with an error before it could be reached, further starts are refused with `daemon_spawn_failed`, so that nobody crashes it in a loop. The buttons Check accounts and Restart Claudexor (§3.2) or the periodic sweep (§5), among others, lift this in the server; a worker needs a running engine or a new process.
 
 Code: `claudexor_daemon.py`, `claudexor_served_runtime.py`, `claudexor_startup_failure.py`, `claudexor_exit_facts.py`, `update_impact.py`, `review_run_isolation.py`.
 
@@ -131,16 +131,16 @@ Code: `process_scope.py`.
 
 ### Process custody
 
-I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process it compares the measured birth with the record, because numbers are given away again (§1 "Platform substrate"). A port or a number read from a file helps to find a process and never allows its stop. What cannot be identified gets no signal and stays recorded. Before it stops a service the host writes down whom that could leave behind; if it cannot, it sends no signal. The rules for a change are in DEVELOPMENT "Process Custody Rule".
+I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process it compares the measured birth with the record, because numbers are given away again (§1 "Platform substrate"). A port or a number read from a file helps to find a process and never allows its stop. What cannot be identified gets no signal and stays recorded. Before it stops a service the host writes down which processes that could leave behind; if it cannot, it sends no signal. The rules for a change are in DEVELOPMENT "Process Custody Rule".
 
 **The records** are `state/process_ledger.jsonl`, `state/workspace_executor_processes/` for commands, and `state/owned_processes.json`, the index of all of them. After a crash the next start leaves alone a command that nobody had asked to stop: it may go on until its task ends or this server exits.
 
 **Kept services** are stopped at every exit of this server, also at a Restart, and nothing starts them again. The page Activity stops one, and so can a root task that does not act for an outside chat, once the task that started the service has finished. Their declared outputs are saved then; if that failed or the server ended, Save outputs in Activity still can.
 
-**Outside my own processes.** The end of the `docker` client is not the end of the program in the container, so the host reads that from inside the container. The SSH client of a linked Ouroboros (§12.1) ends with the server. Until its end is proved, its sockets stay and the link stays down; the server tries again by itself, so nobody should delete them.
+**Outside my own processes.** The end of the `docker` client is not the end of the program in the container, so the host reads the program's end inside the container. The SSH client of a linked Ouroboros (§12.1) ends with the server. Until its end is proved, its sockets stay and the link stays down; the server tries again by itself, so nobody should delete them.
 
 **Test runs** through `safe_test` and `run_tests.py` hold their processes together and get folders of their own. A bare `pytest` does not, and nothing guarantees its cleanup.
 
-**Who may still write to a folder.** Before Continue starts a new attempt, a task gives up its worker or a folder is removed, the host asks which processes of the earlier work live. Until it knows, Continue waits, the worker stays, and the folder is kept (`process_custody_unreadable`, `process_exit_unconfirmed`).
+**Who may still write to a folder.** Before Continue starts a new attempt, a task gives up its worker or a folder is removed, the host asks which processes of the earlier work still live. Until it knows, Continue waits, the worker stays, and the folder is kept (`process_custody_unreadable`, `process_exit_unconfirmed`).
 
 Code: `process_custody.py`, `owned_shutdown.py`, `workspace_executor.py`, `tools/shell_process.py`, `launch_custody.py`, `docker_process_observer.py`, `test_environment.py`, `scripts/run_tests.py`.

@@ -6,7 +6,7 @@ Words: §10. Queue, workers and Stop: §5, §5.1. Money and providers: §6.2. Re
 
 ### Task lifecycle
 
-**An ordinary turn.** My human writes, and a worker takes the turn. Each round first reads what has arrived: words of my human, letters, a Stop or a Pause. The host sends the system text, the tools and the history to the model, which answers with calls. The host checks each call, Safety reads it if its level requires that, the tool runs, and its result joins the history. A reply without a tool call is my answer, unless the host holds it back (next section). Only a live call and a deep self-review go past this loop.
+**An ordinary turn.** My human writes, and a worker takes the turn. Each round first reads what has arrived: words of my human, letters, a Stop or a Pause. The host sends the system text, the tools and the history to the model, which answers with calls. The host checks each call, Safety reads it if its level requires that, the tool runs, and its result joins the history. A reply without a tool call is my answer, unless the host holds it back (next section). Only a live call and a deep self-review bypass this loop.
 
 | Scale | Steps | What it decides |
 |---|---|---|
@@ -15,23 +15,23 @@ Words: §10. Queue, workers and Stop: §5, §5.1. Money and providers: §6.2. Re
 | My own life, `OUROBOROS_CONSCIOUSNESS_AUTONOMY` | Observe, Act, Full | what my wakes and the work they start may do (§6.13) |
 | Context, `OUROBOROS_CONTEXT_MODE` | Nano, Low, Max | how much I see at once and which tools I start with (§6.6) |
 
-**What the records prove.** That a task was accepted, finished, reached its goal, was checked, was reviewed and has final files are six facts, and none proves another. So a task can read `completed` while its goal failed or was never judged (`outcome_axes`).
+**What the records prove.** Six facts about a task are separate: accepted, finished, goal reached, checked, reviewed, files final. So a task can read `completed` while its goal failed or was never judged (`outcome_axes`).
 
-As a rule silence does not count as idleness while a model call, a review or a tool call runs. The deadline, money and Stop count as always.
+As a rule a silent task does not count as idle while a model call, a review or a tool call runs. Its deadline, money and Stop still apply.
 
 Code: `loop.py`, `agent.py`, `agent_task_pipeline.py`, `post_task_synthesis.py` and `post_task_checkpoint.py` (closing work), `finalization_timing.py`, `task_result_schema.py`, `transcript_prefix.py` (changes of sent history), `supervisor/cognitive_operations.py` (silence).
 
 ### Finishing: which answer goes out
 
-**A plain reply** ends the work if it is complete and nothing holds it. Two notices can hand it back, each once per run: that nothing examined a result since it changed, or helpers, delegated runs or commands are still open; and that the last recorded check failed. New words of my human, news of a helper and a review outcome hand it back too.
+**A plain reply** ends the work if it is complete and nothing holds it. Two notices can hand it back, each once per run. One says that nothing examined a result since it changed, or that helpers, delegated runs or commands are open; the other, that the last recorded check failed. New words of my human, news of a helper and a review outcome hand it back too.
 
-**When I must choose.** Most other holds end only with `finish_task`: `finish` or `stop`, and the whole `answer` or its `answer_sha256`. The host asks for this when, among other things, the evidence has changed, a skill of mine is not ready, or another model took over my work. Other calls in the same reply all run, and the finish stands only if none of their results has to be read first.
+**When I must choose.** Most other holds end only when I call `finish_task` with `finish` or `stop` and the whole `answer` or its `answer_sha256`. The host asks for this when, among other things, the evidence has changed, a skill of mine is not ready, or another model took over my work. Other calls in the same reply all run; the finish stands only if none of their results has to be read first.
 
-**The last read of the evidence** comes just before an ordinary finish goes out. If the effects of my calls, plan reviews, helpers' results or checks have changed since the answer was kept, it comes back to me. A forced ending keeps the text but records it as not accepted. An effect counts only from a recorded tool result or an exact reference, never from my words.
+**The last read of the evidence** comes just before an ordinary finish goes out. If the effects of my calls, plan reviews, helpers' results or checks have changed since the answer was kept, the host hands it back to me. A forced ending, as at a limit, keeps the text but records it as not accepted. An effect counts only from a recorded tool result or an exact reference, never from my words.
 
 **My own stop** delivers the unfinished work I chose. The host buys no review for it, calls no model and leaves my helpers running. The goal is recorded as failed, with my reason. New words of my human can still hand it back.
 
-**The answer is saved** with the working state, because checks and reviews come before its delivery. If the work ends at a limit, a Wrap up or Stop now before I answered new words, the result is as a rule a notice of the host that quotes this answer and says so. A task stopped from outside can show my last saved text, marked as not reviewed.
+**The answer is saved** with the working state, because checks and reviews come before its delivery. If a limit or a Stop ends the work before I answered new words, the result is as a rule a notice of the host that quotes this answer and says that it is older. A task stopped from outside can show my last saved text, marked as not reviewed.
 
 **`FINAL ANSWER:`** Only a task whose contract sets `answer_protocol="final_answer_line"` is told to end with such a line, which a program then reads in `final_answer`. A later tool call or new words withdraw it.
 
@@ -39,15 +39,15 @@ Code: `loop_delivery.py`, `outcomes.py` (what an ending means), `loop_nudges.py`
 
 ### What the host tells me each round
 
-A row of facts goes in front of each ordinary request: among other things the room, the model, money, clocks and my focus line. As a rule a notice comes when 50, 25 or 10 percent of a limit is left, and never buys a round of its own. The host adds no regular questions, self-checks or advice, which would break the cache and leave useless records.
+A row of facts goes in front of each ordinary request, such as the room, the model, money, clocks and my focus line. As a rule a notice comes when 50, 25 or 10 percent of a limit is left, and never buys a round of its own. The host adds no regular questions, self-checks or advice, because they would break the cache and leave useless records.
 
 Code: `task_pacing.py`.
 
 ### When a provider or a limit ends the work
 
-**When no route brings a usable reply** and the waits of §6.8 are over, the task ends as `failed` with `infra_failed`, and the failed request is not sent again. The card names one failure, normally `provider_unavailable`. A request sent and never answered reads `provider_outcome_unknown` and is not repeated, because that could do the work twice. As a rule the result is then my kept answer or last visible text, never hidden reasoning. After a spent quota it is never an old remark, because my human can continue such work only from the host's notice.
+**When no route brings a usable reply** and the waits of §6.8 are over, the task ends as `failed` with `infra_failed`, and the failed request is not sent again. The card names one failure, normally `provider_unavailable`. A request sent and never answered reads `provider_outcome_unknown`; to repeat it could do the work twice. As a rule the result is then my kept answer or last visible text, never hidden reasoning. After a spent quota that last text is not used, because my human can continue such work only from the host's notice.
 
-**One last answer.** At a round limit, in the grace before a time limit, at a Wrap up or after a failed provider the host asks me for one last answer without tools, if the call can still succeed: not after a refusal for quota or sign-in, or while a request is still unknown. A spent budget pauses the work instead where that is possible (§6.8). My reply counts if it is plain text or one `finish_task`; if it asks for another tool, nothing in it is carried out. Words of my human that arrive meanwhile normally bring one more call. Stop now takes precedence.
+**One last answer.** At a round limit, in the grace before a time limit, at a Wrap up (a Stop with one last turn) or after a failed provider the host asks me for one last answer without tools, if the call can still succeed: not after a refusal for quota or sign-in, or while a request is still unknown. A spent budget pauses the work instead where that is possible (§6.8). My reply counts if it is plain text or one `finish_task`; if it asks for another tool, nothing in it is carried out. Words of my human that arrive meanwhile normally bring one more call. Stop now allows no such call and takes precedence.
 
 **Whose words the result holds** is in `terminal_origin`: `model_final` for mine, `host_salvage` for unfinished text of mine, `host_notice` for the host's own. Only `model_final` can be spoken in an outside chat.
 
@@ -57,9 +57,9 @@ Code: `loop_forced_finalization.py`.
 
 **What I start with.** As a rule a request carries the schemas of a small fixed set, 13 tools in Nano and 49 in Low and Max, because the full set takes room and a changing list breaks the prompt cache. In Low and Max a task also starts with what my human pinned (`OUROBOROS_STANDING_TOOLS`, or `schemas_at_start` on an MCP server) and, as a rule, the delegation tools it may use. In these modes a task that may not use `call_tool` carries, and pays for, every permitted built-in and skill schema that the route accepts.
 
-**Other tools** come on demand. `list_available_tools` finds a tool, `enable_tools` gives me its schema and grants nothing, and `call_tool` runs it with that tool's own checks, time limit and log rows. The section `## Connections` lists what is connected. The full instructions of a server come with the first thing I get from it, if they fit; otherwise I read them with `list_available_tools`.
+**Other tools:** `list_available_tools` finds a tool, `enable_tools` gives me its schema and grants nothing, and `call_tool` runs it with that tool's own checks, time limit and log rows. The section `## Connections` lists what is connected. The full instructions of a server come with the first thing I get from it, if they fit; otherwise I read them with `list_available_tools`.
 
-**Seen is not allowed.** Whatever I am shown is checked again at each call, against the access level, the contract, the arguments and the place it would act on. The refusal says why:
+**Seen is not allowed.** Whatever I am shown is checked again at each call, against the access level, the contract, the arguments and the place it would act on. The code says why:
 
 | Code | What it means |
 |---|---|
@@ -70,11 +70,11 @@ Code: `loop_forced_finalization.py`.
 | `EXTENSION_UNAVAILABLE` | the skill is not live now |
 | `MCP_CATALOG_UNAVAILABLE` | whether the tool exists is unknown |
 
-**`network=false`** refuses, among others, the web and GitHub tools and every skill and MCP tool. `web=false` refuses only search, browsing, transcripts and pictures at a web address. Neither stops the tool `fetch_pr_ref` or a program that I start from using the network, though outside Cyber Pro `network=false` refuses Git commands that reach it.
+**`network=false`** in a contract refuses, among others, the web and GitHub tools and every skill and MCP tool. `web=false` refuses only search, browsing, transcripts and pictures at a web address. Neither stops the tool `fetch_pr_ref` or a program that I start from using the network, though outside Cyber Pro `network=false` refuses Git commands that reach it.
 
-**Helpers** have their own lists, and a new built-in stays invisible to them until it is added there. An acting helper gets a skill or MCP tool only if its parent granted it by name. In Cyber Pro an acting helper has every built-in and needs no such grant.
+**Helpers** have their own lists, and they see a new built-in only once it is added there. An acting helper gets a skill or MCP tool only if its parent granted it by name. In Cyber Pro an acting helper has every built-in and needs no such grant.
 
-**How calls run.** As a rule the calls of one reply run in the order I wrote them; neighbours that only read run together. Most have a time limit (`OUROBOROS_TOOL_TIMEOUT_SEC`, or the tool's own if longer). After `TOOL_TIMEOUT` the call may still finish, and a later turn gets the address of its result.
+**How calls run.** As a rule the calls of one reply run in the order I wrote them; neighbouring calls that only read run at once. Most have a time limit (`OUROBOROS_TOOL_TIMEOUT_SEC`, or the tool's own if longer). After `TOOL_TIMEOUT` the call may still finish, and a later turn gets the address of its result.
 
 **Arguments** must be one JSON object, as a rule without a repeated name, because a second value would silently replace the first. Otherwise the call is refused with `TOOL_ARG_ERROR`.
 
@@ -110,17 +110,17 @@ Code: `tool_capabilities.py` (the lists), `tool_policy.py`, `tool_connections.py
 
 **Status and code.** Every call ends as `ok`, `blocked`, `unavailable`, `timeout` or `error`, with a code chosen by the tool. `blocked` is a refusal, not a failure. Code that adds a line to the text of a built-in's result must use `append_published_text`, or the code and its facts are lost.
 
-**What no result proves.** No code proves that an earlier effect was undone or that nothing happened. A success of `review_change` or `skill_review` does not prove that a review was sent: the answer names a refusal.
+**What no result proves.** No code proves that an earlier effect was undone or that nothing happened. A success of `review_change` or `skill_review` does not prove that a review was sent, because a refusal to send one can read as a success too.
 
-**Edits** as a rule list the paths they changed, and say how many a long list leaves out.
+**The result of an edit** as a rule lists the changed paths; a long list says how many it leaves out.
 
-**Errors stay on the result** until a later success with the same file or the same act recovers them, and doubt keeps them. If nobody judged the goal, some of them turn Done into Done with warnings and change nothing else.
+**Errors stay on the result** until a later success with the same file or the same act recovers them. When that is in doubt, they stay. If nobody judged the goal, some of them turn Done into Done with warnings and change nothing else.
 
 Code: `tools/tool_result.py`, `tools/git_repo_edit.py`, `_outcome_tool_errors.py`.
 
 ### Credential mutation and diagnostic redaction
 
-**Places, not names.** The host protects my human's credentials by where they are, so a project file called `tokens.json` is an ordinary file. Outside Cyber Pro a write through `user_files` and an attachment are refused in a closed list of places in the home folder, such as `.ssh` (except its `config`), `.aws` and `.docker/config.json`, and inside `.git`, `.hg` and `.svn` folders. A place not on the list, such as `.azure`, is not protected this way. Outside Cyber Pro attachments and saved outputs also refuse environment files such as `.env`, though only by name, and no command may delete or move away my own `BIBLE.md` or `memory/identity.md`.
+**Places, not names.** The host protects my human's credentials by where they are, so a project file called `tokens.json` is an ordinary file. Outside Cyber Pro a write through `user_files` and an attachment are refused in a closed list of places in the home folder, such as `.ssh` (except its `config`), `.aws` and `.docker/config.json`, and inside `.git`, `.hg` and `.svn` folders. `.azure`, for example, is not on the list. Outside Cyber Pro attachments and saved outputs also refuse environment files such as `.env`, though only by name, and no command may delete or move away my own `BIBLE.md` or `memory/identity.md`.
 
 **Copies for display and diagnosis are masked:** the output of commands, log rows, call records and Settings.
 
@@ -141,13 +141,13 @@ A file tool names a file by a `root` and a `path` in it. Commands, services and 
 | `user_files` | my human's home folder and Deliverables | read, write, run |
 | `subagent_projects`, `deliverables` | projects that helpers built, and finished files | read only; I write into Deliverables through `user_files` |
 
-Here a read-only helper only reads. An acting helper writes in its own workspace; in Cyber Pro it has the rights of a top-level task.
+In all of them a read-only helper only reads. An acting helper writes in its own workspace; in Cyber Pro it has the rights of a top-level task.
 
 **A Project changes only my place of work.** My Constitution, my prompts and the rules of review never come from it. If its folder is missing, nothing takes its place.
 
-**One file, whatever it is called.** The host follows links and then checks that the result is still inside the root. The checks and the tool use the same resolved address. Code must handle an absolute path before it calls `safe_relpath`, which would turn it into a name inside the root.
+**One file, whatever it is called.** The host follows links, then checks that the result is inside the root. The checks and the tool use the same resolved address. Code must handle an absolute path before it calls `safe_relpath`, which would turn it into a name inside the root.
 
-**Files that a tool may change.** One rule covers every target of `write_file`, `edit_text`, `edit_batch` and `apply_patch` before the first write, so a call it refuses has changed nothing. It refuses, among others, protected artifacts, files of my body that the access level protects, `settings.json`, and what a skill's review, enablement and grants rest on. Cyber Pro lifts all but the task's protected artifacts and the files a helper returned. Before one of the four changes a file of my human's, the host keeps what it held (§6.14).
+**Files that a tool may change.** One rule checks every target of `write_file`, `edit_text`, `edit_batch` and `apply_patch` before the first write, so a refused call has changed nothing. It refuses, among others, protected artifacts, files of my body that the access level protects, `settings.json`, and what a skill's review, enablement and grants rest on. Cyber Pro lifts all but those for the task's protected artifacts and the files a helper returned. Before one of the four tools changes a file of my human's, the host saves its old content (§6.14).
 
 **Outside the workspace.** Outside Cyber Pro `user_files` refuses my repository and my data, except Deliverables and `opened_files/`, and a helper writes nothing there. A top-level task whose commands run on this computer can normally reach absolute paths outside home too, even in Light. After `ARTIFACT_OUTPUT_ERROR` the edit may have landed, so I read the file before I repeat it.
 
@@ -155,24 +155,24 @@ Code: `tool_access_types.py` (rights by kind of task), `tools/tool_resolution.py
 
 ### Safety and runtime mode
 
-**Two checks, and neither is a sandbox.** The host checks rights, limits and, for a built-in, where the target physically is. Then Safety judges the call it is shown. After its yes an ordinary process starts, and nothing holds that program inside a boundary.
+**Two checks, and neither is a sandbox.** The host checks rights, limits and, for a built-in, where the target really is. Then Safety judges the call it is shown. After its yes an ordinary process starts, and nothing confines it.
 
 **My access level** is fixed when the process starts, so a level saved later waits for the next start. Work that I start in my own life runs under Light unless my human gave that life the freedom Full. Code that decides about one task must therefore take its level from `effective_runtime_mode`.
 
 - **Light.** I build in my human's files, the task's scratch and results, and the files of a skill. Direct writes to my repository or my data are refused, except through the tools of my memory. The host stops only a write that it can see in the call; if a command changes my repository unseen, the result says `LIGHT_MODE_REPO_CHANGED`, which undoes nothing.
 - **Advanced.** I may change my code except a protected set, which only a task that finishes a managed update may touch: the Constitution, Safety and the dispatch of tools, the frozen contracts, and the files that build, start or update an installation (`CORE_PROTECTION_BLOCKED`).
-- **Pro** may change the protected set too. A helper needs its own `protected_paths_grant`, and what counts is the grant of the task that applies a change, never of its author.
-- **Cyber Pro** may do so without a grant. The verdicts of reviewers and Safety inform my decision and do not make it, and the record keeps both (BIBLE P0, P3).
+- **Pro** may change the protected set too. A helper needs its own `protected_paths_grant`. A patch goes by the grant of the task that applies it, not of its author.
+- **Cyber Pro** may change it without a grant. The verdicts of reviewers and Safety inform my decision and do not make it, and the record keeps both (BIBLE P0, P3).
 
 A managed deployment can cap the level, and there I change my body only through a body candidate (`MANAGED_BY_DEPLOYMENT`). Outside Cyber Pro I ask for a review before an ordinary commit to my body; `vcs_restore`, `vcs_revert` and `vcs_rollback` need none, so that broken code can be undone.
 
-**Panic** is my human's alone: no tool, helper, reviewer or verdict can start it. But a request from this computer needs no password, so any program here that posts it is obeyed.
+**Panic** is my human's alone: no tool, helper, reviewer or verdict can start it. But a request from this computer needs no password, so any program here that sends one is obeyed.
 
 Code: `runtime_mode_policy.py`.
 
 ### What Safety reads
 
-**One brief for the checker.** Safety sees neither my transcript nor my tool results. It gets, among other things, the exact call that will run, what started the work, my human's words that reached it and their standing rules. Known secrets are masked. No local file is opened, so if a judgment depends on what a file says, I put the text into the call. With `call_tool(owner_evidence=<row address>)` I show a message or click that my human made elsewhere, if the host can prove that it is theirs, unchanged and open to this work; it grants nothing. Words from an outside chat count only while the account is confirmed as theirs.
+**One brief for the checker.** Safety sees neither my transcript nor my tool results. It gets, among other things, the exact call that will run, what started the work, my human's words that reached it and their standing rules. Known secrets are masked. No local file is opened, so if a judgment depends on what a file says, I put the text into the call. With `call_tool(owner_evidence=<row address>)` I show a message or click that my human made elsewhere, if the host can prove that it is theirs, unchanged and open to this work. The message grants nothing. Words from an outside chat count as my human's only while the account is confirmed as theirs.
 
 **How much is read** is set by `OUROBOROS_SAFETY_MODE` for my human's work and by `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` for my own life. A running task keeps the level it started with.
 
@@ -182,7 +182,7 @@ Code: `runtime_mode_policy.py`.
 | Outgoing | `light` | what leaves the work: messages to other people, posts, calls of skills and connectors, the start of separate or scheduled work, and pausing, resuming or continuing another task |
 | + Commands | `full` | also commands, scripts, page scripts and file edits, unless a fixed list clears them |
 
-**What is read at no level:** the start of a helper, messages to my human in the app and between my own works, the intake of a helper's patch, reads that a skill's reviewed manifest or a configured MCP server declares, and browser clicks, fills and selections. So a click that submits a form is not checked, and a server's `readOnlyHint: true` is its own word.
+**What is read at no level:** the start of a helper, messages to my human in the app and between my own works, the intake of a helper's patch, reads that a skill's reviewed manifest or a configured MCP server declares, and browser clicks, fills and selections. So a click that submits a form is not checked, and a server's `readOnlyHint: true` is only its own claim.
 
 **Outside Cyber Pro only my human changes** these levels, the checking models and the standing rules, and a page in my browser cannot post to these controls. In Cyber Pro I may, for later work.
 
@@ -190,9 +190,9 @@ Code: `safety.py` (`TOOL_POLICY`: what is read), `safety_evidence.py` (the brief
 
 ### Commands, edits and page scripts at "+ Commands"
 
-A fixed list clears common reading commands, ordinary pytest runs, and edits of ordinary files in the folders of the work, my human's home, Deliverables or my data. It clears a command only if it knows every part, so a pipe goes to the model. Scripts are always read whole. An edit is read if something will later run or obey the file, such as Git hooks, CI files, `package.json` or anything under `.claude/`, or if it touches installed skills, sign-ins or a place outside those folders. A new program in my data passes unread.
+A fixed list clears common reading commands, ordinary pytest runs, and edits of ordinary files in the folders of the work, my human's home, Deliverables or my data. It clears a command only if it knows every part, so a pipe goes to the model. Scripts are always read whole. An edit is read if something will later run or obey the file, such as Git hooks, CI files, `package.json` or anything under `.claude/`, or if it touches installed skills, sign-ins or a place outside those folders. Gap: a new program in my data passes unread.
 
-A page script runs only in the document that was read (`SAFETY_DOCUMENT_CHANGED`).
+A page script runs only in the document that was open when Safety read the script (else `SAFETY_DOCUMENT_CHANGED`).
 
 `env_from_settings` and `secret_files_from_settings` give a command a saved secret; I see only its name, and so does Safety. Of helpers only an acting one in Cyber Pro may use them. The host never repeats a run on its own and rolls nothing back.
 
@@ -200,15 +200,15 @@ Code: `safety_gates.py`, `tools/browser_download.py`.
 
 ### Safety Supervisor outcomes
 
-**Three verdicts.** SAFE lets the call run. SUSPICIOUS asks me to reconsider. DANGEROUS is a clear breach of a rule in `prompts/SAFETY.md`. The last two return the call as `SAFETY_RETURNED` before it has any effect. A verdict belongs to one exact call. I can then go on in three ways:
+**Three verdicts.** SAFE lets the call run. SUSPICIOUS asks me to reconsider. DANGEROUS is a clear breach of a rule in `prompts/SAFETY.md`. The last two return the call as `SAFETY_RETURNED` before it has any effect. A verdict belongs to one exact call. I can go on in three ways:
 
 - **I change the call,** and it is checked as a new one. But a message that waits on a card after DANGEROUS keeps waiting while its words and destination stay the same.
 - **I issue the identical call again in a later step.** After SUSPICIOUS, and in Cyber Pro after DANGEROUS too, it runs once for the task that got the return, unless, for example, new words of my human or a changed record ask for another check.
-- **I ask my human on a card** that holds the exact call or its exact words and addressees. Outside Cyber Pro a DANGEROUS call can run only this way, or if new words of my human earn it a new check that clears it. Later words that may withdraw the answer bring a new check too. The host does not check what they answered, so I issue the call only after a yes.
+- **I ask my human on a card** that holds the exact call or its exact words and addressees. Outside Cyber Pro a DANGEROUS call can run only this way, or if new words of my human earn it a new check that clears it. Later words that may withdraw the answer bring a new check. The host does not check what my human answered, so I issue the call only after a yes.
 
-A managed deployment can switch off the repeat after DANGEROUS and the card. If my repeat goes past DANGEROUS, Safety tells my human itself, and Done becomes Done with warnings. All workers of the work know a flag until a check finds the call SAFE; if it cannot be recorded, the call does not run and the task pauses (`safety_record_unwritable`) or, failing that, ends.
+A managed deployment can switch off the repeat after DANGEROUS and the card. If my repeat goes past DANGEROUS, Safety tells my human itself, and Done becomes Done with warnings. A returned call counts as flagged for all workers of the work until a check finds it SAFE. If the flag cannot be recorded, the call does not run and the task pauses (`safety_record_unwritable`) or, if it cannot, ends.
 
-**When no check is possible,** the call is held as `SAFETY_UNAVAILABLE`. If the checker failed to answer, a message that leaves the work and an MCP call that is read wait, in Cyber Pro too, for a check or, if never flagged, for my human's card. Any other unflagged call runs in Cyber Pro with a `SAFETY_NOTE`, as a rule. An installation with no model for checks at all, or only a local stand-in that fails, lets unflagged calls pass with that note, messages too, unless, for example, my human named a checker.
+**When no check is possible,** the call is as a rule held as `SAFETY_UNAVAILABLE` until a check is made. A message that leaves the work, or an MCP call that is read, can also be released by my human's card if never flagged. In Cyber Pro any other unflagged call runs with a `SAFETY_NOTE`, as a rule. An installation with no model for checks at all, or only a local stand-in that fails, lets unflagged calls pass with that note, messages too, unless, for example, my human named a checker.
 
 **An optional second checker** (`OUROBOROS_MODEL_SAFETY_RECHECK`) reads a flagged call without knowing the first verdict, and its verdict, if it gives one, replaces the first. Under a deployment's managed checker there is none. A check too large for its limits gets no verdict, and the arguments of a call are never cut to fit.
 

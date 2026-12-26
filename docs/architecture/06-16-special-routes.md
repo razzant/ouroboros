@@ -12,30 +12,30 @@ Code: `model_concurrency.py`, `local_model_server.py`, `llm_probe.py` and `local
 
 ### Local servers: what they can reuse
 
-A model with recurrent layers, such as Qwen3.5, cannot go back to an earlier place in a prompt; a server resumes it only from a saved state, as a rule where a user message starts. So the host sends the part of my context that changes from turn to turn, my notice, as several user messages, the pages. The next turn can then read only what is new. Where pages cannot be used, for example in a small window, at a gateway to Claude or on a route that refuses two user messages in a row, one message is sent instead. Code that reads a sent request finds the pages by the record `local_notice`, never by their headers.
+A model with recurrent layers, such as Qwen3.5, cannot go back to an earlier place in a prompt; a server resumes it only from a saved state, as a rule where a user message starts. So the host sends the part of my context that changes from turn to turn, my notice, as several user messages, the pages. The next turn can then read only what is new. Where pages cannot be used, for example in a small window, at a gateway to Claude or on a route that refuses two user messages in a row, the notice goes as one message. Code that reads a sent request finds the pages by the record `local_notice`, never by their headers.
 
-The built-in server keeps at most three such states, in memory only, up to `OUROBOROS_LOCAL_CACHE_MAX_MIB` (0 switches them off). A chat with another system text costs the next turn a full read. When memory runs short the server gives states up and the call still works. `GET /extras/cache_stats` shows what was reused.
+The built-in server keeps at most three such states, in memory only, up to `OUROBOROS_LOCAL_CACHE_MAX_MIB` (0 switches them off). If a chat with another system text comes between, it drops them, and my next turn is read whole. When memory runs short the server gives states up and the call still works. `GET /extras/cache_stats` shows what was reused.
 
 Code: `local_request_pages.py`, `local_model_checkpoints.py`.
 
 ### Counting a request on the built-in model
 
-Just before a send the server counts the whole request with the model's own template, and one that does not fit is refused, never cut silently. A fresh start in Nano first tries shorter forms (§6.12 "How tokens are counted"). If no count can be had, the estimate decides, and DESIGN goes as headings only. Saved counts hold hashes and numbers, never text of a prompt.
+Just before a send the server counts the whole request with the model's own template, and a request that does not fit is refused, never cut silently. A fresh start in Nano first tries shorter forms (§6.12 "How tokens are counted"). If no count can be had, the estimate decides, and DESIGN goes as headings only. Saved counts hold hashes and numbers, never text of a prompt.
 
 Code: `local_index_form.py`, `llm_local.py`.
 
 ### What Kimi, Z.ai and Hopscotch need
 
-- **Kimi** knows the efforts `low`, `high` and `max`. The host never sends `none` where the effort can be set, because Kimi may refuse it or answer with another model. For a listed model no repair drops or changes the level, because K3 on the Open Platform would then run at `max`.
+- **Kimi** knows the efforts `low`, `high` and `max`. The host never sends `none` where the effort can be set, because Kimi may refuse it or answer with another model. For a model that `kimi_code.py` or `kimi_payg.py` lists, no repair drops or changes the level: without one K3 on the Open Platform runs at `max`.
 - **Z.ai's own API** gets its earlier reasoning back only on the connection, key and model that wrote it. If it refuses the field before any work, the request goes once more without it. A streamed reply with tool calls counts only after `[DONE]`. If a reply ends with an error such as `network_error`, none of its calls runs, and the host as a rule still reads to the end to record a late bill.
-- **Hopscotch** is a gateway with a key of its own. Its two GLM models get no cache marks, and `medium` is sent as `high`; for the other models a mark of an hour becomes one of five minutes, because it refused the hour.
+- **Hopscotch** is a gateway with a key of its own. Its two GLM models get no cache marks, and `medium` is sent as `high`; for the other models a mark of an hour becomes one of five minutes, because the gateway refused the hour.
 
 Code: `kimi_code.py`, `kimi_payg.py`, `zai_chat.py`, `hopscotch.py`, `request_wire_recovery.py`.
 
 ### Proxies and certificates
 
-Calls to a model over an API go through the proxy that the environment or the computer's settings name; loopback and the exceptions, as in `NO_PROXY`, are reached directly. A process forked on macOS knows only what the environment names, because asking the system there would kill it. The check whether a provider is back never asks a plain `http://` address through a proxy, which could answer in its place. A proxy setting blocks nothing that goes around it, so isolation must be enforced outside. SOCKS5 works for model calls, SOCKS4 as a rule does not, and requests through Python's `urllib`, such as the check for an update, know no SOCKS. A failure to get through names the proxy by host and port alone.
+Calls to a model over an API go through the proxy that the environment or the computer's settings name; loopback and the exceptions, as in `NO_PROXY`, are reached directly. A process forked on macOS knows only the proxy that the environment names, because asking the system there would kill it. The check whether a provider is back never asks a plain `http://` address through a proxy, which could answer in its place. A proxy setting blocks nothing that goes around it, so isolation must be enforced outside. SOCKS5 works for model calls, SOCKS4 as a rule does not, and requests through Python's `urllib`, such as the check for an update, know no SOCKS. If a proxy fails, the message names it by host and port alone.
 
-Model clients trust the certificates that `SSL_CERT_FILE` and its like name. With `OUROBOROS_EXTRA_CA_BUNDLE` they trust the standard roots plus that file and ignore those variables.
+Model clients trust the certificates that `SSL_CERT_FILE` and similar variables name. With `OUROBOROS_EXTRA_CA_BUNDLE` they trust the standard roots plus that file and ignore those variables.
 
 Code: `net_transport.py`, `loopback_http.py`.

@@ -4,15 +4,15 @@ My human sets my limits, models, keys, accounts and reviewers here.
 
 ### Settings and onboarding
 
-The first start is in §2. As a rule a choice is saved on the press and a text on leaving its field, while forms such as Your rules have a Save button. A page with unsaved changes keeps them until the app is reloaded, except Second check. Opening up Access, lowering Safety, sharing the server, automatic grants and using Claude Code for models ask first. A list is read again just before one of its entries is saved. A change in between stops the save, but an earlier edit of the same agent in another window is overwritten.
+The first start is in §2. As a rule a choice is saved on the press and a text on leaving its field, while forms such as Your rules have a Save button. A page keeps unsaved changes until the app is reloaded; only Second check loses them when left. Opening up Access, lowering Safety, sharing the server, automatic grants and using Claude Code for models ask first. Before an entry of a list is saved, the page reads the list again. If the list changes after that read, nothing is saved. What another window saved for the same agent earlier is overwritten.
 
 **What decides my rights** has server routes of its own (§4): Access (what I may change), Safety (checks of risky acts) and the automatic grants for accepted skills. Safety has one level for the work my human gives me and one for what I do on my own. Your rules holds my human's own rules. Second check names a further model that looks only at an action the Safety model has flagged; its verdict then replaces that of the Safety model.
 
-**Showing a secret** reads the saved value. Anyone who may use the app over the network can do this, even in an installation without a password. Only a value that an organization has fixed is never shown.
+**Showing a secret** reads the saved value. Anyone who may use the app over the network can do this, even if no password is set. Only a value fixed by an organization is never shown.
 
-**Models.** A list of models only suggests: it does not prove access, and an unknown id can be typed. A role that my human never chose follows the server's proposal, which can change (§7). Rules can choose the model for new work, and each skill can have one model for its own tools; before confirming, my human sees which provider would receive which text. If searches would go through a skill that has changed, or to an address they have not confirmed, Save asks first.
+**Models.** A list of models only suggests: it does not prove access, and an unknown id can be typed. A role that my human never chose follows the server's proposal, which can change (§7). Rules can choose the model for new work, and each skill can have one model for its own tools; before confirming, my human sees which provider would receive which text. If web search goes through a skill that has changed, or to an address my human has not confirmed, Save asks first.
 
-**Test** beside a key sends a real, small request, which may cost something. It is not repeated after a failure, uses no fallback and saves nothing it learns. A direct OpenAI key may take up to three requests, because the provider can refuse a format.
+**Test** beside a key sends a real, small request, which may cost something. It uses no fallback, repeats no failed request and saves nothing it learns. With a direct OpenAI key up to two more requests may follow, each because the provider refused the format of the last.
 
 **Forms for providers** fill in what is known of QwenCloud, Kimi and Hopscotch (§7.1). The two plans of Kimi, Membership and Pay as you go, are separate keys, and the label says which plan pays.
 
@@ -22,9 +22,9 @@ Code: `web/modules/settings.js`, `settings_pages.js`, `settings_home.js`, `secti
 
 ### Agent accounts
 
-The engine, Claudexor, runs outside coding agents and keeps their accounts. It owns the credentials; the page never shows one. It uses the accounts of a family in turn, and an account that is off gets no work but stays signed in. "Signed in here" and "confirmed by the vendor" are separate facts, and neither proves that a run will work.
+The engine, Claudexor, runs outside coding agents and keeps their accounts. It owns the credentials; the page never shows one. It uses the accounts of a family, such as all Codex accounts, in turn; an account that is off gets no work but stays signed in. "Signed in here" and "confirmed by the vendor" are separate facts, and neither proves that a run will work.
 
-**What starts the engine.** Opening the page of an agent program, a button that says so and Connect, which also installs what is missing, start an engine that is asleep; regular polling never does. Only Refresh asks the vendors about quota.
+**What starts the engine.** A sleeping engine is started by opening the page of an agent program, by a button for this and by Connect, which also installs what is missing. Regular polling never does. Only Refresh asks the vendors about quota.
 
 **An early quota reset** is sent only after my human confirms it. The request is saved in the browser with its key first, so a retry cannot use up a second reset. Refresh never uses one.
 
@@ -34,19 +34,19 @@ The engine, Claudexor, runs outside coding agents and keeps their accounts. It o
 
 **Claude Code** can be a source for the Main model; its page has the switch.
 
-**Other computers.** Before an engine on another computer is added, my human must trust it and a small read-only test session, which uses the quota of its account, must answer, unless no agent program was found there. An agent there uses only that computer's accounts. A silent period says how long its session goes on after losing contact with this computer.
+**Other computers.** Before an engine on another computer is added, my human must trust it. A small read-only test session, which uses the quota of its account, must also answer, unless no agent program was found there. An agent there uses only that computer's accounts. A silent period says how long its session goes on after losing contact with this computer.
 
 Code: `harness_accounts.js`, `account_resources.js`, `account_credits.js`; `harness_login_cards.js`, `harness_login_observed.js`; `claudexor_observation_reads.js`, `claudexor_status_store.js`; `harness_maintenance.js`, `claudexor_restart.js`; `settings_engine_connections.js`, `computer_test_session.js`, `remote_sessions.js`, `silent_period.js`.
 
 ### Available subagents and the review pool
 
-**Agents** edits one roster for helpers and reviewers (`OUROBOROS_SUBAGENTS`). A row holds the model, the account, the effort, Access and a description that I read when I choose a helper. With Auto the effort follows the work within the room's range; a review as a rule takes the top of it. Two equal rows are as a rule refused; two equal reviewers buy a second run, not another independent opinion.
+**Agents** edits one roster for helpers and reviewers (`OUROBOROS_SUBAGENTS`). A row holds the model, the account, the effort, Access and a description that I read when I choose a helper. With Auto the effort follows the work within the room's range; a review as a rule takes the top of it. Two equal rows are as a rule refused, but not two equal reviewers, which buy a second run, not another independent opinion.
 
 **Who reviews.** The review pool is every switched-on row marked Reviewer. It keeps reviewing when the switch Subagents, which stops all delegation, is off. My human must confirm each save that leaves agents but no reviewer; without a reviewer the main model alone looks over the work. Only in Cyber Pro may a review ask for an effort outside the room's range or replace a pinned one; it never replaces a level in the model's name.
 
 An agent of the engine is called available only if the engine has confirmed exactly this program, model and account; Claude's window of a million tokens (`[1m]`) can still be unconfirmed.
 
-**May helpers change files?** `OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS` is Off, On or Auto. Off leaves helpers that only read. On does not widen Access. Auto follows Access: in Light it allows work in other projects but not on my own code (§6.3).
+**May helpers change files?** `OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS` is Off, On or Auto. With Off helpers only read. On does not widen Access. Auto follows Access: in Light it allows work in other projects but not on my own code (§6.3).
 
 Code: `subagents_settings.js`, `agents_list_view.js`, `agent_reasoning_facets.js`, `config.py`.
 
@@ -54,9 +54,9 @@ Code: `subagents_settings.js`, `agents_list_view.js`, `agent_reasoning_facets.js
 
 `GET /api/settings` says for each setting when a change takes effect. Work that follows a role's model uses the new one from its next request, work given a named model keeps it, changed agents apply from the next task, and the switch Subagents applies at once, but only to new delegations. Otherwise running work as a rule keeps the settings it began with; a wake keeps its autonomy and budget. No save changes a request already sent.
 
-Access and the main address, among others, wait for a restart. A new skills folder is loaded by the server at once but perhaps not by every worker, so it asks for a restart too. In Cyber Pro I may myself change the settings for Context, for review and for the Safety model while I work.
+Access and the main address, among others, wait for a restart. A new skills folder is loaded by the server at once but perhaps not by every worker, so this change needs a restart too. In Cyber Pro I may myself change the settings for Context, for review and for the Safety model while I work.
 
-If two windows save the same key, the last write wins.
+If two windows save the same secret key, the last write wins.
 
 Code: `server_process.py`, `extension_reconcile_queue.py`.
 
@@ -68,8 +68,8 @@ This page says when the app starts and keeps running, from where it can be opene
 
 **Accept connections from my other computers** is a separate switch, which also lets them send me letters, installs the command `ouroboros` and makes the app start at sign-in and run on without its window. Switching it off leaves the command and both settings as they are and does not cut off a computer that is already linked; my human removes that one on the page Circles.
 
-**Approval.** A change runs only after my human has approved its preview, once and for the state it describes, in the native dialog of the desktop app. With a passkey added before, a browser can approve only changes to the SSH keys of an account without administrator rights and to the passkeys themselves. It works only at the page's exact https address. The first passkey is confirmed on the host computer; removing one also cancels its unused approvals.
+**Approval.** A change runs only after my human has approved its preview, once and for the state it describes, in the native dialog of the desktop app. With a passkey added before, a browser can approve only changes to the SSH keys of an account without administrator rights and to the passkeys themselves. The passkey works only at the page's exact https address. The first passkey is confirmed on the host computer; removing one also cancels its unused approvals.
 
-**Undo setup** puts back what Set up recorded, except a firewall rule that was changed since; a server that Set up installed stays, stopped and turned off. A script that ran but left no result counts neither as done nor as failed: my human settles it, and no further step with administrator rights begins before that.
+**Undo setup** puts back what Set up recorded, except a firewall rule that was changed since; a server that Set up installed stays, stopped and turned off. A script that ran but left no result counts neither as done nor as failed: my human settles that, and no further step with administrator rights begins before that.
 
 Code: `settings_win_hosting.js`, `settings_win_hosting_passkeys.js`, `win_hosting_consent.py`, `win_hosting_passkeys.py`, `win_hosting_keys.py`.

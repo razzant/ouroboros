@@ -4,11 +4,11 @@ In a checkout, outside Light I change a copy (`prepare_self_change`), review and
 
 ### Own-body candidates
 
-**I change my body in a copy,** so that no unfinished edit reaches the live process. The copy, a **candidate**, is a Git worktree with its own branch, made from the `HEAD` commit of the running checkout, the folder my live process imports from. Uncommitted changes there are not copied. The candidate belongs to the root task of a work, which finds it again after a Resume.
+**I change my body in a copy,** so that no unfinished edit reaches the live process. The copy, a **candidate**, is a Git worktree with its own branch, made from the `HEAD` commit of the running checkout, the folder my live process imports from. Uncommitted changes there are not copied. The candidate belongs to the root of a work, which finds it again after a Resume.
 
 I ask for one with `prepare_self_change`. The host makes one by itself when I write a file of my body, bring a pull request into it or start a helper on a copy of it, but not for a command, whose text does not show what it will write. So I prepare one before I run something that changes or tries out my code.
 
-**Who works without one** depends first on the access mode (§6.1 "Safety and runtime mode"):
+**Who works without one** (access modes: §6.1 "Safety and runtime mode"):
 
 - In Light I may not change my body, nor may a wake below the level Full or anything it starts (§6.13).
 - The task that settles the conflicts of an official update, a **managed update**, works in the running checkout, also in Light. A helper works in the folder its parent chose.
@@ -18,29 +18,29 @@ I ask for one with `prepare_self_change`. The host makes one by itself when I wr
 
 If the task has a folder of its own, that folder stays the default, so I name the candidate in every call that means it (`root="system_repo"`, `cwd=`). In Cyber Pro a write to the full path of a running file changes that file.
 
-**Code of a candidate runs apart from my data.** A command or service that runs there, or in a helper's copy of my body, gets its own home, data folder and settings, and no variable that is named like a credential. This is no wall: that code can still reach my human's SSH agent and any folder it looks for itself.
+**Code of a candidate runs apart from my data.** A command or service that runs there, or in a helper's copy of my body, gets its own home, data folder and settings, and no variable named like a credential. This is no wall: that code can still reach my human's SSH agent and any folder it looks for itself.
 
-**The host names the manuals and leaves the reading to me.** When I open a source file of my body with `read_file`, a line names the manual that owns it, if one does. The first step into a change brings §10.2 "Closed roads", so that I meet the reason against a design before I propose it again.
+**The host names the manuals and leaves the reading to me.** When I open a source file of my body with `read_file`, a line names the manual that owns it, if any. The first step into a change brings §10.2 "Closed roads", so that I meet the reason against a design before I propose it again.
 
 **Another work's candidate.** A Continue takes over the candidate of the task it continues. Any other work names one with `prepare_self_change(resume=…)` before its first write. The earlier owner and its processes must have ended. The host does not guess from a name or a room, or one work would commit the unfinished edits of another.
 
-**When it is removed.** A finished candidate goes some time after its last use (`OUROBOROS_GC_RETENTION_DAYS`), unless something holds it, such as my human's Keep. Work that exists only there, uncommitted files included, is first saved in Git under `refs/ouroboros/candidates/<id>`. Files that Git ignores are deleted and at most listed, but a Git repository among them keeps the copy.
+**When it is removed.** A finished candidate goes some time after its last use (`OUROBOROS_GC_RETENTION_DAYS`), unless something holds it, such as my human's Keep. Work that exists only there, uncommitted files included, is first saved in Git under `refs/ouroboros/candidates/<id>`. Files that Git ignores are deleted and at most listed, unless a Git repository among them keeps the copy.
 
 Code: `body_candidate.py`, `test_environment.py`, `domains.toml` (which manual owns a file).
 
 ### Git and commit review
 
-**A change of my body becomes a commit in two calls** of `commit_reviewed`. The first stages the change, runs the free checks and the tests, sends it to a panel of reviewers and returns their answers. The second, with the returned `review_reference` and my decision (`author_disposition`), commits, so that my decision cannot be written before the review. The reviewers advise and my decision commits, in every access mode also over a FAIL or a missing verdict.
+**A change of my body becomes a commit in two calls** of `commit_reviewed`. The first stages the change, runs the free checks and the tests, sends it to a panel of reviewers and returns their answers. The second, with the returned `review_reference` and my decision (`author_disposition`), commits. There are two so that my decision cannot be written before the review. The reviewers advise and my decision commits, in every access mode also over a FAIL or a missing verdict.
 
-The second call repeats the free checks and, unless I skip them, the tests, but asks no reviewer. It commits the reviewed files as they are now, except that a version I had staged myself stays as I staged it, and says what has changed. If I have added a file since, I name them all. If an answer has come in that I was not shown, it commits nothing until I have read it. While a counted reviewer is still at work, I may decide only when another has answered or failed. Cyber Pro lifts both conditions and records the gap.
+The second call repeats the free checks and the tests but asks no reviewer. It commits the reviewed files as they are now, except that a version I had staged myself stays as I staged it, and says what has changed. If I have added a file since, I name every file of the commit. If an answer has come in that I was not shown, it commits nothing until I have read it. While a counted reviewer is still at work, I may decide only when another has answered or failed. Cyber Pro lifts both conditions and records the gap.
 
-**Which files go in.** At the start of a root the host records which files were already changed, and `commit_reviewed` stages only what this task, or the one it continues, has changed since. If it cannot tell whose a change is, it leaves the file out or stops before the review (`GIT_ATTRIBUTION_BLOCKED`). Only in a candidate, and not in every such case, can I then name paths; files known to be another's stay out. A managed update takes the whole tree, and so does a task without such a record when I name no paths. A conversation has none, so when I edit the running files there, I name the paths.
+**Which files go in.** At the start of a root the host records which files were already changed, and `commit_reviewed` stages only what this task, or the one it continues, has changed since. If it cannot tell whose a change is, it leaves the file out or stops before the review (`GIT_ATTRIBUTION_BLOCKED`). Only in a candidate can I then name the paths myself, if a new commit touched such a file or its origin is uncertain; files known to be another's stay out. A managed update takes the whole tree, and so does a task without such a record when I name no paths. A conversation has no such record, so when I edit the running files there, I name the paths.
 
 **The new commit is compared with what its call had checked:** the tree, its parents, the version and the release tag. One that differs is neither pushed nor counted as a success (`REVIEW_BINDING_FAILED`). A release tag is never moved. The host takes its own staging back by path, because a plain `git reset` would end a merge under way.
 
 **A commit in a candidate** is not pushed: I adopt it or publish it myself.
 
-**A Pause** stops each step that has not begun: the commit, the tag, the tests after it, the push. A commit already handed to Git completes. After Resume I do the remaining steps and do not commit again; for a managed update another `commit_reviewed` does them.
+**A Pause** stops each step that has not begun: the commit, the tag, the tests after it, the push. A commit already handed to Git completes. After Resume I do the remaining steps without committing again; for a managed update another `commit_reviewed` does them.
 
 Code: `tools/git.py`, `tools/git_review_cycle.py`, `mutation_attribution.py` (whose change it is), `tools/kept_staging.py`, `tools/git_managed_postcommit.py`. Rules: DEVELOPMENT "Review & Commit Protocol".
 
@@ -48,19 +48,19 @@ Code: `tools/git.py`, `tools/git_review_cycle.py`, `mutation_attribution.py` (wh
 
 Three things carry this name: the free checks, the test run ("Hermetic preflight proof") and an early look by one reviewer, which costs money. Outside Cyber Pro a failed free check or a failed test run stops the commit; in Cyber Pro it is a warning, though after a failed free check the tests before the commit do not run. What the early look finds stops nothing.
 
-**The free checks** look at the version and the syntax of Python files. A new module under `ouroboros/` or `supervisor/` must have its row in `domains.toml` and, unless it is an `__init__.py`, a docstring, because the live map of my body is built from both. An ordinary commit on the running checkout has to be a numbered release, while a candidate may leave `VERSION` alone.
+**The free checks** look at the version and the syntax of Python files. A new module under `ouroboros/` or `supervisor/` must have its row in `domains.toml` and, unless it is an `__init__.py`, a docstring, because the live map of my body is built from both. An ordinary commit on the running checkout must be a numbered release, while a candidate may leave `VERSION` alone.
 
-**The tests** run before the reviewers and once more after the commit, unless I pass `skip_tests` or `OUROBOROS_PRE_PUSH_TESTS` turns them off. A managed update is tested all the same, and so is a commit of Evolution, my work on myself (§6.13), after it lands. Tests that fail after an ordinary commit leave it in place with a warning (`TESTS_FAILED`), and the host may still push it from the running checkout. A commit of Evolution is pushed only once a full run has qualified it. The host tries to undo a managed update if its smoke check, an import of the new core, fails or, outside Cyber Pro, its tests do.
+**The tests** run in both calls, in the first before the reviewers, and once more after the commit, unless I pass `skip_tests` or `OUROBOROS_PRE_PUSH_TESTS` turns them off. A managed update is tested all the same, and so is a commit of Evolution, my work on myself (§6.13), after it lands. Tests that fail after an ordinary commit leave it in place with a warning (`TESTS_FAILED`), and the host may still push it from the running checkout. A commit of Evolution is pushed only once a full run has qualified it. The host tries to undo a managed update if its smoke check, an import of the new core, fails or, outside Cyber Pro, its tests do.
 
 **The diff pulse** tells me and, as a rule, the reviewers how large the change is, which manuals own the touched files and how much prose was taken out. It stops nothing.
 
-**An early look** is my choice: `commit_reviewed(preflight_reviewer="<row>")` or, alone, `preflight_review(reviewer=…)`, by any one enabled agent. It is paid from the allowance for code and never counts as the panel's answer. Inside a commit it leaves the last paid review to a panel still to be bought; taken alone it can use it up. `review_status` says whether the files have changed since, or that this is unknown.
+**An early look** is my choice: `commit_reviewed(preflight_reviewer="<row>")` or, alone, `preflight_review(reviewer=…)`, by any one enabled agent. It is paid from the allowance for code and never counts as the panel's answer. Inside a commit that still has to buy a panel it never takes the last paid round; taken alone it may. `review_status` says whether the files have changed since, or that this is unknown.
 
 Code: `tools/commit_gate.py`, `tools/preflight_review.py`, `review.py` (the pulse), `reference_books.py`.
 
 ### Hermetic preflight proof
 
-The host tests a commit in a throwaway copy, with a temporary data folder and without variables named like credentials. It takes only its own copy off Git's list, never with `git worktree prune`, which could drop somebody else's. Only this run proves that the tests passed, and only for the exact commit, files and index it names. A run of mine elsewhere is an observation for the reviewers, because I chose its tests. `not_run` says that there is no proof, not that nothing was run.
+The host tests a commit in a throwaway copy, with a temporary data folder and without variables named like credentials. It takes only its own copy off Git's list of worktrees, never with `git worktree prune`, which could drop another's. Only this run proves that the tests passed, and only for the exact commit, files and index it names. A run of mine elsewhere is an observation for the reviewers, because I chose its tests. `not_run` says that no proof exists, not that nothing was run.
 
 An adoption and a push by Evolution can reuse the proof of exactly their commit. Its receipt in `state/preflight_receipts/` survives a restart but could be forged.
 
@@ -68,21 +68,21 @@ Code: `preflight_runner.py`, `test_selection.py`, `preflight_inventory.py`, `pre
 
 ### Commit review evidence
 
-All reviewers of a commit get one record of the browser and vision calls in this run of the task and of my replies to them, with secrets masked; a reviewer without tools gets an excerpt. With `frames_manifest` I also show pictures of my work and name those I could not take. The reviewers of a change also get the plan of its work, unless a packet has no room for it.
+All reviewers of a commit get one record of the browser and vision calls in this run of the task and of my replies to them, with secrets masked; a reviewer without tools gets an excerpt. With `frames_manifest` I also show pictures of my work and name those I could not take. The reviewers of a change also get the plan of its work, those without tools only if there is room.
 
 Code: `review_evidence.py`, `review_frames.py`, `tools/plan_delivery.py`.
 
 ### Structural gates
 
-The limits on the size of my modules are in DEVELOPMENT "Module Size & Complexity". `size_ratchet_manifest.py` is the generated list of exceptions and must match the files. The official check blocks a release; elsewhere it only reports or warns.
+The limits on the size of my modules are in DEVELOPMENT "Module Size & Complexity". `size_ratchet_manifest.py` is the generated list of exceptions and must match the files. The official size check blocks a release; elsewhere it only reports or warns.
 
 Code: `review.py` (the scan of sizes), `size_ratchet_manifest.py`, `context_first_hour.py` (dated facts in my context), `tests/test_generated_inventories.py`.
 
 ### Adopting a candidate
 
-**A commit in a candidate does not run until I adopt it** with `request_restart(adopt_commit=<sha>)`; the restart of an Evolution cycle does the same. In one attempt of a task only the first request counts, so I name the commit there. The commit must build on the `HEAD` of the running checkout. If that has moved, I bring it into the candidate and have that reviewed. Uncommitted changes to the same files stop the adoption.
+**A commit in a candidate does not run until I adopt it** with `request_restart(adopt_commit=<sha>)`; the restart of an Evolution cycle does the same. In one attempt of a task only the first restart request counts, so I name the commit there. The commit must build on the `HEAD` of the running checkout. If that has moved, I bring it into the candidate and have that reviewed. Uncommitted changes to the same files stop the adoption.
 
-Outside Cyber Pro three more things are required: each commit on the main line up to it came through `commit_reviewed`, whatever the verdict; a qualifying test run of exactly this commit is on record, because adoption runs none; and a change of `BIBLE.md` is a numbered release.
+Outside Cyber Pro three more things are required: each commit up to the adopted one on the first-parent line came through `commit_reviewed`, whatever the verdict; a qualifying test run of exactly this commit is on record, because adoption runs none; and a change of `BIBLE.md` is a numbered release.
 
 **The next process switches the files** before it imports my body, so that no process runs half of each version. My human's Restart or Panic neither carries an adoption out nor waits for one. An adoption that was not handed on is reported as `not_applied`, and the candidate stays. If only the lock of the checkout was busy, my permission stays open, and the next restart I request uses it even if it names no commit.
 
@@ -92,7 +92,7 @@ Code: `body_adoption.py`, `review_overrides.py` (commits over a FAIL).
 
 ### GitHub and merges
 
-`github_read`, `github_write` and `pr_merge` work through the program `gh`, with its account. Read-only helpers have the first.
+`github_read`, `github_write` and `pr_merge` work through the program `gh`, with its account. Read-only helpers have only `github_read`.
 
 **A write is sent once.** If its answer is lost, the tool does not send again, because a second request could post twice; what it cannot confirm stays `unknown`. To open or change a pull request I state the head I have read, and nothing is sent if the check just before finds another there.
 
@@ -118,11 +118,11 @@ The reviewers my human marked in Settings are the review pool (§7 "Review pool"
 
 The two questions are whether the change is right (`triad`) and how it fits the rest of the code (`scope`), which only a reviewer that can read the repository gets (§6.10 "The coupling question").
 
-**Who sits on a panel.** If I name nobody, as a rule the whole pool sits, or my main model alone if nobody is marked. In Cyber Pro I compose the panel freely. Otherwise at least one marked reviewer must sit, or my main model if nobody is marked (`REVIEW_PANEL_EMPTY`), and for my body, a skill or a required result I must say why I leave a marked one out. Of the questions about a plan, both rules bind only the first about a plan for my body. A reviewer who is not marked is an adviser, heard and not counted. My helpers never sit on a panel; a check by one is my evidence and no verdict.
+**Who sits on a panel.** If I name nobody, as a rule the whole pool sits, or my main model alone if nobody is marked. In Cyber Pro I compose the panel freely. Otherwise at least one marked reviewer must sit, or my main model if nobody is marked (else `REVIEW_PANEL_EMPTY`), and for my body, a skill or a required result I must say why I leave a marked one out. Questions about a plan are free of both rules, except the two about my body that §6.5 names. An unmarked reviewer is an adviser, heard and not counted. My helpers never sit on a panel; a check by one is my evidence and no verdict.
 
 Reviewers of a change, a skill or a result do not see each other's answers, because a majority could then erase the one voice that saw the defect.
 
-**Money is asked for before the panel is sent.** A round is refused when a limit of the root, of the whole work or, if a seat costs money, `TOTAL_BUDGET` is reached, or when the root's limit cannot be verified. If only the spend or the limit of the whole work cannot be read, the round goes on. Each paid request still reserves its own money, so a limit reached midway refuses the remaining paid seats. An outside agent runs on my human's subscription and has no price here; a used-up limit stops a round of such agents alone only for a plan or when I let a stopped reviewer go on. Credits beyond the subscription are checked apart (§6.10 "The bill of a review"). `/review` and a skill review from the Skills page have only the check of each request.
+**Money is asked for before the panel is sent.** A round is refused when a limit of the root, of the whole work or, if a seat costs money, `TOTAL_BUDGET` is reached, or when the root's limit cannot be verified. If only the spend or the limit of the whole work cannot be read, the round goes on. Each paid request still reserves its own money, so a limit reached midway refuses the remaining paid seats. An outside agent runs on my human's subscription and has no price here. So a used-up limit refuses it only for a plan or when I let a stopped reviewer go on. Credits beyond the subscription are checked apart (§6.10 "The bill of a review"). `/review` and skill reviews from the Skills page are checked only request by request.
 
 A contributor's review (`scripts/run_external_review.py --contributor`) has its own limit, `OUROBOROS_REVIEW_RUN_CAP_USD`, and its own data folder.
 
@@ -144,7 +144,7 @@ Code: `review_cycles.py`, `deadline_utils.py`.
 
 ### Subject operation
 
-**What is reviewed is fixed once:** the parent commit, the reviewed tree and the hash of their difference. The reviewers read a separate copy of that tree in `state/review_checkouts/`, so I can go on editing. The rules come from the running checkout, not from the candidate, but an edit in place is judged by its own edited rules. Only the staged index of my body is sometimes read live; if it moves before the send, nobody is sent, and I cannot decide over that. While a reviewer may still read live files, a second commit review of that checkout sends nobody new (`REVIEWED_ATTEMPT_IN_PROGRESS`).
+**What is reviewed is fixed once:** the parent commit, the reviewed tree and the hash of their difference. The reviewers read a separate copy of that tree in `state/review_checkouts/`, so I can go on editing. The rules come from the running checkout, not from the candidate, but an edit in place is judged by its own edited rules. Only the staged index of my body is sometimes read live; if it changes before the send, nobody is asked, and I cannot commit over that refusal. While a reviewer may still read live files, a second commit review of that checkout sends nobody new (`REVIEWED_ATTEMPT_IN_PROGRESS`).
 
 **The same question is not paid for twice.** The subject, all that I ask and say about it, the pictures and the panel make one question; the rules in the manuals do not belong to it. Its settled PASS or FAIL is given again at $0, a call joins a round that is still open, and a round that ended without a verdict is as a rule bought again. An answer counts only once its exact question is saved; if the process dies before that, the answer is lost to the review.
 

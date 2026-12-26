@@ -6,7 +6,7 @@ Find the section for the kind of change you are about to make and read it first.
 
 **Give a tool one entry and one policy.** The `get_tools()` of its module exports a new built-in tool as a `ToolEntry`. Its safety policy stands there or in `TOOL_POLICY` (`ouroboros/safety.py`), never in both, and says whether Safety, a separate check by a model, reads a call before it runs. `skip` is only for effects that the host, the program around the mind, already contains; other tools take `check`. `check_conditional` is for file editors and tools that run commands: it passes what the host can prove harmless, and everything when Safety is set to Light. If some values of the `action` of a `skip` tool change something, name them in `CHECKED_ACTIONS`. `tests/test_safety_policy.py` refuses a tool with no policy or with two.
 
-**Say what kind of tool it is** in `ouroboros/tool_capabilities.py`. A file editor joins `FOREGROUND_MUTATIVE_TOOLS`, so that a later call waits for its write. A tool that starts work or changes anything outside Ouroboros's own memory joins `OBSERVE_WORLD_MUTATION_TOOLS`, or background consciousness, the thinking that Ouroboros starts by itself, may call it even at its lowest level, Advises. The lists for helpers, tasks that another task started, get a tool only if that role needs it.
+**Say what kind of tool it is** in `ouroboros/tool_capabilities.py`. A file editor joins `FOREGROUND_MUTATIVE_TOOLS`, so that a later call waits for its write. A tool that starts work or changes anything outside Ouroboros's own memory joins `OBSERVE_WORLD_MUTATION_TOOLS`, or background consciousness, the thinking that Ouroboros starts by itself, may call it even at its lowest level, Advises. The lists for helpers, tasks that another task started, get a tool only if a helper's role needs it.
 
 **Make a writer known to the guards.** A writer that is missing from their lists is still offered and called, only without their checks:
 
@@ -18,9 +18,9 @@ A tool that writes to the body also needs a private copy of it first ("Own-body 
 
 A tool reports a missing target only after every other check, or a miss could hide a refusal (`tests/test_discovery_miss_warnings.py`). A wrapper that forwards a call takes its own parameters positional-only (`/`), or a tool's argument of the same name breaks the call (`tests/test_pause_forwarding_names.py`).
 
-**Decide who sees new data and who digests it.** Whoever adds a memory or data file decides in the same change whether it enters the model's context (`ouroboros/context.py`). Whoever adds or lengthens a part of every request names who digests it, and when, because a part that only grows is a defect (BIBLE P1). Only review checks this.
+**Decide who sees new data and who digests it.** Whoever adds a memory or data file decides in the same change whether it enters the model's context (`ouroboros/context.py`). Whoever adds or lengthens a part of every request names who digests it into something shorter, and when, because a part that only grows is a defect (BIBLE P1). Only review checks this.
 
-**Ask the one function that decides.** `ToolRegistry._builtin_hidden` decides whether a task sees a built-in tool; rewrite the list that `tests/test_tool_visibility_golden.py` compares only for a change you intended. `workspace_copies.protected_write_admitted` decides by the access mode whether an editor, `vcs_restore` or an applied patch or copy may write a protected file of the body. Outside Cyber Pro an acting helper, one that may write, needs a right of its own, and the author of a patch lends it none (`tests/test_isolated_copy_corrections.py`). The editors, `vcs_revert` and the commit gate admit the task that resolves an official update in every mode.
+**Ask the one function that decides.** `ToolRegistry._builtin_hidden` decides whether a task sees a built-in tool; rewrite the list that `tests/test_tool_visibility_golden.py` compares only for a change you intended. `workspace_copies.protected_write_admitted` decides by the access mode whether an editor, `vcs_restore` or an applied patch or copy may write a protected file of the body. Outside Cyber Pro an acting helper, one that may write, also needs its own right to such files, because a patch's author lends it none (`tests/test_isolated_copy_corrections.py`). The editors, `vcs_revert` and the commit gate admit the task that resolves an official update in every mode.
 
 **Git in a shell command** may change any repository except the body and what lies inside the installation's data (`ouroboros/git_shell_policy.py`, `tests/test_git_shell_policy.py`). The body is committed with `commit_reviewed`. An acting helper with its own copy of the body may use Git only to read that copy, because the parent commits. Cyber Pro lifts these limits.
 
@@ -47,9 +47,9 @@ Before you build a new capability or control, compare it with the best that the 
 
 Go higher only if the person who asked knows the lower rung and still wants the higher one. An update leaves a skill alone, but a private edit of the core must be merged again.
 
-**Read a catalog skill before you adopt it.** Propose first what is the owner's choice: a source marked `review`, which means a paid review, a skill that needs keys, a sign-in or background processes, one for outside chats, and one nobody asked for. Otherwise install it and report, if the owner asked for it or if a light one without keys from a `trusted` source serves the task.
+**Read a catalog skill before you adopt it.** Propose first what is the owner's choice: a skill from a source marked `review`, which means a paid review, one that needs keys, a sign-in or background processes, and one for outside chats. Install any other and report if the owner asked for it, or if it is light, comes from a `trusted` source and serves the task; else propose it too.
 
-**The core is open for extension and closed for features.** It keeps the seams and the floors that all rungs share, such as Send and authorship, sign-ins, Panic and recovery. Other code for one vendor or feature is a defect there unless the plan names the floor it serves.
+**The core is open for extension and closed for features.** It keeps the seams and the floors, what every rung relies on, such as Send and authorship, sign-ins, Panic and recovery. Other code for one vendor or feature is a defect there unless the plan names the floor it serves.
 
 **A seam comes with its first consumer,** in the same change, and is not shaped for that one alone. The core reads the contract and never asks for a skill by name, though a few old places still do. A contract for several providers never falls back to another one silently.
 
@@ -67,7 +67,7 @@ A skill's payload is the folder of its files (ARCHITECTURE §13, §6.5 "Skills a
 
 **Let one resolver find the folder:** `resolve_skill_payload_base` in `ouroboros/skill_payload_binding.py`. If the task has a chosen skill, a call that names another folder is refused (`tests/test_skill_payload_binding.py`). A bundled skill (`native`) can only be read and reviewed under `root="skill_payload"`; its source is edited in the body.
 
-**Keep the gates of a skill apart.** Review, grants, package readiness, the switch and a run are separate facts, and none proves another (ARCHITECTURE §10 invariant 8). What admits exactly these files also admits the packages they declare (`ouroboros/skill_dependencies.py`).
+**Keep the gates of a skill apart.** Review, grants, package readiness, the switch and a run are separate facts, and none proves another (ARCHITECTURE §10 invariant 8). Whatever admits exactly these files, such as a review or the owner's Skip, also admits the packages they declare (`ouroboros/skill_dependencies.py`).
 
 **Send every action through one function,** `run_skill_action` in `ouroboros/skill_lifecycle_actions.py`, when a person or a tool grants access, switches a skill, skips its review, deletes it or connects its MCP server. The form for a secret has its own, `grant_from_secret_form`. The owner's own press or command needs no proof. When a task asks for something only the owner may decide, its call names the exact skill, revision and items, and points to the owner's words. The host checks that this source is real and the owner's, Safety checks the call, and the mind judges whether the words mean it. A repair by itself grants no access, skips no review and deletes nothing.
 
@@ -91,7 +91,7 @@ A failing child is an ordinary error, never a reason to import its code into the
 
 ### Task contract resource policy
 
-**Some files may be run but not opened.** A task's contract can list them in `resource_policy.protected_artifacts`. A file with the default `role`, `black_box_reference`, may be executed, but not read, copied, hashed, inspected, traced, debugged, changed or deleted. A record can carry a list of its own instead, `allow` or `deny`; with another role and no list it forbids nothing. A tool that writes files asks `write_block_reason` (`ouroboros/tools/core_secret_paths.py`) for every target before the first write. No central gate asks for opening and sending files, so such a tool asks `block_reason_for_path` in `ouroboros/protected_artifacts.py` itself. In Cyber Pro shell commands and declared outputs are exempt; the file tools still refuse (`tests/test_protected_artifacts_policy.py`).
+**Some files may be run but not opened.** A task's contract can list them in `resource_policy.protected_artifacts`. A file with the default `role`, `black_box_reference`, may be executed, but not read, copied, hashed, inspected, traced, debugged, changed or deleted. A record can carry a list of its own instead, `allow` or `deny`; with another role and no list it forbids nothing. A tool that writes files asks `write_block_reason` (`ouroboros/tools/core_secret_paths.py`) for every target before the first write. No central gate checks opening or sending files, so a tool that does either asks `block_reason_for_path` in `ouroboros/protected_artifacts.py` itself. In Cyber Pro shell commands and declared outputs are exempt; the file tools still refuse (`tests/test_protected_artifacts_policy.py`).
 
 **Acceptance claims are advice.** `acceptance_claims` say what the task should achieve. Never turn them into a gate, and let no host code grade them. A helper receives only the claims its parent passes on (ARCHITECTURE §6.7 "Result review"; `tests/test_acceptance_claims_wiring.py`).
 
@@ -122,7 +122,7 @@ The tests are `tests/test_place*.py`, `tests/test_note_signature.py` and `tests/
 The stand gives real isolated servers work an owner would ask for. With a provider key it spends real money, so it runs only on demand, in CI only on a dispatch with `e2e_live=true`, and never from the ordinary tests or an evolution cycle. With `--stub` it is free but tests only the path. Four things hold (`devtools/e2e_live/README.md`, `tests/test_e2e_live_*`):
 
 - A pass rests on saved records and what a real client saw, never on the model's words or an HTTP 200 alone.
-- Every server runs a clean copy of one commit, never on the owner's live settings.
+- Every server runs a clean copy of one commit, never with the owner's live settings.
 - A sum spent that cannot be read is unknown, never zero (`devtools/e2e_live/budget.py`).
 - A scenario that changes the body must also prove that its server restarted on the changed code.
 
@@ -136,7 +136,7 @@ In every mode a task may read the installation's data by an absolute path, withi
 
 **A result is captured, not only written.** A result in `user_files` can be overwritten, so it is also copied into `artifact_store` and registered there. `write_file`, `edit_text`, `edit_batch` and `apply_patch` do this, and the host does it for the paths a command declares in `outputs`. If the capture fails, the tool says so, though the file is written. A new tool that makes files for a person must do it too. Never pass a result through the uploads folder, a skill folder or the owner's state.
 
-**What a person's file held is kept before the first change.** These four tools save it with `previous_versions.keep`, unless this work wrote it itself or its Git project has it committed, and so does the host with a declared output that already stands outside the command's Git checkout. If the copy cannot be made, the tools write nothing and answer `PREVIOUS_VERSION_ERROR`. In Cyber Pro they write all the same, and a command always runs; then the result says that nothing was kept. What a command changes without declaring it is not kept, and of what a service changes nothing is (ARCHITECTURE §6.14 "Files: what a read returns").
+**What a person's file held is kept before the first change.** These four tools save it with `previous_versions.keep`, unless this work wrote it itself or its Git project has it committed. The host does the same for a declared output that already stands outside the command's Git checkout. If the copy cannot be made, the tools write nothing and answer `PREVIOUS_VERSION_ERROR`. In Cyber Pro they write all the same, and a command always runs; then the result says that nothing was kept. What a command changes without declaring it is not kept, and of what a service changes nothing is (ARCHITECTURE §6.14 "Files: what a read returns").
 
 **A result can be a whole dataset.** So copy and hash task files with `ouroboros/artifact_storage.py`, and never hold one whole in memory. In the gateway use `run_sync_to_completion` (`ouroboros/gateway/_helpers.py`), which finishes even when the client has gone. Name captured folders and the copies behind `send_file` after their content, so that a link sent earlier never shows a later version. Of a file captured again only the last five versions are kept.
 
@@ -158,7 +158,7 @@ A body candidate is the private copy in which a task changes the body. Adoption 
 
 **A candidate is removed only after its unique work is saved,** however old it is. `unique_work` finds what exists nowhere else and `_preserve` saves it in a private commit, so teach a new kind of work to both at once. If the save is incomplete, the folder stays. Files that Git ignores are only listed, not saved.
 
-**The server that stops only arms the switch** (`arm` in `ouroboros/body_adoption.py`) and never writes to the serving checkout itself. Add no wait, no process check and nothing to Panic, because a hanging stop must not hold the owner.
+**A stopping server only arms the switch** (`arm` in `ouroboros/body_adoption.py`) and never writes to the serving checkout itself. Add no wait, no process check and nothing to Panic, because a hanging stop must not hold the owner.
 
 **What counts as adopted.** The next server records `adopted` only once it is ready and has checked, before any other import, that it was loading exactly this commit. After a crash the host adopts nothing itself (`tests/test_body_restart_boundaries.py`).
 
@@ -180,7 +180,7 @@ The other tests are `tests/test_body_*.py` and `tests/test_windows_restart_nativ
 
 **What never expires.** Projects that a helper built from scratch (`OUROBOROS_SUBAGENT_PROJECTS_ROOT`) are results, and the saved model calls in `observability/` are evidence, so age removes neither.
 
-**Review continuations,** from which a later task resumes a blocked review, are archived, not deleted, once their task has ended, no duty in them waits for a commit and nobody has resumed them for `RETIRE_SETTLED_CONTINUATION_AFTER_DAYS`. Two doubts do not hold them yet: an unreadable date counts as old, and an unreadable review state hides a duty. Only a commit that lands for the task deletes them (`ouroboros/task_continuation.py`, `tests/test_context_drive_state.py`).
+**Review continuations,** from which a later task resumes a blocked review, are deleted only by a commit that lands for their task. Age archives them, once the task has ended, no duty in them waits for a commit and nobody has resumed them for `RETIRE_SETTLED_CONTINUATION_AFTER_DAYS`. Two gaps are open: a record with an unreadable date counts as old, and an unreadable review state hides a duty (`ouroboros/task_continuation.py`, `tests/test_context_drive_state.py`).
 
 ### Android platform development
 

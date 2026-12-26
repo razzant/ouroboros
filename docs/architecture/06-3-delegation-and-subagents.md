@@ -4,34 +4,34 @@ I give work to a helper with `schedule_subagent`. I read first, then take over: 
 
 ### Delegated subagents (Claudexor transport + the nanny)
 
-A **helper** is a task started by another task of mine, its **parent**. The first task of a work is its **root**; it and all its helpers are the **tree**. Settings → Agents lists whom I can ask, and the **row** I choose there decides who does the work:
+A **helper** is a task started by another task of mine, its **parent**. The first task of a work is its **root**; it and all its helpers are the **tree**. Settings → Agents lists whom I can ask. Each entry is a **row**, and the row I choose decides who does the work:
 
 - An **API child** does it itself, as a task of mine, possibly on another model.
 - A **nanny** watches an outside coding agent such as Codex or Claude Code do it. The **engine**, Claudexor, a separate program that keeps the accounts, starts that agent in a session, a **delegated run**. The nanny follows the run, answers its questions as far as its rights go, checks what was done and reports to its parent.
 
-I can also start a run myself with `delegate_start`, and then I do the watching (§6.9). **A task answers for the runs it started:** their rights, time limit, money and cancelling. A run gets at most the time its task has left, up to seven days; where the task has no limit, the run has none either, unless I set one (`max_seconds`). What a run starts inside its vendor's own program I do not see. That a run finished does not prove that its work is right or was reviewed, so I read the changes before I apply them.
+With `delegate_start` I can also start a run myself and then do the watching (§6.9). **A task answers for the runs it started:** their rights, time limit, money and cancelling. A run gets at most the time its task has left, up to seven days; where the task has no limit, the run has none either, unless I set one (`max_seconds`). I do not see what a run starts inside its vendor's own program. A finished run does not prove right or reviewed work, so I read the changes before I apply them.
 
 Code: `agent_dispatch.py` (what a nanny is told), `prompts/SYSTEM.md`.
 
 ### Child coordination, registry and scheduling
 
-**Whom I may ask is my human's choice.** The list (`OUROBOROS_SUBAGENTS`) holds at most 50 rows, each with a route and my human's guidance on when to use it, by which the host never chooses for me. With an empty list I am offered my main model. Once the whole list or its last active row is switched off, I can start neither a helper nor a run of my own (`subagents_disabled`). Any other row that is off (`subagent_disabled`) takes no new work, but a task already running chooses from the rows as they were at its start. Rows marked as reviewers still review while the list is off, but not when their own row is. No switch ends work already begun: a nanny still starts the runs of its assignment. My request and the chosen row are copied into the helper's task, so no later change of the row alters them.
+**Whom I may ask is my human's choice.** The list (`OUROBOROS_SUBAGENTS`) holds at most 50 rows, each with a route and my human's guidance on when to use it; the host never chooses for me. With an empty list I am offered my main model. Once the whole list or its last active row is switched off, I can start neither a helper nor a run of my own (`subagents_disabled`). Any other row that is off (`subagent_disabled`) takes no new work, but a task already running chooses from the rows as they were at its start. A row marked as a reviewer still reviews while the list is off, unless the row itself is off. No switch ends work already begun: a nanny still starts the runs of its assignment. My request and the chosen row are copied into the helper's task, so no later change of the row reaches it.
 
-**Two rights are easy to confuse.** `write_surface` decides whether the helper itself may change files and where: in a private copy of a Git folder (`self_worktree`), in a project folder that helpers share (`external_workspace`) or in a new, empty repository (`genesis`). Without it the helper changes no file of a project, and it cannot start a helper that has it. My human can forbid helpers that write (`OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS`); left blank, it forbids only a copy of my own body, and only in the runtime mode Light. A wake below the level Full (§6.13) never gets that copy. `access` concerns the outside agent alone and can only lower what its row allows; it does not make a writing API child read-only.
+**Two rights are easy to confuse.** `write_surface` decides if and where the helper itself may change files: in a private copy of a Git folder (`self_worktree`), in a project folder that helpers share (`external_workspace`) or in a new, empty repository (`genesis`). Without it the helper changes no file of a project, and it cannot start a helper that has it. My human can forbid helpers that write (`OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS`). Left blank, this setting forbids only copies of my own body, and only in the runtime mode Light. A wake below the level Full (§6.13) never gets such a copy. `access` concerns the outside agent alone and can only lower what its row allows; it does not make a writing API child read-only.
 
-**The tree can only get narrower.** A helper's contract says whether it may start helpers, how many in all and how many levels deep, and from level to level this only shrinks. My human's ban on writing helpers and a depth of zero (`OUROBOROS_MAX_SUBAGENT_DEPTH`) hold in running trees from the next helper. No message widens a helper; its money grows only with the limits of the whole work. No helper commits my own code; the root does that, after review. In Cyber Pro, the runtime mode with the fewest limits, a helper that may write can commit too.
+**The tree can only get narrower.** A helper's contract says whether it may start helpers, how many in all and how many levels deep, and from level to level this only shrinks. My human's ban on writing helpers and a depth of zero (`OUROBOROS_MAX_SUBAGENT_DEPTH`) reach running trees too, from the next helper on. No message widens a helper; its money grows only with the limits of the whole work. Only in Cyber Pro, the runtime mode with the fewest limits, can a helper that may write commit my own code; otherwise the root does that, after review.
 
-**Who controls whom.** A helper can look into, cancel and discard only the helpers it started itself. A root may also look into and cancel any other task, even of another work; but a wake that may only look (level Observe, §6.13) cancels only its own helpers, and an outside chat only its own work. Tasks can write to each other with `forward_to_worker`; words that do not come from above in the tree are only weighed.
+**Who controls whom.** A helper can look into, cancel and discard only the helpers it started itself. A root may also look into and cancel any other task, even of another work; but a wake that may only look (level Observe, §6.13) cancels only its own helpers, and an outside chat only its own work. Tasks can write to each other with `forward_to_worker`; the receiver only weighs words that do not come from above in the tree.
 
 **My human's Stop reaches the whole work:** it ends every helper, asks their runs to stop (§6.9 "Ending a run") and admits no new helper. My own `cancel_task` does the same for one helper and everything below it. A helper that finished first keeps its result.
 
-**Shared notes** of the tree are written with `tree_note`. With a `delegation_constraint` any member can make the host refuse further helpers, but not runs started with `delegate_start`. Only the parent of its author can release it, or the root one of its own; once that parent has ended, it holds to the end of the tree. If the file of the notes cannot be read, a new helper is refused; a damaged line is only skipped.
+**Shared notes** of the tree are written with `tree_note`. With a `delegation_constraint` note any task of the tree can make the host refuse further helpers, but not runs started with `delegate_start`. Only the parent of its author can release such a note; the root can release its own. Once that parent has ended, the note holds to the end of the tree. If the notes cannot be read, a new helper is refused; a damaged line is only skipped.
 
 Code: `configured_subagents.py`, `subagent_runtime.py`, `tools/control_scheduling.py`, `supervisor/events_schedule_task.py`, `task_tree_ledger.py`, `owner_mailbox.py`, `swarm_rollup.py` (counts).
 
 ### The model of a nanny, and Persistent reasoning
 
-A nanny as a rule thinks with what its parent thinks with. With `supervisor` I can name another row for it, which must run an API model; if it cannot serve, nothing takes its place. A model on another computer of my human's needs their approval, checked again before each request. The nanny is billed apart from its run.
+A nanny as a rule thinks with the model of its parent. With `supervisor` I can name another row to think for it, which must run an API model; nothing takes the place of a row that cannot serve. A model on another computer of my human's needs their approval, checked again before each request. The nanny is billed apart from its run.
 
 **Persistent reasoning** is a mode that an outside agent can offer for one run. Only my human can ask for it, so I quote their exact words in `persistent`; the host checks that the words are theirs, not what they ask for. If the row or the engine cannot do it, nothing is sent.
 
@@ -43,13 +43,13 @@ Code: `supervisor_route.py`, `model_slots.py`, `remote_recipients.py`, `persiste
 
 An API child and a nanny are my own mind. A delegated run is not me: it gets a work order (§6.9 "The work order a run receives") and cannot open my knowledge notes, so I send it those it needs (`knowledge_notes`).
 
-**How much of my memory comes along** I decide with `input_sources`. The ordinary `shared` adds the opening texts of fitting knowledge notes and, for an API child and a nanny, my identity and the page of the room, but not its open conversation; an API child as a rule also starts with my story. Under `declared` only what I name comes along, for the helper and whatever it starts in turn; I use it where a helper must not be led by my view. My human's words and the marks stay in either way. The choice proves no independence, because such a helper can still open my memory.
+**How much of my memory comes along** I decide with `input_sources`. The ordinary choice, `shared`, adds the opening texts of fitting knowledge notes. An API child and a nanny also get my identity and the page of the room, but not its open conversation. An API child as a rule also gets my story, what I remember of all time and rooms (§6.11). Under `declared` only what I name comes along, for the helper and whatever it starts in turn; I use it where a helper must not be led by my view. My human's words and the marks come along either way. The choice proves no independence, because such a helper can still open my memory.
 
 Code: `context_input_selection.py`, `owner_words.py`, `owner_relay.py`, `held_note_relay.py`, `delegate_documents.py`, `gateways/claudexor_uploads.py`.
 
 ### Live room Subagents mode
 
-For each room, Main or a Project, my human decides how freely I may ask for help. **Auto** leaves it to me. **Swarm** asks me not to economise, but lifts no limit. Under **Off** the host refuses (`subagents_off_in_room`) every new helper, every run I start or continue myself and every answer to a finished plan run, even a nanny's, because it starts a new run. Help already given goes on: running helpers finish, a start whose answer was lost can be repeated (`retry_of`), and a nanny still starts and continues the runs of its assignment, but not a run for which it names a row.
+For each room, Main or a Project, my human decides how freely I may ask for help. **Auto** leaves it to me. **Swarm** asks me not to economise, but lifts no limit. Under **Off** the host refuses (`subagents_off_in_room`) every new helper, every run I start or continue myself and every answer to a finished plan run, even a nanny's, because such an answer starts a new run. Help already given goes on: running helpers finish, a start whose answer was lost can be repeated (`retry_of`), and a nanny still starts and continues the runs of its assignment, but not a run for which it chooses a row itself.
 
 A change reaches running work at once. If a Project's choice cannot be read, no new help is admitted. Reviews do not depend on this switch. Scheduled work obeys Off but reads Swarm as Auto. My wakes, Evolution and work for outside chats or a linked Ouroboros follow their own controls (§6.13, §12.1).
 
@@ -57,19 +57,19 @@ Code: `settings_integrity.py`.
 
 ### Dispatch, route health and history
 
-**A helper runs on the row I chose, or it does not run.** Before it starts, the host checks that the row can serve. If not, the helper ends without a model call, or its nanny wakes to find out what may already have started. The host neither takes the first healthy row nor turns a subscription session into paid API calls, because my choice allowed neither.
+**A helper runs on the row I chose, or it does not run.** Before it starts, the host checks that the row can serve. If not, the helper ends without a model call; if something may have started already, its nanny wakes to check. The host neither takes the first healthy row nor turns a subscription session into paid API calls, because I chose neither.
 
-**Quota refuses only on proof:** when every account that could serve is blocked until a known time. Credits that my human approved lift this refusal only for spent quota (`exhausted`), never during a `cooldown`.
+**Quota refuses a start only on proof:** when every account that could serve is blocked until a known time. Credits that my human approved lift this refusal only for spent quota (`exhausted`), never during a `cooldown`.
 
 Code: `subagent_route_health.py`, `claudexor_observations.py`, `claudexor_credit_dispatch.py`, `subagent_metrics.py`, `swarm_receipt.py`, `swarm_receipt_sources.py`, `swarm_wait_facts.py`.
 
 ### Delegated spend and token reads
 
-**Who pays.** The host asks for a subscription for every outside agent, because left to itself the engine could fall back unnoticed to a paid API key. Only if my human allowed an account's paid credits may a Codex run on my own engine go on with them once the included usage is spent (§6.2); the host writes this approval into each request anew, and into none with `attachments`.
+**Who pays.** The host asks for a subscription for every outside agent, because left to itself the engine could fall back unnoticed to a paid API key. Only if my human allowed an account's paid credits may a Codex run on my own engine go on with them once the included usage is spent (§6.2); the host writes this approval into each request anew, but never into one with `attachments`.
 
-**What a run costs.** The host books what the engine reports. A stated charge, zero included, is final; an estimate or a partly known cost is marked as not final. If the engine reports no cash, the cost is unknown, which is not zero; it adds nothing to the known total, so `TOTAL_BUDGET` cannot stop it. A run can be booked after its task has ended, and then the amount on the card still moves.
+**What a run costs.** The host books what the engine reports. A stated charge, zero included, is final; an estimate or a partly known cost is not. If the engine reports no cash, the cost is unknown, which is not zero; it adds nothing to the known total, so `TOTAL_BUDGET` cannot stop it. A run can be booked after its task has ended, and then the amount on the card still moves.
 
-**Before a start is sent,** the host refuses it if the limit of its own work is spent, and the task pauses. The installation's total is not asked, since it pays for no subscription. For a start with credits the host looks once more at the spend, Stop, Pause and the time left. The start is sent once. If a crash or a lost answer leaves open whether it arrived, it is looked up and as a rule not sent again, because that could buy the same work twice (§6.9 "The records of starts and runs").
+**Before a start is sent,** the host refuses it if the limit of its own work is spent, and the task pauses. The installation's total limit is not checked: it pays for no subscription. For a start with credits the host looks once more at the spend, Stop, Pause and the time left. The start is sent once. If a crash or a lost answer leaves open whether it arrived, it is looked up and as a rule not sent again, because that could buy the same work twice (§6.9 "The records of starts and runs").
 
 Code: `delegate_custody_usage.py`, `delegate_collection.py`, [USAGE_STORE](../USAGE_STORE.md).
 
@@ -77,31 +77,31 @@ Code: `delegate_custody_usage.py`, `delegate_collection.py`, [USAGE_STORE](../US
 
 **Waiting** for helpers (`wait_task`, `wait_tasks`) puts me to sleep and as a rule frees my worker. I wake when they have ended, or earlier when one asks for attention, a message comes or my time is up. A helper put on hold does not wake me. Its parent or the root can ask to lift the hold with `resume_child_task`.
 
-**Reading is not deciding.** By default `get_task_result` returns a helper's whole handoff: its answer, how the work ended and what it cost so far. I decide on each result, `integrated`, `irrelevant` or `deferred`, with `tree_note` or by applying or discarding it, and the decision is bound to exactly this result. Before I finish, the host reminds me once for each result of what is undecided or still runs. A helper that has not ended marks my answer as degraded, unless the answer has already failed.
+**Reading is not deciding.** By default `get_task_result` returns a helper's whole handoff: its answer, how the work ended and what it cost so far. I decide on each result, `integrated`, `irrelevant` or `deferred`, with `tree_note` or by applying or discarding it, and the decision is bound to exactly this result. Before I finish, the host reminds me, once for each result, which helpers still run or still need my decision. A helper that has not ended marks my answer as degraded, unless the answer has already failed.
 
 Code: `tools/control_task_results.py`, `tools/task_result_views.py`, `child_result_handoff.py`, `main_context_authority.py`.
 
 ### Run shape and mutation authority
 
-A run answers a question (`ask`), writes a plan (`plan`) or does the work (`agent`). In the first two modes it only reads. **Where a run may write** follows from rights that its starter already holds: for a helper that may write, the folder granted to it; for a root, the outside or Project folder it works in, or the installed skill it works on. Otherwise the run is as a rule an **investigation**: it can run checks in a private copy, but its changes are kept only as evidence.
+A run answers a question (`ask`), writes a plan (`plan`) or does the work (`agent`). The first two modes only read. **Where a run may write** follows from rights that its starter already holds: for a helper that may write, the folder granted to it; for a root, the outside or Project folder it works in, or the installed skill it works on. Otherwise the run is as a rule an **investigation**: it can run checks in a private copy, but its changes are kept only as evidence.
 
 An outside agent changes my own body only for a helper with `write_surface="self_worktree"`. A wake at the level Observe and an outside chat that may not write get at most a run that only reads.
 
-**Where a run works.** In a Git project a run that may write works in a private copy unless I choose `workspace="in_place"`; the run of a helper that has such a copy as a rule shares it. In a folder without Git a run writes directly unless I ask for a copy.
+**Where a run works.** In a Git project a run that may write works in a private copy unless I choose `workspace="in_place"`; if a helper has such a copy, its runs as a rule work there too. In a folder without Git a run writes directly unless I ask for a copy.
 
-**A run changes a skill** only through a copy, and `integrate_payload_patch` applies the result. If the installed files changed meanwhile, nothing is applied. A patch that touches a file the host keeps there is refused whole (`blocked_reserved_paths`). After an apply the earlier review no longer counts, and outside Cyber Pro the server takes the skill's extension out of service until the new files are reviewed or accepted. Until it has done so, the old code can still run.
+**A run changes a skill** only through a copy, and `integrate_payload_patch` applies the result. If the installed files changed meanwhile, nothing is applied. A patch that touches a file the host keeps there is refused whole (`blocked_reserved_paths`). After an apply the earlier review no longer counts, and outside Cyber Pro the server takes the skill's extension out of service until the new files are reviewed or accepted. Until the server acts, the old code can still run.
 
 Code: `subagents.py` (`delegated_run_shape`), `tools/delegate_integration.py`, `delegate_directory.py`, `subagent_worktrees.py`, `tools/delegate_payload_patch.py`, `review_thread_continuity.py`.
 
 ### Snapshots, capture and disposition
 
-As a rule helpers, runs and I edit separate copies, so that nobody overwrites another's work. The host saves what changed in a copy as a **capture**, I read it, and I apply or reject it with `integrate_subagent_patch` or `integrate_delegated_patch`. In a Git project an apply stages the changes, except new files that Git ignores, and never commits.
+As a rule helpers, runs and I edit separate copies, so that nobody overwrites another's work. The host saves the changes in a copy as a **capture**; I read it, then apply or reject it with `integrate_subagent_patch` or `integrate_delegated_patch`. In a Git project an apply stages the changes, except new files that Git ignores, and never commits.
 
-Whoever writes in a shared folder, with `in_place` or directly in a folder without Git changes the files at once. There a rejection undoes nothing, because undoing could delete the work of others.
+Whoever writes in a shared folder, with `in_place`, or directly in a folder without Git, changes the files at once. There a rejection undoes nothing, because that could delete the work of others.
 
 **A capture made during my call is not applied but shown first** (`INTEGRATE_DELEGATED_INSPECT_CAPTURE`). One that was ready before is applied at once, so I read it before I call.
 
-**Every apply checks again** what I may write now and the protected paths. In Light as a rule no copy is applied to my own body. Its protected files need Pro or Cyber Pro, and in Pro a helper also needs `protected_paths_grant`. If a file that the patch touches was changed since the copy was made, the apply is refused before it writes or, in one case, merged. A staged version that differs from the file on disk is never overwritten.
+**Every apply checks again** what I may write now and the protected paths. In Light as a rule no copy is applied to my own body. Its protected files need Pro or Cyber Pro, and in Pro a helper also needs `protected_paths_grant`. If a file that the patch touches was changed since the copy was made, the apply is refused before it writes; in one case both changes are merged instead. A staged version that differs from the file on disk is never overwritten.
 
 **If an apply breaks off or fails halfway,** the host takes the changes back only while the target is exactly as the apply left it, and never a patch that was merged with edits of mine. Where it cannot tell what landed (`INTEGRATE_DELEGATED_APPLY_AMBIGUOUS`, `INTEGRATE_APPLY_UNKNOWN`), it does not repeat the apply by itself; I compare the files with the saved patch and settle it by hand.
 
@@ -111,11 +111,11 @@ Code: `tools/subagent_integration.py`, `tools/subagent_integration_delegated.py`
 
 ### Terminal products
 
-**What stays owed.** The host saves the answer of an ended run and captures its changes. If they may be applied, the run stays in the warnings of my context, even when the capture failed, until I decide or a continuation that may write takes over the copy. **Custody disclosures:** the stored result of a task lists what it still owes (`delegated_runs_unreconciled`): runs, except a review's, without a recorded end or cost, starts whose fate is unknown and results without a decision. A missing list proves nothing, because the answer is sent before it is written.
+**What stays owed.** The host saves the answer of an ended run and captures its changes. If these may be applied, the run stays in the warnings of my context, even when the capture failed, until I decide or a continuation that may write takes over the copy. **Custody disclosures:** the stored result of a task lists what it still owes (`delegated_runs_unreconciled`): runs, except a review's, without a recorded end or cost, starts whose fate is unknown and results without a decision. A missing list proves nothing, because the answer is sent before the list is written.
 
-**Who decides on a run's changes:** the task that started it. Once that task has provably ended, any live task at the top of a tree may decide on what it left. An apply needs the right to write to the target now; a rejection does not. After my human's Continue (§6.8) the new root may also apply or reject the finished, undecided results of the earlier root's direct helpers, but it can neither resume nor discard those helpers.
+**Who decides on a run's changes:** the task that started it. Once that task has provably ended, any live task at the top of a tree may decide on what it left. An apply needs the right to write to the target now; a rejection does not. After my human's Continue (§6.8) the new root may also apply or reject the finished, undecided results of the earlier root's direct helpers, but can neither resume nor discard those helpers.
 
-**Known limits.** Two helpers can apply to one folder at the same time, so that one can miss a change of the other, and runs that write in place there can mix their edits. A Git copy on this computer, except that of a skill, shares the refs, the stash, the hooks and the settings of its repository. Changes that a run wrote in place are checked for protected paths of my own body only at the commit.
+**Known limits.** Two helpers can apply to one folder at the same time, so one can miss the other's change, and runs that write in place there can mix their edits. A Git copy on this computer, except that of a skill, shares the refs, the stash, the hooks and the settings of its repository. Changes that a run wrote in place are checked for protected paths of my own body only at the commit.
 
 Code: `delegate_terminal.py`, `delegate_folder_results.py`, `context_health.py`.
 
@@ -125,7 +125,7 @@ Code: `delegate_terminal.py`, `delegate_folder_results.py`, `context_health.py`.
 
 A run gets a home folder of its own (`execution.delegated`, required for a run that writes), because in my human's real home it would find the token that controls their engine. That is no wall: with full access nothing stops it from reading there.
 
-`delegate_start` can lower the access of a run but not raise it above its row. A run with write access goes on even where no barrier of the operating system is proven; the host only notes it (`delegate_run_unconfined`). If the engine applied wider access than was granted, or does not say which once the run has begun its work, the host asks the run to stop and records the breach. It does the same if a run with write access got my human's own home, but the engine records that only when an attempt ends, and a missing record is no breach. So a breach is found after it began and not prevented.
+`delegate_start` can lower the access of a run but not raise it above its row. A run with write access goes on even where no barrier of the operating system is proven; the host only notes it (`delegate_run_unconfined`). If the engine applied wider access than was granted, or does not say which access a run already at work has, the host asks the run to stop and records the breach. It does the same if a run with write access got my human's own home, but the engine records this only when an attempt ends, and a missing record is no breach. So a breach is found, not prevented.
 
 Code: `tools/delegate.py`, `delegate_containment.py`, `delegate_registration_policy.py`; [DELEGATED_ADMISSION §7](../DELEGATED_ADMISSION.md#7-what-this-does-not-cover).
 
@@ -133,6 +133,6 @@ Code: `tools/delegate.py`, `delegate_containment.py`, `delegate_registration_pol
 
 Delegated runs use vendor programs such as Codex, the harnesses. I look at them with `inspect_harness` and install or update them with `maintain_harness`; my human does the same on the Accounts page. Nothing updates by itself.
 
-A Pause and the rights of a task limit my changes, not my human's own request. A wake at the level Observe may only look, and so may a helper, unless it may write and the mode is Cyber Pro. If the answer to a change is lost, I repeat it with the same `request_id`, because a new one could start a second update.
+A Pause and the rights of a task limit my changes, not my human's own request. A wake at the level Observe may only look, and so may a helper, unless it may write and the mode is Cyber Pro. If the answer to a change is lost, I repeat it with the same `request_id`, or a new one could start a second update.
 
 Code: `harness_maintenance.py`, `tools/control_maintenance.py`, `gateways/claudexor_maintenance.py`, `harness_program_facts.py`, `gateway/claudexor_accounts.py` (sign-in; keeps no credential).

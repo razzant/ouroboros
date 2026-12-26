@@ -8,17 +8,17 @@ Code: `gateway/control.py`, `update_channels.py` and, in `supervisor/`, `update_
 
 ### Before anything changes
 
-**Write the transaction first,** so that a crash does not leave the next process guessing. `write_update_tx` saves the starting commit and the target before Update or Replace touches the files or local work, and the resolver's identity before the merge is staged. Restore keeps no such record: it saves HEAD and local work and moves the files in one step. A Restore or Replace to a version too old for today's stores waits for the next Restart, which first exports the data.
+**Write the transaction first,** or a crash leaves the next process guessing. `write_update_tx` saves the starting commit and the target before Update or Replace touches the files or local work, and the resolver's identity before the merge is staged. Restore keeps no such record: it saves HEAD and local work and moves the files in one step. A Restore or Replace to a version too old for today's stores waits for the next Restart, which first exports the data.
 
-**Show the evidence, but let none of it veto.** No missing check and no FAIL refuses an update, because the owner decides. The confirmation names one exact pair of commits, and the update is refused if either has moved. It also shows what changes for the shared engine (Claudexor), its data and the work running on it, or that this is unknown.
+**Show the evidence, but let none of it veto.** No missing check and no FAIL refuses an update: the owner decides. The confirmation names one exact pair of commits, and the update is refused if either has moved. It also shows what changes for the shared engine (Claudexor), its data and the work running on it, or that this is unknown.
 
-**Ask what can refuse before you stop anybody's work,** or the owner loses work for nothing: a lock on the Git index or, without uncommitted edits, a resolver that could not start. The cost of an update with a conflict is asked after the stop: an unreadable budget refuses it, and so does a reached global limit if the resolver or a reviewer may cost money. A refusal gives back the edits and the work.
+**Ask what can refuse before you stop anybody's work,** or the owner loses work for nothing. Check that the Git index is not locked and, if there are no uncommitted edits, that a resolver could start. The money for an update with a conflict is checked after the stop: an unreadable budget refuses it, and so does a reached global limit if the resolver or a reviewer may cost money. A refusal gives back the edits and the work.
 
 Code: `supervisor/update_merge.py`, `update_qualification.py`; `tests/test_update_qualification.py`.
 
 ### Stopping work and giving it back
 
-**Keep the order** of `_stop_repo_writers`, which all three share: close the writer gate, let turns inside the server process finish, let the server's maintenance end its children, note which work is to come back, stop the workers, then the services, and look for writers still alive. A turn or a child that does not end in time declines the request before any worker is touched. A Panic gives nothing back.
+**Keep the order** of `_stop_repo_writers`, which all three share: close the writer gate, let turns inside the server process finish, let the server's maintenance end its children, note which work is to come back, stop the workers, then the services, and look for writers still alive. A turn or a child that does not end in time declines the request before any worker is touched. After a Panic nothing is given back.
 
 **One lock keeps two changes of the files apart.** Update, Replace, Restore, the factory Reset, saving a recovery point, Restart and Evolution's cleanup take `acquire_update_lock`, and refuse while a transaction is open; only the Restart that lands the change may pass.
 
@@ -32,7 +32,7 @@ Code: `supervisor/evolution_cleanup.py`; `tests/test_update_abort_retention.py`,
 
 **Put the edits back once.** Save the intent before `git stash apply` and the outcome after it, and close the transaction only when it is logged that the edits are back or safe in the stash. After an interruption never apply or reset again, because the files may be back and edited since: boot only verifies the stash and tells the owner that the outcome is uncertain.
 
-**An older version must not touch an unfinished return,** or its recovery could erase the files just returned. So the transaction has schema 2 while the edits return, in a rollback even before the older code is checked out, and that version refuses it.
+**An older version must not touch an unfinished return,** or its recovery could erase the files just returned. So while the edits return the transaction has schema 2, which an older version refuses. A rollback sets it even before the older code is checked out.
 
 Code: `supervisor/update_candidate.py`; `tests/test_update_stash_recovery.py`.
 
@@ -54,17 +54,17 @@ Code: `supervisor/update_merge_policy.py`, `supervisor/update_carriers.py`; `tes
 
 **Unknown is not absent.** If boot cannot read HEAD, the branch, the merge marker, the status, the conflicts, or whether the resolver was stopped or paused, it holds: it rolls nothing back, stages nothing and spends no attempt. A resolver the owner has paused stays paused (ARCHITECTURE §2 "An update that is still open at boot").
 
-**Before you destroy, prove that Git acts on this very checkout, and save what is there.** Ask `boot_checkout_refusal` before a rollback or a clean-up, and take a fresh rescue copy before a rollback or a new staging, because the first one is older than the resolver's edits. If the copy fails, go on and log it, because broken code must stay removable (BIBLE P9).
+**Before you destroy, prove that Git acts on this very checkout, and save what is there.** Ask `boot_checkout_refusal` before a rollback or a clean-up, and take a fresh rescue copy before a rollback or a new staging, because the first copy is older than the resolver's edits. If the copy fails, go on and log it, because broken code must stay removable (BIBLE P9).
 
 Code: `supervisor/git_ops_updates.py`; `tests/test_git_bootstrap_receipt.py`.
 
 ### Reads, Restore and what the owner is told
 
-**Looking must not block or download.** Read Git with the environment of `git_observation.host_git_env`, which takes no optional lock, status and recovery also under `local_git_objects`. When Git refuses, keep its stderr, and say "not applied", not "rolled back", if no file was changed.
+**Looking must not block or download.** Read Git with `git_observation.host_git_env`, whose environment takes no optional lock. Reads for status and recovery also run under `local_git_objects`, which downloads nothing. When Git refuses, keep its stderr, and say "not applied", not "rolled back", if no file was changed.
 
-**Restore** stops work as an update does, but promises none of it a return and first withdraws what an earlier restart promised. It keeps the old HEAD on a branch and pushes nothing. It may bring back an older `BIBLE.md`, and no code records yet, as BIBLE P9 asks, whether that text was ever reviewed. Save recovery point and `promote_to_stable` move only the local `ouroboros-stable`; the second may push it to the owner's own copy, never to the official feed of the same name.
+**Restore** stops work as an update does, but promises none of it a return, and first withdraws the promises of an earlier restart. It keeps the old HEAD on a branch and pushes nothing. It may bring back an older `BIBLE.md`, and no code records yet, as BIBLE P9 asks, whether that text was ever reviewed. The action Save recovery point and the tool `promote_to_stable` move only the local `ouroboros-stable`; the tool may push it to the owner's own copy, never to the official feed of the same name.
 
-**An older engine is a warning, never a refusal.** An engine cannot open data that a newer one has used, but going back stays the owner's choice. If the check itself fails, `vcs_rollback` says nothing, so its silence proves nothing. Measurements of an update never go to a chat.
+**An older engine is a warning, never a refusal.** An engine cannot open data that a newer one has used, but going back stays the owner's choice. If the check itself fails, `vcs_rollback` says nothing, so its silence proves nothing. Measurements from before and after an update never go to a chat.
 
 Code: `engine_pin_policy.py`, `update_impact.py`, `tools/git_rollback.py`; `tests/test_update_effects.py`, `tests/test_update_generation_facts.py`.
 

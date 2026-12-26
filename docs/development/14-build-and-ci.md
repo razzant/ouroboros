@@ -59,13 +59,13 @@ A branch or an ordinary pull request starts no general tests in the cloud. When 
 
 **Start.** Call `github_write(method="api", route="repos/{owner}/{repo}/actions/workflows/change-check.yml/dispatches", input={"ref": BRANCH, "inputs": {"base": SHA, "tests": "tests/test_change_check.py tests/test_browser_select.py", "systems": "linux"}})`. Every input is optional, and `base` is `ouroboros` by default. Your branch must already contain the workflow file. A new request for the same branch cancels the one before it.
 
-**Read.** Find the run by your commit (`actions/runs?head_sha=SHA`) and read it with `github_read(method="get", kind="run", target=RUN, include=["log"])`. Each test job ends with its answer, under the headings of "Whose a red test is" below. It is red for a test that your change broke or whose origin was not established, and for a run that `DID NOT FINISH`. "0 broken" speaks only of the tests that ran: a test that reaches a changed file only through another module, or reads it as text, is as a rule not chosen. Name such tests in a run of their own, because a run with named tests runs only those.
+**Read.** Find the run by your commit (`actions/runs?head_sha=SHA`) and read it with `github_read(method="get", kind="run", target=RUN, include=["log"])`. Each test job ends with its answer, under the headings of "Whose a red test is" below. It is red for a test that your change broke or whose origin was not established, and for a run that `DID NOT FINISH`. "0 broken" speaks only of the tests that ran: a test that reaches a changed file only through another module, or reads it as text, is as a rule not chosen. Name such tests in a run of their own, which then runs only those.
 
 **What it leaves out:**
 
 - The whole suite, even where the commit gate would run it. To have it before the merge, start `ci.yml` on a branch with the input `scope=tests`. Its default scope also starts paid jobs, and on a `v*` tag even `scope=tests` starts the builds and Apple's signing.
 - The comparison with the starting commit, when the change moves packages in `uv.lock`: a test that stays red is then reported as not established.
-- Most screens of a widely used interface file, such as `web/style.css` or `web/app.js`. The full lane has them, `ui-browser-push.yml` with the input `diagnostic: full`. It takes hours, you decide whether to start it, and the merge does not wait for it. So a break of a shared style may go unseen until a release, as the owner of the repository has chosen.
+- Most screens of a widely used interface file, such as `web/style.css` or `web/app.js`. The full lane has them, `ui-browser-push.yml` with the input `diagnostic: full`. It takes hours, you decide whether to start it, and no merge waits. So a break of a shared style may go unseen until a release, as the owner of the repository has chosen.
 
 **On your own computer** `python scripts/run_tests.py --whose --base REF [TESTS]` gives the same kind of answer and counts uncommitted work. Add `--defer-full` to choose nearly as the check does, or `--screens` to take the browser tests instead.
 
@@ -108,7 +108,7 @@ When you fold several cases into one test, keep every case and every real proces
 
 ### Parallel CI and the `serial` marker
 
-CI, the commit gate and the local battery run the default suite in two passes, with commands from the same constants in `ouroboros/preflight_runner.py`, so that a test meets the same rules everywhere. The first pass runs everything except tests marked `serial("exclusive")` on several worker processes; the second runs those alone in one process. A workflow may add test paths or a file of tests to repeat, and the options for quiet output, reports and shards, and `run_tests.py --lane-pass` refuses the others.
+CI, the commit gate and the local battery run the default suite in two passes, with commands from the same constants in `ouroboros/preflight_runner.py`, so that a test meets the same rules everywhere. The first pass runs everything except tests marked `serial("exclusive")` on several worker processes; the second runs those alone in one process. To these commands a workflow may add test paths or a file of tests to repeat, and options for quiet output, reports and shards; `run_tests.py --lane-pass` refuses others.
 
 In the first pass, tests whose `serial` mark names the same resource run on one worker, one after another. The tests of one file or class also stay together, except in a file marked `spread`; give this mark only to a file of long tests that share nothing. A test may run for 300 seconds unless it sets a limit of its own.
 
@@ -127,7 +127,7 @@ Start a real process only when the claim is about processes: a signal, an exit s
 
 Build a Git checkout or a small installation once per run, never change it after that, and let each test work in a private copy (`tests/_worlds.py`). End every process you start.
 
-An imitated process has a made-up number, and a real program can have the same one. So replace the stop itself, under every name by which the product calls it.
+An imitated process has a made-up number, which a real program can have too. So replace the function that stops a process, under every name by which the product calls it.
 
 **Hermetic preflight isolation.** A test must never reach the owner's real data. Setting `OUROBOROS_DATA_DIR` alone is not isolation, because a module that is already imported keeps the path it has read. `tests/conftest.py` points the main modules at a disposable folder before each test; a test with a folder of its own must rebind every path it uses. While pytest runs, the shared writers of whole files and JSONL rows refuse the real data folder unless `OUROBOROS_ALLOW_LIVE_DATA_TESTS=1` allows it, but a direct write elsewhere can pass unnoticed.
 
@@ -187,9 +187,9 @@ The gate compares your files with `HEAD`, new files included and ignored ones no
 
 **What you add.** Imports do not show every test that depends on your change. Name in `extra_tests` those that reach it through another module, a dynamic import, a prompt, a skill or another language, and ask for `full_tests` if you cannot tell how far the change reaches. Both need a `test_reason`, which the reviewers read.
 
-**What makes the run full** is a change of what selects, runs or adopts, because a selection cannot vouch for it: the code that runs or selects tests, the floor, pytest's configuration, fixture data and those helpers of the tests that the configuration loads or nothing imports; a dependency; the code that starts, switches or restores the body. However many tests import a changed module, that alone never makes a run full.
+**What makes the run full.** A selection cannot vouch for what selects, runs or adopts. So the run is full after a change of the code that runs or selects tests, the floor, pytest's configuration, fixture data, a test helper that this configuration loads or nothing imports, a dependency, or the code that starts, switches or restores the body. The number of tests that import a changed module never makes a run full.
 
-**The resolution of an official update** is tested by what this installation has apart from the official version, with one real start of the server. No file makes this run full, as the owner of the repository has chosen, so that an update beside a few local edits takes minutes. A break far away from your own edits may show only after the update.
+**The resolution of an official update** gets the tests chosen by how this installation differs from the official version, and one real start of the server. No file makes this run full, as the owner of the repository has chosen, so that an update beside a few local edits takes minutes. A break far away from your own edits may show only after the update.
 
 #### When a full run is needed
 
@@ -208,7 +208,7 @@ A test can be red because of the computer or the commit the change started from.
 
 **Two failures are the same** when case, phase, types of exception and the statements of this repository on the way to them agree. Name a case in `subtests.test` by a word or a number, because an object that prints differently in each process looks like a new failure. If only the text of the failure differs, the test is `before`, and you and the reviewers are shown both texts, because only a reader can tell whether your change has added a failure of its own.
 
-**What such a run is worth.** A run that red tests did not stop is recorded as `no_new_red`, never as `passed`. Where a test was red without the change, the run counts only for the commits it was red on: an adoption needs all of these to be the serving `HEAD`, and a push of Evolution needs them published.
+**What such a run is worth.** A run that red tests did not stop is recorded as `no_new_red`, never as `passed`. Where a test was red without the change, the run counts only together with the commits where it was red: for an adoption the serving `HEAD` must be the only one of them, and for a push of Evolution all must be published.
 
 #### How the gate runs
 
@@ -270,7 +270,7 @@ ARCHITECTURE §8 describes the release pipeline. A release carries its own proof
 
 - **Builds do not wait for the tests.** A valid tag starts builds, notarization and signing beside the tests, so that a green release is out sooner. A tag whose tests fail has already spent its notarizations and signatures, although nothing is published, so be sure of the commit before the tag.
 - **Every required job must succeed,** and no tag waives one (`RELEASE_GATES`). The Android build may fail without holding up the desktop release.
-- **Gaps in the tests are named.** A `FAILED` test and one that never ran refuse the release. A missing report does not, but the evidence and the notes say so.
+- **Gaps in the tests are named.** A `FAILED` test and one that never ran refuse the release. If a shard of `full-test` or `ui-smoke` left no report, that job is red and refuses it; any other missing report is only named in the evidence and the notes.
 - **A release begins as a draft.** Before the draft and again before it is published, the remote tag must still be annotated and point to the commit that was built, because somebody could have moved it meanwhile. A rerun may repair a draft and never changes a published release.
 - **The check of the installed Mac app needs a Mac that can be thrown away,** because it could end somebody's running Ouroboros; `scripts/macos_release_smoke.py` runs only on a Mac hosted by GitHub or, with `--isolated-guest`, on a virtual one. To try a change of this check, of the launcher, of Update or of Panic before a tag, start `desktop-window.yml` on your branch with the input `installed_macos_app=true`.
 - **A release publishes the sources of the window libraries it bundles for Linux,** GTK and WebKit, exactly those of this build. Its check of the AppImage has no display, so it does not show that the window opens (`packaging/appimage/README.md`).

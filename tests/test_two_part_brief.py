@@ -255,6 +255,8 @@ def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
     rows, number = section.splitlines(), re.search(r"\(excerpt: principles 1–(\d+) only\)$", title)[1]
     last = next(i for i, row in enumerate(rows) if row.startswith(f"{number}. "))
     end = next((i for i in range(last + 1, len(rows)) if rows[i][:1].strip()), len(rows))  # the first unindented line after it
+    if f"## {address}\n\n" not in text:  # the whole section in its place holds them, no form of it holds nothing
+        return section in text
     return "\n".join(rows[:end]).strip() in _delivered_unit(text, address)
 
 
@@ -409,7 +411,8 @@ TARGET_ROWS = [  # touched paths, reviewers' samples from both lists of files
 
 def _family_row(root: pathlib.Path, path: str) -> str:
     """The one row of the module directory, or of the browser list that opens chapter 3, that names ``path``: a row
-    lists the files of a family, the first name carries the folder and the names after it stand in the same one."""
+    lists the files of a family, the first name carries the folder of the names after it, and ``ouroboros/`` is left
+    out of it (in chapter 3 ``web/modules/``)."""
     chapters = [*sorted((root / "docs/architecture").glob("*-module-directory.md")),
                 root / "docs/architecture/03-web-ui-pages-and-buttons.md"]
     found = []
@@ -417,10 +420,10 @@ def _family_row(root: pathlib.Path, path: str) -> str:
         for block in chapter.read_text(encoding="utf-8").split("```")[1::2]:
             for row in block.splitlines():
                 names, dash, words = row.strip().partition(" \u2014 ")
-                folder = "web/modules/" if chapter.name.startswith("03-") else ""
+                above, folder = "web/modules/" if chapter.name.startswith("03-") else "ouroboros/", ""
                 for name in names.split(", ") if dash else ():
                     folder = name[:name.rfind("/") + 1] or folder
-                    if folder + name.rpartition("/")[2] == path:
+                    if path in (folder + (base := name.rpartition("/")[2]), above + folder + base):
                         assert words.strip(), row
                         found.append(row.strip())
     assert len(found) == 1, (path, found)

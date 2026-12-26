@@ -10,7 +10,7 @@ Read this before you change what the owner sees, in `web/` or in a message that 
 
 The register, a comment in `web/ui.css`, lists each part, its states and what a page may not change. A new part needs an entry (`web/tests/ui_primitives.test.js`). When you change a part, name every screen that uses it in the commit or the review note, because the change reaches them all.
 
-**Size a control through its tokens,** the CSS variables that hold shared values. In our own pages `web/ui.css` locks the sizes of buttons, tabs, chips and segments with `!important`. Set `--control-h` or another token named above the lock instead.
+**Size a control through its tokens,** the CSS variables that hold shared values. In our own pages `web/ui.css` locks the sizes of buttons, tabs, chips and segments with `!important`. Instead set `--control-h` or another token that the comment above the lock names.
 
 **A colour on a button means something,** such as saving or deleting. An ordinary command is neutral (`.btn-default`).
 
@@ -44,7 +44,7 @@ Code: `launcher_appearance.py`, `launcher_window_chrome.py`; `tests/test_launche
 
 **One header for every page.** `renderPageHeader` draws it for a page and for a Project's room, and the page's commands, Refresh included, go into it. A page that passes its own `leadHtml` must put the empty place for Back into it (`data-page-return`). A jump to another page goes through `showPage` in `web/app.js`, because the page that is left may refuse.
 
-**The pages of a section are a vertical list, a few short choices a strip of segments.** `bindTabStrip` owns the selection and focus of Dashboard's list; destroy the binding with the page. Take a strip from `renderSegmentedField` or a `strip` row in Settings, and never measure it. Build nothing on `renderTabStrip`.
+**The pages of a section are a vertical list; a few short choices are a strip of segments.** `bindTabStrip` owns the selection and focus of Dashboard's list; destroy the binding with the page. Take a strip from `renderSegmentedField` or a `strip` row in Settings, and never measure it. Build nothing on `renderTabStrip`.
 
 **A list editor keeps the owner's place** (DESIGN "List editors"). Reveal and focus an added entry with `revealNewRow`, and after a removal its neighbour or, in an empty list, Add. A new entry is an invitation, not an error, so as a rule a fault appears only when the owner presses a button that needs the entry, such as Save. Patch marks, switches and open sections in place, and keep focus and reading place when a saved list is drawn again. Never count on a click to focus a button, because in WebKit it may not.
 
@@ -67,7 +67,7 @@ Code: `page_header.js`, `page_navigation.js`, `ui_helpers.js`, `masonry.js`; `we
 - `select.ui-control` clips its value, or a long value makes the page scroll sideways.
 - A grid that is itself a size container never uses `auto-fit`, because older WebKit gives such columns no width there. Use `auto-fill` if every column is filled, else make the element around the grid the container.
 
-**Use `:has()` only on the element the rule styles,** never `.a:has(.b) .c`, or WebKit can re-check the whole document on every change. As slow are a combinator inside `:is()`, `:where()` or `:not()` in its argument, and `:has()` on an element that holds the rows of a room, `body` and `:root` included. Never test `:empty`, `:focus` or `:focus-within` inside it, because WebKit keeps its first answer. The same static test refuses all these forms.
+**Use `:has()` only on the element the rule styles,** never `.a:has(.b) .c`, or WebKit can re-check the whole document on every change. As slow are two forms: a combinator inside `:is()`, `:where()` or `:not()` in its argument, and `:has()` on an element that holds the rows of a room, `body` and `:root` included. Never test `:empty`, `:focus` or `:focus-within` inside `:has()`, because WebKit keeps its first answer. The same static test refuses them all.
 
 ### Words and values
 
@@ -75,9 +75,9 @@ The overlay (`i18n.js`) translates the English words of the page where they stan
 
 - **A fixed label** needs nothing.
 - **A phrase that holds a value** goes through `fmt('Use {name} in rotation', { name })`, and you escape the result as usual. If the value is itself a word of the page, pass it as `{ date: { own: '3 Nov' } }`, or it stays English.
-- **A phrase next to other words** is joined to them by ` · `, as a sentence of its own or inside one more `fmt`, or the whole line counts as a new label. A plain sentence of its own beside it goes through `tx`; inside another `fmt` pass it as `{ own: … }`.
+- **A phrase next to other words** is joined to them by ` · `, is a sentence of its own or stands inside one more `fmt`; otherwise the whole line counts as a new label. A plain sentence beside it goes through `tx`; inside another `fmt` pass it as `{ own: … }`.
 - **A bare name, path, id or error text** stands in an element marked `data-i18n-authored`, also inside a sentence. `setResult` takes `authored`, and `showToast` takes `translate: false`.
-- **An answer of the server** stands in an element marked `data-i18n-server` (`authored: 'server'`, `translate: 'server'`, inside a phrase `failureValue`). It is translated only if the host's own files spell the whole of it, so one with a name in it stays as it came. An answer of a skill keeps the mark of the item above.
+- **An answer of the server** stands in an element marked `data-i18n-server` (`setResult` takes `authored: 'server'`, `showToast` `translate: 'server'`, a phrase takes `failureValue`). It is translated only if the host's own files spell the whole of it, so one with a name in it stays as it came. An answer of a skill keeps the mark `data-i18n-authored`.
 - **A name in the `title`, `aria-label` or `placeholder`** of an element whose own words are translated needs `data-i18n-skip-attrs` on that element.
 - **Words that a screen composes itself** and says again when the language changes stand in an element marked `data-i18n-skip`. Its `title` and `aria-label` are still translated.
 
@@ -143,11 +143,11 @@ Code: `work_status.js`, `room_work.js`, `task_phase_chip.js`; `tests/test_progre
 
 - **Change the feed only through the room's `withStableViewport`** (`chat.js`), late additions such as finished Markdown included.
 - **Inside such a change, read the layout before the first write**, or ask for it through `measure` in `layout_batch.js`. A read after a write makes the browser lay out the whole page again (`tests/test_chat_history_paging_browser.py`).
-- **Add no scroll correction of your own.** The reading position notices unannounced growth and takes the shift back. A jump that the owner asked for is none (`land` in `main_waiting.js`).
-- **Read no layout while a scroll event is handled,** but in the next animation frame, or WebKit can lose the place of a box.
+- **Add no scroll correction of your own.** The reading position notices unannounced growth and takes the shift back. A jump that the owner asked for is no such correction (`land` in `main_waiting.js`).
+- **Read no layout while a scroll event is handled.** Read it in the next animation frame, or WebKit can lose the place of a box.
 - **Test in Chromium and in WebKit,** because the feed switches off their own anchoring (`tests/test_feed_session_replay_browser.py`).
 
-Code that keeps a reading position never writes it while the owner's own scroll still moves the box, or WebKit leaves an empty band; only following the newest message writes at once. It moves a box to a position (`scrollTo`), never by a difference (`scrollBy`), because under a page zoom WebKit moves the screen by the wrong distance.
+Code that keeps a reading position never writes it while the owner's own scroll still moves the box, or WebKit leaves an empty band; only following the newest message writes at once. Such code moves a box to a position (`scrollTo`), never by a difference (`scrollBy`), because under a page zoom WebKit moves the screen by the wrong distance.
 
 The composer, the field in which the owner writes, lies over the end of the feed. One empty flex item (`::after` of the feed in `web/style.css`) keeps the last message clear of it. Never replace it with bottom padding, because WKWebView can leave that out of the area that scrolls. Playwright shows none of these three faults. After a change here test on a Mac: scrolling in a WKWebView window with a page zoom, the composer with the check in `devtools/macos_wkwebview/README.md`.
 
@@ -157,7 +157,7 @@ The composer, the field in which the owner writes, lies over the end of the feed
 
 Look at navigation, headers, controls and dialogs at their narrowest width, and at long names between phone and desktop. Text must keep its space, the focus its order, and every action must work with pointer and keyboard.
 
-A native control that spills out of its column shows only in WebKit (`tests/test_ui_settings_overflow_browser.py`), a grid that does so in every engine (`tests/test_ui_settings_grid_tracks_browser.py`). Check the scroll container's `scrollWidth`, because `documentElement` hides inner overflow. `tests/test_design_system_gate_browser.py` fails if any page scrolls sideways.
+A native control that spills out of its column shows only in WebKit (`tests/test_ui_settings_overflow_browser.py`), a grid in every engine (`tests/test_ui_settings_grid_tracks_browser.py`). Check the scroll container's `scrollWidth`, because `documentElement` hides inner overflow. `tests/test_design_system_gate_browser.py` fails if any page scrolls sideways.
 
 A visible change needs pictures of the real flow in its changed state with realistic data, and somebody who has looked at them (CHECKLISTS item 11(i) and item 26).
 
@@ -207,6 +207,6 @@ Code: `widget_module.js`; `web/tests/widget*.test.js`, `tests/test_widget_esm_br
 
 Hidden traffic, other agents' traffic, live events of a known helper and frames of a Project that stays unknown are silent. Give each ending of a task one key, so that it rings once. A click on a notice from a Project looks the room up in the full registry, never in the sidebar.
 
-Keep the preferences in this browser, outside `/api/settings`. A live alert never asks the system for permission; only the owner's own switch or test may. The app's own tone plays only after a definite failure, and only if the system allows alerts and their sound. When the system does not answer, show nothing more, because its alert may still appear. Add no field for importance, no matching of words and no model call.
+Keep the preferences in this browser, outside `/api/settings`. A live alert never asks the system for permission; only the owner's own switch or test may. The app's own tone plays only when the system's alert has definitely failed, and only if the system allows alerts and their sound. When the system does not answer, show nothing more, because its alert may still appear. Add no field for importance, no matching of words and no model call.
 
 Code: `notifications.js`, `chat.js`; `web/tests/notifications*.test.js`, `tests/test_notifications_browser.py`.

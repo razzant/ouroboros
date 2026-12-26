@@ -10,13 +10,13 @@ Before every change I ask what a reader that does not know about it, such as an 
 
 - tasks, helpers and cost: `TaskCreateRequest`, `cancelable` and `cascade`, `POST /api/tasks/{task_id}/hurry`, `requested_executor_route`, `ChatOutbound.executor_observation`, `ChatOutbound.delegated_activity`, `execution_evidence`, `ChatOutbound.cost_presentation`, `cost_custody`, `TaskCostBreakdown`
 - rooms and messages: `StateResponse.works`, `StateResponse.active_chat_activities`, `ChatOutbound.card_row`, `project_completion_summary`, `ChatOutbound.initiator`, `project_thread`, `reply_to`, `LinkAction`, `QuizOption`, `ChatModelChoice`, `client_surface`
-- setup, reviews and updates: `ProviderTestRequest`, `ClaudexorLoginJobResponse`, `OwnerSkillPresenceRuntimeRequest`, `UpdateMergePlan`, `ChatOutbound.review_projection`, `review_gate`
+- setup, reviews and updates: `ProviderTestRequest`, `ClaudexorLoginJobResponse`, `OwnerSkillPresenceRuntimeRequest` (retired), `UpdateMergePlan`, `ChatOutbound.review_projection`, `review_gate`
 
 **My tool modules and extensions** rely on `__all__`, `ToolContextProtocol`, `ToolEntryProtocol`, `PluginAPI`, `register_model_router`, `RealtimeInput` and `LiveSession`; **skills** on `SkillManifest` and `skill_payload_policy`; **saved tasks and messages** on `task_contract`, `TaskConstraint` and `chat_id_policy`; **programs that read my records** on `record_contract` and `schema_versions`.
 
 ### 11.2 What is NOT frozen (intentionally)
 
-What `ToolContext` holds beyond `ToolContextProtocol`, the text of a `SKILL.md` below its frontmatter, and my state files except task results (§11.4) may change. Text for people may be reworded once I have checked that no client compares it. A `code` or `reason_code` keeps its words, because clients go by them, and so does a closed list that a test pins.
+What `ToolContext` holds beyond `ToolContextProtocol`, the text of a `SKILL.md` below its frontmatter, and my state files except task results (§11.4) may change. Text for people may be reworded once I have checked that no client compares it. A `code` or `reason_code` keeps its words, because clients go by them, and so does a closed list of words that a test pins.
 
 ### 11.3 What to do when extending
 
@@ -32,11 +32,11 @@ What `ToolContext` holds beyond `ToolContextProtocol`, the text of a `SKILL.md` 
 
 Old data and skills still carry these names; I revive none.
 
-- **ABI 7.0.** `scripts/rc_audit.py` names what will break in an older installation's data. Later retirements left `GATEWAY_ABI_VERSION` at `7.0`, so a client goes by `GET /api/contract`.
+- **ABI 7.0.** `scripts/rc_audit.py` names what will break in an older installation's data. Later retirements, against the rule of §11.3, left `GATEWAY_ABI_VERSION` at `7.0`, so a client goes by `GET /api/contract`.
 - **Token counts.** In `llm_round` and `llm_usage` rows a null count means unknown, and a `0` is a sure zero only with `record_contract_version: 2` (`record_contract.LEGACY_RULE`).
 - **Retired settings** (`RETIRED_SETTING_KEYS`) have no effect of their own, except `OUROBOROS_PROCESSING_PREFERENCE` for a role without a tier; a few pass their value to a successor (§7).
-- **Reviewer settings.** `OUROBOROS_REVIEWER_SLOTS` with its effort and model keys becomes rows of `OUROBOROS_SUBAGENTS`; after an error only my human's save of that list removes the old keys. Not carried over are `OUROBOROS_REVIEW_MODELS`, `OUROBOROS_SCOPE_REVIEW_MODELS`, `OUROBOROS_SCOPE_REVIEW_MODEL`, `OUROBOROS_REVIEW_ROUTES`, `OUROBOROS_SCOPE_REVIEW_ROUTES` and `OUROBOROS_ADVISORY_REVIEW_ROUTE`: with only these the standard reviewers serve until others are marked.
-- **Task results** carry `_schema_version: 1` (`task_result_schema.py`). As a rule a file without that stamp, with another or with a retired task contract goes unchanged to `task_results/quarantine/` (PERSISTENCE).
+- **Reviewer settings.** `OUROBOROS_REVIEWER_SLOTS` with its effort and model keys becomes rows of `OUROBOROS_SUBAGENTS`; if that conversion fails, only my human's save of that list removes the old keys. Not carried over are `OUROBOROS_REVIEW_MODELS`, `OUROBOROS_SCOPE_REVIEW_MODELS`, `OUROBOROS_SCOPE_REVIEW_MODEL`, `OUROBOROS_REVIEW_ROUTES`, `OUROBOROS_SCOPE_REVIEW_ROUTES` and `OUROBOROS_ADVISORY_REVIEW_ROUTE`: with only these the standard reviewers serve until others are marked.
+- **Task results** carry `_schema_version: 1` (`task_result_schema.py`). As a rule a file without that stamp, with another stamp or with a retired task contract goes unchanged to `task_results/quarantine/` (PERSISTENCE).
 
 | Retired | Now |
 |---|---|

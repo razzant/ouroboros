@@ -2,7 +2,7 @@
 
 I read this before I change a shape that others rely on: which files own it, which tests pin it, and what it promises.
 
-`query_code` compares changed paths with the last two columns, so a new contract file is named there with its full path, and the table stays one table. No path stands above it, because it would count as an owner.
+`query_code` compares changed paths with the last two columns, so a new contract file is named there by full path, and the table stays one table. The text above the table names no file, or `query_code` would count it as an owner.
 
 | Contract | File | Anchored by |
 |---|---|---|
@@ -55,35 +55,35 @@ I read this before I change a shape that others rely on: which files own it, whi
 
 ### Who does a helper's work, and what came of it
 
-**Chosen, sent and done are three facts,** and none overwrites another: `requested_executor_route`, `executor_route` and `execution_evidence`. Neither `executor_observation` nor `delegated_activity` proves that a run is alive or how it ended. With `evidence_read_failed`, or without evidence, nobody knows what ran (`subagents.py`, `delegate_evidence.py`, §6.9).
+**Chosen, sent and done are three facts,** and none overwrites another: `requested_executor_route`, `executor_route` and `execution_evidence`. Neither `executor_observation` nor `delegated_activity` proves that a run is alive or how it ended. With `evidence_read_failed` or without evidence nobody knows what ran (`subagents.py`, `delegate_evidence.py`, §6.9).
 
 ### Money
 
-`tracked_amount` is a number only if a ledger row in its `scope` has a price or an upper bound. So `$0` is a measured zero, and `has_unpriced` says that a part is unknown. In `cost_custody` the two `closed_…` lists name what will stay unknown; any other unrecorded run may still bring a cost. With `status` `unavailable` the lists prove nothing. `accounted_upper_bound_usd` is a bound only if all work has a price (`cost_projection.py`, `cost_breakdown.py`, §6.2).
+`tracked_amount` is a number only if a ledger row in its `scope` has a price or an upper bound. So `$0` is a measured zero, and `has_unpriced` says that a part is unknown. In `cost_custody` the two `closed_…` lists name costs that will stay unknown; any other unrecorded run may still bring a cost. With `status` `unavailable` the lists prove nothing. `accounted_upper_bound_usd` is a bound only if all work has a price (`cost_projection.py`, `cost_breakdown.py`, §6.2).
 
 ### Works, rooms and the lines on a card
 
-If `works_complete` is false, a client keeps showing a work that the answer lacks, as unconfirmed and without controls (`work_status.py`, CLIENT_CONTRACT §5).
+If `works_complete` is false, a client keeps showing a work that the answer lacks, as unconfirmed and without controls (`work_status.py`, CLIENT_CONTRACT §5). The page takes what is live from `active_chat_activities` (§3.1).
 
 `card_row` (`"timeline"` or `"reviews"`) puts a host line on the card of its task. Copies can arrive late, so as a rule a line with a `card_row_revision` gives way only to a higher one (`message_ingress.py`).
 
-When a root task ends in the room of a Project, the host as a rule owes Main a line about it until it is sent or its first sending stays unconfirmed. The line carries my whole answer or none of it (`project_dialogue.py`, §3.1).
+When a root task ends in the room of a Project, the host as a rule owes Main a line about it until it is sent or nobody can tell if the first sending went out. The line carries my whole answer or none of it (`project_dialogue.py`, §3.1).
 
 ### Questions to my human
 
-A root task asks with `escalate`; a helper's question goes to the nearest living task above it. A secret that an installed skill declares is asked with `showSecretHitl`, and only `POST /api/decisions/secret` takes its value (CLIENT_CONTRACT §7).
+A root task asks with `escalate`; a helper's question goes to the nearest living task above it. A secret an installed skill declares is asked with `showSecretHitl`, and only `POST /api/decisions/secret` takes its value (CLIENT_CONTRACT §7).
 
-- **The first answer or closure wins.** A later one is refused; a repeated `request_id` gets its outcome. A question expires only when the task that asked has ended, and a late answer is still taken.
-- **Closing.** My human can close any unanswered question; a root task closes its own, that of an ended task or that of a task whose recorded Continue or retry it is. A closure is neither an answer nor a consent, and it wakes no task that has ended.
+- **The first answer or closure wins.** A later one is refused; a repeated `request_id` gets its outcome. A question expires only when the task that asked has ended and waits no more; a late answer is still taken.
+- **Closing.** My human can close any unanswered question, a root task its own, one of an ended task, or one of the task it continues or retries by record. A closure is neither an answer nor a consent and wakes no task that has ended.
 - **An answer is owed** until the task that asked, or its Continue, has read it and history has its row. If neither is alive, the host takes it as a message from my human into the chat of the question; without proof of that chat it stays owed (`owner_quiz.py`, `question_answers.py`).
 
 ### Rules that choose a model
 
-If my human's routing rules cannot be read or are not approved, the work does not start. If they have changed or their router fails, the room's ordinary choice (`fallback`) runs, but under rules that keep the work on this computer only if it is local (`route_rules.py`, §6.2 "Routing rules", CLIENT_CONTRACT §9).
+If my human's routing rules cannot be read or are not approved, the work does not start. If they have changed or their router fails, the room's ordinary choice (`fallback`) runs; under rules that keep the work on this computer it runs only if it is local (`route_rules.py`, §6.2 "Routing rules", CLIENT_CONTRACT §9).
 
 ### Extensions, models and voice
 
-The manifest field `plugin_api` names the version an extension needs, and the host compares it before importing any code: the major number must equal mine, the minor must not be above it. Without the field a reviewed extension keeps loading but counts as `1.3` and gets neither a new PASS nor a method from 2.4 on.
+The manifest field `plugin_api` names the version an extension needs, and the host compares it before importing any code: the major number must equal mine, the minor must not exceed it. Without the field a reviewed extension keeps loading but counts as `1.3` and gets neither a new PASS nor a method from 2.4 on.
 
 `plugin_api.py` also fixes `ExtensionRegistrationError`, `FORBIDDEN_SKILL_SETTINGS` (secrets given only by a grant), `VALID_EXTENSION_PERMISSIONS`, `VALID_EXTENSION_ROUTE_METHODS` (`tests/test_extensions_api.py`), `ExecutionMode`, `skill_job_dir`, `read_memory` and `HOST_CALL_CODES`. Which permissions need my human's grant: `skill_grant_follow.py`.
 

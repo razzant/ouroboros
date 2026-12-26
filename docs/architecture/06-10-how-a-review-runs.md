@@ -10,27 +10,27 @@ I pay for a review in rounds, at most `OUROBOROS_REVIEW_MAX_CYCLES`, and read it
 - A **native** seat is a model API that reads the subject itself, with read-only tools of the host.
 - A **hosted** seat is one run of an outside agent in the engine, Claudexor, with tools of its own. It is recorded, cancelled and settled like any other delegated run (§6.9).
 
-**No other reviewer steps in.** If the chosen way cannot serve, this one seat is refused. The host puts no other model, agent or paid API in its place, because my human chose who receives this material and who is paid. Only my human may put another model or account on a seat, and only on one at a model API. The host asks the engine to run no other model than the row names; an engine that does not know this wish makes no promise, and the record says so.
+**No other reviewer steps in.** If the chosen way cannot serve, this one seat is refused. The host puts no other model, agent or paid API in its place, because my human chose who receives this material and who is paid. Only my human may put another model or account on a seat, and only on a seat at a model API. The host asks the engine to run no other model than the row names; an engine that does not know this wish makes no promise, and the record says so.
 
-A packet is sent at most twice in one round: again only after a failure that may pass, an empty answer or a refused form of the request. A question about a plan is sent once. An answer in the wrong form buys no second review. A native seat is asked once more, in the same conversation, for the same in the form. If none comes that counts, and always for an outside agent, my Light model, the small one for side work, puts the words into the form, once.
+A packet is sent at most twice in one round: again only after a failure that may pass, an empty answer or a refused form of the request. A question about a plan is sent once. An answer in the wrong form buys no second review: a native seat is asked once more, in the same conversation, for the same answer in the right form. If this brings no form that counts, and always for an outside agent, my Light model, the small one for side work, puts the words into the form, once.
 
-**What a hosted reviewer may do.** By default it has full access, so that it can try things out, and works as a rule in a copy of its own, apart from me and from the other reviewers. Full access needs the engine's trust in that folder and does not confine the agent to it (DELEGATED_ADMISSION §3). If the copy cannot be made, the seat is refused before anything is paid and is not given my folder or fewer rights instead. Its changes and what it leaves in `.review-evidence/` are evidence and applied nowhere. Once a receipt says what was saved and what was not, the copy is removed, unless the reviewer may still go on in it, my human keeps the task or nobody knows what became of its start.
+**What a hosted reviewer may do.** By default it has full access, so that it can try things out, and works as a rule in a copy of its own, apart from me and the other reviewers. Full access needs the engine's trust in that folder and does not confine the agent to it (DELEGATED_ADMISSION §3). If the copy cannot be made, the seat is refused before anything is paid and is not given my folder or fewer rights instead. Its changes and what it leaves in `.review-evidence/` are evidence and applied nowhere. Once a receipt says what was saved and what was not, the copy is removed, unless the reviewer may still go on in it, my human set a Keep or nobody knows what became of its start.
 
 Code: `review_execution.py`, `review_checking.py` (the copies), `review_thread_continuity.py` (questions about a plan).
 
 ### Governance delivery
 
-**The rules that judge a change** come from the running checkout, so that a change prepared in a copy cannot rewrite the rule it is judged by. Only what a hosted reviewer opens by itself in its copy can already be worded by the change. For a change of my body a reviewer gets:
+**The rules that judge a change** come from the running checkout, so that a change prepared in a copy cannot rewrite its own rules. Only what a hosted reviewer opens by itself in its copy can already carry the wording of the change. For a change of my body a reviewer gets:
 
 1. **Always whole:** BIBLE, the key invariants (§10), the removals my human has accepted (`docs/CHECKLISTS_ARCHIVE.md`) and the parts of CHECKLISTS for this review.
 2. **Chosen by the change:** the review protocol, the smallest sections of DEVELOPMENT that name a touched file and, for `web/` or other texts that people read, DESIGN or its principles.
 3. **As a map:** ARCHITECTURE. A packet also carries its smallest sections that name a touched file.
 
-Items 2 and 3 share a fifth of the window that the answer leaves; a packet with room left gets more. The brief names the matched pieces that found no room. A seat with tools opens what it needs. A reader without tools judges by what it did get, and the gap is no finding against the change.
+Items 2 and 3 share a fifth of what the window holds beside the answer; a packet with room left gets more. The brief names the matched pieces that found no room. A seat with tools opens what it needs. One without tools judges by what it did get, and the gap is no finding against the change.
 
 A change of another repository gets the general checklist and a map of that repository's own documents. A skill gets its checklist, BIBLE and the chapters and contracts that bind it.
 
-**Is this repository my body?** Git decides: my body is, among others, the running folder, its worktrees and copies that fetch from this installation, its update source or its `origin`. If Git cannot tell, the answer is as a rule `unknown`, and I can raise it with `treat_as_body`. Nothing lowers a body that was recognised.
+**Is this repository my body?** Git decides: my body is, among others, the running folder, its worktrees and copies that fetch from this installation, its update source or its `origin`. If Git cannot tell, the answer is as a rule `unknown`, and `treat_as_body` lets me raise it to my body. What was recognised as my body stays so.
 
 Code: `tools/governance_context.py`, `tools/book_matches.py` (which sections match), `review_body_fact.py`, `review_words.py` (texts that people read).
 
@@ -44,35 +44,35 @@ Code: `tools/governance_context.py`, `tools/book_matches.py` (which sections mat
 | native or hosted | both parts | one object, `{change, change_clean, coupling}` |
 | a `coupling_only` critic of `review_change`, never a packet row | Part 2, never counted | the same object with `coupling` alone, or a list |
 
-**How many must answer** follows from the counted reviewers chosen for the round: one of one, both of two, two of three or more. Advisers do not count. A seat counts once, and a usable answer to one part is enough for that. A seat that was never sent or gave no answer still belongs to the number, so a PASS gets no easier when reviewers fail. With too few answers the round is `QUORUM_FAILED`, and I decide whether to ask others or to go on and say what was not reviewed. For Part 2 one usable answer is enough. Without one a review of a change ends as `NOT_PERFORMED`, so packet seats alone never give it a PASS.
+**How many must answer** follows from the counted reviewers chosen for the round: one of one, both of two, two of three or more. Advisers do not count. A seat counts once, and a usable answer to one part is enough for that. A seat that was never sent or gave no answer still belongs to the number, so a PASS gets no easier when reviewers fail. With too few answers the round is `QUORUM_FAILED`, and I ask others or go on and say what was not reviewed. For Part 2 one usable answer is enough. Without one a review of a change ends as `NOT_PERFORMED`, so packet seats alone never give a PASS.
 
-**What a reviewer sees.** A brief about a change carries my intention, my human's words, my replies to earlier findings and the history of the reviews. A packet also carries the diff and the whole text of the touched files as the reviewed tree holds them. Only a line stands for some files, such as one that is binary, larger than 1 MiB or named like a store of credentials, but the changed lines of a text file are in the diff all the same. A seat with tools gets a diff that is too large as a saved file.
+**What a reviewer sees.** A brief about a change carries my intention, my human's words, my replies to earlier findings and the history of the reviews. A packet also carries the diff and the whole text of the touched files as the reviewed tree holds them. For some files, such as one that is binary, larger than 1 MiB or named like a store of credentials, only a line stands there, but the diff still has the changed lines of a text file. If the diff is too large, a seat with tools gets it as a file.
 
-**What has to be read whole** is listed for a change of my body: touched prompts and protected files, all files of a family such as the Git operations, both sides of the version and of limits that the browser repeats. When this list changes, `SCOPE_REQUIRED_SOURCES_POLICY` has to rise, or old answers serve again. What was read changes no answer and no count and stops no commit.
+**What has to be read whole** is listed for a change of my body: touched prompts and protected files, all files of a family such as the Git operations, and both places of a value declared twice, such as the version or a limit that the browser repeats. Whoever changes this list raises `SCOPE_REQUIRED_SOURCES_POLICY`, or old answers are reused. What was really read is only noted: it changes no answer or count and stops no commit.
 
 Code: `tools/parallel_review.py`, `tools/review_brief_coupling.py` (Part 2), `tools/review_admission.py`, `tools/review_file_pack.py` (touched files), `tools/scope_required_sources.py` (what must be read).
 
 ### Prompt size, density and windows
 
-The packet of a commit, a change or a plan holds at most `REVIEW_PROMPT_TOKEN_BUDGET` estimated tokens, and less if the windows of its readers are smaller. The host counts four characters as one token and corrects this by what it has measured on the seat's route, or else by a careful guess. Before the packet of a commit or a change loses whole files or is refused, the host may send a sample of it, at most 80,000 characters, to each seat it seems too large for and has not measured lately. Each sample is a paid request.
+The packet of a commit, a change or a plan holds at most `REVIEW_PROMPT_TOKEN_BUDGET` estimated tokens, and less if the windows of its readers are smaller. The host counts four characters as one token and corrects this by what it has measured on the seat's route, or by a careful guess. Before the packet of a commit or a change loses whole files or is refused, the host may send a paid sample of it, at most 80,000 characters, to each seat for which it seems too large and which has no fresh measurement.
 
-Without evidence about its window a row at a model API is as a rule taken to have a million tokens, because a guess that is too low would cancel a review that fits.
+Without evidence about its window a row at a model API is as a rule taken to have a million tokens, because too low a guess would cancel a review that fits.
 
 Code: `tools/review_helpers.py`, `reviewer_window.py`, `tools/scope_window.py`, `context_anchor.py` (my own conversation).
 
 ### Guaranteed-fit ladder
 
-One packet serves all seats without tools in a review of a change. If it is too large, it is cut in this order: first lists of test runs, the history of other checkouts and optional evidence get shorter, then the full text of the touched files leaves, then the unchanged lines around each change. Every file name and every changed line stays, and the packet names what was left out.
+One packet serves all seats without tools in a review of a change. If it is too large, it is cut in this order: first lists of test runs, the history of other checkouts and optional evidence get shorter, then the full text of the touched files leaves, then the unchanged lines around each change. Every file name and changed line stays, and the packet names what was left out.
 
-A seat with a smaller window than the others gets it all the same and may fail alone. If it still does not fit enough counted reviewers, it is not sent. The round goes on if enough counted seats with tools remain. Otherwise nobody is asked, and I divide the change, because a review is not weakened to fit (BIBLE P3 "Immune Integrity"). A managed update cannot be divided, so it needs seats with tools or larger windows.
+A seat with a smaller window than the others gets it all the same and may fail alone. If the packet still does not fit enough counted reviewers, it is not sent. The round goes on if enough counted seats with tools remain. Otherwise nobody is asked, and I divide the change, because a review is not weakened to fit (BIBLE P3 "Immune Integrity"). A managed update cannot be divided, so it needs seats with tools or larger windows.
 
 Code: `tools/review_admission.py`.
 
 ### Native tool-round episode
 
-**A native seat reads for itself.** The model asks for tools, the host runs them, until the model gives its final answer. It may read my files and my saved data, and what it opens, pictures included, goes to its provider. It has no network, no shell and no way to change anything. None of its tools draws a page or plays a sound, so it is told to answer "not seen" for what only a person could see or hear.
+**A native seat reads for itself.** The model asks for tools and the host runs them, until the model gives its final answer. It may read my files and my saved data, and what it opens, pictures included, goes to its provider. It has no network, no shell and no way to change anything. None of its tools draws a page or plays a sound, so it is told to answer "not seen" for what only a person could see or hear.
 
-**How much it reads is its own judgment.** No number of requests or characters ends the episode, because a count would replace that judgment (BIBLE P13 "Emergence"). Deadline, budget and the provider's limits hold for each request. The host never shortens the seat's view; it can do so itself.
+**How much it reads is its own judgment.** No number of requests or characters ends the episode, because a count would replace that judgment (BIBLE P13 "Emergence"). Deadline, budget and the provider's limits hold for each request. The host never shortens the seat's view; the seat can do so itself.
 
 If its text no longer fits, or the last answer is empty or cut off, the episode ends without a verdict, whatever was paid so far. Only `/review` delivers its latest draft, marked as incomplete, when time, money or an unusable last answer ended it.
 
@@ -84,7 +84,7 @@ Code: `review_native_episode.py`, `review_native_images.py`, `loop_tool_executio
 
 **A stopped reviewer can go on.** If an outside agent stopped before its answer and the engine can resume it, my review as a rule offers me the seat, and I choose it with `continue_seats`. It goes on with the same question in the same round, in what is left of its original time. It keeps a copy it could write in; anything else it reads must be exactly what it read before. One choice starts one run at most. If nothing was sent, the answer is `decided_unsent`; I repeat the call, which goes on or offers the seat again while its time lasts.
 
-**I need not wait.** As a rule a message to me ends the wait. With `wake_on` I name a task, a run, a counted reviewer or a time to wait for; Pause, Stop, a word of my human, a helper's letter and a run's question then still wake me. No message ends my wait while a reviewer reads live files or my whole body is reviewed. Being woken is not having read: an outcome counts as received only once the text that shows it is saved with my transcript. If I answer in plain text while a review I left is open, I return as a rule to the wait, until I complete explicitly.
+**I need not wait.** As a rule a message to me ends the wait. With `wake_on` I name a task, a run, a counted reviewer or a time to wait for; Pause, Stop, a word of my human, a helper's letter and a run's question then still wake me. No message ends the wait for a reviewer that reads the live files of my body, or for the review of my whole body. Being woken is not having read: an outcome counts as received only once the text that shows it is saved with my transcript. If I answer in plain text while a review I left is open, I return as a rule to the wait, until I complete explicitly.
 
 **A restart** loses a reviewer still answering at a model API. A run at the engine as a rule goes on (§9 "Restart and retention").
 
@@ -92,11 +92,11 @@ Code: `review_continuation.py`, `review_waiting.py`, `owner_wait.py`.
 
 ### Paid stamp and owner custody
 
-**One round counts as one paid review.** The host writes a paid stamp on the row of the round in `state/advisory_review.json`, once for the whole panel, right before the first request that can reach a reviewer. If it cannot be written, nothing is sent, because after a crash no record would know of the money and the round could be bought again. A round refused before the stamp does not count, one that crashes after it does. The stamp proves neither that a request arrived nor what it cost. Questions about a plan and `/review` have none. A commit writes its review record only when its call stops waiting, so a missing record does not prove that nobody was paid.
+**One round counts as one paid review.** The host writes a paid stamp on the row of the round in `state/advisory_review.json`, once for the whole panel, right before the first request that can reach a reviewer. If it cannot be written, nothing is sent, because after a crash no record would know of the money and the round could be bought again. A round refused before the stamp does not count, one that crashes after it does. The stamp proves neither that a request arrived nor what it cost. Questions about a plan and `/review` get no stamp. A commit writes its review record only when its call stops waiting, so a missing record does not prove that nobody was paid.
 
-**For a hosted seat** the exact request is saved first, then the stamp, then the request goes out. Right before the engine creates the run the host looks once more, among other things, at Stop, Pause, Restart, the time and, where credits are used, at the money and my human's consent.
+**For a hosted seat** the exact request is saved first, then the stamp, then the request goes out. Right before the engine creates the run the host looks once more at Stop, Pause, Restart, the time and, where credits are used, at the money and my human's consent.
 
-**Who may close a seat.** The row names the process that owns each seat. While that process lives, no other gives its seats up, because time alone proves nothing. When it is proven dead, saved answers are kept, a start at the engine stays open to be collected, and a reviewer that ran in the dead process is lost. Any other seat whose fate is unknown is `custody_lost` and never sent again. Neither a death nor a late answer changes a settled verdict.
+**Who may close a seat.** The row names the process that owns each seat. While that process lives, no other closes its seats, because time alone proves nothing. When it is proven dead, saved answers are kept, a start at the engine stays open to be collected, and a reviewer that ran in the dead process is lost. Any other seat whose fate is unknown is `custody_lost` and never sent again. Neither a death nor a late answer changes a settled verdict.
 
 If a crash destroyed the proof that a commit review sent nothing, only a changed request gets a new round.
 
@@ -104,7 +104,7 @@ Code: `review_dispatch.py`, `physical_attempt_context.py`, `review_owner_custody
 
 ### The bill of a review
 
-**Who pays.** The bill follows the run and the task that sent it, never the reader. A finished run keeps its bill also when the reviewer failed or was cancelled. When I let a reviewer go on, its credits are held to the limits of the task that paid at first, and the new start needs room within the limits of both.
+**Who pays.** The bill follows the run and the task that sent it, never the reader. A finished run keeps its bill even when the reviewer failed or was cancelled. When I let a reviewer go on, its credits are held to the limits of the task that paid at first, but the new start must fit the limits of both tasks.
 
 A price is `measured`, `subscription` or `unknown`, and unknown is not $0:
 
@@ -131,11 +131,11 @@ Code: `review_custody.py`, `review_operation.py`, `review_wave.py`, `review_paus
 
 ### Late completion and typed refusals
 
-**What counts as a vote.** A vote is read only from an answer that is, as a whole, the form that was asked for; a bare list from a seat asked both parts answers Part 1. Any other text is the reviewer's words: unless the form still follows or my Light model reads a verdict from it, it counts neither for nor against the change, but I get it to weigh. If such words of a counted reviewer hold a critical finding, the round forms no PASS. A PASS of a seat needs every question answered; one FAIL among them fails the seat. The outcome is saved once and never scored again, because parsing an answer twice could give two verdicts.
+**What counts as a vote.** A vote is read only from an answer that is, as a whole, the form that was asked for; a bare list from a seat asked both parts answers Part 1. Any other text is the reviewer's words: unless the reviewer gives the form when asked once more, or my Light model reads a verdict from the text, it counts neither for nor against the change, but I get it to weigh. If such words of a counted reviewer hold a critical finding, the round forms no PASS. A PASS of a seat needs every question answered; one FAIL among them fails the seat. The outcome is saved once and never scored again, because parsing an answer twice could give two verdicts.
 
-If an outside agent wrote its findings first and its last message is no complete all-clear, my Light model reads both together, so that the last message does not hide a blocker. Of a plan or a report only the last message is read.
+If an outside agent wrote its findings first and its last message is no complete all-clear, my Light model reads both together, so that the last message does not hide a blocker. For a plan or a report only the last message is read.
 
-**A seat without an answer** names its case. `in_flight` still works or can still be looked up. `review_outcome_unread` has a saved outcome that cannot be read now. `process_local_review_worker_lost`, `interrupted` and `review_run_cancelled` are over without a vote. `delegated_start_unrequested` is proven unsent and cost $0.
+**A seat without an answer** names its case. `in_flight`: it still works or can still be looked up. `review_outcome_unread`: its saved outcome cannot be read now. `process_local_review_worker_lost`, `interrupted`, `review_run_cancelled`: it is over without a vote. `delegated_start_unrequested`: it is proven unsent and cost $0.
 
 **A paid review reaches me after its author is gone.** About every five minutes the host collects the saved answers at $0 and puts what I have not received as a mark into the room the work came from. This starts no task and switches no skill on. The words of a stopped reviewer are shown too, without a vote.
 
@@ -161,7 +161,7 @@ Code: `gateways/claudexor_identity.py`.
 | `NOT_PERFORMED` | the round is open or was stopped, a question lacks its answers, words without a verdict hold a critical finding, only advisers sat, or no verdict was asked for |
 | `NOT_DISPATCHED` | none of them was sent |
 
-While a counted seat is open, too few have answered or Part 2 has no answer, a critical finding stands only in the record.
+While a counted seat is open, too few have answered or Part 2 has no answer, a critical finding stands in the record but does not make the verdict `FAIL`.
 
 **My decision is no verdict.** If I go on over a finding, that is saved beside the verdict. The record permits and blocks no commit, but a staged replacement of a skill is activated only with the settled record of its review (§13).
 

@@ -20,7 +20,7 @@ Code: `platform_layer.py`, `platform_darwin_abi.py`, `platform_win32_abi.py`, `p
 
 **Build paths with `pathlib.Path`**, never with a hand-written separator.
 
-**A stored path into the app goes stale** when the app is moved or reinstalled, so the code that stores one must plan for that. A disabled sign-in entry stays disabled (`desktop_autostart.py`).
+**A stored path into the app goes stale** when the app is moved or reinstalled, so the code that stores one must plan for that. When the sign-in entry is given its new path, a disabled one stays disabled (`desktop_autostart.py`).
 
 **No tracked name may look like an application to macOS** (`.app`, `.service`, `.placeholder`, `.remoteplaceholder`), or every checkout shows up in Spotlight as a broken app (`tests/test_no_application_names.py`). Folders that can contain such names, and new copies for reviews and tasks, get a name ending in `.noindex`, which Spotlight skips (`unindexed.py`). Never hide what a person keeps: projects, Deliverables, uploads and task results.
 
@@ -30,9 +30,9 @@ Code: `platform_layer.py`, `platform_darwin_abi.py`, `platform_win32_abi.py`, `p
 
 **Use `read_json_dict` only to show something,** because it answers `None` for a missing and a damaged file alike. Whoever decides or writes by the answer takes `read_json_strict`, where a damaged or unreadable file raises an error. If several processes change one JSON file, use `update_json_locked`, or one overwrites another's change.
 
-**Take the lock that all other users of the file take.** `acquire_exclusive_file_lock` serves one short operation. Pass `owner_aware_stale=True`, so that a lock left by a crash is taken over once its process is proved dead. If it returns `None`, do not write. `file_lock_exclusive`, `file_lock_exclusive_nb` and `file_lock_shared` lock a file that stays. Never delete such a file, or the next one locks a new file while the old holder still lives. That of the Projects registry also proves that its spare copy is the latest.
+**Take the lock that all other users of the file take.** `acquire_exclusive_file_lock` serves one short operation. Pass `owner_aware_stale=True`, so that a lock left by a crash is taken over once its process is proved dead. If it returns `None`, do not write. `file_lock_exclusive`, `file_lock_exclusive_nb` and `file_lock_shared` lock a file that stays. Never delete such a file, or the next one locks a new file while the old holder still lives. The lock file of the Projects registry also proves that the registry's spare copy is the latest.
 
-**Write settings only through `save_settings` or `gateway/owner_settings.py`,** which take the settings' own lock, and write nothing if it cannot be had.
+**Write settings only through `save_settings` or `gateway/owner_settings.py`,** which take the settings' own lock. If the lock cannot be had, write nothing.
 
 **To take a free name, do not look first and then rename.** `publish_exclusive` and `rename_exclusive` give a file a name only while nothing else has it; the second can also swap two names. Where the system cannot do this, never imitate it.
 

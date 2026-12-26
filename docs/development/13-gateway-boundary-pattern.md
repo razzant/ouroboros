@@ -6,7 +6,7 @@ Read this before you add or change a route, a socket message, a request of the w
 
 **Requests come in through `ouroboros/gateway/`.** A handler there calls the module that owns the decision and makes no rule of its own, or different clients could get different answers. Import nothing from the gateway into a core module (chapter 02).
 
-**Adapters go out through `ouroboros/gateways/`** and carry no policy. An adapter returns the typed answer, and its caller decides what follows. `start_run` in `gateways/claudexor.py` does not keep this yet. Calls to a chat model go through `LLMClient` instead (chapter 06.2, "LLM call rules").
+**Calls to outside services go out through the adapters in `ouroboros/gateways/`,** which carry no policy. An adapter returns the typed answer, and its caller decides what follows. `start_run` in `gateways/claudexor.py` does not keep this yet. Calls to a chat model go through `LLMClient` instead (chapter 06.2, "LLM call rules").
 
 **Every interface is a client of one published contract,** the built-in one included. Give the built-in page no private route or field, because an interface that replaces it could not see them.
 
@@ -22,7 +22,7 @@ Code: `tests/test_gateway_parity.py`, `tests/test_client_contract_coverage.py`, 
 
 ### Replaced interfaces, skills and stored dialogue
 
-**Keep the way back.** `OUROBOROS_UI_DIR` can name a folder with another interface, and `ServedUI`, chosen at the start, alone decides whose pages are served. Still only the core opens sessions and saves settings, and the built-in setup and sign-in pages use no file of that folder, because a person returns through them with `?builtin=1` when it is broken (ARCHITECTURE §4).
+**Keep the way back.** `OUROBOROS_UI_DIR` can name a folder with another interface, and `ServedUI`, chosen at the start, alone decides whose pages are served. Still only the core opens sessions and saves settings, and the built-in setup and sign-in pages use no file of that folder, because a person returns through them with `?builtin=1` when the other interface is broken (ARCHITECTURE §4).
 
 **Never make Host Service a general API for the owner or for tasks.** It serves reviewed skills, and a skill's token carries the rights of that skill, not the owner's. A skill reads and stops only what its own saved message started (ARCHITECTURE §12 "Operation correlation").
 

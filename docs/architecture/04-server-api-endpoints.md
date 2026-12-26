@@ -8,9 +8,9 @@ The page and the command line reach me by these routes, collected in `gateway/ro
 
 - **A page of another site** gets 403, except for display files, because any page my human has open can send requests to this computer. The check has gaps: a foreign page can get through with a GET over plain HTTP if my address is not `localhost` or `127.0.0.1`, or if somebody points their own host name here (DEPLOYMENT).
 - **The key of a linked Ouroboros** opens only the letter routes, an invitation only `POST /api/peer-links/introduce`, and both count here only in a direct connection from this computer (§12.1).
-- **The password** is asked of everybody who does not come in through `localhost`. If none is set, anyone who reaches the port is let in. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the setting. Visitors through a proxy on this computer look local unless it names them in `X-Forwarded-For` and stands in `FORWARDED_ALLOW_IPS`.
+- **The password** is asked of everybody who does not come in through `localhost`. If none is set, anyone who reaches the port is let in. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the setting. Visitors through a proxy on this computer look local unless the proxy names them in `X-Forwarded-For` and stands in `FORWARDED_ALLOW_IPS`.
 
-`/api/health`, the sign-in page, sign-out, the script of widget frames and `/auth/mcp-client.json` need no password. A widget's frame reads through a **lease**, an address whose token alone opens certain files or routes, whoever asks. No page ever gets a token of the Host Service or of the engine.
+`/api/health`, the sign-in page, sign-out, the script of widget frames and `/auth/mcp-client.json` need no password. A widget's frame reads through a **lease**, an address whose token alone opens certain files or routes. No page ever gets a token of the Host Service or of the engine.
 
 Code: `server_auth.py`, `browser_boundary.py`, `gateway/endpoint_index.py` (`AUTH_ENDPOINTS` have no row here).
 
@@ -18,7 +18,7 @@ Code: `server_auth.py`, `browser_boundary.py`, `gateway/endpoint_index.py` (`AUT
 
 At its start the server chooses its interface until the next start: the built-in one, the one in `OUROBOROS_UI_DIR`, or none. A replaced one can be broken, so `?builtin=1` opens the built-in setup or sign-in page.
 
-A page keeps each room's newest messages and drafts in the browser. If it was closed when the session ended, the messages stay on that device.
+A page keeps each room's newest messages and drafts in the browser. If it was closed when my human's sign-in ended, the messages stay on that device.
 
 `GET /api/state` names what it could not read, so a work missing there may still be running (§3.1).
 
@@ -26,9 +26,9 @@ Code: `server_web.py`, `gateway/state_publication.py`.
 
 ### How to read the route tables
 
-A route without a row fails `tests/test_docs_sync.py`. The files under a table are in `gateway/` or beside it.
+`tests/test_docs_sync.py` checks the rows. The files under a table are in `gateway/` or beside it.
 
-200 or 202 often says only that the request was taken; the answer or a status route tells the rest. After a lost reply read the state before repeating, because the first request may have acted. "Paid" means model requests.
+200 or 202 often says only that the request was taken; the answer or a status route tells the rest. After a lost reply read the state before repeating: the first request may have acted. "Paid" means model requests.
 
 ### Routes: the page, first setup and language
 
@@ -60,7 +60,7 @@ A route without a row fails `tests/test_docs_sync.py`. The files under a table a
 | POST | `/api/ui/holds` | Reports skill code held back |
 | GET | `/api/ui/i18n` | Language and translations |
 | POST | `/api/ui/i18n/language` | Sets it; can be paid |
-| POST | `/api/ui/i18n/missing` | Reports missing ones; paid |
+| POST | `/api/ui/i18n/missing` | Reports missing translations; paid |
 | POST | `/api/ui/i18n/import` | Replaces imported ones; paid |
 | GET | `/api/ui/i18n/export` | One language as a file |
 | POST | `/api/ui/i18n/regenerate` | Makes model ones anew; paid |
@@ -73,7 +73,7 @@ Code: `server_web.py`, `state.py`, `onboarding.py`, `onboarding_host.py`, `onboa
 
 ### Routes: settings and my human's choices
 
-One writer saves settings (§7.1). Where a page names what it showed, a change since then gets 409; elsewhere the last save wins. After an error `saved: null` means that the save may still land. Where an `/api/owner/` route takes `project_id`, the choice is that Project's, otherwise Main's; the two `chat-` routes then also want `scope: "main_chat"`.
+One writer saves settings (§7.1). Where a page names what it showed, a change since then gets 409; elsewhere the last save wins. After an error `saved: null` means that the save may still land. Where an `/api/owner/` route takes `project_id`, the choice is that Project's, otherwise Main's; for Main, the two `chat-` routes also want `scope: "main_chat"`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -121,15 +121,15 @@ Code: `settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.
 | GET | `/api/skills/daemons` | Companion processes (§12) |
 | GET | `/api/skills/lifecycle-queue` | Jobs since the last start |
 | POST | `/api/skills/{skill}/toggle` | On, after review and grants, or off |
-| POST | `/api/skills/{skill}/delete` | Deletes a local one, grants and sign-ins for good |
-| POST | `/api/skills/{skill}/uninstall` | Removes a sourced one; these stay |
+| POST | `/api/skills/{skill}/delete` | Deletes a local one, its grants and sign-ins for good |
+| POST | `/api/skills/{skill}/uninstall` | Removes one from a source; grants and sign-ins stay |
 | POST | `/api/skills/{skill}/update` | Takes, merges or skips a release |
 | POST | `/api/skills/{skill}/review` | Paid review; 200 is not a pass; can switch it on |
 | GET | `/api/skills/{skill}/review-history/{job_id}` | One finished review |
 | POST | `/api/owner/skills/{skill}/attest-review` | My human accepts it without models |
 | POST | `/api/skills/{skill}/grants` | Gives named keys and permissions; can switch it on |
 | GET | `/api/skills/{skill}/mcp-connect` | What its MCP server would change |
-| POST | `/api/skills/{skill}/mcp-connect` | Connects it, switches MCP on; all servers that start need a yes |
+| POST | `/api/skills/{skill}/mcp-connect` | Connects it, switches MCP on; my human confirms all servers that start |
 | POST | `/api/skills/{skill}/reconcile` | Checks again whether it may load |
 | POST | `/api/skills/{skill}/publish-preflight` | Whether it can be published |
 | POST | `/api/skills/{skill}/publication/clear` | Forgets a publication; the pull request stays |
@@ -234,7 +234,7 @@ Code: `claudexor_accounts.py`, `claudexor_quota.py`, `claudexor_credits.py`, `ha
 | POST | `/api/windows-hosting/setup` | Sets the computer up |
 | POST | `/api/windows-hosting/undo` | Reverses that |
 | POST | `/api/windows-hosting/authorize-key` | Admits a public key |
-| POST | `/api/windows-hosting/revoke-key` | Removes one, not for an administrator |
+| POST | `/api/windows-hosting/revoke-key` | Removes one; refused for an administrator |
 | POST | `/api/windows-hosting/commands` | The setup as commands |
 | GET | `/api/windows-hosting/passkeys` | Passkeys that can approve |
 | POST | `/api/windows-hosting/passkeys/register/begin` | Starts registering one |
@@ -248,15 +248,15 @@ Code: `places_api.py`, `peer_letters_api.py`, `win_hosting.py`, `win_hosting_pas
 
 ### Routes: works, decisions, cards and schedules
 
-Most presses carry an id; sent again with it, they join the first. Resume, Keep, a new schedule and a command have none.
+Most presses carry an id; sent again with it, a press joins the first. Resume, Keep, a new schedule and a command have none.
 
 | Method | Path | What it does |
 |---|---|---|
 | POST | `/api/tasks` | Starts a task; never resend under a new `task_id` |
 | GET | `/api/tasks` | The queue and the newest tasks |
 | GET | `/api/tasks/{task_id}` | One task |
-| GET | `/api/tasks/{task_id}/window-preview` | Its window, for my human |
-| POST | `/api/tasks/{task_id}/window-preview` | My human's hand on it |
+| GET | `/api/tasks/{task_id}/window-preview` | Picture of the window it works in |
+| POST | `/api/tasks/{task_id}/window-preview` | My human points there or takes control |
 | GET | `/api/tasks/{task_id}/reviews` | Its saved reviews |
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | One skill review |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | One reviewer's text |
@@ -307,7 +307,7 @@ Code: `projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_
 
 ### Routes: files and uploads
 
-The Files page works inside one folder, the root. Deleting, copying or moving a link touches only the link, and requests through one that leads outside are refused. A root that is set but missing is refused to everybody. If no root is set, this computer and a phone behind the Telegram bridge get the home folder and others 400. Files of the chat lie in `data/uploads`, whatever the root is.
+The Files page works inside one folder, the root. Deleting, copying or moving a link touches only the link, and requests through one that leads outside are refused. If the root is set but missing, everybody is refused. If none is set, this computer and a phone in Telegram, whose bridge runs here, get the home folder; others get 400. Chat files are in `data/uploads`, whatever the root.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -370,7 +370,7 @@ Code: `control.py`, `cost_breakdown.py`, `storage.py`, `kept_services.py`, `logs
 
 ### Routes for skills: the Host Service
 
-A skill's own process calls a second listener on this computer with its token (§12). A skill that is switched off, may not run or lacks the grant is refused before anything is written. `/chat/…` and `/ui/language` need the grant `inject_chat`, `/call/…` `call_peer`, `/presence/…`, `/telegram/…` and as a rule `/late_result` `presence`, `/notify` `notify_owner`, `/project-notice` `project_notice`, or `notify_owner` for Main. Nothing keeps a program on this computer away from the routes above.
+A skill's own process calls a second listener on this computer with its token (§12). A skill that is switched off, may not run or lacks the grant is refused before anything is written. `/chat/…` and `/ui/language` need the grant `inject_chat`; `/call/…` needs `call_peer`; `/presence/…`, `/telegram/…` and as a rule `/late_result` need `presence`; `/notify` needs `notify_owner`; `/project-notice` needs `project_notice`, or `notify_owner` for Main. The routes in the earlier tables keep out no local program.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -387,12 +387,12 @@ A skill's own process calls a second listener on this computer with its token (�
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/open` | Joins a call, with `presence` starts one |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/{call_id}/peer` | Its sound and pictures |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | State of a place |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | May private words still go |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Whether my human's private chat still takes my words |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/turn` | An event from a place |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/delivery` | What became of my words |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/history` | Imports old messages |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/work/{work_ref}` | State of a work |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/work/{work_ref}` | Messages still waiting there |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/work/{work_ref}` | Reports messages waiting for me |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/late_result` | An answer after its tool call ended |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/accounts` | Its accounts at services |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/token` | A short-lived token for one |

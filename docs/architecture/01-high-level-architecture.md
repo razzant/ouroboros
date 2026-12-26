@@ -4,13 +4,13 @@ What runs where, in the desktop app, as a Linux service or on Android: launcher,
 
 ### Runtime topology
 
-In the desktop app `launcher.py` is the outer program: it shows the window, starts and restarts the server and cleans up after it. `server.py`, part of my body, serves the gateway and runs the supervisor, which gives tasks to a pool of worker processes, where I think. A live voice call, and a turn whose worker cannot start, run in the server itself. A container, Colab, an installed Python package and a start from source run `server.py` without a launcher. The shared engine, Claudexor, runs outside coding agents for me and keeps their accounts; the cleanup of a server or a worker spares it (§6.9, §9).
+In the desktop app `launcher.py` is the outer program: it shows the window, starts and restarts the server and cleans up after it. `server.py`, part of my body, serves the gateway and runs the supervisor, which gives tasks to a pool of worker processes, where I think. A live voice call, and a turn whose worker cannot start, run in the server itself. A container, Colab, an installed Python package and a start from source run `server.py` without a launcher. The shared engine, Claudexor, runs outside coding agents such as Codex for me and keeps their accounts; the cleanup of a server or a worker spares it (§6.9, §9).
 
 **A message** of my human goes from the page over the WebSocket to the gateway. The supervisor saves it and gives the turn to a worker; tasks I start there wait for other workers. The server saves my answer and sends it to every open page (§5, §6.1).
 
 **Starting the server.** The launcher waits for it without a deadline while it lives. Before it starts one again, it looks whether a Panic, my human's emergency stop, is in force, and makes sure that the previous server has ended. After five unexpected ends within 120 seconds it gives up. A start by my human lifts a Panic, an automatic one does not (§2, §9).
 
-**One server for one data folder,** because two would write to the same data. Every server holds `state/server.lock` for life. The hold counts, not the file, which must not be deleted. A second server refuses: "another Ouroboros server serves this data directory". If the launcher cannot confirm the end of the server named in `state/server_process.json`, it starts none: look at that process before you delete the record. A server older than this lock goes unnoticed.
+**One server for one data folder,** because two would write to the same data. Every server holds `state/server.lock` for life. Holding it counts, not the file, which must not be deleted. A second server refuses: "another Ouroboros server serves this data directory". If the launcher cannot confirm the end of the server named in `state/server_process.json`, it starts none: look at that process before you delete the record. A server of a version without this lock goes unnoticed.
 
 **Processes I start** are recorded in `state/process_ledger.jsonl`, except ordinary commands, which have records of their own. After a crash the next server ends those in the ledger whose owner is gone, but only where it can prove which process it is (§9 "Process custody").
 
@@ -22,15 +22,15 @@ Code: `launcher.py`, `server.py`, `server_entrypoint.py` (the lock), `launcher_s
 
 On an ARM64 phone rooted with Magisk the same Python core runs in a Linux chroot, with the same interface and updates (§8); `docs/ANDROID_INSTALL.md` covers installation and recovery. The Android app shows my interface and offers me a fixed list of operations on the phone. The list does not limit me, because `android-exec` runs any command as root. After a reboot the app asks for an automatic start, which leaves a Panic in force.
 
-Before a start of the server the launcher builds a missing version of the app on the phone, for at most an hour, and until then there is no server. If this fails, an ordinary start goes on and logs `native_update_failed`, so a server that answers proves nothing about the app; at the first start of an update the failure rolls the update back. A delegated run is refused when the phone's kernel cannot run the sandbox of its access profile.
+Before a start of the server the launcher builds a missing version of the app on the phone, for at most an hour; until that ends there is no server. If this fails, an ordinary start goes on and logs `native_update_failed`, so a server that answers proves nothing about the app; at the first start of an update the failure rolls the update back. A delegated run is refused when the phone's kernel cannot run the sandbox of its access profile.
 
 Code: `android/install.py`, `android/host/build.py`, `android/provision/runtime.py`, `launcher_bootstrap.py`, `runtime_limits.py`.
 
 ### Platform substrate
 
-**Locks.** Where the file system has no kernel locks, a lock is just a file that one process can create. The kernel then keeps nobody out, so a caller may refuse such a lock, as that of the data folder always does. A crash can leave a lock file behind: most callers take it over once its owner is proved dead. A lock refused for technical reasons never counts as granted, and whoever loses a hold must drop the work it protected.
+**Locks.** Where the file system has no kernel locks, a lock is just a file that one process can create. The kernel then keeps nobody out, so a caller may refuse such a lock; for the data folder it is always refused. A crash can leave a lock file behind: most callers take it over once its owner is proved dead. A lock refused for technical reasons never counts as granted, and whoever loses a hold must drop the work it protected.
 
-**Processes.** Numbers are reused, so a process is known by its birth, the time it was started. One whose identity cannot be settled is spared: its row stays, and nothing signals it. The few paths that still signal without this proof are defects, not examples (§9 "Process custody"). A command's result comes back when the command ends, even if some of its processes still run; the host sees to their end later, for example when the task finishes, but on Windows it can stay unknown.
+**Processes.** Their numbers are reused, so a process is known by its birth, the time it was started. One whose identity cannot be settled is spared: its row stays, and nothing signals it. The few paths that still signal without this proof are defects, not examples (§9 "Process custody"). A command's result comes back when the command ends, even if some of its processes still run; the host sees to their end later, for example when the task finishes, but on Windows it can stay unknown.
 
 Code: `platform_layer.py`, `process_identity.py`, `tools/shell_process.py`, `node_runtime.py` (the pinned Node).
 
@@ -48,9 +48,9 @@ Code: `gateway/owner_settings.py`; `gateway/files.py`, `gateway/host_service.py`
 
 If some attachments are refused, the task starts without them, unless the caller sent `allow_partial_attachments=false`; `attachment_manifest` gives the reasons. An attachment is opened only from the task's own copy, never at a path on the computer. `workspace_patch.json` names what a patch leaves out, such as `.env` or a new file over 5 MiB.
 
-**Exit codes.** 0: completed with its files delivered, without an error, a limit, a missed goal or an unclear verdict, though perhaps judged by nobody; with `--detach`, only admitted. 1: any other end, a wait that ran out, an output that failed, no patch. 2: refused, or the server was lost. 130: Ctrl+C. After 1, 2 or 130 the task may still run. Look at it with `ouroboros tasks show <id>` or stop it with `ouroboros tasks cancel <id>`: another `run` is another task, paid for again.
+**Exit codes.** 0: completed, files delivered, no error, limit, missed goal or unclear verdict, but perhaps nobody judged it; with `--detach`, only admitted. 1: any other end, a wait that ran out, a failed output, no patch where one was asked for. 2: refused, or the server was lost. 130: Ctrl+C. After 1, 2 or 130 the task may still run. Look at it with `ouroboros tasks show <id>` or stop it with `ouroboros tasks cancel <id>`: another `run` is another task, paid for again.
 
-**The packaged command** runs `ouroboros.cli` from my checkout with the package's Python. It refuses `server`, which belongs to the launcher; `--start` opens the app instead. Give it absolute paths in `--workspace` and `--attach`. Python packages installed later go to `state/python-userbase`, because a signed app must not be written into, and win over the app's own. Deleting that folder removes them all.
+**The packaged command** runs `ouroboros.cli` from my checkout with the package's Python. It refuses `server`, which belongs to the launcher; `--start` opens the app instead. Give it absolute paths in `--workspace` and `--attach`. A signed app must not be written into, so Python packages installed later go to `state/python-userbase`. They win over the app's own; deleting that folder removes them all.
 
 **The terminal** (`ouroboros interactive`) joins the rooms of the app; the conversation and the work stay on the server ([use and limits](../../README.md#talk-in-a-terminal)). A command talks to the server recorded on this computer, or to the one named in `--url` or `OUROBOROS_URL`. A skill's `scheduled_tasks` are only suggestions. On Windows name a time zone in a schedule, or its first run after a change of the clocks is an hour off. An installed Python package: [uv](../DEPLOYMENT.md#python-package-installed-with-uv).
 
@@ -58,11 +58,11 @@ Code: `cli.py`, `cli_rooms.py`, `cli_receipts.py`, `packaged_cli.py`, `launch_ro
 
 ### A task in somebody's folder
 
-A task bound to a workspace works there with its tools, while the BIBLE, the prompts and the rules of review still come from my body. An ordinary folder serves for files and commands; with Git it must be the root of a worktree. A folder that overlaps my own code or data is refused.
+A task bound to a workspace works there with its tools, while the BIBLE, the prompts and the rules of review still come from my body. An ordinary folder serves for files and commands; a folder with Git must be the root of a worktree. A folder that overlaps my own code or data is refused.
 
-**Memory.** Such a task runs on a data folder of its own with at most a copy of a part of my memory (`memory_mode`); in an outside chat it keeps the shared one. This does not shield my memory: the task still reads my identity, my picture of the world and my scratchpad, and what it changes in them reaches the shared ones.
+**Memory.** Such a task runs on a data folder of its own with at most a copy of a part of my memory (`memory_mode`); in an outside chat it keeps the shared one. This does not shield my memory: its requests still carry my shared identity, picture of the world and scratchpad, and what it changes in them is written to the shared ones too.
 
-**Where commands run** is decided by the executor the caller names in `executor_ref`, unless a managed deployment fixes one for all work. It is no sandbox and applies to commands alone: my file tools still work on the computer with the task's rights. Helpers inherit it, and none of my tools can choose one. A command in a folder the container does not hold is refused and never runs on the computer instead.
+**Where commands run** is decided by the executor the caller names in `executor_ref`, unless a managed deployment fixes one for all work. It is no sandbox and applies to commands alone: my file tools still work on the computer with the task's rights. Helpers inherit it, and none of my tools can choose one. If it is a container, a command in a folder not mapped into it is refused and never runs on the computer instead.
 
 **Delegating a folder without Git.** With `directory_strategy` `direct`, the default, edits land in the folder itself and cannot be fully rolled back; with `copy` they are applied when I accept them (§6.3).
 

@@ -10,7 +10,7 @@ The feed orders rows by their time, then by their position in the history. A mes
 
 **Finding a source.** A reply, a search, a link to a row and a quoted question look for the exact row, inside cards too. A dead link changes nothing, and a jump to an old passage marks nothing as read. Any move except a choice in the sidebar remembers the place for Back. A room with unread messages opens at the message that arrived last, unless my human left it while reading older history (DESIGN "Unread").
 
-**A room that is not in view** draws nothing. On return it draws what it has collected, if the connection and the data profile (§4.1) are still the same, and reads what is missing. Sending continues. A covered room still raises an alert at once; a hidden window raises it when it is shown again.
+**A room that is not in view** draws nothing. On return it draws what it has collected, if the connection and the data profile (§4.1) are the same, and reads what is missing. Sending continues. A room under another page still raises an alert at once, a hidden window when it is shown again.
 
 Code: `web/modules/chat.js`, `chat_timeline_order.js`, `chat_text_bubble.js`, `chat_cards.js`, `chat_history.js` (drawing), `host_notice_text.js`, `chat_media_rows.js`, `chat_attachments.js`, `message_actions.js`, `message_share.js`, `chat_send_receipts.js`, `page_navigation.js` (Back), `chat_reply.js`, `chat_history_reveal.js`, `room_retire.js`, `chat_row_sleep.js`.
 
@@ -18,10 +18,10 @@ Code: `web/modules/chat.js`, `chat_timeline_order.js`, `chat_text_bubble.js`, `c
 
 The words my human is reading stay in place while things above them change, as far as the length of the feed allows; while they follow the conversation, its end stays in view. A gesture upward stops the following, and a gesture that reaches the end starts it again.
 
-The browser's own anchoring is off for the feed, so one module makes every correction, in all browsers. Two of its choices look wrong and are needed:
+The browser's own anchoring is off for the feed, so one module makes every correction. Two of its choices look wrong and are needed:
 
 - It writes the new position (`scrollTo`), never the difference (`scrollBy`), because under a page zoom, which the desktop app uses for Interface size, WebKit moves the screen and the page by different amounts.
-- While a key, a finger or a trackpad still moves the feed, it shifts the content instead, and writes the scroll position when the feed rests, before a jump or when the room is left. An earlier write would stop the browser's animation or leave an empty band on the screen (WebKit bug 262287).
+- While a key, a finger or a trackpad still moves the feed, it shifts the content instead, and writes the scroll position when the feed rests, before a jump or when the room is left. An earlier write would stop the browser's animation or leave an empty band (WebKit bug 262287).
 
 A message that stands in two rooms and was read whole in one counts as read in the other.
 
@@ -33,7 +33,7 @@ A work's progress is bound to its room, its tree of tasks and its attempt. A lin
 
 #### How the end of a work reaches Main
 
-When a root ends, the host records what it owes: a summary row in the work's own room and, for a work in a Project, a copy in Main if one is due. They are written when the summing up of the task, the saving of its files and the delivery of its answer have ended, even if a file could not be saved. The debt survives a restart, and the copy is tried again with growing pauses until its arrival is confirmed or the host finds that Main needs none. If the first send had an unknown outcome, nothing is repeated.
+When a root ends, the host records what it owes: a summary row in the work's own room and, for a work in a Project, a copy in Main if one is due. They are written when the summing up of the task, the saving of its files and the delivery of its answer have ended, even if a file could not be saved. The debt survives a restart, and the copy is tried again with growing pauses until it is known to have arrived or the host finds that Main needs none. If nobody can tell whether the first send went out, the copy is not sent again.
 
 Code: `task_results.py`, `terminal_projection.py`.
 
@@ -41,23 +41,23 @@ Code: `task_results.py`, `terminal_projection.py`.
 
 Every row is written once, and one rule decides in which rooms it is shown (`room_membership.row_rooms`). It also holds when I read a room myself. When a work moves into a Project, what it says, its earlier words included, is as a rule shown there instead of in Main. My human's messages stay where they were written; the one that began the work is shown in both rooms.
 
-- Main keeps the notices that a Project was started, that a work moved into one and that a work there has ended. Refusals and rows from an outside conversation (§12.1) stay with their chat; the row that such a work is done also appears in its Project.
-- What a work writes to Main on purpose, or answers to another room, stays where it was sent and also appears in the work's Project. The same holds for private words to my human from a work that an outside conversation called; they never appear in that conversation.
+- Main keeps the notices that a Project was started, that a work moved into one and that a work there has ended. Refusals and rows from an outside conversation (§12.1) stay with their chat. The row that a work from such a conversation is done also appears in its Project.
+- What a work writes to Main on purpose, or answers to another room, stays where it was sent and also appears in the work's Project. So do private words to my human from a work that an outside conversation called, and that conversation never shows them.
 - My human's reply to a message of a Project, or of a Project's work, also appears in that Project.
 
-Main shows the whole answer of a Project's work if the work has ended, I wrote the final text, it is not a silent result and it is short enough; a longer one is never cut, and Main links to it. Main gets no row if neither I nor the host sent a message about the work, or if it ended without a problem and my latest message already went to Main.
+Main shows the whole answer of a Project's work if the work has ended, I wrote the final text, it is not a silent result and it is short enough; a longer one is never cut, and Main links to it. Main gets no row if neither I nor the host sent a message about the work, or if it ended without a problem and my latest message went to Main.
 
 Code: `room_membership.py`, `projects_registry.py` (`mirrored_answer`), `project_answer.js`.
 
 #### Questions and quiz cards
 
-A question stands in the room of its work, which the host looks up and never takes from a `project_id` in the question. One from a Project also has a copy in Main until it is settled; one from the hidden chat, which no room shows (§12), is shown in Main only with proof that it was published there. A work can go on while its question stays open. `GET /api/state` lists the open ones and says if something could not be read (`current_questions_complete`). A question missing from the list is not thereby proved closed.
+A question stands in the room of its work, which the host looks up and never takes from a `project_id` in the question. One from a Project also has a copy in Main until it is settled. One from the hidden chat, which no room shows (§12), appears in Main only with proof that it was published in Main. A work can go on while its question stays open. `GET /api/state` lists the open ones and says if something could not be read (`current_questions_complete`). A question missing there is not proved closed.
 
 **Sending an answer.** The page keeps the draft and the sent answer in this browser, or only in the open window if the browser cannot store them. If the request breaks off, the server fails or 15 seconds pass, the outcome is unknown until the server's record shows it: the page then only checks and never resends by itself, also after a reload. **Retry same answer** first reads the question and sends the same bytes once if it is still open. **Forget** deletes only this browser's copy, not a saved answer. Only a definite refusal gives the words back for a new answer, and only if no other sending of it is still in doubt.
 
-**When a form may be used.** A press needs proof, newer than the last break of the connection or absence of my human, that the question is still open; without it the press reads the question first. A closure always gives a reason, which goes only to the one work chosen to receive it.
+**When a form may be used.** A press needs proof that the question is still open, newer than the last break of the connection or return to the page; without it the page reads the question first. A question that my human or I close without an answer always gets a reason, which goes only to the one work the host chose as receiver.
 
-The server retries what it still has to deliver, but it never repeats a late answer whose delivery is in doubt; the card says so until my human dismisses the line.
+The server retries what it still has to deliver, but never repeats a late answer whose delivery is in doubt; a line on the card says so until my human dismisses it.
 
 Code: `gateway/main_decisions.py`, `owner_quiz.py`, `quiz_submission.js`, `state_snapshots.js`, `panic_recovery.js` (works held by a Panic). Fields: CLIENT_CONTRACT §7.
 
@@ -69,7 +69,7 @@ Code: `outcome_ending.py`, `project_dialogue.py` (the words), `log_events.js`, `
 
 ### Project handoff receipts
 
-When a work moves from Main into a Project, or a message in Main starts one there, Main is told once, by a card that leads to the Project. The binding is saved first, then the notice is sent; an id keeps a retry from writing twice. The receipt says what is proved: `durable` means saved and sent even after a restart, `already_delivered` that it has arrived. If the notice is not safely recorded, the page warns, but the move stands. If the origin is not proved to be Main, no notice is written.
+When a work moves from Main into a Project, or a message in Main starts one there, Main is told once, by a card that leads to the Project. The work's tie to the Project is saved first, then the notice is sent; an id keeps a retry from writing twice. The receipt says what is proved: `durable` means saved and sent even after a restart, `already_delivered` that it has arrived. If the notice is not safely recorded, the page warns, but the move stands. If the origin is not proved to be Main, no notice is written.
 
 The card in Main keeps its place, state, latest line, Resume and Stop, while the timeline is in the Project.
 
@@ -81,7 +81,7 @@ Code: `project_placement.py`, `project_handoff.py`, `work_portal.js`, `task_orig
 
 Above the input stand four choices, saved per room: **Model**, **Subagents**, **Context** and **Effort** (§7.1). Context shows the mode of the latest requests, which can differ from the saved choice. Restart and the budget are only in Main.
 
-**By my rules** lets my human's rules choose the model of each new work in the room, once, before its first request. It holds until they make another choice, changes no running work and switches off Ultrafast. The word `Swarm` on a message records a wish and does not prove that helpers ran.
+Under Model, **By my rules** lets my human's rules choose the model of each new work in the room, once, before its first request. The choice holds until they make another, changes no running work and switches off Ultrafast. The word `Swarm` on a message records a wish and does not prove that helpers ran.
 
 **Files** are held without a limit on number or size and uploaded on Send, which needs an open connection. A document that I send is kept as an unchangeable copy, and a large one travels only as its address. If a photo or video could not be saved, it shows live, but the history keeps only its caption or label.
 
@@ -91,11 +91,11 @@ Code: `composer.js`, `composer_model.js`, `capsule.js`, `processing_choice.js`, 
 
 ### Direct turns and the activity block
 
-A **direct turn** is my answer to a message in a conversation. If one turn or work is already reading in Main or in a Project, a new message there goes to it. Otherwise it normally starts a turn at once, which needs no place in the queue and does not count toward the limit on tasks that act at the same time (`OUROBOROS_MAX_WORKERS`, §5).
+A **direct turn** is my answer to a message in a conversation. If exactly one turn or work is reading in Main or in a Project, a new message there goes to it. Otherwise the message normally starts a direct turn at once, which needs no place in the queue and does not count toward the limit on tasks that act at the same time (`OUROBOROS_MAX_WORKERS`, §5).
 
 A direct answer that began in a Project stays there. After a Restart a written turn goes on; a call does not. A turn that only answered and ended well has no card; one that used tools or helpers gets a card with Reply and, where the server allows it (`convertible_to_project`), **Turn into project**. The provider's own reasoning is shown only in the details, as "Thinking". For an outside agent's session the card counts only the rounds and calls of the agent that supervises it.
 
-A note on my human's message says where it was routed or why it was refused. If its task was refused before it began, or it is unknown whether it began, a System notice says so.
+A note on my human's message says where it was routed or why it was refused. If its task was refused before it began, or may not have begun, a System notice says so.
 
 Code: `chat.js`, `task_origin.js` (which silent works stay out of Main), `earlier_words.js`, `tool_evidence.js`, `settled_card.js`, `supervisor/conversation_lane.py`.
 
@@ -103,7 +103,7 @@ Code: `chat.js`, `task_origin.js` (which silent works stay out of Main), `earlie
 
 `GET /api/state` lists what is alive (`active_chat_activities`), and only this list makes a work live on the page. An entry leaves when its ending arrives or when a complete read from a ready server does not name it; a partial read removes nothing.
 
-**The header** shows the server's list of works, each with the controls the server allows. A work stays active after its root has ended while a helper lives, a Pause holds or a delegated run is open. A work missing from a partial read is shown as unconfirmed and without controls.
+**The header** shows the server's list of works with their controls. A work stays active after its root has ended while a helper lives, a Pause holds or a delegated run is open. A work missing from a partial read is shown as unconfirmed and without controls.
 
 **What needs my human.** Main counts the tasks that wait for them and the open questions; a press scrolls to the next one. A wait for a model counts if a sign-in is needed, automatic continuation is off, access could not be checked or a used-up limit names no reset time. An old wait in the history offers only what the deployment allows today, without private fields.
 
@@ -117,7 +117,7 @@ Code: `web/app.js`, `state_snapshots.js`, `gateway/work_status.py`, `gateway/wor
 
 A running work's card names its model, except on a Project's card in Main, and the name is a button when the server allows a change. If my human withdraws their approval of the model, the host sends nothing more to it and the work ends with that reason. If a provider refused the speed class that was asked for and the request was repeated on the ordinary one, the card, or a note beside the answer, says `Retried on Standard`.
 
-Only facts about the task itself put a card into an end state: a failed step stays in the details, and a helper's failure does not fail its parent's card. Notes of the host on how the work runs (checkpoints) stand in the open card; the closed one shows of them only a Safety check that still waits. The reason of an ending is given once; a Stop names who asked for it. The closed card gives the cause in short, and Details keep the full text.
+Only facts about the task itself put a card into an end state: a failed step stays in the details, and a helper's failure does not fail its parent's card. Notes of the host on how the work runs (checkpoints) stand in the expanded card; the collapsed one shows only a Safety check that still waits. The reason of an ending is given once; a Stop names who asked for it. The collapsed card gives the cause in short, and Details keep the full text.
 
 An ended card shows the files, also from earlier copies when the newest is missing, and says which files were left out or could not be saved. Continue appears as the host offers it (§6.8), and a repeated press cannot start a second successor. After `hard_limit_reached` there is no Continue, so no press can buy another model call.
 
@@ -125,7 +125,7 @@ Code: `card_model.js`, `model_routing.js`, `standard_retry.js`, `log_events.js`,
 
 ### Child cards and executor presentation
 
-Each helper has its own card inside its parent's card, and its answer stays there. The root's card draws a map of them and shows the selected one; **Team** opens a searchable list (DESIGN §5). Cards start closed unless the preference `nested_subagents_expanded` opens them.
+Each helper has its own card inside its parent's card, and its answer stays there. The root's card draws a map of them and shows the selected one; **Team** opens a searchable list (DESIGN §5). Cards start collapsed unless the preference `nested_subagents_expanded` opens them.
 
 A card keeps apart what was requested and what really ran. Before there is evidence it says `requested …`; at the end `execution_evidence` with `actual_substrate` proves which outside agent worked, while `executor_observation` only reports progress. If a helper could not start with its agent, the card says `blocked`.
 
@@ -153,15 +153,15 @@ Code: `task_control_menu.js`, `work_status.js`, `chat_row_menu.js`, `gateway/tas
 
 ### Turning a card into a Project
 
-The button and my tool `move_to_project` do the same, and only that work moves (§6.15 "Project placement"). A `project_id` that a program or the terminal gives is something else: the work may use the Project's memory, but it is not bound to it. Its messages go to the Project's room if the Project is active, and otherwise they stay hidden.
+The button and my tool `move_to_project` do the same, and only that work moves (§6.15 "Project placement"). A `project_id` that a program or the terminal gives is something else: the work may use the Project's memory but does not belong to the Project. Its messages go to the Project's room if the Project is active; otherwise they stay hidden.
 
 Code: `project_reference.js`.
 
 ### Project rooms
 
-The status in a room's bar opens a list of its works, unconfirmed messages and open questions. A new Project has no folder, a new folder that I manage, an existing folder or a Git address. The consent to make a folder a Git repository, which commits its files, holds only for that folder. Deleting a Project keeps its working folder, chat history and memory.
+The status in a room's bar opens a list of its works, unconfirmed messages and open questions. New Project offers four choices: no folder, a new folder that I manage, an existing folder or a Git address. The consent to make a folder a Git repository, which commits its files, holds only for that folder. Deleting a Project keeps its working folder, chat history and memory.
 
-A room is unread if its last revision is newer than the mark that all pages share. It is read as a whole, once the message that arrived last has come with the history and is painted in a focused window with nothing over it. A helper's words in its card do not make it unread; its questions and what it sends do.
+A room is unread if its last revision is newer than the mark that all pages share. All of it counts as read once the message that arrived last has come with the history and is painted in a focused window with nothing over it. A helper's words in its card do not make it unread; its questions and what it sends do.
 
 Drafts stay in the browser, per address, data profile and room.
 
@@ -169,10 +169,10 @@ Code: `room_work.js`, `project_folder.js`, `project_read_state.js`, `gateway/ui_
 
 ### History reads and the SSE v2 transport
 
-`GET /api/chat/history` reads pages of a room from `state/dialog.sqlite` and says when a page is not complete. During an import an unreadable page gets 503 `migrating`. If the registry of Projects cannot be read, Main's history is refused, because it is found by leaving out the rooms of Projects; `/api/chat/archive` then shows for reading what is proved.
+`GET /api/chat/history` reads pages of a room from `state/dialog.sqlite` and says when a page is not complete. During an import an unreadable page gets 503 `migrating`. If the registry of Projects cannot be read, Main's history is refused, because it is found by leaving out the rooms of Projects; `/api/chat/archive` then shows, for reading only, the messages whose room is proved.
 
 Building a page takes processor time, so the server has one child process for it. If the child fails, the server builds pages itself and logs it. The child is ended before my code changes. While the stores pass to another version of my code, new reads get 503 `migrating`, and the handover is refused if running reads do not end in 2 seconds.
 
-**The events of a task** stream as Server-Sent Events. Version 2, a POST, continues from the last event's position in its source, so a row inserted late does not shift it. It counts rotated log files too, so these must stay unchanged and in place. If one is missing or shorter, the stream refuses to continue (`cursor_unavailable`); a rewrite of the same length it may not notice.
+**The events of a task** stream as Server-Sent Events. Version 2, a POST, continues from the last event's position in its source, which a row inserted late does not shift. The position counts rotated log files too, so these must stay unchanged and in place. If one is missing or shorter, the stream refuses to continue (`cursor_unavailable`); it may not notice a rewrite of the same length.
 
 Code: `gateway/history.py`, `gateway/history_reader.py`, `gateway/history_live.py`, `gateway/task_events.py`, `supervisor/update_recovery.py` (the child at a start).

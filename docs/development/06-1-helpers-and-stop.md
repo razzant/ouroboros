@@ -12,13 +12,13 @@ A helper is a task started by another task, its parent. Its work is done by its 
 
 **The parent chooses who does the work.** `subagent_id` names one row of the owner's list `OUROBOROS_SUBAGENTS`: a route, which is a model or an outside agent, with its account and effort. The helper runs on the copy of the row taken at scheduling, not on later Settings. Add no second way to select, no ranking and no substitute. If the row cannot run, the host says why and the parent chooses again, because a substitute could spend API money where the parent chose a subscription.
 
-**A restart must not buy the same run twice.** Only fresh work starts its delegated run by itself. After a restart the host first restores the nanny's saved state, if there is any. It repeats a start that got no answer only under its first key, so that the engine can return a run it already has, and beside a saved state only when no task holds the start any more. No other model quietly takes over (`ouroboros/delegate_recovery.py`, `tests/test_delegate_recovery.py`).
+**A restart must not buy the same run twice.** Only fresh work starts its delegated run by itself. After a restart the host first restores the nanny's saved state, if any. It repeats a start that the engine did not answer only under its first key, so that the engine can return a run it already has. If the nanny had saved state, the host repeats the start only once no task answers for it any more. No other model quietly takes over (`ouroboros/delegate_recovery.py`, `tests/test_delegate_recovery.py`).
 
-**Unknown never becomes "nothing ran",** or a live run that costs money is hidden. Add a reason to `_DEFINITE_UNRUN_REASONS` (`ouroboros/subagent_bootstrap.py`) only if it proves that no run exists; a refusal with the id of a start never does. Run records that cannot be read are no empty list (`evidence_read_failed`), and a nanny that ends without a successful run on the chosen route is `incomplete` or `unknown`, never complete.
+**Unknown never becomes "nothing ran",** or a live run that costs money is hidden. Add a reason to `_DEFINITE_UNRUN_REASONS` (`ouroboros/subagent_bootstrap.py`) only if it proves that no run exists; a refusal with the id of a start never does. Unreadable run records are `evidence_read_failed`, not an empty list, and a nanny that ends without a successful run on the chosen route is `incomplete` or `unknown`, never complete.
 
 **The work order.** A delegated run receives the whole assignment and the authority the host derived, each once. Do not cut them or make the run fetch them. State its access once, from the typed value (`ouroboros/delegate_start_instructions.py`), never from the parent's words, and add no ban of your own, because it can keep the run from its inputs. A single call may ask for less access than the row gives, never more.
 
-**Messages to a live run.** The engine's catalog says whether a run takes them (its operations and `liveInput`), never the vendor's name. Send a text again only after `delivery_unknown` and under the same `message_id`, so that nothing is delivered twice. The owner's later words go the same way, marked `owner_words`, but not into a review or a run on a linked Ouroboros, another installation. (`ouroboros/delegate_interactions.py`, `ouroboros/delegate_message_store.py`).
+**Messages to a live run.** The engine's catalog says whether a run takes them (its operations and `liveInput`), never the vendor's name. Send a text again only after `delivery_unknown` and under the same `message_id`, so that nothing is delivered twice. The owner's later words go the same way, marked `owner_words`, but not into a review or a run on a linked Ouroboros, another installation (`ouroboros/delegate_interactions.py`, `ouroboros/delegate_message_store.py`).
 
 **Quota and spend.** Read route health through `ouroboros/subagent_route_health.py` and quota through `ouroboros/claudexor_observations.py`. Quota refuses a start only while the engine reports a block and names the time to look again. Paid credits that the owner has approved lift such a block, but never a cooldown ([Passive quota read](../PASSIVE_QUOTA_READ.md#exact-configured-actor)). Read what was spent with `usage_accounting.usage_breakdown`, which fails rather than answer zero.
 
@@ -30,7 +30,7 @@ A helper is a task started by another task, its parent. Its work is done by its 
 
 #### Where its work lands
 
-**The edits of a delegated run** go into a private copy when it works in a Git tree or on a skill payload, and only `integrate_delegated_patch` brings them to the target. The run edits the target itself with `workspace="in_place"` in a Git tree, with `direct`, the default in an ordinary folder, in a folder on another computer and, unless the call says `copy`, in the private copy of the helper that starts it (`tests/test_delegated_in_place.py`, `ouroboros/remote_workspace.py`). When a copy is applied, the rights of the applying task are checked anew on the target recorded for the copy (`ouroboros/workspace_copies.py`, `tests/test_orphan_apply_authority.py`).
+**The edits of a delegated run** go into a private copy when it works in a Git tree or on a skill payload, and only `integrate_delegated_patch` brings them to the target. The run edits the target itself in a Git tree with `workspace="in_place"`; in the private copy of the helper that starts it, unless the call says `copy`; in an ordinary folder with `direct`, the default there; and in a folder on another computer (`tests/test_delegated_in_place.py`, `ouroboros/remote_workspace.py`). When a copy is applied, the rights of the applying task are checked anew on the target recorded for the copy (`ouroboros/workspace_copies.py`, `tests/test_orphan_apply_authority.py`).
 
 **Ordinary folders.** Without Git the engine returns files instead of a patch. Keep the parent's choice of `direct` or `copy`, never run `git init` to get a diff, and hand over whole files and the names of deleted ones, because an empty diff proves nothing. Never say of direct edits that they are still to be applied or that a discard has undone them (`ouroboros/delegate_directory.py`, `ouroboros/delegate_folder_delivery.py`).
 
@@ -40,7 +40,7 @@ A helper is a task started by another task, its parent. Its work is done by its 
 
 #### Whose run it is and how it goes on
 
-**A review's run belongs to the review.** It stays when the author, the task whose work is judged, finishes, or the author's ending would stop its own critic. Only cancelling the author's task, Panic or the review's own time limit stops it. Code for money, access checks and folder registrations covers every run, whoever started it. Add a new reader of a task's own runs to `tests/test_custody_owner_kinds.py`.
+**A review's run belongs to the review.** It stays when the author, the task whose work is judged, finishes, because the author's ending must not stop its own critic. Only cancelling the author's task, Panic or the review's own time limit stops it. Code for money, access checks and folder registrations covers every run, whoever started it. Add a new reader of a task's own runs to `tests/test_custody_owner_kinds.py`.
 
 **Continuing a run.** `continue_from` refuses only for a condition in `ouroboros/delegate_continuation.py` or `ouroboros/delegate_plan.py`. Every other fact about the earlier run is advice in the new prompt, because a resumed session may keep its first `instructions`.
 
@@ -56,7 +56,7 @@ The other tests are `tests/test_acting_subagents.py`, `tests/test_nested_rights_
 
 - Unless the engine says that it has just created a registration, look it up and create it under one lock of that folder, or two starts create two. Check its id again before the start is recorded.
 - Never hold the lock of a registration or of an engine while a start copies its inputs.
-- Use holds a registration, and only its creator may release it. One that is not proven to be this host's own is never released, nor is the owner's own project.
+- A registration stays while anybody uses it, and only its creator may release it. One that is not proven to be this host's own is never released, nor is the owner's own project.
 
 Neither shutdown nor Panic waits for the threads that collect results (`ouroboros/delegate_collection.py`, `tests/test_server_capture_exit.py`).
 
@@ -66,7 +66,7 @@ See ARCHITECTURE §5.1 "Cancellation" and "Stop policy and hurry" and §10 invar
 
 #### Whether a task is over
 
-**One module says whether a task is over.** `ouroboros/task_status.py` joins the stored result, the copy in a helper's own folder and the live queue into one effective status. Ask it and compare against `SETTLED_STATUSES`. Some modules still write the final ones out by hand, so whoever adds one searches for `rejected_duplicate` in both cases. Decide from typed facts, never from words in a text, and read the queue through `queue_observation.load_queue_document`. An old heartbeat does not prove that a worker is gone, so a cancel assumes that it lives.
+**One module says whether a task is over.** `ouroboros/task_status.py` joins the stored result, the copy in a helper's own folder and the live queue into one effective status. Ask it and compare against `SETTLED_STATUSES`. Some modules still write the final ones out by hand, so whoever adds one searches for `rejected_duplicate` in lower and upper case. Decide from typed facts, never from words in a text, and read the queue through `queue_observation.load_queue_document`. An old heartbeat does not prove that a worker is gone, so a cancel assumes that it lives.
 
 **An old copy must not overwrite a later cancellation.** `project_replica_task_result_fields` in `ouroboros/post_task_checkpoint.py` decides which fields of a helper's own copy may change the main record (`ouroboros/headless.py`).
 
@@ -76,13 +76,13 @@ An ending also ends the wait for an answer to each of the task's questions (`our
 
 #### Stopping a task
 
-**A Stop is a request, never a status.** Whoever cancels a task or its tree first saves the request with `request_cancel`, and if it cannot be saved, stops nothing and tells the caller. Only two may go on: a helper that the root's request covers, and the owner's Restart. Switching off background consciousness, the thinking that Ouroboros starts by itself, still breaks this rule.
+**A Stop is a request, never a status.** Whoever cancels a task or its tree first saves the request with `request_cancel`, and if it cannot be saved, stops nothing and tells the caller. Only two stops go ahead even so: that of a helper whom the root's request covers, and the owner's Restart. Switching off background consciousness, the thinking that Ouroboros starts by itself, still breaks this rule.
 
 A stored result does not prove that the worker is gone, so ask also: `task_has_live_ownership` in the server, `task_has_live_queue_ownership` in a worker. A saved request may widen from one task to its tree and harden from Wrap up to Stop now, but never go back. If a Close of an expired wait is refused, send no Stop instead, because the task may have gone on since. `task_done` counts only if the stored result is final or `interrupted` (`supervisor/events_task_done.py`).
 
 **Say who asked, and only what is known.** The door a request came through does not prove that the owner sent it. Only the typed `request_origin` names an actor; without it the actor stays unknown. Keep `cancel_origin`, the recorded cause with its whole reason, in the result, the history, the cards and every read of the result. A new `source` needs a phrase in both `CANCEL_SOURCE_PHRASES` tables, in `supervisor/cancel_publication.py` and `web/modules/cancel_presentation.js`.
 
-**An unconfirmed send is reported as unconfirmed.** Only a receipt for the same delivery in the same chat lets the host omit this notice (`supervisor/terminal_delivery.py`, `tests/test_cancel_pending_outbox.py`).
+**An unconfirmed send is reported as unconfirmed.** The chat gets a notice of it, unless a receipt proves the same delivery in the same chat (`supervisor/terminal_delivery.py`, `tests/test_cancel_pending_outbox.py`).
 
 **Hurry belongs to one attempt.** It is the owner's wish that running work finish sooner. Write its record only through `ouroboros/owner_hurry.py`, never through `write_task_result`. A new attempt under the same id must not inherit it (`owner_hurry.retry_reset`). The buttons are in `web/modules/task_control_menu.js`.
 
@@ -118,7 +118,7 @@ On the server these saves end in `ouroboros/gateway/owner_settings.py`. Refuse a
 
 #### Agents, models and accounts
 
-**Choosing a model and an account.** `web/modules/model_chooser.js` only suggests. A saved model, source or account stays selected when the catalog cannot be read or does not list it, and an empty account means the engine's rotation. `credentialHarness` says which program's accounts serve a source, never the source's name. An effort that contradicts the one in the model's name is refused in a row for an outside agent; for an API model the name wins (`web/modules/route_editor_primitives.js`, `ouroboros/route_spec.py`).
+**Choosing a model and an account.** `web/modules/model_chooser.js` only suggests. A saved model, source or account stays selected when the catalog cannot be read or does not list it, and an empty account means the engine's rotation. `credentialHarness` says which program's accounts serve a source, never the source's name. In the row of an outside agent an effort that contradicts the one in the model's name is refused; for an API model the name wins (`web/modules/route_editor_primitives.js`, `ouroboros/route_spec.py`).
 
 **One list of agents.** Helpers and reviewers are rows of `OUROBOROS_SUBAGENTS`, so build no second editor for reviewers (`web/modules/subagents_settings.js`). Name a row by its route, never by a stored label or its place in the list. A change of an API model or of its account never sets `delivery` to `packet` (chapter 05, "Review pool and paid cycles"; `ouroboros/review_native_episode.py`).
 

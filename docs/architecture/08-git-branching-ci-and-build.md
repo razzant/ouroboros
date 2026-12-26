@@ -8,7 +8,7 @@ I work on the local branch `ouroboros`. The remote `managed` brings official upd
 
 **`ouroboros-stable` names two branches.** The official one is what the feed QA follows. My local one is my recovery point. It moves with `promote_to_stable`, as a rule after a start that proved itself (§2), and when my human presses Save recovery point, which tests nothing and replaces the last version proved to start.
 
-**My own commits are pushed automatically** only to the personal copy, never to an address that updates come from. The token saved in the app is used only for GitHub itself. `ouroboros.codeCopyPush=false` in the checkout's Git configuration keeps the code local: no automatic push or promotion sends anything. An adopted change of my body is pushed at once only if all tests had run and no red one was its own; otherwise the next ordinary push takes it along.
+**My own commits are pushed automatically** only to the personal copy, never to an address that updates come from. The token saved in the app is used only for GitHub itself. `ouroboros.codeCopyPush=false` in the checkout's Git configuration keeps the code local: no automatic push or promotion sends anything. An adopted change of my body is pushed at once only if all tests had run and the change made none of them red; otherwise the next ordinary push takes it along.
 
 Code: `supervisor/git_ops_reset.py` (recovery point), `repo_remotes.py`.
 
@@ -24,13 +24,13 @@ Code: `update_channels.py` (feeds), `supervisor/update_source.py` (fetching). Ap
 
 ### Colab
 
-The notebook proves where the checkout lies before it changes an old installation. If the record in it names another place, it is a copy of another installation, and the cell refuses to touch it.
+The notebook proves where the checkout lies before it changes an old installation. If the checkout's record names another place, it is a copy of another installation, and the cell refuses to touch it.
 
 The server that the notebook starts, not the notebook, carries out a pending update or change of version. Nobody deletes `state/switch_intent.json` on Drive by hand, because it can be the only record of the choice.
 
 **Two rules keep private code private:** no version may create a fork only because a token is there, and none may push code marked as local merely because it finds an `origin`. Old versions do not know them. So if there is a token without a chosen copy, or an `origin` beside code marked as local, the notebook reads every commit this start could run. If one does not know the rule that matters here, the cell stops until my human confirms a copy. A Restore that a running old server makes later is outside this check.
 
-After an update the second start with a failed import or supervisor check as a rule takes the update back.
+After an update, the second start that fails its import or supervisor check as a rule takes the update back.
 
 Code: `colab_bootstrap.py`, `server.py`.
 
@@ -72,9 +72,9 @@ Code: `colab_bootstrap.py`, `server.py`.
 
 **Red tests.** `ci_retry.py` repeats a failed test once. Its job passes only when every test has run and each failed one passed on its second run (FLAKY) or is a failure my human has accepted (ACCEPTED).
 
-**macOS after publication.** GitHub can leave a macOS job without a machine for hours, so my human decided that a release waits for one Mac only. For a pushed tag the other macOS checks start after `release` has published; a run by hand with `scope=release` takes all systems at once. So a macOS fault can reach people first, and the next version repairs it. To repeat such a job, re-run that job alone: "Re-run failed jobs" can run them all again, the paid engine check too.
+**macOS after publication.** GitHub can leave a macOS job without a machine for hours, so my human decided that a release waits for only one job on a Mac, `build`. For a pushed tag the other macOS checks start after `release` has published; a run by hand with `scope=release` takes all systems at once. So a macOS fault can reach people first, and the next version repairs it. To repeat such a job, re-run that job alone: "Re-run failed jobs" can run them all again, the paid engine check too.
 
-**After a merge** `post-merge.yml` runs the tests the merged changes touch on Linux and Windows, and on Linux also the checks of size and cost. It searches for the merge that broke a test and keeps issues with the label `post-merge-red`; it takes nothing back. Growth of my first request without the owner's `book-growth` label is refused only here, and one label lets all merges checked together pass (DEVELOPMENT "Documentation contract"). The lists of code over a hard size limit may only get shorter (`size_ratchet`, DEVELOPMENT §3).
+**After a merge** `post-merge.yml` runs the tests the merged changes touch on Linux and Windows, and on Linux also the checks of size and cost. It searches for the merge that broke a test and keeps issues with the label `post-merge-red`; it takes nothing back. Growth of a task's first request or of my other prompts turns only this check red, unless a merge has the owner's `book-growth` label; one label lets all merges checked together pass (DEVELOPMENT "Documentation contract"). The lists of code over a hard size limit may only get shorter (`size_ratchet`, DEVELOPMENT §3).
 
 **The engine.** `claudexor-platform-gate.yml` tries the pinned engine on three systems without credentials. Its paid part `live` lets a real coding agent edit one file: always when the workflow runs for a push to `ouroboros-stable`, a `v*` tag or a release, and by hand unless `run_live_lane` is off. A release waits for none of it.
 
@@ -112,7 +112,7 @@ Code: `harness.py` (`SCENARIOS`), `test_stand_server.py`, `test_managed_containe
 | Linux `.deb`, `.rpm`, `.red80.rpm` | `scripts/build_linux_packages.sh`, `scripts/smoke_linux_packages.sh`, `scripts/ci_redos_image.py` |
 | Windows `.zip`, Setup `.exe` | `build_windows.ps1`, `scripts/pack_windows_archive.ps1`, `scripts/download_inno_setup.ps1`, `scripts/pack_windows_setup.ps1`, `scripts/smoke_windows_setup.ps1` |
 | Windows signatures | `scripts/sign_windows_release.ps1`, `windows_signing_catalog.json`, `scripts/verify_windows_signature.ps1` |
-| Seed in every package | `scripts/build_repo_bundle.py`, checked by `launcher.py` (§2); needs a clean checkout at the annotated tag of `VERSION` |
+| Seed (my code) in every package | `scripts/build_repo_bundle.py`, checked by `launcher.py` (§2); needs a clean checkout at the annotated tag of `VERSION` |
 | Android pair | `scripts/build_android_release.py` |
 
 **The order of a release** (CONTRIBUTING.md, "Maintainer Boundary"):
