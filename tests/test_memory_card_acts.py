@@ -132,6 +132,9 @@ def test_the_first_words_of_a_press_keep_what_the_host_says_of_it(tmp_path):
     assert len(first) == 3 and all(said.startswith(start) for said, start in zip(first, starts)), first
     for word, said in zip(words, first):
         assert " ".join(word["line"].removeprefix(word["head"]).split()).startswith(said.removesuffix("…")) and len(said) == 161
+    # Two typed letters under a question of five hundred: its first words would be the question's alone.
+    short = dict(words[2], chars=2, line=f"{words[2]['head']} [answer to my question «{'which way? ' * 50}»] own answer: \"no\"")
+    assert forms.owner_opening(short) == ""
 
 
 @pytest.mark.parametrize("name, said", [

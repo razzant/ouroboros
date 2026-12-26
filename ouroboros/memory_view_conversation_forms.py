@@ -30,9 +30,10 @@ def owner_pointer(word: Mapping[str, Any]) -> str:
 
 def owner_opening(word: Mapping[str, Any]) -> str:
     """The same line with the message's first words, as its whole line says them: what the host says there of a press or an
-    answer on a card stays with them. "" for one that has no such form: half of it they would already say, so it stands whole."""
+    answer on a card stays with them. "" for one that has no such form: half of it they would already say, so it stands whole,
+    as a short answer to a long question does."""
     said = " ".join(word["line"].removeprefix(word["head"]).split())
-    return "" if word.get("kind") == "place_fact" or len(said) <= 2 * OPENING else f"{owner_pointer(word)} {said[:OPENING]}…"
+    return "" if word.get("kind") == "place_fact" or min(word["chars"], len(said)) <= 2 * OPENING else f"{owner_pointer(word)} {said[:OPENING]}…"
 
 
 def _owner_line(word, gone):
