@@ -1898,7 +1898,8 @@ def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved
     """Git cannot compare a copy with a repository that no longer exists. The copy's own files still name the frozen tree when
     nobody changed them: nothing of theirs is left to save. Its receipt keeps the two evidence folders whole, for nothing
     tells a reviewer's note among the frozen inputs from them, and names what went with the repository, the reviewer's own
-    commits. A removal that stops half way goes on that receipt."""
+    commits. A removal that stops half way goes on that receipt. A trace Git is asked for elsewhere is no warning."""
+    monkeypatch.setenv("GIT_TRACE", "1")
     root, area = _orphaned(tmp_path)
     for folder in evidence:
         (area / folder).mkdir()
