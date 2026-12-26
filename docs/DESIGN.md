@@ -1551,7 +1551,7 @@ preference when it opens and on every reconnect; there is no file watcher.
   count. Under the name, one line: the member's last words, then its model. The words stand alone while the mark says the rest (work, a plain Done and
   its report); any other state, a wrap-up too, says itself first, then why, then the words; with no words yet the state's word stands. The model is its name alone: that it was
   only requested is in the token's dashed ring, the accessible name, the list and the card. Words change where they stand: the line is one line high
-  whatever it says, cut with `…`, so no row moves. The model leaves that line first, whole, and a card up to 560px
+  whatever it says, cut with `…`, so no row moves and words alone redraw nothing else. The model leaves that line first, whole, and a card up to 560px
   has none. Namesakes keep the end that tells them apart (a short id, a number) however their name is cut. `Team N`,
   marked when a member awaits the owner or failed, swaps the fork for a full-width list in the card: all descendants with paths at the root,
   direct members and `All` at a lead. It shows states, known settled spend, search from five members, Last/Top on long lists. Rows only select;

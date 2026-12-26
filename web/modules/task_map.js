@@ -279,7 +279,10 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         // The map owns its members' visibility from their arrival, before its first paint: a card it has not placed is
         // not shown, so nothing hidden is read for it (settled_card.js reads only what the reader sees).
         if (box.dataset.map !== '1') box.dataset.map = '1';
-        if (Array.from(box.children).some(isSubagentCard)) schedule(I, 'live');
+        // Every frame of a member comes by here. What it changes in a card the map holds asks for its paint, or its words,
+        // by itself (observe): news here is a card not placed yet, or its box elsewhere than at the last paint.
+        const moved = I.home !== box.parentElement;
+        if (Array.from(box.children).some((card) => isSubagentCard(card) && (moved || !I.placed.has(card)))) schedule(I, 'live');
         return I;
     }
 
@@ -374,6 +377,7 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
     function render(I, how) {
         const root = records.get(I.rootId);
         if (ended(I, root)) { release(I); return true; }
+        I.home = I.box.parentElement;
         const found = collect(I);
         for (const m of found) { const held = waiting.get(m.id); if (held) { waiting.delete(m.id); adopt(I, held); } }
         if (!found.length) {

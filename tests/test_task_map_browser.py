@@ -4686,16 +4686,23 @@ WATCH_ROWS = """root => { const rows = document.querySelector(`.task-map[data-ma
 ROWS_WATCHED = """root => { const rows = document.querySelector(`.task-map[data-map-for="${root}"] .task-map-rows`), w = window.rowsWatch;
     w.look();
     return {places: [...w.places], made: w.made, same: w.first.length === rows.children.length && w.first.every((b, i) => b === rows.children[i])}; }"""
-# Emits `rows` one after another, two frames apart: whether the row of its member said each at once, before any frame.
+# Emits `rows` one after another, two frames apart. After each: what the row of its member says at once, before any frame,
+# and whether the map measured any part of itself for it.
 SAY_EACH = """async ([root, rows]) => { const out = [], map = document.querySelector(`.task-map[data-map-for="${root}"]`);
-    const frame = () => new Promise((done) => requestAnimationFrame(done));
+    const frame = () => new Promise((done) => requestAnimationFrame(done)), measure = Element.prototype.getBoundingClientRect;
+    let measured = 0;
+    Element.prototype.getBoundingClientRect = function () { if (map.contains(this)) measured += 1; return measure.call(this); };
     for (const row of rows) {
+        measured = 0;
         window.emit('chat', row);
         await null;
-        out.push(map.querySelector(`.task-map-row[data-member="${row.task_id}"] .task-map-said`).textContent === row.text);
+        const said = map.querySelector(`.task-map-row[data-member="${row.task_id}"] .task-map-said`).textContent;
         await frame(); await frame();
+        const read = measured;
         window.rowsWatch.look();
+        out.push([said === row.text, read]);
     }
+    Element.prototype.getBoundingClientRect = measure;
     return out; }"""
 
 
@@ -4703,7 +4710,8 @@ SAY_EACH = """async ([root, rows]) => { const out = [], map = document.querySele
 def test_fifty_phrases_a_wait_and_an_ending_move_no_row_and_make_none_anew(engine, width, height, coarse):
     """Fifty phrases of two readers, short, long and in another script: each stands in its row at once, before a frame is
     drawn, and in all that time no row, token, name or line moves by a hundredth of a pixel, no element is put into the
-    rows and the card keeps its box. A Pause and an ending then say themselves in the same row: its box, its name and
+    rows and the card keeps its box. Where nothing but the words changed (the minute their card's clock says is the same)
+    the map measures nothing of itself. A Pause and an ending then say themselves in the same row: its box, its name and
     its line stand, and only the token that marks the state is drawn again. The accessible name says the words too."""
     playwright = _skip_without_smoke()
     frames, state = _readers(4)
@@ -4715,13 +4723,15 @@ def test_fifty_phrases_a_wait_and_an_ending_move_no_row_and_make_none_anew(engin
         _at_rest(page, "p-root")
         words = ("Page {i} read.", "Page {i}: the corrections of the northern shore agree with the ledger in every line but two, "
                  "and those two are the clerk's own.", "Страница {i}: сверяю поправки южного берега с книгой тарифов", "{i}")
-        # Ten phrases a minute from the readers in turn: most change the words alone, some the clock of their cards too.
+        # Ten phrases a minute from the readers in turn: most change the words alone, five the clock of their cards too.
         phrases = [_reader(i % 2, words[i % 4].format(i=i), f"22:{42 + i // 10}:{(i % 10) * 6:02d}", "progress")[1] for i in range(50)]
         page.evaluate(WATCH_ROWS, "p-root")
         told = page.evaluate(SAY_EACH, ["p-root", phrases])
         seen = page.evaluate(ROWS_WATCHED, "p-root")
-        assert all(told), told
+        assert all(said for said, _ in told), told
         assert len(seen["places"]) == 1 and seen["made"] == [] and seen["same"], seen
+        same_minute = [i for i in range(50) if i % 10 > 1]   # each reader has already spoken in it
+        assert not [i for i in same_minute if told[i][1]], told
         node = _map(page, "p-root")["nodes"]["p-b"]
         assert node["said"] == phrases[49]["text"] and f" · {node['said']} · " in node["label"], node
 
