@@ -287,8 +287,8 @@ OBSERVED = frozenset({"dispatched", "settled", "unresolved"})  # a send the ledg
 
 def shown_mode(rendered_mode: str) -> Tuple[str, str]:
     """``(mode, books)``: the mode a send is named in and what stands for the books in it, the one fact every surface
-    reads. A start the window took from my human's Max renders the ``low`` frame and is named Low: it runs in Low,
-    temporarily, for the window, while the owner's choice stays Max beside it (``preferred_at_send``, owner
+    reads. A start the window took from my human's Max renders the ``low`` frame and is named Low: it runs in Low
+    for this window, while the owner's choice stays Max beside it (``preferred_at_send``, owner
     21.11.2026). Every mode and focus carries the resident Body Map (owner 25.11.2026), so ``books`` is ``body_map``
     on every new send; whether the window took the Map to its parts is the view's own receipt
     (``host_sections_addressed``). Rows written before that say ``whole`` or ``maps`` and stay readable."""

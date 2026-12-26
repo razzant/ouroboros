@@ -81,7 +81,7 @@ Whoever changes this code (`ouroboros/review_history_view.py`) keeps six things:
 
 The mode decides how much of its memory and of the Body Map Ouroboros has in its own context. No mode and no folder adds a chapter of ARCHITECTURE or DEVELOPMENT. A telling is a short text in which Ouroboros has retold older rows.
 
-- **Max** needs room for the whole Body Map, the shortest tellings of the whole memory and the work. Where these do not fit, that work runs in a temporary Low, while the owner's choice stays Max.
+- **Max** needs room for the whole Body Map, the shortest tellings of the whole memory and the work. Where these do not fit, that work runs in Low for this window, while the owner's choice stays Max.
 - **Below Max** the Map stands whole beside the tellings as long as there is room. When room runs out, the Map gives way first, down to titles and addresses, and only after that may a part of the memory become shorter than its telling, because the chapters behind the Map can be opened again.
 - **In a Nano that the owner chose** the same order holds, even for a model whose window is unknown.
 

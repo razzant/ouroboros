@@ -36,8 +36,11 @@ bounded timeline windows: text kind, delta, severity and actor stay typed for ev
   is kept for the join and is no line of its own. Its fragments are a draft
   and its complete text replaces them; against a whole draft this process saw stream it is
   ``updated`` (different) or ``carried`` (equal, its beginning shown whole by earlier frame
-  texts, so the frame log adds only its new words); unknown claims neither. An abandon statement
-  (``speech_abandoned``) marks it, also in the recalled ``latest_message``. Unkeyed text
+  texts, so the frame log adds only its new words); unknown claims neither. A text the engine
+  names as several drafts joined (``joined_speech_keys``) is the complete text of them all
+  (``speech.joined``) only when it is exactly their words in order, by the digest and length kept
+  of each (``_repeats``); in any doubt every word stays as read. An abandon statement
+  (``speech_abandoned``) marks a draft, also in the recalled ``latest_message``. Unkeyed text
   keeps the adjacent-delta rule; the typed ``final`` answer stays its own part, never merged.
 
 The record rides ``progress_meta["delegated_activity"]`` (validated by
@@ -55,7 +58,7 @@ import os
 import re
 import threading
 from bisect import bisect_left
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from itertools import groupby
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -90,6 +93,10 @@ _ERROR_RUN_EVENTS = frozenset({"run.failed", "reviewer.failed", "reviewer.timed_
 _MEMO_LIMIT = 256
 _SPEECH_OPS = ("fragment", "complete", "abandoned")
 _DRAFT_ACTORS = 32
+# What stays here of a streamed text block instead of its words: their running sha256 (None once it ended or is
+# unknown), their code points, and how many of the first ones the frame texts showed whole.
+_Block = Tuple[Any, int, int]
+_ENDED: _Block = (None, 0, 0)
 
 
 @dataclass
@@ -99,14 +106,13 @@ class _RunMemo:
     shown_through: Optional[int] = None  # None: unknown here, resolved from retained sources
     latest_message: Dict[str, Any] = field(default_factory=dict)
     pending: Optional[Dict[str, Any]] = None  # a retained view whose emitter did not commit
-    # Per actor, its latest keyed text block: (key, digest of the draft committed so far or
-    # None once it ended or is unknown, fragment count, code points of it the frame texts
-    # showed whole or None). An actor's blocks are sequential, so a new key of an actor this
-    # process already saw began here. ``speech_whole``: every event of the run passed this
-    # process (it started at seq 0, lost no event, evicted no actor).
-    drafts: "OrderedDict[str, Tuple[str, Any, int, Optional[int]]]" = field(default_factory=OrderedDict)
+    # Per actor, its text blocks since one last ended, by key in order ("": words no key names),
+    # the latest ``_MAX_CUTS`` of them. An actor's blocks are sequential, so a new key of an
+    # actor this process already saw began here. ``speech_whole``: every event of the run passed
+    # this process (it started at seq 0, lost no event, evicted no actor).
+    drafts: "OrderedDict[str, Dict[str, _Block]]" = field(default_factory=OrderedDict)
     speech_whole: Optional[bool] = None
-    pending_drafts: Optional["OrderedDict[str, Tuple[str, Any, int, Optional[int]]]"] = None
+    pending_drafts: Optional[Tuple["OrderedDict[str, Dict[str, _Block]]", bool]] = None
     refused: Optional[Dict[str, Any]] = None  # the engine's refusal of the stream for good: never read again
     # Per set of source names: verified holes and unresolved legacy framing, neither asked for again.
     unserved: Optional[Tuple[Tuple[str, ...], List[Tuple[int, int]], List[Tuple[int, int]]]] = None
@@ -195,7 +201,8 @@ def _event_item(seq: int, value: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     final = bool(htype) and payload.get("final") is True
     if htype in ("message", "thinking") and isinstance(payload.get("text"), str):
         nested = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
-        item = {"kind": htype, "seq": seq, "actor": actor, "text": payload["text"], "delta": nested.get("delta") is True}
+        item = {"kind": htype, "seq": seq, "actor": actor, "text": payload["text"],
+                "delta": nested.get("delta") is True, "joined": nested.get("joined_speech_keys")}
     elif payload.get("error") or tool.get("status") == "error" or etype in _ERROR_RUN_EVENTS:
         text = next((v for v in (payload.get("error"), tool.get("error_summary"), payload.get("text"),
                                  payload.get("message"), payload.get("title")) if isinstance(v, str) and v), etype)
@@ -240,9 +247,9 @@ def _speech(items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dic
     engine's timeline contract states (``textDelta``). A joined part keeps its first and
     last seq, its fragment count and each later fragment's ``[seq, code_point_offset]``.
     A keyed message is one part per (actor, key), placed at its first item: fragments join
-    as above wherever they fall, and its complete text waits beside them for ``_settle``.
-    The typed final answer never joins anything. No fragment joins across an event this
-    reader did not get whole (``_holes``): it opens a new part, of its key too.
+    as above wherever they fall, and its complete text waits beside them for ``_settle``, as do
+    the keys an unkeyed text says it joined. The typed final answer never joins anything. No fragment
+    joins across an event this reader did not get whole (``_holes``): it opens a new part, of its key too.
     """
     parts: List[Dict[str, Any]] = []
     technical: List[Dict[str, Any]] = []
@@ -308,6 +315,8 @@ def _speech(items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dic
                     part["final"] = True
                 elif item["delta"]:
                     part.update(delta=True, fragments=1)
+                elif isinstance(item.get("joined"), list):
+                    part["joined"] = item["joined"]
                 parts.append(part)
             stream = key if joins else None
             continue
@@ -319,78 +328,87 @@ def _speech(items: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dic
     return parts, technical, abandoned
 
 
-def _settle(parts: List[Dict[str, Any]], abandoned: List[Dict[str, Any]], memo: _RunMemo, coverage: Optional[str]):
-    """What each keyed part shows, and the actors' draft state once this record is committed.
+def _repeats(blocks: List[_Block], text: str) -> Optional[int]:
+    """None unless ``text`` is word for word these blocks in order, each known whole; else how many code points of its
+    beginning the frame texts already showed."""
+    start = seen = 0
+    for digest, chars, shown in blocks:
+        words = text[start:start + chars].encode("utf-8", "surrogatepass")
+        if digest is None or digest.digest() != hashlib.sha256(words).digest():
+            return None
+        seen += shown if seen == start else 0
+        start += chars
+    return seen if start == len(text) else None
 
-    A complete text replaces its draft. Against the whole draft this process saw stream it
-    is ``updated`` when they differ; when they are equal and earlier frame texts showed the
-    draft's beginning whole (``_displayed``), ``carried`` counts those code points and the
-    frame log prints only what follows. The whole draft is known only where the key began in
-    view (a new key of an actor seen before, or the run's start) and every event since passed
-    here: ``coverage`` "exact" is a gap-free exact range; "broken" lost one (``_holes``),
-    "window" passes the cursor on window rows, and None is a provisional window the exact
-    read replaces. Only "exact" proves anything, and any other that moves the cursor leaves
-    nothing proven for later records. Unknown is never a difference or an equality.
+
+def _settle(parts: List[Dict[str, Any]], abandoned: List[Dict[str, Any]], memo: _RunMemo, exact: bool):
+    """What each keyed or joined part shows, and the actors' text blocks once this record is committed.
+
+    The rule is the module's (one utterance per engine key); ``carried`` counts code points (``_displayed``). A
+    joined text must name the actor's latest blocks, none of them ended. The whole draft is known only where the key
+    began in view (a new key of an actor seen before, or the run's start) and every event since passed here:
+    ``exact`` is a gap-free exact range. One that lost an event (``_holes``) or passes the cursor on window rows
+    proves nothing and leaves nothing proven for later records. Unknown is never a difference or an equality.
     """
-    exact = coverage == "exact"
-    drafts = OrderedDict(memo.drafts if exact else ())
+    gone = {(mark["actor"], mark["key"]) for mark in abandoned}
+    drafts = OrderedDict((actor, {key: _ENDED if (actor, key) in gone else block for key, block in run.items()})
+                         for actor, run in memo.drafts.items() if exact)
     whole = exact and bool(memo.speech_whole)
     for part in parts:
-        speech = part.get("speech")
-        if speech is None:
+        complete, names, carried = part.pop("complete", None), part.pop("joined", None), None
+        actor, speech = part["actor"], part.get("speech")
+        run = drafts.get(actor, {})
+        if part["kind"] != "message" or not (speech or run):
             continue
-        complete = part.pop("complete", None)
-        actor, prior = part["actor"], drafts.get(part["actor"])
-        if prior is not None and prior[0] == speech["key"]:
-            digest, earlier, shown = (prior[1].copy() if prior[1] is not None else None), prior[2], prior[3]
+        if speech is None:
+            if names and list(run)[-len(names):] == names:
+                carried = _repeats([run[key] for key in names], part["text"])
+            if carried is None:  # words of its own: nothing joins across them, though the latest draft may still complete
+                run = dict([*[block for block in run.items() if block[0]][-1:], ("", _ENDED)])
+            else:
+                run, part["speech"] = {names[-1]: _ENDED}, {"key": names[0], "op": "complete", "joined": names}
         else:
-            # An earlier key of this actor in the record proves a later key's draft only in an exact range.
-            digest, earlier = (hashlib.sha256() if exact and (prior is not None or whole) else None), 0
-            shown = 0 if digest is not None else None
-        if digest is not None:
-            digest.update(part["text"].encode("utf-8", "surrogatepass"))
-        count = earlier + part.get("fragments", 0)
-        if complete is not None and digest is not None and count:
-            if digest.digest() != hashlib.sha256(complete.encode("utf-8", "surrogatepass")).digest():
-                part["updated"] = True
-            elif earlier and shown and shown == len(complete) - len(part["text"]):
-                part["carried"] = shown
-        # Until ``_displayed`` says otherwise, this record's frame shows its piece whole.
-        drafts[actor] = (speech["key"], None if complete is not None else digest, count,
-                         None if complete is not None or shown is None else shown + len(part["text"]))
+            key = speech["key"]
+            known = exact and (run or whole) and (actor, key) not in gone
+            digest, chars, shown = run.get(key, (hashlib.sha256() if known else None, 0, 0))
+            if digest is not None:
+                digest = digest.copy()
+                digest.update(part["text"].encode("utf-8", "surrogatepass"))
+            run[key] = digest, chars + len(part["text"]), shown
+            if complete is None:
+                part["delta"] = True
+                if len(run) > _MAX_CUTS:
+                    del run[next(iter(run))]
+            else:
+                carried = _repeats([run[key]], complete)
+                if carried is None and digest is not None and run[key][1]:
+                    part["updated"] = True
+                part.pop("cuts", None)
+                part["text"], speech["op"], run = complete, "complete", {key: _ENDED}
+        if carried:
+            part["carried"] = carried
+        drafts[actor] = run
         drafts.move_to_end(actor)
-        if complete is not None:
-            part.pop("cuts", None)
-            part["text"], speech["op"] = complete, "complete"
-        elif part.get("fragments"):
-            part["delta"] = True
-    if coverage is None:
-        return None
     if not exact:
         return OrderedDict(), False
-    for mark in abandoned:
-        prior = drafts.get(mark["actor"])
-        if prior is not None and prior[0] == mark["key"]:
-            drafts[mark["actor"]] = (prior[0], None, prior[2], None)
     while len(drafts) > _DRAFT_ACTORS:
         drafts.popitem(last=False)
         whole = False
     return drafts, whole
 
 
-def _displayed(drafts: "OrderedDict[str, Tuple[str, Any, int, Optional[int]]]", pieces: List[Tuple[str, str]],
-               record: Dict[str, Any]) -> None:
-    """Keep a draft's displayed prefix only while its frame texts showed every piece whole:
-    kept uncut in the record, within its line's bound, in a frame within its own bound.
-    Otherwise the frame log prints its complete text from the start (within those bounds)."""
-    fits = len(progress_text(record, limit=None)) <= _PROGRESS_TEXT_CHARS
-    shown = {(part["actor"], part["speech"]["key"]) for part in record["parts"]
-             if fits and (part.get("speech") or {}).get("op") == "fragment" and not part.get("truncated")
-             and len(part["text"]) <= _LINE_MESSAGE_CHARS}
-    for actor, key in pieces:
-        entry = drafts.get(actor)
-        if entry is not None and entry[0] == key and (actor, key) not in shown:
-            drafts[actor] = (*entry[:3], None)
+def _displayed(drafts: "OrderedDict[str, Dict[str, _Block]]", record: Dict[str, Any]) -> None:
+    """Advance a draft's displayed beginning over each piece that stands whole above this frame text's cut (a blank one
+    has no line there). It stops at any other piece: from there the frame log prints the complete text again."""
+    frame = progress_text(record)
+    above, lines = frame.partition("\n")[0], iter(activity_lines(record, message_chars=_LINE_MESSAGE_CHARS, recap=False, log=True))
+    for part in record["parts"]:
+        if part["kind"] == "message" and _words(part):  # the messages' lines come first, one each
+            above += "\n" + next(lines)
+        run, key, size = drafts.get(part["actor"], {}), part.get("speech", {}).get("key"), len(part["text"])
+        digest, chars, shown = run.get(key, _ENDED)
+        if digest is not None and size <= _LINE_MESSAGE_CHARS and shown + size == chars and frame.startswith(above):
+            run[key] = digest, chars, chars
 
 
 def _holes(after: int, through: int, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -416,29 +434,34 @@ def _holes(after: int, through: int, items: List[Dict[str, Any]]) -> List[Dict[s
 
 
 def _bounded(parts: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Preview bounds per row, the parts kept and those left out: messages and problems claim
-    the budget before thinking.
-
-    A truncated part keeps only the fragment cuts inside its preview prefix; the record's
-    cut budget is spent in order and a part it ran out on says ``cuts_truncated``.
-    """
-    budget, chosen = _SPEECH_BUDGET, set()
-    order = sorted(range(len(parts)), key=lambda i: parts[i]["kind"] == "thinking")
-    for index in order:
-        part = parts[index]
-        cost = min(len(part["text"]), _TEXT_CHARS[part["kind"]])
-        if len(chosen) >= _MAX_PARTS or cost > budget:
+    """Preview bounds per row, the parts kept and those left out: messages and problems claim the budget before thinking.
+    A text that joined drafts comes after other speech and before those drafts, whole or not at all: cut, it would hide
+    their words. Kept, it stands for them where the first of them here began. A truncated part keeps only the fragment
+    cuts inside its preview prefix; the record's cut budget is spent in order and a part it ran out on says
+    ``cuts_truncated``."""
+    places = defaultdict(list)
+    for index, part in enumerate(parts):
+        places[part["actor"], part.get("speech", {}).get("key")].append(index)
+    runs = {index: sorted(i for key in part["speech"]["joined"] for i in places[part["actor"], key])
+            for index, part in enumerate(parts) if "joined" in part.get("speech", ())}
+    drafts = {i for run in runs.values() for i in run}
+    budget, chosen, stood = _SPEECH_BUDGET, {}, set()
+    for index in sorted(range(len(parts)), key=lambda i: (parts[i]["kind"] == "thinking", i in drafts, i not in runs)):
+        part, run = parts[index], runs.get(index)
+        cost = (sum(map(len, (part["text"], *part["speech"]["joined"]))) if run
+                else min(len(part["text"]), _TEXT_CHARS[part["kind"]]))
+        if index in stood or len(chosen) >= _MAX_PARTS or cost > budget:
             continue
         budget -= cost
-        chosen.add(index)
-    kept, left, cuts_left = [], [], _MAX_CUTS
-    for index, part in enumerate(parts):
-        if index not in chosen:
-            left.append(part)
-            continue
+        if run:
+            stood.update(run)
+            index, part["seq"] = run[0], parts[run[0]]["seq"]
+        chosen[index] = part
+    kept, cuts_left = [chosen[index] for index in sorted(chosen)], _MAX_CUTS
+    for part in kept:
         limit, chars = _TEXT_CHARS[part["kind"]], len(part["text"])
         part["chars"] = chars
-        if chars > limit:
+        if chars > limit and "joined" not in part.get("speech", ()):
             part.update(text=truncate_within_limit(part["text"], limit), truncated=True)
         if "cuts" in part:
             marker = part["text"].rfind(_OMISSION) if part.get("truncated") else -1
@@ -448,8 +471,7 @@ def _bounded(parts: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Di
                 cuts, part["cuts_truncated"] = cuts[:cuts_left], True
             cuts_left -= len(cuts)
             part["cuts"] = cuts
-        kept.append(part)
-    return kept, left
+    return kept, [part for index, part in enumerate(parts) if index not in chosen and index not in stood]
 
 
 def _left_out(record: Dict[str, Any], part: Dict[str, Any]) -> None:
@@ -469,17 +491,9 @@ def _left_out(record: Dict[str, Any], part: Dict[str, Any]) -> None:
             record["speech_omitted_truncated"] = True
 
 
-def _seq_runs(seqs: List[int]) -> List[List[int]]:
-    runs: List[List[int]] = []
-    for seq in seqs:
-        if runs and seq == runs[-1][1] + 1:
-            runs[-1][1] = seq
-        else:
-            runs.append([seq, seq])
-    return runs
-
-
 def _technical(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    from supervisor.event_observation import merge_spans
+
     if not items:
         return {}
     counts = Counter(item["label"] for item in items)
@@ -491,9 +505,8 @@ def _technical(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         out["other_kinds"] = len(counts) - len(top)
     if len(items) > len(recent):
         out["recent_omitted"] = len(items) - len(recent)
-    seqs = [item["seq"] for item in items if "seq" in item]
-    if seqs:
-        runs = _seq_runs(seqs)
+    runs = [list(span) for span in merge_spans((item["seq"], item["seq"]) for item in items if "seq" in item)]
+    if runs:
         out.update({"seqs": runs} if len(runs) <= _MAX_SEQ_RUNS else {"seqs_truncated": True})
     return out
 
@@ -564,38 +577,27 @@ def _retained_sources(ctx: Any, task_id: str, run_id: str) -> List[Tuple[int, in
         return []
 
 
-def _retained_range(ctx: Any, task_id: str, run_id: str) -> Optional[Tuple[int, int]]:
-    ranges = _retained_sources(ctx, task_id, run_id)
-    return max(ranges, key=lambda item: item[1])[:2] if ranges else None
-
-
 def _record(task_id: str, run_id: str, after: int, through: int, items: List[Dict[str, Any]],
             source: Dict[str, Any], gaps: List[Dict[str, Any]], memo: _RunMemo) -> Dict[str, Any]:
     parts, technical_items, abandoned = _speech(items)
-    holes: List[Dict[str, Any]] = []
-    if source.get("kind") != "run_events":
-        coverage = None if source.get("provisional") else "window"
-    else:
-        holes = _holes(after, source["read_through"], items)
-        coverage = "broken" if holes else "exact"
-    if coverage == "exact" and memo.speech_whole is None:
+    served = source.get("kind") == "run_events"
+    holes = _holes(after, source["read_through"], items) if served else []
+    exact = served and not holes
+    if exact and memo.speech_whole is None:
         memo.speech_whole = after == 0
-    drafts = _settle(parts, abandoned, memo, coverage)
-    pieces = [(part["actor"], part["speech"]["key"]) for part in parts if (part.get("speech") or {}).get("op") == "fragment"]
+    drafts = _settle(parts, abandoned, memo, exact)
     gaps = holes + gaps
     # A draft piece that is only whitespace stays: its seq is read, so a reader joining the utterance across
     # records needs it. Other blank parts carry nothing; no reader shows a blank piece as words.
     parts, left = _bounded([part for part in parts if _words(part) or (part.get("speech") or {}).get("op") == "fragment"])
     record: Dict[str, Any] = {"v": ACTIVITY_VERSION, "task_id": task_id, "run_id": run_id,
                               "after_seq": after, "through_seq": through, "source": source, "parts": parts}
-    preview: Dict[str, Any] = {}
     for part in left:
-        _left_out(preview, part)
+        _left_out(record, part)
     if abandoned:
         record["speech_abandoned"] = abandoned[:_MAX_PARTS]
         if len(abandoned) > _MAX_PARTS:
-            preview.setdefault("omitted", {})["speech_abandoned"] = len(abandoned) - _MAX_PARTS
-    record.update(preview)
+            record.setdefault("omitted", {})["speech_abandoned"] = len(abandoned) - _MAX_PARTS
     for key, value in (("technical", _technical(technical_items)), ("gaps", gaps)):
         if value:
             record[key] = value
@@ -603,8 +605,7 @@ def _record(task_id: str, run_id: str, after: int, through: int, items: List[Dic
         # Text-only readers (the Telegram card) keep the run's latest words, marked earlier.
         record["latest_message"] = _recap(memo.latest_message, abandoned)
     record = _fit(record)
-    if drafts is not None:
-        _displayed(drafts[0], pieces, record)
+    _displayed(drafts[0], record)
     memo.pending, memo.pending_drafts = record, drafts
     return memo.pending
 
@@ -620,18 +621,16 @@ def _recap(message: Dict[str, Any], abandoned: List[Dict[str, Any]]) -> Dict[str
     return recap
 
 
-def _commit(memo: _RunMemo, record: Dict[str, Any], shown_through: Optional[int]) -> Callable[[], None]:
+def _commit(memo: _RunMemo, record: Dict[str, Any], shown_through: int) -> Callable[[], None]:
     def commit() -> None:
-        if shown_through is not None:
-            memo.shown_through = max(int(memo.shown_through or 0), shown_through)
+        memo.shown_through = max(int(memo.shown_through or 0), shown_through)
         messages = [part for part in record["parts"] if part["kind"] == "message" and _words(part)]
         if messages:
             memo.latest_message = _recap(messages[-1], record.get("speech_abandoned") or [])
         elif record.get("latest_message"):
             memo.latest_message = dict(record["latest_message"])
         if memo.pending is record:
-            if memo.pending_drafts is not None:
-                memo.drafts, memo.speech_whole = memo.pending_drafts
+            memo.drafts, memo.speech_whole = memo.pending_drafts
             memo.pending = memo.pending_drafts = None
     return commit
 
@@ -642,9 +641,9 @@ def shown_cursor(ctx: Any, task_id: str, run_id: str, after_seq: Optional[int] =
     narrowed by its own cursor (``after_seq``), which the body's feed does not have."""
     memo = _memo(task_id, run_id)
     if memo.shown_through is None:
-        retained = _retained_range(ctx, task_id, run_id)
-        start = retained[0] - 1 if retained else 0
-        memo.shown_through = start if after_seq is None or not retained else min(int(after_seq or 0), start)
+        sources = _retained_sources(ctx, task_id, run_id)
+        start = max(sources, key=lambda item: item[1])[0] - 1 if sources else 0
+        memo.shown_through = start if after_seq is None or not sources else min(int(after_seq or 0), start)
     return int(memo.shown_through or 0)
 
 
@@ -699,7 +698,7 @@ def _retain_batches(ctx: Any, task_id: str, run_id: str, after: int, events: Lis
 
 
 def _frames(task_id: str, run_id: str, after: int, through: int, items: List[Dict[str, Any]], source: Dict[str, Any],
-            gaps: List[Dict[str, Any]], memo: _RunMemo, shown: Optional[int]):
+            gaps: List[Dict[str, Any]], memo: _RunMemo, shown: int):
     """Split exact coverage at the gap cap: a folded gap would mask carried seqs and replay them at terminal.
     Only the last frame carries the fence/stream facts; an uncommitted frame ends this read."""
     holes = (_holes(after, source["read_through"], items)  # each item adds two holes at most, the end one more
@@ -775,8 +774,7 @@ def retained_observations(ctx: Any, run_id: str, uncarried: Any = None):
     if record is not None and (missing is None or not record["source"].get("ref")):
         source = record["source"]
         refused = any(gap.get("retryable") is False for gap in record.get("gaps") or [])
-        shown = (None if source.get("provisional") else record["through_seq"] if refused
-                 else source.get("read_through", record["through_seq"]))
+        shown = record["through_seq"] if refused else source.get("read_through", record["through_seq"])
         yield record, _commit(memo, record, shown)
         if memo.pending is record:
             return  # the caller did not commit; never advance past that undelivered frame
@@ -949,16 +947,20 @@ def activity_lines(activity: Dict[str, Any], *, message_chars: int, recap: bool,
     return lines
 
 
-def progress_text(activity: Dict[str, Any], *, limit: Optional[int] = _PROGRESS_TEXT_CHARS) -> str:
-    """The frame text: speech-first, bounded, naming the retained source."""
+def progress_text(activity: Dict[str, Any]) -> str:
+    """The frame text: speech-first, bounded; its end, never cut, names what the preview left out and the retained source."""
     head = f"🛰 delegated run {activity['run_id']} @seq {activity['through_seq']}"
     lines = activity_lines(activity, message_chars=_LINE_MESSAGE_CHARS, recap=False, log=True)
-    ref = (activity.get("source") or {}).get("ref") or {}
-    if ref.get("path"):
-        lines.append(f"source: {ref.get('root')}:{ref['path']}")
-    text = "\n".join([head, *lines]) if lines else f"{head}: " + (
-        "journal unavailable; shown words and retained sources are unchanged" if (activity.get("source") or {}).get("retryable") is False else "(new session events)")
-    return text if limit is None else truncate_within_limit(text, limit)
+    source = activity.get("source") or {}
+    ref = source.get("ref") or {}
+    end = f"\nsource: {ref.get('root')}:{ref['path']}" if ref.get("path") else ""
+    if omitted := ", ".join(f"{count} {kind}" for kind, count in (activity.get("omitted") or {}).items() if count):
+        refused = [fact.get("retryable") for fact in (source, *(activity.get("gaps") or []))]
+        where = "they can no longer be read" if False in refused else "not read yet" if True in refused else "on the run's journal"
+        end = f"\nnot shown here: {omitted} ({'whole in the source' if end else where})" + end
+    text = "\n".join([head, *lines]) if lines or end else f"{head}: " + (
+        "journal unavailable; shown words and retained sources are unchanged" if source.get("retryable") is False else "(new session events)")
+    return truncate_within_limit(text, _PROGRESS_TEXT_CHARS - len(end)) + end
 
 
 def card_text(activity: Dict[str, Any], limit: int) -> str:
@@ -968,10 +970,9 @@ def card_text(activity: Dict[str, Any], limit: int) -> str:
                                       "technical": {}, "gaps": [], "source": {}}, message_chars=limit, recap=True))
     details = activity_lines({**activity, "parts": [p for p in parts if p.get("kind") != "message"]},
                              message_chars=limit, recap=False)
-    omitted = [(kind, count) for kind, count in (activity.get("omitted") or {}).items() if count]
-    if omitted:
-        details.append("Not in this card: " + ", ".join(f"{count} {kind}" for kind, count in omitted))
-    tail = "\n".join(details)
+    omitted = ", ".join(f"{count} {kind}" for kind, count in (activity.get("omitted") or {}).items() if count)
+    left_out = [f"Not in this card: {omitted}"] if omitted else []
+    tail = "\n".join([*details, *left_out])
     if len(tail) > limit // 2:
         # Many diagnostics also need a compact summary; no category disappears
         # behind the speech preview. Telegram appends the full task reference.
@@ -993,8 +994,6 @@ def card_text(activity: Dict[str, Any], limit: int) -> str:
             details.append("Incomplete source: exact range not read; bounded window shown")
         if source.get("rows_omitted"):
             details.append(f"{source['rows_omitted']} earlier timeline rows not shown")
-        if omitted:
-            details.append("Not in this card: " + ", ".join(f"{count} {kind}" for kind, count in omitted))
-        tail = "\n".join(details)
+        tail = "\n".join([*details, *left_out])
     preview = truncate_within_limit(speech, max(0, limit - len(tail) - bool(tail)))
     return "\n".join(part for part in (preview, tail) if part)

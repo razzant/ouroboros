@@ -7,7 +7,7 @@ import { noticeCardWords, taskPresentation } from './log_events.js';
 import { noticeWords } from './host_notice_text.js';
 import { syncHistoryRetentionItem } from './history_retention.js';
 import { keepPlace, measure, scrollPlace, timelineContentPoint } from './layout_batch.js';
-import { appendDelegatedItem, heldDelegatedRuns, reconcileDelegatedItems } from './delegated_activity.js';
+import { appendDelegatedItem, heldDelegatedRow, reconcileDelegatedItems } from './delegated_activity.js';
 import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade } from './scroll_fade.js';
@@ -578,7 +578,6 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             reconcileDelegatedItems(record, holds ? {
                 holds: (item) => holds(byKey.get(item.lineKey)), defer: (item) => hold(byKey.get(item.lineKey)),
             } : null);
-            const held = heldDelegatedRuns(record);
             // The child's own report comes to stand beside the host's notice, which then drops its copy, or leaves it with the
             // page it is on. An arriving report opens where the reader had the copy open. Either way a notice whose words are
             // selected or focused is redrawn, from what is true then, once they are let go (retryHeldTimelines).
@@ -596,7 +595,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             let changed = false, moved = false, index = 0;
             for (const item of record.items) {
                 const key = String(item.lineKey || ''), current = byKey.get(key);
-                if (!current && held?.has(item.activity?.run_id)) continue;
+                if (!item.delegatedDrawn && heldDelegatedRow(record, item)) continue;
                 const pair = pairing.get(item);
                 const next = pair?.reading ? current : nodeFor(item, record, current);
                 if (!next) continue;
@@ -637,6 +636,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
         const node = nodeFor(item, record);
         if (!node) return false;
         timelineEl.appendChild(remember(node));
+        if (item.activity) item.delegatedDrawn = [item.delegatedView, item.delegatedSignature];
         updateInnerFade(null, node);
         if (pinned) timelineEl.scrollTop = timelineEl.scrollHeight;
         return Boolean(timelineEl.isConnected);

@@ -7,10 +7,12 @@ copies, and an ended task's copy goes once its only save reads back.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
 import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -1028,15 +1030,21 @@ def _lay_subject(folder):
     _git(repo, "commit", "-qm", "init")
 
 
+def _candidate(tmp_path, files=()):
+    """``(data root, what a review freezes)`` of an author's staged candidate: ``FILES`` (name, bytes) join it."""
+    root, repo = tmp_path / "data", tmp_path / "author"
+    _worlds.clone_repository(_worlds.world("review-copy-subject", _lay_subject) / "author", repo)
+    for name, content in (("candidate.txt", b"the author's staged candidate\n"), *files):
+        (repo / name).write_bytes(content)
+        _git(repo, "add", "-f", name)
+    return root, rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+
+
 def _kept_copy(tmp_path, layout="one_shot", *, seat="plan_review:seat"):
     """A local Git copy of a staged candidate with everything a reviewer can leave in it, as ``(root, copy, the
     operation that holds it)``. ``thread``: a sticky thread's current turn; ``successor``: a stopped seat's copy handed
     to its explicit successor; ``..._home_gone``: a cleanup removed the home of the operation that holds it."""
-    root, repo = tmp_path / "data", tmp_path / "author"
-    _worlds.clone_repository(_worlds.world("review-copy-subject", _lay_subject) / "author", repo)
-    (repo / "candidate.txt").write_bytes(b"the author's staged candidate\n")
-    _git(repo, "add", "candidate.txt")
-    source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+    root, source = _candidate(tmp_path)
     operation = "turn-1" if layout.startswith("thread") else "op-1"
     area = Path(rc.thread_seat_area(root, TASK, seat, source, operation_id=operation) if layout.startswith("thread")
                 else rc.prepare_seat_area(root, TASK, operation, source))
@@ -1172,7 +1180,7 @@ def test_a_save_that_does_not_read_back_keeps_the_copy_and_is_never_overwritten(
     ("owner_live", "capture_unproven"), ("start_pending_elsewhere", "run_open"), ("run_open_elsewhere", "run_open"),
     ("run_closed_without_a_terminal", "run_fate_unknown"), ("pseudo_owner", "capture_unproven"), ("remote_seat", "capture_unproven"),
     ("no_frozen_tree", "capture_unproven"), ("no_operation_named", "capture_unproven"),
-    ("unfinished_materialization", "capture_unproven"), ("held_for_continuation", "capture_unproven"),
+    ("held_for_continuation", "capture_unproven"),
     ("inside_the_term", "younger_than_retention"), ("owner_keep", "owner_keep")])
 def test_a_copy_no_run_was_born_in_stays_while_anything_speaks_for_it(tmp_path, monkeypatch, obstacle, reason):
     """No receipt describes the copy and no custody row names it, which alone proves nothing. It stays, unsaved and with
@@ -1186,7 +1194,7 @@ def test_a_copy_no_run_was_born_in_stays_while_anything_speaks_for_it(tmp_path, 
     path, another = area.parent / "checking.json", tmp_path / "another-folder"
     recorded = json.loads(path.read_text(encoding="utf-8"))
     marks = {"pseudo_owner": {"task_id": "api_skill_review"}, "remote_seat": {"remote": True},
-             "unfinished_materialization": {"materializing": True}, "held_for_continuation": {"held_for_continuation": True},
+             "held_for_continuation": {"held_for_continuation": True},
              "no_frozen_tree": {"source": {key: value for key, value in recorded["source"].items() if key != "tree"}},
              "no_operation_named": {"operation_id": ""}}
     path.write_text(json.dumps({**recorded, **marks.get(obstacle, {})}), encoding="utf-8")
@@ -1778,3 +1786,269 @@ def test_the_listing_reads_one_marker_more_only_for_a_home_whose_copy_is_kept_el
     assert _listed(root, in_place=True)[home.name] == ("offer", "")
     assert sorted(read) == sorted([plain.name, home.name, area.parent.name])
     assert sorted(home.parent.rglob("*")) == entries
+
+
+# ---- copies that no save of a Git tree covers (#5844): never finished, their repository gone, a folder's -------------
+
+
+def _broken_off(tmp_path, monkeypatch, kind):
+    """``(root, source, copy)``: its real maker stopped after some of the files (Git ran into its limit, a full volume)."""
+    root, source = _candidate(tmp_path) if kind == "git_tree" else _frozen(tmp_path)
+    git = rc._git
+
+    def out_of_time(cwd, *args, **kwargs):
+        if args[0] != "read-tree":
+            return git(cwd, *args, **kwargs)
+        (Path(cwd) / "f.txt").write_bytes(b"v")
+        raise subprocess.TimeoutExpired(["git", *args], 600)
+
+    def full_volume(_view, area):
+        area.mkdir()
+        (area / "check.py").write_bytes(b"#")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(rc, "_git", out_of_time)
+        broken.setattr(rc, "_copy_folder", full_volume)
+        with pytest.raises(rc.CheckingAreaUnavailable, match="could not be created"):
+            rc.prepare_seat_area(root, TASK, "op-1", source)
+    home = rc.seat_dir(root, TASK, "op-1")
+    assert json.loads((home / "checking.json").read_text(encoding="utf-8"))["materializing"] is True
+    area = rc.unindexed(home, "area")
+    assert area.is_dir()
+    return root, source, area
+
+
+@pytest.mark.parametrize("live", [{TASK}, set()], ids=["live_task", "ended_task"])
+@pytest.mark.parametrize("kind, before", [("git_tree", ""), ("git_tree", "ended_run"), ("git_tree", "failed_capture"),
+                                          ("directory", "")])
+def test_a_copy_whose_making_broke_off_goes_at_once_and_can_be_made_again(tmp_path, monkeypatch, kind, before, live):
+    """Nobody was ever given the path of a copy still marked as being made, so nothing in it is a reviewer's: the first pass
+    that finds its lock free removes it, saves nothing and claims nothing, whatever its task does: a capture would take the
+    files that were never written for a reviewer's removals, even beside a run of an earlier copy of the operation or the
+    failed capture an older pass made of it. Git forgets the copy too, and the same operation can still be prepared, whole."""
+    from ouroboros import task_source_store as tss
+
+    root, source, area = _broken_off(tmp_path, monkeypatch, kind)
+    if not live:
+        seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch, settled=[area] if before else [])
+    if before == "failed_capture":
+        rc._capture_locked(root, TASK, "op-1", release=False)
+    receipt, evidence = rc._receipt(root, TASK, "op-1"), sorted(area.parent.glob("evidence*"))
+    assert receipt.get("status") == ("capture_failed" if before == "failed_capture" else None)
+    report = rp.prune_review_checkouts(root, live)
+    assert (report["released"], report["errors"], report["holds"]) == (1, [], []) and not area.exists()
+    assert rc._receipt(root, TASK, "op-1") == receipt and sorted(area.parent.glob("evidence*")) == evidence
+    assert not tss.container_path_for_task(root, TASK).exists()
+    if kind == "git_tree":
+        assert _git(tmp_path / "author", "worktree", "list", "--porcelain").count("worktree ") == 1
+    again = Path(rc.prepare_seat_area(root, TASK, "op-1", source))
+    assert again == area and "materializing" not in json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
+    assert _git(area, "write-tree").strip() == source["tree"] if kind == "git_tree" else (
+        (area / "check.py").read_bytes() == b"# candidate\n")
+
+
+@pytest.mark.parametrize("obstacle, reason", [
+    ("being_made", "seat_busy"), ("start_pending_here", "run_open"), ("run_open_here", "run_open"),
+    ("owner_keep", "owner_keep"), ("made_whole", "capture_unproven")])
+def test_an_unfinished_copy_stays_while_somebody_can_be_in_it(tmp_path, monkeypatch, obstacle, reason):
+    """The mark alone removes nothing: not under the lock of whoever is making the copy, not while a start or a run that may
+    still be open names its folder, not against the owner's Keep. And without the mark the same copy is a copy somebody may
+    have worked in."""
+    from ouroboros import owner_keep
+
+    root, _source, area = _broken_off(tmp_path, monkeypatch, "git_tree")
+    seed_result(root, TASK, {"status": "running"})
+    _custody(monkeypatch, **{"start_pending_here": {"pending": [area]}, "run_open_here": {"running": [area]}}.get(obstacle, {}))
+    if obstacle == "owner_keep":
+        owner_keep.set_owner_keep(root, TASK, keep=True, source={"basis": "test"})
+    path = area.parent / "checking.json"
+    marker = json.loads(path.read_text(encoding="utf-8"))
+    if obstacle == "made_whole":
+        path.write_text(json.dumps({key: value for key, value in marker.items() if key != "materializing"}), encoding="utf-8")
+    with rc._seat_locked(area.parent) if obstacle == "being_made" else contextlib.nullcontext():
+        report = rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)
+    assert (report["released"], report["errors"], _held(report)) == (0, [], [reason]) and (area / "f.txt").is_file()
+
+    path.write_text(json.dumps(marker), encoding="utf-8")
+    if obstacle == "owner_keep":
+        owner_keep.set_owner_keep(root, TASK, keep=False, source={"basis": "test"})
+    _custody(monkeypatch)
+    assert rp.prune_review_checkouts(root, {TASK})["released"] == 1 and not area.exists()
+
+
+# What a repository can hold that its raw bytes alone would misread: a file Git writes with another line ending, one it
+# tracks although it ignores the name, a name outside ASCII.
+AWKWARD = ((".gitattributes", b"*.cmd text eol=crlf\n"), ("run.cmd", b"@echo off\r\n"), ("tracked.log", b"kept\n"),
+           ("\u0437\u0430\u043c\u0435\u0442\u043a\u0430.txt", b"note\n"))
+
+
+def _orphaned(tmp_path, first=lambda copy: None, files=()):
+    """``(root, copy)``: the author's project, and with it the repository the copy was cut from, was deleted meanwhile, after
+    what FIRST did in the copy. FILES join the project's."""
+    from ouroboros.subagent_worktrees import _force_rmtree
+
+    root, source = _candidate(tmp_path, (*AWKWARD, *files))
+    area = Path(rc.prepare_seat_area(root, TASK, "op-1", source))
+    assert (area / "run.cmd").read_bytes() == b"@echo off\r\n"
+    first(area)
+    _force_rmtree(tmp_path / "author")
+    return root, area
+
+
+@pytest.mark.parametrize("proof", ["ended_task", "own_run"])
+@pytest.mark.parametrize("evidence", [(), (rc.EVIDENCE_DIRNAME, ".review-drive")], ids=["untouched", "with_evidence"])
+def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved(tmp_path, monkeypatch, proof, evidence):
+    """Git cannot compare a copy with a repository that no longer exists. The copy's own files still name the frozen tree when
+    nobody changed them: nothing of theirs is left to save. Its receipt keeps the two evidence folders whole, for nothing
+    tells a reviewer's note among the frozen inputs from them, and names what went with the repository, the reviewer's own
+    commits. A removal that stops half way goes on that receipt. A trace Git is asked for elsewhere is no warning."""
+    monkeypatch.setenv("GIT_TRACE", "1")
+    root, area = _orphaned(tmp_path)
+    for folder in evidence:
+        (area / folder).mkdir()
+        (area / folder / "finding.txt").write_bytes(FINDING)
+    if proof == "own_run":
+        _custody(monkeypatch, settled=[area])
+    else:
+        seed_result(root, TASK, {"status": "completed"})
+        _custody(monkeypatch)
+    with monkeypatch.context() as stopped:
+        _half_removed(stopped, area, gone=("f.txt",))
+        report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+        assert _held(report) == ["removal_failed"] and area.is_dir()
+    receipt = rc._receipt(root, TASK, "op-1")
+    assert (receipt["status"], receipt["gaps"]) == ("partial", [{"path": ".git", "reason": "repository_gone"}])
+    assert "residual_capture" not in receipt
+    assert [(Path(receipt["evidence_dir"]) / "files" / row["path"]).read_bytes()
+            for row in receipt["named_evidence"]] == [FINDING] * len(evidence)
+    assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+
+
+@pytest.mark.parametrize("left", ["changed", "changed_in_a_keyword", "added", "removed", "all_removed", "ignored_output",
+                                  "own_repository", "own_repository_on_top", "refused_name", "unlistable",
+                                  "link_among_the_inputs"])
+def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path, monkeypatch, left):
+    """What a reviewer left in such a copy cannot be told from the frozen files any more, so it stays with its typed reason,
+    whatever its age. Reading it whole again would give the same answer, so the process does that once, and not at all
+    while the task lives."""
+    from ouroboros import subagent_worktrees as sw
+    from ouroboros import workspace_residual as wr
+
+    if left == "unlistable" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("this user lists every folder")
+    keyword = ((".gitattributes", b"*.cmd text eol=crlf\n*.c ident\n"), ("stamp.c", b"// $Id$\n"))
+    root, area = _orphaned(tmp_path, files=keyword if left == "changed_in_a_keyword" else ())
+    if left == "removed":
+        (area / "f.txt").unlink()
+    elif left == "all_removed":
+        for path in area.iterdir():
+            if path.name != ".git":
+                path.unlink()
+    elif left == "changed_in_a_keyword":
+        assert b"$Id: " in (area / "stamp.c").read_bytes()
+        (area / "stamp.c").write_bytes(b"// $Id: a trial build $\n")
+    elif left == "own_repository":
+        (area / "inner").mkdir()
+        _git(area / "inner", "init", "-q")
+        (area / "inner" / "work.txt").write_bytes(b"work\n")
+    elif left == "link_among_the_inputs":
+        (area / ".review-drive").mkdir()
+        try:
+            (area / ".review-drive" / "failing").symlink_to("run-b.txt")
+        except OSError:  # Windows without the privilege
+            pytest.skip("this user makes no links")
+    elif left == "own_repository_on_top":
+        (area / ".git").unlink()
+        _git(area, "init", "-q")
+    elif left == "unlistable":
+        (area / "closed").mkdir()
+        (area / "closed" / "work.txt").write_bytes(b"work\n")
+        (area / "closed").chmod(0)
+    else:
+        name = {"changed": "candidate.txt", "added": "new.txt", "ignored_output": "run.log", "refused_name": "GIT~1"}[left]
+        (area / name).write_bytes(b"work\n")
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch)
+    reads, control, git = [], sw.payload_capture_git_env, wr._git
+
+    def sent(copy, *args, **kwargs):
+        assert args[0] != "update-index" or kwargs["input_bytes"], "with nothing to read it waits on the server's own input"
+        return git(copy, *args, **kwargs)
+
+    monkeypatch.setattr(wr, "_git", sent)
+    monkeypatch.setattr(sw, "payload_capture_git_env", lambda copy, **kw: (reads.append(copy), control(copy, **kw))[1])
+    try:
+        assert _held(rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)) == ["capture_unproven"] and not reads
+        for _pass in range(2):
+            report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+            assert (report["released"], report["errors"], _held(report)) == (0, [], ["capture_unproven"])
+        assert reads == [area] and (area / ".git").exists() and rc._receipt(root, TASK, "op-1") == {}
+    finally:
+        if left == "unlistable":
+            (area / "closed").chmod(0o700)
+
+
+def test_a_copy_without_a_repository_goes_on_the_receipt_it_has_unread(tmp_path, monkeypatch):
+    """Its seat's own capture saved the work while the repository stood: nothing about the copy is left to prove."""
+    root, area = _orphaned(tmp_path, first=lambda copy: ((copy / "candidate.txt").write_bytes(b"edited\n"),
+                                                         rc._capture_locked(tmp_path / "data", TASK, "op-1", release=False)))
+    _custody(monkeypatch)
+    asked = []
+    monkeypatch.setattr("ouroboros.workspace_residual._frozen_work", lambda *copy: asked.append(copy) or {})
+    assert rp.prune_review_checkouts(root, {TASK})["released"] == 1 and not area.exists() and not asked
+    assert "M\tcandidate.txt" in rc._receipt(root, TASK, "op-1")["changed"]
+
+
+def _folder_copy(tmp_path, layout):
+    """``(root, copy, operation)`` of a seat that reviews no Git tree, a reviewer's work in it: a skill's folder, or a plan
+    thread's own folder beside an ordinary one (``..._home_gone``: a cleanup removed the home of its operation)."""
+    root, source = _frozen(tmp_path)
+    if layout == "skill":
+        return root, _seat(root, source, "op-1"), "op-1"
+    folder = {"kind": "workspace", "root": str(tmp_path / "subject")}
+    area = Path(rc.thread_seat_area(root, TASK, "plan_review:seat", folder, operation_id="turn-1"))
+    (area / rc.EVIDENCE_DIRNAME).mkdir()
+    (area / rc.EVIDENCE_DIRNAME / "out.log").write_bytes(FINDING)
+    if layout.endswith("home_gone"):
+        shutil.rmtree(rc.seat_dir(root, TASK, "turn-1"))
+    return root, area, "turn-1"
+
+
+@pytest.mark.parametrize("layout, own_run", [("skill", False), ("thread", False), ("thread_home_gone", False),
+                                             ("thread_home_gone", True)])
+def test_a_folders_copy_leaves_with_its_ended_task_on_its_own_capture(tmp_path, monkeypatch, layout, own_run):
+    """No Git holds such a copy, so its seat's own capture is its save, against the view it was copied from. It gets it as a
+    Git tree's copy does: past the retention term, once its task is over, with a receipt where the operation's reader
+    looks. A copy whose own run ended goes the same way when a cleanup removed the home that run's capture needs."""
+    root, area, operation = _folder_copy(tmp_path, layout)
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch, settled=[area] if own_run else [])
+    assert _held(rp.prune_review_checkouts(root, set())) == ["younger_than_retention"] and rc._receipt(root, TASK, operation) == {}
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], report["errors"]) == (1, []) and not area.exists()
+    receipt = rc._receipt(root, TASK, operation)
+    kept = Path(receipt["evidence_dir"]) / "files"
+    assert receipt["status"] == "retained" and (kept / rc.EVIDENCE_DIRNAME / "out.log").is_file()
+    assert layout != "skill" or (kept / "check.py").read_bytes() == EDIT
+
+
+@pytest.mark.parametrize("obstacle, reasons", [
+    ("owner_live", ["capture_unproven"]), ("pseudo_owner", ["capture_unproven"]), ("remote_seat", ["capture_unproven"]),
+    ("unknown_kind", ["capture_unproven"] * 2), ("run_open_elsewhere", ["run_open"]),
+    ("nothing_to_compare_with", ["capture_failed"] * 2)])
+def test_a_folders_copy_stays_while_it_can_be_used_or_its_capture_fails(tmp_path, monkeypatch, obstacle, reasons):
+    """The same conditions hold a folder's copy as a Git tree's, and a capture that fails keeps it, pass after pass."""
+    root, area, _operation = _folder_copy(tmp_path, "skill")
+    path = area.parent / "checking.json"
+    marker = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**marker, **{"pseudo_owner": {"task_id": "api_skill_review"}, "remote_seat": {"remote": True},
+                                             "unknown_kind": {"source": {"kind": "other"}}}.get(obstacle, {})}), encoding="utf-8")
+    if obstacle == "nothing_to_compare_with":
+        shutil.rmtree(marker["source"]["view"])
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch, running=[tmp_path / "another-folder"] if obstacle == "run_open_elsewhere" else [])
+    for reason in reasons:
+        report = rp.prune_review_checkouts(root, {TASK} if obstacle == "owner_live" else set(), now=time.time() + LATER)
+        assert (report["released"], _held(report)) == (0, [reason]) and (area / "check.py").read_bytes() == EDIT

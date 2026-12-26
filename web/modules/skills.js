@@ -1185,12 +1185,12 @@ export function initSkills(ctx = {}) {
             else void ctx.showPage?.('widgets');
             return false;
         }
-        if (action === 'open_secrets' || action === 'open_engines') {
+        const settingsPage = { open_secrets: 'accounts', open_engines: 'engines', open_reviewers: 'agents' }[action];
+        if (settingsPage) {
             // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name). Back
             // returns to the pressed control, or for a menu's item to that menu's ⋯ (WebKit focuses no pressed button).
             const opener = options.node?.closest('.skills-card-menu')?.querySelector('[data-skill-menu-trigger]') || options.node;
-            const page = action === 'open_engines' ? 'engines' : 'accounts';
-            void ctx.openSettings?.(page, { row: String(options.keys || '').split(',')[0].trim(), opener });
+            void ctx.openSettings?.(settingsPage, { row: String(options.keys || '').split(',')[0].trim(), opener, view: settingsPage === 'agents' ? 'reviewers' : '' });
             return false;
         }
         // The skill's own form stays with the skill: a level over Skills; Back returns to its card, to the pressed control

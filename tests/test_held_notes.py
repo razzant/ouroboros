@@ -1308,7 +1308,7 @@ def test_a_start_shaped_like_the_owners_keeps_all_six_heads_whole_while_memory_g
     captured = replace(_core(world), memory_view=canonical_view(memory))
     telling = memory_floor.tokens_of(memory_view.story_chars(memory, memory_floor.telling_level(memory)))
 
-    def facts(plan):  # the owner's Max in Low, temporarily, for the window: the Map at its parts
+    def facts(plan):  # the owner's Max in Low for this window: the Map at its parts
         assert plan.preferred_mode == "max" and plan.initial_mode == "low"
         assert "Book text. Book text." not in _blocks(plan)[0]["text"] and PARTS in _blocks(plan)[0]["text"]
         return plan.low_projection.memory_facts

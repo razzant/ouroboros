@@ -1592,7 +1592,7 @@ def test_cold_return_required_book_fits_unknown_reply_total_between_start_and_un
 
 
 def test_owner_max_temporary_low_keeps_the_maps_parts_on_a_wider_cold_route(tmp_path, fixed_density, monkeypatch):
-    """An owner-Max task that ran in Low, temporarily, for the window, with the Body Map at its parts returns cold on a
+    """An owner-Max task that ran in Low for this window, with the Body Map at its parts returns cold on a
     wider route where Max fits. Both ``cold.low_projection`` (the alternate Low frame when ``cold`` starts in Max),
     ``rebind_restored_route`` into that Low, and a Max reprojection keep the saved parts. (Stimulus moved: a Map the
     Max frame cannot hold beside my tellings and the work's room lowers the start; whole books used to.)"""
