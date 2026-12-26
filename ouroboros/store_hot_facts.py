@@ -1,4 +1,6 @@
-"""Addressed control/phase facts and the resumable ``hot_facts`` derivation job.
+"""Keeps what controls and lists read, such as pause and budget hold, in columns of their own in the current store.
+
+Addressed control/phase facts and the resumable ``hot_facts`` derivation job.
 
 Whole-document writers derive these columns in their owning transaction, so a derived
 row is read from its columns alone (no body read, no validation). NULL means an older

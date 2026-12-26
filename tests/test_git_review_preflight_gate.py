@@ -1341,7 +1341,7 @@ def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
     monkeypatch.setattr(review_ledger, "load_record", lambda _root, record_id: records[record_id])
     candidate._preflight_execution = {"status": "passed", "observed": []}  # this call's context, not the wave's
     candidate._commit_tests_this_call = "skipped by the author"
-    replayed = commit_gate._recorded_review(candidate, "rl-replayed")
+    _, replayed = commit_gate._recorded_review(candidate, SimpleNamespace(review_record_id="rl-replayed"))
     assert "seat_verdicts" not in replayed
     assert replayed["tests_exhibit"] == {
         "author_request": "unrecorded",
@@ -1350,7 +1350,8 @@ def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
             {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 1},
             {"source": "host_test_runs", "outcome": "counted", "runs": 3, "nonzero_exit": 1, "no_exit": 1,
              "unrelated": 0, "unreadable": 1}]}
-    assert commit_gate._recorded_review(candidate, "rl-legacy")["tests_exhibit"] == {
+    _, legacy = commit_gate._recorded_review(candidate, SimpleNamespace(review_record_id="rl-legacy"))
+    assert legacy["tests_exhibit"] == {
         "status": "unobserved", "author_request": "unrecorded", "observed_runs": 0, "observed": [],
         "tests_this_call": "skipped by the author"}
     assert exhibit_handback(records["rl-replayed"])["tests_exhibit"]["tests_this_call"] == "not run in this call"
@@ -1372,13 +1373,15 @@ def _stored_exhibit_handbacks(candidate, monkeypatch, frozen):
     monkeypatch.setattr(commit_gate, "allowance_field", lambda *_a, **_k: {})
     monkeypatch.setattr(commit_gate, "_read_only_why", lambda *_a: "the index no longer holds the bytes it reviewed")
     attempt = SimpleNamespace(task_id=candidate.task_id, tool_name="commit_reviewed", repo_key="k", attempt=1,
+                              review_record_id="rl-stored",
                               pre_review_fingerprint="f")
     text = commit_gate.commit_readback_text(candidate, attempt, record, {}, {"state": "settled", "rows": []}, "Read")
     payload = json.loads(text[text.index("{"):])
     assert payload["review_reference"]["review_record_id"] == "rl-stored"
     assert "skip_tests" in text.split("\n", 1)[0]
     candidate._commit_tests_this_call = "skipped by the author"
-    return payload["tests_exhibit"], commit_gate._recorded_review(candidate, "rl-stored")["tests_exhibit"]
+    _, handback = commit_gate._recorded_review(candidate, attempt)
+    return payload["tests_exhibit"], handback["tests_exhibit"]
 
 
 def test_the_author_can_recover_the_waves_test_choices_on_both_returns(tmp_path, monkeypatch):

@@ -1225,7 +1225,7 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
     pays what the ordinary view exceeds below the refused size of that wire (``first_contact_limits``); a directly
     required handbook and its note are no memory's debt, though every physical comparison counts them. Where my
     human's Max at its folded tellings still stands above a refused Max size that a Body-Map-at-its-parts send
-    followed, the start is Low, temporarily, for the window: the same tellings, the Map at its parts and addresses,
+    followed, the start is Low for this window: the same tellings, the Map at its parts and addresses,
     every tool kept (BIBLE P1: the Map steps down before my memory goes below a telling). That frame is walked as
     Low, so its facts, its floor note and a later selection in it are Low's and name the refusal, never a window that
     did not fit. It is taken only below every size this wire refused. A fold must also save the ordinary view's
@@ -1234,7 +1234,7 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
     from ouroboros.context_measurement import BOOK_NOTE_KEY
     from ouroboros.context_window import text_chat_rows
     from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin, project_route_system
-    from ouroboros.memory_floor import TEMPORARY_LOW
+    from ouroboros.memory_floor import WINDOW_LOW
     from ouroboros.tool_policy import select_tool_schemas
 
     def raw(contents, mode):
@@ -1252,7 +1252,7 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
         tail = {**system[-1], "text": system[-1]["text"] + (
             "\n\n### First-send composition\nAn earlier request was refused on the connection this first send was "
             "composed for, so this view is smaller than its ordinary form" + (
-                f": {TEMPORARY_LOW}, the body map at its parts and addresses" if maps else "")
+                f": {WINDOW_LOW}, the body map at its parts and addresses" if maps else "")
             + ". The refusal stated no window.")}
         facts = {**facts, "first_contact_preference": "maps" if maps else True}
         if room := normal[0][mode][1].get("max_room"):

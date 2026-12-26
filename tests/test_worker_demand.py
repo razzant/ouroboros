@@ -705,7 +705,7 @@ def test_idle_retirement_decides_its_spare_once_before_the_first_signal(assignin
     monkeypatch.setattr(lifecycle, "kill_worker_tree",
                         lambda pid, **kw: (kills.append((pid, kw)), setattr(surplus.proc, "killed", True)))
     lifecycle.reap_idle_worker(job)  # the health re-drive of the begun stop
-    assert kills == [(43, {"keep_services": True, "kept": {999_999_901}})] * 2
+    assert kills == [(43, {"proc": surplus.proc, "keep_services": True, "kept": {999_999_901}})] * 2
     assert workers.WORKERS == {0: assigning.original} and reads == [str(assigning.root)] * 2
 
 

@@ -1,4 +1,6 @@
-"""Process-local part of terminal delivery: a fixed cut of earlier progress.
+"""Holds back an answer until the progress sent before it has arrived.
+
+Process-local part of terminal delivery: a fixed cut of earlier progress.
 
 The delivery duty owns the continuation. The outbox still owns a registered
 envelope and its clock; refused handoffs keep their exact volatile bytes.

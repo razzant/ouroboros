@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adoptsCardRowAddress, addressedBubble, clearAnchoredCardRows, mergeHistoricalTimelineItem, compareHistoryPosition, messagePlacementKey, priorHistoryBubble } from '../modules/chat_history_replay.js';
+import { adoptsCardRowAddress, addressedBubble, clearAnchoredCardRows, mergeHistoricalTimelineItem, compareHistoryPosition, messagePlacementKey, priorHistoryBubble, releaseLines } from '../modules/chat_history_replay.js';
 import { lineReplyFields, mergePlacedCardRow } from '../modules/chat_row_placement.js';
 import { rootProgressSummary } from '../modules/chat_activity.js';
 import { updateLiveTimelineItem } from '../modules/chat_render_batch.js';
@@ -282,6 +282,17 @@ test('canonical adoption adds source identity without replacing a live expanded 
     assert.equal(live.historyId, 'progress:41');
     assert.equal(record.expandedLineKeys.has(key), true);
     assert.equal(live.fullRef, 'child');
+});
+
+test('a card gives up the lines of released rows, all but a child\'s ending, which only loses its address (#1698)', () => {
+    const [interruption, ending, answer] = [['subagent-lifecycle:child:1', 'progress:1'], ['subagent-lifecycle:child:2', 'progress:2', {}],
+        ['subagent-result:child', 'chat:3', {}]].map(([dedupeKey, sourceHistoryId, childCause]) => ({ dedupeKey, sourceHistoryId, childCause }));
+    const words = { historyId: 'progress:4' }, later = { historyId: 'progress:5' };
+    const record = { items: [interruption, ending, answer, words, later] };
+    const released = new Set(['progress:1', 'progress:2', 'chat:3', 'progress:4']);
+    assert.equal(releaseLines(record, released), true);
+    assert.deepEqual(record.items, [{ ...ending, sourceHistoryId: undefined }, later]);
+    assert.equal(releaseLines(record, released), false, 'nothing of theirs is left');
 });
 
 test('receipt revision ordering preserves its live identity and disclosure across stale and newer replay', () => {

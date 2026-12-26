@@ -1,4 +1,7 @@
-"""Queue-owned lifecycle TRANSITIONS that are not cancellation custody.
+"""Closes a root to new helpers during review, resumes paused work, stops Evolution and deletes a Project: the changes
+of the queue that are not cancellation.
+
+Queue-owned lifecycle TRANSITIONS that are not cancellation custody.
 
 Each cluster here is a queue-owned transition or read-side view of a task's
 ADMISSION or QUIESCENCE state, driven entirely through the queue module:

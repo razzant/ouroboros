@@ -1,4 +1,6 @@
-"""Bind full room evidence to the existing plan request and source-handle custody."""
+"""Fits the conversation of the room into a plan question for each reviewer's window, newest first.
+
+Bind full room evidence to the existing plan request and source-handle custody."""
 from __future__ import annotations
 
 import copy

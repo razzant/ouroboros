@@ -384,7 +384,7 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # more lines. Re-derived together, from the render without the memo.
 ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 228}, "by_budget": 425,
                    "note": "8d55ee5f2bb4fe66dde368ba532b759311c07b6d2429c52fe48a64f5c38f770b",
-                   "facts": "3f0ee67b4a05bc5e99edad5d3d49e2f4c9b1e2f8d9477e1afb73396aa25f369e",
+                   "facts": "684bd28141beed9e481b49a6b0d2b115155caf0ae0d819f8162079c927cb726f",
                    "room": "5b726ca53362741ff9acb7d8c487ca1d9ca8d6f37ab6f3a346e3a072ca7cb025"}
 
 

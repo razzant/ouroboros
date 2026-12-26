@@ -1,4 +1,6 @@
-"""Tiny public read-side projections from review actor records.
+"""Says how each reviewer really worked, `api`, `harness` or `native`, and which model answered.
+
+Tiny public read-side projections from review actor records.
 
 This leaf owns the cross-surface presentation wire: execution receipts and the
 bounded finding rows. It deliberately imports no review engine: callers pass

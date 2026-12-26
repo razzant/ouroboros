@@ -43,7 +43,7 @@ from ouroboros.model_wait import (
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, STREAM_403_WORDS, ProviderStreamError
 from ouroboros.held_note_relay import LinkedRowsWithheld, queue_wait_admission, revalidate_acting
-from ouroboros.primary_route_observation import note_content_refusal, recorded_stream_403
+from ouroboros.primary_route_observation import error_refusal_telemetry, note_content_refusal, note_error_content_refusal, recorded_stream_403
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY, pop_custom_validation_receipts
 from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, ROUTING_REFUSED, ROUTING_WITHHELD, _is_provider_policy_refusal, is_size_refusal, single_physical_send, track_physical_attempts
 from ouroboros.observability import mark_last_answer, new_call_id, new_execution_id, persist_call
@@ -203,7 +203,8 @@ def _classify_empty_response(usage: Dict[str, Any], msg: Dict[str, Any]) -> Tupl
         return "remote_context_overflow", False, True
     body_err = usage.get("provider_error") if isinstance(usage, dict) else None
     if ((isinstance(body_err, dict) and body_err.get("kind") == "content_filter")
-            or (not body_err and finish in CONTENT_REFUSAL_FINISH_REASONS)):
+            or (not body_err and (finish in CONTENT_REFUSAL_FINISH_REASONS
+                                  or (isinstance((msg or {}).get("refusal"), str) and bool(msg["refusal"].strip()))))):
         return "provider_content_refusal", False, True
     # A refusal under its body's own status; a typed cause of another kind keeps its kind, as on an exception.
     typed_other = isinstance(body_err, dict) and any(
@@ -790,6 +791,7 @@ def _record_llm_call_error(
     err_connection = "" if ctx.use_local else (parsed_route.connection or ("default" if err_provider in PROVIDER_KINDS else ""))
     if getattr(error, "code", "") == "connection_unavailable":
         observe_connection_unavailable(ctx.drive_logs.parent, ctx.model, error, use_local=bool(ctx.use_local))
+    refusal_telemetry, refusal_category = error_refusal_telemetry(error, classification.kind)
     error_event = {
         "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": display_error,
         "error_kind": classification.kind, "retry_same_request": will_retry,
@@ -800,21 +802,17 @@ def _record_llm_call_error(
         "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get(
             "requested_profile", getattr(error, "requested_profile", ctx.requested_profile)),
         "observed_route": dict(getattr(error, "route", {}) or {}),
-        **public_custody, **display_fields, **({"operation_id": str(error.operation_id)} if getattr(error, "operation_id", "") else {}),
+        **public_custody, **display_fields, **refusal_telemetry,
+        **({"operation_id": str(error.operation_id)} if getattr(error, "operation_id", "") else {}),
         **(ctx.context_fit_event_fields or {}), "ledger_attempt_ids": list(getattr(error, "ledger_attempt_ids", None) or []),
-        "request_ref": ctx.request_ref.get("manifest_ref") if ctx.request_ref else None,
-        **({"refused_send": ctx.refused_send} if ctx.refused_send else {}),
+        "request_ref": ctx.request_ref.get("manifest_ref") if ctx.request_ref else None, **({"refused_send": ctx.refused_send} if ctx.refused_send else {}),
     }
-    # The append sink owns delivery; queue fallback preserves the same identity.
-    # No llm_round_error sibling: Background Consciousness owns its separate producer.
     if not append_jsonl(ctx.drive_logs / "events.jsonl", error_event) or not has_log_sink():
         emit_log_event(ctx.event_queue, error_event, log_label="LLM call error")
     if (owner := canonical_owner_root(ctx.drive_logs.parent)) != ctx.drive_logs.parent.resolve(strict=False):
         append_jsonl(owner / "logs" / "events.jsonl", error_event, live=False)  # REPLICA_RULE: the drive goes, the charge stays
-    failure = {"error": _short_error_text(display_error), "resource_refusal": model_wait_reason(error),
-        "operation_id": str(getattr(error, "operation_id", "") or ""),
-        "not_dispatched_provider": (getattr(getattr(error, "physical_attempt_capture", None), "provider", "")
-                                    if isinstance(error, ClaudexorModelNotDispatched) else ""),
+    failure = {"error": _short_error_text(display_error), "resource_refusal": model_wait_reason(error), "operation_id": str(getattr(error, "operation_id", "") or ""),
+        "not_dispatched_provider": getattr(getattr(error, "physical_attempt_capture", None), "provider", "") if isinstance(error, ClaudexorModelNotDispatched) else "",
         **{key: error_event[key] for key in ("ts", "llm_call_id", "round", "round_id", "model", "requested_profile", "observed_route", "status_code", "ledger_attempt_ids")},
         "provider_code": public_code, "use_local": ctx.use_local, "model_role": ctx.model_role,
         "failure_code": classification.kind, "reset_at": classification.reset_at, **display_fields, **{key: value for key, value in custody_fields.items()
@@ -853,6 +851,7 @@ def _record_llm_call_error(
         failure["manifest_ref"] = persist_call(ctx.drive_logs.parent, task_id=ctx.task_id,
             call_id=ctx.llm_call_id + "_error", call_type="llm_error", payload=error_event)["manifest_ref"]
     ctx.accumulated_usage.setdefault("llm_call_refs", []).append(failure)
+    note_error_content_refusal(ctx.accumulated_usage, error, failure, err_provider, refusal_category)
     ctx.accumulated_usage["_last_llm_failure"] = failure  # reuse this attempt's row, not the wait's kind
     ctx.accumulated_usage.update(_last_llm_error=failure["error"], _last_llm_resource_refusal=failure["resource_refusal"],
                                  _last_llm_error_kind=classification.kind, _last_llm_retry_same_request=will_retry, _last_llm_attempt_custody=custody_fields.get("attempt_custody_state", ""))
@@ -977,10 +976,8 @@ def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhauste
     # A failed walk leaves the still-acting route's own refusal beside the last trial's result.
     acting = accumulated_usage.get("_acting_route_failure") or accumulated_usage.get("_last_llm_failure") or {}
     if (same_route_refusal(accumulated_usage, compare_output_limit=compare_output_limit)
-            or acting.get("stream_403_display_kind") == "content_filter"
-            or (acting.get("failure_code") == "content_filter" and 403 in (acting.get("status_code"), acting.get("provider_body_status_code")))
-            or accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
-            or declined_in_round(accumulated_usage, recap_round)):
+            or acting.get("stream_403_display_kind") == "content_filter" or acting.get("failure_code") in (CODEX_CONTENT_POLICY_DENIED, "content_filter")
+            or accumulated_usage.get("_last_llm_error_kind") in (HOST_DISPATCH_WITHHELD, CODEX_CONTENT_POLICY_DENIED, "content_filter") or declined_in_round(accumulated_usage, recap_round)):
         return "same_route_refusal_no_resend", False  # a salvage call is another send of the refused request
     if TIMEOUT_REPEAT_KEY in accumulated_usage: return "timeout_repeat_spent_no_resend", True  # its repeat answered nothing
     if not deadline_exhausted and bool(accumulated_usage.get(RETRY_WALL_EXHAUSTED_KEY)):

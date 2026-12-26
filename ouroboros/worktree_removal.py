@@ -95,15 +95,24 @@ def delete_snapshot_refs(repo: Path, refs: Dict[str, str], *, git_dir: bool, bef
     return work_domain.run([*git, "update-ref", "--no-deref", "--stdin"], input=changes, **opts).returncode == 0
 
 
+def runs_of_snapshot(root, snapshot_id: str) -> list:
+    """The runs whose folder copy this is. No column holds the id: SQLite looks for it in every row's text, and only
+    the rows that say it are decoded."""
+    from ouroboros.delegate_custody_current import runs
+    from ouroboros.utils import machine_json
+
+    said = runs(root, "instr(facts, ?)", (machine_json(snapshot_id),))
+    return [run for run in said.values() if run.snapshot_id == snapshot_id]
+
+
 def release_result_pins(root: Path, preview: Dict[str, Any], live, *, before_delete=None) -> str:
     """Release an exact preview's pins without disposing its saved patch. Keep their addresses until Git proves removal."""
     from ouroboros import delegate_custody as custody, subagent_worktrees as sw, work_domain
-    from ouroboros.delegate_custody_current import runs
     from ouroboros.owner_keep import gate
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 
     snap = preview["snapshot_id"]
-    entry = next((row for row in runs(root).values() if row.snapshot_id == snap), None)
+    entry = next(iter(runs_of_snapshot(root, snap)), None)
     if entry is None:
         return "unreadable_record"
     lock = custody.disposition_lock_path(root, entry)
@@ -684,7 +693,8 @@ def listed_worktree(repo: Path, worktree: Path, *, git=None, literal: bool = Fal
 def remove_worktree_registration(repo: Path, worktree: Path, *, git=None, override_initializing: bool = False,
                                  timeout: float = 30, literal: bool = False) -> str:
     """Remove one registration; double-force an exact ``initializing`` lock only with proven ownership and writer exit.
-    ``literal`` reads Git's list as ``listed_worktree`` does for a work-domain repository."""
+    ``literal`` reads Git's list as ``listed_worktree`` does for a work-domain repository.
+    Never ``git worktree prune`` here: it also drops the registrations of copies that belong to somebody else."""
     run = git or _repo_git(repo)
 
     def attempt(target: str, *, extra_force: bool = False) -> str:

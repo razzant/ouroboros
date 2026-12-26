@@ -63,9 +63,10 @@ def _started(argv, workers=3):
     return argv(test_parallelism.Admission(workers, test_parallelism.HostRuns())) if callable(argv) else argv
 
 
-def _item(nodeid, *, serial, parent=None):
+def _item(nodeid, *, serial, parent=None, spread=False):
     """A collected item; ``serial`` is None (no mark), "" (a bare mark) or the resource the mark names."""
     markers = [] if serial is None else [types.SimpleNamespace(name="serial", args=(serial,) if serial else ())]
+    markers += [types.SimpleNamespace(name="spread", args=())] if spread else []
     scope = parent or nodeid.split("[", 1)[0].rsplit("::", 1)[0]
     item = types.SimpleNamespace(nodeid=nodeid, parent=types.SimpleNamespace(nodeid=scope), stash={})
     item.get_closest_marker = lambda name: next((m for m in markers if m.name == name), None)
@@ -939,6 +940,12 @@ def test_lane_groups_pin_resources_and_keep_other_files_whole(run_tests, monkeyp
         conftest._pin_lane_groups(parameter_items, _config())
         assert [_group(item) for item in parameter_items] == [scope] * 3
         assert [item.nodeid for item in parameter_items] == original
+    # A ``spread`` file's tests are a group each, under names xdist can read off an id; a resource still holds its own.
+    spread = [_item(f"tests/test_n.py::TestBox::test_case[{value}]", serial=None, spread=True) for value in ("a", "x@y", "x::y")]
+    held = _item("tests/test_n.py::test_db", serial="db", spread=True)
+    conftest._pin_lane_groups([*spread, held], _config())
+    assert sorted(map(_group, spread)) == ["tests/test_n.py:0", "tests/test_n.py:1", "tests/test_n.py:2"]
+    assert _group(held) == "serial:db"
     # The controller reads the table once and hands every worker that reading: a table a neighbour's session
     # rewrote between two workers' starts cannot sort them into two orders. A plain `-n` run hands nothing.
     system = ci_verdicts.platform_name(run_tests.sys.platform)

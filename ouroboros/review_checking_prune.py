@@ -1,22 +1,20 @@
 """Retire review checking copies whose review is over; the same pass migrates older copies.
 
-A copy goes only on positive evidence that nobody can use it any more: a receipt of its
-operation; custody, read fresh for that seat, showing that a run started in this copy is
-terminal and none still runs or is pending there; or, past the retention term and for a local
-Git copy that neither describes (a start never sent, a worker that died, a turn moved aside),
-the end of its whole task: a real task proven over, with no start pending and no run without
-a terminal in its custody, whatever folder they name. A copy without a receipt goes only once
-its one save, whole and read back, has a receipt of its own. Age, an empty lookup or another
-operation's receipt releases nothing. Each seat is decided under its cross-process lock, which
-workers also take to prepare, refresh, hand on and capture it, so a pass never removes a copy
-in the middle of these; the custody row of a review's start is written after them, outside
-that lock. Threads live with their task. A held one-shot copy stays for a live author or the
-Skills continuation door, within recorded run limits. Failed captures retry; what no proof and
-no save covers stays regardless of age, with its typed reason, one of its own where the engine
-was asked and cannot say what became of the run (``run_fate_unknown``). Only unmarked materialization
-leftovers expire; a refresh's staging goes once its seat's lock is free, and an older body's
-staging inside a seat at once (a pristine copy). Evidence, markers and the frozen views needed
-by uncaptured copies stay.
+A copy goes only on positive evidence that nobody can use it any more: a receipt of its operation; custody, read fresh
+for that seat, showing that a run started in this copy is terminal and none still runs or is pending there; or, past
+the retention term and for a local copy that neither describes (a start never sent, a worker that died, a turn moved
+aside), the end of its whole task: a real task proven over, with no start pending and no run without a terminal in its
+custody, whatever folder they name. A copy without a receipt goes only once its one save, whole and read back, has a
+receipt of its own. Only a copy whose making broke off (still marked ``materializing``, its lock free) has nothing to
+save, for nobody was given its path: it goes at once, unless a run that may still be open names its folder. Age, an
+empty lookup or another operation's receipt releases nothing. Each seat is decided under its cross-process lock, which
+workers also take to prepare, refresh, hand on and capture it, so a pass never removes a copy in the middle of these;
+the custody row of a review's start is written after them, outside that lock. Threads live with their task. A held
+one-shot copy stays for a live author or the Skills continuation door, within recorded run limits. Failed captures
+retry; what no proof and no save covers stays regardless of age, with its typed reason, one of its own where the
+engine was asked and cannot say what became of the run (``run_fate_unknown``). Only a copy without any marker expires;
+a refresh's staging goes once its seat's lock is free, and an older body's staging inside a seat at once (a pristine
+copy). Evidence, markers and the frozen views needed by uncaptured copies stay.
 
 Copies are judged in name order, in turns: a pass ends at the first copy past its time (``enough``) and names where it
 stood (``cursor``) and what it kept so far (``lap``), which the job row carries to the next pass, a restarted server's
@@ -69,6 +67,7 @@ from ouroboros.review_checking import (
     _RECEIPTED,
     _capture_locked,
     _checking_area_present,
+    _clear_kept_summary,
     _receipt,
     _release_area,
     _seat_locked,
@@ -238,10 +237,10 @@ def _ended_task_hold(data_root: Any, home: pathlib.Path, marker: Mapping[str, An
     worker that died, a turn moved aside) stays although its task is over: ``_custody_hold`` while a start of that task is
     pending or a run of it has no terminal, whatever folder it names. Rows name a copy by a path it may no longer have, so
     "no row names it" proves nothing; a task proven over whose custody (``snapshot``) is closed as a whole does: ``""``,
-    nobody can use it. ``None``: not this rule's copy (a pseudo owner, a task not proven over, a copy still being made or
-    held for its continuation, whose window no run of its own bounds)."""
+    nobody can use it. ``None``: not this rule's copy (a pseudo owner, a task not proven over, a copy held for its
+    continuation, whose window no run of its own bounds)."""
     task_id = str(marker.get("task_id") or "")
-    if (task_id in _PSEUDO_SEAT_OWNERS or marker.get("materializing") or marker.get("held_for_continuation")
+    if (task_id in _PSEUDO_SEAT_OWNERS or marker.get("held_for_continuation")
             or not _proven(data_root, proven, task_id, home, live)):
         return None, ""
     return _custody_hold(snapshot["pending"], snapshot["runs"].values())
@@ -249,15 +248,17 @@ def _ended_task_hold(data_root: Any, home: pathlib.Path, marker: Mapping[str, An
 
 def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, marker: Mapping[str, Any],
                       operation: str) -> tuple:
-    """``(receipt, hold)`` of a copy no receipt describes: its residual capture, the only save it gets, and why the copy
-    stays (``""``: it may go). The receipt goes where ``_receipt`` reads it: the home of the OPERATION that holds the
-    copy, which for a thread's turn and an explicit successor is not HOME, whose own receipt may be the predecessor's.
-    When a cleanup removed that home, its marker is made again with the receipt from HOME's, which records the same basis
-    (as a thread's next turn makes it). While that home keeps a copy of its own, a receipt there would stand for that
-    copy, so this one waits; so does a copy that names no operation, whose save would have no address."""
+    """``(receipt, hold)`` of a copy no receipt describes: the only save it gets (a Git tree's residual capture; a
+    folder's own capture, against the view it was copied from), and why the copy stays (``""``: it may go). The receipt
+    goes where ``_receipt`` reads it: the home of the OPERATION that holds the copy, which for a thread's turn and an
+    explicit successor is not HOME, whose own receipt may be the predecessor's. When a cleanup removed that home, its
+    marker is made again from HOME's, which records the same basis (as a thread's next turn makes it). While that home
+    keeps a copy of its own, a receipt there would stand for that copy, so this one waits; so does a copy that names no
+    operation, whose save would have no address."""
+    from ouroboros.utils import atomic_write_json
     from ouroboros.workspace_residual import CAPTURE_UNPROVEN, prepare_review_seat_release
 
-    task_id = str(marker.get("task_id") or "")
+    task_id, folder = str(marker.get("task_id") or ""), (marker.get("source") or {}).get("kind") != "git_tree"
     reader = seat_dir(data_root, task_id, operation)
     if not operation or reader.name != home.name and _copy_present(reader):
         return {}, CAPTURE_UNPROVEN
@@ -267,11 +268,15 @@ def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, ma
         kept = ("schema", "created_at", "task_id", "source", "area", "thread_seat", "thread_id", "git")
         named = {**{key: marker[key] for key in kept if key in marker}, "operation_id": operation,
                  **({} if marker.get("thread_seat") else {"held_home": str(marker.get("operation_id") or "")})}
-    auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, reader, marker=named)
-    if not auto.get("ok"):
+        if folder:  # its capture reads the marker there; a tree's writes it with the receipt
+            reader.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(reader / "checking.json", named)
+    if folder:
+        _capture_locked(data_root, task_id, operation, release=False)
+    elif not (auto := prepare_review_seat_release(pathlib.Path(data_root), task_id, area, reader, marker=named)).get("ok"):
         return {}, str(auto.get("reason") or CAPTURE_UNPROVEN)
     receipt = _receipt(data_root, task_id, operation)  # only what the pass itself will read counts
-    return receipt, "" if receipt.get("status") in _RECEIPTED else CAPTURE_UNPROVEN
+    return receipt, "" if receipt.get("status") in _RECEIPTED else str(receipt.get("status") or CAPTURE_UNPROVEN)
 
 
 def _checkout_entries(base: pathlib.Path) -> list:
@@ -793,76 +798,73 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             thread = str(marker.get("thread_seat") or "")
             thread_home = bool(thread) and seat_dir(data_root, task_id, f"thread:{thread}").resolve(
                 strict=False) == home
+
+            def stays(why: str, since: str = "") -> bool:
+                report["capture_failed" if why == "capture_failed" else "kept"] += 1
+                holds.note(why, home.name, since)
+                return True
+
             snapshot = current.task_snapshot(data_root, task_id)  # one read: this copy's runs, then the task's closure
             over, window_open = _copy_run_state(data_root, task_id, area, marker, snapshot)
             # Finished managed authors cannot continue this seat. The canonical Skills
             # endpoint can; its explicit continuation still enforces the original limits.
             continuation = bool(marker.get("held_for_continuation")) and window_open and (
                 task_id == "api_skill_review" or task_id in live())
-            if over is False or continuation or thread_home and task_id in live():
-                report["kept"] += 1
-                why, since = _custody_hold(*_working_in(snapshot, area)) if over is False else ("task_live", "")
-                holds.note(why, home.name, since)
-                return True
+            if over is False:
+                return stays(*_custody_hold(*_working_in(snapshot, area)))
+            if continuation or thread_home and task_id in live():
+                return stays("task_live")
+            # Its maker marks a copy before the first byte and takes the mark off once it is whole, before anybody is
+            # told its path, all under this lock: a marked one was given to nobody, and its maker is gone.
+            unmade = bool(marker.get("materializing"))
             receipt = _receipt(data_root, task_id, operation) if operation else {}
             # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host,
             # and one whose frozen tree is not recorded keeps its copy: a capture against the parent would take the
             # author's staged candidate for the reviewer's work.
-            basis = marker.get("source") or {}
-            local_git = basis.get("kind") == "git_tree" and bool(basis.get("tree")) and not marker.get("remote")
-            if (over or receipt.get("status") == "capture_failed") and operation and receipt.get("status") not in _RECEIPTED:
+            basis, local = marker.get("source") or {}, not marker.get("remote")
+            local_git = local and basis.get("kind") == "git_tree" and bool(basis.get("tree"))
+            folder = local and basis.get("kind") in ("directory", "workspace")
+            if (over or receipt.get("status") == "capture_failed") and operation and not (
+                    unmade or receipt.get("status") in _RECEIPTED):
                 _capture_locked(data_root, task_id, operation, release=False)  # the run ended unobserved
                 receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts
-                if not receipt and not (over and local_git):  # nothing was saved (a full volume): a later pass
-                    report["capture_failed"] += 1
-                    holds.note("capture_failed", home.name)
-                    return True
-            receipted = receipt.get("status") in _RECEIPTED
-            ended, since = (None, "") if receipted or over or not local_git else _ended_task_hold(
+                homeless = not (seat_dir(data_root, task_id, operation) / "checking.json").exists()  # a cleanup removed it
+                if not receipt and not (over and (local_git or folder and homeless)):  # a full volume: a later pass
+                    return stays("capture_failed")
+            saved = unmade or receipt.get("status") in _RECEIPTED  # nothing of a reviewer's is left to save
+            folder = folder and not receipt  # a failed save was retried above
+            ended, since = (None, "") if saved or over or not (local_git or folder) else _ended_task_hold(
                 data_root, home, marker, snapshot, proven, lambda task: task in live())  # "": nobody can use the copy
             if ended:
-                report["kept"] += 1
-                holds.note(ended, home.name, since)
-                return True
-            if receipted or over and local_git or ended == "":
-                if not receipted and _last_use(area) >= cutoff:
-                    report["kept"] += 1
-                    holds.note("younger_than_retention", home.name)
-                    return True
+                return stays(ended, since)
+            if saved or over and (local_git or folder) or ended == "":
+                if not saved and _last_use(area) >= cutoff:
+                    return stays("younger_than_retention")
                 with gate(data_root, task_id, timeout_sec=0) as held:  # the owner's keep holds a captured copy too
                     if not held and ended == "" and not _recorded_terminal(task_id, data_root):
                         held = "task_not_terminal"  # continued since it was proven over: no stale proof deletes it
                     if held:
-                        report["kept"] += 1
-                        holds.note(held, home.name)
-                        return True
-                    if not receipted:  # its residual capture is its only one: the copy goes on that save alone
+                        return stays(held)
+                    if not saved:  # the copy goes on its only save alone
                         receipt, why = _save_unreceipted(data_root, home, area, marker, operation)
                         if why:
-                            report["kept"] += 1
-                            holds.note(why, home.name)
-                            return True
-                    elif local_git:  # what its own receipt's patch rules left out: it goes whatever this saves
+                            return stays(why)
+                    elif local_git and not unmade:  # what its receipt's patch rules left out: it goes whatever this saves
                         from ouroboros.workspace_residual import prepare_review_seat_release
 
                         prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker, receipt=receipt)
                     receipt = _release_area(area, receipt, marker.get("git"))
-                    if not receipt.get("cleanup_error"):
-                        from ouroboros.review_checking import _clear_kept_summary
-
-                        receipt = _clear_kept_summary(data_root, receipt)
-                        scratch(home, task_id)  # the seat's scratch goes with its copy (#2706, #2707)
-                if receipt.get("cleanup_error"):
-                    report["errors"].append(receipt["cleanup_error"])
-                    holds.note("removal_failed", home.name)
-                    return True
+                    if error := receipt.get("cleanup_error"):
+                        report["errors"].append(error)
+                        holds.note("removal_failed", home.name)
+                        return True
+                    _clear_kept_summary(data_root, receipt)
+                    scratch(home, task_id)  # the seat's scratch goes with its copy (#2706, #2707)
                 report["released"] += 1
                 return False
             # Age proves neither execution completion nor retention of unique work. A failed or unknown
             # capture keeps the copy and its basis while its task lives, or where the save above cannot take it.
-            report["capture_failed" if receipt else "kept"] += 1
-            holds.note("capture_failed" if receipt else "capture_unproven", home.name)
-            return True
+            return stays("capture_failed" if receipt else "capture_unproven")
 
         def staging(entry: pathlib.Path) -> None:
             """``.next-<home>.<nonce>``: a refresh holds its home's lock while it builds one."""
@@ -900,9 +902,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         remove(area)
                     for leftover in home.glob(".next-*"):  # an older body's staging: never a reviewer's work
                         remove(leftover)
-                    return set()
-                except (OSError, ValueError, AttributeError):  # unknown basis must keep the possible frozen views too
-                    raise
+                    return set()  # any other failure to read it is the caller's: an unknown basis keeps every view
                 views_of = _view_containers(view_root, source)
                 named.update(views_of)
                 try:

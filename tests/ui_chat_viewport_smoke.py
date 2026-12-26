@@ -1237,7 +1237,14 @@ def run_chat_viewport_smoke(
                 held_full_line[0].fulfill(
                     status=200, content_type="application/json", body="{}",
                 )
-                page.wait_for_timeout(50)
+                # The open line says in place that there is no full text and offers
+                # Show full again. Here those words take one line, so its height must
+                # not change. A closed line draws nothing for such an answer and would
+                # prove nothing.
+                review_child.locator(
+                    ".chat-live-line-loading", has_text="The full result is unavailable."
+                ).wait_for(timeout=10_000)
+                assert review_child.locator("[data-live-line-read]:not([aria-disabled])").count() == 1
                 page.evaluate(_SETTLE_TWO_FRAMES)
                 assert_noop_read(page, noop_top)
                 page.screenshot(

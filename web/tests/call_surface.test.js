@@ -19,8 +19,14 @@ test('the live words follow the engine\'s turn and the microphone, never the gap
     // An answer awaited (the owner finished, a tool's result or an addressed fact went in) reads Thinking.
     assert.deepEqual(words(live({ turn: 'awaiting' })), ['Thinking', '', 'owner']);
     assert.deepEqual(words(live({ turn: 'answering' })), ['Thinking', '', 'owner']);  // begun, nothing heard yet
-    // Once heard, one answer stays Speaking through its pauses, in Ouroboros's colour.
-    assert.deepEqual(words(live({ turn: 'answering' }), { answered: true }), ['Ouroboros', 'Speaking', 'ouroboros']);
+    // An answer the light holds (heard, its pauses included) outranks every sign of the owner, in Ouroboros's colour.
+    assert.deepEqual(words(live({ turn: 'answering' }), { heard: true, owner: true, ownerSpeaking: true }), ['Ouroboros', 'Speaking', 'ouroboros']);
+    // After a cut nothing invites to speak: the words that made it may still be on their way. A tool goes on under it.
+    for (const turn of ['answering', 'idle']) assert.deepEqual(words(live({ turn }), { cut: true }), ['Listening', '', 'owner']);
+    assert.deepEqual(words(live({ turn: 'answering', activity: { working: true, label: '' } }), { cut: true }),
+        ['Working', 'Using a tool', 'owner']);
+    assert.deepEqual(words(live({ turn: 'answering' }), { cut: true, thinking: true }), ['Thinking', '', 'owner']);  // asked again at once
+    assert.deepEqual(words(live({ turn: 'awaiting' }), { cut: true }), ['Thinking', '', 'owner']);  // cut after its turn: a tool still runs
     assert.deepEqual(words(live({ turn: 'idle' }), { answered: true }), ['Listening', 'Speak whenever you’re ready', 'owner']);
     // A tool batch ending inside an awaited answer is no Listening flash.
     assert.deepEqual(words(live({ turn: 'awaiting', activity: { working: true, label: '' } })), ['Working', 'Using a tool', 'owner']);
@@ -207,6 +213,60 @@ test('thinking runs from the owner\'s final words to the first heard answer, on 
     silent.caption({ speaker: 'owner', text: 'Hi', final: true });
     silent.caption({ speaker: 'ouroboros', text: 'Hi.', final: true });
     assert.equal(silent.facts.thinking, false);
+});
+
+test('a sounding answer ends the words before it; over it and after its cut no caption says who speaks', () => {
+    const talk = createTalkFacts();
+    const owner = (item_id, text, final, heardNow = false) => talk.caption({ speaker: 'owner', item_id, text, final }, heardNow);
+    const said = (item_id, text, extra = {}) => talk.caption({ speaker: 'ouroboros', item_id, text, final: true, ...extra });
+    const state = () => [talk.facts.ownerSpeaking, talk.facts.thinking];
+    for (const closes of ['before', 'after']) {  // the cut answer's turn, beside the end of the words that cut it
+        const question = `question ${closes}`, next = `next ${closes}`;
+        owner(question, 'A synthetic', false);
+        talk.turn('answering');
+        talk.heard(true);
+        assert.deepEqual(state(), [false, false]);  // unfinished, and over all the same
+        owner(question, ' question', false, true);  // its tail, late, over the answer
+        assert.deepEqual(state(), [false, false]);
+        talk.cutShort();
+        if (closes === 'before') talk.turn('idle');
+        said('cut', 'A synthetic ans');
+        assert.deepEqual([talk.cut, ...state()], [true, false, false]);
+        owner(next, 'Stop', false);  // an answer to them is awaited already: their end may come only after it began
+        assert.deepEqual([talk.cut, ...state()], [true, false, true]);
+        said('cut', 'A synthetic answ', { replace: true });
+        owner(next, ' ', false);
+        owner(next, 'Stop, please', true);
+        if (closes === 'after') talk.turn('idle');
+        assert.deepEqual([talk.cut, ...state()], [true, false, true]);
+    }
+    // An answer mostly plays on after its turn. Cut there, it leaves the same.
+    talk.turn('answering');
+    talk.heard(true);
+    talk.turn('idle');
+    said('played', 'A synthetic answer');  // its whole caption comes while it plays
+    talk.cutShort();
+    owner('third', 'Stop', true);
+    assert.deepEqual(state(), [false, true]);
+    // The next answer's own turn shows that it is awaited; one without sound or words leaves no Thinking behind.
+    talk.turn('answering');
+    talk.turn('idle');
+    assert.deepEqual([talk.cut, ...state()], [false, false, false]);
+    owner('fourth', 'Another', false);
+    assert.deepEqual(state(), [true, false]);  // captions say again who speaks
+});
+
+test('a cut forgets a caption that came before its answer was heard', () => {
+    const talk = createTalkFacts();
+    const owner = text => talk.caption({ speaker: 'owner', item_id: 'q', text, final: false });
+    const says = () => [talk.facts.ownerSpeaking, talk.facts.thinking];
+    talk.turn('answering');
+    owner('A synthetic');  // an engine may send it after the answer's first frame, which nobody has heard yet
+    assert.deepEqual(says(), [true, false]);
+    talk.cutShort();
+    assert.deepEqual(says(), [false, false]);  // from here only the microphone says that the owner speaks
+    owner(' question');
+    assert.deepEqual(says(), [false, true]);
 });
 
 class FakeNode {
@@ -452,20 +512,30 @@ function lightFixture({ reduce = false, shown = true } = {}) {
     const frames = [];
     const props = {};
     const heard = [];
+    const timers = new Map();
     let voices = 0;
     let visible = shown;
+    let drawn = null;
     const env = {
         performance: { now: () => time },
+        setTimeout: (fn, ms) => { timers.set(timers.size + 1, { fn, at: time + ms }); return timers.size; },
+        clearTimeout: id => { if (timers.has(id)) timers.get(id).fn = null; },
         requestAnimationFrame: fn => { frames.push(fn); return frames.length; },
         cancelAnimationFrame: () => {},
         matchMedia: () => ({ matches: reduce }),
         document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
     };
-    const light = createCallLight({ env, visible: () => visible, heard: now => heard.push(now), voice: () => { voices += 1; } });
+    const light = createCallLight({ env, visible: () => visible, heard: now => heard.push(now), voice: () => { voices += 1; },
+        draw: state => { drawn = state; } });
     light.attach({ style: { setProperty: (name, value) => { props[name] = Number(value); } } });
     light.setActive(true);
-    const step = (ms = 16) => { time += ms; const run = frames.splice(0); for (const fn of run) fn(time); return run.length; };
-    return { light, step, frames, props, heard, voices: () => voices, show: (value) => { visible = value; }, advance: ms => { time += ms; } };
+    const pass = (ms) => {
+        time += ms;
+        for (const timer of [...timers.values()]) if (timer.fn && timer.at <= time) { const { fn } = timer; timer.fn = null; fn(); }
+    };
+    const step = (ms = 16) => { pass(ms); const run = frames.splice(0); for (const fn of run) fn(time); return run.length; };
+    return { light, step, frames, props, heard, voices: () => voices, drawn: () => drawn, show: (value) => { visible = value; },
+        advance: pass };
 }
 
 test('the light answers the microphone at once and playback only when it leaves the speaker', () => {
@@ -518,6 +588,133 @@ test('the owner\'s voice is a held state: a clatter or a pause changes nothing, 
     assert.equal(f.light.speaking(), true);
 });
 
+// Twenty-millisecond reports, as the worklet sends them, each on its own frame.
+const report = (f, ms, playing, mic = 0, latency = 0) => {
+    for (let t = 0; t < ms; t += 20) { f.step(20); f.light.level({ mic, out: playing ? 0.7 : 0, playing, latency }); f.step(0); }
+};
+
+// An answer's turn, and the first frame of its sound on the page.
+const beginAnswer = (f) => { f.light.turn('answering'); f.light.arrived(); };
+
+test('one answer is one state: its gaps and the microphone change nothing, a voice takes a long silence in it', () => {
+    const f = lightFixture();
+    report(f, 400, false, 0.8);
+    assert.equal(f.light.speaking(), true);
+    beginAnswer(f);
+    report(f, 200, true, 0.8);
+    assert.deepEqual([f.light.heard(), f.light.speaking()], [true, false]);  // the owner's voice before it is over
+    for (const gap of [40, 360, 700]) {
+        report(f, gap, false, 0.8);
+        report(f, 160, true, 0.8);
+    }
+    assert.deepEqual([f.heard, f.voices(), f.light.speaking()], [[true], 1, false]);
+    report(f, 900, false, 0.8);
+    assert.equal(f.light.heard(), true);
+    report(f, 200, false, 0.8);  // about a second of silence: a tool may run there, and the owner talks
+    assert.deepEqual([f.light.heard(), f.light.speaking()], [false, true]);
+    report(f, 100, true, 0.8);
+    assert.deepEqual([f.light.heard(), f.light.speaking()], [true, false]);
+});
+
+test('an answer outlasts its turn by its last piece, then ends by itself; the next one waits for its own sound', () => {
+    const f = lightFixture();
+    beginAnswer(f);
+    report(f, 300, true, 0, 0.1);
+    report(f, 300, false, 0, 0.1);
+    f.light.turn('idle');
+    report(f, 100, false, 0, 0.1);
+    report(f, 200, true, 0, 0.1);  // the last piece, heard 0.1 s later
+    assert.deepEqual(f.heard, [true]);
+    f.light.level({ mic: 0, out: 0, playing: false, latency: 0.1 });  // and no report after it
+    for (let t = 0; t < 400; t += 20) f.step(20);
+    assert.deepEqual(f.heard, [true, false]);
+    beginAnswer(f);
+    report(f, 200, true);
+    report(f, 40, false);
+    f.light.turn('idle');
+    f.light.turn('answering');  // another answer at once, still silent
+    f.advance(320);
+    assert.deepEqual(f.heard, [true, false, true, false]);
+});
+
+test('an answer that begins under the last one\'s sound is held from its own first frame', () => {
+    const f = lightFixture();
+    beginAnswer(f);
+    report(f, 200, true);
+    f.light.turn('awaiting');   // a tool runs, and the answer plays on
+    f.light.turn('answering');  // the next one: no sound yet, or only another tool call
+    report(f, 400, true);
+    assert.deepEqual(f.heard, [true]);
+    report(f, 40, false);
+    assert.deepEqual(f.heard, [true, false]);
+    f.light.arrived();
+    report(f, 100, true);
+    report(f, 700, false);  // a pause of its own
+    assert.deepEqual(f.heard, [true, false, true]);
+    report(f, 100, true);
+    f.light.turn('awaiting');
+    f.light.turn('answering');
+    report(f, 400, true);
+    f.light.arrived();  // the tail runs out while it is buffered: one runs on into the other
+    report(f, 60, false);
+    report(f, 100, true);
+    report(f, 700, false);
+    assert.deepEqual(f.heard, [true, false, true]);
+    // With a slow output the last one can still be unheard when the next one's turn begins.
+    const slow = lightFixture();
+    beginAnswer(slow);
+    report(slow, 40, true, 0, 0.1);
+    slow.light.turn('awaiting');
+    slow.light.turn('answering');
+    report(slow, 200, true, 0, 0.1);
+    report(slow, 400, false, 0, 0.1);
+    assert.deepEqual(slow.heard, [true, false]);
+});
+
+test('a cut frees the words at once: the owner\'s only when this microphone just heard a voice, closing in silence', () => {
+    const cut = (mic, after = 0, hum = 0) => {
+        const f = lightFixture();
+        f.light.turn('answering');
+        report(f, 200, true);
+        if (mic) report(f, 100, true, mic);
+        report(f, after, true, hum);
+        assert.equal(f.light.cut(), true);
+        assert.equal(f.light.heard(), false);
+        return f;
+    };
+    assert.equal(cut(0).light.speaking(), false);  // somebody else in the call
+    assert.equal(cut(0.8, 1000).light.speaking(), false);  // a voice of a second ago
+    // Silence before the cut, or a hum between the gate's two thresholds: the hold counts from the last voiced moment.
+    for (const hum of [0, 0.11]) {
+        const f = cut(0.8, 300, hum);
+        assert.equal(f.light.speaking(), true);
+        f.advance(500);
+        assert.equal(f.light.speaking(), true);
+        f.advance(150);  // the meter reports nothing more
+        assert.equal(f.light.speaking(), false);
+        assert.equal(f.light.cut(), false);  // no answer to cut
+        assert.equal(f.light.speaking(), false);
+    }
+    // One loud moment before the cut is worth that hold and no more, whatever noise follows under the gate.
+    const hums = (f) => { for (let i = 0; i < 8; i++) { report(f, 20, false, 0.1); report(f, 100, false); } };
+    const noisy = cut(0.8, 100);
+    hums(noisy);
+    assert.equal(noisy.light.speaking(), false);
+    // A voice that goes on after the cut is an ordinary one again: it ends under half the gate.
+    const talks = cut(0.8, 100);
+    report(talks, 400, false, 0.8);
+    hums(talks);
+    assert.equal(talks.light.speaking(), true);
+    // An answer still on its way to the speaker is cut too, and is never heard; the next flush cuts nothing more.
+    const early = lightFixture();
+    beginAnswer(early);
+    early.light.level({ mic: 0, out: 0.7, playing: true, latency: 0.2 });
+    early.step(40);
+    assert.deepEqual([early.light.cut(), early.light.cut()], [true, false]);
+    early.step(400);
+    assert.deepEqual(early.heard, []);
+});
+
 test('reduced motion shows whose voice in calm steps; an off-screen room runs no frames', () => {
     const calm = lightFixture({ reduce: true });
     calm.light.level({ mic: 0.9, out: 0, playing: false, latency: 0 });
@@ -530,6 +727,12 @@ test('reduced motion shows whose voice in calm steps; an off-screen room runs no
     calm.step(16);
     assert.equal(calm.props['--call-mic'], 0);
     assert.equal(calm.step(16), 0);
+    report(calm, 400, false, 0.8);
+    calm.light.level({ mic: 0, out: 0, playing: false });  // the meter reports no more, and the loop rests
+    calm.step(16);
+    assert.deepEqual([calm.drawn().owner, calm.frames.length], [true, 0]);
+    calm.step(920);  // the owner's voice ends in that silence: one frame takes its colour away
+    assert.deepEqual([calm.light.speaking(), calm.drawn().owner, calm.frames.length], [false, false, 0]);
     const hidden = lightFixture({ shown: false });
     hidden.light.level({ mic: 0.9, out: 0.9, playing: true, latency: 0 });
     assert.equal(hidden.frames.length, 0);
@@ -541,6 +744,11 @@ test('reduced motion shows whose voice in calm steps; an off-screen room runs no
     hidden.light.setActive(false);
     assert.deepEqual([hidden.props['--call-mic'], hidden.props['--call-out']], [0, 0]);
     assert.deepEqual(hidden.heard, [true, false]);
+    // Off screen nothing waits for the speaker's latency: no frame would come for the last report.
+    const away = lightFixture({ shown: false });
+    report(away, 400, true, 0, 0.2);
+    away.light.level({ mic: 0, out: 0, playing: false, latency: 0.2 });
+    assert.deepEqual(away.heard, [true, false]);
 });
 
 test('the light moves by itself only in moving phases, and an ended call draws its still state once', () => {

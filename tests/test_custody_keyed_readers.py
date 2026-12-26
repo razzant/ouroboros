@@ -16,7 +16,8 @@ before, every custody row decoded (``delegate_custody.replay``):
   two-transaction read lets the start through; live, unsettled-disposed,
   closed-undisposed and pending holders refuse, settled-and-disposed and terminal-owner
   holders release, nonfinite facts never hide a holder and a failed read refuses typed;
-* by-id readers (retry, orphan, continuation, hand-over, apply, sleep) preserve their
+* by-id readers (retry, orphan, continuation, hand-over, apply, sleep, the receipt of a read
+  answer, the refresh after a disposition, a refused start's folder copy) preserve their
   absence outcomes and the one existing memo seed; a continuation binds one addressed row;
 * Python decodes stay equal at 10 and 5,000 unrelated closed rows (SQL still visits them).
 """
@@ -336,7 +337,7 @@ def test_a_build_keeps_one_foreign_run_decoded_at_a_time(tmp_path, monkeypatch):
 def test_the_pass_parses_and_decodes_each_row_once_beside_a_stable_health_runs(tmp_path, monkeypatch):
     """The context's pass reads ``health_runs``' rows and parses and decodes each once, copying no
     freshly parsed row. ``health_runs`` stays a plain dict holding the same decoded runs on every
-    access, and every other decode still copies (the reducer compares the entry with its record)."""
+    access, and a decode of a record another reader holds still copies (the reducer compares the two)."""
     _seed_health(tmp_path)
     full = current.health_runs(tmp_path, "own")
     assert type(full) is dict and [id(full[rid]) for rid in full] == [id(run) for run in full.values()]
@@ -353,6 +354,33 @@ def test_the_pass_parses_and_decodes_each_row_once_beside_a_stable_health_runs(t
     entry = real_decode(facts)
     entry.resource_ref["strategy"] = "copy"
     assert copies and facts["resource_ref"] == {"workspace_kind": "directory"}
+
+
+def test_a_reader_of_its_own_fresh_text_copies_no_row_and_hands_out_its_own_objects(tmp_path, monkeypatch):
+    """A run a caller gets is its own: a change to it reaches no other answer and, where the process keeps parsed
+    rows (``held_runs``), not the kept record. Only that kept record is copied, on its first read and on every hit."""
+    _put_many(tmp_path, [("run-1", {"task_id": "own", "root_task_id": "own", "project_id": "p",
+                                    "authority_source": "skill_payload", "resource_ref": {"nested": ["as stored"]}})])
+    with store.open_store(tmp_path, write=False) as txn:
+        raw = txn.custody_raw_rows()
+    reads = {
+        "runs": lambda: [current.runs(tmp_path)],
+        "health": lambda: [current.health_runs(tmp_path, "own")],
+        "task": lambda: [current.task_snapshot(tmp_path, "own", root_task_id="own")["runs"]],
+        "closure": lambda: [current.tree_closure(tmp_path, "own", "own")[half] for half in ("runs", "unfinished")],
+        "payload": lambda: [current.payload_snapshot(tmp_path)["runs"]],
+        "registration": lambda: [current.registration_observation(tmp_path, "p", None)[0]],
+        "held, unstamped": lambda: [current._read_held(tmp_path, None, raw)],  # below the stamped schema
+        "held, kept": lambda: [current.held_runs(tmp_path)],
+    }
+    copies, real = [], current.deepcopy
+    monkeypatch.setattr(current, "deepcopy", lambda value, *a: copies.append(1) or real(value, *a))
+    for name, read in reads.items():
+        copies.clear()
+        first, *others = [rows["run-1"].resource_ref["nested"] for rows in (*read(), *read())]
+        assert copies == ([1, 1] if name == "held, kept" else []), name
+        first.append("changed by its reader")
+        assert others and all(other == ["as stored"] for other in others), name
 
 
 @pytest.mark.parametrize("torn", [True, False])
@@ -702,8 +730,8 @@ def test_orphan_disposition_keeps_its_one_memo_seed(tmp_path, monkeypatch, run_i
 
 
 def test_a_terminal_owners_orphan_is_rejected_through_by_id_reads(tmp_path, monkeypatch):
-    """The apply gate (orphan status, its re-check and the hand-over refusal) reads the one
-    row it names; only the post-disposition disclosure refresh still reads every row."""
+    """The apply gate (orphan status, its re-check, the hand-over refusal and the disclosure
+    refresh after the disposition) reads the one row it names."""
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
     from tests.test_delegated_run_isolation_orphans import _captured_flat, _disposer
 
@@ -718,9 +746,90 @@ def test_a_terminal_owners_orphan_is_rejected_through_by_id_reads(tmp_path, monk
     monkeypatch.setattr(custody, "replay", spy)
     out = _integrate_delegated_patch(disposer, "run-read", "reject", "abandoned by its terminal owner")
     assert "🚫 Rejected" in out, out
-    assert set(replayed_by) <= {"refresh_disposed_reconciliation"}, replayed_by
+    assert not replayed_by
     custody._CUSTODY.clear()
     assert custody.replay(custody.custody_root(disposer))["run-read"].patch_disposed == "rejected"
+
+
+def _read_answer(root, run_id="run-answer"):
+    """A mind's own ``read_file`` of the answer a run left, in a process that never held that run."""
+    from ouroboros import delegate_output
+    from ouroboros.tools.core_file_tools import _read_file
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=root / "repo", drive_root=root, task_id="own")
+    text = f"The whole answer of {run_id}.\n"
+    staged = delegate_output.retain_terminal_bytes(root, "own", run_id, text, text.encode("utf-8"))
+    _put_many(root, [(run_id, {"task_id": "own", **SETTLED, "output_artifact": staged["path"], "output_complete": True,
+                               "output_source": staged["source"]})])
+    delegate_output._READ_COVERAGE.clear()
+    custody._CUSTODY.clear()
+    assert text.strip() in str(_read_file(ctx, staged["abs_path"], root="artifact_store"))
+
+
+@pytest.mark.parametrize("run_id", ["run-answer", "run/odd id", ".run-dotted.", "run_", "a\u00e9b", "r" * 79 + ".x"])
+def test_a_read_answer_is_credited_to_its_run_by_the_name_of_its_file(tmp_path, run_id):
+    """Also where the file system could not carry the run's id as it is."""
+    _seed_health(tmp_path)
+    before = _stored(tmp_path)
+    _read_answer(tmp_path, run_id)
+    assert current.run(tmp_path, run_id).output_consumed is True
+    assert [row for row in _stored(tmp_path) if row[0] != run_id] == before
+
+
+def test_a_staged_files_name_finds_the_runs_every_row_would_have_found(tmp_path, monkeypatch):
+    """An ordinary answer takes one keyed read and no list of ids. A file on a task's own drive keeps its whole name
+    and the order of the ids; a spilled question set names no run and reads none."""
+    from ouroboros import delegate_output
+
+    rows = ["a/b", "a_b", "delegated-run-7", "run-answer", "run-other"]
+    _put_many(tmp_path, [(run_id, {"task_id": "own", **SETTLED}) for run_id in rows])
+    found = lambda *name: [row.run_id for row in delegate_output._runs_named(tmp_path, *name)]  # noqa: E731
+    decoded = _decodes(monkeypatch)
+    assert found("a_b.json") == ["a/b", "a_b"] and found("delegated-run-7.json") == ["delegated-run-7"]
+    decoded.clear()
+    assert not found("run-other.0123456789ab.interactions.json") and not decoded
+    monkeypatch.setattr(delegate_output, "_staged_name", lambda *_a: pytest.fail("the row of that very id was there"))
+    sha = "5" * 64
+    assert next(delegate_output._runs_named(tmp_path, f"delegated-run-run-answer-{sha}.json", sha)).run_id == "run-answer"
+
+
+def test_a_disposition_clears_its_own_debt_alone(tmp_path):
+    from ouroboros.delegate_terminal import refresh_disposed_reconciliation
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    _seed_health(tmp_path)
+    write_task_result(tmp_path, "owner", "completed",
+                      delegated_runs_unreconciled=["run-disposed", "patch:run-disposed", "patch:run-snapshot"])
+    for undisposed in ("run-snapshot", "run-missing", ""):
+        assert refresh_disposed_reconciliation(tmp_path, undisposed, reader_task_id="owner") == 0
+    assert refresh_disposed_reconciliation(tmp_path, "run-disposed", reader_task_id="owner") == 1
+    assert load_task_result(tmp_path, "owner")["delegated_runs_unreconciled"] == ["patch:run-snapshot"]
+
+
+def _refused_start(root, snapshot_id):
+    """A start refused before it was sent: whether the folder copy it named went."""
+    from ouroboros import subagent_worktrees
+    from ouroboros.tools.delegate import _retire_orphaned_registration
+    from ouroboros.tools.registry import ToolContext
+
+    removed = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(subagent_worktrees, "remove_execution_snapshot", removed.append)
+        _retire_orphaned_registration(ToolContext(repo_dir=root / "repo", drive_root=root, task_id="own"), None, "",
+                                      definite_refusal=True, reason="auth_required", snapshot_id=snapshot_id)
+    return removed
+
+
+def test_a_refused_start_removes_only_a_folder_copy_no_run_names(tmp_path):
+    _seed_health(tmp_path)
+    _put_many(tmp_path, [("run-odd", {"task_id": "own", **SETTLED, "snapshot_id": 'snap"odd'}),
+                         ("run-says", {"task_id": "own", **SETTLED, "invocation_id": "snap-said"})])
+    assert _refused_start(tmp_path, "snap-new") == ["snap-new"]
+    assert _refused_start(tmp_path, "snap-said") == ["snap-said"], "another field of a run holds that text, no copy of its own"
+    for named in ("snap-1", "snap-2"):  # held, and closed by its disposition
+        assert _refused_start(tmp_path, named) == [], "a continuation's copy stays its predecessor's"
+    assert _refused_start(tmp_path, 'snap"odd') == []
 
 
 def _own_readonly(root, run_id="run-c", **facts):
@@ -848,7 +957,9 @@ def _consumer_decodes(root):
     from ouroboros import delegate_continuation as continuation
     from ouroboros import model_sleep
     from ouroboros.delegate_shared import orphan_disposition_status, retry_result_status
+    from ouroboros.delegate_terminal import refresh_disposed_reconciliation
     from ouroboros.tools.registry import ToolContext
+    from ouroboros.worktree_removal import runs_of_snapshot
 
     reader = ToolContext(repo_dir=root / "repo", drive_root=root)
     reader.task_id = "reader"
@@ -860,6 +971,10 @@ def _consumer_decodes(root):
         "orphan": lambda: orphan_disposition_status(reader, root, "run-snapshot"),
         "continuation": lambda: continuation.bind_continuation(own, root, "run-own", **_CONTINUE),
         "hand-over": lambda: _hand_over(root, {"continuation_of": "run-snapshot", "snapshot_id": "snap-1"}),
+        "read answer": lambda: _read_answer(root),
+        "disposed refresh": lambda: refresh_disposed_reconciliation(root, "run-disposed", reader_task_id="owner"),
+        "refused start": lambda: _refused_start(root, "snap-1"),
+        "folder copy": lambda: runs_of_snapshot(root, "snap-2"),
         "payload inventory": lambda: current.payload_snapshot(root),
         "every row (old input)": lambda: custody.replay(root),
     }
@@ -890,5 +1005,5 @@ def test_python_decodes_do_not_grow_with_unrelated_closed_rows(tmp_path):
     assert many[oracle] - few[oracle] == 4990, "the spy sees every decode of the old input"
     assert {name: count for name, count in many.items() if name != oracle} == \
         {name: count for name, count in few.items() if name != oracle}, (few, many)
-    assert few["retry"] == few["continuation"] == 1
+    assert few["retry"] == few["continuation"] == few["disposed refresh"] == few["refused start"] == few["folder copy"] == 1
     assert few["orphan"] == 2, "its named row, then ``lookup``'s fresh durable read of the same row"

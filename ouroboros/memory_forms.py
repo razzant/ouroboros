@@ -437,6 +437,22 @@ def work_room_replies(snapshot, table):
             if i.removeprefix("bare:") in own or table.stages["F2", i] == "protected_replies"}
 
 
+def idle_addresses(snapshot, taken, old):
+    """The addresses this walk took for rows of this room no longer than them. Such an address says less in more
+    characters, so it stands only under the room's range, where a row costs nothing."""
+    return [pair for pair in snapshot.__dict__.get("_idle_addresses", ()) if pair in taken and pair not in old]
+
+
+def price_without(pairs, taken, price):
+    """``price()`` of the view with ``pairs`` given back for that moment."""
+    for pair in pairs:
+        taken.discard(pair)
+    priced = price()
+    for pair in pairs:
+        taken.add(pair)
+    return priced
+
+
 def list_elements(snapshot):
     if not snapshot.holds("story"):  # a story whose conversations could not be read is drawn, so it gives way as ever
         return []
@@ -501,6 +517,10 @@ def list_elements(snapshot):
               if step in ("F1", "F5a", "F7a", "F8", "F8a", "F6a") or len(short) < len(whole)]
     stages = {(step, ident): stage_of(snapshot, step, ident) for step, ident, *_ in listed}
     object.__setattr__(snapshot, "_form_stages", stages)
+    lines = {r["address"]: r["line"] for r in lane1}
+    object.__setattr__(snapshot, "_idle_addresses", frozenset(
+        (step, ident) for step, ident, _whole, short in listed if step in ("F2", "F7p") and ident.startswith("bare:")
+        and mv.json_chars(short) >= mv.json_chars(lines[ident[5:]])))
     order = {stage: n for n, stage in enumerate(STAGES)}
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
 

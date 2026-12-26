@@ -332,11 +332,11 @@ def named_evidence_witness(area):
     return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8", "surrogateescape")).hexdigest()
 
 
-def retain_named_evidence(area, files_dir, gaps, *, product_paths=(), preserve_mode=True):
-    """Keep the named regular files independently of product filters. A link or special file is a named gap."""
+def retain_named_evidence(area, files_dir, gaps, *, product_paths=(), preserve_mode=True, folder=EVIDENCE_DIRNAME):
+    """Keep the regular files of the evidence FOLDER independently of product filters. A link or special file is a named gap."""
     from ouroboros import work_domain
 
-    declared = area / EVIDENCE_DIRNAME
+    declared = area / folder
     work = work_domain.is_work(area)
     try:
         info = work_domain.lstat(declared) if work else declared.lstat()
@@ -344,9 +344,9 @@ def retain_named_evidence(area, files_dir, gaps, *, product_paths=(), preserve_m
         return []
     link = _linked_stat(info)
     if link or not stat.S_ISDIR(info.st_mode):
-        if EVIDENCE_DIRNAME not in product_paths:
+        if folder not in product_paths:
             reason = "evidence_symlink" if link else "evidence_root_not_directory"
-            gaps.append({"path": EVIDENCE_DIRNAME, "reason": reason})
+            gaps.append({"path": folder, "reason": reason})
         return []
     paths = []
     for relative, kind in _evidence_entries(area, declared, work):
