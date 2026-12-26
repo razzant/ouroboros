@@ -200,10 +200,10 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 
 # What a reviewer without tools is delivered. The packet has a fixed cost: chapter 10, the checklist, chapter 5, the
 # design bible and the names of the books' chapters. When it grows, a change loses first its whole files, then a
-# selected unit, at last its review. Measured 25 Dec 2026, with 100,000 tokens and 150 touched lines: the whole design
-# section holds through about 446 added test lines, its principles through about 513, the protocol chapter through
-# about 639 and a review at all through about 787; the whole source holds through about 453 touched lines, and at
-# 131,072 through about 1,128. Longer texts move every edge down, so each row stands about 60 lines clear of the edge
+# selected unit, at last its review. Measured 27 Dec 2026, with 100,000 tokens and 150 touched lines: the whole design
+# section holds through about 637 added test lines, its principles through about 700, the protocol chapter through
+# about 825 and a review at all through about 921; the whole source holds through about 647 touched lines, and at
+# 131,072 through about 1,317. Longer texts move every edge down, so each row stands about 60 lines clear of the edge
 # that would reach it first. A row that turns red says that what every packet carries took more from a change than
 # that: shorten it, or move the row and say in the commit what moved it.
 # The packet's own room settles what the inline share selected (``governance_context.settled_by_fit``): a packet too large
@@ -211,13 +211,13 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
-    (1060, 0, 131_072, "full"),
-    (150, 385, 100_000, "diff"),     # the whole design section; what it gives way to is searched for (DESIGN_STEPS)
-    (150, 575, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 720, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
-    (150, 850, 100_000, "refused"),  # even the irreducible packet does not fit
-    (390, 0, 100_000, "full"),       # the whole source
-    (520, 0, 100_000, "diff"),       # the staged diff still fits
+    (1250, 0, 131_072, "full"),
+    (150, 575, 100_000, "diff"),     # the whole design section; what it gives way to is searched for (DESIGN_STEPS)
+    (150, 765, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
+    (150, 860, 100_000, "diff"),     # every reviewer's rules, the whole diff, and the line naming the protocol as left out
+    (150, 985, 100_000, "refused"),  # even the irreducible packet does not fit
+    (585, 0, 100_000, "full"),       # the whole source
+    (715, 0, 100_000, "diff"),       # the staged diff still fits
     (900, 0, 256_000, "full"),       # roomy control
 ]
 _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-key-invariants.md"]
@@ -226,13 +226,13 @@ _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 DESIGN_WHOLE = "docs/DESIGN.md#Design bible (excerpt: the whole section)"
 DESIGN_PRINCIPLES = "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"
 SELECTED = {
-    (150, 385): [*_RULES, _PROTOCOL, DESIGN_WHOLE],
-    (150, 575): [*_RULES, _PROTOCOL],
-    (150, 720): _RULES,
+    (150, 575): [*_RULES, _PROTOCOL, DESIGN_WHOLE],
+    (150, 765): [*_RULES, _PROTOCOL],
+    (150, 860): _RULES,
 }
-DESIGN_STEPS = (424, 463, 502, 541)  # added lines between the first two; the principles hold for about 67 lines somewhere there
+DESIGN_STEPS = (615, 654, 693, 732)  # added lines between the first two; the principles hold for about 63 lines somewhere there
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 385): None, (150, 575): None, (150, 720): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 575): None, (150, 765): None, (150, 860): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -255,6 +255,8 @@ def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
     rows, number = section.splitlines(), re.search(r"\(excerpt: principles 1–(\d+) only\)$", title)[1]
     last = next(i for i, row in enumerate(rows) if row.startswith(f"{number}. "))
     end = next((i for i in range(last + 1, len(rows)) if rows[i][:1].strip()), len(rows))  # the first unindented line after it
+    if f"## {address}\n\n" not in text:  # the whole section in its place holds them, no form of it holds nothing
+        return section in text
     return "\n".join(rows[:end]).strip() in _delivered_unit(text, address)
 
 
@@ -409,7 +411,8 @@ TARGET_ROWS = [  # touched paths, reviewers' samples from both lists of files
 
 def _family_row(root: pathlib.Path, path: str) -> str:
     """The one row of the module directory, or of the browser list that opens chapter 3, that names ``path``: a row
-    lists the files of a family, the first name carries the folder and the names after it stand in the same one."""
+    lists the files of a family, the first name carries the folder of the names after it, and ``ouroboros/`` is left
+    out of it (in chapter 3 ``web/modules/``)."""
     chapters = [*sorted((root / "docs/architecture").glob("*-module-directory.md")),
                 root / "docs/architecture/03-web-ui-pages-and-buttons.md"]
     found = []
@@ -417,10 +420,10 @@ def _family_row(root: pathlib.Path, path: str) -> str:
         for block in chapter.read_text(encoding="utf-8").split("```")[1::2]:
             for row in block.splitlines():
                 names, dash, words = row.strip().partition(" \u2014 ")
-                folder = "web/modules/" if chapter.name.startswith("03-") else ""
+                above, folder = "web/modules/" if chapter.name.startswith("03-") else "ouroboros/", ""
                 for name in names.split(", ") if dash else ():
                     folder = name[:name.rfind("/") + 1] or folder
-                    if folder + name.rpartition("/")[2] == path:
+                    if path in (folder + (base := name.rpartition("/")[2]), above + folder + base):
                         assert words.strip(), row
                         found.append(row.strip())
     assert len(found) == 1, (path, found)
@@ -653,8 +656,8 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
             assert unit == _source_section(root, address), address
     if CI_TOPOLOGY in sections:  # the rules this change is reviewed by: who runs keyless, what may hold credentials
         trust = [row for row in _delivered_unit(text, CI_TOPOLOGY).splitlines()
-                 if row.startswith(("| A pull request into `ouroboros` | `context-gate.yml`", "| `skill-smoke`",
-                                    "None of these checks sees a stranger's pull request together with a key"))]
+                 if row.startswith(("| Pull request into `ouroboros` | `context-gate.yml`", "| `skill-smoke`",
+                                    "**Who sees a secret.**"))]
         assert len(trust) == 3, trust
 
 

@@ -28,7 +28,9 @@ never sent again):
   unread outcome and newer owner words still reach the author regardless;
 * code review — ``review_change`` over code and the commit gate, its named
   preflight look included, spend ONE allowance per WORK (owner 2A, 28.11): the
-  whole tree shares it in every checkout, copy and repository it reviews, and a
+  whole tree shares it in every checkout, copy and repository it reviews (a work
+  with many copies could otherwise buy round after round while no copy's counter
+  is full), and a
   Continue successor inherits what the roots it continues spent, while a manual
   session, a follow-up task and every other independent task is a fresh root
   (``paid_review_pool``; ``code_review_allowance`` is the typed fact the mind is

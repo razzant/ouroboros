@@ -200,7 +200,8 @@ def retire_extension_import_trees(drive_root: pathlib.Path) -> None:
     """A start's one clean-up, after the server loaded its skills and before a worker may start: every copy this
     server did not load moves to the custody trash, which the maintenance child deletes off the serving process.
     The marker files earlier bodies kept in a copy still in use go the same way. A copy that cannot move now (a
-    folder in use on Windows) stays whole until the next start."""
+    folder in use on Windows) stays whole until the next start. Marks of who uses a copy do not work here: they multiply
+    with every process and keep a copy forever once a process id is reused; so only a start clears copies."""
     root = pathlib.Path(drive_root)
     for tree in list((root / "state" / "skills").glob("*/__extension_imports/*")):
         name = tree.parent.parent.name

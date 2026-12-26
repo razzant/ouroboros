@@ -115,6 +115,7 @@ def test_architecture_component_map_covers_every_live_runtime_module():
         if not path.endswith("__init__.py")
         and path not in arch
         and not _names_basename(arch, pathlib.PurePosixPath(path).name)
+        and not _names_basename(arch, path.removeprefix("ouroboros/"))  # the books leave that folder out
     )
     assert not missing, (
         "docs/ARCHITECTURE.md names no owner for these live modules: "
@@ -496,6 +497,17 @@ def test_architecture_settings_table_mirrors_config_defaults():
         if key in expected and _normalize_default_cell(cell) != str(config.SETTINGS_DEFAULTS[key]).lower()
     ]
     assert not mismatched, f"documented default differs from config.SETTINGS_DEFAULTS: {mismatched}"
+
+
+def test_architecture_lists_every_built_in_tool_once(tmp_path):
+    """BIBLE P6: the book is the complete registry of the tools. Section 6.1 has one table, a row a family; a tool
+    that nobody wrote into it is missing for every reader who has only the book, and nothing else says so."""
+    from ouroboros.tools.registry import ToolRegistry
+
+    rows = re.findall(r"^\| [^|]+ \| (`[^|]+`) \|$", _architecture_section("Tool capability and execution"), re.M)
+    families = [re.findall(r"`(\w+)`", row) for row in rows if ", " in row]
+    listed = sorted(name for family in families for name in family)
+    assert listed == sorted(ToolRegistry(repo_dir=REPO, drive_root=tmp_path)._entries)
 
 
 def _architecture_openings() -> dict:
