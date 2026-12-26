@@ -76,7 +76,8 @@ def pool(tmp_path, monkeypatch):
                 worker.proc.alive = False
                 worker.proc.exitcode = 0
 
-    monkeypatch.setattr(worker_pool_lifecycle, "kill_worker_tree", kill)
+    for module in (workers, worker_pool_lifecycle):  # both call it by a name of their own
+        monkeypatch.setattr(module, "kill_worker_tree", kill)
     monkeypatch.setattr(queue, "_ensure_reaper_started", lambda: None)
     monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
     root_task = {"id": "owner", "type": "task", "chat_id": 1, "_attempt": 3, "text": "work"}

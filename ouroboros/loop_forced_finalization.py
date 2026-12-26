@@ -150,7 +150,7 @@ def _record_forced_finalization(
     # answer (`_forced_final_answer`) and the no-spend host-fallback fence
     # path (`_handle_budget_exceeded` -> `_forced_fallback_result`).
     ctx.accumulated_usage.setdefault("terminal_origin", TERMINAL_ORIGIN_HOST_NOTICE)
-    for key in ("wake_summary", "wake_summary_own", "fold_read", "about_work_task_id"):  # Only the accepting exit publishes the author's
+    for key in ("wake_summary", "wake_summary_own", "fold_read", "about_work_task_id", "settled_messages"):  # Only the accepting exit publishes the author's
         ctx.accumulated_usage.pop(key, None)  # sentence, with the attempt that staged it and what it folds into it.
     # Every rail returns this candidate's bytes. A wake's quiet selection stays
     # internal here too (the pipeline publishes only the host's outcome notice);
@@ -570,7 +570,7 @@ def _deliver_forced_late_results(ctx: _RoundLimitContext, llm_trace: Dict[str, A
         from ouroboros.late_tool_results import deliver_late_results
         from ouroboros.native_task_wait import deliver_owed
 
-        return deliver_owed(ctx) | deliver_late_results(ctx.messages, tools_ctx, llm_trace, ctx.drive_logs,
+        return deliver_owed(ctx, last=True) | deliver_late_results(ctx.messages, tools_ctx, llm_trace, ctx.drive_logs,
                                                         _loop()._append_or_merge_user_message)
     return False
 
@@ -1583,6 +1583,7 @@ def _forced_final_answer(
             if request.get("action") == "stop" and candidate is not None:
                 record_stopped_completion(llm_trace, {**request, "source": "forced_completion"}, candidate)
             accepted_completion(tools_ctx, ctx.accumulated_usage)
+            ctx.accumulated_usage.pop("settled_messages", None)  # my human can continue such an ending: it names none, as a stop
             from ouroboros.swarm_receipt import retain_comparison
             retain_comparison(tools_ctx)
         return candidate.full_text if candidate is not None else extracted, ctx.accumulated_usage, llm_trace

@@ -521,6 +521,42 @@ def test_a_huge_result_is_cut_over_its_canonical_source_which_outlives_the_drive
     assert result.text.count("retained original Ω") == 2000 and "a later, different record" not in result.text
 
 
+@pytest.mark.parametrize("last", [False, True], ids=["ordinary", "forced"])
+def test_a_huge_result_leaves_the_request_that_carries_it_room_for_its_own_rows(tmp_path, monkeypatch, last):
+    """The owed result joins the request about to go out, whose facts and clock rows follow it. Cut to the window's
+    last tokens, it got that very request refused by its size. A forced last request adds none of those rows and
+    nothing after it can read what a cut left out: there the result keeps all the room there is."""
+    from dataclasses import replace
+
+    from ouroboros import loop
+    from ouroboros.loop_round_limits import _RoundLimitContext
+    from ouroboros.native_task_wait import deliver_owed
+    from tests._context_fit_fixtures import _plan
+
+    ctx, messages = _armed_and_woken(tmp_path, result="a line of the child's answer\n" * 12_000)
+    messages.insert(0, {"role": "user", "content": "x" * 240_000})  # earlier words leave it less than its share
+    ctx.context_fit_plan = replace(_plan(preferred="max", window=66_000), output_reserve_tokens=2_000)
+    ctx.active_context_mode, ctx.active_effort = "max", "high"
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    limit = _RoundLimitContext(messages, SimpleNamespace(), ctx.context_fit_plan.model, "high", 1, tmp_path / "logs",
+                               "parent", 2, None, {"execution_id": "e"}, "task", False, None, drive_root=tmp_path,
+                               tools=SimpleNamespace(_ctx=ctx), llm_trace={"tool_calls": []}, tool_schemas=[])
+    price, rounds = loop._next_send_tail, []
+    monkeypatch.setattr(loop, "_next_send_tail", lambda before, *a, **kw: rounds.append(before.round_idx) or price(before, *a, **kw))
+    if last:
+        from ouroboros.loop_forced_finalization import _deliver_forced_late_results
+
+        assert _deliver_forced_late_results(limit, limit.llm_trace)
+    else:
+        assert deliver_owed(limit)
+    assert "RESULT_VIEW_JSON=" in _notices(messages)[0]
+    assert set(rounds) == (set() if last else {1}), "the priced round is the one about to go out"
+    fit = loop._measure_tool_result_batch(ctx, messages, [], round_id="e:round:2")
+    left = fit["capacity_total_tokens"] - fit["response_reserve_tokens"] - fit["estimated_input_tokens"]
+    rows, _density = price(replace(limit, round_idx=1), list(messages), fit["estimated_input_tokens"])
+    assert (0 <= left < rows) if last else (0 < rows <= left < 2 * rows)
+
+
 def test_stop_ends_a_faulted_delivery_hold_and_keeps_the_duty_unsent(tmp_path, monkeypatch):
     from ouroboros import budget_pause, tool_result_delivery
     from ouroboros.model_wait import ModelWaitInterrupted

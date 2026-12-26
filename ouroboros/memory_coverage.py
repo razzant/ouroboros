@@ -282,6 +282,23 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
     return {**out, ENDED: ended, UNREAD: [placed for placed in out[UNREAD] if id(placed) not in gone], "ends": ends}
 
 
+def message_code(address: Any) -> str:
+    """The ``#…`` that ends a row's address, as ``told`` takes it."""
+    return "#" + format_address(address).rpartition("#")[2]
+
+
+def settled(root: Any, messages: Iterable[Tuple[Any, Any, int]]) -> set:
+    """Of my human's ``messages``, the ``message_code`` of those that a finish of mine named (``finish_task(told=…)``), read
+    from the endings after the earliest message. Only that name closes: a stop, a forced or failed ending, or one that
+    names nothing leaves them open, and of a work that ended more than once (a Retry) the last ending counts."""
+    from ouroboros.memory_inventory import terminal_rows
+
+    wanted = {message_code(address): pos for address, _row, pos in messages}
+    named = {meta.get("task_id"): status == "completed" and meta["read_spans"].get("told") or () for _address, meta, _pos, status
+             in terminal_rows(root, after_pos=min(wanted.values()) - 1) if isinstance(meta.get("read_spans"), Mapping)} if wanted else {}
+    return wanted.keys() & {code for codes in named.values() for code in codes}
+
+
 def knows(record: Mapping[str, Any], author: Mapping[str, Any], found: Mapping[str, Any]) -> bool:
     """Whether the writer was shown whole or read a chronicle record (``record["nodes"]``), or wrote it in this work."""
     signer = found.get("author") if isinstance(found.get("author"), Mapping) else {}
@@ -392,9 +409,9 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
                 *, quotes: Iterable[Any] = (), told: Iterable[Any] = (), held: Iterable[str] = (),
                 unread: Iterable[_Placed] = ()) -> Tuple[List[_Placed], List[_Placed], List[Any], Dict[str, Any]]:
     """``(taken, standing, quotes, fact)``: every writer's one filter behind its read floor (owner, 22 Dec 2026). A
-    record takes a message of my human's only when its quote holds it whole (stored as the row spells it) or my own call
-    names it in ``told``, by its address or the ``#…`` that ends it; ``standing``: the others open now. A helper names
-    none. The records in ``held`` leave the view with this write: my human's whole quotes in view there stay beside it by
+    record takes a message of my human's only when its quote holds it whole (stored as the row spells it) or I named it by
+    its address or the ``#…`` that ends it: my own call in ``told``, or my finish of the work that held it (``settled``),
+    whoever writes the record but the Light model, whose page takes none; ``standing``: the others open now. A helper names none. The records in ``held`` leave the view with this write: my human's whole quotes in view there stay beside it by
     reference (``kept``) unless quoted or named again; ``partial``: messages open nowhere whose last quote held a part."""
     def codes(addresses: Iterable[str]) -> set:
         return {code for address in addresses for code in (address, "#" + address.rpartition("#")[2])}
@@ -422,6 +439,9 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
     whole = {address for _quote, address, _entry, words in said if words is not None}
     named = {address for address in (*(each[0] for each in his), *(each[1] for each in below))
              if mine and codes([address]).intersection(names)}
+    if (ask := [entry for address, _room, entry in his if address not in whole | named]) and author.get("writer") != "fallback_page":
+        done = settled(root, ask)
+        named |= {format_address(entry[0]) for entry in ask if message_code(entry[0]) in done}
     kept = {address: ref for ref, address, _entry, words in below if words is not None and address not in whole | named}
     parts = {address: entry for _ref, address, entry, _words in below if address not in whole | named | set(kept)}
     seen = open_words(root, ((None, entry) for entry in parts.values() if entry), lineage) if parts else ()

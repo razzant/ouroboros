@@ -41,6 +41,7 @@ import logging
 import os
 import pathlib
 import re
+import sqlite3
 import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -67,10 +68,9 @@ _FACTS = ("SELECT json_group_array(json_array(seq, ts, chat_id)) FROM dialogue W
           "AND seq IN (SELECT value FROM json_each(?))")
 # The owner-facing sentence of ``chat_history``'s ``words`` (tools/control.py), beside the reader it describes.
 WORDS_DESCRIPTION = (
-    "Each item is one alternative (any may match): word prefixes that must all occur, in any order, in one field "
-    "of one row (its text, a card's question, an option, the comment); a quoted part is an exact word or phrase. "
-    "search instead finds a literal piece of the row's rendered text (an id, part of a word, text written "
-    "without spaces).")
+    "Any item may match: word prefixes that must all occur, in any order, in one field of one row (its text, a card's "
+    "question, an option, the comment); a quoted part is an exact word or phrase. My own records and notes with the "
+    "words follow, by room. search instead finds a literal piece (an id, part of a word, text without spaces).")
 
 
 def _room(room_id: Any) -> Optional[int]:
@@ -875,9 +875,11 @@ def _line(hit: Mapping[str, Any], query: WordQuery, rooms: Any) -> str:
                           for field in shown)
 
 
-def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "", order: str = "",
+def words_history(memory: Any, query: WordQuery, *, ctx: Any = None, room: Optional[int], voice: str = "", order: str = "",
                   count: int = 100, offset: int = 0, snapshot: str = "", filters: Mapping[str, str]) -> str:
-    """One page of rows whose typed fields satisfy ``query``, as text (``search`` rendered)."""
+    """One page of rows whose typed fields satisfy ``query``, as text (``search`` rendered). The first page also says what
+    I wrote myself with these words (``own_records``): outside the snapshot, and never in ``search``, whose other
+    reader is the door for outside programs."""
     from ouroboros.dialogue_provenance import RoomLabelResolver
     from ouroboros.memory import chat_history_page_text, chat_history_read_error
 
@@ -909,6 +911,15 @@ def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: 
     for note in found["notes"]:
         header += f" Note: {note}."
     header += f" Read by {found['path']}."
+    mine = ""
+    if not offset and ctx is not None:
+        from ouroboros.own_records import beside_messages
+
+        try:
+            said, mine = beside_messages(ctx, root, query, room=room, voice=voice, order=order, count=count, filters=filters)
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:  # the messages found stand without it
+            said = f"My own records and notes: not read ({type(exc).__name__}), unknown here and not none"
+        header += f" {said}."
     if hits:
         rooms = RoomLabelResolver(root)
         rooms.warm({chat for hit in hits for chat in hit["rooms"]})
@@ -916,4 +927,4 @@ def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: 
     elif not found["observed"]:
         header += ("\n\n(no rows whose words match)" if found["total"] == 0 else
                    "\n\n(no matching rows in the readable part; absence is not established)")
-    return chat_history_page_text(header)
+    return chat_history_page_text(header + mine)
