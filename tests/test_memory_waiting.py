@@ -248,6 +248,7 @@ def test_a_conversation_waits_while_words_where_i_spoke_are_open_and_never_for_a
     """S4: a real conversation waits for its page; a connector-marked bot's event does not."""
     from ouroboros import chat_chain, dialogue_store as ds
     from ouroboros.memory_view_conversations import owed
+    from ouroboros.memory_waiting import text
 
     shared.world(tmp_path)
     ctx = _ctx(tmp_path, "root0001")
@@ -266,6 +267,10 @@ def test_a_conversation_waits_while_words_where_i_spoke_are_open_and_never_for_a
     snapshot = view(tmp_path)
     facts, shown = snapshot.waiting["conversations"], line(snapshot)
     assert facts["count"] == len(owed(snapshot.conversations)) and "conversations whose words no page holds" in shown
+    # How much stays untold in all, which the three largest do not add up to; a view saved without it prints none.
+    assert facts["chars"] == sum(item["chars"] for item in owed(snapshot.conversations)) > 0
+    assert f"conversations whose words no page holds {facts['count']}, ~{facts['chars']} chars in all, oldest " in shown
+    assert "chars in all" not in text({"conversations": {key: value for key, value in facts.items() if key != "chars"}})
     assert "memory_read(room_id='conversations', start=0)" in shown and "'conversation': true" in shown
     listing = _memory_read(ctx, room_id="conversations")
     assert listing.startswith("Conversations whose words no page holds: ") and "repo.2" not in listing
