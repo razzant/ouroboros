@@ -937,8 +937,8 @@ def _manuals_readable(ctx: Any, task: Any = None) -> bool:
     return _actor_reads(ctx, task, "system_repo", BOOK_ENTRYPOINTS["architecture"])
 
 
-def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False) -> Tuple[str, str]:
-    """This actor's connections map (``tool_connections``): Low/Max form, then Nano form."""
+def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False, light: bool = False) -> Tuple[str, str]:
+    """This actor's connections map (``tool_connections``): Low/Max form, then Nano form; ``light``: ``connection_views``."""
     if tool_registry is None:
         return "", ""
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -946,7 +946,7 @@ def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False) 
     try:
         from ouroboros.tool_connections import connection_views
 
-        return connection_views(tool_registry, helper=helper, voice=voice)
+        return connection_views(tool_registry, helper=helper, voice=voice, light=light)
     except Exception as exc:
         log.warning("Failed to build the connections map", exc_info=True)
         text = (f"## Connections\n\nThe connections map could not be built ({type(exc).__name__}; its cause is in "
@@ -1562,6 +1562,7 @@ def build_llm_messages(
         "core_sha256": plan.core_sha256,
         "preferred_mode": plan.preferred_mode,
         "initial_mode": plan.initial_mode,
+        "tool_frame": plan.tool_frame,
         "route_fp": plan.route_fp,
         "evidence_status": plan.status,
         "evidence_stale": plan.stale,

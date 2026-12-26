@@ -179,6 +179,7 @@ ouroboros/realtime_item_echo.py — compares an item that OpenAI or xAI confirms
 ```
 ouroboros/context.py — reads a task's sources once and builds its first request: system prompt, constitution, memory, skills, runtime facts (§6.6 "What stands in view at a start")
 ouroboros/context_fit.py — draws a task's sources in Max, Low or Nano, whichever the route's window can hold (§6.6 "How a request is sized")
+ouroboros/start_frames.py — lets the texts of my tools step aside in a small window, and plans a first send below a size once refused (§6.6 "What yields first at a start")
 ouroboros/context_measurement.py — estimates how many tokens a prepared request takes and what room the reply has (§6.6 "How a request is sized")
 ouroboros/context_anchor.py — sizes the next request from the last one the model accepted in the same task (§6.6 "How a request is sized")
 ouroboros/context_window.py — settles a route's window from my human's setting, the server's word and past answers (§6.6 "How a request is sized")

@@ -251,7 +251,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
                               else getattr(plan, "start", None) or ("", "")),
         "context_observations": {key: value for key in _CONTEXT_OBSERVATION_KEYS
                                  if (value := getattr(ctx, key, None)) is not None},
-        "round_idx": round_idx, "tool_schemas": tool_schemas,
+        "round_idx": round_idx, "tool_schemas": tool_schemas, "tool_frame": getattr(plan, "tool_frame", ""),
         **capture_schema_choices(ctx),
         "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []), "owner_evidence": list(getattr(ctx, "_owner_evidence", None) or ()),
         "sleep_interaction_seen": dict(getattr(ctx, "_sleep_interaction_seen", None) or {}),
