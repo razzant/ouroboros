@@ -15,6 +15,7 @@ import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolH
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { endWords, settleWords } from './helper_words.js';
+import { taskReasonPhrase } from './task_reason_words.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
@@ -333,7 +334,7 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         if (slot.lentCause) summary = summarizeSubagentCardFrame(evt, childId, { ...facts, ...slot.lentCause }, rawTs);
         Object.assign(summary, slot, { attempt }, slot.childCauseTs && { report: undefined, fullOutput: '', truncated: false });
         // What a carrier leaves out is no finding: the run's receipt and a cause it does not name are in the result.
-        if (evt.told_in_short) Object.assign(summary, { executorChip: undefined, ...(!summary.childFailure?.priority && { childFailure: undefined }) });
+        if (evt.told_in_short) Object.assign(summary, { executorChip: undefined, ...(namesNoCause(summary.childFailure) && { childFailure: undefined }) });
         if (slot.timelineOnly) {
             summary.lent = lendEarlierWords(record, summary, attempt);
             return Boolean(summary.report && queueTaskLiveUpdate(summary, childId, rawTs));
@@ -348,12 +349,10 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
 }
 
 // The carrier of a helper that has no row on its page (`task_evidence` with no tool evidence, CLIENT_CONTRACT §5) tells its
-// ending in short: the status, the host's own phase and the reason. Its report, its run's receipt and what else its cause
-// says stay in its result. Where it leaves the axes there too, the card reads that phase as the axes it stands for; a
-// Stopped one is read from its status.
+// ending in short: its status and the facts of its cause. Its report, its run's receipt and an error's own words stay in its
+// result, so a carrier whose facts name no cause does not prove that none was recorded.
 const toldInShort = (evt) => evt.system_type === 'task_evidence' && !evt.tool_evidence;
-const SHORT_AXES = { done: { lifecycle: { status: 'completed' } }, error: { objective: { status: 'fail' } },
-    warn: { lifecycle: { status: 'completed' }, execution: { status: 'best_effort' } } };
+const namesNoCause = (failure) => ['cause_unrecorded', 'reason_undescribed'].some((code) => failure?.source.value === taskReasonPhrase(code));
 
 // Present a child's own terminal source through the existing subagent lifecycle path. The frame carries the
 // cause facts the source actually stated and only the text it actually carries: a fact or a word the source did
@@ -374,7 +373,7 @@ export function terminalChildFrame(childId, info, evt, phase = taskTerminalPhase
         // Only the text this frame carries.
         ...Object.fromEntries(['result', 'trace_summary', 'error'].filter((key) => evt[key]).map((key) => [key, evt[key]])),
         ...cardMetaKeys(evt),
-        ...(toldInShort(evt) && { told_in_short: true, outcome_axes: evt.outcome_axes || SHORT_AXES[phase] }),
+        ...(toldInShort(evt) && { told_in_short: true }),
         task_attempt: attempt, enrichChildOutput: evt.enrichChildOutput,
         // The host projects the selection from the frozen snapshot, in history and in a missed frame's detail.
         requested_executor_route: selectedRoute(evt.requested_executor_route) || undefined,
