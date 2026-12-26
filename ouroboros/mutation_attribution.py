@@ -41,7 +41,7 @@ from ouroboros.task_store import patch_document
 from ouroboros.tree_reading import (
     OBSERVE_SEC, TreeUnlisted, changed_tree, fingerprint_matches, git_path_fingerprints, path_fingerprints, untouched_since,
 )
-from ouroboros.utils import path_for_prose, safe_relpath, utc_now_iso
+from ouroboros.utils import json_dumps_utf8, path_for_prose, safe_relpath, utc_now_iso
 
 MUTATION_EVIDENCE_VERSION = 1
 _GIT_SURFACE_TYPES = frozenset({"system_repo", "external_workspace"})
@@ -943,12 +943,12 @@ def resolve_attributed_git_paths(
         copy = evidence.setdefault("copy", {"basis": {"kind": "unrecorded"}})
     gaps = blockers if copy is not None and set(blockers) <= {"baseline_stale", "baseline_surface_missing"} else []
     if blockers and not (gaps and explicit_paths is not None):
-        named = f": paths={json.dumps(evidence.get('uncertain') or [], ensure_ascii=False)}" if evidence.get("uncertain") else ""
+        unread = evidence.get("unread")
+        named = f": paths={json_dumps_utf8(evidence['uncertain'], ensure_ascii=False)}" if evidence.get("uncertain") else ""
         return [], evidence, (
-            "⚠️ GIT_ATTRIBUTION_BLOCKED: clean task attribution is unavailable "
-            f"({', '.join(blockers)}). Automatic staging is disabled; preserve the "
-            "unattributed changes and resolve the evidence conflict before review."
-            + (f" Not read in time: {', '.join(evidence['unread'])}." if evidence.get("unread") else "")
+            f"⚠️ GIT_ATTRIBUTION_BLOCKED: automatic staging is disabled ({', '.join(blockers)}). "
+            "Preserve the unattributed changes and resolve the evidence conflict before review."
+            + (f" Not read: {json_dumps_utf8(unread, ensure_ascii=False)}." if unread else "")
             + (" To send this body candidate's composition to review with this gap "
                f"disclosed, name its paths explicitly{named}." if gaps else "")
         )
