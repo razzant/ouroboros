@@ -768,18 +768,12 @@ export function createChatDecision({
     // The protected form of an integration-secret request: no draft storage, no free answer.
     const secretForms = createSecretRequestForms({ apiFetch, showToast, accept: acceptReceipt, paintHead: paintQuestionHead,
         canUse: card => !disposed && !held(card), confirm: confirmLook });
-    function submitAnswer(card, quiz, index, comment, _settle = setCardState, action = 'answer') {
-        if (action !== 'answer') {
-            if (card.dataset.submission) return;
-            return submitOtherQuizAction(card, quiz, index, comment, _settle, action);
-        }
-        submissions.submit(card, quiz, index, String(comment || ''));
-    }
-
-    async function submitOtherQuizAction(card, quiz, index, comment, settle = setCardState, action = 'answer') {
-        if (card.dataset.pending === '1' || held(card)) return;
+    // An answer goes out through `submissions`; these are the card's two other requests: `{ action: 'close', reason }`
+    // closes the question without one, `{ action: 'dismiss' }` stops counting one whose delivery stayed unknown.
+    async function submitOtherQuizAction(card, request) {
+        if (card.dataset.submission || card.dataset.pending === '1' || held(card)) return;
+        const { action } = request, { taskId, quizId } = card.dataset;
         card.dataset.pending = '1';
-        const text = String(comment || '');
         // STABLE per-card idempotency key: a retry after a transient failure
         // must replay the SAME request, or the server-side first-wins latch
         // reads the retry as a competing second answer.
@@ -800,12 +794,8 @@ export function createChatDecision({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     request_id: card.dataset.requestId,
-                    decision_id: `quiz:${quiz.taskId}:${quiz.quizId}`,
-                    // Omitted, never null: no option means the owner took none
-                    // of them and the comment carries the whole answer.
-                    ...(Number.isInteger(index) ? { option_index: index } : {}),
-                    ...(action === 'close' ? { action, reason: text } : action === 'dismiss' ? { action }
-                        : text ? { comment: text } : {}),
+                    decision_id: `quiz:${taskId}:${quizId}`,
+                    ...request,
                 }),
             });
             let body = null;
@@ -815,15 +805,15 @@ export function createChatDecision({
                     if (body?.ok !== true || body.state !== 'answered' || body.question_delivery?.dismissed !== true) {
                         showToast('Removal confirmation unavailable. Check the question before retrying.', 'error'); return;
                     }
-                    observe({ ...body, task_id: quiz.taskId, quiz_id: quiz.quizId });
-                    settle(card, 'answered', Number.isInteger(body.answered_index) ? body.answered_index : null); return;
+                    observe({ ...body, task_id: taskId, quiz_id: quizId });
+                    setCardState(card, 'answered', Number.isInteger(body.answered_index) ? body.answered_index : null); return;
                 }
                 if (action === 'close') {
                     if (body?.ok !== true || body.state !== 'closed' || !String(body.closed_reason || '').trim()) {
                         showToast('Closure confirmation unavailable. Check the question before retrying.', 'error'); return;
                     }
-                    observe({ ...body, task_id: quiz.taskId, quiz_id: quiz.quizId });
-                    settle(card, 'closed', null); return;
+                    observe({ ...body, task_id: taskId, quiz_id: quizId });
+                    setCardState(card, 'closed', null); return;
                 }
             }
             const status = res ? res.status : 0;
@@ -836,8 +826,8 @@ export function createChatDecision({
                 // the local draft must not survive as the displayed record.
                 if (typeof body.comment === 'string' && body.comment) card.dataset.ownerComment = body.comment;
                 else delete card.dataset.ownerComment;
-                observe({ ...body, task_id: quiz.taskId, quiz_id: quiz.quizId });
-                settle(card, body.state, answered);
+                observe({ ...body, task_id: taskId, quiz_id: quizId });
+                setCardState(card, body.state, answered);
                 showToast(action === 'dismiss' ? 'This answer no longer waits on an unknown delivery.'
                     : body.state === 'answered' ? 'Already answered.' : 'This question is no longer open.', 'error');
                 return;
@@ -1031,8 +1021,7 @@ export function createChatDecision({
                 remove.type = 'button';
                 remove.className = 'chat-quiz-dismiss btn btn-sm btn-default';
                 remove.textContent = dismissQuestionWords();
-                remove.addEventListener('click', () => submitAnswer(card,
-                    { taskId: card.dataset.taskId, quizId: card.dataset.quizId, options: [] }, null, '', setCardState, 'dismiss'));
+                remove.addEventListener('click', () => submitOtherQuizAction(card, { action: 'dismiss' }));
                 card.append(remove);
                 changed = true;
             } else if (!removable && remove) {
@@ -1212,7 +1201,7 @@ export function createChatDecision({
                 if (!ANSWERABLE_QUIZ_STATES.includes(card.dataset.state)) return;
                 // A typed remark rides WITH the click: the owner picked this
                 // option and said why, one answer, one request.
-                submitAnswer(card, quiz, index, commentText());
+                submissions.submit(card, quiz, index, commentText());
             });
             optionsBox.append(btn);
         });
@@ -1229,8 +1218,8 @@ export function createChatDecision({
         // re-enables it, or gives its box to a recorded answer.
         else if (complete && (ANSWERABLE_QUIZ_STATES.includes(quiz.state) || (mirror?.needsValidation && quiz.state === 'unknown')))
             commentField = appendQuestionReplyControls(card, quiz, { onDomWrite,
-                submit: text => submitAnswer(card, quiz, null, text),
-                close: reason => submitAnswer(card, quiz, null, reason, setCardState, 'close') });
+                submit: text => submissions.submit(card, quiz, null, text),
+                close: reason => submitOtherQuizAction(card, { action: 'close', reason }) });
 
         // The signature line: what the agent keeps doing while the owner has
         // not answered — and, once the card settles, the record of the path
