@@ -1911,7 +1911,7 @@ def test_short_remote_poll_shares_transport_budget_with_live_facts_and_leaves_fu
     def request(method, path, *, timeout_sec=None, headers=None):
         nonlocal now
         assert method == "GET"
-        assert headers == ({"X-Claudexor-Account-Credits": "1"} if path == route else None)
+        assert headers == ({"X-Claudexor-Account-Credits": "1", "X-Claudexor-Failure-Codes": "4"} if path == route else None)
         calls.append((path, timeout_sec))
         if path == route:
             now += 1

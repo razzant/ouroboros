@@ -570,7 +570,7 @@ def _provider_unavailable_result(
                 terminal_reason = "deadline_exhausted"
             elif ctx.accumulated_usage.get("reason_code") == "context_overflow":
                 terminal_reason = size_refusal_cause(ctx.accumulated_usage)
-        if wall:
+        if wall or no_call == "same_route_refusal_no_resend":
             _finalize_forced_services(ctx, llm_trace)
             _drain_forced_owner_directives(ctx, llm_trace)
         if record or lost or ctx.accumulated_usage.get("execution_status") is not None:  # an exact Pause drops the stamp, not the loss
