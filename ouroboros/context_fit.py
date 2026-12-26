@@ -1232,12 +1232,38 @@ def build_context_fit_plan(
     reasoning_effort: str = "",
     nano_base: Optional[Tuple[str, ...]] = None,
     tool_registry: Any = None,
-    tool_frame: str = "", settled: Optional[Tuple[Dict[str, Any], Any]] = None,
 ) -> ContextFitPlan:
+    """The start a task sends: the ordinary one, or in a small window the lighter one my tellings need
+    (``start_frames.lighter_start``), built on the route answer the first one read. A restored work takes the frame of
+    tools it was saved with. ``nano_base``: a live call's own Nano tools (``_view_projections``)."""
+    def built(tool_frame: str, settled: Any = None) -> Tuple[ContextFitPlan, SimpleNamespace]:
+        view, schemas = framed(core, tool_schemas, tool_frame, tool_registry, task) if tool_frame else (core, tool_schemas)
+        plan, state = _fitted_start(env, view, task, preferred_mode=preferred_mode, route_resolver=route_resolver,
+                                    tool_schemas=schemas, reasoning_effort=reasoning_effort, nano_base=nano_base,
+                                    tool_registry=tool_registry, settled=settled)
+        return replace(plan, tool_frame=tool_frame), state
+
+    saved = (core.held_note_resume or {}).get("tool_frame") if tool_registry is not None else None
+    plan, state = built(saved or "")
+    return lighter_start(plan, tool_schemas, tool_registry, state.levels, lambda frame: built(frame, state)[0])
+
+
+def _fitted_start(
+    env: Any,
+    core: ContextCore,
+    task: Dict[str, Any],
+    *,
+    preferred_mode: str,
+    route_resolver: Callable[..., Tuple[Dict[str, Any], Any]],
+    tool_schemas: Optional[List[Dict[str, Any]]],
+    reasoning_effort: str,
+    nano_base: Optional[Tuple[str, ...]],
+    tool_registry: Any,
+    settled: Optional[SimpleNamespace],
+) -> Tuple[ContextFitPlan, SimpleNamespace]:
     """Capture route facts, choose the frame and fit one start view, measured in the shape the route's provider and the
-    first send's ``reasoning_effort`` give the request (``context_measurement._request_shapes``); ``nano_base``: a live call's own Nano
-    tools (``_view_projections``). ``tool_frame`` with the ``settled`` route answer: the same start built again with lighter tool
-    texts (``start_frames.lighter_start``); a restored work takes the frame it was saved with."""
+    first send's ``reasoning_effort`` give the request (``context_measurement._request_shapes``). Returned with what it
+    read of the route; ``settled``, that state of an earlier build, answers without a second question."""
     requested = str(preferred_mode or "").strip().lower()
     preferred = requested if requested in {"low", "max", "nano"} else "max"
 
@@ -1254,9 +1280,6 @@ def build_context_fit_plan(
     view_kind = DENSITY_VIEW_KINDS.get(role, role)
     # Select density before the single start walk, comparing the whole captured request at the size that can be sent.
     current_messages = (restored := core.held_note_resume or {}).get("messages")
-    ordinary_core, ordinary_schemas = core, tool_schemas
-    if tool_frame := tool_frame or tool_registry is not None and restored.get("tool_frame") or "":
-        core, tool_schemas = framed(core, tool_schemas, tool_frame, tool_registry, task)
     fresh_chat = (bool(task.get("_is_direct_chat")) and view_kind == "owner_turn" and preferred in {"max", "low"}
                   and not restored and not getattr(route_resolver, "route_fields", None) and nano_base is None)
     if (saved_schemas := restored.get("tool_schemas")) is not None:
@@ -1313,7 +1336,7 @@ def build_context_fit_plan(
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio, density_scope=tokenizer,
                                known_window=window_record.usable is not None, start_limit=start_limit, cold_sample=getattr(forms, "cold_sample", None),
-                               cold_parts=getattr(forms, "cold_parts", None),
+                               cold_parts=getattr(forms, "cold_parts", None), levels=levels,
                                sized=(composed, offered, sized[key]), tool_frames=frames, api_surface=api, priced=priced,
                                walked=(limits, window_record.admitted_floor, output_reserve, working_reserve, ratio, tokenizer,
                                        _custom_ladder(provider, reasoning_effort, api), key[3:],
@@ -1377,7 +1400,7 @@ def build_context_fit_plan(
             raise
 
     early = settled is None and isinstance(route_resolver, RouteQuestion)  # it times its own wait (``fit.route_wait``) and read
-    state = frame(*settled or answer(lambda: route_resolver(task, allow_fetch=True) if early else timed(
+    state = frame(*(settled.route, settled.evidence) if settled else answer(lambda: route_resolver(task, allow_fetch=True) if early else timed(
         "fit.route", route_resolver, task, allow_fetch=True)))
     refused = None
     try:
@@ -1490,7 +1513,7 @@ def build_context_fit_plan(
         "reference_sources": [(book.book_id, source.source_path, source.sha256)
                               for book in core.reference_books for source in (book.entrypoint, *book.chapters)],
     }
-    plan = ContextFitPlan(
+    return ContextFitPlan(
         view_kind=view_kind, cold_sample=state.cold_sample,  # carried to this start's first send
         core_sha256=core_fingerprint(core_payload, core.memory_view),
         preferred_mode=preferred,
@@ -1521,9 +1544,6 @@ def build_context_fit_plan(
         start_nano_base=nano_base, start_standing_pins=configured_standing_tools(), start_reasoning_effort=reasoning_effort,
         start=started(contents, initial_mode), first_contact=first_contact,
         **(started_in_nano(window_record, output_reserve, state.ratio) if initial_mode == "nano" != preferred else {}),
-        first_contact_normal=normal_start, tool_frame=tool_frame,
+        first_contact_normal=normal_start,
         start_index_forms=index_priced[0] if index_priced else None,
-    )
-    return plan if tool_frame else lighter_start(plan, ordinary_schemas, tool_registry, levels, lambda lighter: build_context_fit_plan(
-        env, ordinary_core, task, preferred_mode=preferred_mode, route_resolver=route_resolver, tool_schemas=ordinary_schemas,
-        reasoning_effort=reasoning_effort, tool_registry=tool_registry, tool_frame=lighter, settled=(state.route, state.evidence)))
+    ), state
