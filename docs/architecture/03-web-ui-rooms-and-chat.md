@@ -227,6 +227,8 @@ If a complete list no longer names a root, or a complete list of members no long
 
 Each helper has its own card, keyed by its task id, inside its parent's card; its answer stays on its own card. A review creates no helper card. A helper's card starts closed unless the saved preference `nested_subagents_expanded`, set only through `POST /api/ui/preferences`, opens it. One that my human opened or closed keeps that state as long as the page holds the card. The host's notice that a helper has ended can carry a copy of the helper's answer. The notice hides this copy only while the answer itself stands in the same card, matched by delivery id, task and stated attempt (`copiedAnswer`, CLIENT_CONTRACT §5).
 
+**A helper's line.** `helper_words.js` keeps one line for each helper, on its card and under its name on the map: the newest of its own words and of those of the outside agent it watches, by the time they were said, whether a frame, the state or a page of the history brings them. Words of an earlier attempt leave it. When the helper ends, its report or the cause takes the line; if the ending says neither, the last words stay.
+
 `task_map.js` draws the map of a tree (DESIGN §5). The lines that the map draws from the root to its helpers are the **fork**. In one step with the reading position it writes three attributes:
 
 | Attribute | Where | Values |
@@ -235,7 +237,7 @@ Each helper has its own card, keyed by its task id, inside its parent's card; it
 | `data-map-place` | each helper's card | `plate` for the selected one; `path` for the helpers between it and the root; `off` for all others |
 | `data-band` | the root's card | set while the root's commands stand beside the fork |
 
-Commands move beside the fork when it extends more than one button height below the root's words, and back only when it no longer extends below them. This keeps line wraps from moving the buttons. Picking a helper, opening Team or going back keeps the root's card in place. During a button press or while a card menu is open, only the drawing of helpers, the height of open notes and the root's helper count wait. An unchanged view writes nothing. `task_map_layout.js` picks rows; `task_map_roster.js` draws the searchable Team list. Only the selected helper's card is visible, so a quote, search hit or link to a work first selects that helper via the map's `surface()` (`chat_history_reveal.js`, `room_work.js`).
+Commands move beside the fork when it extends more than one button height below the root's words, and back only when it no longer extends below them. This keeps line wraps from moving the buttons. Picking a helper, opening Team or going back keeps the root's card in place. During a button press or while a card menu is open, only the drawing of helpers, the height of open notes and the root's helper count wait; the words in the rows do not. An unchanged view writes nothing. `task_map_layout.js` picks the rows, `task_map_rows.js` draws them; `task_map_roster.js` draws the searchable Team list. Only the selected helper's card is visible, so a quote, search hit or link to a work first selects that helper via the map's `surface()` (`chat_history_reveal.js`, `room_work.js`).
 
 If nothing is known about a helper's phase, its card may show `Queued` once the scheduler has accepted it. A request, a replay or a late acceptance never overwrites known activity.
 

@@ -34,6 +34,7 @@ Works, questions and cards (§3.1)
   work_portal.js, task_episodes.js, project_handoff.js — a work's card in Main that leads to its Project, the works that Continue started after it, the receipt that a work was moved to a Project
   project_answer.js — rows about Projects in Main with the folded answer
   task_map*.js — the map of a tree and the Team list (DESIGN §5)
+  child_lineage.js, helper_words.js — who the helpers of a work are, in the order they were created; the one line that each of them says
   chat_cards.js, card_components.js, card_frames.js — cards that update while shown ("living cards") and the sandboxed frames of their apps (CLIENT_CONTRACT §5)
   project_reference.js, task_reference.js — the one way to a Project from anywhere on the page, and from a page to the card of a task (DESIGN)
   project_activity.js, work_status.js, status_mark.js — the marks and words for rooms, from the server's `rooms` and `works`
