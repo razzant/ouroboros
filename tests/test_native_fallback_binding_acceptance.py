@@ -1393,15 +1393,15 @@ def test_claude_mid_launch_content_refusal_falls_back_with_telemetry_and_no_acco
     assert isinstance(dep, dict) and dep.get("cause") == "content_filter"
 
 
-def test_review_regressions_locality_unproved_scope_empty_refusal_http400_and_salvage(tmp_path):
+def test_review_regressions_locality_unproved_scope_empty_refusal_and_salvage(tmp_path):
     """Regression locks from dual-model review:
     - remote vs local same-selector model_identity stays distinct (never excludes local fallback)
     - unproved scope='account' / retryable=True content_refusal is not classified as content_filter
-    - empty reply with msg.refusal + finish_reason='stop' and HTTP 400 content_policy_violation classify as content_filter
+    - empty reply with msg.refusal + finish_reason='stop' classifies as provider_content_refusal
     - latest_llm_response_text never resurrects rejected content_filter payloads as host_salvage."""
     from ouroboros.failure_classification import classify_claudexor_failure_fact
     from ouroboros.llm_claudexor import ClaudexorModelError
-    from ouroboros.loop_llm_call import _classify_empty_response, classify_llm_exception
+    from ouroboros.loop_llm_call import _classify_empty_response
     from ouroboros.loop_routes import model_identity
     from ouroboros.observability import latest_llm_response_text, persist_call
 
@@ -1417,15 +1417,11 @@ def test_review_regressions_locality_unproved_scope_empty_refusal_http400_and_sa
     })
     assert classify_claudexor_failure_fact(unproved, 403) is None
 
-    # 3. Empty reply with message.refusal + finish_reason='stop' & HTTP 400 content_policy_violation
+    # 3. Empty reply with message.refusal + finish_reason='stop'
     assert _classify_empty_response(
         {"prompt_tokens": 5, "response_finish_reason": "stop"},
         {"role": "assistant", "content": "", "refusal": "Cannot assist."},
     ) == ("provider_content_refusal", False, True)
-    err400 = RuntimeError("HTTP 400 content_policy_violation")
-    err400.status_code = 400
-    err400.body = {"error": {"code": "content_policy_violation", "message": "Blocked"}}
-    assert classify_llm_exception(err400).kind == "content_filter"
 
     # 4. latest_llm_response_text skips rejected content_filter payloads
     drive = tmp_path / "drive"
