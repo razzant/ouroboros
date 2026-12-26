@@ -368,6 +368,7 @@ ouroboros/win_hosting_copy.py — writes the steps of a Setup as text to paste i
 ouroboros/win_hosting_keys.py — lists the SSH keys that Ouroboros added to this Windows account and takes one back (§12.1 "A Windows computer that accepts connections")
 ouroboros/win_hosting_passkeys.py — keeps up to eight passkeys in `state/win_hosting_passkeys.json` and checks their answers (§12.1 "A Windows computer that accepts connections")
 ouroboros/platform_layer.py — gives one set of calls for locks, processes and signals on Windows, macOS and Linux (§1 "Platform substrate")
+ouroboros/platform_lock_stamp.py — writes and reads the owner and the mark of a completed kernel lock (§1 "Platform substrate")
 ouroboros/platform_win32_abi.py — declares the Windows system calls with their exact types (§1 "Platform substrate")
 ouroboros/platform_darwin_abi.py — asks the macOS kernel when a process was born, how a folder is spelled, and to stay awake (§1 "Platform substrate")
 ouroboros/platform_process_target.py — holds on to one exact process, so that a later stop hits no other with its number (§1 "Platform substrate")

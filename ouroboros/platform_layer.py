@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, List, Optional
+from ouroboros import platform_lock_stamp
 from ouroboros.git_selection import keep_reached_git
 from ouroboros.platform_darwin_abi import (  # noqa: F401 — platform facade
     app_location_labels, is_unstable_macos_app_path, local_boot_witness, start_token,
@@ -245,7 +246,6 @@ def _lock_identity(target: "int | pathlib.Path") -> tuple:
 # Other errors fail closed (ARCHITECTURE §1 "Platform substrate").
 _LOCK_HELD_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK})
 _LOCK_UNSUPPORTED_ERRNOS = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS})
-_POSIX_LOCK_WON = b"ouroboros_flock=won"  # stamp slot value: a COMPLETED kernel acquisition, never a creator's intent
 _WIN32_LOCK_ERRNOS = {33: errno.EAGAIN, 1: errno.ENOSYS, 50: errno.EOPNOTSUPP}  # violation = held; invalid function / not supported = no byte-range locks here
 _KERNEL_LOCK_TIER: dict = {}  # lock directory -> (kernel locks enforced there, the errno that selected the name tier or None)
 _KERNEL_LOCK_TIER_LOCK = threading.Lock()  # one probe per directory, one verdict for every thread
@@ -293,11 +293,10 @@ def _birth(pid: int) -> str:
     return own_kernel_birth() if pid == os.getpid() else process_kernel_birth(pid) or ""
 
 
-def _born_apart(pid: int, fields: List[bytes]) -> bool:
+def _born_apart(pid: int, born: str) -> bool:
     """Whether the living process of a stamp's number is proved another than its writer (``birth=``, the second field)."""
     from ouroboros.process_identity import different_birth
 
-    born = fields[1][6:].decode("ascii", "replace") if fields[1:] and fields[1].startswith(b"birth=") else ""
     return bool(born) and different_birth(_birth(pid), born)
 
 
@@ -325,18 +324,16 @@ def acquire_exclusive_file_lock(
     if not enforced and _KERNEL_LOCK_TIER.get(os.path.realpath(str(lock_path.parent)), (False, None))[1] in refuse_name_tier_errnos:
         log.warning("Name-tier lock refused by caller policy at %s: no lock taken", lock_path)
         return report("name_tier_refused")
-    mark_owner = owner_aware_stale and enforced and not IS_WINDOWS
+    mark_owner = owner_aware_stale and enforced
+    stamp_birth = owner_aware_stale and (IS_WINDOWS or not enforced) and _BIRTH_IN_STAMP
     deadline = time.monotonic() + timeout_sec
     repeats = 4 if IS_WINDOWS and timeout_sec <= 0 else 0  # of an ambiguous refusal; a call that waits polls anyway
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
             stamp = (metadata or f"pid={os.getpid()} ts={time.time()}\n").encode("utf-8")
-            if owner_aware_stale and not mark_owner and _BIRTH_IN_STAMP and (born := _birth(os.getpid())):  # tells a reused number
-                stamp = re.sub(rb"^pid=\d+", lambda own: own[0] + f" birth={born}".encode(), stamp)
-            mark_slot = stamp.partition(b"\n")[0].find(b" ") + 1 if mark_owner and stamp.startswith(b"pid=") else 0
-            if mark_slot:  # the marker rides as the stamp's second token (legacy readers skip it)
-                stamp = stamp[:mark_slot] + b"ouroboros_flock=... " + stamp[mark_slot:]  # placeholder, never won
+            stamp, mark_slot = platform_lock_stamp.prepare(
+                stamp, birth=_birth(os.getpid()) if stamp_birth else "", mark=mark_owner, windows=IS_WINDOWS)
             try:  # Publish the PID before flock so a reclaimer need not judge a fresh file empty.
                 written = os.write(fd, stamp)
                 while mark_slot and 0 < written < len(stamp) and (count := os.write(fd, stamp[written:])) > 0:
@@ -358,7 +355,7 @@ def acquire_exclusive_file_lock(
                     if mark_slot and written == len(stamp):
                         # A refused or partial fill leaves the held lock unmarked (PERSISTENCE).
                         with contextlib.suppress(OSError):
-                            os.pwrite(fd, _POSIX_LOCK_WON, mark_slot)
+                            platform_lock_stamp.complete(fd, mark_slot, windows=IS_WINDOWS)
                     report("acquired")
                     return fd
                 if not won or not named:
@@ -377,7 +374,7 @@ def acquire_exclusive_file_lock(
             report("permission" if permission_refused else "contention", creation_error if permission_refused else None)
             probe = evicting = winerror = None
             try:
-                if mark_owner or (enforced and writable_stale_probe):
+                if (mark_owner and not IS_WINDOWS) or (enforced and writable_stale_probe):
                     with contextlib.suppress(PermissionError, IsADirectoryError):
                         probe = os.open(str(lock_path), os.O_RDWR)  # NFS may require this for LOCK_EX.
                 if probe is None:
@@ -389,13 +386,11 @@ def acquire_exclusive_file_lock(
                     judged = _lock_identity(probe)
                     if not judged:
                         return report("identity_unreadable")
-                    # The bounded header precedes the free-form target (also used by _lock_holder).
-                    fields = os.read(probe, 512).partition(b"\n")[0].partition(b" target=")[0].split()
-                    owner_pid = ([int(f[4:]) for f in fields if f.startswith(b"pid=") and f[4:].isdigit()] or [0])[-1]
+                    owner_pid, born, completed = platform_lock_stamp.read(os.read(probe, 512), windows=IS_WINDOWS)
                     stale = (time.time() - judged[2] / 1e9) > stale_sec
                     if owner_aware_stale and owner_pid > 0:
-                        stale = (mark_owner and fields[1:2] == [_POSIX_LOCK_WON] or not pid_is_alive(owner_pid)
-                                 or _born_apart(owner_pid, fields))  # still needs the same-inode flock below
+                        stale = (mark_owner and completed or not pid_is_alive(owner_pid)
+                                 or _born_apart(owner_pid, born))  # still needs the same-file kernel lock below
                     if stale and enforced:
                         try:
                             file_lock_exclusive_nb(probe)
@@ -466,7 +461,7 @@ def _unlink_lock_path(lock_path: pathlib.Path, held: Optional[tuple]) -> None:
                 time.sleep(0.005)
                 continue
             if not isinstance(exc, FileNotFoundError):
-                log.debug("Failed to unlink lock file %s", lock_path, exc_info=True)
+                log.warning("Failed to unlink lock file %s", lock_path, exc_info=True)
             return
 
 
