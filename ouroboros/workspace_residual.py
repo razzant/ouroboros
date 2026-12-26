@@ -914,11 +914,13 @@ _NOT_FROZEN: set = set()  # copies this process could not prove unchanged (``_fr
 
 def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any]:
     """``safe_checkout_work`` of a seat's copy whose repository is gone (its project was deleted): no change, when the
-    copy still is the tree its review froze, every file of it and none beside it but the evidence folders; else ``{}``.
-    Git names a tree by its content, so the copy's own files, read as Git reads them (by the tree's own attributes),
-    answer without one object of that repository. Git only warns about what it leaves out (a folder it cannot open, a
-    repository inside, a name it refuses), so any word of it leaves the copy unproven. That reads the whole copy, so a
-    process that could not prove it does not ask again: neither the copy nor the tree moves any more."""
+    copy still is the tree its review froze, every file of it and none beside it but the two evidence folders, which are
+    saved whole; else ``{}``. Git names a tree by its content, so the copy's own files answer without one object of that
+    repository. They are read as Git reads them, by the tree's own attributes, for a checkout may write other line endings
+    than the tree holds; the attributes that would hide words (``$Id$``, another encoding) are switched off. Git only
+    warns about what it leaves out (a folder it cannot open, a repository inside, a name it refuses), so any word of it
+    leaves the copy unproven. That reads the whole copy, so a process that could not prove it does not ask again: neither
+    the copy nor the tree moves any more."""
     from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME
     from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS
     from ouroboros.subagent_worktrees import payload_capture_git_env
@@ -928,12 +930,16 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
     _NOT_FROZEN.add(str(area))  # until proven below: a read that fails or runs out of time is not repeated every pass either
     apart = [f"--exclude=/{name}/" for name in (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)]
     with payload_capture_git_env(area) as env:
+        rules = pathlib.Path(env["GIT_DIR"], "info", "attributes")  # over the tree's own
+        rules.parent.mkdir(exist_ok=True)
+        rules.write_text("* -ident !working-tree-encoding\n", encoding="utf-8")
         _git(area, "read-tree", "--empty", env=env)
         listed = _git(area, "ls-files", "--others", "-z", *apart, env=env)
         read = _git(area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, input_bytes=listed.stdout)
         tree = _git(area, "write-tree", "--missing-ok", env=env).stdout.decode("ascii", "replace").strip()
-    if listed.stderr or read.stderr or tree != (marker.get("source") or {}).get("tree") or not (area / ".git").is_file():
-        return {}  # the last: a reviewer made the copy a repository of its own
+    if (listed.stderr or read.stderr or tree != (marker.get("source") or {}).get("tree")
+            or not stat.S_ISREG(os.lstat(area / ".git").st_mode)):  # a reviewer made the copy a repository of its own
+        return {}
     _NOT_FROZEN.discard(str(area))
     return {"tracked": [], "untracked": [], "ignored": [], "tip": tree}
 
@@ -959,7 +965,7 @@ def prepare_review_seat_release(
     there). A copy its removal left half way goes on that receipt. Run by terminal release and pruning, never by a live
     thread's next turn, which replaces its predecessor's copy directly."""
     from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME, INSTALLATION_SETTINGS_GAP, retain_named_evidence
-    from ouroboros.review_checking import CheckingAreaUnavailable, _capture_directory
+    from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS, CheckingAreaUnavailable, _capture_directory
     from ouroboros.subagent_worktrees import _force_rmtree
     from ouroboros.utils import atomic_write_json
 
@@ -999,7 +1005,8 @@ def prepare_review_seat_release(
                 evidence = _capture_directory(home, marker)
             evidence.mkdir(parents=True)
             generation = evidence
-            named = retain_named_evidence(area, evidence / "files", gaps)
+            named = [row for folder in (EVIDENCE_DIRNAME, *(_IGNORED_EVIDENCE_DIRS if gone else ()))
+                     for row in retain_named_evidence(area, evidence / "files", gaps, folder=folder)]
             ignored = [rel for rel in ignored if rel.split("/", 1)[0] != EVIDENCE_DIRNAME]
             prefix, slot = "sole-", f"{home.name}:{area}:{marker.get('created_at')}"
         else:

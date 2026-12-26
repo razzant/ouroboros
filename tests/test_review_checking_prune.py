@@ -1879,12 +1879,12 @@ AWKWARD = ((".gitattributes", b"*.cmd text eol=crlf\n"), ("run.cmd", b"@echo off
            ("\u0437\u0430\u043c\u0435\u0442\u043a\u0430.txt", b"note\n"))
 
 
-def _orphaned(tmp_path, first=lambda copy: None):
+def _orphaned(tmp_path, first=lambda copy: None, files=()):
     """``(root, copy)``: the author's project, and with it the repository the copy was cut from, was deleted meanwhile, after
-    what FIRST did in the copy."""
+    what FIRST did in the copy. FILES join the project's."""
     from ouroboros.subagent_worktrees import _force_rmtree
 
-    root, source = _candidate(tmp_path, AWKWARD)
+    root, source = _candidate(tmp_path, (*AWKWARD, *files))
     area = Path(rc.prepare_seat_area(root, TASK, "op-1", source))
     assert (area / "run.cmd").read_bytes() == b"@echo off\r\n"
     first(area)
@@ -1893,15 +1893,16 @@ def _orphaned(tmp_path, first=lambda copy: None):
 
 
 @pytest.mark.parametrize("proof", ["ended_task", "own_run"])
-@pytest.mark.parametrize("evidence", [False, True], ids=["untouched", "with_evidence"])
+@pytest.mark.parametrize("evidence", [(), (rc.EVIDENCE_DIRNAME, ".review-drive")], ids=["untouched", "with_evidence"])
 def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved(tmp_path, monkeypatch, proof, evidence):
     """Git cannot compare a copy with a repository that no longer exists. The copy's own files still name the frozen tree when
-    nobody changed them: nothing of theirs is left to save. Its receipt keeps the reviewer's evidence folder and names what
-    went with the repository, the reviewer's own commits. A removal that stops half way goes on that receipt."""
+    nobody changed them: nothing of theirs is left to save. Its receipt keeps the two evidence folders whole, for nothing
+    tells a reviewer's note among the frozen inputs from them, and names what went with the repository, the reviewer's own
+    commits. A removal that stops half way goes on that receipt."""
     root, area = _orphaned(tmp_path)
-    if evidence:
-        (area / rc.EVIDENCE_DIRNAME).mkdir()
-        (area / rc.EVIDENCE_DIRNAME / "finding.txt").write_bytes(FINDING)
+    for folder in evidence:
+        (area / folder).mkdir()
+        (area / folder / "finding.txt").write_bytes(FINDING)
     if proof == "own_run":
         _custody(monkeypatch, settled=[area])
     else:
@@ -1915,12 +1916,12 @@ def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved
     assert (receipt["status"], receipt["gaps"]) == ("partial", [{"path": ".git", "reason": "repository_gone"}])
     assert "residual_capture" not in receipt
     assert [(Path(receipt["evidence_dir"]) / "files" / row["path"]).read_bytes()
-            for row in receipt["named_evidence"]] == [FINDING] * evidence
+            for row in receipt["named_evidence"]] == [FINDING] * len(evidence)
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
 
 
-@pytest.mark.parametrize("left", ["changed", "added", "removed", "ignored_output", "own_repository", "own_repository_on_top",
-                                  "refused_name", "unlistable"])
+@pytest.mark.parametrize("left", ["changed", "changed_in_a_keyword", "added", "removed", "ignored_output", "own_repository",
+                                  "own_repository_on_top", "refused_name", "unlistable"])
 def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path, monkeypatch, left):
     """What a reviewer left in such a copy cannot be told from the frozen files any more, so it stays with its typed reason,
     whatever its age. Reading it whole again would give the same answer, so the process does that once, and not at all
@@ -1929,9 +1930,13 @@ def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path
 
     if left == "unlistable" and (os.name == "nt" or os.geteuid() == 0):
         pytest.skip("this user lists every folder")
-    root, area = _orphaned(tmp_path)
+    keyword = ((".gitattributes", b"*.cmd text eol=crlf\n*.c ident\n"), ("stamp.c", b"// $Id$\n"))
+    root, area = _orphaned(tmp_path, files=keyword if left == "changed_in_a_keyword" else ())
     if left == "removed":
         (area / "f.txt").unlink()
+    elif left == "changed_in_a_keyword":
+        assert b"$Id: " in (area / "stamp.c").read_bytes()
+        (area / "stamp.c").write_bytes(b"// $Id: a trial build $\n")
     elif left == "own_repository":
         (area / "inner").mkdir()
         _git(area / "inner", "init", "-q")
