@@ -5,8 +5,10 @@
  * them on real-shaped trees.
  */
 
-/** The fork's named rows; the rest of a team is counted on its Team door and named in its list. */
+/** The fork's rows. A larger team has the last of them for everyone it does not name (`More subagents`,
+ *  task_map_rows.js), so it names one fewer: `rowsFor` a team of `n`. */
 export const ROWS = 4;
+export const rowsFor = (n) => (n > ROWS ? ROWS - 1 : n);
 
 /**
  * The tree the map draws. `list` holds its members in order of appearance, the root first: `{ id, parent, ... }` with the
@@ -14,9 +16,11 @@ export const ROWS = 4;
  * reach is left out. `busy(id)` says how much work a branch still runs: its own (working 3, any other live state 2) or
  * the busiest below it, so a branch that still works keeps its row after its lead has finished. `twin(id)` numbers a
  * namesake among its siblings from the second on, in their order of appearance (0 for the first and for a name of its
- * own), so the first keeps its name as the others arrive.
+ * own), so the first keeps its name as the others arrive. `count(id, whole)` is how many a team holds, with `whole`
+ * every descendant: the members of the list, each where its card stands, and those only `teamOf(id)` names, which have no
+ * card on the page.
  */
-export function mapTree(list, rootName = 'Root') {
+export function mapTree(list, rootName = 'Root', teamOf = () => []) {
     const root = list?.[0];
     if (!root) return null;
     const by = new Map(list.map((n) => [n.id, n]));
@@ -51,7 +55,17 @@ export function mapTree(list, rootName = 'Root') {
         for (let q = n, g = 0; q && g < 66; q = up(q), g += 1) out.unshift(q);
         return out;
     };
-    return { root, by, rootName, nodes: list.filter((n) => size.has(n.id)), kids: (id) => kids.get(id) || [], up, path, size,
+    const count = (id, whole = false) => {
+        const seen = new Set(), due = [id];
+        while (due.length) {
+            const at = due.pop(), cardless = teamOf(at).filter((k) => !by.has(k));
+            for (const k of [...(kids.get(at) || []).map((n) => n.id), ...cardless]) {
+                if (!seen.has(k)) { seen.add(k); if (whole) due.push(k); }
+            }
+        }
+        return seen.size;
+    };
+    return { root, by, rootName, nodes: list.filter((n) => size.has(n.id)), kids: (id) => kids.get(id) || [], up, path, size, count,
         twin: (id) => twin.get(id) || 0, busy: (id) => busy.get(id) || 0, below: (id) => (id === root.id ? order.slice(1) : order.filter((n) => n !== by.get(id)
             && path(n).some((q) => q.id === id))) };
 }
@@ -62,18 +76,25 @@ export const teamOwner = (T, sel) => (T.kids(sel.id).length ? sel : T.up(sel) ||
 const frontWeight = (T, n, chosen) => (n.id === chosen ? 1000 : 0) + (n.view?.hue === 'owner' ? 100 : 0)
     + T.busy(n.id) * 10 + (T.kids(n.id).length ? 5 : 0);
 
-/** Did any priority or position that decides the fork's four places change during a live update? */
+/** Did any priority or position that decides whom the fork names change during a live update? */
 export function frontChanged(before, T, owner, chosen) {
     const group = T.kids(owner);
-    if (!before || group.length <= ROWS) return false;
+    if (!before || group.length <= rowsFor(T.count(owner))) return false;
     const prev = before.kids(owner);
     return group.length !== prev.length || group.some((n, i) => n.id !== prev[i].id
         || frontWeight(T, n, chosen) !== frontWeight(before, prev[i], chosen));
 }
 
-/** Which of `group` stand as rows: all that fit; else the chosen member, the owner's move, busy branches and leads
- *  first, each kept in the team's own order. `held`, the ids the fork drew last time: while they still stand they keep
- *  their places and only a free slot (a member gone, a team growing into room) takes the next by that order, so nothing
+/** `cards` of one team in its order (`named`, its members' ids as its server and its live frames give them), a card it does
+ *  not name after them as it came: a reload that brings them in another order changes no row, number or place. */
+export function inTeamOrder(cards, named, idOf) {
+    const at = new Map(named.map((id, i) => [id, i])), last = named.length;
+    return named.length ? [...cards].sort((a, b) => (at.get(idOf(a)) ?? last) - (at.get(idOf(b)) ?? last)) : cards;
+}
+
+/** Which `count` of `group` stand as rows (as buds): all that fit; else the chosen member, the owner's move, busy branches
+ *  and leads first, each kept in the team's own order. `held`, the ids the fork drew last time: while they still stand they
+ *  keep their places and only a free slot (a member gone, a team growing into room) takes the next by that order, so nothing
  *  is reshuffled under the reader; `null` chooses afresh. */
 export function front(T, group, chosen = '', held = null, count = ROWS) {
     if (group.length <= count) return group;
@@ -113,6 +134,6 @@ export function rosterOf(T, ownerId, { whole = false, query = '' } = {}) {
         .join(' ').toLowerCase().includes(q);
     return {
         members,
-        rows: members.filter(hit).map((n) => ({ n, path: whole ? T.path(n).slice(1, -1) : [], kids: T.kids(n.id).length })),
+        rows: members.filter(hit).map((n) => ({ n, path: whole ? T.path(n).slice(1, -1) : [], kids: T.count(n.id) })),
     };
 }

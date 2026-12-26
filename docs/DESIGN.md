@@ -1545,15 +1545,21 @@ preference when it opens and on every reconnect; there is no file watcher.
   ink at weight 500, children secondary ink at 400. Nested frames keep real
   ancestry on an opaque secondary surface, so white tints never accumulate.
 - **The subagent map** (`task_map.js`). The root's words flow around it (under them on narrow cards); thin curves link a team's centre token to at most four
-  rows: the selected member, owner moves, busy branches and leads first, order and targets stable. A row shows executor logo, state mark,
-  name, status (omit a plain Done) and model (`req. …` for a request); a lead adds its team's buds and count; namesakes get numbers. `Team N`,
+  rows, order and targets stable. Up to four members stand by name. A larger team names three (the selected member, owner moves, busy branches and
+  leads first) and leaves its last row to the rest: `More subagents`, its token `+N`, their states and the mark of one who awaits the owner or failed;
+  the names and `N` make `Team N`, and that row opens the same list. A row shows executor logo, state mark and name; a lead adds its team's buds and
+  count. Under the name, one line: the member's last words, then its model. The words stand alone while the mark says the rest (work, a plain Done and
+  its report); any other state, a wrap-up too, says itself first, then why, then the words; with no words yet the state's word stands. The model is its name alone: that it was
+  only requested is in the token's dashed ring, the accessible name, the list and the card. Words change where they stand: the line is one line high
+  whatever it says, cut with `…`, so no row moves and words alone redraw nothing else. The model leaves that line first, whole, and a card up to 560px
+  has none. Namesakes keep the end that tells them apart (a short id, a number) however their name is cut. `Team N`,
   marked when a member awaits the owner or failed, swaps the fork for a full-width list in the card: all descendants with paths at the root,
   direct members and `All` at a lead. It shows states, known settled spend, search from five members, Last/Top on long lists. Rows only select;
   the card below holds that member's Details, Reviews, Reply and controls; the root its own. Fork and door name helpers; telemetry counts
   external runs the chip confirms. The named Projects glyph converts the root. A lead heads its fork; a leaf stays among siblings.
   Back restores the list's query, scroll and focus, or focuses Team on a fold. Root and parent lead up. Only a gesture (a pick, the door, a quote,
   search row or work reference landing on the innermost member) moves the map. Its card holds position even at the live edge. A press or popup holds
-  only helpers' paint, height and count. A settled tree under a closed root folds behind its door unless a pick holds it open; a working grandchild
+  only helpers' paint, height and count, never their words. A settled tree under a closed root folds behind its door unless a pick holds it open; a working grandchild
   keeps its branch (principle 6's exception).
 - **An executor label names the executor and states only exceptions.** The
   ordinary case is the logo and bare name — a selected session before dispatch,
