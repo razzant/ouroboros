@@ -66,27 +66,28 @@ def direct_writer_ended(entry) -> bool:
     return bool(reported or entry.settled and not entry.ledger_recorded)
 
 
-def live_direct_writers(root, task_id, target) -> list:
-    """Why TASK_ID may still be writing TARGET, read once from current custody: each of its own runs that writes a
-    folder directly (an ``in_place`` Git writer or a ``direct`` folder run) at TARGET or at no recorded target and
-    whose end is not proven (``direct_writer_ended``), and each such start still pending. An unreadable read is itself
-    the answer; a run an earlier kill left unreconciled counts only while custody still shows it so."""
-    from ouroboros.delegate_custody_current import task_snapshot
+def live_direct_writers(root, task_id, target, *, anyone=False) -> list:
+    """Why TASK_ID, or ``anyone``, may still be writing TARGET, read once from current custody: each of its own runs that
+    writes a folder directly (an ``in_place`` Git writer or a ``direct`` folder run) at TARGET, or for TASK_ID at no
+    recorded target, and whose end is not proven (``direct_writer_ended``), and each such start still pending. An unreadable
+    read is itself the answer; a run an earlier kill left unreconciled counts only while custody still shows it so."""
+    from ouroboros.delegate_custody_current import open_held_and_pending, task_snapshot
     from ouroboros.workspace_copies import same_directory
 
-    def writes_target(record, where) -> bool:
-        ref = record.get("resource_ref") if isinstance(record, dict) else getattr(record, "resource_ref", None)
+    def writes_target(record) -> bool:
+        fact = record.get if isinstance(record, dict) else partial(getattr, record)
+        ref, where = fact("resource_ref", None), fact("target_root", "") or fact("execution_root", "")
         shape = (ref.get("workspace_kind"), ref.get("strategy")) if isinstance(ref, dict) else ()
-        return shape in (("git", IN_PLACE), ("directory", "direct")) and (not where or same_directory(where, target))
+        return shape in (("git", IN_PLACE), ("directory", "direct")) and (
+            same_directory(where, target) if where else fact("task_id", "") == task_id)
 
     try:
-        snapshot = task_snapshot(root, task_id)
+        read = open_held_and_pending(root) if anyone else task_snapshot(root, task_id)
+        runs, starts = read if anyone else (read["runs"], read["pending"])
     except Exception as exc:  # a store that cannot answer leaves every such writer unknown
         return [f"its delegated custody is unreadable ({type(exc).__name__})"]
-    return [*(f"run {rid}" for rid, entry in snapshot["runs"].items()
-              if writes_target(entry, entry.target_root or entry.execution_root) and not direct_writer_ended(entry)),
-            *(f"start {request.get('invocation_id') or 'unknown'}" for request in snapshot["pending"]
-              if writes_target(request, request.get("target_root") or request.get("execution_root")))]
+    return [*(f"run {rid}" for rid, entry in runs.items() if writes_target(entry) and not direct_writer_ended(entry)),
+            *(f"start {request.get('invocation_id') or 'unknown'}" for request in starts if writes_target(request))]
 
 
 def in_place_writers(root, task) -> dict:
@@ -171,7 +172,7 @@ def placed_workspace(ctx, workspace, root, gateway, authority, target_root, stra
                and not getattr(gateway, "stages_workspace", False) and work_domain.exists(Path(target_root) / ".git")
                and native_capture_owner(root, task_id, target_root) and not guarded_body_copy(ctx)
                and (not continues or is_in_place_run(run(root, continues)))
-               and not live_direct_writers(root, task_id, target_root))
+               and not live_direct_writers(root, task_id, target_root, anyone=True))
     except Exception:
         own = False
     return IN_PLACE if own else "copy"

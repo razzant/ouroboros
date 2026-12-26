@@ -291,6 +291,28 @@ def test_an_omitted_place_never_puts_a_second_writer_beside_a_live_one(tmp_path,
     assert start("run-last")["workspace"] == "copy"  # the lost start may have reached the engine
 
 
+@pytest.mark.parametrize("theirs, state, placed", [
+    ("here", "live", "copy"), ("here", "asked", "copy"), ("here", "ended", "in_place"), ("elsewhere", "live", "in_place")])
+def test_an_omitted_place_sees_another_tasks_writer_in_the_same_folder(tmp_path, monkeypatch, theirs, state, placed):
+    """The helper lent its folder to a child of its own (``external_workspace``), whose run writes there. What waits on the
+    helper's own runs, a Stop, still asks for those alone (``test_a_direct_writer_stays_live_until_custody_proves_its_end``)."""
+    def beside(ctx):
+        _helper()(ctx)
+        folder = str(ctx.workspace_root if theirs == "here" else tmp_path / "elsewhere")
+        facts = {"task_id": "child", "invocation_id": "child-start", "execution_root": folder, "target_root": folder,
+                 "resource_ref": dict(IN_PLACE)}
+        if state == "asked":
+            assert custody.emit(tmp_path, custody.START_REQUESTED, {**facts, "request": {"prompt": "work"}})
+            return
+        assert custody.record_started(tmp_path, custody.RunCustody(run_id="run-child", route_id="fake", **facts))
+        if state == "ended":
+            assert custody.emit(tmp_path, custody.TERMINAL_OBSERVED, {**SOURCED, "run_id": "run-child", "task_id": "child",
+                                                                      "state": "succeeded"})
+
+    _request, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=True, run_id="run-own", prepare=beside)
+    assert payload["status"] == "started" and payload["workspace"] == placed, payload
+
+
 @pytest.mark.parametrize("case,acting,kwargs", [
     ("ask", True, {"start_kwargs": {"workspace": "in_place", "mode": "ask"}}),
     ("folder", True, {"start_kwargs": {"workspace": "in_place", "directory_strategy": "copy", "scope_paths": ["."]}}),
