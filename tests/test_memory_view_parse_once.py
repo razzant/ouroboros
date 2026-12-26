@@ -22,6 +22,7 @@ def test_one_build_holds_one_instance_of_its_view_and_no_reader_takes_another(tm
     monkeypatch.setattr(mv, "snapshot_json", lambda *_: (_ for _ in ()).throw(AssertionError("the whole text was built")))
     monkeypatch.setattr(mv, "snapshot_from_json", lambda *_: (_ for _ in ()).throw(AssertionError("a text was parsed")))
     monkeypatch.setattr(memory_view_job, "view_of", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("a second instance")))
+    monkeypatch.setattr(memory_view_job, "frames", lambda _view: (_ for _ in ()).throw(AssertionError("the view was written out")))
 
     built = plan(10_000_000)
     assert memory_floor.view_inventory(built, "max")
@@ -36,6 +37,7 @@ def test_one_build_holds_one_instance_of_its_view_and_no_reader_takes_another(tm
 def test_the_held_view_is_its_canonical_json_and_its_fingerprint_is_the_whole_texts(monkeypatch):
     import dataclasses
     import hashlib
+    import json
 
     from ouroboros import memory_view as mv, memory_view_job
     from ouroboros.memory_view_job import canonical_view, core_fingerprint, frames, joined, view_sha256
@@ -45,17 +47,18 @@ def test_the_held_view_is_its_canonical_json_and_its_fingerprint_is_the_whole_te
                             story=[{"id": "a", "text": "\u2028 control \x07"}, {"id": "b"}], conversations=[])
     text = mv.snapshot_json(captured)
     assert "".join(joined(frames(captured))) == text
-    held = canonical_view(captured)
+    held, digest = canonical_view(captured), hashlib.sha256(text.encode("utf-8")).hexdigest()
+    with monkeypatch.context() as patch:
+        patch.setattr(memory_view_job, "frames", lambda _view: pytest.fail("the view was written out once more"))
+        assert view_sha256(held) == digest, "taken as the view was made"
     assert held == mv.snapshot_from_json(text) and mv.snapshot_json(held) == text
-    assert held.chronicle_sequence == captured.chronicle_sequence
-    assert view_sha256(held) == view_sha256(captured) == hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert held.chronicle_sequence == captured.chronicle_sequence and view_sha256(captured) == digest
     payload = {"base_prompt": "b", "user_content": ["u", {"z": 1}], "bible_md": 'q"', "semi_stable_text": "\U0001f600"}
-    other = dataclasses.replace(captured, story=({"id": "a", "text": "another word"},))
-    names = [core_fingerprint(*core) for core in ((payload, captured), (payload, None), (payload, other),
-                                                  ({**payload, "base_prompt": "c"}, captured))]
-    assert len(set(names)) == 4, "the view, its absence and every other part tell two cores apart"
-    monkeypatch.setattr(memory_view_job, "frames", lambda _view: pytest.fail("the view was written out once more"))
-    assert core_fingerprint(payload, held) == names[0], "the same view, by the fingerprint it already has"
+    for view, name in ((held, digest), (None, "")):
+        whole = json.dumps({**payload, "memory_view_sha256": name}, ensure_ascii=False, sort_keys=True)
+        assert core_fingerprint(dict(reversed(payload.items())), view) == hashlib.sha256(whole.encode("utf-8")).hexdigest()
+    other = dataclasses.replace(held, story=({"id": "a", "text": "another word"},))
+    assert core_fingerprint(payload, other) != core_fingerprint(payload, held), "a changed copy carries no old name"
 
 
 def test_a_view_leaves_with_its_plan(tmp_path, monkeypatch):
