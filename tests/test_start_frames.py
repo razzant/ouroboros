@@ -118,7 +118,7 @@ def test_every_other_start_is_the_ordinary_one_byte_for_byte(registry, monkeypat
     assert plan.tool_frame == "" and plan.initial_mode == ordinary.initial_mode and view(plan) == view(ordinary)
     assert sent_names(plan) == sent_names(ordinary)
     if snap.get("rows"):
-        assert not frames.tellings_stand(plan) and not frames.small_window(plan, 1)
+        assert not frames.tellings_stand(plan) and not frames.small_window(plan)
 
 
 def test_a_month_no_frame_can_hold_takes_the_lightest_and_never_the_manuals_back(registry, monkeypatch):
@@ -167,10 +167,10 @@ def test_a_trial_that_the_window_refuses_or_takes_to_nano_never_replaces_a_start
             raise MinimumViewUnfit("low", fixed_tokens=1, memory_tokens=1, reserve_tokens=1, window_tokens=1, ratio=1.0)
         return replace(plan, initial_mode="nano")
 
-    assert not frames.tellings_stand(plan) and frames.lighter_start(plan, tools, registry, 1, refused) is plan
+    assert not frames.tellings_stand(plan) and frames.lighter_start(plan, tools, registry, refused) is plan
 
 
-@pytest.mark.parametrize("who", ["helper", "a call", "no call_tool", "nano chosen"])
+@pytest.mark.parametrize("who", ["helper", "a call", "no call_tool", "call_tool in view but forbidden", "nano chosen"])
 def test_who_has_no_tool_texts_to_give_up_keeps_its_start(registry, monkeypatch, who):
     """A helper has the map by names, a call loads its own schemas, and without ``call_tool`` a schema is the only door."""
     monkeypatch.setattr(cf, "framed", lambda *_a: pytest.fail("no lighter frame is tried here"))
@@ -178,10 +178,28 @@ def test_who_has_no_tool_texts_to_give_up_keeps_its_start(registry, monkeypatch,
     kw = {"a call": dict(nano_base=("finish_task",)), "nano chosen": dict(mode="nano"),
           "no call_tool": dict(tools=[s for s in tools if s["function"]["name"] != "call_tool"])}.get(who, {})
     core = None
+    if who == "call_tool in view but forbidden":  # as a wake's list: one shared request, its contract checked at the call
+        ordinary = registry.callable_rows
+        monkeypatch.setattr(registry, "callable_rows", lambda space="": [r for r in ordinary(space) if r["name"] != "call_tool"])
     if who == "helper":
         core = replace(scale.core(registry._ctx.drive_root, month()), delegated_focus=True,
                        connections=context._connections(registry, TASK))
     assert start(registry, monkeypatch, 190_000, month(), core=core, **kw).tool_frame == ""
+
+
+def test_names_need_the_reader_of_their_descriptions(registry, monkeypatch):
+    """Without ``list_available_tools`` a map by names would hide what the tools do; the short list still leaves."""
+    ordinary = registry.callable_rows
+    monkeypatch.setattr(registry, "callable_rows", lambda space="": [r for r in ordinary(space) if r["name"] != "list_available_tools"])
+    assert start(registry, monkeypatch, 190_000, month(told=False)).tool_frame == "syntax"
+
+
+def test_every_trial_fits_the_window_the_first_start_read(registry, monkeypatch):
+    """Another work's answer can move what is known of a window between two builds: the trials would not be comparable."""
+    read = []
+    real = cf.route_window
+    monkeypatch.setattr(cf, "route_window", lambda *a, **kw: read.append(1) or real(*a, **kw))
+    assert start(registry, monkeypatch, 190_000, month(told=False)).tool_frame == "names" and len(read) == 1
 
 
 def test_a_work_that_comes_back_keeps_the_frame_it_was_saved_with(registry, monkeypatch):
@@ -200,6 +218,8 @@ def test_a_work_that_comes_back_keeps_the_frame_it_was_saved_with(registry, monk
         restored = start(registry, monkeypatch, window, snap, core=back, tools=tools)
         assert restored.tool_frame == plan.tool_frame and restored.core.connections == plan.core.connections
         assert sent_names(restored) == {s["function"]["name"] for s in chosen}
+    back = replace(back, held_note_resume={**back.held_note_resume, "tool_frame": "a frame of a later version"})
+    assert start(registry, monkeypatch, 220_000, snap, core=back, tools=tools).tool_frame == ""
 
 
 def test_my_humans_pins_keep_their_schemas_in_a_light_start(registry, monkeypatch):

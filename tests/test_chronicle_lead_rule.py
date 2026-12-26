@@ -283,7 +283,7 @@ def test_the_entry_an_integrating_focus_reads_in_block_b_proves_delivery_on_ever
     unmarked line."""
     from ouroboros.tool_connections import connection_views
 
-    named = lambda registry: (connection_views(registry, helper=False, light=True)[1],) * 2  # noqa: E731
+    named = lambda registry: (connection_views(registry, helper=True, light=True)[0],) * 2  # noqa: E731
     for name, mode, views in (("low", "low", None), ("max", "max", None), ("small", "max", named)):
         rows, witnesses, tools = _focus(tmp_path / name, mode=mode, views=views)
         assert "chronicle_write" not in {schema["function"]["name"] for schema in tools}

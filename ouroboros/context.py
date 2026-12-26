@@ -946,7 +946,9 @@ def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False, 
     try:
         from ouroboros.tool_connections import connection_views
 
-        return connection_views(tool_registry, helper=helper, voice=voice, light=light)
+        if light:  # the two maps of ``start_frames.TOOL_FRAMES``
+            return tuple(connection_views(tool_registry, helper=named, light=True)[0] for named in (False, True))
+        return connection_views(tool_registry, helper=helper, voice=voice)
     except Exception as exc:
         log.warning("Failed to build the connections map", exc_info=True)
         text = (f"## Connections\n\nThe connections map could not be built ({type(exc).__name__}; its cause is in "

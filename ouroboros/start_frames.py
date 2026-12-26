@@ -3,8 +3,8 @@
 ``context_fit.build_context_fit_plan`` builds the ordinary start. Two questions are asked of the finished one:
 
 - ``lighter_start``: in a small window, do the texts of my tools have to step aside for my memory? BIBLE P1 lets syntax
-  that a loader can bring back go before my own telling does; that there the descriptions go before it too is my human's
-  choice.
+  that a loader can bring back go before my own telling does. That the descriptions go before it too, and only there, is
+  how I read my human's two instructions together: whole descriptions stay, and in a tight window memory outlasts them.
 - ``_prefer_first_contact``: did this connection refuse a first send of this size before, without naming a window?
 """
 
@@ -23,19 +23,19 @@ TOOL_FRAMES = ("syntax", "names")
 
 ``syntax``: the call schemas of the standing tools outside Nano's own set. The tools my human pinned keep theirs, and
 every tool that lost its schema stands in the connections map with its whole description.
-``names``: the same schemas, and the map by names, the form Nano and helpers have. A name always stays in view, and
+``names``: the same schemas, and the map by names, the form helpers have. A name always stays in view, and
 ``list_available_tools`` reads every description whole.
 """
 
 
-def small_window(plan: Any, levels: int) -> bool:
+def small_window(plan: Any) -> bool:
     """Whether this start's window binds it before the 250,000 tokens that Low asks for would. A wider window keeps all
     texts of the tools, also where it is too small for my memory: my human chose that for it (one tool set in Low and
     Max, whole descriptions). An unknown window is not small."""
     record = plan.window_record
     return record is not None and record.usable is not None and not context_budget.target_bounds_start(
         context_budget.OWNER_LOW_TARGET_TOKENS, record.total_equivalent, plan.output_reserve_tokens,
-        margin_count=levels, boundary_tokens=record.boundary, input_only=True)
+        margin_count=plan.core.memory_view.spec.work_room_levels, boundary_tokens=record.boundary, input_only=True)
 
 
 def tellings_stand(plan: Any) -> bool:
@@ -57,7 +57,7 @@ def framed(core: Any, schemas: Any, frame: str, registry: Any, task: Any) -> tup
     return replace(core, connections=(light, core.connections[1])), list(select_tool_schemas(schemas or [], light=True).schemas)
 
 
-def lighter_start(plan: Any, schemas: Any, registry: Any, levels: int, rebuild: Callable[[str], Any]) -> Any:
+def lighter_start(plan: Any, schemas: Any, registry: Any, rebuild: Callable[[str], Any]) -> Any:
     """The start to send: ``plan``, or the first lighter one in which my tellings stand; where none holds them (a month I
     have not told yet, or a life whose shortest tellings outgrow the window), the lightest. So one message more never
     brings the manuals back and takes my story away. A restored work is not judged again: it has the frame it was saved with.
@@ -65,17 +65,20 @@ def lighter_start(plan: Any, schemas: Any, registry: Any, levels: int, rebuild: 
     ``rebuild(frame)`` builds the whole start again on the route answer already read. A trial that the window refuses or
     takes to Nano is dropped: a short list can weigh more where a route's limit on definitions had left out heavy pinned
     ones. A start that ends in Nano is light as it is. A delegated focus holds a slice of my memory and already has the
-    map by names; a live call loads its own schemas; and a schema may leave only where ``call_tool`` calls the tool and
-    ``enable_tools`` shows it."""
+    map by names; a live call loads its own schemas; and a schema may leave only where this work may call ``call_tool``,
+    which calls the tool, and ``enable_tools``, which shows it: a contract can forbid what still stands in view."""
     from ouroboros.context_timing import another_pass
     from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
 
-    names = {schema["function"]["name"] for schema in schemas or ()}
     if (registry is None or plan.initial_mode == "nano" or plan.start_nano_base is not None or plan.core.delegated_focus
             or plan.core.memory_view is None or plan.core.held_note_resume is not None
-            or not {TOOL_GATEWAY_NAME, "enable_tools"} <= names or not small_window(plan, levels)):
+            or not small_window(plan)):
         return plan
-    for frame in TOOL_FRAMES:
+    may_call = {schema["function"]["name"] for schema in schemas or ()} & {
+        row["name"] for row in registry.callable_rows("builtin") or ()}
+    if not {TOOL_GATEWAY_NAME, "enable_tools"} <= may_call:
+        return plan
+    for frame in TOOL_FRAMES if "list_available_tools" in may_call else TOOL_FRAMES[:1]:  # names need their reader
         if tellings_stand(plan):
             break
         try:

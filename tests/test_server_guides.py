@@ -112,7 +112,7 @@ def test_a_guide_nothing_would_bring_stands_whole(registry, batch, monkeypatch, 
         registry._ctx.task_contract = {"disabled_tools": ["list_available_tools"]}
     main, _nano = connection_views(registry, helper=False)
     helper, _ = connection_views(registry, helper=True)
-    lighter = connection_views(registry, helper=False, light=True)  # a small window's two maps (``start_frames``)
+    lighter = [connection_views(registry, helper=named, light=True)[0] for named in (False, True)]  # ``start_frames``'s two
     for text in (main, helper, *lighter):
         assert f"Server instructions: {' '.join(guide.split())}\n" in text + "\n" and "They go on" not in text
     batch.state["messages"].append({"role": "system", "content": [{"type": "text", "text": main}]})

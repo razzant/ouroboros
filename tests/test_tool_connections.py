@@ -104,19 +104,26 @@ def test_an_unpinned_server_starts_on_demand_in_every_mode_and_the_map_names_its
         assert "\n  Server instructions: Use numeric project ids, never names." in compact
 
 
-def test_the_light_maps_of_a_small_window_describe_or_name_each_tool_and_say_which_server_is_loaded(registry):
+def test_the_light_maps_of_a_small_window_describe_or_name_each_tool_and_say_which_is_loaded(registry, monkeypatch):
     """``start_frames``: Nano's tool list and my human's pins. The first map describes the rest whole, the second names
-    it; a server he loads from the start keeps its schemas there, so neither calls it on demand."""
+    it; what he loads from the start keeps its schemas there, so neither calls it on demand."""
     _servers()
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "mcp_gitlab__create_issue")
     ordinary, nano = connection_views(registry, helper=False)
-    whole, named = connection_views(registry, helper=False, light=True)
+    whole, named = (connection_views(registry, helper=by_name, light=True)[0] for by_name in (False, True))
     displaced = set(_names(initial_tool_schemas(registry, context_mode="max"))) - set(_names(initial_tool_schemas(registry, context_mode="nano")))
-    displaced -= {"mcp_slack__history"}
+    displaced -= {"mcp_slack__history", "mcp_gitlab__create_issue"}
     assert displaced and all(f"\n- {name}: " in whole and f"\n- {name}: " not in ordinary for name in displaced)
     assert "### mcp_slack (Slack): 1 tool," in whole
-    assert "- mcp_slack (Slack): 1 tool," in named and "loaded from task start; callable as mcp_slack__<name>: history" in named
-    assert "on demand; callable as mcp_gitlab__<name>: create_issue, get_merge_request" in named
-    assert "loaded from task start" not in nano and nano.split("- builtin: ")[1].split("\n")[0] in named
+    assert "loaded from task start; callable as mcp_slack__<name>: history" in named
+    assert "loaded from task start; callable as mcp_gitlab__<name>: create_issue" in named
+    assert "on demand; callable as mcp_gitlab__<name>: get_merge_request" in named
+    line = named.split("- Additional built-in tools (")[1].split("\n")[0]
+    assert displaced <= set(line.split("): ")[1].split(", ")) and "loaded from task start" not in nano
+    # The one description that stays, and no empty heading where its schema stands.
+    assert named.count("\n### ") == 1 and "\n- chronicle_write: " in named
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "chronicle_write")
+    assert "\n### " not in connection_views(registry, helper=True, light=True)[0]
 
 
 def test_a_stdio_header_names_the_process_lifetime_its_configuration_gives(registry):

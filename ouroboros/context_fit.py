@@ -41,7 +41,7 @@ from ouroboros import context_budget, density_identity
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.context_window import WindowRecord, resolve_window, route_observation_scope
 from ouroboros.response_limits import preparation_limit
-from ouroboros.start_frames import _prefer_first_contact, framed, lighter_start
+from ouroboros.start_frames import TOOL_FRAMES, _prefer_first_contact, framed, lighter_start
 from ouroboros.window_learning import asked_low, fresh_route_tool_frames, holds_low_start, started_in_nano
 from ouroboros.context_timing import adopt, another_pass, apart, counted, timed, timed_section
 
@@ -1244,8 +1244,8 @@ def build_context_fit_plan(
         return replace(plan, tool_frame=tool_frame), state
 
     saved = (core.held_note_resume or {}).get("tool_frame") if tool_registry is not None else None
-    plan, state = built(saved or "")
-    return lighter_start(plan, tool_schemas, tool_registry, state.levels, lambda frame: built(frame, state)[0])
+    plan, state = built(saved if saved in TOOL_FRAMES else "")  # another version may have saved a frame I do not know
+    return lighter_start(plan, tool_schemas, tool_registry, lambda frame: built(frame, state)[0])
 
 
 def _fitted_start(
@@ -1263,7 +1263,7 @@ def _fitted_start(
 ) -> Tuple[ContextFitPlan, SimpleNamespace]:
     """Capture route facts, choose the frame and fit one start view, measured in the shape the route's provider and the
     first send's ``reasoning_effort`` give the request (``context_measurement._request_shapes``). Returned with what it
-    read of the route; ``settled``, that state of an earlier build, answers without a second question."""
+    read of the route; ``settled``, that state of an earlier build, gives the answer and the window without asking again."""
     requested = str(preferred_mode or "").strip().lower()
     preferred = requested if requested in {"low", "max", "nano"} else "max"
 
@@ -1312,7 +1312,8 @@ def _fitted_start(
 
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
-        output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
+        window = settled.window if settled else route_window(route, evidence, preferred)  # every trial fits the same one
+        output_reserve, working_reserve, window_basis, bound, window_record = window
         if (tokenizer := density_identity.route_scope(route, evidence)) != getattr(forms, "density_scope", tokenizer):
             forms.cold_sample = forms.cold_parts = None
         forms.density_scope, forms.count_model = tokenizer, route["model"]
@@ -1336,7 +1337,7 @@ def _fitted_start(
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio, density_scope=tokenizer,
                                known_window=window_record.usable is not None, start_limit=start_limit, cold_sample=getattr(forms, "cold_sample", None),
-                               cold_parts=getattr(forms, "cold_parts", None), levels=levels,
+                               cold_parts=getattr(forms, "cold_parts", None), window=window,
                                sized=(composed, offered, sized[key]), tool_frames=frames, api_surface=api, priced=priced,
                                walked=(limits, window_record.admitted_floor, output_reserve, working_reserve, ratio, tokenizer,
                                        _custom_ladder(provider, reasoning_effort, api), key[3:],
