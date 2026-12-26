@@ -172,10 +172,11 @@ def _custody_hold(starts: Any, runs: Any) -> tuple:
 
 def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Mapping[str, Any], snapshot: Any = None) -> tuple:
     """One custody read (or the caller's ``snapshot`` of the task's custody): (runs over, continuation window
-    open). False/None terminality retains; only runs born in this copy (``marker``) prove completion. A read that found
-    a run dates it by the finding: it counts when its start names this copy's holder or none, or was made after the copy
-    was (one handed on in place), so never when it names the earlier turn whose folder this copy took. Their recorded
-    start/cap bound continuation; no new deadline is invented for unbounded or unknown timing."""
+    open). False/None terminality retains; only runs born in this copy (``marker``) prove completion. A handed-on
+    one-shot copy requires its explicit holder's operation: the predecessor's start can be newer than the physical
+    copy without proving anything about the successor. Otherwise a late-found run dates by the finding, and its start
+    must name the turn or none, or date from after this copy was made. Their recorded start/cap bound continuation;
+    no new deadline is invented for unbounded or unknown timing."""
     from ouroboros import delegate_custody_current as current
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
@@ -184,6 +185,8 @@ def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Ma
     if starts or not all(entry.terminal_state in TERMINAL_STATES for entry in runs):
         return False, True
     made, turn = marker.get("created_at"), str(marker.get("holder_operation_id") or marker.get("operation_id") or "")
+    if marker.get("holder_operation_id"):
+        runs = [entry for entry in runs if entry.request_event.get("operation_id") == turn]
     own = [entry for entry in runs if _started_after(entry.started_ts, made)
            and (getattr(entry, "window_started_at", None) is None or not turn
                 or entry.request_event.get("operation_id") in (None, "", turn) or _started_after(entry.request_event.get("ts"), made))]
