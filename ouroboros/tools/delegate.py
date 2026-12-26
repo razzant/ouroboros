@@ -94,7 +94,7 @@ from ouroboros.delegate_interactions import (  # noqa: F401 - the interactive-qu
 from ouroboros.deadline_utils import deadline_expired
 from ouroboros.delegate_directory import (
     blocked_geometry_refusal, directory_execution_refusal, git_start_geometry_refusal, in_place_refusal,
-    in_place_start, is_in_place_run, prepare_directory_execution, run_folder_parameters, snapshot_checkout, started_receipt)
+    in_own_copy, in_place_start, is_in_place_run, placed_workspace, prepare_directory_execution, run_folder_parameters, snapshot_checkout, started_receipt)
 from ouroboros.delegate_accepted import APART, apart_note, custody_lead, ended_note, held_apart, recorded_end
 from ouroboros.delegate_engine_claims import claim_error_facts, ordinary_sender, start_claim_policy
 from ouroboros.delegate_registration_policy import confirm_registration, minted_root, resolve_for_start, retire_unstarted
@@ -492,7 +492,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         refusal, catalog = check_start_route(ctx, gateway, route, authority, retry_token, beside, actor=actor, request=request_body)
         if refusal:
             return refusal
-        snapshot, snap_error = None, None
+        snapshot, snap_error, own_copy = None, None, False
         if not recovering:
             if target_refusal:
                 return target_refusal
@@ -519,8 +519,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if preparation.access in SESSION_ACCESS_PROFILES or continuation.snapshot:
                 target_root = record_auth["target_root"]
                 authority_source = record_auth["source"]
-                if workspace == "in_place":
-                    snapshot, snap_error, resource_ref, run_binding, service = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
+                if placed_workspace(ctx, workspace, drive, gateway, authority, target_root, directory_strategy, scope_paths, continuation_token) == "in_place":
+                    snapshot, snap_error, resource_ref, run_binding, service = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root), own_copy := in_own_copy(ctx, target_root))
                 elif continuation.snapshot:
                     snapshot = continuation.snapshot
                 elif authority_source == "skill_payload":
@@ -579,7 +579,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             from ouroboros.held_note_sources import session_selection
 
             memory = session_selection(ctx)  # one final read after preparation, never on retry_of
-            references, host_sources = session_host(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, snapshot=snapshot, reference=resource_ref,
+            references, host_sources = session_host(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, snapshot=snapshot, own_copy=own_copy, reference=resource_ref,
                                                     payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0],
                                                     prompt_heads=continuation.heads, selection=memory)
             instructions += references
@@ -1224,12 +1224,12 @@ def get_tools() -> List[ToolEntry]:
                 "a fallback may still cost money. Beside my prompt the host can send it, whole, what was said in conversations "
                 "linked in this work's notes, other people's words included, at each start and Continue. Leaving them out of the "
                 "prompt does not keep them in; schedule_subagent(input_sources='declared') does. "
-                "Every call starts a new run, even with the same words, except with retry_of, for a start whose answer was "
+                "Every call starts a new run, except with retry_of, for a start whose answer was "
                 "lost. continue_from goes on with a run that has ended. If I am the nanny of an assignment, the host tried to "
                 "start its run before my first round; the receipt is in my first request. "
-                "In a Git project a run that writes works in a private copy: nothing reaches the files until I apply its changes "
-                "with integrate_delegated_patch, or I reject them there. With workspace='in_place', and in a folder without Git "
-                "unless directory_strategy='copy', it edits the files themselves, and no call takes that back whole. "
+                "In Git a run that writes works in a private copy: nothing reaches the files until I apply its changes with "
+                "integrate_delegated_patch, or I reject them there. With workspace='in_place', the default in my own private copy, and in "
+                "a folder without Git unless directory_strategy='copy', it edits the files themselves, and no call takes that back whole. "
                 "A run that has ended is neither checked nor reviewed: what it says of its tests is its own word, and only a "
                 "check of mine makes a receipt. It may have a home of its own and then neither sees nor reaches the chats that my "
                 "human has open in that agent's app."

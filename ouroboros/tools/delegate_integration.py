@@ -36,7 +36,7 @@ from ouroboros.persistent_reasoning import sent_fact
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import resolve_path_allow_missing
-from ouroboros.workspace_patch_rules import saved_file_paths as _saved_file_paths, unapplied_file_rows
+from ouroboros.workspace_patch_rules import head_moved, saved_file_paths as _saved_file_paths, unapplied_file_rows
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ouroboros.subagents import DelegatedRunShape
@@ -170,7 +170,7 @@ def _retry_binding_refusal(record: Dict[str, Any], retry_token: str) -> Optional
         return None
     from ouroboros.delegate_directory import is_in_place_run
     if is_in_place_run(record) and record.get("target_root") and str(record.get("execution_root") or "") == str(record["target_root"]):
-        return None  # recorded in place by its starter's choice: the replay works there again
+        return None  # recorded in place: the replay works there again
     snapshot_id, baseline_sha, target_root = (
         str(record.get(key) or "") for key in ("snapshot_id", "baseline_sha", "target_root"))
     if snapshot_id and str(record.get("execution_root") or "") and baseline_sha and target_root:
@@ -698,14 +698,9 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
         block["note"] += " Backslash-named files stay out of apply; manifest_read names their recovery records."
     current_head = str(manifest.get("current_head") or "")
     if current_head and entry.baseline_sha and current_head != entry.baseline_sha:
-        # Single-writer snapshot: a moved HEAD can only mean the run itself committed.
         # The diff is still measured from the baseline (committed work is captured),
         # but the violation of the no-commit instruction is disclosed, not hidden.
-        block["head_moved"] = {
-            "baseline": entry.baseline_sha, "current": current_head,
-            "note": "the run COMMITTED inside its snapshot despite instructions; its "
-                    "committed work is still in the captured diff",
-        }
+        block["head_moved"] = head_moved(entry.baseline_sha, current_head)
     return block
 
 

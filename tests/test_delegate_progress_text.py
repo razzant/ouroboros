@@ -70,7 +70,7 @@ def test_start_receipt_names_the_serving_engine_without_claiming_review_success(
     assert "review_passed" not in payload
     description = next(tool.schema["description"] for tool in get_tools() if tool.name == "delegate_start")
     assert "A run that has ended is neither checked nor reviewed" in description
-    assert "self_worktree capture separately requires an unchanged HEAD" in HOST_INSTRUCTIONS
+    assert "self_worktree capture fails if HEAD leaves the line of its baseline" in HOST_INSTRUCTIONS
     assert "preserve committed changes" in HOST_INSTRUCTIONS
 
 
