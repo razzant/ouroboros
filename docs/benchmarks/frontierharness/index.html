@@ -21,7 +21,7 @@
 <meta name="twitter:image" content="https://ouroboros-agent.ai/benchmarks/frontierharness/og.png">
 <meta name="twitter:image:alt" content="Ouroboros is #1 of 23 harnesses on FrontierHarness Eval v1.1 and cheaper than Claude Code: 63.79% of tasks passed, $0.77 per task, 97.2% prompt cache hits">
 <link rel="icon" href="/assets/icon_1024.png" type="image/png">
-<link rel="stylesheet" href="/benchmarks/frontierharness/fh.css?v=2">
+<link rel="stylesheet" href="/benchmarks/frontierharness/fh.css?v=3">
 <noscript><style>.late { visibility: visible; animation: none; }</style></noscript>
 </head>
 <body>
@@ -41,14 +41,14 @@
       <li><b>97.2%</b><span>prompt cache hits, <em>#1 of 23</em></span></li>
     </ul>
     <div class="hero-actions"><a class="pill white big" href="#board">See every harness ↓</a><a class="pill ghost big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">Every trace on Hugging Face ↗</a></div>
-    <p class="hero-note">Same five open models for every harness · 62 terminal tasks · 4 attempts each · the same list prices · Ouroboros on default settings</p>
+    <p class="hero-note">As of December 2026. Ouroboros' results are self-reported.<br> Same five open models for every harness · 62 terminal tasks · 4 attempts each · the same list prices · Ouroboros on default settings</p>
   </section>
 
   <section class="frame white" id="board" aria-labelledby="t2">
     <div class="head2"><h2 id="t2" class="display">Same models.<br><span class="red">Every harness.</span></h2></div>
     <p class="lede">Every harness ran the same 62 tasks on the same five open models. Pick a model to see the race on it alone.</p>
     <div class="controls light"><ul class="caps" id="caps1"></ul><p class="verdict" id="verdict1"></p></div>
-    <div class="board-wrap light"><ul class="board" id="board1"><li class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</li></ul></div>
+    <div class="board-wrap light"><ul class="board" id="board1"><li class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="#every">table below</a> and in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</li></ul></div>
     <button type="button" class="pill ghost more" id="more1" hidden>Show all 23</button>
   </section>
 
@@ -56,8 +56,46 @@
     <h2 id="t3" class="display second">Highest pass rate.<br><span class="red">On the cost frontier.</span></h2>
     <p class="lede">Up and to the left is better. The red step line marks the harnesses no other harness beats on both pass rate and cost per task.</p>
     <div class="controls dark"><ul class="caps" id="caps2"></ul><p class="verdict" id="verdict2"></p></div>
-    <div class="plot dark" id="plot2"><p class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
+    <div class="plot dark" id="plot2"><p class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="#every">table below</a> and in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
     <ul class="legend" id="legend2" hidden><li><i></i>Cost frontier</li><li>Hover or tap a point for its numbers</li></ul>
+  </section>
+
+  <section class="frame white" id="every" aria-labelledby="t6">
+    <h2 id="t6" class="display second">Every number.<br><span class="red">All 23 harnesses.</span></h2>
+    <p class="lede">Every harness made 1,240 attempts: the same 62 terminal tasks, 4 times each, on the same five open models. Cost per task uses the same list prices for all of them.</p>
+    <p class="figures-note">Numbers compiled on <time datetime="2026-12-13">13 December 2026</time>. Ouroboros' are self-reported; the other 22 rows come from version 1xhh2cu of the <a href="https://frontierharness.org/api/live">public v1.1 feed</a>.</p>
+    <p class="figures-hint">Scroll the table sideways for cache hits, passes and each model.</p>
+<div class="figures-wrap" tabindex="0" role="region" aria-labelledby="t6"><table class="figures">
+<caption class="visually-hidden">FrontierHarness Eval v1.1: 23 harnesses on the same 62 tasks and 5 open models, 4 attempts each</caption>
+<thead><tr><th scope="col" rowspan="2">#</th><th scope="col" rowspan="2">Harness</th><th scope="col" rowspan="2">Pass rate</th><th scope="col" rowspan="2">Cost per task</th><th scope="col" rowspan="2">Cache hits</th><th scope="col" rowspan="2">Passes of 1,240</th><th scope="colgroup" colspan="5">Pass rate on each model</th></tr>
+<tr><th scope="col">GLM-5.3</th><th scope="col">GLM-5.3-Flash</th><th scope="col">Kimi-K3</th><th scope="col">Muse Spark Open</th><th scope="col">DeepSeek-V4.1-Flash</th></tr></thead>
+<tbody>
+<tr data-harness="ouroboros"><td>1</td><th scope="row">Ouroboros <small>v7.13.4-alpha (a89967f1, Default)</small></th><td>63.79%</td><td>$0.77</td><td>97.2%</td><td>791</td><td>65.32%</td><td>65.73%</td><td>64.11%</td><td>58.06%</td><td>65.73%</td></tr>
+<tr data-harness="zcode"><td>2</td><th scope="row">ZCode <small>0.17.0</small></th><td>61.94%</td><td>$0.66</td><td>92.0%</td><td>768</td><td>58.87%</td><td>60.08%</td><td>64.11%</td><td>57.66%</td><td>68.95%</td></tr>
+<tr data-harness="codex"><td>3</td><th scope="row">Codex CLI <small>0.164.0+baseten-catalog.1</small></th><td>61.13%</td><td>$0.57</td><td>93.9%</td><td>758</td><td>57.66%</td><td>59.27%</td><td>63.71%</td><td>57.66%</td><td>67.34%</td></tr>
+<tr data-harness="kimi-code"><td>4</td><th scope="row">KimiCode <small>2.3.1</small></th><td>60.16%</td><td>$0.65</td><td>93.3%</td><td>746</td><td>58.06%</td><td>59.68%</td><td>60.08%</td><td>56.45%</td><td>66.53%</td></tr>
+<tr data-harness="grok-build"><td>5</td><th scope="row">Grok Build <small>1.0.67</small></th><td>60.00%</td><td>$0.72</td><td>92.4%</td><td>744</td><td>56.45%</td><td>55.65%</td><td>62.10%</td><td>59.68%</td><td>66.13%</td></tr>
+<tr data-harness="hermes"><td>6</td><th scope="row">Hermes Agent <small>0.22.5</small></th><td>59.92%</td><td>$0.69</td><td>93.0%</td><td>743</td><td>57.66%</td><td>60.89%</td><td>60.89%</td><td>57.66%</td><td>62.50%</td></tr>
+<tr data-harness="alma"><td>7</td><th scope="row">Alma <small>0.4.212</small></th><td>59.68%</td><td>$0.73</td><td>91.0%</td><td>740</td><td>56.45%</td><td>58.87%</td><td>64.11%</td><td>56.45%</td><td>62.50%</td></tr>
+<tr data-harness="claude-code"><td>8</td><th scope="row">Claude Code <small>2.1.308</small></th><td>58.87%</td><td>$0.92</td><td>94.3%</td><td>730</td><td>54.44%</td><td>56.85%</td><td>62.10%</td><td>52.82%</td><td>68.15%</td></tr>
+<tr data-harness="mini-swe-agent"><td>9</td><th scope="row">mini-SWE-agent <small>2.4.6</small></th><td>58.63%</td><td>$0.76</td><td>94.7%</td><td>727</td><td>54.03%</td><td>56.05%</td><td>64.92%</td><td>53.23%</td><td>64.92%</td></tr>
+<tr data-harness="cline-cli"><td>10</td><th scope="row">Cline CLI <small>3.0.73</small></th><td>57.74%</td><td>$0.69</td><td>86.4%</td><td>716</td><td>53.23%</td><td>56.45%</td><td>60.89%</td><td>54.84%</td><td>63.31%</td></tr>
+<tr data-harness="maka"><td>10</td><th scope="row">Maka <small>0.2.2-dev.92.20261019</small></th><td>57.74%</td><td>$0.65</td><td>91.5%</td><td>716</td><td>56.45%</td><td>56.05%</td><td>61.69%</td><td>54.03%</td><td>60.48%</td></tr>
+<tr data-harness="pi"><td>10</td><th scope="row">Pi <small>1.4.0</small></th><td>57.74%</td><td>$0.56</td><td>94.5%</td><td>716</td><td>56.45%</td><td>58.06%</td><td>60.89%</td><td>52.02%</td><td>61.29%</td></tr>
+<tr data-harness="deepseek-minimal"><td>13</td><th scope="row">DeepSeek Harness: Minimal <small>0.2.1-rc.3</small></th><td>57.42%</td><td>$0.66</td><td>95.1%</td><td>712</td><td>55.24%</td><td>55.24%</td><td>59.27%</td><td>53.63%</td><td>63.71%</td></tr>
+<tr data-harness="opencode"><td>13</td><th scope="row">OpenCode 1.19.4</th><td>57.42%</td><td>$0.65</td><td>94.6%</td><td>712</td><td>54.03%</td><td>56.45%</td><td>61.29%</td><td>54.03%</td><td>61.29%</td></tr>
+<tr data-harness="oh-my-pi"><td>15</td><th scope="row">Oh My Pi <small>18.12.6</small></th><td>57.34%</td><td>$0.56</td><td>93.1%</td><td>711</td><td>54.44%</td><td>58.06%</td><td>57.66%</td><td>58.87%</td><td>57.66%</td></tr>
+<tr data-harness="opencode-2.2.7"><td>15</td><th scope="row">OpenCode 2.2.7</th><td>57.34%</td><td>$0.56</td><td>94.3%</td><td>711</td><td>51.21%</td><td>54.03%</td><td>60.89%</td><td>56.45%</td><td>64.11%</td></tr>
+<tr data-harness="copilot-cli"><td>17</td><th scope="row">GitHub Copilot CLI <small>1.0.103</small></th><td>56.94%</td><td>$0.79</td><td>88.6%</td><td>706</td><td>54.84%</td><td>58.87%</td><td>58.06%</td><td>54.44%</td><td>58.47%</td></tr>
+<tr data-harness="minimax-code"><td>18</td><th scope="row">MiniMax Code <small>0.6.13</small></th><td>56.77%</td><td>$0.65</td><td>92.3%</td><td>704</td><td>50.40%</td><td>55.24%</td><td>62.50%</td><td>55.65%</td><td>60.08%</td></tr>
+<tr data-harness="deepseek-creator"><td>19</td><th scope="row">DeepSeek Harness: Creator <small>0.2.1-rc.3</small></th><td>56.13%</td><td>$0.71</td><td>95.5%</td><td>696</td><td>51.61%</td><td>54.03%</td><td>57.66%</td><td>52.42%</td><td>64.92%</td></tr>
+<tr data-harness="deepseek-code"><td>20</td><th scope="row">DeepSeek Harness: Code <small>0.2.1-rc.3</small></th><td>55.24%</td><td>$0.73</td><td>94.5%</td><td>685</td><td>48.39%</td><td>54.84%</td><td>56.05%</td><td>52.82%</td><td>64.11%</td></tr>
+<tr data-harness="antigravity-cli"><td>21</td><th scope="row">Antigravity CLI <small>1.4.6</small></th><td>55.00%</td><td>$0.90</td><td>95.6%</td><td>682</td><td>53.63%</td><td>55.24%</td><td>56.85%</td><td>50.40%</td><td>58.87%</td></tr>
+<tr data-harness="deepseek-standard"><td>21</td><th scope="row">DeepSeek Harness: Standard <small>0.2.1-rc.3</small></th><td>55.00%</td><td>$0.70</td><td>94.6%</td><td>682</td><td>54.03%</td><td>54.84%</td><td>54.44%</td><td>49.60%</td><td>62.10%</td></tr>
+<tr data-harness="exo"><td>23</td><th scope="row">Exo <small>825318306c0e</small></th><td>50.65%</td><td>$0.69</td><td>91.1%</td><td>628</td><td>50.00%</td><td>50.40%</td><td>43.55%</td><td>55.24%</td><td>54.03%</td></tr>
+</tbody>
+</table></div>
+    <p class="figures-note">A pass counts when the verifier passes and the attempt carries no online-lookup flag. Ouroboros' 791 include three flagged passes where the flag matched only text already on the task's disk and no web tool was called; without them it has 788 (63.55%) and is still first. Ouroboros' results are self-reported. The other 22 rows are the official v1.1 results from the public feed at frontierharness.org. Harnesses with equal pass rates share a rank.</p>
   </section>
 
   <section class="frame red" aria-labelledby="t4">
