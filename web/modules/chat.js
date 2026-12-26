@@ -44,7 +44,7 @@ import { onRefit } from './text_fit.js';
 import { createChatHistoryPager, historyCoverage, historyIslandAtEdge } from './chat_history.js';
 import { createProjectReadReceipt, isAtNewestMessage, newestMessageOffset, readBand } from './project_read_state.js';
 import { createSharedReadTracker } from './read_ahead.js';
-import { createReplayKeys, findPriorBubble, holdsHistory, indexHistoryNodes, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, reconcileAuthoredHeadline, resayAuthoredHeadline, classifyHistoryStamps, retireHistoryNodes, addressedBubble, isRoutingAck, owesFullRead } from './chat_history_replay.js';
+import { createReplayKeys, findPriorBubble, holdsHistory, indexHistoryNodes, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, reconcileAuthoredHeadline, resayAuthoredHeadline, classifyHistoryStamps, releaseLines, retireHistoryNodes, addressedBubble, isRoutingAck, owesFullRead } from './chat_history_replay.js';
 import { apiClient, apiFetch, fetchTaskDetailStrict, isStoreMigrating } from './api_client.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { syncHistoryRetentionItem } from './history_retention.js';
@@ -2690,9 +2690,7 @@ export function createChatInstance({
         const affected = new Set();
         for (const [id, record] of liveCardRecords) {
             for (const key of record.historyIds || []) if (released.has(key) && record.historyIds.delete(key)) affected.add(id);
-            const items = record.items.filter(item => !released.has(item.historyId || item.sourceHistoryId));
-            if (items.length !== record.items.length) {
-                record.items = items;
+            if (releaseLines(record, released)) {
                 renderLiveCardTimeline(record, at.get(id));
                 updateLiveCardCount(record);
             }

@@ -8277,7 +8277,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 .storage-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 /* A busy action keeps its focus (aria-disabled, not disabled) but stops looking pressable. */
-:is(.storage-actions, .storage-summary-actions, .storage-free-picks) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
+:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
 .storage-progress {
     display: flex;
     align-items: baseline;

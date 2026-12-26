@@ -336,13 +336,19 @@ core section.
   row and its domain's or path's `[references]` manuals; the §10 invariant a changed cross-cutting rule
   belongs to; and §10.2 Closed roads, where an approach this change rejects or
   retires with no file of its own to carry the reason gains its line, and a line
-  whose fork ceased to exist leaves. The two books are the full reference of the body
-  as it is now. An order of steps, a lock, a stored field, an edge case or a refusal
-  that somebody outside the module can meet, or needs to decide, review or find a
-  failure, is a mismatch when its chapter leaves it out, also when a new module,
-  endpoint or data flow has its row. Steps that nobody outside can meet or rely on stay
-  in the code, and so do the dates of probes and measured numbers (DEVELOPMENT.md
-  "Documentation contract"). For the body, editorial
+  whose fork ceased to exist leaves. ARCHITECTURE tells the main line of each
+  mechanism: what happens and what is promised, who decides and where the truth is
+  kept, what survives a crash, the limits, why it is so and where to look.
+  DEVELOPMENT, and §10 and §11 of ARCHITECTURE, also tell what a change must keep:
+  rules that span modules, edits that belong together, places that refuse when in
+  doubt, and what other programs rely on. A mismatch is such a line or rule missing
+  or wrong, a module, endpoint, tool, setting or stored file that no row names, or a
+  sentence that a cut made false. How one module does its own work, conditions few
+  will ever meet, names nobody outside the code meets and refusals that explain
+  themselves stay in the code and its tests, unless without them somebody loses
+  data, money, privacy or control. Otherwise a chapter without them is complete:
+  asking for them is no finding, and adding them is an advisory finding of excess
+  (DEVELOPMENT.md "Documentation contract"). For the body, editorial
   excess, duplication and historical prose under item 5 are advisory. Correct the
   owning text when fixing a body documentation or prompt finding; consolidate
   necessary limitations there rather than accumulating repeated caveats.

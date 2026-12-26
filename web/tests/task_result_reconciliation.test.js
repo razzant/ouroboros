@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { formatMsgTime } from '../modules/chat_activity.js';
+import { sameTelling } from '../modules/chat_row_placement.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
@@ -1482,6 +1483,35 @@ for (const via of ['terminal root', 'absent child']) for (const [name, queued] o
     });
 }
 
+// Closed with its ended work before it ever started, a helper has no attempt: neither its notice nor its task_done names one, only the census does.
+test('a helper closed before its first start ends with its notice, in the host\'s words', async () => {
+    const harness = childClockHarness(), {fx} = harness, words = 'Closed: the work it helped has ended.';
+    try {
+        await openClockedChild(harness, false);
+        await childCensus(harness, 'queued', 1);
+        harness.interrupted('2026-11-22T10:30:01Z', {subagent_event: 'cancelled', status: 'cancelled', content: 'Subagent cancelled (reader).', result: words});
+        for (const when of ['its notice', 'its task_done']) {
+            assert.deepEqual([fx.chip('child'), fx.card('child').querySelector('[data-live-activity]').textContent], [['1', 'Stopped'], words], when);
+            fx.handlers.get('log')({chat_id: 1, data: {type: 'task_done', task_id: 'child', status: 'cancelled', ts: '2026-11-22T10:30:00Z',
+                outcome_axes: {lifecycle: {status: 'cancelled'}}}});
+        }
+    } finally { fx.close(); }
+});
+
+// A task has one stored record, and it is no ending while a retry still waits or runs (task_results.py).
+for (const words of ['Read all four sources.', '']) test(`a stored record of no attempt ends the card, ${words ? 'with its words' : 'without words'}`, async () => {
+    const harness = childClockHarness(), {fx} = harness;
+    try {
+        await openClockedChild(harness, false);
+        harness.started('2026-11-22T10:07:00Z', {task_attempt: 2});
+        fx.details.child = {status: 'completed', ...(words && {result: words}), updated_at: '2026-11-22T10:30:00Z'};
+        rootEnds(fx);
+        await tick(); await tick();
+        assert.deepEqual([fx.readsOf('child'), fx.chip('child')], [1, ['1', 'Done']]);
+        if (words) assert.equal(fx.card('child').querySelector('[data-live-activity]').textContent, words);
+    } finally { fx.close(); }
+});
+
 for (const [began, begin] of [
     ['its start', ({started}) => started('2026-11-22T10:20:00Z', {task_attempt: 2})],
     ['a working census', harness => childCensus(harness, 'working', 2)],
@@ -1620,9 +1650,10 @@ const secondNotice = extra => noticeRow({...NEXT, ts: '2026-12-22T10:05:01Z', re
 const failure = {subagent_event: 'failed', status: 'failed', reason_code: 'provider_unavailable', error: 'The model did not answer.',
     outcome_axes: {execution: {status: 'failed', reason_code: 'provider_unavailable'}}};
 const nextDone = {type: 'task_done', task_id: 'child', status: 'completed', ...NEXT};
-// A report the wire cut, and what Show full reads: the child's task, answering with its current attempt and the final its result copies.
-const CUT = {result: REPORT.slice(0, 20), result_truncated: true}, OTHER = {copied_final_delivery_id: 'final:child:ffffffffffffffff'};
-const savedChild = extra => ({status: 'completed', task_attempt: 1, copied_final_delivery_id: FINAL, result: `${REPORT} REPORT_END`,
+// A report the wire cut to both its ends (utils.py truncate_for_log), and what Show full reads: the child's task, answering with its current
+// attempt and the final its result copies.
+const CUT = {result: `${REPORT.slice(0, 20)}\n...\nin full.`, result_truncated: true}, OTHER = {copied_final_delivery_id: 'final:child:ffffffffffffffff'};
+const savedChild = extra => ({status: 'completed', task_attempt: 1, copied_final_delivery_id: FINAL, result: `${REPORT} REPORT_END in full.`,
     trace_summary: 'Opened four sources.', ...extra});
 const UNAVAILABLE = /The full result is unavailable\./;
 
@@ -1666,11 +1697,11 @@ async function reportCard(rows, {saved = false, details = {}} = {}) {
         },
         async open() { for (const line of fx.lines()) if (line.dataset.expanded !== '1') await fx.press(line); },
         /** Presses Show full while the store holds `stored`; its answer comes when the returned function is called. */
-        async ask(stored) {
+        async ask(stored, press = () => fx.press(fx.host())) {
             let answer;
             fx.details.child = stored;
             fx.gate = new Promise(resolve => { answer = resolve; });
-            await fx.press(fx.host());
+            await press();
             fx.gate = null;
             return async () => { answer(); await tick(); };
         },
@@ -2096,6 +2127,8 @@ for (const saved of [false, true]) for (const repeated of [false, true]) {
 }
 
 // The words read are the line's only when the store names the line's own attempt and, where the notice names one, the final it copies.
+// Where either names no attempt, the words themselves must be the line's.
+const FOREIGN = {result: `${SECOND} REPORT_END in full.`};
 for (const saved of [false, true]) for (const [name, notice, stored, shown] of [
     ['its own attempt and final', {}, {}, true],
     ['attempt zero', {task_attempt: 0}, {task_attempt: 0}, true],
@@ -2105,9 +2138,17 @@ for (const saved of [false, true]) for (const [name, notice, stored, shown] of [
     ['attempt zero for the first', {}, {task_attempt: 0}, false],
     ['the first attempt for attempt zero', {task_attempt: 0}, {}, false],
     ['a task that records no attempt', {}, {task_attempt: undefined}, false],
-    ['a notice of no known attempt', {task_attempt: undefined}, {}, false],
+    ['a notice of no known attempt', {task_attempt: undefined}, FOREIGN, false],
+    ['a notice of no known attempt, in its own words', {task_attempt: undefined}, {}, true],
+    ['a notice of no known attempt, another end', {task_attempt: undefined}, {result: `${REPORT} REPORT_END`}, false],
+    ['a notice of no known attempt, its run judged failed since', {task_attempt: undefined}, {outcome_axes: {objective: {status: 'fail'}}}, true],
+    ['a notice of no known attempt, another trace', {task_attempt: undefined}, {trace_summary: 'Asked nobody.'}, false],
+    ['a notice of no known attempt that does not say its error was cut', {task_attempt: undefined, error: 'No answer\n...\nin time.'},
+        {error: 'No answer came in time.'}, true],
+    ['a record of no known attempt, in the line’s own words', {copied_final_delivery_id: undefined}, {task_attempt: undefined}, true],
+    ['a record of no known attempt, in other words', {copied_final_delivery_id: undefined}, {task_attempt: undefined, ...FOREIGN}, false],
     ['a projected attempt is not the notice’s missing ordinal', {task_attempt: undefined, copied_final_delivery_id: undefined,
-        terminal_time: {attempt: {task_attempt: 2}, occurred_at: NEXT.ts}}, {task_attempt: 2}, false],
+        terminal_time: {attempt: {task_attempt: 2}, occurred_at: NEXT.ts}}, {task_attempt: 2, ...FOREIGN}, false],
     ['an old unknown report matches an unknown read despite a projected clock', {task_attempt: undefined, copied_final_delivery_id: undefined,
         terminal_time: {attempt: {task_attempt: 2}, occurred_at: NEXT.ts}}, {task_attempt: undefined}, true],
     ['another final', {}, OTHER, false],
@@ -2125,6 +2166,62 @@ for (const saved of [false, true]) for (const [name, notice, stored, shown] of [
         assert.equal(UNAVAILABLE.test(words), !shown, words);
         for (const kept of [/The helper read all/, /Opened four sources\./]) assert.match(words, kept);
         assert.doesNotMatch(words, /Loading full output/);
+    } finally { fx.close(); }
+});
+
+// A part the wire cut keeps both its ends in the stored words, or its beginning where no line of dots marks the cut. One it left whole is
+// all of them, whatever line of dots stands in it. A row says which it is since 23 June 2026, of its error since 25 December.
+test('words are the same whole, or by both ends of the wire\'s cut', () => {
+    const FULL = 'The helper read four sources, all agree.', DOTTED = `Sources:\n...\n${FULL}`;
+    const told = (words, resultCut) => ({result: `## Report\n${words}`, resultCut}), whole = words => told(words, false);
+    const cut = (head, tail, said = true) => told(`${head}\n...\n${tail}`, said), stated = words => ({...told(words), ...trace('Opened four sources.')});
+    const trace = words => ({trace: `[TRACE]\n${words}`});
+    for (const [name, line, stored, same] of [
+        ['both ends', cut('The helper read', 'all agree.'), FULL, true],
+        ['another end', cut('The helper read', 'none agree.'), FULL, false],
+        ['another beginning', cut('The retry read', 'all agree.'), FULL, false],
+        ['no beginning', cut('', 'all agree.'), FULL, false],
+        ['ends that overlap', cut('The helper read four sources, all', 'sources, all agree.'), FULL, false],
+        ['both ends around the report\'s own line of dots', cut('Sources:\n...\nThe helper', 'all agree.'), DOTTED, true],
+        ['another text after its own line of dots', cut('Sources:\n...\nThe retry', 'all agree.'), DOTTED, false],
+        ['whole', whole(DOTTED), DOTTED, true],
+        ['whole, the stored ones go on', whole('The helper read'), FULL, false],
+        ['whole, with a line of dots where the stored ones differ', whole('The helper read\n...\nall agree.'), FULL, false],
+        ['the same cut', cut('The helper read', 'all agree.'), 'The helper read\n...\nall agree.', true],
+        ['the same cut, the stored ones go on', cut('The helper read', 'all agree.'), 'The helper read\n...\nall agree. None does.', false],
+        ['a cut its row left unsaid', cut('The helper read', 'all agree.', null), FULL, true],
+        ['such a cut, another end', cut('The helper read', 'none agree.', null), FULL, false],
+        ['a beginning alone', told('The helper read four', true), FULL, true],
+        ['another beginning alone', told('The retry read four', true), FULL, false],
+        ['a beginning its row did not say was cut', told('The helper read four'), FULL, false],
+        ['another trace', {...whole(FULL), ...trace('Asked nobody.')}, FULL, false],
+    ]) for (const [one, other] of [[line, stated(stored)], [stated(stored), line]]) {
+        assert.equal(sameTelling(one, other), same, name);
+    }
+    for (const [one, other] of [[trace('Opened.'), trace('Opened.')], [whole(FULL), trace('Opened.')], [undefined, whole(FULL)]]) {
+        assert.equal(sameTelling(one, other), undefined, 'nothing but a trace in common decides nothing');
+    }
+});
+
+test('Show full refuses a saved report that goes on where the line\'s own is whole', async () => {
+    const fx = await reportCard([noticeRow({task_attempt: undefined, trace_summary: 'Opened\n...\nsources.', trace_summary_truncated: true})]);
+    try {
+        for (const [result, shown] of [[`${REPORT} REPORT_END`, false], [REPORT, true]]) {
+            fx.details.child = savedChild({result, trace_summary: 'Opened all four TRACE_END sources.'});
+            await (shown ? fx.retryFull() : fx.press(fx.host()));
+            assert.deepEqual([/REPORT_END/, /TRACE_END/, /The full trace is unavailable\./].map(words => words.test(fx.host().textContent)), [false, shown, !shown]);
+        }
+    } finally { fx.close(); }
+});
+
+// Every run that called no tool has the same trace: alone in common, it does not make a saved report the line's own.
+test('Show full refuses a saved report that has only the trace in common with the line', async () => {
+    const fx = await reportCard([noticeRow({...failure, task_attempt: undefined, copied_final_delivery_id: undefined, result: '', trace_summary_truncated: true})]);
+    try {
+        fx.details.child = savedChild({...FOREIGN, trace_summary: 'Opened four sources. TRACE_END'});
+        await fx.press(fx.host());
+        for (const said of [/The model did not answer\./, /The full trace is unavailable\./]) assert.match(fx.host().textContent, said);
+        assert.doesNotMatch(fx.host().textContent, /REPORT_END|TRACE_END/);
     } finally { fx.close(); }
 });
 
@@ -2154,6 +2251,60 @@ for (const refusal of ['missing', 'unavailable', 'network']) test(`a refused Sho
         assert.match(fx.host().textContent, /REPORT_END/);
         assert.doesNotMatch(fx.host().textContent, UNAVAILABLE);
         assert.equal(fx.readsOf('child'), reads + 2);
+    } finally { fx.close(); }
+});
+
+// A feed read just above its end follows a card that grows down to that end. An open line's refused read changes its words alone, so the feed
+// stays; its command is held while the read runs, not taken away. The fixture lays nothing out: here each part shown of a line is one row high.
+test('a refused Show full moves no feed read just above its end', async () => {
+    const fx = await reportCard([noticeRow(CUT)]);
+    try {
+        const feed = globalThis.document.byId.get('chat-messages');
+        let top = 0;
+        Object.defineProperties(feed, {
+            clientHeight: {value: 400},
+            scrollHeight: {get: () => 1000 + 20 * fx.lines().reduce((rows, line) => rows + line.children.filter(part => !part.hidden).length, 0), set() {}},
+            scrollTop: {get: () => top, set: value => { top = Math.max(0, Math.min(value, feed.scrollHeight - 400)); }},
+        });
+        const stand = async below => {
+            feed.scrollTop = feed.scrollHeight - 400 - below;
+            for (const heard of feed.listeners.get('scroll')) heard({type: 'scroll', target: feed, timeStamp: 0});
+            await tick();
+        };
+        await stand(0);
+        const answer = await fx.ask({}), reads = fx.fullReads;
+        const held = () => fx.host().querySelector('[data-live-line-read]').getAttribute('aria-disabled') === 'true';
+        assert.match(fx.host().textContent, /Loading full output/);
+        assert.ok(held());
+        await stand(40);
+        const before = feed.scrollTop;
+        await answer();
+        assert.match(fx.host().textContent, /The full result is unavailable\..*Show full/s);
+        assert.ok(!held());
+        assert.deepEqual([feed.scrollTop, feed.scrollHeight - feed.scrollTop - 400], [before, 40]);
+        const again = await fx.ask({}, () => fx.retryFull());
+        await fx.retryFull();
+        assert.equal(fx.fullReads, reads + 1, 'held: a press during a read starts no other');
+        await again();
+    } finally { fx.close(); }
+});
+
+// Another final of the attempt leaves its line open, so Show full stands on it with nothing said above it yet.
+test('the focus stays on Show full while it stands, and goes to the row once the report is read', async () => {
+    const fx = await reportCard([noticeRow(CUT)]);
+    try {
+        await (await fx.ask(savedChild({result: `${REPORT} FIRST_END`})))();
+        fx.say(secondNotice({...CUT, task_attempt: 1}));
+        const button = () => fx.host().querySelector('[data-live-line-read]'), row = () => fx.host().querySelector('[data-live-line-toggle]');
+        const focused = said => { assert.match(fx.host().textContent, said); return document.activeElement; };
+        assert.doesNotMatch(fx.host().textContent, /FIRST_END|unavailable|Loading/);
+        button().focus();
+        for (const [stored, said, at] of [[{}, UNAVAILABLE, button], [savedChild({...OTHER, result: `${REPORT} SECOND_END`}), /SECOND_END/, row]]) {
+            const answer = await fx.ask(stored, () => fx.retryFull());
+            assert.equal(focused(/Loading full output/), button(), 'pressed');
+            await answer();
+            assert.equal(focused(said), at(), String(said));
+        }
     } finally { fx.close(); }
 });
 
@@ -2318,7 +2469,7 @@ test('a legacy notice projects a newer rejection without lending the retry its c
     const fx = await reportCard([notice], {saved: true});
     try {
         assert.deepEqual(fx.chip('child'), ['1', 'Failed']);
-        const legacy = fx.saying(CUT.result.trim())[0], current = fx.hosts().find(line => line.classList.contains('error'));
+        const legacy = fx.saying('The helper read all')[0], current = fx.hosts().find(line => line.classList.contains('error'));
         assert.ok(legacy && current && legacy !== current);
         fx.details.child = savedChild({task_attempt: 2, result: 'Different attempt. SECOND_END'});
         const reads = fx.fullReads;
