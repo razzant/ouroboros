@@ -161,11 +161,12 @@ def test_a_block_of_undated_rows_still_says_what_a_short_id_is():
 
 
 def test_a_block_of_imported_rows_alone_explains_no_short_id():
-    """They keep their full addresses and whole times, so a view of an old installation reads as it did, no line more."""
+    """They keep their full addresses and whole times: such a block says only what reads a task's result."""
     imported, numbered = ({"kind": "chat_row", "chat_id": 1, "ts": _ts(1), "row_sha256": "0a" * 32, "hint": hint}
                           for hint in ({"gen": "ab" * 32, "line": 3}, {"seq": 12}))
     meta = {"ts": _ts(1)}
-    assert rows_upto([(imported, meta, 0)]) is None and rows_legend({"rows_upto": None}) == []
+    assert rows_upto([(imported, meta, 0)]) is None
+    assert rows_legend({"rows_upto": None}) == [LEGEND.rpartition("in what I write. ")[2]]
     assert rows_upto([(imported, meta, 0), (numbered, meta, 1)]) == "2026-10-27"
 
 

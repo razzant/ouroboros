@@ -116,10 +116,12 @@ def room_name(room):
 
 
 def rows_legend(block):
-    """The line a block of rows opens with, once for all of them; none where nothing in it is named by a short id
-    (``rows_upto``), a view saved before included."""
-    upto = block.get("rows_upto")
-    return [] if upto is None else [
-        f"Row times are UTC{f'; one without a year is the latest such date up to {upto}' if upto else ''}. r<number>#<hex> is "
-        "a row's short address: every built-in tool takes it, and the host writes the full one in its place in what I write. "
-        "get_task_result(task_id=<task>) reads a task's result."]
+    """The line a block of rows opens with, once for all of them: how their times and short ids read, where one of them has
+    a number (``rows_upto``), and what reads a task's result; none for a view saved before its lines left that to it."""
+    if "rows_upto" not in block:
+        return []
+    upto = block["rows_upto"]
+    return [("" if upto is None else
+             f"Row times are UTC{f'; one without a year is the latest such date up to {upto}' if upto else ''}. r<number>#<hex> is "
+             "a row's short address: every built-in tool takes it, and the host writes the full one in its place in what I write. ")
+            + "get_task_result(task_id=<task>) reads a task's result."]
