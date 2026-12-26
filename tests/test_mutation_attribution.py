@@ -647,12 +647,12 @@ def test_attributed_staging_survives_own_commit_via_epoch_advance(tmp_path):
 
 
 def test_oversized_dirty_artifact_gets_size_only_fingerprint(tmp_path, monkeypatch):
-    from ouroboros import mutation_attribution as ma
+    from ouroboros import tree_reading
 
-    monkeypatch.setattr(ma, "_FINGERPRINT_MAX_BYTES", 8)
+    monkeypatch.setattr(tree_reading, "_FINGERPRINT_MAX_BYTES", 8)
     big = tmp_path / "big.bin"
     big.write_bytes(b"0123456789abcdef")
-    fingerprint = ma._path_fingerprint(big)
+    fingerprint = tree_reading.path_fingerprints(tmp_path, [big.name])[big.name]
     assert fingerprint == {
         "kind": "file",
         "size": 16,
@@ -830,10 +830,10 @@ def test_an_unborn_admitted_folder_is_baselined_against_the_empty_tree_beside_th
 
 
 @pytest.mark.parametrize("broken", ["folder", "system"])
-def test_a_surface_whose_head_cannot_be_proven_is_left_out_and_the_other_kept(tmp_path, broken):
+def test_a_surface_whose_head_cannot_be_proven_is_named_unlisted_and_the_other_kept(tmp_path, broken):
     """A HEAD that is neither a commit nor a positively unborn branch (a deleted branch with history) is an
-    unknown basis: that surface gets no baseline (a named gap), never a guessed empty tree, and the root's other
-    admitted surface is still recorded."""
+    unknown basis: that surface is written down as unlisted, never with a guessed empty tree and never taken anew
+    after work was done, and the root's other admitted surface is recorded as usual."""
     from ouroboros.mutation_attribution import attributed_git_candidates, capture_root_baseline
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
 
@@ -842,10 +842,11 @@ def test_a_surface_whose_head_cannot_be_proven_is_left_out_and_the_other_kept(tm
     _git(folder if broken == "folder" else system, "symbolic-ref", "HEAD", "refs/heads/gone")
     write_task_result(data, "task-1", STATUS_RUNNING)
     evidence = capture_root_baseline(data, {"id": "task-1"}, system_repo=system, workspace=folder, conversation=False)
-    assert [row["surface_type"] for row in evidence["baseline"]["surfaces"]] == (
-        ["system_repo"] if broken == "folder" else ["external_workspace"])
-    missing = attributed_git_candidates(data, "task-1", folder if broken == "folder" else system)
-    assert missing["blockers"] == ["baseline_surface_missing"]
+    rows = {row["canonical_root"]: row["git"] for row in evidence["baseline"]["surfaces"]}
+    lost, kept = (folder, system) if broken == "folder" else (system, folder)
+    assert set(rows[str(lost)]) == {"unlisted"} and rows[str(kept)]["dirty_paths"] == []
+    assert attributed_git_candidates(data, "task-1", lost)["blockers"] == ["baseline_unlisted"]
+    assert attributed_git_candidates(data, "task-1", kept)["blockers"] == []
 
 
 def test_a_roots_admitted_git_folder_is_baselined_at_its_start_for_queued_and_conversation_roots(tmp_path):

@@ -170,10 +170,11 @@ def _baseline_gap_note(outputs, before_outputs) -> str:
 
 
 def _working_tree_changes(cwd: str) -> set[str]:
-    """Git changes at stop, the fact run_command uses to accept a generated repo output."""
+    """What Git lists as changed at stop, the fact run_command uses to accept a generated repo output."""
     from ouroboros.tools.shell import _resolve_git_root, _status_snapshot
 
-    return set(_status_snapshot(_resolve_git_root(pathlib.Path(cwd))))
+    _status_snapshot(_resolve_git_root(pathlib.Path(cwd)), listed := set())  # an unread file or no list proves nothing
+    return listed
 
 
 def _executor_can_run_cwd(ctx: ToolContext, workdir: pathlib.Path) -> bool:

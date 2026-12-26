@@ -129,17 +129,25 @@ def quarantine_corrupt_update_tx_marker() -> Dict[str, Any]:
             "quarantine": str(quarantine)}
 
 
-def worktree_snapshot_tree(base_ref: str, *, cwd: Optional[str] = None) -> Tuple[str, str]:
+def worktree_snapshot_tree(base_ref: str, *, cwd: Optional[str] = None, within: Optional[float] = None) -> Tuple[str, str]:
     """Serialize tracked edits, deletions and nonignored untracked files, with
     conflict markers as plain content, as ``(tree_sha, error)``. A private index
-    seeded by base_ref leaves the worktree and real (possibly unmerged) index alone."""
+    seeded by base_ref leaves the worktree and real (possibly unmerged) index alone.
+    It holds no stat data, so Git reads every file: only that tells what Git would store under today's
+    attributes and filters. ``within`` bounds all of it in seconds, else each Git call has its own bound."""
     import tempfile
 
     fd, tmp_index_path = tempfile.mkstemp(prefix="ouro-snapshot-index-")
     os.close(fd)
     # `git read-tree` wants a NON-existent index path.
     os.unlink(tmp_index_path)
-    git = partial(_git_run, cwd=cwd, extra_env={"GIT_INDEX_FILE": tmp_index_path, "GIT_LITERAL_PATHSPECS": "0"})
+    until = None if within is None else time.monotonic() + within
+
+    def git(cmd: List[str], **kwargs: Any) -> Tuple[int, Any, str]:
+        limit = _GIT_RUN_TIMEOUT_SEC if until is None else max(0.1, until - time.monotonic())
+        return _git_run(cmd, cwd=cwd, timeout=limit, extra_env={
+            "GIT_INDEX_FILE": tmp_index_path, "GIT_LITERAL_PATHSPECS": "0"}, **kwargs)
+
     try:
         for args in (["read-tree", base_ref], ["add", "-A"]):
             rc, _, error = git(["git", *args])

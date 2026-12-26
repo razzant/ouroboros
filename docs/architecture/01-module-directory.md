@@ -386,6 +386,7 @@ ouroboros/markdown_source.py — reads Markdown with exact byte positions (`mark
 ouroboros/reference_books.py — puts ARCHITECTURE and DEVELOPMENT together from their chapters, checks and maps them (DEVELOPMENT "Documentation contract")
 ouroboros/text_sentences.py — cuts a text at the end of its first sentence, for memory views and cards
 ouroboros/git_observation.py — asks Git what has changed without writing to its index (§3 "Updates")
+ouroboros/tree_reading.py — lists and hashes a folder's changed files without waiting for one that does not answer (DEVELOPMENT "Mutation Attribution Rule")
 ouroboros/verified_download.py — downloads a file, keeps it only if size and SHA-256 are as expected
 ouroboros/force_remove.py — deletes a folder tree even if its files are read-only (`force_rmtree`)
 ouroboros/unindexed.py — ends the names of new machine-made copies in `.noindex`, so that Spotlight skips them
