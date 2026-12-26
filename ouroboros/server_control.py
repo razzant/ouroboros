@@ -532,6 +532,7 @@ def restart_current_process(
     try:
         from ouroboros import delegate_recovery
         from ouroboros.config import DATA_DIR
+        from ouroboros.launch_roots import packaged_body
         from ouroboros.process_custody import spawn_supervised
 
         if _restart_stop_requested:
@@ -552,7 +553,8 @@ def restart_current_process(
                 # and the successor from the caller's terminal hangup.
                 new_process_group=not IS_WINDOWS,
                 on_spawn=_hold_restart_successor,
-                cwd=str(repo_dir),
+                # An installed package is a library, not a place to run in: keep this folder, as exec does.
+                cwd=None if packaged_body(repo_dir) else str(repo_dir),
                 env=env,
                 **handoff,
             )

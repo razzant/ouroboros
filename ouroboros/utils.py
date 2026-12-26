@@ -1308,11 +1308,8 @@ def run_cmd(
     from ouroboros.git_observation import host_git_env
     from ouroboros.work_domain import run  # a command in a work folder runs as the work domain, never here
 
-    env = host_git_env()
-    res = run(
-        cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, env=env,
-        timeout=timeout,
-    )
+    res = run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True,
+              env=host_git_env(), timeout=timeout)
     if res.returncode != 0:
         raise RuntimeError(
             f"Command failed: {' '.join(cmd)}\n\nSTDOUT:\n{res.stdout}\n\nSTDERR:\n{res.stderr}"
@@ -1320,7 +1317,12 @@ def run_cmd(
     return res.stdout.strip()
 
 def get_git_info(repo_dir: pathlib.Path) -> tuple[str, str]:
-    """Best-effort retrieval of (git_branch, git_sha)."""
+    """Branch and commit if known. In a package, only the commit the installer recorded."""
+    from ouroboros.launch_roots import packaged_body, packaged_commit
+
+    if packaged_body(repo_dir):
+        return "", packaged_commit(repo_dir)
+
     def read_head(args: List[str], label: str) -> str:
         try:
             return run_cmd(["git", "rev-parse", *args, "HEAD"], cwd=repo_dir, timeout=2)
@@ -1328,9 +1330,7 @@ def get_git_info(repo_dir: pathlib.Path) -> tuple[str, str]:
             log.debug("Failed to get git %s", label, exc_info=True)
             return ""
 
-    branch = read_head(["--abbrev-ref"], "branch")
-    sha = read_head([], "SHA")
-    return branch, sha
+    return read_head(["--abbrev-ref"], "branch"), read_head([], "SHA")
 
 def sanitize_task_for_event(
     task: Dict[str, Any], drive_logs: pathlib.Path, threshold: int = 4000,

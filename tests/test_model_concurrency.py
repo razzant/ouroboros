@@ -12,6 +12,7 @@ import time
 import pytest
 
 from ouroboros import model_concurrency as mc
+from ouroboros.net_transport import send_facts_scope
 from tests._platform_locks import refuse_creates, refuse_evictions
 
 # Spawned processes race real file locks inside CI's parallel xdist pass: owned children under a private root take no
@@ -272,12 +273,16 @@ def test_slot_released_on_exception(isolated_queue, monkeypatch):
 def test_disabled_is_passthrough(monkeypatch, isolated_queue):
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "0")
     assert not mc.enabled()
-    with mc.model_call_slot("model", route=ROUTE, deadline_ts=0):
-        assert not (isolated_queue / "state").exists()
-    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
-    assert mc.enabled()
-    with mc.model_call_slot("model", route=ROUTE):
-        assert len(_records(isolated_queue, "slot")) == 1
+    facts = {}
+    with send_facts_scope(facts):
+        with mc.model_call_slot("model", route=ROUTE, deadline_ts=0):
+            assert not (isolated_queue / "state").exists()
+        assert facts == {}  # no line, so no time in one
+        monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+        assert mc.enabled()
+        with mc.model_call_slot("model", route=ROUTE):
+            assert len(_records(isolated_queue, "slot")) == 1
+            assert facts["queue_ms"] >= 0
 
 
 def test_one_model_shares_its_route_and_every_other_identity_separates(monkeypatch, isolated_queue):
@@ -1055,7 +1060,7 @@ def _behind_a_holder(isolated_queue, route, local, work):
     with mc.model_call_slot(str(route.get("usage_model") or ""), local, route=route):
         thread.start()
         _until(lambda: _records(isolated_queue, "ticket"))
-    thread.join(10)
+    thread.join(30)  # as ``_until``: it needs a turn or two more, which a loaded computer once gave it no 10 s for
     assert not thread.is_alive() and not _records(isolated_queue, "ticket")
     return outcome.get("value"), outcome.get("error")
 

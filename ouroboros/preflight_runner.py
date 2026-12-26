@@ -709,7 +709,7 @@ def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathli
     determine whether one is (which counts the same), so a green lane may be sitting on top of a live tree
     that survives into the next lane and past teardown. The reap therefore happens before the return rather
     than in the `finally` below, which cannot alter an already-computed tuple; only the handle release stays
-    unconditional. The lane's tree runs behind the owner's work (``background=True``).
+    unconditional. The lane's tree asks for background priority (``background=True``).
     """
     from ouroboros.process_containment import ProcessContainer
 

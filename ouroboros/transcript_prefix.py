@@ -69,23 +69,26 @@ TOOLS_ENCODING = "t2:"  # the tag of ``tools_digest``'s encoding (``sent_tools``
 #: need to be prepared and dispatched (owner, 3 December 2026: a cold sleep under 55 minutes returns as a warm one).
 ENTRIES_KEPT_SEC = 55 * 60.0
 
-#: The observer's per-slot state a continuation checkpoint carries (``owner_wait``): the last
-#: sent digests, an unconsumed origin stamp, the rewrite count, a change already counted and the routes' records.
-OBSERVER_STATE_ATTRS = (DIGEST_ATTR, TOOLS_DIGEST_ATTR, SANCTION_ATTR, REWRITE_EPOCH_ATTR, "_reasoning_retirement_break",
-                        SCOPED_SANCTION_ATTR, ROUTE_SENDS_ATTR, LAST_ROUTE_ATTR, ORIGINS_ATTR, PENDING_ROUTE_ATTR)
+#: What the slot says of the rewrites in the view its next request carries: the one-shot stamps, the seams in order,
+#: the rewrite count and a change its retirement already counted.
+VIEW_STAMP_ATTRS = (SANCTION_ATTR, SCOPED_SANCTION_ATTR, ORIGINS_ATTR, REWRITE_EPOCH_ATTR, "_reasoning_retirement_break")
+#: The observer's per-slot state a continuation checkpoint carries (``owner_wait``): the last sent digests, what the
+#: slot says of the view's rewrites, and the routes' records.
+OBSERVER_STATE_ATTRS = (DIGEST_ATTR, TOOLS_DIGEST_ATTR, *VIEW_STAMP_ATTRS, ROUTE_SENDS_ATTR, LAST_ROUTE_ATTR, PENDING_ROUTE_ATTR)
 
 
 def sanction_rewrite(slot: Any, by: str = "compaction", scope: str = "messages") -> None:
     """Name the rewrite the next ``observe_send`` should attribute (one-shot), by the scope its seam touches.
 
     A message rewrite also advances the rewrite epoch; a ``system`` or ``tools`` stamp only names
-    a break of that scope (C2 S4, 06.11.2026)."""
+    a break of that scope (C2 S4, 06.11.2026). An empty scope names no break: the seam is only listed among
+    the origins, where a return is compared with its route's own older request."""
     seams = getattr(slot, ORIGINS_ATTR, None)
     setattr(slot, ORIGINS_ATTR, [*(seams if isinstance(seams, list) else ()), str(by)])
     if scope == "messages":
         setattr(slot, SANCTION_ATTR, by)
         setattr(slot, REWRITE_EPOCH_ATTR, rewrite_epoch(slot) + 1)
-    else:
+    elif scope:
         setattr(slot, SCOPED_SANCTION_ATTR, {**(getattr(slot, SCOPED_SANCTION_ATTR, None) or {}), scope: by})
 
 
@@ -102,13 +105,34 @@ def declare_row_changed(slot: Any, messages: Sequence[Mapping[str, Any]], index:
     sanction_rewrite(slot, by)
 
 
-def rewrite_view(slot: Any, task_id: str, by: str, scope: str = "system") -> None:
-    """A seam that rebuilds the sent system view or tool list: drop the cached splits and name the change."""
+def rewrite_view(slot: Any, task_id: str, by: str, scope: str = "system", *, changed: bool = True) -> None:
+    """A seam that rebuilds the sent system view or tool list: drop the cached splits and name the change. A rebuild
+    that gave the same row or list (``changed`` false) has none to name: a change an earlier seam made there keeps
+    that seam's name."""
     from ouroboros.usage_accounting import invalidate_task_cache_splits
 
     invalidate_task_cache_splits(task_id)
     if slot is not None:
-        sanction_rewrite(slot, by, scope=scope)
+        sanction_rewrite(slot, by, scope=scope if changed else "")
+
+
+def view_stamps(slot: Any) -> dict:
+    """What ``slot`` says of the rewrites in the view it holds, for a walk that tries other routes on copies of that
+    view. A value is replaced when it changes, never edited, so what is kept here stays as it was."""
+    return {name: getattr(slot, name, None) for name in (*VIEW_STAMP_ATTRS, SIZE_PASS_ROWS_ATTR)}
+
+
+def restore_view_stamps(slot: Any, stamps: Optional[Mapping[str, Any]] = None) -> None:
+    """The next request carries the view ``stamps`` describe (``view_stamps``), not the copy a left trial rebuilt or
+    shortened for itself: the names that trial left go with its copy. What was sent or counted stays: the last observed
+    send, the routes' bases, and a left candidate whose answer was read. That one still becomes its route's base
+    (``_settle_pending``) and consumes the names its copy took from this view, never a later one's."""
+    if slot is None or stamps is None:
+        return
+    for name, value in stamps.items():
+        setattr(slot, name, value)
+    if isinstance(pending := getattr(slot, PENDING_ROUTE_ATTR, None), Mapping):
+        setattr(slot, PENDING_ROUTE_ATTR, {**pending, "seams": len(stamps.get(ORIGINS_ATTR) or ())})
 
 
 def _stamps(slot: Any, messages: Optional[str] = None) -> dict:
@@ -333,7 +357,8 @@ def observe_send(
     system view (a memory narrowing, a route rebind, a restored continuation).
     A change the slot's retirement already counted is not returned again, even
     when its request goes out in a later round; ``usage`` then binds its round
-    fact to this request.
+    fact to this request. For ``settle_rewrite_reread`` it keeps the change this very
+    request departs at, or None where it only extends the last observed send.
     """
     current = [message_digest(message) for message in messages]
     reported = getattr(slot, "_reasoning_retirement_break", None)
@@ -347,7 +372,11 @@ def observe_send(
     sanction = _stamps(slot, sanctioned_by)
     setattr(slot, SANCTION_ATTR, None)
     setattr(slot, SCOPED_SANCTION_ATTR, None)
+    usage = {} if usage is None else usage
+    usage[_DEPARTED_KEY] = None
     if not isinstance(previous, list):
+        if isinstance(reported, tuple) and reported[2] == "no_baseline":  # a resume's: nothing to compare with
+            usage[_DEPARTED_KEY] = {**dict(zip(_BREAK_KEYS, reported)), "round": round_idx}
         return None
     index = next(
         (i for i in range(min(len(previous), len(current))) if previous[i] != current[i]),
@@ -369,6 +398,7 @@ def observe_send(
         "current_messages": len(current),
         **_break_details(index, cause, len(previous), sanction),
     }
+    usage[_DEPARTED_KEY] = {key: fact[key] for key in _BREAK_KEYS}
     if not isinstance(reported, tuple) or reported[1:] != _break_identity(fact)[1:]:
         return fact
     _carry_counted_change(usage, reported, round_idx)
@@ -459,10 +489,12 @@ def note_prefix_answer(usage: Any, response_usage: Any, model: Any, use_local: A
     reply included; a body error read nothing and moves nothing. Kept in ``usage`` as ``(count, route, time)``."""
     if not isinstance(usage, dict) or not isinstance(response_usage, Mapping) or response_usage.get("provider_error"):
         return
-    try:
-        if int(response_usage.get("prompt_tokens") or 0) <= 0 and int(response_usage.get("completion_tokens") or 0) <= 0:
-            return
-    except (TypeError, ValueError):
+    from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
+
+    # Under any name the server gives them, an adapter's own report aside: that one leaves a Messages input unknown
+    # where only its cache part is unstated, though the provider read it.
+    counts = event_token_counts({**response_usage, REPORTED_TOKENS_KEY: None})
+    if not counts["prompt_tokens"] and not counts["completion_tokens"]:
         return
     import time
 
@@ -559,7 +591,7 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
     was another one, ``base_at`` the epoch at which this route's last answered request was answered (its start was
     earlier: a reader measuring from it to an attempt's own dispatch gets at most the time between the two starts,
     and a cache lifetime runs from a request's start); ``bare_retry`` a size-refused retry without room for another round,
-    which marks no row (``loop_messages.seal_refused_retry``). It is an observation of the AUTHORED
+    which leaves transcript rows unmarked (``loop_messages.seal_refused_retry``). It is an observation of the AUTHORED
     prefix, by ``message_digest``'s identity (reasoning, outer whitespace and image detail are not in it), of what
     the host sent: it never says what the provider's cache did, and an ``append`` beside a large write is not a
     contradiction to resolve here; the attempt's measured counts are that fact. The candidate waits on the slot
@@ -816,6 +848,7 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     from ouroboros.effort_evidence import asked_and_sent_effort_words
     from ouroboros.event_usage import event_token_counts
     from ouroboros.llm_attempt import cache_ttl_seconds
+    from ouroboros.tools.compact_context import answer_cache_read
 
     previous = usage.get("_last_round_cache_usage") or {}
     counts = event_token_counts(previous)  # the provider's own report outranks a synthesized billing zero
@@ -823,6 +856,8 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     share = (f"{int(read):,}/{int(total):,} tokens ({100 * read / total:.1f}%)"
              if read is not None and total is not None and total > 0 else "unknown")
     cache = f"previous usable input cache {share}"
+    if (own := answer_cache_read(previous, None)) and not own["one_request"]:
+        cache += " summed over the launch"  # it can hold several requests
     # Only an explicitly stamped tier names a TTL; a bare marker's is unknown.
     ttl = str(usage.get("_last_prompt_cache_ttl") or "").strip()
     stamped = f", cache TTL {ttl}" if cache_ttl_seconds(ttl) is not None else ""
@@ -833,7 +868,9 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
         cache += f" [round {previous['round']}, {previous.get('provider') or 'provider unknown'}, {previous.get('model') or 'model unknown'}{served}{stamped}]"
         cache += f"; write {int(written):,} tokens" if written is not None else "; write unknown"
         cache += _previous_call_money(previous) + asked_and_sent_effort_words(previous)
-        cache += history_change_text(usage.get("_recent_prefix_breaks"), previous["round"])
+        # That request's own change or its stated absence; a record nobody settled has only its round's first counted one.
+        changes = [previous[_CHANGE_KEY]] if _CHANGE_KEY in previous else usage.get("_recent_prefix_breaks")
+        cache += history_change_text(changes, previous["round"])
     elif stamped:
         cache += f"; last recorded request cache TTL {ttl}"
     return cache
@@ -850,19 +887,18 @@ def count_history_change(usage: dict, fact: Mapping[str, Any], *, drive_root: An
         recent.append({key: fact.get(key) for key in _BREAK_KEYS})
     usage["_recent_prefix_breaks"] = recent[-2:]
     origin = history_change_origin(fact)
-    row = usage.setdefault(_TALLY_KEY, {}).setdefault(origin, {"count": 0, "measured": 0, "uncached": 0})
+    row = usage.setdefault(_TALLY_KEY, {}).setdefault(origin, {"count": 0})
     row["count"] = int(row.get("count") or 0) + 1
-    pending = [item for item in usage.get(_PENDING_KEY) or () if isinstance(item, list) and len(item) == 2]
-    if not any(item[0] == fact.get("round") for item in pending):
-        pending.append([fact.get("round"), origin])
-    usage[_PENDING_KEY] = pending[-8:]
     if drive_root:
         _record_history_change(Path(drive_root), origin, str(task_id or ""))
 
 
-#: This task's changes of sent history by origin, and the first change of each round still
-#: waiting for the provider's count of the request that carries it.
-_TALLY_KEY, _PENDING_KEY = "_rewrite_tally", "_rewrite_pending"
+#: ``accumulated_usage`` keys: this task's changes of sent history by origin; the change the request being observed
+#: departs at, until it is settled; and the physical sends since the last observed request. Without the last their number
+#: is unknown: after a crash (``working_checkpoint`` leaves it out, the dead process may have sent more) or an older body.
+_TALLY_KEY, _DEPARTED_KEY, _SENDS_KEY = "_rewrite_tally", "_rewrite_departed", "_rewrite_sends"
+#: The settled change's key in its request's own record, ``_last_round_cache_usage`` (``settle_rewrite_reread``).
+_CHANGE_KEY = "history_change"
 
 
 def served_account_fields(usage: Mapping[str, Any], earlier: Mapping[str, Any], provider: str, model: str) -> dict:
@@ -883,35 +919,56 @@ def served_account_fields(usage: Mapping[str, Any], earlier: Mapping[str, Any], 
     return out
 
 
-def settle_rewrite_reread(usage: dict) -> None:
-    """The provider's uncached input of the answered request that first carried a counted change.
+def own_change_fields(capture: Any) -> dict:
+    """What an accepted attempt's own receipt (``capture``) already settles in its answer's record: no change where it
+    only extends the last input read on its route, as a repeat does after a reply nobody accepted, whose request took
+    the change there first. No count is read: an answer may state none, or name them otherwise. Any other attempt, one
+    back from another route included, leaves the record open for what its round observes (``settle_rewrite_reread``)."""
+    prefix = getattr(getattr(capture, "physical_context", None), "prefix", None)
+    return {_CHANGE_KEY: None} if prefix_class(prefix)[0] == "append" else {}
 
-    Called once per answered request (``_last_round_cache_usage``). Several changes since the
-    last answer share that one request: its count goes to the earliest of them, the others stay
-    unmeasured, and so does a change whose request was never answered or reported no counts."""
-    from ouroboros.event_usage import event_token_counts
 
-    record = usage.get("_last_round_cache_usage") or {}
-    answered = record.get("round")
-    pending = [item for item in usage.get(_PENDING_KEY) or () if isinstance(item, list) and len(item) == 2]
-    carried = [item for item in pending if isinstance(answered, int) and isinstance(item[0], int) and item[0] <= answered]
-    if not carried:
+def count_dispatch(usage: Optional[dict], capture: Any) -> None:
+    """Count physical sends since the last observed request, including a call's own repeats
+    (``llm_observability.SendRefusals.dispatch_observer``). A release alone is no send. A dispatch later
+    proven unsent still counts: its change stays unmeasured, never given another request's count."""
+    if usage is not None and _SENDS_KEY in usage and capture.state == "dispatched":
+        usage[_SENDS_KEY] += 1
+
+
+def settle_rewrite_reread(usage: dict, *, usable: bool = True) -> None:
+    """Keep the change the request just observed first departed at, or None, in its own answer's record
+    (``_last_round_cache_usage``), unless its attempt's own receipt already said None there (``own_change_fields``),
+    and give that change the provider's uncached input of the request.
+
+    The record outlives later rounds' changes, and no change counted for a view or a route that never answered stands in
+    for it. Everything after that place was read again, so another change the same request carried stays unmeasured. So
+    does this one without a usable answer (the record is then an earlier request's) or without counts whose difference
+    is the uncached input of one request (``answer_cache_read``), and unless the request was the only send since the
+    last observed one: a send that ended in an error may have been read."""
+    from ouroboros.tools.compact_context import answer_cache_read
+
+    departed, sends = usage.pop(_DEPARTED_KEY, None), usage.get(_SENDS_KEY)
+    usage[_SENDS_KEY] = 0
+    answer = usage.get("_last_round_cache_usage")
+    if not usable or not answer:
         return
-    usage[_PENDING_KEY] = [item for item in pending if item not in carried]
-    counts = event_token_counts(record)
-    row = (usage.get(_TALLY_KEY) or {}).get(carried[0][1])
-    if isinstance(row, dict) and None not in (counts["prompt_tokens"], counts["cached_tokens"]):
-        row["measured"] = int(row.get("measured") or 0) + 1
-        row["uncached"] = int(row.get("uncached") or 0) + max(0, int(counts["prompt_tokens"]) - int(counts["cached_tokens"]))
+    departed = answer.get(_CHANGE_KEY, departed)
+    usage["_last_round_cache_usage"] = {**answer, _CHANGE_KEY: departed}
+    row = (usage.get(_TALLY_KEY) or {}).get(history_change_origin(departed)) if departed else None
+    read = answer_cache_read(answer, answer.get("round"))
+    if sends == 1 and isinstance(row, dict) and read and read["part_of_input"] and read["one_request"]:
+        requests, uncached = row.get("read") or (0, 0)
+        row["read"] = [requests + 1, uncached + read["input_tokens"] - read["cached_tokens"]]
 
 
 def rewrite_tally_fact(usage: Mapping[str, Any]) -> str:
     """This task's changes of sent history by origin, with what the requests carrying them read uncached."""
     rows = []
     for origin, row in sorted((usage.get(_TALLY_KEY) or {}).items(), key=lambda item: -int(item[1].get("count") or 0)):
-        measured = int(row.get("measured") or 0)
+        requests, uncached = row.get("read") or (0, 0)  # an older body's ``measured`` could be a later request's count
         rows.append(f"{origin} {int(row.get('count') or 0)}" + (
-            f" (requests carrying {measured} of them read {int(row.get('uncached') or 0):,} uncached)" if measured else ""))
+            f" (requests carrying {requests} of them read {uncached:,} uncached)" if requests else ""))
     return ("history changes this task: " + "; ".join(rows)) if rows else ""
 
 
@@ -967,24 +1024,22 @@ def cache_facts(ctx: Any, now: Optional[float] = None) -> list:
     return [part for part in parts if part]
 
 
-def count_accepted_send(slot: Any, messages: list, tools: Any, *, round_idx: int, usage: dict) -> None:
-    """An accepted send outside Main's round observer (helpers, the forced final) counts a
-    change of sent history as that observer does.
+def count_accepted_send(slot: Any, messages: list, tools: Any, *, round_idx: int, usage: dict, usable: bool = True) -> None:
+    """An accepted send outside Main's round observer (helpers, the forced final) counts a change
+    of sent history, and settles what its request carried, as that observer does.
 
     Its retirement before the send left the same identity on the slot, so a change it
     already counted is not counted twice; a model without signed reasoning still counts."""
-    fact = observe_send(slot, messages, round_idx=round_idx, tools=tools, usage=usage)
-    if not fact:
-        return
-    from ouroboros.loop_messages import _emit_checkpoint_event
+    if fact := observe_send(slot, messages, round_idx=round_idx, tools=tools, usage=usage):
+        from ouroboros.loop_messages import _emit_checkpoint_event
+        from ouroboros.preflight_receipts import canonical_data_root
 
-    from ouroboros.preflight_receipts import canonical_data_root
-
-    task_id = str(getattr(slot, "task_id", "") or "")
-    count_history_change(usage, fact, drive_root=canonical_data_root(slot), task_id=task_id)
-    logs = getattr(slot, "drive_logs", None)
-    logs = logs() if callable(logs) else (Path(slot.drive_root) / "logs" if getattr(slot, "drive_root", None) else None)
-    _emit_checkpoint_event(getattr(slot, "event_queue", None), task_id, logs, fact)
+        task_id = str(getattr(slot, "task_id", "") or "")
+        count_history_change(usage, fact, drive_root=canonical_data_root(slot), task_id=task_id)
+        logs = getattr(slot, "drive_logs", None)
+        logs = logs() if callable(logs) else (Path(slot.drive_root) / "logs" if getattr(slot, "drive_root", None) else None)
+        _emit_checkpoint_event(getattr(slot, "event_queue", None), task_id, logs, fact)
+    settle_rewrite_reread(usage, usable=usable)
 
 
 def count_processed_send(ctx: Any, *, adopted: bool = False) -> None:
@@ -1007,9 +1062,8 @@ def count_processed_send(ctx: Any, *, adopted: bool = False) -> None:
         if getattr(ctx, "fallback_source", None) is not None:
             ctx._read_request = sent
             return
-    if sent:
-        count_accepted_send(slot, *sent, round_idx=ctx.round_idx, usage=usage)
-        usage.pop(_PENDING_KEY, None)  # this request carried the change; a later answer's counts are not its measure
+    if sent:  # without a usable answer the change it carried stays unmeasured: a later one's counts are not its own
+        count_accepted_send(slot, *sent, round_idx=ctx.round_idx, usage=usage, usable=False)
 
 
 @functools.lru_cache(maxsize=1)

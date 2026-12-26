@@ -6,6 +6,7 @@ an in-memory fake (or, once, a loopback socket). The clock is controlled.
 """
 from __future__ import annotations
 
+import errno
 import json
 import threading
 import time
@@ -85,7 +86,8 @@ def gigachat_network(monkeypatch, env, chat_statuses=(), latency=None, on_chat=N
             return httpx.Response(200, json={"access_token": "fresh", "expires_at": 4_102_444_800_000})
         if on_chat is not None:
             on_chat(request.extensions["timeout"]["read"])
-        status = next(statuses, 200)
+        if isinstance(status := next(statuses, 200), httpx.Response):
+            return status
         return httpx.Response(status, json=completion(content) if status == 200 else {"status": status, "message": "no"})
 
     for name in ("_get_kwargs", "_get_auth_kwargs"):
@@ -178,6 +180,25 @@ def test_gigachat_one_send_keeps_first_401(env, monkeypatch, stale_token, window
     assert row["state"] == "unresolved" and row.get("cost_usd") is None
 
 
+def test_gigachat_one_send_keeps_a_first_401_and_the_symbol_of_the_reset_that_cut_its_body(env, monkeypatch):
+    from ouroboros.transport_custody import single_physical_send
+
+    class CutBody(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError("fixture words") from OSError(errno.ECONNRESET, "fixture words")
+            yield b""
+
+    seen = gigachat_network(monkeypatch, env, chat_statuses=[httpx.Response(401, stream=CutBody())])
+    with single_physical_send(lambda _claim: None), pytest.raises(httpx.HTTPStatusError) as refusal:
+        call(gigachat_client(monkeypatch, stale_token=True))
+
+    assert [item.kind for item in seen] == ["chat"]
+    assert refusal.value.response.status_code == 401 and "fixture words" not in str(refusal.value)
+    [row] = ledger_rows(env.root)
+    assert row["state"] == "unresolved" and refusal.value.physical_attempt_capture.provider_status_code == 401
+    assert row["network_error"] == "ECONNRESET" and "fixture words" not in json.dumps(row, default=str)
+
+
 def test_a_caller_without_its_own_time_waits_as_on_every_other_route_not_the_librarys_thirty_seconds(env, monkeypatch):
     """The helper's draft of a memory page names no time of its own: after the library's own 30 s nobody read the answer,
     which was paid for, and the page stayed unfolded. The caller's timeout replaces the default, as before."""
@@ -252,7 +273,7 @@ def test_concurrent_calls_through_one_cached_client_keep_their_own_bounds(env, m
 def test_the_pinned_library_exposes_both_http_clients_to_the_hook(env, monkeypatch):
     """The hook rides private attributes, consumer-proven on the pinned 0.2.3 only: a lock bump that moves them
     must fail here instead of silently leaving library socket timeouts un-narrowed."""
-    from ouroboros.llm_gigachat import _bound_library_request, _reject_single_send_401
+    from ouroboros.llm_gigachat import _bound_library_request, _reject_single_send_401, _trace_model_post
 
     gigachat_network(monkeypatch, env)
     library = gigachat_client(monkeypatch)._get_gigachat_client(
@@ -261,6 +282,9 @@ def test_the_pinned_library_exposes_both_http_clients_to_the_hook(env, monkeypat
                for http in (library._client, library._auth_client))
     assert _reject_single_send_401 in library._client.event_hooks.get("response", ())
     assert _reject_single_send_401 not in library._auth_client.event_hooks.get("response", ())
+    # The trace is last: a request the bound refuses must not start the facts of the one before it over.
+    assert library._client.event_hooks["request"][-2:] == [_bound_library_request, _trace_model_post]
+    assert _trace_model_post not in library._auth_client.event_hooks["request"]
 
 
 def test_a_library_client_without_its_http_clients_is_reported_and_a_stand_in_is_not(caplog):

@@ -316,9 +316,9 @@ def test_dirty_owner_selection_keeps_eligibility_and_order_with_any_index_subset
         check()
 
 
-def test_dirty_owner_misses_seek_both_partial_indexes_as_history_grows(tmp_path):
+def test_dirty_owner_misses_seek_every_partial_index_as_history_grows(tmp_path):
     steps = {}
-    indexes = (open_sets.PROJECTION_TASK_INDEX, open_sets.PROJECTION_ROOT_INDEX)
+    indexes = tuple(name for name, _key, _predicate in open_sets._PROJECTION_KEYS)
     for n in (32, 256, 2048):
         with closing(sqlite3.connect(":memory:")) as conn:
             conn.row_factory = sqlite3.Row

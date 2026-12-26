@@ -140,14 +140,14 @@ def _build_policy_state(settings: Dict[str, Any], *, raw: dict | None, unreadabl
                         environ: dict | None = None) -> dict:
     """Project configured versus process-effective owner policy for Settings UI.
 
-    Persisted values are the pending choices.  Runtime access is boot-bound;
-    Supervisor is hot-reloaded for the next task through the
-    existing settings path.  The projection deliberately carries no authority
-    and writes no second state record.  A managed deployment adds what its
-    policy file fixes (``deployment``); the values above already read under it.
+    Persisted values are the pending choices.  Runtime access is boot-bound; Supervisor is hot-reloaded for the
+    next task through the existing settings path.  The projection deliberately carries no authority and writes no
+    second state record.  A managed deployment adds what its policy file fixes (``deployment``; the values above
+    already read under it). A package reports who updates it, including under a deployment policy.
     """
     from ouroboros import config as _config
-    from ouroboros.deployment_policy import policy_state
+    from ouroboros.deployment_policy import PACKAGED_BODY, body_status, policy_state
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.safety_config import supervisor_settings_view
 
     configured_access = _config.normalize_runtime_mode(
@@ -167,6 +167,7 @@ def _build_policy_state(settings: Dict[str, Any], *, raw: dict | None, unreadabl
                                   running=running_task_snapshot, environ=environ),
         "running_task_snapshot": running_task_snapshot,
         **({"deployment": _with_requirement_states(deployment)} if (deployment := policy_state()) is not None else {}),
+        **({PACKAGED_BODY: body_status()} if packaged_body() else {}),
     }
 
 
@@ -926,16 +927,16 @@ def _settings_get_response(request: Request) -> JSONResponse:
     from ouroboros.deployment_policy import fixed_settings
     from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 
-    fixed, custom_secrets = fixed_settings(), []
-    for key, value in list(safe.items()):
-        if key in SECRET_SETTING_KEYS or key in _SETTINGS_DEFAULTS:
-            continue
-        if custom_secret := value and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS):
-            custom_secrets.append(key)
+    fixed = fixed_settings()
+    own = [key for key in settings if key not in SECRET_SETTING_KEYS
+           and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS)]
+    for key in own:
         if key in fixed:  # the organization's value: not even a prefix of it is shown
             safe[key] = CONFIGURED_SECRET_PLACEHOLDER
-        elif custom_secret:
-            safe[key] = mask_settings_secret(key, value)
+        elif settings[key]:
+            safe[key] = mask_settings_secret(key, settings[key])
+        elif settings[key] == "":  # Remove leaves a blank in the file: the name is free to add again
+            del safe[key]
     try:
         port = int(_port_file(request).read_text().strip()) if _port_file(request).exists() else _default_port(request)
     except (ValueError, OSError):
@@ -956,7 +957,10 @@ def _settings_get_response(request: Request) -> JSONResponse:
             safe[key] = level
         else:
             safe.pop(key, None)
-    meta["custom_secret_keys"] = sorted(custom_secrets)
+    from supervisor.git_ops_remotes import removal_warnings
+    if left := removal_warnings():
+        meta["removal_warnings"] = left
+    meta["custom_secret_keys"] = sorted(key for key in own if settings[key])
     meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY)}  # a Fallback Save may write it
     token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
     from ouroboros.config import retained_tier_fact
@@ -1296,7 +1300,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
     """Merge a patch; the boundary separates its durable commit from subsequent projection."""
     from ouroboros.gateway.github_origin import (
         LocalCodeChoiceFailure, code_copy_credential_effect_keys, commit_local_code_choice,
-        local_code_choice_refusal, local_code_fields,
+        local_code_choice_refusal, local_code_fields, unconfirmed_code_copy_refusal,
     )
     from ouroboros.gateway.owner_authorship import check_fallback_options, role_map_request, role_maps_in_force
     from ouroboros.repo_remotes import settings_keep_code_local
@@ -1412,11 +1416,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             return unsaved_error(pool_error, 400, code="empty_review_pool")
         current = _merge_settings_payload(old_effective_settings, body, authored := set())
         current.update(restored)
-        # Clearing the code copy is the owner's choice like any other; naming one needs its GitHub preview first.
-        code_copy = str(current.get("GITHUB_REPO") or "").strip()
-        if code_copy and code_copy != str(old_settings.get("GITHUB_REPO") or "").strip():
-            return unsaved_error("Preview and confirm a GitHub code copy first: Settings › Accounts and keys, or "
-                                 "POST /api/settings/github-origin.", 409, code="github_origin_confirmation_required")
+        if (refusal := unconfirmed_code_copy_refusal(current, old_settings)) is not None:
+            return refusal
         from ouroboros.runtime_mode_policy import runtime_mode_at_least
         requested_runtime_mode = _norm_runtime_mode(current.get(mode_key))
         runtime_authored = mode_key in authored

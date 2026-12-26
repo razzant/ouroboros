@@ -1,7 +1,7 @@
-"""How my story shows an account I wrote across rooms, and the records it tells in their place.
+"""How my story shows an account I wrote, and the records it tells in their place.
 
 An account (``chronicle_store.publish_account``) is my own text over exact source versions of
-several rooms. It enters ``## My story`` only through my selection (``select_account``): the
+one room or many. It enters ``## My story`` only through my selection (``select_account``): the
 acting selection says whether it is shown and which named records of the story it tells
 instead (``told_by``). The resident block keeps its period, counts and one exact composition
 reader instead of a row per source or replaced record; with a story, a replaced record leaves its
@@ -9,15 +9,16 @@ own room's page too (``memory_view._capture_room``; a story-less nanny keeps it)
 (``told_here``) names how many of the room's records accounts tell, and which ones; each stays one
 ``memory_read`` away. The verified quotes I chose to keep stand under the account's words, as a page's do.
 New corrections and rejections stay whole beside the unchanged account until a newly authored account
-cites their source versions. A record it tells whose version none of its sources cites (through nested
+cites their source versions; my acceptances of drafts, which change no word, are one count with their reader
+(``counted_changes``). A record it tells whose version none of its sources cites (through nested
 accounts and parts) keeps every signed correction and rejection of mine beside it (``told_fixes``); a
 cited one's are inside the version cited or reported as later changes. Reporting them does not compare
 the account with its cited versions for omissions; a later correction may still name an old omission,
 and leaving out what a cited version says is my own choice. Mere correction or re-selection of an old
 account does not update its frozen edges. The host reports these facts, draft decisions, folds and
 gaps; it never rewrites meaning. On a window too tight for the whole view an account stands by its first
-sentence, with my human's quotes, these changes, what it tells in count and its address, and goes no lower
-(``memory_view_telling.keeps_lead``).
+sentence, with my human's quotes, the changes of what it tells and of its own sources, a count of those further
+below, what it tells in count and its address, and goes no lower (``memory_view_telling.keeps_lead``).
 
 Only facts of the records, never a reason to read them. Nothing here reads a file.
 """
@@ -66,11 +67,11 @@ def source_change_lines(src: Mapping[str, Any], of: str = "account") -> List[str
 
 
 def story_change_lines(src: Mapping[str, Any], of: str = "account") -> List[str]:
-    """The story's form of ``source_change_lines``: the same changes in the same order, every signed text, path,
-    signer, time and revision fact kept, with each id printed once. The two readers and "original account text
-    unchanged" are stated once for the source; a chain names the hops it shares with the chain before it by their
-    count. ``memory_read`` of the account prints the full form. ``of``: the record whose source it is (a telling's
-    held record changes beside the telling the same way)."""
+    """The story's form of ``source_change_lines``: the changes ``counted_changes`` left to it, in the same order, every
+    signed text, path, signer, time and revision fact kept, with each id printed once. The two readers and "original
+    account text unchanged" are stated once for the source; a chain names the hops it shares with the chain before it
+    by their count. ``memory_read`` of the account prints the full form. ``of``: the record whose source it is (a
+    telling's held record changes beside the telling the same way)."""
     changes = src.get("nested_changes") or ()
     if not changes:
         return []
@@ -114,8 +115,6 @@ def _source_lines(entry: Mapping[str, Any], of: str = "account") -> List[str]:
         if now == "rejected" and then != "rejected":
             lines.append(f"- my later rejection of its source {src['id']} (not in this {of}):\n"
                          + indented(src.get("rejection") or "reason not read"))
-        elif then == "draft" and now == "accepted":
-            lines.append(f"- its source {src['id']}, a draft then, I have since accepted")
         if src.get("folded_into"):
             lines.append(f"- its source {src['id']} has since been folded into part {src['folded_into']} (not in this {of})")
         lines.extend(story_change_lines(src, of))
@@ -139,8 +138,10 @@ def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> List[Dict[s
 
 
 def quote_line(quote: Mapping[str, Any]) -> str:
-    """A verified quote under a page's, part's or account's words, or kept from a record below: who spoke, where, the words."""
-    return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}"
+    """A verified quote under a page's, part's or account's words, or kept from a record below: who spoke, where and, for my
+    human, what it answered (``memory_sealing.with_answered``), then the words."""
+    to = f"; to {quote['answered']}" if quote.get("answered") else ""
+    return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}{to}): {quote.get('text')}"
 
 
 def page_quotes(entry, gone=(), *, short=False):
@@ -197,29 +198,37 @@ def _told_fix_lines(entry: Mapping[str, Any]) -> List[str]:
     return lines
 
 
-def without_acceptances(entry: Mapping[str, Any]) -> Tuple[Dict[str, Any], int]:
-    """``(the entry without my later acceptances of drafts under it, how many those are)``."""
-    sources, accepted = [], set()
+def counted_changes(entry: Mapping[str, Any], *, short: bool = False) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """``(the entry without the changes under it that stand as one count, how many of each kind)``: my acceptances of
+    drafts, which change no word, beside every form; beside a first sentence (``short``) each change inside a nested
+    source too, for the words it changes are not told there. A change of a source itself always stands whole."""
+    sources, counted = [], {"correction": set(), "rejection": set(), "acceptance": set()}
     for src in entry.get("sources") or ():
-        nested, direct = src.get("nested_changes") or (), src.get("status") == "draft" and src.get("status_now") == "accepted"
-        accepted |= {change["event"]["id"] for change in nested if change["event"].get("accepted")}
-        accepted |= {src.get("acceptance_id") or src["id"]} if direct else set()
-        sources.append({**src, "nested_changes": [change for change in nested if not change["event"].get("accepted")],
-                        **({"status_now": "draft"} if direct else {})})
-    return {**entry, "sources": sources}, len(accepted)
+        kept, direct = [], src.get("status") == "draft" and src.get("status_now") == "accepted"
+        for change in src.get("nested_changes") or ():
+            kind, _basis = _change_facts(change)
+            if short or kind == "acceptance":
+                counted[kind].add(change["event"]["id"])
+            else:
+                kept.append(change)
+        counted["acceptance"] |= {src.get("acceptance_id") or src["id"]} if direct else set()
+        sources.append({**src, "nested_changes": kept, **({"status_now": "draft"} if direct else {})})
+    return {**entry, "sources": sources}, {kind: len(ids) for kind, ids in counted.items() if ids}
 
 
 def change_lines(entry: Mapping[str, Any], *, short: bool = False) -> List[str]:
     """What changed under an account or a telling since it froze the records it stands on, beside its words, which are
-    never rewritten: my changes of what an account tells, then of its sources (a telling's held records). ``short``,
-    beside its first sentence: an acceptance changes no word, so there all of them are one count with their reader. []
-    for any other entry and where nothing changed."""
+    never rewritten: my changes of what an account tells, then of its sources (a telling's held records), then one count
+    of the rest with their reader (``counted_changes``; ``short``: beside its first sentence). [] for any other entry
+    and where nothing changed."""
     if entry.get("kind") not in ("account", "telling"):
         return []
-    entry, accepted = without_acceptances(entry) if short else (entry, 0)
+    entry, counted = counted_changes(entry, short=short)
+    counts = ", ".join(f"{n} later {kind}{'' if n == 1 else 's'}{' of drafts' * (kind == 'acceptance')}"
+                       for kind, n in counted.items())
     return [*_told_fix_lines(entry), *_source_lines(entry, entry["kind"]), *([
-        f"- {accepted} later acceptance{'' if accepted == 1 else 's'} of drafts under it, its text unchanged; "
-        f"memory_read(node_id='{entry['id']}') names each"] if accepted else ())]
+        f"- {counts} under it, original {entry['kind']} text unchanged; memory_read(node_id='{entry['id']}') names each"]
+        if counts else ())]
 
 
 def account_lines(entry: Mapping[str, Any], gone=()) -> List[str]:
@@ -256,7 +265,7 @@ def told_lines(account_id: str, children: Mapping[str, List[Dict[str, Any]]]) ->
 def accounts_line(status: Mapping[str, Any]) -> str:
     """The story's line about my accounts, present from the first one on (an install without any says nothing)."""
     shown = status.get("accounts_shown", 0)
-    return (f"My accounts across rooms: {status.get('accounts', 0)} written, {shown} in the common view"
+    return (f"My accounts: {status.get('accounts', 0)} written, {shown} in the common view"
             f"{'' if shown == status.get('accounts', 0) else ' (the rest one memory_read away)'}.")
 
 
@@ -271,8 +280,8 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
     ``period_text`` prints a ``Period`` the way the story prints every record's. An account no shown
     account tells carries ``told_fixes``: the fixes of what it tells (``told_records``) outside ``cited_records``.
     ``acceptances``: each draft's operative accepting decision id (``fix_map`` collects it in the same pass); a
-    source that was a draft then and is accepted now carries it as ``acceptance_id``, for the composition map's
-    reader only -- rendering prints the acceptance without it.
+    source that was a draft then and is accepted now carries it as ``acceptance_id``, by which one decision counts
+    once (``counted_changes``).
     """
     entries = []
     for record in store.accounts():
@@ -281,7 +290,7 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
             continue
         period = memory_inventory.record_period(store, record, units)
         sources = source_entries(record.get("sources"), label, fixes, acceptances)
-        entries.append({"kind": "account", "id": record["id"], "room_id": str(record["room_id"]), "label": "My account across rooms",
+        entries.append({"kind": "account", "id": record["id"], "room_id": str(record["room_id"]), "label": "My account",
                         "period": period_text(period), "source_period": period.span, "period_basis": period.source,
                         "period_bases": list(period.bases or (period.source,)),
                         "first": period.first, "floor_order": [period.last, record["sequence"]],
@@ -328,7 +337,7 @@ def fix_map(store: ChronicleStore, acceptances: Optional[Dict[str, str]] = None)
 
     ``acceptances``, when a dict is passed, collects in the same decision pass each target's operative
     accepting decision id (``{target id: decision id}``, the latest wins). It stays out of ``fixes``,
-    which renders corrections and rejections only; the composition map reads the id (``_rendered_changes``).
+    which renders corrections and rejections only.
     """
     fixes: Dict[str, List[Dict[str, Any]]] = {}
     for record in store.records(kinds=("correction", "decision")):

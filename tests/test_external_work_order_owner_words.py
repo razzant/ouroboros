@@ -780,7 +780,7 @@ def test_fresh_start_uses_only_the_versions_in_host_composed_blocks(tmp_path, mo
     engine, _revisions, scheduled, dispatch = named_session
     words = "Count the lanterns.\n\nEXPECTED OUTPUT\nKeep the third line."
     row = ow._row(words, source="origin_message", carrier="origin", ts="2026-11-21T10:00:00Z", ref="chat 1 / lamp")
-    monkeypatch.setattr(ow, "work_words", lambda _ctx: ([row], "", []))
+    monkeypatch.setattr(ow, "work_words", lambda _ctx, **_kw: ([row], "", []))
     session = scheduled()
     session["metadata"][ow.FIELD] = [row]
     nanny = _child(tmp_path, session)

@@ -12,8 +12,8 @@ Rows are written by the host's own writers: a reply by the chat record builder w
 (``message_ingress.log_chat``), a finish as its terminal projection row (``terminal_projection._project_row``) over
 the host's terminal fact (``terminal_time``) and reading stamp, its Main mirror as the completion row, a relay as
 ``owner_relay.publish_relay`` stores it, a sealed finish as a published page covers it. ``_before_gists`` and
-``_before_bind`` are the target's binding, verbatim: every history whose newest finish is open, stamped or not, must
-read exactly as it did (P4).
+``_before_bind`` are the target's binding, verbatim but for the row's number beside its address: every history whose newest finish is
+open, stamped or not, must read exactly as it did (P4).
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from ouroboros import memory_sealing
 from ouroboros import memory_view as mv
 from ouroboros import memory_view_work as work
 from ouroboros.chat_chain import format_address, row_address
+from ouroboros.memory_view_rows import row_facts
 from tests import _memory_inventory_shared as shared
 
 G1, G2 = "The first attempt found the cause. It stopped there.", "The second attempt shipped the fix. Tests pass."
@@ -190,7 +191,7 @@ def _before_gists(by_room, format_address, *other_sources):
             task = str(meta.get("task_id") or "")
             if task and meta.get("wake_summary") and pos >= found.get(task, {}).get("pos", -1):
                 found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
-                               "room_id": room, "address": format_address(address), "pos": pos}
+                               "room_id": room, "address": format_address(address), "pos": pos, **row_facts(address, room)}
     return found
 
 

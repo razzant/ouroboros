@@ -335,6 +335,37 @@ test('the campaign follows every state answer of the page: a Stop the runtime ap
     }
 });
 
+test('an installed package shows the way to a source checkout where a checkout offers Start and Pause', async () => {
+    const env = installDomDouble();
+    const savedFetch = globalThis.fetch;
+    let runtime = { runtime_mode: 'advanced', evolution_state: { status: 'packaged_installation', enabled: false, detail: 'Run it from a source checkout.' } };
+    globalThis.fetch = async (url) => Response.json(String(url).includes('evolution-data') ? NO_HISTORY : runtime);
+    let dispose;
+    try {
+        const mounted = mountEvolution(env);
+        dispose = mounted.dispose;
+        mounted.ws.emit('open');
+        await flush();
+        const parts = ['evo-start', 'evo-stop', 'evo-review', 'evo-campaign-guide'].map((id) => env.doc.getElementById(id));
+        const hidden = () => parts.map((node) => Boolean(node.hidden));
+        const empty = () => env.doc.body.querySelector('.evo-story-body').innerHTML;
+        assert.deepEqual(hidden(), [true, true, false, false], 'a review of the code needs no change to it');
+        assert.equal(env.doc.getElementById('evo-campaign-note').textContent, runtime.evolution_state.detail);
+        assert.match(parts[3].innerHTML, /README\.md#run-from-source"/);
+        assert.match(empty(), /package/i, 'whichever of the two reads came first');
+        runtime = { runtime_mode: 'advanced', evolution_state: { status: 'disabled', enabled: false } };
+        mounted.ws.emit('open');
+        await flush();
+        assert.deepEqual(hidden(), [false, false, false, true]);
+        assert.match(empty(), /repository/i);
+        assert.doesNotMatch(empty(), /package/i);
+    } finally {
+        dispose?.();
+        globalThis.fetch = savedFetch;
+        env.restore();
+    }
+});
+
 test('Run review… stands beside the campaign and opens the one reviewer picker; only a confirmed choice sends /review', async () => {
     const env = installDomDouble();
     const savedFetch = globalThis.fetch;

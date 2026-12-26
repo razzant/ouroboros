@@ -12,8 +12,8 @@
   ],
   "need": [
     [
-      "Команда `ouroboros`. На macOS её ставит `Install CLI.command` из образа DMG, а на Windows и Linux — `install-ouroboros-cli` из папки `bin`.",
-      "The `ouroboros` command. On macOS, `Install CLI.command` in the DMG installs it. On Windows and Linux, `install-ouroboros-cli` in the `bin` folder installs it."
+      "Команда `ouroboros`. На macOS её ставит `Install CLI.command` из образа DMG, а на Windows и Linux — `install-ouroboros-cli` из папки `bin`. На сервере без приложения её ставит `uv` (первый шаг).",
+      "The `ouroboros` command. On macOS, `Install CLI.command` in the DMG installs it. On Windows and Linux, `install-ouroboros-cli` in the `bin` folder installs it. On a server without the app, `uv` installs it (first step)."
     ],
     [
       "Пароль для доступа из сети: `Settings` → `Host computer` → `Password`.",
@@ -38,8 +38,8 @@
     {
       "t": ["Запустите сервер без окна программы", "Run without the desktop app"],
       "p": [
-        "На сервере или в Docker запустите `ouroboros server` с адресом и портом. Если сервер принимает подключения с других компьютеров, сначала задайте пароль `OUROBOROS_NETWORK_PASSWORD`, иначе доступ будет открыт всем.",
-        "On a server or in Docker, run `ouroboros server` with your host and port. Before allowing connections from other machines, set `OUROBOROS_NETWORK_PASSWORD`, or anyone who can reach the server gets in."
+        "На сервере без приложения поставьте Ouroboros показанной здесь командой (нужны `uv` и Git) и запустите `ouroboros server`. Другой адрес и порт задаются флагами `--host` и `--port`. Контейнер Docker уже запускает сервер сам, эти команды в нём не нужны. Если сервер будет принимать подключения с других компьютеров, сначала задайте пароль `OUROBOROS_NETWORK_PASSWORD`, иначе доступ будет открыт всем.",
+        "On a server without the app, install Ouroboros with the command shown here (you need `uv` and Git) and run `ouroboros server`. Use `--host` and `--port` for another address. A Docker container already runs the server, so you do not need these commands there. Before allowing connections from other machines, set `OUROBOROS_NETWORK_PASSWORD`, or anyone who can reach the server gets in."
       ]
     },
     {
@@ -58,6 +58,10 @@
     }
   ],
   "know": [
+    [
+      "Сервер, установленный через `uv`, обновляют в терминале: остановите его клавишами Ctrl+C, выполните `uv tool upgrade ouroboros` и снова запустите `ouroboros server`. Такая установка не меняет свой код: для этого нужна отдельная копия исходников.",
+      "Update a server installed with `uv` in the terminal: stop it with Ctrl+C, run `uv tool upgrade ouroboros`, then start `ouroboros server` again. This installation does not change its own code; that needs a separate source checkout."
+    ],
     [
       "Если процесс запущен с флагом `--host` или настройкой контейнера, эти параметры имеют приоритет над выбором адреса в `Settings` → `Host computer`.",
       "If Ouroboros was started with `--host` or a container setting, the launch option overrides the choice in `Settings` → `Host computer`."

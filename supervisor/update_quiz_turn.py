@@ -50,23 +50,25 @@ def bind_apply_quiz_reader(commit: str) -> None:
 def checkout_reads_quiz_interval(root, repo) -> bool:
     """Attest the code that would start after the checkout, before any shutdown grace.
 
-    A deferred switch can still refuse at exit; without a settled target keep the quiz held.
+    A checkout's deferred switch can still refuse at exit. A package always starts its own files again.
     Read the module the next interpreter will import, without starting Git or importing that body.
     """
     from pathlib import Path
 
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.server_control import panic_termination_requested
     from ouroboros.store_switch import INTENT_REL
 
     try:
         if panic_termination_requested() or not repo:
             return False
-        try:
-            (Path(root) / INTENT_REL).lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            return False
+        if not packaged_body(repo):
+            try:
+                (Path(root) / INTENT_REL).lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                return False
         source = Path(repo) / _READER_PATH
         if not source.is_file():
             return False

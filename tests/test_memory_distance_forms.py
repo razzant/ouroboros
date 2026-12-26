@@ -1,17 +1,19 @@
 """Distance order, clean starts, work tellings and final receipts of version 2 forms."""
 from copy import deepcopy
+import re
 
 import pytest
 
 from ouroboros import memory_floor as mf, memory_forms as forms, memory_view as mv
 from ouroboros import memory_view_work as work
+from ouroboros.memory_view_rows import row_range
 from tests import _memory_view_synthetic as syn
 from tests._chronicle_pages import read_everything
 
+HOLDER = "What holds the room: compact_context(inspect=true)."
+
 
 def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tmp_path):
-    import re
-    from dataclasses import replace
     from ouroboros import chat_chain, dialogue_store as ds
     from ouroboros import memory_view_conversation_forms as conv
     from tests import _memory_inventory_shared as shared
@@ -29,17 +31,9 @@ def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tm
     captured = view(tmp_path)
     group = _event_group(captured)
     address = lambda row: chat_chain.format_address(chat_chain.row_address(row))
-    expected = [work.row_range(address(rows[0]), address(rows[2])), address(rows[1])]
-    # The gist line's Holding units read each range in the room showing it, one reader per room, and only its rows.
-    held = forms.holding_room(replace(captured, story=[], room=None, conversations=[group]),
-                              mv.FloorLevel((("F6g", (group["key"],)),)))
-    units = sorted((dict(re.findall(r"(\w+)='([^']*)'", text.split(": memory_read(", 1)[1]))
-                    for _n, text in held["largest"] if text.startswith("work gists,")), key=lambda args: args["from"])
-    assert units == sorted(({"room_id": str(first["chat_id"]), "from": address(first), "to": address(last)}
-                            for first, last in ((rows[0], rows[2]), (rows[1], rows[1]))), key=lambda args: args["from"])
-    for args in units:
-        text = _memory_read(_ctx(tmp_path, "root0001"), rows=True, **args)
-        assert [row["text"] in text for row in rows] == [str(row["chat_id"]) == args["room_id"] for row in rows]
+    short = lambda row: shared.short(tmp_path, row)
+    expected = [f"2026-09-09 00:01Z → 2026-09-09 00:03Z; {short(rows[0])} → {short(rows[2])} in chat {rows[0]['chat_id']}",
+                f"2026-09-09 00:02Z; {short(rows[1])} in chat {rows[1]['chat_id']}"]
     # Membership in another room must not change the address's room or add another range.
     original = next(w for r in group["rooms"] for w in r["words"] if w["address"] == address(rows[0]))
     other = next(r for r in group["rooms"] if r["room_id"] != str(rows[0]["chat_id"]))
@@ -49,15 +43,13 @@ def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tm
     for form in (1, 2, 3):
         assert f"[{', '.join(expected)}] «The shared finding.»" in conv.render_group(group, set(), set(), form)
     for span in expected:
-        endpoints = span.split(" → ")
-        first, last = endpoints[0], endpoints[-1]
-        room = chat_chain.parse_address(first)["chat_id"]
-        assert chat_chain.parse_address(last)["chat_id"] == room
+        room = int(span.rpartition(" in chat ")[2])
+        first, *_, last = [chat_chain.full_address(tmp_path, ident) for ident in re.findall(r"r\d+#[0-9a-f]{4}", span) * 2]
         text = _memory_read(_ctx(tmp_path, "root0001"), room_id=str(room), rows=True, **{"from": first, "to": last})
         for row in rows:
             assert (row["text"] in text) is (row["chat_id"] == room)
     whole = conv.render_group(group, set(), set(), 0)
-    assert "get_task_result(task_id='range001')" in whole
+    assert "; host; task range001] running or unreported; «The shared finding.»; rows 1" in whole
     assert all(row["text"] in whole for row in rows)
 
 
@@ -68,7 +60,7 @@ def test_compact_remote_readers_follow_coordinates_while_unread_sample_follows_o
     from ouroboros import chat_chain, dialogue_import as di, dialogue_store as ds, store
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.memory_reading import NOTHING
-    from tests import _dialogue
+    from tests import _dialogue, _memory_inventory_shared as shared
     from tests.test_memory_waiting import _ctx, _event_group, _event_row, _memory_read, view
 
     older = _event_row("harbor", "bounds", 1, "Mara", "Latest unread by ordinal.")
@@ -114,29 +106,29 @@ def test_compact_remote_readers_follow_coordinates_while_unread_sample_follows_o
     def address(row):
         return chat_chain.format_address(chat_chain.row_address(row))
 
+    def short(row):
+        return shared.short(tmp_path, row)
+
     unread_ids = tuple(word["id"] for word in room["words"] if word["address"] in (address(older), address(later)))
     assert len(unread_ids) == 2
     for rung, ids in (("F6g", (group["key"],)), ("F6w", unread_ids)):
         level = mv.FloorLevel(((rung, ids),))
         rendered = mv.render_room(snap, level)
         line = next(line for line in rendered.splitlines() if "No recorded consideration: 2 words" in line)
-        assert f"[{address(older)} → {address(later)};" in line and "«Latest unread by ordinal.»" in line
+        assert (f"[2026-09-09 00:01Z → 2026-09-09 00:03Z; {address(older)} → {short(later)};" in line
+                and "«Latest unread by ordinal.»" in line)
         expected = {"unread host facts": (older, later, line)}
         if rung == "F6g":
-            assert f"[{address(first)} → {address(last)}] «Both replies were delivered.»" in rendered
+            assert (f"[2026-09-09 00:02Z → 2026-09-09 00:04Z; {address(first)} → {short(last)}] «Both replies were "
+                    "delivered.»") in rendered
             gist = next(line for line in rendered.splitlines() if "«Both replies were delivered.»" in line)
             expected["work gists"] = (first, last, gist)
-        sizes = forms.holding_room(snap, level)
-        for kind, (begin, end, displayed) in expected.items():
-            unit = next(text for _tokens, text in sizes["largest"] if text.startswith(kind + ","))
-            args = dict(re.findall(r"(\w+)='([^']*)'", unit.split(": memory_read(", 1)[1]))
-            assert args == {"room_id": room_id, "from": address(begin), "to": address(end)}
-            contents = _memory_read(_ctx(tmp_path, "root0001"), rows=True, **args)
+        for begin, end, displayed in expected.values():
+            match = re.search(r"; (row:[^ ]+) → (r\d+#[0-9a-f]{4})[;\]]", displayed)
+            assert match is not None and match.groups() == (address(begin), short(end))
+            ends = [chat_chain.full_address(tmp_path, ident) for ident in match.groups()]
+            contents = _memory_read(_ctx(tmp_path, "root0001"), room_id=room_id, rows=True, **dict(zip(("from", "to"), ends)))
             assert begin["text"] in contents and end["text"] in contents and finish["text"] not in contents
-            match = re.search(r"\[(row:[^ ]+) → (row:[^ ;\]]+)", displayed)
-            assert match is not None
-            assert _memory_read(_ctx(tmp_path, "root0001"), room_id=room_id, rows=True,
-                                **dict(zip(("from", "to"), match.groups()))) == contents
 
 
 @pytest.mark.parametrize("short", ["F5l", "F5", "F5a"])
@@ -309,7 +301,7 @@ def test_remote_gist_addresses_its_replies_here_or_its_telling_when_none(replies
         work.bind(None, [group], {"done": gist})
     words, first, own = remote["words"], work.first_sentence(gist["summary"]), gist["address"]
     told = own if held else f"memory_read(room_id='1', rows=true, from='{own}', to='{own}')"
-    address = work.row_range(words[0]["address"], words[-1]["address"]) if replies else told
+    address = row_range(words[0]["address"], words[-1]["address"]) if replies else told
     if not replies:
         remote["words"] = []
     for form in (1, 2, 3):
@@ -379,7 +371,7 @@ def test_replaced_words_are_told_once_in_their_own_block_at_every_level(remote_t
             replaced = any(w["id"] in gone.get("F6w", ()) for w in remote["words"][:2])
             assert text.count(work.first_sentence(gist["summary"])) == int(bool(form or replaced or remote_task))
             if form or replaced and not remote_task:
-                address = work.row_range(remote["words"][0]["address"], remote["words"][1]["address"]) if form else gist["address"]
+                address = row_range(remote["words"][0]["address"], remote["words"][1]["address"]) if form else gist["address"]
                 assert f"[{address}]" in text
 
 
@@ -397,7 +389,6 @@ def test_room_range_is_physical_and_returns_surviving_task_tellings():
     counts = forms.form_counts(snap, aggregate)
     assert counts["retold"]["task gists"] == {"lines": 1, "sources": 1}
     assert "works" not in counts["retold"]
-    assert forms.holding_room(snap, aggregate)["tokens"]["task gists"] > 0
     facts = mf.view_facts(snap, aggregate, window_tokens=200000, mode="low", allowances={})["floor"]
     assert facts["forms"] == counts
     assert "task gists" in mf.floor_note(aggregate, window_tokens=200000, mode="low", snapshot=snap)
@@ -435,7 +426,8 @@ def test_task_telling_is_built_from_the_same_gist_and_omitted_structurally(tmp_p
         assert old not in text and text.count(latest) == 1
         projection = next(t for t in snap.room["lane2"] if t["task"] == "done")
         assert latest in projection["line"]
-    assert "get_task_result(task_id='done')" in projection["line_without_gist"]
+    assert "; host; task done]" in projection["line_without_gist"] and "get_task_result(" not in projection["line"]
+    assert mv.render_room(snap).count("get_task_result(task_id=<task>)") == 2  # once in each block that shows tasks
     assert work.first_sentence(latest) not in projection["line_without_gist"]
 
 
@@ -587,6 +579,56 @@ def test_two_protected_replies_yield_after_room_emergencies_before_counts():
     assert rows[0]["line"] in text and rows[2]["line"] in text and rows[1]["line"] not in text
 
 
+def test_my_last_reply_uses_the_works_room_while_the_window_holds_it():
+    """"Send this" means nothing without the reply it points to. Where my human's open words alone exceed the start's
+    room, every older form is taken and that bound is still missed: my last reply then stands whole beside those words,
+    in the room kept for the work, and yields before them only to the window itself, a refusal's deficit or Nano's number."""
+    from ouroboros.memory_forms import mark_reply_protection
+
+    rows = [syn.said(i, "ouroboros" if i % 2 else "human", syn.prose(2_000), owner_side=not i % 2) for i in range(9)]
+    mark_reply_protection(rows, {})
+    people, mine, last = [r for r in rows if r["kind"] == "human"], [r for r in rows[1:6:2]], rows[7]
+    assert last["protected_reply"] and rows[8]["immune"] and not any(r["protected_reply"] for r in mine)
+    snap = syn.snapshot(room_facts=syn.room(lane1=rows), story=syn.pages(2, 3_000), conversations=[syn.conversation(1, words=2)])
+
+    def shown(physical, saving=0, budget=None):
+        level = mf.fit_memory_view(snap, {"margin": 100, "physical": physical, "budget": budget}, saving=saving)
+        text = mv.render_room(snap, level)
+        assert not any(r["line"] in text for r in mine) and "F6a" in dict(level.addressed)  # what is older gave its place
+        return level, last["line"] in text, all(r["line"] in text for r in people)
+
+    level, reply, words = shown(10**9)
+    assert reply and words and size(snap, level) > 100
+    whole = size(snap, level)
+    assert shown(whole)[1:] == (True, True)
+    assert shown(whole - 1)[1:] == (False, True)  # the window: my reply before my human's words
+    assert shown(10**9, budget=100)[1:] == (False, True)
+    assert shown(10**9, saving=10**9)[1:] == (False, True)
+
+
+def test_a_row_no_longer_than_its_address_keeps_its_words_unless_a_range_holds_it():
+    """A short row has no opening form (that line would be longer), and its bare address is longer than the row too: such
+    an address told less in more characters, and after a refusal my short last reply went back to it, so the request grew
+    and was counted again. It goes back where no range came, for my rows and other people's alike. A range costs a row
+    nothing and still holds the short ones; a longer row goes by its address as before."""
+    def rows(lane, saving=0, kept=mv.FULL_VIEW):
+        snap = syn.snapshot(room_facts=syn.room(lane1=lane))
+        level = mf.fit_memory_view(snap, {"margin": 0, "physical": 0, "budget": None}, saving=saving, kept=kept)
+        text = mv.render_room(snap, level)
+        assert size(snap, level) <= size(snap, kept)  # no walk makes the view longer
+        return level, dict(level.addressed), [row["line"] in text for row in lane]
+
+    short = [syn.said(i, ("ouroboros", "program")[i % 2], "Done.", owner_side=False) for i in range(40)]
+    long = syn.said(40, "ouroboros", syn.prose(900), owner_side=False)
+    level, taken, whole = rows([short[1], long])
+    assert whole == [True, False] and taken == {"F2": ("bare:" + long["address"],)}
+    assert rows([short[1], long], saving=10**6, kept=level)[0] == level  # a refusal finds nothing more to take
+    for few in (1, 2, 3):  # one range line is longer than these rows, though not than their addresses
+        assert rows(short[:few])[1:] == ({}, [True] * few)
+    _level, taken, whole = rows(short)
+    assert not any(whole) and taken["F7a"] == ("1",) and len(taken["F2"]) == len(taken["F7p"]) == 20
+
+
 def test_ladder_override_rebuilds_table_with_only_requested_steps(monkeypatch):
     snap = syn.snapshot(story=syn.pages(2, 3000), room_facts=syn.room(lane1=[syn.spoken(1, "ouroboros", 1000)]))
     all_elements = mf.floor_elements(snap)
@@ -607,7 +649,7 @@ def test_no_empty_unread_element_and_one_window_line_for_many_rooms():
     assert ("F6a", "unread") not in {(s, i) for s, i, *_ in mf.floor_elements(dry)}
 
 
-def test_final_counts_and_holding_cover_sources_without_counting_swallowed_forms():
+def test_final_counts_cover_sources_without_counting_swallowed_forms():
     room = syn.room(lane1=[syn.spoken(i, "ouroboros", 3000) for i in range(8)], notes=1, legacy=1, legacy_chars=500)
     pages = syn.pages(3, 3000)
     pages[0].update(kind="account", selection="selected-account", sources=[])
@@ -617,155 +659,44 @@ def test_final_counts_and_holding_cover_sources_without_counting_swallowed_forms
     counts = forms.form_counts(snap, level)
     assert "room openings" not in counts["emergency"]
     assert counts["emergency"]["room ranges"] == {"lines": 1, "sources": 8}
-    held = forms.holding_room(snap, mv.FULL_VIEW)
-    assert {"accounts", "parts", "pages without part", "untold in this room",
-            "owner words in other rooms", "notes", "room records"} <= held["tokens"].keys()
-    assert "records without lead" not in held["tokens"] and held["without_lead"]
-    assert len(held["largest"]) == 3 and all(": memory_read(" in reader for _tokens, reader in held["largest"])
     facts = mf.view_facts(snap, level, window_tokens=200000, mode="low", allowances={})["floor"]
-    assert facts["forms"] == counts and facts["holding"] == forms.holding_room(snap, level)
+    assert facts["forms"] == counts and "holding" not in facts
     note = mf.floor_note(level, window_tokens=200000, mode="low", snapshot=snap)
-    assert all(x in note for x in ("my telling", "host facts", "emergency without", "Holding the room"))
+    assert all(x in note for x in ("my telling", "host facts", "emergency without", HOLDER))
 
 
-def test_holding_counts_hidden_untold_words_and_ranks_units_with_readers():
-    from ouroboros.memory_form_facts import holding_lines
-    remote = syn.conversation(1, words=2, word_chars=50000)
-    for word in remote["rooms"][0]["words"]:
-        word["rank"] = 1
-    owner = syn.conversation(2, words=1, word_chars=20000, owner=True)
-    room = syn.room(lane1=[syn.spoken(1, "ouroboros", 60000)])
-    snap = syn.snapshot(room_facts=room, story=syn.pages(3, 500), conversations=[remote, owner])
-    expected = mf.view_tokens("\n".join(w["line"] for w in remote["rooms"][0]["words"]))
-    for level in (mv.FULL_VIEW, mv.FloorLevel((("F6g", ("all:" + remote["key"],)),)),
-                  mv.FloorLevel((("F6a", (remote["key"],)),))):
-        held = forms.holding_room(snap, level)
-        assert held["tokens"]["untold in other conversations"] == expected
-        assert held["counts"]["untold in other conversations"] == {"conversations": 1, "counted_rows": 2 if level.addressed else 0}
-        # The number is what folding them would tell, the whole text, though most may stand by count (rev_fable 7).
-        rows = "; 2 rows by count" if level.addressed else ""
-        for line in (holding_lines(held)[0], holding_lines(held, short=True)[0]):
-            assert f"untold in other conversations {expected:,} at whole-text size" in line
-            assert line.count("at whole-text size") == 1
-        assert f"at whole-text size (1 conversations{rows})" in holding_lines(held)[0]
-        assert list(held["tokens"].values()) == sorted(held["tokens"].values(), reverse=True)
-        largest = held["largest"]
-        assert [text.split(", ", 1)[0] for _n, text in largest] == [
-            "untold in other conversations", "untold in this room", "owner words in other rooms"]
-        assert f"{remote['label']}: memory_read(room_id='2001', rows=true, from='{remote['rooms'][0]['words'][0]['address']}'" in largest[0][1]
-        assert f"from='{room['lane1'][0]['address']}'" in largest[1][1]
-        assert f"{owner['label']}: memory_read(room_id='2002', rows=true, from='{owner['rooms'][0]['words'][0]['address']}'" in largest[2][1]
-
-
-@pytest.mark.parametrize("mode,physical", [("low", ""), ("nano", ""), ("low", "F7"), ("low", "F6a")])
-def test_holding_note_keeps_unit_readers_only_above_the_physical_floor(mode, physical):
-    page = syn.pages(1, 4000)[0]
-    remote = syn.conversation(1, words=2, word_chars=5000)
-    for word in remote["rooms"][0]["words"]:
-        word["rank"] = 1
-    room = syn.room(lane1=[syn.spoken(1, "human", 1000)])
-    snap = syn.snapshot(story=[page], room_facts=room, conversations=[remote])
-    cuts = [("F5", (page["id"],))]
-    if physical == "F7":
-        cuts.append(("F7", (room["lane1"][0]["address"],)))
-    elif physical == "F6a":
-        cuts.append(("F6a", (remote["key"],)))
-    note = mf.floor_note(mv.FloorLevel(tuple(cuts)), mode=mode, snapshot=snap,
-                         window_tokens=200000, tool_names=["enable_tools"])
-    holding = note[note.index("Holding the room (tokens):"):].splitlines()
-    assert "untold in other conversations" in holding[0]
-    compact = mode == "nano" or bool(physical)
-    assert any("tokens, " in line and "memory_read(" in line for line in holding) is not compact
-    assert ("(" in holding[0].removeprefix("Holding the room (tokens):")) is not compact
-    if mode == "nano":
-        assert "(enable_tools loads memory_read if permitted)" in note
-
-
-def test_holding_records_have_one_kind_and_one_reader_even_when_present_in_both_blocks():
-    page = syn.pages(1, 4000)[0]
-    room = syn.room(under=1)
-    room["under_parts"] = [dict(page, part="part1", standing=False)]
-    snap = syn.snapshot(story=[page], room_facts=room)
-    held = forms.holding_room(snap, mv.FULL_VIEW)
-    assert "records without lead" not in held["tokens"]
-    assert held["without_lead"] == {"pages without part": 1}
-    assert len(held["largest"]) == 1
-    assert held["largest"][0][0] == held["tokens"]["pages without part"]
-    assert "memory_read(node_id='page-000')" in held["largest"][0][1]
-
-
-def test_holding_largest_units_merge_kinds_with_the_same_reader():
-    from dataclasses import replace
-    snap, _gist = completed_room()
-    room = snap.room
-    room["lane1"].append(syn.spoken(5, "human", 4000))
-    room["lane2"] = []
-    snap = replace(snap, conversations=[], story=syn.pages(2, 1500))
-    held = forms.holding_room(snap, mv.FULL_VIEW)
-    units = held["largest"]
-    readers = [description.split(": memory_read(", 1)[1] for _n, description in units]
-    assert len(readers) == len(set(readers)) == 3
-    own = next((tokens, description) for tokens, description in units if "rows=true" in description)
-    assert "replies of completed works" in own[1] and "untold in this room" in own[1]
-    assert own[0] == held["tokens"]["replies of completed works"] + held["tokens"]["untold in this room"]
-    assert all(any(f"memory_read(node_id='page-{i:03d}')" in description for _n, description in units[1:]) for i in range(2))
-    # Different readers remain separate even if their source kind is identical.
-    assert units[1][1] != units[2][1] and all("pages without part" in unit[1] for unit in units[1:])
-
-
-def test_holding_includes_whole_remote_replies_until_their_gist_replaces_them():
-    snap, _gist = completed_room()
-    snap.room["lane1"] = []
-    group = snap.conversations[0]
-    whole = forms.holding_room(snap, mv.FULL_VIEW)
-    expected = mf.view_tokens("\n".join(w["line"] for w in group["rooms"][0]["words"]))
-    assert whole["tokens"]["replies of completed works"] == expected
-    line = mv.FloorLevel((("F6g", (group["key"],)),))
-    reduced = forms.holding_room(snap, line)
-    assert "replies of completed works" not in reduced["tokens"]
-    assert reduced["tokens"]["work gists"] > 0
-
-
-def test_holding_note_names_a_sole_task_gist_lost_even_without_another_cut():
+def test_the_floor_note_names_a_sole_task_gist_lost_even_without_another_cut():
     snap, _gist = completed_room()
     snap.room["lane1"] = []
     task = snap.room["lane2"][0]
     level = mv.FloorLevel((("F1", (task["first"],)),))
     for chosen in (mv.FULL_VIEW, level):
         note = mf.floor_note(chosen, snapshot=snap, mode="low", window_tokens=200000)
-        assert ("Holding the room" in note) is bool(chosen.addressed)
+        assert note == ("" if not chosen.addressed else "### Physical floor\nLow cuts for the window (200000 tokens). Reduced forms — "
+                        "my telling: none; host facts: none; emergency without my telling: sole task gists: 1 lines/1 sources. "
+                        f"Read sources with memory_read. {HOLDER}")
+    # The same line where the work's replies here still carry its gist lost nothing: there is no cut to name.
+    snap, _gist = completed_room()
+    told = mv.FloorLevel((("F1", (snap.room["lane2"][0]["first"],)),))
+    assert mf.floor_note(told, snapshot=snap, mode="low", window_tokens=200000) == ""
 
 
 @pytest.mark.parametrize("cause", ["crowded", "route", "held"])
-def test_holding_note_also_names_memory_lowering_without_any_replacement(cause):
+def test_a_start_memory_lowered_without_a_cut_names_its_measure_and_no_forms(cause):
     from tests.test_memory_low_start import _room
     snap = syn.snapshot(story=syn.pages(1, 500))
     text = mf.floor_note(mv.FULL_VIEW, snapshot=snap, window_tokens=1000000, mode="low",
                          lowered_from="max", max_room=_room(cause))
-    assert ("Holding the room" in text) is (cause == "crowded")
-    assert "Reduced forms" not in text
+    assert "The host's measure of this start: " in text and "Reduced forms" not in text and HOLDER not in text
+
+
+def test_unread_words_by_count_are_the_windows_emergency_and_no_failure_of_my_telling():
     group = syn.conversation(1, words=2)
     snap = syn.snapshot(conversations=[group])
     unread = mv.FloorLevel((("F6a", (group["key"], "unread")),))
     text = mf.floor_note(unread, snapshot=snap, window_tokens=200000, mode="low")
-    assert "Window emergency over unread words" in text and "Holding the room" not in text
-
-
-@pytest.mark.parametrize("source,needs_telling", [("unread", False), ("repeat", False), ("place_fact", False), ("considered", True)])
-def test_a_conversation_count_keeps_its_category_but_only_telling_loss_names_holding(source, needs_telling):
-    group = syn.conversation(1, words=2)
-    for word in group["rooms"][0]["words"]:
-        if source == "repeat":
-            word["again"] = True
-        elif source == "place_fact":
-            word["kind"] = "place_fact"
-        elif source == "considered":
-            word["rank"] = 1
-    snap = syn.snapshot(conversations=[group])
-    level = mv.FloorLevel((("F6a", (group["key"],)),))
-    assert "conversation count" in forms.form_counts(snap, level)["emergency"]
-    note = mf.floor_note(level, snapshot=snap, mode="low", window_tokens=200000)
-    assert ("Holding the room" in note) is needs_telling
+    assert "conversation count" in forms.form_counts(snap, unread)["emergency"]
+    assert "Window emergency over unread words: unread count: 1 lines/2 sources; not a failure of my telling." in text
 
 
 def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_path):
@@ -777,11 +708,7 @@ def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_pat
     note = (
         "### Physical floor\n"
         "Low cuts for the window (200000 tokens). Reduced forms — my telling: none; host facts: none; "
-        "emergency without my telling: story openings: 2 lines/1 sources. Read sources with memory_read.\n"
-        "Holding the room (tokens): pages without part 91 (3 records without lead).\n"
-        "31 tokens, pages without part, Main page-000: memory_read(node_id='page-000')\n"
-        "30 tokens, pages without part, Main page-001: memory_read(node_id='page-001')\n"
-        "30 tokens, pages without part, Main page-002: memory_read(node_id='page-002')"
+        f"emergency without my telling: story openings: 2 lines/1 sources. Read sources with memory_read. {HOLDER}"
     )
     assert mf.floor_note(level, window_tokens=200000, mode="low", snapshot=snap).encode() == note.encode()
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="receipt", task_attempt=1)
@@ -792,7 +719,7 @@ def test_view_facts_do_not_publish_working_parts_and_keep_the_note_bytes(tmp_pat
         facts = mf.view_facts(snap, candidate, window_tokens=200000, mode="low", allowances={})
         state["trace"]["memory_view"] = facts
         _data, _whole, written = working_checkpoint_encoding.encode_working(ctx, tmp_path, state, encode)
-        assert written == 0, "view facts (including forms, holding and counts) must stay inline"
+        assert written == 0, "view facts (including forms and counts) must stay inline"
 
 
 @pytest.mark.parametrize("row,author,task", [
@@ -855,10 +782,12 @@ def test_a_relay_quoting_my_humans_words_keeps_them_whole_at_every_ordinary_stag
     clean start replaced them by the relay summary when their own row was sealed. Such a relay belongs to no work and
     stands whole through the ordinary stages; it yields only in counted emergencies. A note quoting nobody still folds
     into its own summary."""
+    from ouroboros.chat_chain import short_address
+
     snap, row = _relayed_limit(tmp_path, quoted=quoted)
     ordinary = mf.ordinary_level(snap)
     text = mv.render_story(snap, ordinary) + "\n" + mv.render_room(snap, ordinary)
-    assert text.count(OWNER_LIMIT) == int(quoted) and text.count(row["address"]) >= 1
+    assert text.count(OWNER_LIMIT) == int(quoted) and text.count(short_address(row["address"], row["seq"])) >= 1
     assert text.count("«Passed on a limit about invoices.»") == int(not quoted)
     assert ("owner_quoted" in row, "gist" in row) == (quoted, not quoted)
     if quoted:
@@ -866,8 +795,8 @@ def test_a_relay_quoting_my_humans_words_keeps_them_whole_at_every_ordinary_stag
         # rev_opus REV3D: past the ordinary stages the relay's opening and address yield with my human's words, last.
         assert {forms.stage_of(snap, "F2", ident) for ident in (row["address"], "bare:" + row["address"])} == {"owner"}
         whole = mf.tokens_of(mv.story_chars(snap)) + mf.tokens_of(mv.room_chars(snap))
-        def fit(short):
-            fitted = mf.fit_memory_view(snap, {"margin": whole - short, "physical": 10**9, "budget": None})
+        def fit(short, physical=None):  # the window itself presses, unless a wider ``physical`` leaves it the work's room
+            fitted = mf.fit_memory_view(snap, {"margin": whole - short, "physical": physical or whole - short, "budget": None})
             return dict(fitted.addressed), mv.render_story(snap, fitted) + "\n" + mv.render_room(snap, fitted)
         # A short gap is paid by forms of earlier stages: my last reply here, the other rooms' lines.
         taken, shown = fit(150)
@@ -877,6 +806,9 @@ def test_a_relay_quoting_my_humans_words_keeps_them_whole_at_every_ordinary_stag
         taken, shown = fit(1200)
         assert "bare:" + row["address"] in taken.get("F2", ()) and OWNER_LIMIT not in shown, taken
         assert len(taken.get("F6a", ())) == 3 and any(i != "bare:" + row["address"] for i in taken["F2"]), taken
+        # The work's room alone takes neither: what counts as my human's words comes back first, then my last reply.
+        taken, shown = fit(1200, physical=10**9)
+        assert OWNER_LIMIT in shown and "F2" not in taken and len(taken["F6a"]) == 3, taken
     else:
         assert mf.form_counts(snap, ordinary)["retold"]["works"]["sources"] == 1 and row["line"] not in text
 
@@ -1005,7 +937,7 @@ def test_repeats_never_add_unread_sources_but_unconsidered_words_do():
 @pytest.mark.parametrize("number", [1, 2])
 def test_compact_source_heads_read_the_named_rows_and_introduce_the_reader_once(tmp_path, kind, number):
     import re
-    from ouroboros.chat_chain import format_address, parse_address, row_address
+    from ouroboros.chat_chain import format_address, full_address, parse_address, row_address
     from ouroboros import memory_view_conversations as conv
     from ouroboros.tools.chronicle import _memory_read
     from ouroboros.tools.registry import ToolContext
@@ -1038,10 +970,13 @@ def test_compact_source_heads_read_the_named_rows_and_introduce_the_reader_once(
     reader = "from=<first>, to=<last>"
     assert reader not in before and text.count(reader) == 1
     assert "memory_read(" not in line
-    expected = [format_address(row_address(row)) for row in ([terminal] if kind == "gist" else rows)]
-    found = re.findall(r"row:\d+@[^\s;'\])]+#[a-f0-9]+", line.split("«", 1)[0])
-    assert found == ([expected[0]] if len(expected) == 1 else [expected[0], expected[-1]])
-    assert all(line.count(parse_address(address)["ts"]) == 1 for address in found)
+    named = [terminal] if kind == "gist" else rows
+    expected = [format_address(row_address(row)) for row in named]
+    shown = re.findall(r"r\d+#[0-9a-f]{4}", line.split("«", 1)[0])
+    assert shown == list(dict.fromkeys(shared.short(tmp_path, row) for row in (named[0], named[-1])))
+    assert all(line.count(row["ts"][11:16]) == 1 for row in named) and "row:" not in line
+    found = [full_address(tmp_path, ident) for ident in shown]
+    assert found == list(dict.fromkeys((expected[0], expected[-1])))
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader", current_chat_id=1)
     showing = snap.room["room_id"] if kind == "work" else group["rooms"][0]["room_id"]  # the room that shows them
     assert showing == str(parse_address(found[0])["chat_id"])  # written there too: neither reading differs here
@@ -1101,30 +1036,6 @@ def test_task_gist_reader_names_the_room_that_shows_its_telling_when_that_is_ano
         elsewhere.split('\n')) == 2
 
 
-def test_holding_formats_only_the_three_units_it_shows(monkeypatch):
-    from ouroboros import memory_form_facts as facts
-
-    formatted = []
-    class Reader(str):
-        def __format__(self, spec):
-            formatted.append(str(self))
-            return super().__format__(spec)
-
-    original = facts._hold_conversations
-    def observe(snapshot, gone, hold, price, counts):
-        def tracked(kind, text, reader, **kwargs):
-            return hold(kind, text, Reader(reader), **kwargs)
-        return original(snapshot, gone, tracked, price, counts)
-    monkeypatch.setattr(facts, "_hold_conversations", observe)
-    snapshot = syn.snapshot(room_facts=syn.room(), conversations=[
-        syn.conversation(i, words=1, word_chars=500+i) for i in range(30)])
-    held = facts.holding_room(snapshot, mv.FULL_VIEW)
-    assert len(held["largest"]) == len(formatted) == 3
-    assert len(set(formatted)) == 3
-    assert all(reader in description for reader, (_tokens, description) in zip(formatted, held["largest"]))
-    assert list(held["tokens"].values()) == sorted(held["tokens"].values(), reverse=True)
-
-
 @pytest.mark.parametrize("source", ["capture", "shared"])
 @pytest.mark.parametrize("shortest", [False, True])
 def test_repeated_fits_and_renders_keep_the_captured_payload_and_borrowed_rows(tmp_path, source, shortest):
@@ -1152,7 +1063,6 @@ def test_repeated_fits_and_renders_keep_the_captured_payload_and_borrowed_rows(t
         assert aliases == before
         assert all(getattr(snapshot, name) is value for name, value in aliases.items())
     assert views[0] == views[1]
-    assert "_holding_conversations" in snapshot.__dict__
     if source == "shared":
         assert snapshot.__dict__["_story_quotes"]
         assert "carried" not in snapshot.story[0]["quotes"][0]

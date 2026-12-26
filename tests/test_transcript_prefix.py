@@ -438,9 +438,9 @@ def test_predicted_pressure_keeps_the_append_only_prefix_without_automatic_recla
         measurement = MainFitMeasurement(
             route_fp="fp", round_id="r3", profile="owner_low", rendered_mode="low",
             estimated_input_tokens=200_000 - 65_536 + 100, response_reserve_tokens=65_536,
-            target_total_tokens=200_000, capacity_total_tokens=None,
+            target_total_tokens=200_000, capacity_total_tokens=1_000_000,  # the owner's target, inside a stated window
             measurement_basis="cold_estimate", measurement_density=1.0,
-            target_deficit_tokens=100, capacity_deficit_tokens=None, reclaim_goal_tokens=100,
+            target_deficit_tokens=100, capacity_deficit_tokens=0, reclaim_goal_tokens=100,
         )
         return SimpleNamespace(action="reclaim_once", measurement=measurement, automatic_pass_used=False)
 

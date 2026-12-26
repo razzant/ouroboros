@@ -6,6 +6,7 @@ never refuses a start a completed capture of the same state would fit: ``test_th
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import threading
@@ -264,6 +265,13 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
             break
         assert minimum.work_room_deficit_tokens > 0, label
         admit += minimum.work_room_tokens
+    if minimum is not None and minimum.memory_measured:
+        # The room's note names the window it was cut for, so a window with one digit more costs one character more. The
+        # minimum is the fitter's own refusal one token under the window that is to hold it: both print the same digits.
+        with contextlib.suppress(pytest.fail.Exception):  # in another density's band it may start: the control prices it
+            nearer = refusal(admit - 1)
+            if nearer.memory_measured and nearer.measurement_density == minimum.measurement_density:
+                minimum, admit = nearer, nearer.estimated_input_tokens + nearer.response_reserve_tokens
     if minimum is not None:
         assert minimum.memory_measured and minimum.memory_view_tokens > 0, label
         assert unfit_bound.raw_input_tokens <= minimum.raw_input_tokens, label
@@ -271,15 +279,18 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
         assert math.ceil(unfit_bound.raw_input_tokens * unfit_bound.measurement_density) <= minimum.estimated_input_tokens
     # The admitted control: the window that holds the fitter's own minimum with its reserve starts, bound enabled.
     # A window past the edge of a witness's band is priced at another density (a witness speaks for sizes near its
-    # own): the fitter's refusal there names the next window on that density, and that one is the control. A refusal
-    # at the density the window was derived at is the defect this row exists to catch.
+    # own): the fitter's refusal there names the next window on that density, and that one is the control. So does its
+    # refusal by a token or two at the same density: the request prints its window and what is free, and longer
+    # numbers are longer text. The bound's own refusal (it measures no memory) at the density the window was derived at is the
+    # defect this row exists to catch.
     priced = minimum.measurement_density if minimum is not None else None
     for _ in range(3):
         try:
             plan = outcome(admit, bounded=True)
             break
         except fit.MinimumViewUnfit as again:
-            assert priced is not None and again.measurement_density != priced, label
+            by_its_numbers = again.memory_measured and 0 < again.deficit_tokens <= len(str(admit))
+            assert priced is not None and (by_its_numbers or again.measurement_density != priced), label
             priced = again.measurement_density
             admit = again.estimated_input_tokens + again.response_reserve_tokens
             admit += 0 if again.memory_measured else again.work_room_tokens

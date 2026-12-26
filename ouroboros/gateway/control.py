@@ -104,7 +104,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
         "letter": letter,
         **status,
         **update_progress.boot_status(tx, progress),
-        **({"managed_by_deployment": _deployment_policy.BODY_STATUS} if _body_refusal() else {}),
+        **({owner: _deployment_policy.body_status()} if (owner := _deployment_policy.body_owner()) else {}),
     }
 
 
@@ -306,12 +306,10 @@ async def api_git_log(_request: Request) -> JSONResponse:
 
 
 def _body_refusal() -> dict:
-    """A managed deployment's typed refusal of a door that would replace the serving program, before any lock,
-    fetch, writer fence or restart (``deployment_policy.body_replacement_refusal``); ``{}`` unmanaged."""
-    from ouroboros.gateway.owner_settings import MANAGED_BY_DEPLOYMENT
-
+    """The typed refusal of a door that would replace a serving program another owner replaces, before any lock,
+    fetch, writer fence or restart (``deployment_policy.body_replacement_refusal``); ``{}`` for Ouroboros's own checkout."""
     refusal = _deployment_policy.body_replacement_refusal()
-    return {"error": refusal, "code": MANAGED_BY_DEPLOYMENT} if refusal else {}
+    return {"error": refusal, "code": _deployment_policy.body_owner()} if refusal else {}
 
 
 def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool],
@@ -1023,13 +1021,12 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
     from supervisor.update_recovery import stash_recovery_details
 
     result = restore_stash_with_marker(tx, context)
-    note = result.note
-    if result.complete:
-        cleared = clear_update_tx()
-        if cleared is None:
-            note = (note + "; " if note else "") + "the update transaction marker remains while another transition is active"
-        elif not cleared:
-            note = (note + "; " if note else "") + "the update transaction marker could not be cleared"
+    cleared = clear_update_tx() if result.complete else False
+    note = result.note if cleared is True else result.as_recorded(str(tx.get("stash_sha") or "")).note
+    if result.complete and cleared is not True:
+        reason = ("the update transaction marker remains while another transition is active" if cleared is None
+                  else "the update transaction marker could not be cleared")
+        note = "; ".join(filter(None, (note, reason)))
     return stash_recovery_details(tx, note)
 
 

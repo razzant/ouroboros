@@ -324,11 +324,25 @@ export async function renderExtensionSettingsSections(root, sections, {
 const onScreen = (ctx, path) => Boolean(ctx?.onScreen?.(path));
 const stillShown = (ctx, path) => typeof ctx?.onScreen !== 'function' || ctx.onScreen(path);
 const FORMS = new Map();  // skill id → { skill, name, sections }: what the last read of the installed skills says
+// The order of those reads, the newest answer and the skills it lists (an answer without a list leaves the last one).
+let skillsAsked = 0, skillsHeard = { order: 0, data: null, skills: [] };
+const SKILL_READERS = new Set();
+
+/** The installed skills as the newest answer lists them, whichever surface read them. */
+export const installedSkills = () => skillsHeard.skills;
+/** Hear each newer answer; returns the disposer. */
+export function onSkillsRead(listener) {
+    SKILL_READERS.add(listener);
+    return () => SKILL_READERS.delete(listener);
+}
 
 /** One read of the installed skills (`GET /api/extensions`, a passive read). It answers the list and remembers which
- *  skills registered a settings form, for the skill page, its title and search. */
+ *  skills registered a settings form, for the skill page, its title and search. An answer older than one already here
+ *  changes nothing: its reader is given that newer one. */
 export async function readSkills({ signal } = {}) {
-    const data = await apiClient.extensions({ signal });
+    const order = ++skillsAsked, data = await apiClient.extensions({ signal });
+    if (order < skillsHeard.order) return skillsHeard.data;
+    skillsHeard = { order, data, skills: Array.isArray(data?.skills) ? data.skills : skillsHeard.skills };
     const names = new Map((Array.isArray(data?.skills) ? data.skills : []).map((skill) => [String(skill?.name || ''), skill]));
     FORMS.clear();
     for (const section of Array.isArray(data?.live?.settings_sections) ? data.live.settings_sections : []) {
@@ -338,6 +352,7 @@ export async function readSkills({ signal } = {}) {
         if (!FORMS.has(skill)) FORMS.set(skill, { skill, name: String((known && skillTitle(known)) || skill), sections: [] });
         FORMS.get(skill).sections.push(section);
     }
+    SKILL_READERS.forEach((listener) => listener());
     return data;
 }
 

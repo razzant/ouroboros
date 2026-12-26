@@ -191,10 +191,12 @@ export function describeStatus(payload) {
  * Save a language choice through the one writer: a tag goes with this engine's plural rules,
  * display name and text direction; a name or a description is resolved by the gateway and then
  * completed with the plural map when the engine knows the resolved tag. The page is painted from
- * the payload the gateway answered, which is returned. Shared by the Settings control and the
- * first-run wizard's completion.
+ * the payload the gateway answered, unless it has read a newer revision of that language since (the
+ * gateway announces the save before it answers); what the page then holds is returned. Shared by the
+ * Settings control and the first-run wizard's completion. `onSaved` hears the answer that already saved the language when
+ * that completing request is still to come: its failure rejects, and the language stays saved.
  */
-export async function saveLanguageChoice(value, client = apiClient) {
+export async function saveLanguageChoice(value, client = apiClient, onSaved = null) {
     const body = { language: value };
     const tag = validTag(value);
     if (tag) {
@@ -216,6 +218,7 @@ export async function saveLanguageChoice(value, client = apiClient) {
     if (!tag && payload && !payload.english && !payload.plural_select) {
         const plural = pluralSelectMap(payload.language);
         if (plural) {
+            onSaved?.(payload);
             payload = await client.saveUiLanguage({
                 language: payload.language,
                 plural_select: { map: plural.map, period: plural.period },
@@ -223,12 +226,20 @@ export async function saveLanguageChoice(value, client = apiClient) {
             });
         }
     }
+    if (outrun(payload)) return currentPayload();
     applyPayload(payload);
     return payload;
 }
 
+/** Whether the page already holds a newer revision of the same language than `fresh`. */
+function outrun(fresh) {
+    const held = currentPayload();
+    return Boolean(held && fresh) && held.language === fresh.language && Number(fresh.revision || 0) < Number(held.revision || 0);
+}
+
 /**
- * Wire the `[data-i18n-settings]` block. Returns a disposer. `client`, `toast` and
+ * Wire the `[data-i18n-settings]` block. Returns a disposer, whose `unsaved()` says that "Other…" holds words not
+ * applied yet: the page keeps them while the owner is elsewhere (section_levels.js). `client`, `toast` and
  * `navigatorLanguages` are injectable for tests. With `stage`, a choice is not saved but handed
  * to that callback (the first-run wizard applies it after its completion transaction); `staged`
  * is the draft the caller already holds, shown again when the block is re-mounted.
@@ -254,10 +265,15 @@ export function bindLanguageSettings(page, {
     let payload = null;
     let busy = false;
     let staged = typeof stage === 'function' ? String(initialStaged || '').trim() : '';   // the wizard's retained draft
+    let describing = false;  // "Other…" is chosen and its field open, until another choice or the described language applied
+    let refusal = null;      // how the last refusal is said, again in the language chosen since
     for (const el of [status, note]) if (el && el.dataset) el.dataset.i18nSkip = '';
 
-    const setNote = (text) => { if (note) note.textContent = text || ''; };
-    const setStatus = (text) => { if (status) status.textContent = text || ''; };
+    // A live line that already says the words is not written: a dictionary update would announce them over the typing.
+    const say = (line, text) => { if (line && line.textContent !== text) line.textContent = text; };
+    const setNote = (text) => say(note, text || '');
+    const setStatus = (text) => say(status, text || '');
+    const sayUnread = () => setStatus(tr('language.status.load_failed', 'Language settings could not be loaded.'));
 
     function render() {
         if (!select) return;
@@ -270,11 +286,15 @@ export function bindLanguageSettings(page, {
             return option;
         }));
         select.value = rows.some((row) => row.value === current) ? current : ENGLISH_VALUE;
-        if (staged) {
-            select.value = rows.some((row) => row.value === staged) ? staged : OTHER_VALUE;
-            if (select.value === OTHER_VALUE && otherInput) otherInput.value = staged;
+        if (staged && !describing) {
+            // A draft the list lacks opens the field as if typed there: a list that gains it later leaves the field alone.
+            describing = !rows.some((row) => row.value === staged);
+            if (!describing) select.value = staged;
+            else if (otherInput) otherInput.value = staged;
         }
+        if (describing) select.value = OTHER_VALUE;
         if (other) other.hidden = select.value !== OTHER_VALUE;
+        setNote(refusal?.());
         setStatus(staged ? fmt('Will be applied when setup finishes: {language}', { language: staged }) : describeStatus(payload));
         for (const button of [exportButton, regenerateButton]) {
             if (button) button.disabled = !payload || payload.english;
@@ -305,7 +325,7 @@ export function bindLanguageSettings(page, {
             }
             render();
         } catch {
-            setStatus('Language settings could not be loaded.');
+            sayUnread();
         }
     }
 
@@ -315,51 +335,64 @@ export function bindLanguageSettings(page, {
     async function reload() {
         try {
             const fresh = await client.uiI18n();
-            const held = currentPayload();
-            // Over it is applied neither a read of an older revision of the same language nor one that could not read the file.
-            const older = held && fresh && (fresh.memory_error
-                || (held.language === fresh.language && Number(fresh.revision || 0) < Number(held.revision || 0)));
-            if (!older) applyPayload(fresh);
+            // Over what the page holds goes neither an older revision nor a read that could not read the file.
+            if (!outrun(fresh) && !(currentPayload() && fresh?.memory_error)) applyPayload(fresh);
             payload = currentPayload() || fresh;
             render();
         } catch {
-            setStatus('Language settings could not be loaded.');
+            sayUnread();
         }
     }
 
     async function choose(raw) {
         const value = String(raw || '').trim();
         if (!value || busy) return;
+        const described = describing;  // a list choice's late answer does not close a field opened since
+        refusal = null;
         if (typeof stage === 'function') {
             // First run: the choice is staged and applied through the same writer once the setup
             // transaction has written settings.json — a write now would create that file ahead of
             // completion and disqualify the install-time defaults and presets.
             staged = value;
+            describing = false;
             stage(value);
-            setNote('');
             render();
             return;
         }
         busy = true;
         setNote('');
+        let saved = '';  // the described language once saved: what can still fail is the request that adds its plural rules
         try {
-            payload = await saveLanguageChoice(value, client);
+            payload = await saveLanguageChoice(value, client, (first) => {
+                saved = first.language;
+                if (!outrun(first)) applyPayload(first);
+            }).catch((error) => {
+                if (!saved) throw error;
+                // The page holds that answer or what it has read since: another choice, or the same language with its rules.
+                const held = currentPayload();
+                if (held.language === saved && !held.plural_select) {
+                    toast(fmt('The language is saved, but its rules for phrases with numbers may be missing. To add them, choose Other… and enter {code}.',
+                        { code: saved }), 'warning', { ttl: 0 });
+                }
+                return held;
+            });
+            // The described language applied closes its field; other words typed there meanwhile keep it.
+            if (described && String(otherInput?.value || '').trim() === value) describing = false;
             render();
-            if (otherInput) otherInput.value = '';
+            if (!describing && otherInput) otherInput.value = '';
         } catch (error) {
             const code = error?.body?.code || error?.payload?.code || error?.code || '';
             if (code === 'language_not_a_tag' || code === 'language_needs_model' || code === 'language_resolve_failed') {
-                setNote(code === 'language_needs_model'
+                refusal = () => (code === 'language_needs_model'
                     ? tr('language.note.needs_model', 'A language name needs a model: set one up in Models, or type a code such as pt-BR.')
                     : code === 'language_resolve_failed'
                         ? tr('language.note.resolve_failed', 'Ouroboros could not work out this language right now. Try again, or type a code such as pt-BR.')
                         : tr('language.note.not_a_language', 'Not recognized as a language. Type a code such as pt-BR, a language name, or describe a language to invent.'));
-                if (select) select.value = OTHER_VALUE;
-                if (other) other.hidden = false;
+                describing = true;
             } else {
                 toast('Language choice could not be saved.', 'error');
-                render();
             }
+            render();
         } finally {
             busy = false;
         }
@@ -367,7 +400,8 @@ export function bindLanguageSettings(page, {
 
     const onSelect = () => {
         if (!select) return;
-        if (select.value === OTHER_VALUE) {
+        describing = select.value === OTHER_VALUE;
+        if (describing) {
             if (other) other.hidden = false;
             otherInput?.focus?.();
             return;
@@ -429,7 +463,7 @@ export function bindLanguageSettings(page, {
     regenerateButton?.addEventListener('click', onRegenerate);
     if (typeof window !== 'undefined') window.addEventListener('ouro:language-changed', onLanguageChanged);
     void load();
-    return () => {
+    return Object.assign(() => {
         select?.removeEventListener('change', onSelect);
         otherApply?.removeEventListener('click', onOtherApply);
         otherInput?.removeEventListener('keydown', onOtherKey);
@@ -438,7 +472,7 @@ export function bindLanguageSettings(page, {
         exportButton?.removeEventListener('click', onExport);
         regenerateButton?.removeEventListener('click', onRegenerate);
         if (typeof window !== 'undefined') window.removeEventListener('ouro:language-changed', onLanguageChanged);
-    };
+    }, { unsaved: () => describing && Boolean(String(otherInput?.value || '').trim()) });
 }
 
 // `setLanguage` is re-exported so a caller that already has a payload (the POST body) can

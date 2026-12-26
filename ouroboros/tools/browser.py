@@ -283,9 +283,9 @@ def _ensure_playwright_installed(*, engine: str = "chromium", allow_install: boo
                 "Browser tools require Playwright, which is not bundled. "
                 "Reinstall Ouroboros from a package containing its browser dependencies."
             )
-        from ouroboros.deployment_policy import body_replacement_refusal
+        from ouroboros.deployment_policy import interpreter_refusal
 
-        if refusal := body_replacement_refusal():  # the package would land in the serving interpreter
+        if refusal := interpreter_refusal():  # the package would land in the serving interpreter
             raise RuntimeError(f"Browser tools require Playwright, which is not installed. {refusal}")
         log.info("Playwright not found, installing...")
         from ouroboros.platform_layer import pip_install_target_args

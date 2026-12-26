@@ -29,7 +29,7 @@ The words used here are explained in §10 "Words used here". The queue and the w
 
 **Reading tasks.** Reading a list or one task writes nothing, and §5 "Reading whole tasks" says how a list by status is read without opening every task. In an outside chat `recent_tasks` finds the work of that chat by the link recorded on it or, if none is recorded, by the saved queue. It reports an unreadable store or queue as a gap, not as an empty list.
 
-**Changes of sent history are counted,** because the provider's cache holds only an unchanged beginning (§6.12 "Prompt caching"). `ouroboros/transcript_prefix.py` compares each request with the last one that its provider really read. It counts every change by its cause: another message, another system text, another tool list, or no record of the last request. It never stops a request. A request becomes the last one read even if its reply was empty or cut, because the provider has processed it (`count_processed_send`). It does not if its outcome is unknown or another route answered.
+**Changes of sent history are counted,** because the provider's cache holds only an unchanged beginning (§6.12 "Prompt caching"). `ouroboros/transcript_prefix.py` compares each request with the last one that its provider really read. It counts every change by its cause: another message, system text or tool list, or no record of the last request. Beside the first change in a host request it notes the uncached input of that request if its usable answer proves the number for one provider request (§6.15) and no other send intervened (`settle_rewrite_reread`). It never stops a request. A request becomes the last one read even if its reply was empty or cut, because the provider has processed it (`count_processed_send`), but not if its outcome is unknown or another route answered.
 
 A signature on reasoning in Anthropic's form vouches only for the history before it. So before a request is measured and priced, the host removes signed reasoning from the first changed message on, and everywhere if the tools or the system text changed or no last request is known.
 
@@ -183,7 +183,7 @@ The host adds no regular questions, no self-check, no advice and no separate ste
 
 | Root | What it is | What a top-level task may do there |
 |---|---|---|
-| `active_workspace` | the task's workspace, else the Project's folder, else its scratch or my own repository (see "A folder that is missing") | everything |
+| `active_workspace` | the task's workspace, else the Project's folder, else scratch or my own repository (see "No folder") | everything |
 | `system_repo` | my own repository, also from within a Project | everything, within the Access level (see "Safety and runtime mode") |
 | `runtime_data` | the data folder where the task runs | read, write, edit |
 | `task_drive` | the task's own scratch, `task_drives/<task_id>/`, which is cleared after the work | read, write, run commands and services |
@@ -196,7 +196,9 @@ The host adds no regular questions, no self-check, no advice and no separate ste
 
 **A Project changes my place of work and nothing else.** My Constitution, my prompts and the rules of review are still read from my own repository, never from the Project. While I work on a separate body candidate, they come from the installed checkout.
 
-**A folder that is missing** keeps its address, and nothing is ever put in its place, least of all my repository. A direct conversation in the Project goes on with a note, a new queued task is refused unless a schedule starts it (§5), and a task whose folder vanished is held. In the missing folder a command is refused with `SHELL_CWD_BLOCKED`, while `write_file` creates the folder again. Work of a Project that has no folder, or work started with "no folder", uses its own scratch, and other work without a workspace uses my own repository. Helpers do not inherit scratch as a workspace. A helper with its own copy may still copy a Git repository out of the scratch of the task that starts it.
+**A missing folder** keeps its address: nothing, least of all my repository, replaces it. A direct conversation continues with a note, a new queued task is refused unless scheduled (§5), and a task whose folder vanished is held. A command there returns `SHELL_CWD_BLOCKED`; `write_file` recreates the folder.
+
+**No folder.** A Project without one uses task scratch. Main and places normally use my repository; in a Python package (§1), read-only to the editors, they use scratch. Reviewers keep the subject they were given (§6.10). Helpers never inherit scratch as a workspace, but can copy a repository out of it. `scheduled_folderless` tells both receipts where a session's inputs went, even after a change of installation.
 
 **One file, whatever it is called.** The resolver (`ouroboros/tools/tool_resolution.py`, `ouroboros/tool_access.py`) follows links and then checks that the result is still inside the chosen root. The checks and the tool use the same frozen result, so they judge the same file. An absolute path inside the chosen root means that same file, and one outside it is refused, except for reads of inherited places and saved results. `ToolContext.repo_path` and `ToolContext.drive_path` use the same resolver, from the active folder and from the task's data folder.
 

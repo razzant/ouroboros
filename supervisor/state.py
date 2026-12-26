@@ -1308,12 +1308,20 @@ def _token_text(value: Any, form: str = "{}", unknown: str = "unknown") -> str:
 def status_text(workers_dict: Dict[int, Any], pending_list: list,
                 running_dict: Dict[str, Dict[str, Any]]) -> str:
     """Build status text from worker and queue state."""
+    from ouroboros.config import REPO_DIR
+    from ouroboros.launch_roots import packaged_body, packaged_commit
+    from ouroboros.version import get_version
+    from supervisor.evolution_lifecycle import PACKAGED_BLOCK
+
     st = load_state()
     now = time.time()
+    # This data may hold the branch, commit and Evolution switch of a checkout that shares it: none is a package's.
+    package = packaged_body()
+    branch, sha = ("", packaged_commit(REPO_DIR)) if package else (st.get("current_branch"), st.get("current_sha"))
     lines = []
     lines.append(f"owner_id: {st.get('owner_id')}")
     lines.append(f"session_id: {st.get('session_id')}")
-    lines.append(f"version: {st.get('current_branch')}@{(st.get('current_sha') or '')[:8]}")
+    lines.append("version: " + (f"{branch or get_version()}@{sha[:8]}" if sha else get_version()))
     busy_count = sum(1 for w in workers_dict.values() if getattr(w, 'busy_task_id', None) is not None)
     lines.append(f"workers: {len(workers_dict)} (busy: {busy_count})")
     lines.append(f"pending: {len(pending_list)}")
@@ -1429,10 +1437,12 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
                 pt, ct = (_token_text(stats[name], "{:,}", "?") for name in ("prompt_tokens", "completion_tokens"))
                 lines.append(f"  {model_name}: ${cost:.2f} ({calls} calls, {pt}p/{ct}c tok)")
 
+    known, switch = (True, False) if package else control_value(st, "evolution_mode_enabled")
     lines.append(
         "evolution: "
-        + f"enabled={int(bool(st.get('evolution_mode_enabled')))}, "
-        + f"cycle={int(st.get('evolution_cycle') or 0)}")
+        + f"enabled={int(bool(switch)) if known else 'unknown'}, "
+        + f"cycle={int(st.get('evolution_cycle') or 0)}"
+        + (f" ({PACKAGED_BLOCK})" if package else ""))
     lines.append(f"last_owner_message_at: {st.get('last_owner_message_at') or '-'}")
     lines.append("active_liveness: idle+deadline+absolute_ceiling+reaper")
     return "\n".join(lines)

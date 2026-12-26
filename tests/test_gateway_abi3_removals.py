@@ -240,6 +240,10 @@ class TestAliasProducerFanOutSweep:
         # custody settlement events
         ("ouroboros/delegate_collection.py", "cost_usd", "record_terminal_money"): ("custody SETTLED event row; the peer-billed row stamps cost_usd=None (booked by the receiving Ouroboros, never zero)", 2),
         ("ouroboros/delegate_custody_usage.py", "cost_usd", "disclosed_cost"): ("one delegated run's disclosed cash facts, read field by field by the ledger session writer, custody collection, review session usage and the delegate terminal evidence row; never a gateway cost projection", 1),
+        ("ouroboros/delegate_custody_usage.py", "cost_usd", "_recorded_session_costs"): ("the same facts read back from the booked ledger rows for the same readers; never a gateway cost projection", 1),
+        # The cost fields of a ledger row whose session was booked at an estimate and is now unknown (USAGE_STORE.md §9).
+        ("ouroboros/usage_ledger.py", "cost_usd", "<module>"): ("the ledger row's own field, cleared by the explicit correction", 1),
+        ("ouroboros/owner_stop_receipt.py", "cost_usd", "_stated_cost"): ("the frozen receipt below as the run's ledger row states it", 1),
         ("ouroboros/owner_stop_receipt.py", "cost_usd", "retained_run_facts"): ("frozen per-run custody accounting receipt (disclosed spend + finality), passed through as evidence; not the task's ledger upper bound", 1),
     }
 
@@ -561,7 +565,8 @@ class TestRetainedWorkAccountingPlane:
         assert public["accounted_upper_bound_usd"] == 9.0 and "cost_usd" not in public
         receipt = public["delegate_terminal_reconciliation"]["owner_stop_children"]["runs"][0]
         assert receipt["accounting"] == {"settled": False, "ledger_recorded": False,
-                                          "cost_usd": expected, "cost_final": disclosed and not estimated}
+                                          "cost_usd": expected, "cost_final": disclosed and not estimated,
+                                          **({"cost_estimated": True} if estimated else {})}
         assert public["delegate_terminal_reconciliation"] == evidence
 
 

@@ -160,11 +160,12 @@ def test_session_retrieves_frozen_candidate_and_reuse_binds_installation(tmp_pat
 ])
 def test_candidate_activation_requires_delivered_or_addressable_payload(tmp_path, monkeypatch, kind, large,
                                                                   literal_backslash, eligible):
-    from ouroboros import execution_domain, remote_engines, safety
+    from ouroboros import execution_domain, launch_roots, remote_engines, safety
     from ouroboros.llm import LLMClient
     from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
     from ouroboros.review_native_episode import inspection_registry
-    from ouroboros.tools import review_skill
+    from ouroboros.tool_access import folderless_scratch_dir
+    from ouroboros.tools import review_helpers, review_skill
 
     repo, drive, workspace = Path(__file__).resolve().parents[1], tmp_path / "data", tmp_path / "workspace"
     installed = drive / "skills" / "external" / "weather"
@@ -241,10 +242,25 @@ def test_candidate_activation_requires_delivered_or_addressable_payload(tmp_path
     assert len(prompts) == 1 and path in prompts[0]
     assert (resource[:70] in prompts[0]) is not large
     if kind == "native" and large:
-        reader, _, _ = inspection_registry(record["subject"]["checkout"], drive, "reader-probe")
-        observed = reader.execute_result("read_file", {"root": "active_workspace", "path": path, "max_lines": 1})
-        assert observed.status == "ok", observed.text
-        assert ("Neighbour, not the reviewed file." if literal_backslash else resource.splitlines()[0]) in observed.text
+        package = tmp_path / "site-packages" / launch_roots.PACKAGE_FOLDER
+        (package / "ouroboros").mkdir(parents=True)
+        (package / "ouroboros" / "launch_roots.py").write_text("# installed by a wheel\n", encoding="utf-8")
+        # A checkout, then an installed package whose files only govern the reader, then one that is its subject
+        # (deep self-review): the reader opens the folder it was handed, never a scratch of its own.
+        for governance, subject, name, line in (
+                (None, record["subject"]["checkout"], path,
+                 "Neighbour, not the reviewed file." if literal_backslash else resource.splitlines()[0]),
+                (package, record["subject"]["checkout"], path,
+                 "Neighbour, not the reviewed file." if literal_backslash else resource.splitlines()[0]),
+                (package, package, "ouroboros/launch_roots.py", "# installed by a wheel")):
+            with monkeypatch.context() as program:
+                if governance:
+                    program.setattr(launch_roots, "__file__", str(governance / "ouroboros" / "launch_roots.py"))
+                    program.setattr(review_helpers, "REPO_ROOT", governance)
+                reader, ctx, _ = inspection_registry(subject, drive, "reader-probe")
+                assert folderless_scratch_dir(ctx, create=False) is None
+                observed = reader.execute_result("read_file", {"root": "active_workspace", "path": name, "max_lines": 1})
+                assert observed.status == "ok" and line in observed.text, observed.text
     assert _files(installed) == live
 
     opened = registry.execute_result("skill_review", {"skill": "weather", "review_reference": ref})

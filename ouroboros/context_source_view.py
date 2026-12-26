@@ -46,8 +46,8 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
 
     A facts, clock or roster row counts only while it is still exactly what its
     producer wrote (``context_budget.host_row_intact``): a row written before that
-    binding, or changed since, stays whole for the mind to fold. Review copies,
-    skill snapshots, mark changes and held note head changes follow their producers' own supersession (typed
+    binding, or changed since, stays whole for the mind to fold. Review copies, skill snapshots,
+    roster notes, mark changes and held note head changes follow their producers' own supersession (typed
     from birth, never merged into). Legacy/unlabelled prose stays raw, and neither an old
     warning nor a peer message is obsolete merely because the mind has already
     seen it. Provenance is typed; no text is matched.
@@ -55,25 +55,19 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
     from ouroboros.held_note_relay import superseded_head_rows
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
     from ouroboros.mark_anchors import superseded_change_rows
-    from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
+    from ouroboros.peer_roster import superseded_note_rows
     from ouroboros.review_resident_rows import obsolete_review_index_positions
     from ouroboros.send_clock import CLOCK_ROW_NAME
     from ouroboros.skill_context_snapshot import obsolete_snapshot_positions
     from ouroboros.start_lease import RETURN_CHANGES_NAME
 
     obsolete: set[int] = set()
-    for full_name, names in ((CONTEXT_FACTS_NAME, {CONTEXT_FACTS_NAME}), (CLOCK_ROW_NAME, {CLOCK_ROW_NAME}),
-                             (ROSTER_SNAPSHOT_NAME, {ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME}),
-                             (RETURN_CHANGES_NAME, {RETURN_CHANGES_NAME}),
-                             (HOST_STATE_RETIRED_NAME, {HOST_STATE_RETIRED_NAME})):
-        latest = max((i for i, row in enumerate(messages)
-                      if row.get("role") == "user" and row.get(HOST_CONTEXT_KIND_KEY) == full_name
-                      and host_row_intact(row)), default=-1)
-        obsolete.update(i for i, row in enumerate(messages[:max(0, latest)])
-                        if row.get("role") == "user" and row.get(HOST_CONTEXT_KIND_KEY) in names
-                        and host_row_intact(row))
+    for name in (CONTEXT_FACTS_NAME, CLOCK_ROW_NAME, RETURN_CHANGES_NAME, HOST_STATE_RETIRED_NAME):
+        rows = [i for i, row in enumerate(messages) if row.get("role") == "user"
+                and row.get(HOST_CONTEXT_KIND_KEY) == name and host_row_intact(row)]
+        obsolete.update(rows[:-1])
     return (obsolete | set(obsolete_review_index_positions(messages)) | obsolete_snapshot_positions(messages)
-            | superseded_change_rows(messages) | superseded_head_rows(messages))
+            | superseded_note_rows(messages) | superseded_change_rows(messages) | superseded_head_rows(messages))
 
 
 

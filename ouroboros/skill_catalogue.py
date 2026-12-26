@@ -163,10 +163,12 @@ def _serving_identities(root: Any, contents: dict) -> dict:
     import pathlib
     import subprocess
 
+    from ouroboros import work_domain
+
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}  # a reader never takes the serving index lock
 
     def git(*args: str, data: bytes = b"") -> str:
-        done = subprocess.run(["git", *args], cwd=str(root), env=env, input=data, capture_output=True, timeout=10)
+        done = work_domain.run(["git", *args], cwd=str(root), env=env, input=data, capture_output=True, timeout=10)
         if done.returncode:
             raise OSError(done.stderr.decode("utf-8", "replace").strip() or f"git {args[0]} failed")
         return done.stdout.decode("utf-8", "surrogateescape")

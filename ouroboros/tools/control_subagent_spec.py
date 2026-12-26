@@ -115,7 +115,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "description": "Omitted or read_only: the helper changes no file. Which of the others I may grant now for my own folder stands in Runtime context (mutative_subagent_surfaces); for another folder self_worktree can differ.",
         },
         "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared with whoever else works there: an ordinary folder, or inside Git the root of the worktree (a subfolder is refused: name it in objective). Omitted: workspace_root, else my own folder, else the work's one Git tree, made once. The other surfaces ignore it."},
-        **run_folder_parameters("With a write_surface, for an agent session",
+        **run_folder_parameters("For a session with a write_surface",
                                 waits="for the helper to apply or reject (integrate_delegated_patch)"),
         **attachment_parameters(
             "Only for an agent session's first start; a later start names its own. Files of my human's later mail (owner_text) "
@@ -140,12 +140,12 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "description": "Private services that the helper's browser may open, as exact HTTP(S) origins such as http://192.168.1.20:5173, without paths or credentials. A root names those the task calls for; a helper and an outside chat only pass on what they were given. Omitted: mine. []: none. Other limits stay.",
         },
         "delegation_intent": {"type": "string", "description": "Whether and how the helper should ask helpers of its own, at every level below it. Omitted: the instruction I was given myself."},
-        "may_mutate": {"type": "boolean", "default": False, "description": "Only for a helper with a write_surface: it may start helpers that write, as far as the switches and limits allow. A reading helper never can."},
+        "may_mutate": {"type": "boolean", "default": False, "description": "Only for a helper with a write_surface: it may start helpers that write, as far as the switches and limits allow."},
         "may_fan_out": {"type": "boolean", "default": True, "description": "false: the helper may start one helper in its whole lifetime, a finished one included."},
         "max_children": {"type": "integer", "default": 0, "description": "How many helpers it may ever start, finished ones included. 0 (default) does not forbid them: my own limit holds, which no number raises."},
         "requested_depth": {
             "type": "integer", "default": 0,
-            "description": "How deep I mean this tree to go, counted from the root as 0: a helper of the root is 1, its own helper 2. It is only recorded and changes no limit. 0: nothing said.",
+            "description": "How deep I mean this tree to go, counted from the root as 0. It is only recorded and changes no limit. 0: nothing said.",
         },
         "required_capabilities": {
             "type": "array",
@@ -157,7 +157,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "persistent": persistent_parameter(),
         "deadline_at": {
             "type": "string",
-            "description": "ISO-8601 UTC time after which the helper's work is no longer useful. It only shortens: the earlier of this and my own deadline holds. Omitted: mine.",
+            "description": "ISO-8601 UTC time after which the helper's work is no longer useful. The earlier of this and my own deadline holds. Omitted: mine.",
         },
         "acceptance_claims": {
             "type": "array",
@@ -380,7 +380,8 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
             return {}, ("⚠️ TOOL_ARG_ERROR (schedule_subagent): workspace='in_place' needs an acting Git write_surface "
                         f"and no directory options; in the way: {', '.join(in_the_way)}. Omitting workspace removes "
                         "this conflict.")
-        directory_options["workspace"] = "in_place"
+    if workspace:  # a named place is recorded, copy too: omitted, the start decides (``placed_workspace``)
+        directory_options["workspace"] = workspace
 
     # Folder geometry is a WRITE-side request: a read-only child reads the selected
     # folder as it is, and the host's pre-start refuses geometry it can never serve —

@@ -34,7 +34,9 @@ def _recent(root):
 
 
 def saved_facts(root) -> dict[str, Any]:
-    """Historical observations in the recent byte window; no daemon access."""
+    """Historical observations in the recent byte window; no daemon access. A requested stop writes no exit row, so the
+    owner's Restart that stopped a later engine marks an exit seen by then (``stopped_at``) as ``before_restart``. Without
+    that border, or without the exit's own time, nothing is marked: a restart's row is written after its new engine started."""
     last, capacity, count = None, None, 0
     try:
         for row in _recent(root):
@@ -47,6 +49,9 @@ def saved_facts(root) -> dict[str, Any]:
                     'engine_version': row.get('pin_version') or None,
                     'observed_at': row.get('at') or row.get('ts') or None,
                 }
+            elif (row.get('type') == 'claudexor_owner_restart' and row.get('stop') == 'stopped' and last
+                    and last['observed_at'] and str(last['observed_at']) <= str(row.get('stopped_at') or '')):
+                last['before_restart'] = True
             elif row.get('type') == 'claudexor_engine_capacity':
                 capacity = row
     except Exception:

@@ -1484,7 +1484,7 @@ def test_a_refused_first_body_write_does_not_spend_the_closed_roads(body, monkey
 
 
 def test_the_first_write_of_an_install_without_a_git_body_carries_the_closed_roads_once(tmp_path, monkeypatch):
-    """A packaged (wheel or image) install writes its body in place; its first body write is the work's entry and
+    """An image without Git writes its body in place; its first body write is the work's entry and
     carries the roads, its later writes none, and each write lands as before."""
     data = isolate(monkeypatch, tmp_path)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")

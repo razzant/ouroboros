@@ -31,7 +31,9 @@ def test_tool_results_carrying_auto_attach_image_get_the_image_same_round(tmp_pa
     monkeypatch.setattr(vision, "attach_local_image_to_context", fake_attach)
 
     messages: list = []
-    tools = SimpleNamespace(_ctx=SimpleNamespace(messages=messages, drive_root=str(tmp_path)))
+    said = {"role": "assistant", "content": "What I told my human while the batch ran."}
+    tools = SimpleNamespace(_ctx=SimpleNamespace(messages=messages, drive_root=str(tmp_path),
+                                                 _pending_owner_dialogue=[said]))
     ok_result = _json.dumps({"ok": True, "path": "/x/shot.png",
                              "auto_attach_image": "/x/shot.png"})
     rows = [
@@ -60,10 +62,9 @@ def test_tool_results_carrying_auto_attach_image_get_the_image_same_round(tmp_pa
     assert errors == 1
     # Ordering: in a multi-result round the image lands AFTER the round's complete
     # tool-message block, never between two tool messages answering one assistant
-    # turn — contiguity by construction, not by transport repair.
-    roles = [m["role"] for m in messages]
-    first_image = roles.index("user")
-    assert roles[:first_image] == ["tool"] * 4, roles
+    # turn — contiguity by construction, not by transport repair. Right behind it,
+    # before the host's own rows, so that it leaves the view with its exchange.
+    assert [m["role"] for m in messages] == ["tool"] * 4 + ["user", "assistant"] and messages[-1] == said
     # Attachment failure stays non-fatal and the tool result survives untouched.
     monkeypatch.setattr(vision, "attach_local_image_to_context",
                         lambda ctx, path, *, stamp=None: (_ for _ in ()).throw(RuntimeError("boom")))

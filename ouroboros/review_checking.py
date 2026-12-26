@@ -38,6 +38,7 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import time
 import uuid
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -275,14 +276,59 @@ def _unregistered_files(root: pathlib.Path) -> tuple:
     return keep_out, roots
 
 
+def _frozen_within(root: pathlib.Path, base: str, seconds: float) -> tuple:
+    """``worktree_snapshot_tree`` in ``seconds`` altogether: the same exact tree, or why there is none. That freeze reads
+    every file, so one that is known not to answer, or not to be on this disk, is named at once instead of waited for."""
+    from ouroboros.tree_reading import bounded_git, changed_tree, last_unread, not_readable_now
+    from supervisor.update_candidate import worktree_snapshot_tree
+
+    deadline = time.monotonic() + seconds
+    reading = changed_tree(root, deadline=deadline, known=last_unread(root), attributing=False)
+    tracked = bounded_git(root, "ls-files", "-z", deadline=deadline)[0].decode("utf-8", "surrogateescape").split("\0")
+    live = [name for name in (*tracked, *reading.names) if name and name not in reading.unread]
+    unread = sorted({*reading.unread, *not_readable_now(root, live, deadline)})
+    if unread:  # every name: no record keeps the rest
+        return "", f"not read in time: {', '.join(unread)}"
+    return worktree_snapshot_tree(base, cwd=str(root), within=max(0.1, deadline - time.monotonic()))
+
+
+def _evidence_views(root: pathlib.Path, data_root: Any, deadline: Optional[float] = None) -> Dict[str, str]:
+    """Retained views of ``root``'s ignored evidence, by a freeze's ``deadline`` if it has one. A read that does not
+    answer cannot be ended, only left (``tree_reading._answers``): no source names its view, and a view is published
+    only whole."""
+    def retain(*_: Any) -> Dict[str, str]:
+        return {name: str(_retained_view(root / name, data_root))
+                for name in _IGNORED_EVIDENCE_DIRS if (root / name).is_dir()}
+
+    if deadline is None:
+        return retain()
+    from ouroboros.tree_reading import _answers
+
+    end = max(deadline, time.monotonic() + 0.1)  # as the tree's last Git call: a spent deadline still asks once
+    views = _answers(retain, [root], end, at_once=1, name="review-evidence").get(root)
+    if views is None:
+        raise CheckingAreaUnavailable(f"not read in time: {', '.join(_IGNORED_EVIDENCE_DIRS)}")
+    if isinstance(views, Exception):
+        raise views
+    return views
+
+
 def freeze_checking_source(root: Any, *, data_root: Any, subject: str = SUBJECT_WORKTREE,
-                           plan_reading: bool = False) -> Dict[str, Any]:
-    """Freeze what a writable seat checks, once for the whole wave."""
+                           plan_reading: bool = False, within: Optional[float] = None) -> Dict[str, Any]:
+    """Freeze what a writable seat checks, once for the whole wave; ``within`` bounds in seconds a worktree's freeze
+    and its evidence views together."""
+    deadline = None if within is None else time.monotonic() + within
     root_path = pathlib.Path(str(root or "")).resolve(strict=False)
     if not root_path.is_dir():
         raise CheckingAreaUnavailable(f"review root {root_path} is not a readable folder")
     if (root_path / ".git").exists():
-        head = "" if plan_reading else _out(_git(root_path, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False))
+        head, asked = "", ("rev-parse", "--verify", "-q", "HEAD^{commit}")
+        if not plan_reading and deadline is None:
+            head = _out(_git(root_path, *asked, check=False))
+        elif not plan_reading:
+            from ouroboros.tree_reading import bounded_git
+
+            head = bounded_git(root_path, *asked, deadline=deadline, ok=(0, 1))[0].decode().strip()  # 1: no commit
         excluded = []
         if subject == SUBJECT_INDEX:
             tree = _out(_git(root_path, "write-tree"))
@@ -301,13 +347,13 @@ def freeze_checking_source(root: Any, *, data_root: Any, subject: str = SUBJECT_
         else:
             from supervisor.update_candidate import worktree_snapshot_tree
 
-            tree, error = worktree_snapshot_tree(head or _EMPTY_TREE, cwd=str(root_path))
+            tree, error = (worktree_snapshot_tree(head or _EMPTY_TREE, cwd=str(root_path)) if deadline is None
+                           else _frozen_within(root_path, head or _EMPTY_TREE, deadline - time.monotonic()))
             if not tree:
                 raise CheckingAreaUnavailable(f"the live tree could not be frozen: {error}")
         return {"kind": "git_tree", "root": str(root_path), "parent": head, "tree": tree,
                 **({"plan_excluded": excluded} if plan_reading else {}),
-                "evidence_views": {name: str(_retained_view(root_path / name, data_root))
-                                   for name in _IGNORED_EVIDENCE_DIRS if (root_path / name).is_dir()}}
+                "evidence_views": _evidence_views(root_path, data_root, deadline)}
     return {"kind": "workspace", "root": str(root_path)}  # read in place: nothing is copied
 
 
@@ -322,8 +368,7 @@ def frozen_checking_source(frozen: Any, *, data_root: Any) -> Dict[str, Any]:
     reading_root = pathlib.Path(str(frozen.review_root))
     return {"kind": "git_tree", "root": str(root),
             "parent": str(frozen.parent_sha), "tree": str(frozen.tree_sha),
-            "evidence_views": {name: str(_retained_view(reading_root / name, data_root))
-                               for name in _IGNORED_EVIDENCE_DIRS if (reading_root / name).is_dir()}}
+            "evidence_views": _evidence_views(reading_root, data_root)}
 
 
 class _ViewRejected(CheckingAreaUnavailable):
@@ -1244,7 +1289,8 @@ def writable_seat(slot: Any) -> bool:
 
 
 def wave_checking_source(session_root: Any, slots: Any, *, data_root: Any,
-                         subject: str = SUBJECT_WORKTREE, plan_reading: bool = False) -> Dict[str, Any]:
+                         subject: str = SUBJECT_WORKTREE, plan_reading: bool = False,
+                         within: Optional[float] = None) -> Dict[str, Any]:
     """Freeze a wave's checking source ONCE, before any writable seat starts.
 
     ``{}`` when no seat of the wave can write. A surface that knows its subject
@@ -1256,7 +1302,8 @@ def wave_checking_source(session_root: Any, slots: Any, *, data_root: Any,
     if not str(session_root or "").strip() or not any(writable_seat(slot) for slot in slots or ()):
         return {}
     try:
-        return freeze_checking_source(session_root, data_root=data_root, subject=subject, plan_reading=plan_reading)
+        return freeze_checking_source(session_root, data_root=data_root, subject=subject, plan_reading=plan_reading,
+                                      within=within)
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {"unavailable": f"{type(exc).__name__}: {exc}"}
 

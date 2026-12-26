@@ -24,6 +24,7 @@ from ouroboros.capability_evidence import utc_now_iso
 from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
 from ouroboros.memory_inventory import VIEW_TRACE_KEY
 from ouroboros.tools.tool_result import ToolResult
+from tests import _memory_inventory_shared as shared
 from tests._native_model_testing import run_simulated_model_loop as _run
 from tests._tool_result_delivery_shared import measured_fit
 from tests._usage_store_testing import attempt_rows_in_start_order
@@ -686,12 +687,13 @@ def test_a_cold_restore_keeps_the_tasks_own_start_not_the_restore_fit(tmp_path, 
         assert context_fit.restored_start(fresh, malformed).start == UNKNOWN_START, malformed
 
 
-def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low", view=None, books=0, holds_reply=()):
+def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low", view=None, books=0, holds_reply=(), said=""):
     """The owner's ``owner_mode`` on the fixture's real Claudexor Main call with a captured core (``view``: another
     memory snapshot in it; ``books``: a real Body Map of about that many characters whole, with its short parts and
     addresses, ``_reference_book_fixtures.booked``): ``(ctx, gateway, tools, events, plan(window), windows)``. ``windows`` maps an account
     to the window its evidence reports (0: unknown);
     the primary pins account-a, its configured fallback account-b, and every production rebind reads it.
+    ``said``: one more reply of mine in Main, words my memory can give up for a tight request.
     ``holds_reply``: accounts whose stated total is known to hold the reply too (as after a size refusal), so a request
     under way reads it less the whole reserve; any other stated total is read less the reply floor."""
     from ouroboros import capability_evidence as ce, context, loop_transport
@@ -735,6 +737,9 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
     tools._ctx.task_metadata = {"model_role": "main"}
     tools._ctx.model_wait_context = owner
     env, memory, _rooms = world(tmp_path / "w")
+    if said:
+        shared.append(memory.drive_root / "logs" / "chat.jsonl",
+                      shared.msg("2026-09-03T00:10:00+00:00", said, direction="out", task_id="t4"))
     task = {"type": "task", "text": task_text, "id": "tmain", "chat_id": 1}
     core = context._capture_context_core(env, memory, task, None, None)
     core = core if view is None else dataclasses.replace(core, memory_view=__import__('ouroboros.memory_view', fromlist=['x']).snapshot_from_json(view))
@@ -1623,7 +1628,8 @@ def test_a_window_bounded_chosen_read_survives_next_host_rows_and_source_shrink(
     from ouroboros.send_clock import CLOCK_NOTE_PREFIX
 
     ctx, gateway, tools, events, plan, windows = _native(main_call, monkeypatch, tmp_path, owner_mode=owner_mode,
-                                                       task_text="Read giant.txt whole, including its last line.")
+                                                       task_text="Read giant.txt whole, including its last line.",
+                                                       said="What I found there, one line after another. " * 40)
     windows.update({"account-a": window, "account-b": 1_000_000})
     built = plan(window)
     ctx.messages[:] = built.messages_for(owner_mode)
@@ -1674,6 +1680,53 @@ def test_a_window_bounded_chosen_read_survives_next_host_rows_and_source_shrink(
     assert gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": "account-a"}
     refused = any(row.get("checkpoint_kind") == "context_fit_refused" for row in _drained(events))
     assert refused is (window < 400_000)
+
+
+@pytest.mark.parametrize("changed", [0, 4, 16], ids=["facts-and-clock", "four-works-changed", "sixteen-works-changed"])
+def test_an_unasked_output_past_the_window_goes_out_at_once_and_max_keeps_its_view(
+        main_call, monkeypatch, tmp_path, changed):
+    """A Max conversation with less than the window's eighth left gets more output than fits. Its view leaves the next
+    request's own rows their room, the row of running works that changed meanwhile among them, so that request is sent
+    as built: no refusal before the send, no recovery pass, and the system text stays byte for byte what the provider
+    cached. Pricing that row tells it to nobody: the mind still reads it in the request."""
+    from ouroboros import loop, peer_roster
+    from ouroboros.tool_policy import initial_tool_schemas
+    from tests.test_peer_roster_changes import _roster
+
+    works = {**_roster(16), "queue_snapshot": {"status": "fresh"}}
+    monkeypatch.setattr(peer_roster, "independent_roots", lambda _root: copy.deepcopy(works))
+
+    ctx, gateway, tools, events, plan, windows = _native(main_call, monkeypatch, tmp_path, owner_mode="max", books=60_000)
+    windows.update({"account-a": 410_000, "account-b": 1_000_000})
+    built, schemas = plan(410_000), initial_tool_schemas(tools, context_mode="max")
+
+    def measured(rows):
+        return loop._measure_main_context_view(built, rows, schemas, "max", "high", "round:0")
+
+    start = measured(built.messages_for("max"))
+    room = start["capacity_total_tokens"] - start["response_reserve_tokens"] - start["estimated_input_tokens"]
+    ctx.messages[:] = [*built.messages_for("max"), {"role": "user", "content": "Earlier words. " * ((room - 40_000) * 4 // 15)}]
+
+    def recent_tasks(*_a, **_kw):
+        for row in works["roots"][:changed]:
+            row.update(status="pending", title=f"{row['task_id']} now waits for its turn. " * 8)
+        return "".join(f"step {n:06d} compiled\n" for n in range(25_000))
+
+    tools.override_handler("recent_tasks", recent_tasks)
+    first = _answer(ROUTE, {"role": "assistant", "content": "Looking.", "tool_calls": [
+        {"id": "log", "type": "function", "function": {"name": "recent_tasks", "arguments": "{}"}}]})
+    first["usage"]["input_tokens"] = measured(ctx.messages)["raw_input_tokens"]  # a provider's count anchors the next round
+    gateway.results = [first, _answer(ROUTE, {"role": "assistant", "content": "Seen."})]
+    gateway.dispatch = ["response_received"] * 2
+    text, _usage, _trace = _run(ctx, tools, events, built)
+    assert text == "Seen." and len(gateway.creates) == 2
+    before, after = (payload["messages"] for payload, _key in gateway.uploads)
+    shown = next(row["content"] for row in after if row.get("tool_call_id") == "log")
+    assert _view_json(shown)["delivery"]["limiters"] == ["physical_pressure"]
+    assert not {"context_fit_refused", "context_reclaim_emergency"} & {row.get("checkpoint_kind") for row in _drained(events)}
+    assert ["now waits for its turn." in str(row.get("content")) for row in after].count(True) == bool(changed)
+    assert tools._ctx.active_context_mode == "max"
+    assert [row for row in before if row["role"] == "system"] == [row for row in after if row["role"] == "system"]
 
 
 @pytest.mark.parametrize("twice", [False, True], ids=["its-nano-answers", "its-nano-is-refused-too"])

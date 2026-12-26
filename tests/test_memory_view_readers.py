@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_store as ds, memory_forms as forms, memory_view as mv
+from ouroboros import chat_chain, dialogue_store as ds, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_view_conversation_forms import _fold_line
 from tests import _memory_inventory_shared as shared
@@ -38,9 +38,14 @@ def resume_import_behind_live_rows(root, monkeypatch, first, delayed, fresh):
     return chronicle
 
 
+def _short(root, address):
+    return chat_chain.short_address(chat_chain.resolve_row(root, address)[1]['address'])
+
+
 def _read_unit(root, description):
+    """What a printed reader returns, and its arguments as the tool gets them: a short id is a full address by then."""
     call = description.split('memory_read(', 1)[1].split(')', 1)[0]
-    args = dict(re.findall(r"(\w+)='([^']*)'", call))
+    args = {name: chat_chain.full_address(root, value) for name, value in re.findall(r"(\w+)='([^']*)'", call)}
     return _memory_read(_ctx(root, 'root0001'), rows=True, **args), args
 
 
@@ -77,24 +82,21 @@ def test_folded_line_reads_all_related_rows_and_no_unrelated_room_words(tmp_path
     [fold] = room['folds']
     assert fold['count'] == 3
     shown = _fold_line(room)
-    assert shown.count(' → ') == (0 if inherited else 1)
+    assert 'row:' not in shown
     if inherited:
         assert 'memory_read(' in shown  # the two endpoints name different rooms; the membership room is explicit
         returned, reader = _read_unit(tmp_path, shown)
     else:
-        assert shown == f"[{fold['from']} → {fold['to']}] «The related exchange is settled.»: 3 words read and folded"
+        ends = f"{_short(tmp_path, fold['from'])} → {_short(tmp_path, fold['to'])}"
+        assert shown == (f"[2026-09-10 00:01Z → 2026-09-10 00:03Z; {ends} in chat {room_id}] «The related exchange is "
+                         "settled.»: 3 words read and folded")
         reader = {'room_id': str(chat_chain.parse_address(fold['from'])['chat_id']),
                   'from': fold['from'], 'to': fold['to']}
         returned = _memory_read(_ctx(tmp_path, 'root0001'), rows=True, **reader)
     assert reader == {'room_id': str(room_id), 'from': fold['from'], 'to': fold['to']}
     assert all(row['text'] in returned for row in rows)
     assert owner['text'] not in returned and 'Unrelated Main answer.' not in returned
-    snap = replace(captured, story=[], room=None, conversations=[group])
-    assert owner['text'] in mv.render_room(snap)
-    held = forms.holding_room(snap, mv.FULL_VIEW)
-    unit = next(text for _tokens, text in held['largest'] if text.startswith('read and folded,'))
-    held_text, held_reader = _read_unit(tmp_path, unit)
-    assert held_reader == reader and held_text == returned
+    assert owner['text'] in mv.render_room(replace(captured, story=[], room=None, conversations=[group]))
 
 
 def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_the_sentence(tmp_path):
@@ -127,10 +129,8 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
     remote, local = capture(rooms['beta']), capture(room)
     printed = next(line for line in mv.render_room(remote).splitlines()
                    if '«Both replies settled.»: 2 words read and folded' in line)
-    assert f"[memory_read(room_id='{room}', rows=true, from='{first_reply}', to='{last_reply}')]" in printed
-    held = forms.holding_room(replace(remote, story=[], room=None), mv.FULL_VIEW)
-    held_fold = next(text for _tokens, text in held['largest'] if text.startswith('read and folded,'))
-    assert f"from='{first_reply}', to='{last_reply}'" in held_fold
+    assert (f"[2026-09-10 00:04Z → 2026-09-10 00:07Z; memory_read(room_id='{room}', rows=true, from='{_short(tmp_path, first_reply)}', "
+            f"to='{_short(tmp_path, last_reply)}')]") in printed
     parts = memory_composition(remote, mv.FULL_VIEW)['blocks']['room']['parts']
     fold = next(s for p in parts if p['kind'] == 'conversation_fold' for s in p['sources'] if s['room_id'] == str(room))
     assert (fold['from'], fold['to'], fold['count']) == (last_reply, first_reply, 2)
@@ -139,8 +139,7 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
     ctx = _ctx(tmp_path, 'reader01')
     bounded = _memory_read(ctx, **args)
     assert all(text in bounded for text in ('First stored reply.', 'Second stored reply.', 'Keep these owner words whole.'))
-    assert _read_unit(tmp_path, held_fold) == (bounded, {k: v for k, v in args.items() if k != 'rows'})
-    assert _read_unit(tmp_path, printed) == _read_unit(tmp_path, held_fold)
+    assert _read_unit(tmp_path, printed) == (bounded, {k: v for k, v in args.items() if k != 'rows'})
     assert 'excluding owner speech' in fold['selection'] and fold['row_membership_gap']
     gist = fold['gist_source']['read']['arguments']
     assert gist == {'room_id': str(room), 'rows': True, 'from': finish, 'to': finish}
@@ -156,11 +155,11 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
         assert 'Foreign task fact.' not in rows and 'lane-2' in task['selection'] and task['row_membership_gap']
 
     task_line = next(line for line in mv.render_room(local).splitlines() if '; host; task work-a]' in line)
-    assert task_line.startswith('[2026-09-10T00:02:00+00:00; host; task work-a]')
-    match = re.search(r"get_task_result\(task_id='work-a'\); (row:\S+)\.\.(row:\S+?)(?:;|$)", task_line)
-    assert match and match.groups() == (first_task, finish)
+    assert task_line.startswith('[09-10 00:02; host; task work-a]')
+    match = re.search(r"; rows 3: (r\S+) → (r\S+)$", task_line)
+    assert match and match.groups() == (_short(tmp_path, first_task), _short(tmp_path, finish))
     observed = _memory_read(ctx, room_id=str(room), rows=True, task_id='work-a',
-                            **dict(zip(('from', 'to'), match.groups())))
+                            **{name: chat_chain.full_address(tmp_path, ident) for name, ident in zip(('from', 'to'), match.groups())})
     assert observed == rows  # the printed full task line reads the same scope as its composition
 
     # The final work gist is drawn at the last displayed reply, but its reader follows storage order.
@@ -170,19 +169,18 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
     work_level = mv.FloorLevel((('F2', ('work:work-a:final',)),))
     shown = mv.render_room(local, work_level)
     line = next(line for line in shown.splitlines() if '; work work-a]' in line)
-    match = re.fullmatch(r'\[(row:.+?) → (row:.+?); work work-a\] «Both replies settled\.»; 2 replies, \d+ chars', line)
+    match = re.fullmatch(r'\[2026-09-10 00:07Z → 2026-09-10 00:04Z; (r\S+) → (r\S+); work work-a\] «Both replies settled\.»; '
+                         r'2 replies, \d+ chars', line)
     assert match is not None, line
-    start, end = match.groups()
+    start, end = [chat_chain.full_address(tmp_path, ident) for ident in match.groups()]
     assert (start, end) == (first_reply, last_reply)
     assert shown.index('Keep these owner words whole.') < shown.index(line)
     assert 'First stored reply.' not in shown and 'Second stored reply.' not in shown
     observed = _memory_read(ctx, room_id=str(room), rows=True, **{'from': start, 'to': end})
     assert observed.index('First stored reply.') < observed.index('Second stored reply.')
     assert 'Terminal row.' not in observed and 'Imported arrival.' not in observed
-    held = forms.holding_room(replace(local, story=[], conversations=[]), work_level)
-    unit = next(text for _tokens, text in held['largest'] if text.startswith('work gists,'))
-    assert _read_unit(tmp_path, unit) == (observed, {'room_id': str(room), 'from': start, 'to': end})
-    assert f'{first_task}..{finish}' in shown and f'{finish}..{first_task}' not in shown
+    ids = _short(tmp_path, first_task), _short(tmp_path, finish)
+    assert ' → '.join(ids) in shown and ' → '.join(reversed(ids)) not in shown
 
     # Finishes sort by presentation time here. The earlier task facts must still read their enclosing stored range.
     task_lines = [task for task in local.room['lane2'] if task['task'] in ('work-a', 'work-b')]

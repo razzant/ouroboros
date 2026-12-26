@@ -6,6 +6,7 @@ for a page in its room, for a telling in its home room and in every room it took
 position its writer recorded there (``metadata.terminal_after_pos``). View-time row selection changes no seal."""
 from __future__ import annotations
 
+import logging
 from itertools import chain
 
 from ouroboros import chat_chain, memory_inventory
@@ -13,7 +14,9 @@ from ouroboros.chronicle_heads import HeadPage, HeadsUnproven, read_whole
 from ouroboros.chronicle_rules import mapping
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, capture_memo
 from ouroboros.dialogue_provenance import owner_speech, recorded_finality, row_author
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 
+log = logging.getLogger(__name__)
 _SEAL_FIELDS = ("id", "kind", "room_id", "revision", "author", "metadata", "covers")
 _SEAL_KINDS = ("page", "telling")
 
@@ -180,15 +183,29 @@ def sealing_records(store, story_records=None):
     return capture_memo(store.data_root, "sealing_records", project)
 
 
-def room_seals(store, room, label):
-    """A room's telling count and the addresses of pages and tellings homed elsewhere that took its rows."""
+def in_view_over(store, ident):
+    """The record in view over this one, through every holder (``ChronicleStore.holder_of``), or itself. Every start asks,
+    so any journal answers: a holder whose own line cannot be read and a part still proposed stand nowhere, and two that
+    hold each other end where the chain first returns."""
+    seen = {ident}
+    while (over := store.holder_of(ident)) and over not in seen and (found := store.get(over)):
+        if store.interpret([found], sources=False)[0].get("status") == "candidate":
+            break
+        seen.add(over)
+        ident = over
+    return ident
+
+
+def room_seals(store, room):
+    """A room's telling count, and what stands now over the rows that pages and tellings homed elsewhere took here: the
+    record in view over each (``in_view_over``), once."""
     from ouroboros import memory_view_telling as tellings
 
     sealing = [record for record in sealing_records(store) if room in tellings.rooms_of(record)]
+    standing = dict.fromkeys(in_view_over(store, record["id"]) for record in sealing if str(record["room_id"]) != room)
     return tellings.room_fact(sealing), [
-        {"id": record["id"], "revision": record["revision"], "room_id": str(record["room_id"]),
-         "label": str(mapping(record.get("metadata")).get("room_label") or label(record["room_id"])),
-         **tellings.kind_fact(record)} for record in sealing if str(record["room_id"]) != room]
+        {"id": record["id"], "kind": record["kind"], "revision": record["revision"], "room_id": str(record["room_id"])}
+        for record in store.interpret([store.get(ident) for ident in standing], sources=False)]
 
 
 def _terminal_writer(record):
@@ -357,6 +374,41 @@ def covered_rooms(root, record, *, make_label):
                   if address["row_sha256"] in wanted]
         found += [(sealed[0][0], room, label(room), sealed[0][1], sealed[-1][1])] if sealed else []
     return [entry[1:] for entry in sorted(found)]
+
+
+def with_answered(root, records, *, whole=False):
+    """``records``, each quote of my human's with what it answered where its row records that (``plan_dialogue.answered``):
+    under a record a short yes otherwise reads as a yes to the record's own matter. Rows that cannot be read now add
+    nothing; to a text read by parts (``whole``) a store that is only busy or importing is an error, or its next part would
+    begin elsewhere."""
+    from ouroboros.tools.plan_dialogue import answered
+
+    def key(address):  # "" for what names no chat row
+        return address.rpartition("#")[2] if chat_chain._TEXT_ADDRESS.fullmatch(address) else ""
+
+    def replied(row):
+        return str(row["reply_to"].get("address") or "") if isinstance(row.get("reply_to"), dict) else ""
+
+    asked, said = {address for record in records for quote in record.get("quotes") or () if quote.get("speaker") == "human"
+                   and key(address := chat_chain.address_text(quote.get("address")))}, {}
+    try:
+        rows = chat_chain.rows_by_address(root, asked) if asked else {}
+        targets = {address for row in rows.values() if key(address := replied(row))}
+        chat = chat_chain.rows_by_address(root, targets) if targets else {}
+        notes = {address for address in targets if key(address) not in chat}  # a Reply to a running note of mine
+        progress = chat_chain.rows_by_address(root, notes, stream="progress") if notes else {}
+        for sha, row in rows.items():
+            target = key(replied(row))
+            said[sha] = answered(row, chat.get(target) or progress.get(target), progress=target in progress)
+    except (OSError, StoreError) as exc:
+        if whole and isinstance(exc, (StoreBusy, StoreMigrating)):
+            raise
+        log.warning("What my human's quoted words answered could not be read", exc_info=True)
+
+    def told(quote):
+        to = said.get(key(chat_chain.address_text(quote.get("address"))), "") if quote.get("speaker") == "human" else ""
+        return {**quote, "answered": to} if to or "answered" in quote else quote  # never a writer's own word for it
+    return [{**record, "quotes": [*map(told, record["quotes"])]} if record.get("quotes") else record for record in records]
 
 
 def terminal_links(root, record, cache=None):
