@@ -105,13 +105,36 @@ def test_an_act_gives_its_place_to_an_address_that_does_not_call_it_no_character
     here, there = _view(root, MAIN_TASK)[0], _view(root, {"id": "ra1", "chat_id": chats["alpha"]})[0]
     for snapshot, idents, said, yielding in (
             (here, [_addr(row) for row in rows.values()], "[Owner; {}] ({} — read by address)", list(rows)),
-            (there, list(forms.owner_items(there.conversations)), "[{}] ({})", [
+            (there, ["bare:" + ident for ident in forms.owner_items(there.conversations)], "[{}] ({})", [
                 name for name in rows if name not in ("comment", "typed", "closed with words")])):
         offered = [ident for step, ident, *_ in mf.floor_elements(snapshot) if step == "F7"]
         assert offered == [ident for name, ident in zip(rows, idents) if name in yielding]
         drawn = mv.render_room(snapshot, mv.FloorLevel((("F7", tuple(idents)),)))
         assert said.format(_addr(rows["press"]), "a card, no words") in drawn
         assert said.format(_addr(rows["comment"]), "words, 27 chars" if snapshot is here else "27 chars") in drawn
+
+
+def test_the_first_words_of_a_press_keep_what_the_host_says_of_it(tmp_path):
+    """A form sent after its work had ended is a message of theirs: the button's caption, then each field. Its whole line says
+    that nothing in it was typed, or gives the typed words alone; its first words, taken from the raw message, began with
+    the caption and a proposal they had only left as it stood, as if they had said both."""
+    chats, long = shared.projects(tmp_path), "Please write to the whole team that the release moves to Monday. " * 6
+    for minute, entered in ((1, []), (2, ["wish"])):
+        ds.append(tmp_path, "chat", shared.msg(_ts(minute), f"Send it now\nwish: {long}", client_message_id=f"late-{minute}", card_press={
+            "task_id": "asker001", "card_id": "card_1a2b3c4d5e6f7a8b", "request_id": f"press-{minute}", "submission": {
+                "title": "Tea for tonight", "label": "Send it now", "values": {"wish": long}, "entered": entered, "form": True}}))
+    ds.append(tmp_path, "chat", answered(3, "q2", answered_index=1, comment=long))
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    there = _view(tmp_path, {"id": "ra1", "chat_id": chats["alpha"]})[0]
+    words = [word for group in there.conversations for room in group["rooms"] for word in room["words"]]
+    first = [forms.owner_opening(word).removeprefix(forms.owner_pointer(word) + " ") for word in words]
+    starts = ("(host record: my human pressed «Send it now»;", "Please write to the whole team", f"[answer to {ASKED}] chose (2) Wait")
+    assert len(first) == 3 and all(said.startswith(start) for said, start in zip(first, starts)), first
+    for word, said in zip(words, first):
+        assert " ".join(word["line"].removeprefix(word["head"]).split()).startswith(said.removesuffix("…")) and len(said) == 161
+    # Two typed letters under a question of five hundred: its first words would be the question's alone.
+    short = dict(words[2], chars=2, line=f"{words[2]['head']} [answer to my question «{'which way? ' * 50}»] own answer: \"no\"")
+    assert forms.owner_opening(short) == ""
 
 
 @pytest.mark.parametrize("name, said", [

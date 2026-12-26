@@ -52,6 +52,17 @@ def story_record_lines(entry, form, gone, whole, shorter, *, quote_sink=None):
     return whole(entry, gone, quote_sink=quote_sink) if form == "whole" else ["", shorter(entry, gone, lead=form != "address")]
 
 
+def beside_text(snapshot, told, whole, part):
+    """Records of my story whole beside the talk, where a tight window holds them shorter in the story itself: that reads the
+    same at the head of every room's request. My human's words on them stand in the story."""
+    lines = [*part(["## My tellings that stand whole here", "", "My story above holds each of these shorter."])]
+    for entry in standing_story(snapshot)[4]:
+        if entry["id"] in told:
+            quotes = tuple(f"quote:{entry['id']}:{n}" for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human")
+            lines.extend(part(whole(entry, quotes), "account" if entry["kind"] == "account" else "story_record", [entry]))
+    return "\n".join(lines)
+
+
 class StoryPrices:
     """A joined story run's escaped characters with an extra LF for each emitted line, including an empty line.
 

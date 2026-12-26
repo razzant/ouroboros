@@ -384,7 +384,7 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # more lines. Re-derived together, from the render without the memo.
 ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 228}, "by_budget": 425,
                    "note": "8d55ee5f2bb4fe66dde368ba532b759311c07b6d2429c52fe48a64f5c38f770b",
-                   "facts": "684bd28141beed9e481b49a6b0d2b115155caf0ae0d819f8162079c927cb726f",
+                   "facts": "64443d2b8bae893ce9b3e783af0819b149278f883e0e9c9b2d12edabbda50453",
                    "room": "5b726ca53362741ff9acb7d8c487ca1d9ca8d6f37ab6f3a346e3a072ca7cb025"}
 
 
@@ -801,38 +801,40 @@ def _room_digests(snap, level):
 # UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together. ``room-0`` alone names a
 # record homed elsewhere: its bytes moved with that one line, compared line by line.
 # ``room-1`` alone holds marks: its bytes moved with how a mark is drawn; drawn as before, all five cases keep theirs.
+# Forms version 6: a finished work goes into the room's range by its own address, so the elements the three arbitrary levels
+# choose from grew. The levels of the tree before it, drawn by this one, moved only where a range stands beside a work's gist.
 PINNED_ROOMS = {
     'room-0': [
         ["4a024a205e319fe7", "afa9e13c5144b7c5", "a8962d74f576d549"],
         ["b76607e26aa12622", "5c35771cfa2a5835", "4d476a7cfdd8f3d9"],
         ["5137131bd2eb7e1b", "b4df44a3493f83f1", "0951b0c98756b99f"],
-        ["88de2f851d7b392c", "db5a14c12f1fce1a", "41c99f5d1c67b856"],
-        ["a9faabb5e84ed763", "9265e56f0a551b02", "cd13c1a1b0ef0141"],
-        ["1703f06bb70e3683", "36f6a412e7f2dc7d", "ee10ec2e50bd31f8"],
+        ["65333fe6e19a53e2", "365ce98210855bec", "5103afca6b05281f"],
+        ["3bbfb8a4489eac5d", "6ed0592aa6767810", "5eddcf6c33a28003"],
+        ["0108b69a101e73c1", "a870b44700f2c725", "9b5eb7b7903e0e82"],
     ],
     'room-1': [
         ["4c9d1a7c420af34a", "26d86b41564361ce", "a8962d74f576d549"],
         ["d3d2eefb913b044c", "06a0bd53b07b0de5", "1188db0b0bf900c6"],
         ["bc265c621d2dc780", "2a8d6a017403a6ac", "d2e973ea64b7010d"],
-        ["edf8838ac3a57432", "c4f09d975d8084f1", "1c18ed9329800745"],
-        ["4e41ca0ce3f886c0", "12873bcbacf10735", "498d7d94589f6d0c"],
-        ["c4d34a01515b5298", "88733cfe8a952037", "ca5ca8509152151c"],
+        ["5cda82af9bfae06a", "a64fcb1bb2bf1c5c", "ffd688c6bcceafcf"],
+        ["9dc84817cf385030", "920a71b909fe5edf", "5bff7818d2b435b0"],
+        ["d32f8699b99bb5d4", "265de6ad97f406c0", "780ffd56dd9847ec"],
     ],
     'room-3': [
         ["248fee2d45f8d67e", "81a8290b6b7c868a", "a8962d74f576d549"],
         ["48bd48c6796cb04e", "05876397991d2200", "eee0b93057125ed4"],
         ["759277c97af099a4", "b94c99f0e8d5c7a0", "e1eb16c37a20e79b"],
-        ["c18433f123a8f737", "7ed91bcc1cdf5076", "1b93c06f619f1bc3"],
-        ["8496eb84c3eff749", "dff290115684fbc0", "111b11ffe9611d64"],
-        ["908e2eef24e05587", "d931cf34490f8d71", "f595be5017e5f83c"],
+        ["7dda718b375ef674", "e0adfc76b6de4fda", "178956d2d391236c"],
+        ["0e95039f871a80de", "b17ca0fa0d1090b4", "bd395fc7abd0e81d"],
+        ["5d05f34689666aef", "b260c1985fbd95dc", "ebdc3ec26983c978"],
     ],
     'colliding-works': [
         ["70f98227f8564423", "3985d5e925caa67a", "a8962d74f576d549"],
         ["19a1c27953c486f0", "9c6bbebadee3f9de", "45d422a513dde13c"],
         ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e"],
-        ["5b32bb53254406d8", "6efc298c4196042b", "9bec456aff9b4c26"],
-        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e"],
-        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e"],
+        ["a25eebce985278b0", "cfc43724653cfe13", "23d4a2eaf0061143"],
+        ["be274f5c8df4e6c2", "4652caaf3ab6ea31", "629ceb3ede5e50b9"],
+        ["4d5800d0b98924d1", "945f2926a424342e", "289f4d25e63d9b51"],
     ],
     'empty': [
         ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549"],

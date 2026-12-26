@@ -148,7 +148,7 @@ def whole_positions(room: Mapping[str, Any], gone: Mapping[str, Iterable[str]]) 
     from ouroboros.memory_view_work import folded_work_rows
 
     short = {ident.removeprefix("bare:") for step in ("F2", "F7", "F7p") for ident in gone.get(step, ())}
-    work, _lines = folded_work_rows(room, gone)
+    work = folded_work_rows(room, gone)
     return [item["pos"] for item in room.get("lane1") or ()
             if item.get("program_source") != "late_result"
             and (item.get("immune") or (item["address"] not in short and item["address"] not in work))]
@@ -388,7 +388,7 @@ def _room_whole(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[Mappin
 
 def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str]:
     """Record ids the view drew whole: unsealed notes, retold sections and pages of the room, story records."""
-    shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())}, set(gone.get("F3", ()))
+    shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())} - {*gone.get("F5w", ())}, set(gone.get("F3", ()))
     # A start that draws its older pages as one count (F5a) still draws whole every entry it did not shorten: each
     # account, telling, page and part outside F5 and F5l (``memory_view``'s story renderer).
     # A retold record is whole only where the story's renderer prints its words (``memory_view_legacy.retold_record``):

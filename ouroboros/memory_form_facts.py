@@ -6,7 +6,7 @@ account for every escaped character, without keeping its words in the map.
 """
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
 from ouroboros.memory_view_work import (works, folded_work_rows, task_gists_before_work_lines, told_by_count, snapshot_works,
-                                        work_folds)
+                                        taken_works, work_folds, works_by_address)
 from ouroboros.memory_view_account import counted_changes
 from ouroboros.memory_view_conversation_forms import folds
 from ouroboros.memory_view_parts import standing_story
@@ -265,7 +265,7 @@ def memory_composition(snapshot, level):
     from ouroboros.section_floor import tokens_of
 
     gone, room = dict(level.addressed), snapshot.room or {}
-    hidden, _ = folded_work_rows(room, gone)
+    hidden = folded_work_rows(room, gone)
     work_sources = {rows[-1]["address"]: [row for row in rows if row["address"] in hidden]
                     for _key, rows in works(room)}
     sections, fragments, scope = [], [], "story"
@@ -394,6 +394,22 @@ FORM_BINS = {"sent": "sent by my parent", "retold": "my telling", "host": "host 
              "emergency": "emergency without my telling", "window": "Window emergency over unread words"}
 
 
+# The forms a level holds, by step, in the floor note's words.
+_SHOWN = (("F2", "{} of my replies"), ("F7", "{} owner rows"), ("F7p", "{} other spoken rows"),
+          ("F6w", "{} words of my other conversations"), ("F6g", "{} other conversations as their lines"),
+          ("F6a", "{} count line of my other conversations (the window's last rung)"), ("F4", "{} room records"),
+          ("F5l", "{} story records by first sentence"), ("F5", "{} pages or parts of my story"), ("F3", "{} retold rooms"),
+          ("F1", "{} task fact lines"))
+_SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists"))
+_SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"),
+           ("F5w", "{} of those story records whole beside this conversation"))
+
+
+def addressed_text(steps):
+    """``3 task fact lines, 2 owner rows``: the reduced forms a view holds, in its floor note's words."""
+    return ", ".join(text.format(steps[step]) for step, text in _SHOWN if steps.get(step))
+
+
 def form_fact(fact):
     return f"{fact['lines']} lines/{fact['sources']} sources"
 
@@ -442,17 +458,19 @@ def _count_forms(snapshot, level):
             entry["sources"] += sources
     add("emergency", "story quotes", 0, len(set(gone.get("F7", ())) & mv.story_quote_rows(snapshot).keys()))
     room, listed = snapshot.room or {}, snapshot_works(snapshot)
-    hidden = work_folds(listed, gone)[0]
-    addressed = hidden | gone.get("F2", set()) | gone.get("F7", set()) | gone.get("F7p", set())
+    hidden, by_address = work_folds(listed, gone)[0], works_by_address(listed, gone)
+    addressed = by_address | gone.get("F2", set()) | gone.get("F7", set()) | gone.get("F7p", set())
     addressed |= {i[5:] for i in addressed if i.startswith("bare:")}
     aggregate = [r for r in room.get("lane1", ()) if r["address"] in addressed and not r.get("immune")] if gone.get("F7a") else []
     grouped = {r["address"] for r in aggregate}
-    folded_rows, separate = hidden - grouped, addressed - hidden - grouped
+    folded_rows, separate = hidden - by_address, addressed - hidden - grouped
     bare = gone.get("F2", set()) | gone.get("F7p", set())
     add("emergency", "room ranges", bool(aggregate), sum(int(r.get("occurrences", 1)) for r in aggregate))
     for key, rows in listed:
         folded = [r for r in rows if r["address"] in folded_rows]
         add("retold", "works", int(bool(folded)), len(folded))
+        alone = [r for r in rows if r["address"] in by_address - grouped]
+        add("emergency", "room addresses", int(bool(alone)), len(alone))
     for row in room.get("lane1", ()):
         if row["address"] in separate:
             add("emergency", "room addresses" if ("bare:" + row["address"] in bare or row["address"] in gone.get("F7", ())) else "room openings",
@@ -461,8 +479,10 @@ def _count_forms(snapshot, level):
     sole = sum(stage_of(snapshot, "F1", t["first"]) == "task_only" for t in tasks)
     add("emergency", "sole task gists", int(bool(sole)), sole)
     add("host", "task facts", int(bool(tasks) and not sole), len(tasks) - sole)
-    task_gists = ([t for t in room.get("lane2", ()) if t.get("gist") and t["first"] not in gone.get("F1", ())] if aggregate
-                  else task_gists_before_work_lines(room, gone, listed))
+    lined = {key for key, _rows, _taken, form in taken_works(listed, gone) if form != "address"}
+    on_task_lines = [t for t in room.get("lane2", ()) if t.get("gist") and t["first"] not in gone.get("F1", ())
+                     and t.get("task") not in lined] if aggregate or by_address else []
+    task_gists = on_task_lines + ([] if aggregate else task_gists_before_work_lines(room, gone, listed))
     add("retold", "task gists", len(task_gists), len(task_gists))
     counted = {id(row) for row in told_by_count(room, gone)}
     add("emergency", "sealed owner messages by count", int(bool(counted)), len(counted))
@@ -475,7 +495,7 @@ def _count_forms(snapshot, level):
             add("retold" if entry.get("standing") or form == "lead" else "emergency", "room records", 1 if form == "address" else
                 _kept(snapshot, ("label lines", "F4", id(entry)), lambda: len(mv._page_label(entry).splitlines())), 1)
     for step, entries, aggregate_step, label in (
-            ("F5", standing_story(snapshot)[-1], "F5a", "story"),
+            ("F5", [e for e in standing_story(snapshot)[-1] if e["id"] not in gone.get("F5w", ())], "F5a", "story"),
             ("F8", room.get("notes", ()), "F8a", "notes")):
         aggregated = [e for e in entries if e["id"] in gone.get(step, ())] if gone.get(aggregate_step) else []
         grouped_ids = {e["id"] for e in aggregated}
@@ -578,8 +598,9 @@ def _group_counts(group, data, sources, state, aggregate_unread, aggregate_owned
         for fold in folds(remote) if not count else ():
             add("retold", "read and folded", 1, fold["count"])
         for word in owner:
-            if word["id"] in owners and not aggregate_owned:
-                add("emergency", "other owner addresses", 1, 1)
+            bare = "bare:" + word["id"] in owners
+            if (bare or word["id"] in owners) and not aggregate_owned:
+                add("emergency", "other owner addresses" if bare else "other owner openings", 1, 1)
         if not form:
             for word in rest:
                 raw, bare = word["id"] in words, "bare:" + word["id"] in words
