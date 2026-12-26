@@ -1,10 +1,12 @@
 """Distance order, clean starts, work tellings and final receipts of version 2 forms."""
 from copy import deepcopy
+import re
 
 import pytest
 
 from ouroboros import memory_floor as mf, memory_forms as forms, memory_view as mv
 from ouroboros import memory_view_work as work
+from ouroboros.memory_view_rows import row_range
 from tests import _memory_view_synthetic as syn
 from tests._chronicle_pages import read_everything
 
@@ -29,7 +31,9 @@ def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tm
     captured = view(tmp_path)
     group = _event_group(captured)
     address = lambda row: chat_chain.format_address(chat_chain.row_address(row))
-    expected = [work.row_range(address(rows[0]), address(rows[2])), address(rows[1])]
+    short = lambda row: shared.short(tmp_path, row)
+    expected = [f"2026-09-09 00:01Z → 2026-09-09 00:03Z; {short(rows[0])} → {short(rows[2])} in chat {rows[0]['chat_id']}",
+                f"2026-09-09 00:02Z; {short(rows[1])} in chat {rows[1]['chat_id']}"]
     # Membership in another room must not change the address's room or add another range.
     original = next(w for r in group["rooms"] for w in r["words"] if w["address"] == address(rows[0]))
     other = next(r for r in group["rooms"] if r["room_id"] != str(rows[0]["chat_id"]))
@@ -39,15 +43,13 @@ def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tm
     for form in (1, 2, 3):
         assert f"[{', '.join(expected)}] «The shared finding.»" in conv.render_group(group, set(), set(), form)
     for span in expected:
-        endpoints = span.split(" → ")
-        first, last = endpoints[0], endpoints[-1]
-        room = chat_chain.parse_address(first)["chat_id"]
-        assert chat_chain.parse_address(last)["chat_id"] == room
+        room = int(span.rpartition(" in chat ")[2])
+        first, *_, last = [chat_chain.full_address(tmp_path, ident) for ident in re.findall(r"r\d+#[0-9a-f]{4}", span) * 2]
         text = _memory_read(_ctx(tmp_path, "root0001"), room_id=str(room), rows=True, **{"from": first, "to": last})
         for row in rows:
             assert (row["text"] in text) is (row["chat_id"] == room)
     whole = conv.render_group(group, set(), set(), 0)
-    assert "get_task_result(task_id='range001')" in whole
+    assert "; host; task range001] running or unreported; «The shared finding.»; rows 1" in whole
     assert all(row["text"] in whole for row in rows)
 
 
@@ -58,7 +60,7 @@ def test_compact_remote_readers_follow_coordinates_while_unread_sample_follows_o
     from ouroboros import chat_chain, dialogue_import as di, dialogue_store as ds, store
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.memory_reading import NOTHING
-    from tests import _dialogue
+    from tests import _dialogue, _memory_inventory_shared as shared
     from tests.test_memory_waiting import _ctx, _event_group, _event_row, _memory_read, view
 
     older = _event_row("harbor", "bounds", 1, "Mara", "Latest unread by ordinal.")
@@ -104,23 +106,28 @@ def test_compact_remote_readers_follow_coordinates_while_unread_sample_follows_o
     def address(row):
         return chat_chain.format_address(chat_chain.row_address(row))
 
+    def short(row):
+        return shared.short(tmp_path, row)
+
     unread_ids = tuple(word["id"] for word in room["words"] if word["address"] in (address(older), address(later)))
     assert len(unread_ids) == 2
     for rung, ids in (("F6g", (group["key"],)), ("F6w", unread_ids)):
         level = mv.FloorLevel(((rung, ids),))
         rendered = mv.render_room(snap, level)
         line = next(line for line in rendered.splitlines() if "No recorded consideration: 2 words" in line)
-        assert f"[{address(older)} → {address(later)};" in line and "«Latest unread by ordinal.»" in line
+        assert (f"[2026-09-09 00:01Z → 2026-09-09 00:03Z; {address(older)} → {short(later)};" in line
+                and "«Latest unread by ordinal.»" in line)
         expected = {"unread host facts": (older, later, line)}
         if rung == "F6g":
-            assert f"[{address(first)} → {address(last)}] «Both replies were delivered.»" in rendered
+            assert (f"[2026-09-09 00:02Z → 2026-09-09 00:04Z; {address(first)} → {short(last)}] «Both replies were "
+                    "delivered.»") in rendered
             gist = next(line for line in rendered.splitlines() if "«Both replies were delivered.»" in line)
             expected["work gists"] = (first, last, gist)
         for begin, end, displayed in expected.values():
-            match = re.search(r"\[(row:[^ ]+) → (row:[^ ;\]]+)", displayed)
-            assert match is not None and match.groups() == (address(begin), address(end))
-            contents = _memory_read(_ctx(tmp_path, "root0001"), room_id=room_id, rows=True,
-                                    **dict(zip(("from", "to"), match.groups())))
+            match = re.search(r"; (row:[^ ]+) → (r\d+#[0-9a-f]{4})[;\]]", displayed)
+            assert match is not None and match.groups() == (address(begin), short(end))
+            ends = [chat_chain.full_address(tmp_path, ident) for ident in match.groups()]
+            contents = _memory_read(_ctx(tmp_path, "root0001"), room_id=room_id, rows=True, **dict(zip(("from", "to"), ends)))
             assert begin["text"] in contents and end["text"] in contents and finish["text"] not in contents
 
 
@@ -294,7 +301,7 @@ def test_remote_gist_addresses_its_replies_here_or_its_telling_when_none(replies
         work.bind(None, [group], {"done": gist})
     words, first, own = remote["words"], work.first_sentence(gist["summary"]), gist["address"]
     told = own if held else f"memory_read(room_id='1', rows=true, from='{own}', to='{own}')"
-    address = work.row_range(words[0]["address"], words[-1]["address"]) if replies else told
+    address = row_range(words[0]["address"], words[-1]["address"]) if replies else told
     if not replies:
         remote["words"] = []
     for form in (1, 2, 3):
@@ -364,7 +371,7 @@ def test_replaced_words_are_told_once_in_their_own_block_at_every_level(remote_t
             replaced = any(w["id"] in gone.get("F6w", ()) for w in remote["words"][:2])
             assert text.count(work.first_sentence(gist["summary"])) == int(bool(form or replaced or remote_task))
             if form or replaced and not remote_task:
-                address = work.row_range(remote["words"][0]["address"], remote["words"][1]["address"]) if form else gist["address"]
+                address = row_range(remote["words"][0]["address"], remote["words"][1]["address"]) if form else gist["address"]
                 assert f"[{address}]" in text
 
 
@@ -419,7 +426,8 @@ def test_task_telling_is_built_from_the_same_gist_and_omitted_structurally(tmp_p
         assert old not in text and text.count(latest) == 1
         projection = next(t for t in snap.room["lane2"] if t["task"] == "done")
         assert latest in projection["line"]
-    assert "get_task_result(task_id='done')" in projection["line_without_gist"]
+    assert "; host; task done]" in projection["line_without_gist"] and "get_task_result(" not in projection["line"]
+    assert mv.render_room(snap).count("get_task_result(task_id=<task>)") == 2  # once in each block that shows tasks
     assert work.first_sentence(latest) not in projection["line_without_gist"]
 
 
@@ -751,10 +759,12 @@ def test_a_relay_quoting_my_humans_words_keeps_them_whole_at_every_ordinary_stag
     clean start replaced them by the relay summary when their own row was sealed. Such a relay belongs to no work and
     stands whole through the ordinary stages; it yields only in counted emergencies. A note quoting nobody still folds
     into its own summary."""
+    from ouroboros.chat_chain import short_address
+
     snap, row = _relayed_limit(tmp_path, quoted=quoted)
     ordinary = mf.ordinary_level(snap)
     text = mv.render_story(snap, ordinary) + "\n" + mv.render_room(snap, ordinary)
-    assert text.count(OWNER_LIMIT) == int(quoted) and text.count(row["address"]) >= 1
+    assert text.count(OWNER_LIMIT) == int(quoted) and text.count(short_address(row["address"], row["seq"])) >= 1
     assert text.count("«Passed on a limit about invoices.»") == int(not quoted)
     assert ("owner_quoted" in row, "gist" in row) == (quoted, not quoted)
     if quoted:
@@ -904,7 +914,7 @@ def test_repeats_never_add_unread_sources_but_unconsidered_words_do():
 @pytest.mark.parametrize("number", [1, 2])
 def test_compact_source_heads_read_the_named_rows_and_introduce_the_reader_once(tmp_path, kind, number):
     import re
-    from ouroboros.chat_chain import format_address, parse_address, row_address
+    from ouroboros.chat_chain import format_address, full_address, parse_address, row_address
     from ouroboros import memory_view_conversations as conv
     from ouroboros.tools.chronicle import _memory_read
     from ouroboros.tools.registry import ToolContext
@@ -937,10 +947,13 @@ def test_compact_source_heads_read_the_named_rows_and_introduce_the_reader_once(
     reader = "from=<first>, to=<last>"
     assert reader not in before and text.count(reader) == 1
     assert "memory_read(" not in line
-    expected = [format_address(row_address(row)) for row in ([terminal] if kind == "gist" else rows)]
-    found = re.findall(r"row:\d+@[^\s;'\])]+#[a-f0-9]+", line.split("«", 1)[0])
-    assert found == ([expected[0]] if len(expected) == 1 else [expected[0], expected[-1]])
-    assert all(line.count(parse_address(address)["ts"]) == 1 for address in found)
+    named = [terminal] if kind == "gist" else rows
+    expected = [format_address(row_address(row)) for row in named]
+    shown = re.findall(r"r\d+#[0-9a-f]{4}", line.split("«", 1)[0])
+    assert shown == list(dict.fromkeys(shared.short(tmp_path, row) for row in (named[0], named[-1])))
+    assert all(line.count(row["ts"][11:16]) == 1 for row in named) and "row:" not in line
+    found = [full_address(tmp_path, ident) for ident in shown]
+    assert found == list(dict.fromkeys((expected[0], expected[-1])))
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader", current_chat_id=1)
     showing = snap.room["room_id"] if kind == "work" else group["rooms"][0]["room_id"]  # the room that shows them
     assert showing == str(parse_address(found[0])["chat_id"])  # written there too: neither reading differs here

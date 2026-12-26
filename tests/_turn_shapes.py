@@ -306,11 +306,14 @@ def grow_breadth(root: pathlib.Path, n: int) -> Dict[str, Any]:
 
 
 def grow_rows(root: pathlib.Path, n: int) -> Dict[str, Any]:
-    """n more open rows over the rooms already live. Main holds the rows of every chat outside Projects
-    (``memory_inventory.rooms_of_row``), so the last row written here is the newest of its open conversation: what its
-    next turn must carry at any window. Chat 1's own rows come first and are the oldest of these, the first to yield."""
+    """n more open rows over the rooms already live. Main's next turn must carry, at every form, my human's newest words
+    among them there and the newest reply of mine, which its head or the range of my replies names by its address."""
+    from ouroboros import chat_chain
+
     rooms = [1] + [3000 + i for i in range(BREADTH)]
     rows = [row for i, chat_id in enumerate(rooms)
             for row in _rows(chat_id, n // len(rooms) + (i < n % len(rooms)), "more")]
     append_rows(root, rows)
-    return {"rows": len(rows), "rooms": len(rooms), "main_newest": rows[-1]["text"]}
+    theirs = [row["text"] for row in rows if row["chat_id"] == 1 and row["direction"] == "in"][-1]
+    mine = chat_chain.resolve_row(root, chat_chain.row_address([row for row in rows if row["direction"] == "out"][-1]))[1]
+    return {"rows": len(rows), "rooms": len(rooms), "main_newest": [theirs, chat_chain.short_address(mine["address"])]}

@@ -4,7 +4,7 @@ A replacement is my telling of that source in the same block beside its address,
 a host fact, or a recorded window/mode emergency. ``memory_forms.STAGES`` starts
 with remote ordinary forms, then this room's task facts and intermediate replies,
 remote untold words, this room's final replies, remote last-gist counts and story/notes;
-physical forms follow, with owner words last. The clean-start guard excludes emergencies
+physical forms follow, then the accounts I selected, with owner words last. The clean-start guard excludes emergencies
 when ordinary forms fit the same complete frame with the work room.
 After the start, automatic fitting narrows selected forms only for a physical deficit.
 This room's uncovered owner words, and my replies they answer, may spend the work room.
@@ -54,6 +54,9 @@ _SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists
 _SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"))
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
+# The stage of the accounts did not: ``element_order`` already tells the elements that moved, and a child's carried floor
+# (``story_floor_of``) still finds my pages and tellings at their places, an account or a quote of my human's standing
+# whole there for that one start, while a raise would drop it whole.
 FORMS_VERSION = 5
 PREPARATION_LIMIT = "preparation limit (this route states no window)"  # what frames a start while no window is known
 
@@ -655,9 +658,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
-    if physical is not None and not saving and not (budget and floor is None):  # neither a refusal's deficit nor Nano's number
-        replies = work_room_replies(snapshot, table)  # "send this" needs its reply: the work's room alone never takes it
-        current = restore(snapshot, table, taken, [a for a in added if a[0] in replies], physical, current, level, measure, view_tokens)
+    if physical is not None and not saving and not (budget and floor is None):  # the work's room alone never takes the reply "send this" needs
+        current = restore(snapshot, table, taken, added, physical, current, level, measure, view_tokens, work_room_replies(snapshot, table))
     # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
     # Sealed project words render separately; a range newly selected by the window may still grow.
     room = snapshot.room or {}
@@ -1172,8 +1174,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                     if telling_floor or mode == "max" and (kept is None or start_work) else (None, frozenset()))
     size = lambda shown: tokens_of(mv.story_chars(snapshot, shown)) + tokens_of(mv.room_chars(snapshot, shown))
     room_bound = allowances["window"] if binds else allowances["margin"]  # a target's miss is its own fact, below
-    owned = {("F7", ident) for _step, ident, *_ in uncovered_owner_rows(snapshot)} | work_room_replies(
-        snapshot, _elements(snapshot))  # what may spend the work room: level_with of all of it, owner_note given
+    owned = {("F7", e[1]) for e in uncovered_owner_rows(snapshot)} | work_room_replies(snapshot, _elements(snapshot))  # what may spend the work room
     def total(level, note):  # the whole request with this view and its receipt, as the target counts it
         return math.ceil((non_memory_tokens + measure_text(mv.story_chars(snapshot, level),
                                                            mv.room_chars(snapshot, level, floor_note=note))) * ratio) + (0 if binds else reserve)

@@ -395,13 +395,17 @@ export function timelineReadFields(summary, previous = {}) {
     const stated = summary.childCause, before = previous.childCause;
     const cause = stated ? mergeChildCause(stated, before) : stated;
     const output = stated && before && !summary.fullOutput ? previous : summary;
-    const { report, finalKey } = output;
-    const same = sameReport(report, previous.report);
+    const { report } = output, held = previous.report;
+    // The very row the line stands for: told again it may leave its attempt or its delivery out, and it is still where that
+    // row was read.
+    const sameRow = Boolean(summary.replyAddress) && summary.replyAddress === previous.replyAddress;
+    const same = sameReport(report, held) || sameRow && Boolean(report && held) && report.attempt == null && sameReport({ ...report, attempt: held.attempt }, held);
+    const finalKey = output.finalKey || (same && sameRow ? previous.finalKey : undefined);
     const read = {
         fullRef: summary.fullRef || previous.fullRef || '',
         fullField: summary.fullField || previous.fullField,
         truncated: summary.truncated || same && previous.truncated || false,
-        ...(stated && report && !same && { sourceHistoryId: undefined }),
+        ...(stated && report && !same && !sameRow && { sourceHistoryId: undefined }),
         ...(same ? {} : Object.fromEntries(FULL_READ_FIELDS.filter(key => previous[key] !== undefined).map(key => [key, undefined]))),
         ...(finalKey || previous.finalKey ? { finalKey } : {}),
         ...(report || previous.report ? { report: same ? previous.report : report } : {}),
@@ -859,7 +863,9 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
         ts: ts || '', sourceTs: row.ts || '', count: 1, dedupeKey: key, ...activity, ...occurrence,
         ...(anchoredCardRow ? { anchoredCardRow } : {}),
         ...(evolving ? source : { historyId: identity, historyPosition: row.history_position }),
-        lineKey: (evolving && !isCardRow && !lifecycle ? `terminal-${key}`
+        // A child's ending takes its row's id too: a slot that adopted an ordinal leaves its first key to the next one,
+        // and the very row that ends the child may also be a line of its words.
+        lineKey: (evolving && !isCardRow ? `terminal-${key}${lifecycle ? `-${identity}` : ''}`
             : `${anchoredCardRow ? 'anchored' : 'history'}-${identity}`).replace(/[^A-Za-z0-9_-]/g, '-'),
     });
     placeLastBySource(record);

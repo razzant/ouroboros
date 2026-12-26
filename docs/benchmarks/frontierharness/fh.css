@@ -187,6 +187,27 @@ body { background: var(--black); color: #fff; }
 .legend li { display: inline-flex; align-items: center; gap: 10px; }
 .legend i { display: inline-block; width: 28px; height: 3px; border-radius: 3px; background: #ff3b52; }
 
+/* every harness as a table (site/scripts/frontierharness-table.mjs). A narrow screen scrolls it under the rank and the name. */
+.figures-wrap { max-width: 1240px; margin-top: clamp(32px, 4vw, 48px); overflow-x: auto; }
+.figures-wrap:focus-visible { outline: 3px solid var(--red); outline-offset: 4px; border-radius: 12px; }
+.figures { width: 100%; min-width: 1080px; border-collapse: separate; border-spacing: 0; font: 600 15px/1.25 var(--font); font-variant-numeric: tabular-nums; }
+.figures th, .figures td { padding: 10px 10px; background: #fff; text-align: right; white-space: nowrap; }
+.figures thead th { color: var(--paper-muted); font-size: 12px; font-weight: 700; vertical-align: bottom; white-space: normal; }
+.figures thead th[colspan] { text-align: center; }
+.figures tbody td, .figures tbody th { border-top: 1px solid var(--paper-soft); }
+/* the rank and the name; the second header row starts with a model, so its cells are never these */
+.figures thead tr:first-child > :nth-child(1), .figures tbody td:nth-child(1) { position: sticky; left: 0; z-index: 1; width: 44px; min-width: 44px; }
+.figures thead tr:first-child > :nth-child(2), .figures tbody th { position: sticky; left: 44px; z-index: 1; min-width: 190px; text-align: left; }
+.figures tbody td { color: var(--paper-muted); }
+.figures tbody td:nth-child(3) { color: var(--ink); font-weight: 800; }
+.figures tbody th { font-weight: 700; white-space: normal; }
+.figures small { display: block; color: var(--paper-muted); font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
+.figures [data-harness="ouroboros"] > * { background: linear-gradient(rgba(201, 53, 69, 0.07), rgba(201, 53, 69, 0.07)), #fff; color: var(--ink); font-weight: 800; }
+.figures [data-harness="ouroboros"] > :nth-child(1), .figures [data-harness="ouroboros"] > :nth-child(3) { color: var(--red-deep); }
+.figures-hint { display: none; margin: clamp(24px, 3vw, 36px) 0 -16px; font-size: 14px; font-weight: 600; color: var(--paper-muted); }
+@media (max-width: 1175px) { .figures-hint { display: block; } } /* narrower than this the table no longer fits */
+.figures-note { margin: 22px 0 0; max-width: 860px; font-size: 15px; line-height: 1.5; color: var(--paper-muted); }
+
 /* why frame */
 .kinds { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px clamp(20px, 3vw, 44px); margin: clamp(36px, 4vw, 56px) 0 0; padding: 0; list-style: none; }
 .kinds li { padding: 22px 0 0; border-top: 1px solid rgba(255,255,255,.28); }
@@ -210,6 +231,8 @@ details.method li + li { margin-top: 6px; }
 @media (max-width: 640px) {
   .numbers { grid-template-columns: 1fr; gap: 26px; }
   .kinds { grid-template-columns: 1fr; }
+  .figures thead tr:first-child > :nth-child(1), .figures tbody td:nth-child(1) { width: 32px; min-width: 32px; padding-left: 0; }
+  .figures thead tr:first-child > :nth-child(2), .figures tbody th { left: 32px; min-width: 132px; max-width: 132px; }
   .hero .display .red { font-size: 1em; }
 }
 .display.second { font-size: clamp(40px, 6vw, 84px); }
