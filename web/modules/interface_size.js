@@ -17,7 +17,7 @@
  * older than a call's return never undoes what that call settled. The note states what this window does; what to
  * update, if anything, is Dashboard › Updates' alone. */
 
-import { fmtInto } from './i18n.js';
+import { fmt, fmtInto } from './i18n.js';
 import { isTelegramHost } from './host_telegram.js';
 import { readShellInfo, shellCapability } from './desktop_shell.js';
 
@@ -247,6 +247,12 @@ export function mountInterfaceSize(root, controller = getInterfaceSize(), { win 
     const mac = isMac(win);
     let dragging = false;
 
+    // The overlay leaves composed words alone (`fmtInto`): on a language change the note says itself again. The event
+    // follows every reconnect too, and words written into a live status can be announced again: the same ones stay.
+    const paintNote = () => {
+        const [template, params] = sizeNote(controller.state(), { mac });
+        if (note && note.textContent !== fmt(template, params)) fmtInto(note, template, params, template);
+    };
     const paint = (current = controller.state()) => {
         const adjustable = current.route === 'app' || current.route === 'screen';
         if (row) row.hidden = !adjustable;
@@ -261,7 +267,7 @@ export function mountInterfaceSize(root, controller = getInterfaceSize(), { win 
         if (output && !dragging) output.textContent = `${current.percent}%`;
         // An unconfirmed 100 % is no size to keep: Reset stays to ask again.
         if (resetButton) resetButton.disabled = !adjustable || (current.percent === 100 && !current.unconfirmed);
-        if (note) { const [template, params] = sizeNote(current, { mac }); fmtInto(note, template, params, template); }
+        paintNote();
     };
     // The size changes only when the slider is let go: a page zooming under the finger would move the slider itself.
     const onInput = () => { dragging = true; if (output) output.textContent = `${input.value}%`; };
@@ -270,6 +276,7 @@ export function mountInterfaceSize(root, controller = getInterfaceSize(), { win 
     input?.addEventListener('input', onInput);
     input?.addEventListener('change', onChange);
     resetButton?.addEventListener('click', onReset);
+    win?.addEventListener?.('ouro:language-changed', paintNote);
     const off = controller.subscribe(paint);
     paint();
     return () => {
@@ -277,5 +284,6 @@ export function mountInterfaceSize(root, controller = getInterfaceSize(), { win 
         input?.removeEventListener('input', onInput);
         input?.removeEventListener('change', onChange);
         resetButton?.removeEventListener('click', onReset);
+        win?.removeEventListener?.('ouro:language-changed', paintNote);
     };
 }

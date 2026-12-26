@@ -12,7 +12,7 @@ import uuid
 from functools import partial
 # Before any import resolves a path: the executing checkout is the implicit repository and the data root is
 # settled; an explicit value wins, and APP_ROOT alone never silently leaves historical memory (#1239).
-from ouroboros.launch_roots import enter_direct  # noqa: E402 — standard library only
+from ouroboros.launch_roots import enter_direct, packaged_body  # noqa: E402 — standard library only
 os.environ.update(enter_direct(os.path.dirname(os.path.abspath(__file__))))
 # Protect Python import diagnostics too. Only the forkserver's preload stays thread-free (it forks
 # every pool child); a spawned child, the event-bus manager's included, relays from here.
@@ -506,6 +506,8 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
         branch_dev=branch_dev,
         branch_stable=branch_stable,
     )
+    if packaged_body(REPO_DIR):  # its installer owns the files and packages: no Git, remote, reset or dependency sync
+        return git_ops_module.safe_restart(reason="bootstrap")
     if refusal := git_ops_module.ensure_repo_present():
         return False, refusal  # no dependent remote setup, checkout or boot receipt
     from supervisor import git_ops_updates

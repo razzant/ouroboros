@@ -96,6 +96,8 @@ TERMINAL_WRITERS = {
     # disclosure without changing the task's terminal status (same preserved
     # read as its record_terminal_reconciliation sibling).
     ('ouroboros/delegate_terminal.py::_rewrite_execution_evidence', 'str(existing.get("status") or STATUS_RUNNING)'): 'dynamic',
+    # A booked session's cost is restated in a settled result; the projector keeps the CURRENT status.
+    ('ouroboros/session_cost_correction.py::restate_stored_session_costs', 'current["status"]'): 'dynamic',
     # Disposition removes only this run's resolved debt. The locked projector
     # preserves the current lifecycle; "running" is the writer's placeholder.
     ('ouroboros/delegate_terminal.py::refresh_disposed_reconciliation', '"running"'): 'dynamic',
@@ -206,8 +208,9 @@ TERMINAL_WRITERS = {
     ('supervisor/task_lifecycle.py::_finish_captured_running', 'STATUS_CANCELLED'): 'terminal',
     ('supervisor/task_reaper.py::reap_timed_out_task', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_assignment.py::_cancel_unauthorized_evolution', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::_end_unless_stopped', 'STATUS_FAILED'): 'terminal',
+    # #6067: the one Stop-aware end of a queued row; its two callers name the status: the money limit's `failed`, and the
+    # `cancelled` of an Evolution task the installation or Access refuses, which leaves the queue only once this is saved.
+    ('supervisor/worker_assignment.py::_end_unless_stopped', 'status'): 'dynamic',
     # Runtime707: identical terminal writers now run on the existing reaper,
     # after source/CURRENT readiness checks; detection no longer writes results.
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_CANCELLED'): 'terminal',

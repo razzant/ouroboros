@@ -313,7 +313,8 @@
       <div class="install-grid cmds reveal">
         <div class="cmd-card"><span>Homebrew</span><code>brew tap razzant/ouroboros https://github.com/razzant/ouroboros.git
 brew install --cask razzant/ouroboros/ouroboros</code></div>
-        <div class="cmd-card"><span>Headless CLI</span><code>uv tool install "git+https://github.com/razzant/ouroboros.git<wbr>@ouroboros"</code></div>
+        <div class="cmd-card"><span>Headless CLI</span><code>uv tool install --python 3.12 "git+https://github.com/razzant/ouroboros.git<wbr>@ouroboros"
+ouroboros server</code></div>
         <div class="cmd-card"><span>Docker</span><code>git clone https://github.com/razzant/ouroboros.git &amp;&amp; cd ouroboros
 docker build -t ouroboros-web . &amp;&amp; docker compose -f packaging/docker/compose.yaml --profile image up</code></div>
       </div>

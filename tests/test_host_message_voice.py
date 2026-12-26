@@ -63,7 +63,7 @@ EXCEPTIONS = {
 
 # --- #5639: a host row the reader can see in its language ---------------------------------------
 # Recognize the existing carrier shapes rather than require one spelling of a send.
-META_CALLS = {"fields", "notice_meta", "evolution_light_notice", "owner_evolution_start", "lines_fields"}
+META_CALLS = {"fields", "notice_meta", "evolution_block_notice", "owner_evolution_start", "lines_fields"}
 KWARG_CALLS = {"with_notice", "boot_outcome_notice"}
 NOTICE_PAIRS = {"phrase", "composed", "owed_notice_parts", "_hold_notice", "settings_change_notice", "lifecycle_progress_notice",
                 "routing_refusal_notice", "_restart_intake_refusal", "environment_review_notice", "boot_notice",
@@ -217,7 +217,7 @@ PROGRESS_SITES = {
     "ouroboros/tools/plan_ask.py": (1, "plan ask progress line"),
     "ouroboros/tools/review_admission.py": (1, "review admission probe lines"),
     "ouroboros/tools/review_collection.py": (1, "review collection progress line"),
-    "ouroboros/tools/search.py": (2, "the OpenAI stream's own search-started line and _search_progress, which carries every attempt, fallback and outcome line"),
+    "ouroboros/tools/search.py": (1, "_search_progress, which carries every start, attempt, fallback and outcome line"),
     "ouroboros/tools/services.py": (1, "service advice progress line"),
     "ouroboros/tools/shell_outputs.py": (1, "output baseline warning line"),
     "ouroboros/tools/skill_publish.py": (2, "skill publish progress lines"),

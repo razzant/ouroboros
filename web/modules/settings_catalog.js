@@ -2,7 +2,7 @@ import { accountRows, claudexorStatus, enginePhase, nextUpAccount, READ_OK } fro
 import { apiFetch, fetchJson, withinRequestLifetime } from './api_client.js';
 import { fmt } from './i18n.js';
 import { setResult } from './ui_primitives.js';
-import { catalogEntryIdentity } from './route_editor_primitives.js';
+import { ENGINE_AWAITED, catalogEntryIdentity } from './route_editor_primitives.js';
 export const MODEL_CATALOG_TIMEOUT_MS = 25000;
 // Context discovery reads the engine operations and then its account catalogs, each with the gateway's own bound.
 const MODEL_CONTEXT_CATALOG_TIMEOUT_MS = 135000;
@@ -130,6 +130,12 @@ export function catalogReadFailed(data = {}) {
 /** A read its note says came short (failed, answered in part, or only the last one known): Read again may answer it
  *  anew. A read not answered yet is still on its way, and a successful empty list is an answer. */
 export const catalogReadRetryable = (data = {}) => ['failed', 'transport', 'partial', 'stale'].includes(catalogReadState(data));
+
+/** A read that only the recovering engine refused: no failure, it is read again by itself once the engine serves. */
+export const catalogAwaitsEngine = (data) => Boolean(data?.errors?.length)
+    && data.errors.every((error) => error?.code === 'daemon_recovery_only');
+export const sourcesReadProblem = (data) => (catalogAwaitsEngine(data) ? ENGINE_AWAITED
+    : ['failed', 'transport'].includes(data?.sources_read_state) ? 'Subscription sources could not be read.' : '');
 
 /** Enrich the existing editor state; a read gap cannot erase last-known choices. `current` is the answer this read
  *  itself gave (null when it listed nothing): what a gap keeps from an earlier read is shown and proves nothing of
@@ -352,6 +358,7 @@ export function summarizeReadErrors(errors = []) {
 export function catalogReadNote(data = {}, { compact = false, retryHere = false } = {}) {
     const state = catalogReadState(data);
     if (state === 'ok') return '';
+    if (catalogAwaitsEngine(data)) return ENGINE_AWAITED;
     if (compact) {
         const short = state === 'partial' ? 'Some model sources could not be read.'
             : state === 'stale' ? 'Model catalog is last known.'
@@ -467,7 +474,7 @@ export async function refreshModelCatalog({ button } = {}) {
         fillCatalogDatalist({ ...data, read_state });
 
         if (read_state !== 'ok') {
-            setCatalogStatus(statusEl, catalogReadNote({ ...data, read_state }), 'warn');
+            setCatalogStatus(statusEl, catalogReadNote({ ...data, read_state }), catalogAwaitsEngine(data) ? 'muted' : 'warn');
         } else if (items.length) {
             setCatalogStatus(statusEl, `Loaded ${items.length} models.`, 'ok');
         } else {

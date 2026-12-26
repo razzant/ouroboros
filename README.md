@@ -277,21 +277,37 @@ Without the interface, start Ouroboros with `OUROBOROS_CLAUDE_MODEL_SOURCE=true`
 
 ### Headless CLI with uv
 
-For a user-level CLI/server install without cloning a working tree, uv can
-build Ouroboros directly from the contribution branch:
+For a user-level CLI and server without cloning a working tree, uv builds
+Ouroboros directly from the `ouroboros` (Development) branch on GitHub, not from
+a PyPI release. You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and Git.
+
+Install and start:
 
 ```bash
-uv tool install "git+https://github.com/razzant/ouroboros.git@ouroboros"
-ouroboros --help
+uv tool install --python 3.12 "git+https://github.com/razzant/ouroboros.git@ouroboros"
+ouroboros server
 ```
 
-The tool environment is isolated and exposes the `ouroboros` and
-`ouroboros-web` commands. Update or remove it with:
+Then open <http://127.0.0.1:8765>. The server runs in that terminal; press Ctrl+C there
+to stop it. `--python 3.12` selects the Python version that Ouroboros's own builds ship,
+and uv downloads it if your computer has none. The tool environment is isolated and
+exposes the `ouroboros` and `ouroboros-web` commands. The package carries the server's
+Constitution, prompts, books and built-in skills; your memory, settings and files stay
+under `~/Ouroboros`.
+
+To update, first stop the server, then upgrade and start it again:
 
 ```bash
 uv tool upgrade ouroboros
-uv tool uninstall ouroboros
+ouroboros server
 ```
+
+Dashboard → Updates does not update this installation. Ouroboros also does not change an
+installed package from inside: its own evolution and edits to its code need a separate
+[source checkout](#run-from-source), with the server started from that checkout once the
+installed one has stopped. See [what differs in this installation](docs/DEPLOYMENT.md#python-package-installed-with-uv).
+
+If you no longer want the program, `uv tool uninstall ouroboros` removes it and keeps your data.
 
 This Git-branch form follows the latest `ouroboros` commit and resolves the
 dependencies declared in `pyproject.toml`; `uv tool install` does not consume

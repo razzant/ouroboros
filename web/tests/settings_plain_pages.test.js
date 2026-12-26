@@ -95,7 +95,7 @@ async function open(t, path, { values = {}, answer = true, routes = {}, configur
     await shown();
     t.after(() => handle?.unmount?.());
     const row = (id) => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === id);
-    return { ...env, server, asked, opened, container, handle, shown, row,
+    return { ...env, server, asked, opened, container, ctx, handle, shown, row,
         meta: (id) => row(id).querySelector('[data-setting-meta]').textContent,
         line: (id) => row(id).querySelector('[data-setting-result]').textContent,
         option: (id, value) => row(id).querySelectorAll('[data-setting-value]').find((button) => button.dataset.settingValue === value),
@@ -914,7 +914,7 @@ test('Voice and calls says the saved choices and opens the form of whoever regis
     assert.doesNotMatch(settingsPageSource(), /live_conversation|skill\/[a-z]/, 'no skill id is written in the page');
 });
 
-test('Host computer: the host\'s two switches, who can reach it with the password in the opening write, and doors to its pages', async (t) => {
+test('Host computer: the host\'s two switches, who can reach it once its password is saved, and doors to its pages', async (t) => {
     const page = await open(t, 'computer');
     assert.deepEqual(page.container.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), ['computer:autostart',
         'OUROBOROS_DESKTOP_KEEP_RUNNING', 'OUROBOROS_SERVER_HOST', 'OUROBOROS_NETWORK_PASSWORD', 'computer:address', 'computer:advanced', 'computer:about']);
@@ -931,8 +931,9 @@ test('Host computer: the host\'s two switches, who can reach it with the passwor
     assert.equal(page.meta('OUROBOROS_SERVER_HOST'), 'Only this computer.');
     assert.equal(page.row('computer:address').hidden, true);
     assert.match(page.meta('OUROBOROS_NETWORK_PASSWORD'), /^Not set\./);
-    // The password typed here travels with the opening write, which asks first.
+    // The password typed here is saved as its field is left; the opening asks first and says nothing more of it.
     const password = page.row('OUROBOROS_NETWORK_PASSWORD').querySelector('[data-setting-control]');
+    await page.press(page.row('OUROBOROS_NETWORK_PASSWORD').querySelector('[data-secret-open]'));
     password.value = 'correct horse battery';
     await page.container.fire('input', { target: password });
     await page.container.events.get('change').reduce((done, fn) => done.then(() => fn({ target: password })), Promise.resolve());
@@ -940,7 +941,8 @@ test('Host computer: the host\'s two switches, who can reach it with the passwor
     await page.press(page.option('OUROBOROS_SERVER_HOST', '0.0.0.0'));
     assert.equal(page.asked.at(-1).title, 'Open to the network');
     const hostWrites = page.server.writes('/api/settings').filter((body) => 'OUROBOROS_SERVER_HOST' in body);
-    assert.deepEqual(hostWrites, [{ OUROBOROS_SERVER_HOST: '0.0.0.0', OUROBOROS_NETWORK_PASSWORD: 'correct horse battery' }]);
+    assert.deepEqual(hostWrites, [{ OUROBOROS_SERVER_HOST: '0.0.0.0' }]);
+    assert.equal(page.server.values.OUROBOROS_NETWORK_PASSWORD, 'correct horse battery');
     assert.equal(page.meta('OUROBOROS_SERVER_HOST'), 'Running: Only here · after restart: My network');
     assert.equal(page.line('OUROBOROS_SERVER_HOST'), 'Saved · applies after restart');
     assert.equal(page.meta('OUROBOROS_NETWORK_PASSWORD'), 'Asked on every other device.');
@@ -954,6 +956,353 @@ test('Host computer: the host\'s two switches, who can reach it with the passwor
         await page.press(page.row(id));
         assert.equal(page.opened.at(-1), to);
     }
+});
+
+// The opening of the network carries the text that stands unsaved in the password's open field, and nothing the page does
+// not show. How that request ended is the password row's outcome too, said with no request of its own.
+const HOST = 'OUROBOROS_SERVER_HOST', PASSWORD = 'OUROBOROS_NETWORK_PASSWORD';
+const LOCKED = [{ saved: false, error: 'The file is locked.' }, 400];
+async function passwordPage(t, stored = '', answer = true) {
+    const page = await open(t, 'computer', { values: { [PASSWORD]: stored }, answer });
+    const sent = [], { fetch } = globalThis;  // every write as it goes out, answered or not
+    globalThis.fetch = (url, init) => { if (init?.method === 'POST') sent.push(JSON.parse(init.body)); return fetch(url, init); };
+    const part = (hook) => page.row(PASSWORD).querySelector(hook);
+    const type = async (text, events = ['input']) => {
+        const field = part('[data-setting-control]');
+        field.value = text;
+        for (const each of events) await page.container.fire(each, { target: field });
+        await settle();
+    };
+    const leave = (text) => type(text, ['input', 'change']);
+    // The page left and opened again.
+    const back = async () => {
+        page.handle.unmount();
+        page.handle = await settingsPageFor('computer').mount(page.container, { path: 'computer', row: '', ctx: page.ctx });
+        t.after(() => page.handle.unmount());
+        await page.shown();
+    };
+    return { page, sent, part, type, leave, back, toNetwork: () => page.press(page.option(HOST, '0.0.0.0')),
+        hosts: () => page.server.writes('/api/settings').filter((body) => HOST in body),
+        says: () => [page.line(PASSWORD), part('[data-setting-control]').value, part('[data-secret-field]').hidden] };
+}
+/** Hold one kind of request of the settings route: `answer(real)` answers it instead, `real()` being the server's own. */
+function onRequest(page, method, answer) {
+    const server = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', (url, init = {}) => ((init.method || 'GET') === method ? answer(() => server(url, init)) : server(url, init)));
+    return () => page.routes.set('/api/settings', server);
+}
+
+for (const [how, stored, act] of [
+    ['erased by hand after a refusal', '', async ({ page, leave }) => {
+        page.server.refuse.set('/api/settings', LOCKED);
+        await leave('left horse');
+        await leave('');
+    }],
+    ['refused and put away with its field', '', async ({ page, part, leave }) => {
+        page.server.refuse.set('/api/settings', LOCKED);
+        await leave('left horse');
+        await page.press(part('[data-secret-open]'));
+        assert.equal(part('[data-secret-field]').hidden, true);
+    }],
+    ['saved and then removed here', 'old horse', async ({ page, part, leave }) => {
+        await leave('left horse');
+        await page.press(part('[data-secret-open]'));
+        await page.press(part('[data-secret-remove]'));
+    }],
+    ['saved and then removed here, as only a later read says', 'old horse', async ({ page, part, leave }) => {
+        await leave('left horse');
+        await page.press(part('[data-secret-open]'));
+        // The server takes the Remove, its answer is lost, and the read that asks after it fails.
+        const answerAgain = onRequest(page, 'POST', async (real) => { await real(); throw new TypeError('Failed to fetch'); });
+        const readAgain = onRequest(page, 'GET', () => response({ error: 'settings unavailable' }, 500));
+        await page.press(part('[data-secret-remove]'));
+        assert.equal(page.line(PASSWORD), 'Not confirmed yet');
+        readAgain();
+        answerAgain();
+        await page.shown();
+        assert.equal(page.line(PASSWORD), 'Saved');
+    }],
+    ['saved here and then removed on another device', '', async ({ page, leave }) => {
+        await leave('left horse');
+        page.server.values[PASSWORD] = '';
+        await page.shown();
+    }],
+    ['saved here and then replaced on another device', '', async ({ page, leave }) => {
+        await leave('left horse');
+        page.server.values[PASSWORD] = 'their horse';
+        await page.shown();
+    }],
+    ['typed as the server\'s own mask', '', async ({ page, leave }) => {
+        page.server.refuse.set('/api/settings', LOCKED);
+        await leave(' ***set*** ');
+        page.server.refuse.delete('/api/settings');  // a page that refuses the mask itself has sent nothing
+    }],
+    ['left in a row that is hidden', '', async ({ page, leave }) => {
+        page.server.refuse.set('/api/settings', LOCKED);
+        await leave('left horse');
+        page.row(PASSWORD).hidden = true;
+    }],
+]) {
+    test(`a network password ${how} does not travel with the opening of the network`, async (t) => {
+        const at = await passwordPage(t, stored);
+        await at.page.press(at.part('[data-secret-open]'));
+        await act(at);
+        const standing = at.page.server.values[PASSWORD];
+        assert.equal(at.part('[data-secret-state]').textContent, standing ? 'Saved' : '');
+        await at.toNetwork();
+        assert.deepEqual(at.hosts(), [{ [HOST]: '0.0.0.0' }]);
+        assert.equal(at.page.server.values[PASSWORD], standing);
+    });
+}
+
+test('a network password not saved yet travels with the opening, again after a refused one, and is then a saved one', async (t) => {
+    const at = await passwordPage(t), { server } = at.page;
+    await at.page.press(at.part('[data-secret-open]'));
+    server.refuse.set('/api/settings', LOCKED);
+    await at.leave('new horse');
+    server.refuse.set('/api/settings', LOCKED);
+    await at.toNetwork();
+    assert.deepEqual([at.page.line(HOST), ...at.says()], ['Not saved. The file is locked.', 'Not saved. The file is locked.', 'new horse', false]);
+    assert.equal(server.values[HOST], '127.0.0.1');
+    await at.toNetwork();
+    const both = { [HOST]: '0.0.0.0', [PASSWORD]: 'new horse' };
+    assert.deepEqual(server.writes('/api/settings'), [{ [PASSWORD]: 'new horse' }, both, both], 'the outcome costs no write more');
+    assert.deepEqual([server.values[HOST], server.values[PASSWORD], ...at.says()], ['0.0.0.0', 'new horse', 'Saved', '', true]);
+    assert.equal(at.part('[data-setting-undo]'), null);
+    // Closed and removed on another device while the page is away: nothing of it is left to show or to send.
+    Object.assign(server.values, { [HOST]: '127.0.0.1', [PASSWORD]: '' });
+    await at.back();
+    await at.page.press(at.part('[data-secret-open]'));
+    assert.deepEqual(at.says(), ['', '', false]);
+    await at.toNetwork();
+    assert.deepEqual(at.hosts().slice(2), [{ [HOST]: '0.0.0.0' }]);
+});
+
+// One request at a time carries the password: the opening goes out once the password's own save is answered.
+const ANSWERS = { accepted: (real) => real(), refused: () => response(...LOCKED),
+    lost: async (real) => { await real(); throw new TypeError('Failed to fetch'); } };
+for (const [own, opening, says] of [
+    ['accepted', 'accepted', 'Saved'],
+    ['accepted', 'lost', 'Saved'],
+    ['refused', 'accepted', 'Saved'],
+    ['refused', 'lost', 'Not confirmed yet'],
+    ['refused', 'refused', 'Not saved. The file is locked.'],
+    ['lost', 'accepted', 'Saved'],
+    ['lost', 'refused', 'Not confirmed yet'],
+]) {
+    test(`the opening (${opening}) waits for the network password's own save (${own}), which then says "${says}"`, async (t) => {
+        const at = await passwordPage(t), answer = deferred(), typed = { [PASSWORD]: 'new horse' };
+        await at.page.press(at.part('[data-secret-open]'));
+        const free = onRequest(at.page, 'POST', async (real) => { await answer.promise; return ANSWERS[own](real); });
+        await at.leave('new horse');
+        free();
+        onRequest(at.page, 'POST', ANSWERS[opening]);
+        await at.toNetwork();
+        assert.deepEqual(at.sent, [typed], 'the opening waits');
+        answer.resolve();
+        await settle();
+        assert.deepEqual(at.sent, [typed, { [HOST]: '0.0.0.0', ...(own === 'accepted' ? {} : typed) }]);
+        assert.deepEqual(at.says(), says === 'Saved' ? [says, '', true] : [says, 'new horse', false]);
+    });
+}
+
+for (const [opening, says] of [['accepted', ['Saved', '', true]], ['refused', ['Not saved. The file is locked.', 'new horse', false]]]) {
+    test(`a network password typed and not left travels with the opening, ${opening}`, async (t) => {
+        const at = await passwordPage(t);
+        await at.page.press(at.part('[data-secret-open]'));
+        await at.type('new horse');
+        onRequest(at.page, 'POST', ANSWERS[opening]);
+        await at.toNetwork();
+        assert.deepEqual(at.sent, [{ [HOST]: '0.0.0.0', [PASSWORD]: 'new horse' }]);
+        assert.deepEqual(at.says(), says);
+    });
+}
+
+test('an accepted opening settles a network password whose own save was lost, while nothing can be read', async (t) => {
+    const at = await passwordPage(t);
+    await at.page.press(at.part('[data-secret-open]'));
+    onRequest(at.page, 'GET', () => response({ error: 'settings unavailable' }, 500));
+    const free = onRequest(at.page, 'POST', ANSWERS.lost);
+    await at.leave('new horse');
+    assert.equal(at.page.line(PASSWORD), 'Not confirmed yet');
+    free();
+    await at.toNetwork();
+    assert.deepEqual(at.says(), ['Saved', '', true]);
+});
+
+test('a refused opening does not call the typed network password saved after a Remove was', async (t) => {
+    const at = await passwordPage(t, 'old horse'), { server } = at.page;
+    await at.page.press(at.part('[data-secret-open]'));
+    server.refuse.set('/api/settings', LOCKED);
+    await at.leave('left horse');
+    await at.page.press(at.part('[data-secret-remove]'));
+    assert.deepEqual(at.says(), ['Saved', 'left horse', false]);
+    server.refuse.set('/api/settings', LOCKED);
+    await at.toNetwork();
+    assert.deepEqual(at.says(), ['Not saved. The file is locked.', 'left horse', false]);
+});
+
+test('a declined opening sends nothing and leaves the typed network password', async (t) => {
+    const at = await passwordPage(t, '', false);
+    await at.page.press(at.part('[data-secret-open]'));
+    await at.type('new horse');
+    await at.toNetwork();
+    assert.equal(at.page.asked.length, 1);
+    assert.deepEqual([at.sent, ...at.says()], [[], '', 'new horse', false]);
+});
+
+// What stood there as My network was pressed goes with the yes, never what came after the press.
+for (const [what, before, after] of [['typed', '', 'late horse'], ['edited', 'new horse', 'late horse'], ['erased', 'new horse', '']]) {
+    const stand = async (at) => {
+        await at.page.press(at.part('[data-secret-open]'));
+        if (!before) return;
+        at.page.server.refuse.set('/api/settings', LOCKED);
+        await at.leave(before);
+    };
+    const alone = (at) => {
+        assert.deepEqual(at.sent.at(-1), { [HOST]: '0.0.0.0' });
+        assert.deepEqual(at.says(), ['', after, false]);
+    };
+    test(`a network password ${what} while the opening is asked about does not travel with it`, async (t) => {
+        const yes = deferred(), at = await passwordPage(t, '', yes.promise);
+        await stand(at);
+        await at.toNetwork();
+        await at.type(after);
+        yes.resolve(true);
+        await settle();
+        alone(at);
+    });
+    test(`a network password ${what} while a lost opening is read again does not travel with the next one`, async (t) => {
+        const at = await passwordPage(t);
+        await stand(at);
+        const free = onRequest(at.page, 'POST', () => { throw new TypeError('Failed to fetch'); });
+        await at.toNetwork();
+        free();
+        const read = deferred();
+        onRequest(at.page, 'GET', async (real) => { await read.promise; return real(); });
+        await at.toNetwork();
+        await at.type(after);
+        read.resolve();
+        await settle();
+        alone(at);
+    });
+}
+
+test('a network password saved while a lost opening is read again is not written over by the next one being typed', async (t) => {
+    const at = await passwordPage(t);
+    await at.page.press(at.part('[data-secret-open]'));
+    await at.type('new horse');
+    const free = onRequest(at.page, 'POST', () => { throw new TypeError('Failed to fetch'); });
+    await at.toNetwork();
+    free();
+    // Pressed again, the opening waits for its own read; the reads after that one are answered.
+    const read = deferred(), answerReads = onRequest(at.page, 'GET', async (real) => { await read.promise; return real(); });
+    await at.toNetwork();
+    answerReads();
+    await at.leave('late horse');
+    assert.deepEqual(at.says(), ['Saved', '', true]);
+    await at.page.press(at.part('[data-secret-open]'));
+    await at.type('new horse');  // the next one so far: it reads as the text of that press did
+    read.resolve();
+    await settle();
+    assert.deepEqual(at.sent, [{ [HOST]: '0.0.0.0', [PASSWORD]: 'new horse' }, { [PASSWORD]: 'late horse' }, { [HOST]: '0.0.0.0' }]);
+    assert.deepEqual([at.page.server.values[PASSWORD], ...at.says()], ['late horse', '', 'new horse', false]);
+});
+
+test('an older network password that comes back with its page does not travel with the opening', async (t) => {
+    const yes = deferred(), at = await passwordPage(t, '', yes.promise);
+    await at.page.press(at.part('[data-secret-open]'));
+    at.page.server.refuse.set('/api/settings', LOCKED);
+    await at.leave('left horse');
+    await at.type('new horse');
+    await at.toNetwork();
+    await at.back();
+    await at.page.press(at.part('[data-secret-open]'));
+    assert.deepEqual(at.says(), ['', 'left horse', false]);
+    yes.resolve(true);
+    await settle();
+    assert.deepEqual(at.sent, [{ [PASSWORD]: 'left horse' }, { [HOST]: '0.0.0.0' }]);
+});
+
+/** The opening on its way with a password whose own save was refused; answers what lets it land. */
+async function openingOut(at) {
+    await at.page.press(at.part('[data-secret-open]'));
+    at.page.server.refuse.set('/api/settings', LOCKED);
+    await at.leave('new horse');
+    const answer = deferred(), free = onRequest(at.page, 'POST', async (real) => { await answer.promise; return real(); });
+    await at.toNetwork();
+    free();
+    return async () => { answer.resolve(); await settle(); };
+}
+
+for (const again of [false, true]) {
+    for (const [newer, ends] of [['accepted', ['newer horse', 'Saved', '', true]],
+        ['refused', ['new horse', 'Not saved. The file is locked.', 'newer horse', false]]]) {
+        test(`a newer network password goes out after the opening's answer, ${newer}${again ? ', on its page opened again too' : ''}`, async (t) => {
+            const at = await passwordPage(t), land = await openingOut(at), opening = { [HOST]: '0.0.0.0', [PASSWORD]: 'new horse' };
+            if (again) {
+                await at.back();
+                await at.page.press(at.part('[data-secret-open]'));
+            }
+            onRequest(at.page, 'POST', ANSWERS[newer]);
+            await at.leave('newer horse');
+            assert.deepEqual(at.sent.slice(1), [opening]);
+            await land();
+            assert.deepEqual(at.sent.slice(1), [opening, { [PASSWORD]: 'newer horse' }]);
+            assert.deepEqual([at.page.server.values[PASSWORD], ...at.says()], ends);
+        });
+    }
+}
+
+for (const [when, act] of [
+    ['while its page is away', async (at, land) => { at.page.handle.unmount(); await land(); await at.back(); }],
+    ['on its page opened again', async (at, land) => { await at.back(); await land(); }],
+    ['on an address opened elsewhere since', async (at, land) => { at.page.server.values[HOST] = '0.0.0.0'; await land(); }],
+]) {
+    test(`an opening that lands ${when} leaves no typed password there`, async (t) => {
+        const at = await passwordPage(t);
+        await act(at, await openingOut(at));
+        assert.deepEqual([at.page.server.values[PASSWORD], ...at.says()], ['new horse', 'Saved', '', true]);
+    });
+}
+
+for (const [from, to] of [['127.0.0.1', '0.0.0.0'], ['0.0.0.0', '127.0.0.1']]) {
+    test(`Undo of ${to} sends the address alone, past a refused network password`, async (t) => {
+        const at = await passwordPage(t, 'old horse'), { page } = at;
+        Object.assign(page.server.values, { [HOST]: from });
+        await page.shown();
+        // The server's token for each write of the address.
+        onRequest(page, 'POST', async (real) => {
+            const answer = await real(), receipt = await answer.json();
+            if (receipt.changes?.[HOST]) receipt.changes[HOST].token = `token of ${receipt.changes[HOST].new}`;
+            return answer.ok ? response(receipt) : answer;
+        });
+        await page.press(page.option(HOST, to));
+        await page.press(at.part('[data-secret-open]'));
+        page.server.refuse.set('/api/settings', LOCKED);
+        await at.leave('left horse');
+        await page.press(page.row(HOST).querySelector('[data-setting-undo]'));
+        assert.deepEqual(at.hosts(), [{ [HOST]: to }, { [HOST]: from, if_unchanged: { [HOST]: `token of ${to}` } }]);
+        assert.deepEqual([page.server.values[PASSWORD], ...at.says()], ['old horse', 'Not saved. The file is locked.', 'left horse', false]);
+    });
+}
+
+test('a refused network password outlives the Remove of the saved one, and is saved on leaving its field after an edit', async (t) => {
+    const page = await open(t, 'computer', { values: { OUROBOROS_NETWORK_PASSWORD: 'old horse' } });
+    const part = (hook) => page.row('OUROBOROS_NETWORK_PASSWORD').querySelector(hook), field = part('[data-setting-control]');
+    const leave = async (text) => {
+        field.value = text;
+        for (const type of ['input', 'change']) await page.container.fire(type, { target: field });
+        await settle();
+    };
+    await page.press(part('[data-secret-open]'));
+    page.server.refuse.set('/api/settings', [{ saved: false, error: 'The file is locked.' }, 400]);
+    await leave('left horse');
+    await page.press(part('[data-secret-remove]'));
+    assert.deepEqual([page.server.values.OUROBOROS_NETWORK_PASSWORD, field.value, part('[data-secret-field]').hidden, part('[data-secret-asks]').hidden],
+        ['', 'left horse', false, true], 'this page asks nothing');
+    await leave('left horses');
+    assert.deepEqual([page.server.values.OUROBOROS_NETWORK_PASSWORD, part('[data-secret-field]').hidden], ['left horses', true]);
 });
 
 test('a stored network password is a stored key\'s row: Replace, Show the stored value, Remove asked first; a refusal is said', async (t) => {

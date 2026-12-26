@@ -861,7 +861,7 @@ def record_subscription_session(
     cached_tokens: int | None = None,
     reset_at: str = "",
     spend_usd: float | None = None,
-    spend_estimated: bool = False,
+    spend_estimated: bool = False, budget: Dict[str, Any] | None = None,
     credential_profile_id: str = "",
     access_profile: str = "",
     input_token_usage: Dict[str, Any] | None = None,
@@ -895,7 +895,7 @@ def record_subscription_session(
     real_root = str(root_task_id or (bound.root_task_id if not task_id else "") or real_task)
     billing = settlement_billing_fields(root, real_task, real_root)
     split = disclosed_input_split(input_token_usage) or {}  # empty: no complete split was reported
-    cash = disclosed_cost({"spendUsd": spend_usd, "spendEstimated": spend_estimated}, attempt_execution=attempt_execution)
+    cash = disclosed_cost({"spendUsd": spend_usd, "spendEstimated": spend_estimated}, attempt_execution=attempt_execution, budget=budget)
     cost, spend_estimated = cash["cost_usd"], cash["cost_estimated"]
     attribution = {"review_skill": review_skill, "review_wave_id": review_wave_id, "review_slot_id": review_slot_id}
     row = {
@@ -904,13 +904,14 @@ def record_subscription_session(
         "state": "settled",
         "model": str(model or ""),
         "provider": route_id,
-        # None is undisclosed; zero is genuinely free; estimated amounts are non-final.
+        # None is undisclosed (``cost_unsettled``: not known plan work); zero is genuinely free; estimates are non-final.
         "cost_usd": None if cost is None else round(cost, 6),
         "cost_final": cash["cost_final"],
         "reservation_upper_bound_usd": None if cost is None or cash["cost_partial"] else round(cost, 6),
         **({"cost_partial": True, "cost_estimated": spend_estimated} if cash["cost_partial"] else {}),
         "pricing_known": cost is not None,
-        **({"cost_invalid": True} if spend_usd is not None and cost is None else {}),
+        **({"cost_unsettled": True} if "cost_unsettled" in cash else {}),
+        **({"cost_invalid": True} if spend_usd is not None and provider_cost_value(spend_usd) is None else {}),
         "prompt_tokens": split.get("total_tokens"),
         "completion_tokens": None if completion_tokens is None else max(0, int(completion_tokens)),
         "cached_tokens": split.get("cache_read_tokens"),

@@ -18,6 +18,7 @@ from ouroboros import delegate_custody as custody
 from ouroboros import review_run_isolation
 from ouroboros.gateways import claudexor_live_runs as live_runs
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
+from ouroboros.utils import utc_now_iso
 
 STATE_FILTER = {"method": "GET", "path": "/v2/runs", "parameters": [
     {"name": "state", "location": "query", "enum": ["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]}]}
@@ -63,7 +64,7 @@ def world(tmp_path, monkeypatch):
     import ouroboros.config as config
 
     scene = SimpleNamespace(root=tmp_path, engine=Engine(), pin=SimpleNamespace(version="5.0.1", build_sha="b" * 40),
-                            provisioned=True, answers=True, calls=[], stop="stopped", start_error=None)
+                            provisioned=True, answers=True, calls=[], stop="stopped", start_error=None, at={})
 
     def read_owned_gateway(**_kw):
         if not scene.answers:
@@ -72,12 +73,14 @@ def world(tmp_path, monkeypatch):
 
     def ensure_owned_gateway(**_kw):
         scene.calls.append("start")
+        scene.at["start"] = utc_now_iso()
         if scene.start_error is not None:
             raise scene.start_error
         return SimpleNamespace(close=lambda: None)
 
     def stop_outcome():
         scene.calls.append("stop")
+        scene.at["stop"] = utc_now_iso()
         if isinstance(scene.stop, Exception):
             raise scene.stop
         return scene.stop
@@ -306,6 +309,7 @@ def test_a_stale_preview_stops_nothing_and_the_confirmed_one_restarts(world):
     assert receipt == {"stop": "stopped", "serving": True, "error": None,
                        "runs": {"status": "known", "total": 2, "ouroboros": 1, "other": 1}}
     (row,) = rows(world.root, "claudexor_owner_restart")
+    assert world.at["stop"] <= row["stopped_at"] <= world.at["start"], "the border between the two engines"
     assert row["requested_by"] == "owner" and row["stop"] == "stopped" and row["serving"] is True
     assert row["purpose"] == claudexor_daemon.CUSTODY_PURPOSE and row["runs"]["other"] == 1
 

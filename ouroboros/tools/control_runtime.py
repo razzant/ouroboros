@@ -85,9 +85,9 @@ def _child_candidate_receipt(ctx: ToolContext, refused: Exception, resume: str) 
 
 def _prepare_self_change(ctx: ToolContext, resume: str = "", in_place: bool = False) -> str:
     """Prepare (or deliberately resume) this task's body candidate before authoring or testing."""
-    from ouroboros import body_candidate
+    from ouroboros import body_candidate, launch_roots
 
-    if in_place:
+    if in_place and not launch_roots.packaged_body(body_candidate.serving_repo_dir_for(ctx)):  # `prepare` refuses that one
         from ouroboros.config import get_runtime_mode
         from ouroboros.consciousness_authority import effective_runtime_mode
 
@@ -173,7 +173,7 @@ def _request_restart(ctx: ToolContext, reason: str, adopt_commit: str = "") -> s
     restart_reason = stated or "agent_requested_restart"
     import json
 
-    from ouroboros import body_adoption, body_candidate
+    from ouroboros import body_adoption, body_candidate, launch_roots
 
     serving_dir = body_candidate.serving_repo_dir_for(ctx)
     adoption_note, handoff = "", None
@@ -190,52 +190,52 @@ def _request_restart(ctx: ToolContext, reason: str, adopt_commit: str = "") -> s
         return f"⚠️ RESTART_BLOCKED: {exc.code}: {exc.text}"
     if not adoption_note and body_candidate.is_bound(ctx):
         adoption_note = " The candidate is NOT adopted by this restart; it stays retained."
-    # Persist expected ref for post-restart verification.
-    try:
-        sha = handoff["cand"] if handoff else run_cmd(["git", "rev-parse", "HEAD"], cwd=serving_dir)
-        branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=serving_dir)
-        evolution_claim = {}
-        if is_evolution:
-            metadata = getattr(ctx, "task_metadata", {})
-            metadata = metadata if isinstance(metadata, dict) else {}
-            tx = metadata.get("evolution_transaction")
-            tx = tx if isinstance(tx, dict) else {}
-            evolution_claim = {
-                "campaign_id": str(tx.get("campaign_id") or ""),
-                "transaction_id": str(tx.get("transaction_id") or ""),
-                "task_id": str(ctx.task_id or tx.get("task_id") or ""),
-                "commit_sha": str(sha or "").strip(),
-            }
-        # One marker schema with the supervisor's evolution restart (W4-F3).
-        from supervisor.evolution_lifecycle import write_pending_restart_marker
+    if not launch_roots.packaged_body():  # the package records a wake only at exit, not a commit to verify
+        try:
+            sha = handoff["cand"] if handoff else run_cmd(["git", "rev-parse", "HEAD"], cwd=serving_dir)
+            branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=serving_dir)
+            evolution_claim = {}
+            if is_evolution:
+                metadata = getattr(ctx, "task_metadata", {})
+                metadata = metadata if isinstance(metadata, dict) else {}
+                tx = metadata.get("evolution_transaction")
+                tx = tx if isinstance(tx, dict) else {}
+                evolution_claim = {
+                    "campaign_id": str(tx.get("campaign_id") or ""),
+                    "transaction_id": str(tx.get("transaction_id") or ""),
+                    "task_id": str(ctx.task_id or tx.get("task_id") or ""),
+                    "commit_sha": str(sha or "").strip(),
+                }
+            # One marker schema with the supervisor's evolution restart (W4-F3).
+            from supervisor.evolution_lifecycle import write_pending_restart_marker
 
-        from ouroboros.tool_access_paths import canonical_data_root
+            from ouroboros.tool_access_paths import canonical_data_root
 
-        write_pending_restart_marker(
-            canonical_data_root(ctx), expected_sha=sha, expected_branch=branch,
-            reason=restart_reason, evolution_claim=evolution_claim,
-        )
-        if evolution_claim:
-            ctx.pending_restart_is_evolution = True
-            try:
-                from supervisor.evolution_lifecycle import update_evolution_transaction
-
-                update_evolution_transaction(
-                    str(ctx.task_id or ""),
-                    restart_decision="requested",
-                    restart_required=True,
-                    restart_requested_at=utc_now_iso(),
-                    restart_expected_sha=str(sha or "").strip(),
-                )
-            except Exception:
-                log.debug("Failed to record evolution restart request", exc_info=True)
-    except Exception as exc:
-        log.debug("Failed to read VERSION file or git ref for restart verification", exc_info=True)
-        if is_evolution:
-            return (
-                "⚠️ RESTART_BLOCKED: the exact evolution restart receipt could not "
-                f"be persisted ({exc})."
+            write_pending_restart_marker(
+                canonical_data_root(ctx), expected_sha=sha, expected_branch=branch,
+                reason=restart_reason, evolution_claim=evolution_claim,
             )
+            if evolution_claim:
+                ctx.pending_restart_is_evolution = True
+                try:
+                    from supervisor.evolution_lifecycle import update_evolution_transaction
+
+                    update_evolution_transaction(
+                        str(ctx.task_id or ""),
+                        restart_decision="requested",
+                        restart_required=True,
+                        restart_requested_at=utc_now_iso(),
+                        restart_expected_sha=str(sha or "").strip(),
+                    )
+                except Exception:
+                    log.debug("Failed to record evolution restart request", exc_info=True)
+        except Exception as exc:
+            log.debug("Failed to read VERSION file or git ref for restart verification", exc_info=True)
+            if is_evolution:
+                return (
+                    "⚠️ RESTART_BLOCKED: the exact evolution restart receipt could not "
+                    f"be persisted ({exc})."
+                )
     ctx.pending_restart_reason = restart_reason
     receipt = request_restart_intent(ctx, restart_reason, evolution=is_evolution)
     if receipt.get("status") not in {"accepted", "ready"}:
@@ -1028,14 +1028,15 @@ def _toggle_evolution(ctx: ToolContext, enabled: bool, objective: str = "") -> s
                                                            "an evolution campaign")):
         return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=refusal))
     if bool(enabled):
-        # Reflect the light-mode hard block in the tool's own result so the agent
-        # is not told "ON" while the supervisor silently refuses it.
+        # The hard block in the tool's own result, so the agent is not told "ON" while the supervisor refuses it.
         try:
+            from ouroboros.launch_roots import packaged_body
             from supervisor.evolution_lifecycle import evolution_block_reason
-
-            block = evolution_block_reason()
+            block, packaged = evolution_block_reason(), packaged_body()
         except Exception:
             block = ""
+        if block and packaged:
+            return publish_no_effect(ctx, ToolResult(status="blocked", code="PACKAGED_INSTALLATION", text=block))
         if block:
             return publish_no_effect(ctx, ToolResult(status="blocked", code="LIGHT_MODE_BLOCKED", text=block))
     from ouroboros.consciousness_authority import consciousness_origin_metadata

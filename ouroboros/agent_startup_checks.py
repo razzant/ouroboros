@@ -15,6 +15,7 @@ from ouroboros.evolution_checkpoints import (
     append_cycle_outcome_tag,
     backfill_missing_cycle_outcomes,
 )
+from ouroboros.launch_roots import packaged_body
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE
 from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
 from ouroboros.utils import (
@@ -383,6 +384,8 @@ def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
     """
     from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
 
+    if packaged_body(env.repo_dir):
+        return {"status": "ok", "checkout": "installed_package"}, 0
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", *git_status_args()], cwd=str(env.repo_dir),
@@ -465,6 +468,10 @@ def check_version_sync(env: Any) -> Tuple[dict, int]:
         except Exception:
             log.debug("Failed to check ARCHITECTURE.md version", exc_info=True)
 
+        if packaged_body(env.repo_dir):  # no tags to compare with
+            result_data["tag_sync"] = "installed_package"
+            result_data["status"] = "ok" if issue_count == 0 else result_data["status"]
+            return result_data, issue_count
         try:
             result = subprocess.run(
                 ["git", "describe", "--tags", "--abbrev=0"],
@@ -952,7 +959,9 @@ def _native_restart_error(git_sha: str) -> str:
 
 
 def verify_restart(env: Any, git_sha: str) -> None:
-    """Best-effort restart verification."""
+    """Verify a checkout's change only from a checkout, even if a package reports the same commit."""
+    if packaged_body():
+        return
     from supervisor import state as supervisor_state
 
     campaign_path = env.drive_path("state") / "evolution_campaign.json"

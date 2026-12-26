@@ -9,6 +9,7 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros.review_session_usage import session_usage_facts
 from tests._usage_store_testing import ledger_rows
+from tests.test_session_cost_coverage import unknown_cash_reply
 from tests._review_session_route_shared import (
     FakeLLM, _agent_request, _agent_slot, _terminal_detail,
     fake_route as fake_route,
@@ -214,6 +215,7 @@ def test_review_chain_observation_is_per_run_not_final_chain_sum(tmp_path, monke
     (True, "credit-unknown", 1.0, False, True, False),
     (True, "partial", 3.0, False, True, False),
     (True, "estimated", 3.0, False, False, True),
+    (True, "interrupted", 1.0, False, True, False),
 ])
 def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, fake_route, final_failed,
                                                        price, subtotal, final, partial, estimated):
@@ -229,7 +231,7 @@ def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, f
     monkeypatch.setattr(dcu, "_EMITTED_SESSION_USAGE", {})
     posts = _engine(monkeypatch, stops=2 if final_failed else 1)
     get_run = FakeGateway.get_run
-    unknown_prices = {"unknown", "credit-unknown"}
+    unknown_prices = {"unknown", "credit-unknown", "interrupted"}
     admission = {"client": "ouroboros-" + "a" * 32, "harnessId": "codex", "profileId": "account-a", "payerId": "payer-a"}
     splits = {"run-1": SPLIT, "run-2": {**SPLIT, "cache_write_tokens": None}}
     def detail(self, run_id, **kwargs):
@@ -251,6 +253,10 @@ def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, f
                 result["attemptExecution"] = [{"usageCost": {"cashUsd": 2.0, "cashKnowledge": "exact"}}, {}]
             elif price == "estimated":
                 result["summary"]["spendEstimated"] = True
+            elif price == "interrupted":  # the engine stopped before settling: cash unknown, no attempts
+                stopped = unknown_cash_reply()
+                result["summary"].update(stopped["summary"])
+                result["budget"] = stopped["budget"]
         return result
     monkeypatch.setattr(FakeGateway, "get_run", detail)
 

@@ -26,7 +26,7 @@ from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from ouroboros.test_evidence import TEST_DURATIONS_ENV as OWNERS_TABLE_KEY
 from ouroboros.test_parallelism import NESTED_WORKERS_ENV
 from tests import browser_lane, default_lane
-from tests._ci_workflow import desktop_plan, workflow_value
+from tests._ci_workflow import desktop_plan, job_needs, job_results, matrix_rows, workflow_value
 from tests._shared import suite_python
 from tests.ci_evidence import _main as evidence_main, file_shards, node_shards, reconcile_shards
 from tests.ci_verdicts import (
@@ -1524,64 +1524,115 @@ def test_newest_artifact_absence_takes_precedence_over_an_intermediate_broken_ve
     assert [row["nodeid"] for row in facts["failed"]] == [red]
 
 
-def _wrapped_passes(ci, event, legs, persist):
-    """Read the real matrices, wrapper steps, uploads and download predicates for this event."""
+TAG, BRANCH = "refs/tags/v7.0.0", "refs/heads/candidate"
+
+
+def _matches(name, pattern):
+    """actions/download-artifact matches artifact names by minimatch: `*`, and a list in braces."""
+    head, brace, rest = pattern.partition("{")
+    if not brace:
+        return fnmatchcase(name, pattern)
+    choices, _, tail = rest.partition("}")
+    return any(_matches(name, head + choice + tail) for choice in choices.split(","))
+
+
+def _upstream(jobs, name):
+    """Every job that ends before this one starts."""
+    return {*job_needs(jobs[name])}.union(*(_upstream(jobs, need) for need in job_needs(jobs[name])))
+
+
+def _report_tables(ci, monkeypatch, tmp_path, event, ref, scope, macos):
+    """The run's plan and, per report job, {download step: its pattern} and the passes those downloads bring, read
+    from the real matrices, wrapper steps, uploads and conditions of a run whose started jobs all end green.
+
+    A pass belongs to exactly one table, whose job waits for it. A re-run of all jobs finds the first attempt's
+    reports of both waves, so the artifacts are attempt 1's and the downloads attempt 2's.
+    """
+    plan = {}
+    for prefix in ("", "mac_"):
+        legs, _, persist = desktop_plan(ci, monkeypatch, tmp_path, scope=scope, macos=macos, late=bool(prefix))
+        plan |= {f"{prefix}legs": json.dumps(legs), f"{prefix}persist": json.dumps(persist)}
+    facts = dict(event=event, ref=ref, scope=scope, macos=macos == "true", signer="certificate",
+                 outputs={"shard-plan": plan})
+    run = {"github.sha": SHA, "github.run_id": PLANNED, "github.run_attempt": 1}
+
     def render(text, values):
-        return re.sub(r"\$\{\{ ([\w.]+) \}\}", lambda match: str(values.get(match[1], match[0])), text)
+        def filled(match):
+            plain = re.fullmatch(r"[\w.-]+", match[1])  # A name nobody states here (`runner.os`) stays as written.
+            return str(values.get(match[1], match[0]) if plain else workflow_value(match[1], **facts))
+        return re.sub(r"\$\{\{ (.*?) \}\}", filled, text)
 
     ui, action = (yaml.safe_load((REPO / ".github" / name).read_text(encoding="utf-8")) for name in (
         "workflows/ui-browser.yml", "actions/test-evidence/action.yml"))
-    jobs, passes = ci["jobs"], []
-    run = {"github.sha": SHA, "github.run_id": PLANNED, "github.run_attempt": 1}
-    job = jobs["test-verdict"]
-    assert workflow_value(job["if"], **event)
-    downloads = {step["id"]: (render(step["with"]["pattern"], run), workflow_value(step.get("if", ""), **event))
-                 for step in job["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@")}
-    assert {name: admitted for name, (_, admitted) in downloads.items()} == {
-        "evidence": True, "ui_evidence": event["scope"] != "tests"}
-    for job in (*jobs.values(), {**ui["jobs"]["ui-shard"], "if": jobs["ui-smoke"]["if"]}):
-        steps, matrix = job.get("steps", []), job.get("strategy", {}).get("matrix", {})
+    jobs, results = ci["jobs"], job_results(ci, **facts)
+    tables = {report: ({step["id"]: render(step["with"]["pattern"], {**run, "github.run_attempt": 2})
+                        if workflow_value(step.get("if", ""), **facts) else "" for step in jobs[report]["steps"]
+                        if str(step.get("uses", "")).startswith("actions/download-artifact@")}, [])
+              for report in ("test-verdict", "macos-verdict") if results[report] == "success"}
+    for name, job in (*jobs.items(), ("ui-smoke", ui["jobs"]["ui-shard"])):
+        steps = job.get("steps", [])
         directories = re.findall(r'ci_retry\.py --evidence-dir "[^"]*/([\w-]+)"',
                                  "\n".join(step.get("run", "") for step in steps))
-        if not directories or not workflow_value(job["if"], **event):
+        if not directories or results[name] != "success":
             continue
         uploads = [render(action["runs"]["steps"][0]["with"]["name"], {"inputs.name": step["with"]["name"]})
                    if step["uses"] == "./.github/actions/test-evidence" else step["with"]["name"]
                    for step in steps if "name" in step.get("with", {})]
-        key = next(iter(matrix), "")  # `include`: shard-plan's legs; `os`: its PERSIST systems; `shard`: a list of its own.
-        for row in legs if key == "include" else [
-                {key: value} for value in (persist if key == "os" else matrix.get(key, [1]))]:
-            names = [render(name, {**run, **{f"matrix.{part}": row[part] for part in row}}) for name in uploads]
-            artifact, = [name for name in names if any(admitted and fnmatchcase(name, pattern)
-                                                       for pattern, admitted in downloads.values())]
-            passes += [f"{artifact}/{directory}" for directory in directories]
-    return jobs["test-verdict"], passes, {name: "success" if admitted else "skipped"
-                                         for name, (_, admitted) in downloads.items()}
+        for row in matrix_rows(job, **facts):
+            artifacts = [render(upload, {**run, **{f"matrix.{part}": row[part] for part in row}}) for upload in uploads]
+            taken = [(report, artifact) for report, (downloads, _) in tables.items() for artifact in artifacts
+                     if any(_matches(artifact, pattern) for pattern in downloads.values())]
+            assert len(taken) == 1 and name in _upstream(jobs, taken[0][0]), (name, artifacts, taken)
+            tables[taken[0][0]][1].extend(f"{taken[0][1]}/{directory}" for directory in directories)
+    return plan, {report: (downloads, sorted(passes)) for report, (downloads, passes) in tables.items()}
 
 
-@pytest.mark.parametrize("event, ref, scope, macos", [
-    ("push", "refs/tags/v7.0.0", "", ""),
-    ("workflow_dispatch", "refs/heads/candidate", "release", "false"),
-    ("workflow_dispatch", "refs/heads/candidate", "tests", "false"),
-    ("workflow_dispatch", "refs/heads/candidate", "tests", "true"),
+def test_only_a_pushed_tag_tables_its_macos_passes_apart(monkeypatch, tmp_path):
+    """#5518: a release leaves its macOS passes to a second table, none lost or told twice; its notes read the first
+    alone. A run by hand has no later wave, so its one table holds every pass it plans, on a tag as on a branch."""
+    ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+
+    def tables(*run):
+        return {report: passes for report, (_, passes) in _report_tables(ci, monkeypatch, tmp_path, *run)[1].items()}
+
+    whole = tables("workflow_dispatch", BRANCH, "release", "false")
+    late = [name for name in whole["test-verdict"] if "-macos-" in name]
+    assert late and tables("push", TAG, "", "") == {
+        "test-verdict": [name for name in whole["test-verdict"] if name not in late], "macos-verdict": late}
+    for scope, macos in (("release", "false"), ("tests", "false"), ("tests", "true")):
+        by_hand = tables("workflow_dispatch", BRANCH, scope, macos)
+        assert [*by_hand] == ["test-verdict"] and tables("workflow_dispatch", TAG, scope, macos) == by_hand
+
+    pattern, = [step["with"]["pattern"] for step in ci["jobs"]["release"]["steps"]
+                if "verdict" in str(step.get("with", {}).get("pattern"))]
+    names = {report: ci["jobs"][report]["steps"][-1]["with"]["name"] for report in ("test-verdict", "macos-verdict")}
+    assert [report for report, name in names.items() if fnmatchcase(name, pattern)] == ["test-verdict"]
+
+
+@pytest.mark.parametrize("report, event, ref, scope, macos", [
+    ("test-verdict", "push", TAG, "", ""),
+    ("macos-verdict", "push", TAG, "", ""),
+    ("test-verdict", "workflow_dispatch", BRANCH, "release", "false"),
+    ("test-verdict", "workflow_dispatch", BRANCH, "tests", "false"),
+    ("test-verdict", "workflow_dispatch", BRANCH, "tests", "true"),
 ])
-def test_the_run_verdict_names_every_planned_pass_whose_report_did_not_arrive(monkeypatch, tmp_path, event, ref,
+def test_the_run_verdict_names_every_planned_pass_whose_report_did_not_arrive(monkeypatch, tmp_path, report, event, ref,
                                                                             scope, macos):
     """#5694: a UI shard failed a test, its report never arrived and the table did not say so. The job's own step over
-    every pass of the run: equal green bytes stay apart, and a lost report is neither a test result nor silence."""
+    every pass of its table: equal green bytes stay apart, and a lost report is neither a test result nor silence."""
     workflow = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    legs, _, persist = desktop_plan(workflow, monkeypatch, tmp_path, scope=scope, macos=macos)
-    job, passes, outcomes = _wrapped_passes(workflow, dict(event=event, ref=ref, scope=scope, macos=macos == "true"),
-                                           legs, persist)
+    plan, tables = _report_tables(workflow, monkeypatch, tmp_path, event, ref, scope, macos)
+    job, (downloads, passes) = workflow["jobs"][report], tables[report]
     step, = [step for step in job["steps"] if "run" in step]
     evidence, summary = tmp_path / "verdict" / "evidence", tmp_path / "step-summary"
     assert "shard-plan" in job["needs"]
+    assert {step["with"]["path"] for step in job["steps"] if step.get("id") in downloads} == {
+        "${{ runner.temp }}/verdict/evidence"}
     command = shlex.split(step["run"])
     assert command[:4] == ["python3", "-I", "-S", "tests/ci_evidence.py"]
 
     def table(outcomes, attempt="1"):
-        values = {"inputs.scope": scope, "needs.shard-plan.outputs.legs": json.dumps(legs),
-                  "needs.shard-plan.outputs.persist": json.dumps(persist),
+        values = {"inputs.scope": scope, **{f"needs.shard-plan.outputs.{name}": text for name, text in plan.items()},
                   **{f"steps.{name}.outcome": outcome for name, outcome in outcomes.items()}}
         bound = {name: values[expression[4:-3]] for name, expression in step["env"].items()}
         bound.update(RUNNER_TEMP=str(tmp_path), GITHUB_STEP_SUMMARY=str(summary), GITHUB_SHA=SHA,
@@ -1592,31 +1643,33 @@ def test_the_run_verdict_names_every_planned_pass_whose_report_did_not_arrive(mo
         named = [item.partition(": ")[0] for item in facts["missing"] if "/" in item]
         return facts, named, summary.read_text(encoding="utf-8")
 
+    outcomes = {name: "success" if pattern else "skipped" for name, pattern in downloads.items()}
     red, lost = "tests/test_ui.py::test_red", passes[-1].partition("/")[0]
+    carrier, = [name for name, pattern in downloads.items() if _matches(lost, pattern)]
     for name in passes:
         platform = "darwin" if "-macos-" in name else "windows" if "-windows-" in name else "linux"
         _verdict(evidence / name, "red" if name == passes[-1] else "green", rounds=(".",),
                  failed=[red] if name == passes[-1] else (), run_id=PLANNED, platform=platform)
     facts, _, text = table(outcomes)
-    assert [lane["label"] for lane in facts["lanes"]] == sorted(passes) and [row["nodeid"] for row in facts["failed"]] == [red]
+    assert [lane["label"] for lane in facts["lanes"]] == passes and [row["nodeid"] for row in facts["failed"]] == [red]
     assert facts["missing"] == [] and "Incomplete" not in text
     if event == "push":
         # On a rerun with successful downloads of only the old archives, the real
         # summary step passes the current attempt to the reporter, keeping the old red.
         old, named, old_text = table(outcomes, attempt="2")
-        assert named == [] and old["earlier_attempts"] == sorted(passes)
+        assert named == [] and old["earlier_attempts"] == passes
         assert old["failed"] == facts["failed"] and old["not_run"] == []
         assert f"NO VERDICT 0, EARLIER REPORT {len(passes)}" in old_text.splitlines()[0]
         assert old_text.count("Their current status is unverified") == 1
         partial, named, partial_text = table({**outcomes, "evidence": "failure"}, attempt="2")
-        assert named == [] and partial["earlier_attempts"] == sorted(passes)
+        assert named == [] and partial["earlier_attempts"] == passes
         assert "did not succeed (failure)" in partial["missing"][0]
         assert f"NO VERDICT unknown, EARLIER REPORT {len(passes)}" in partial_text.splitlines()[0]
 
     planned = sorted(name.replace("-1/", "/") for name in passes)
     gone = [name for name in planned if f"{name.partition('/')[0]}-1" == lost]
     shutil.rmtree(evidence / lost)
-    facts, named, text = table({**outcomes, "evidence" if scope == "tests" else "ui_evidence": "failure"})
+    facts, named, text = table({**outcomes, carrier: "failure"})
     assert named == gone and len(facts["lanes"]) == len(passes) - len(gone) and "(failure)" in facts["missing"][-1]
     assert facts["failed"] == facts["not_run"] == []
     assert f", FAILED 0, NOT RUN 0, NO VERDICT {len(gone)} named (total unknown)\n" in text

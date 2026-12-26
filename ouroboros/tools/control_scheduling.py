@@ -36,6 +36,7 @@ from ouroboros.contracts.task_contract import (
 )
 from ouroboros.delegate_shared import refusal_host_code
 from ouroboros.headless import prepare_task_drive, task_state_dir
+from ouroboros.helper_receipt import scheduled_folderless
 from ouroboros.owner_held_state import schedule_attachment_owner_words
 from ouroboros.owner_words import governing_words_for_schedule
 from ouroboros.subagent_history import snapshot_handle
@@ -365,10 +366,8 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
             facts["access_lowering"] = (requested, row_access)
     if session and not write_surface:
         workspace = str(emission.get("workspace_root") or "").strip()
-        # Folderless as its start makes it (``folderless_scratch_dir``): a place's child has no scratch of its own
-        # whatever its intent says, so its selection stays outside and no lineage copy is promised.
-        folderless = ((emission.get("resource_intent") or {}).get("kind") == "explicit_none"
-                      and not emission.get("place_bound"))
+        # Folderless as its start makes it, and as its requested row keeps it for the result's receipt line.
+        folderless = scheduled_folderless(workspace, emission.get("resource_intent"), emission.get("place_bound"))
         facts["folder"] = (f"workspace_root={inline_path(workspace)}, one directory" if workspace else
                            ("none, folderless " + ("selected files" if selected else "task/artifact lineage"))
                            if folderless else "inherited repository/folder")
@@ -858,8 +857,8 @@ def _inherited_execution_allowance(ctx: ToolContext) -> Any:
 def _schedule_resource_intent(ctx: ToolContext, metadata: Dict[str, Any], workspace_root: str,
                               parent_workspace: Optional[dict] = None, project_id: str = "") -> Dict[str, Any]:
     """Resolve the requested child's resource scope once, before its requested row is persisted. A folder given is
-    the child's own choice; a real folderless scratch (``folderless_scratch_dir``, which a place's own work never
-    has) makes the child folderless. Otherwise work acting for a place (its turn, root, follow-up or helper;
+    the child's own choice; a real folderless scratch (``folderless_scratch_dir``, which a place's own work has only
+    when packaged) makes the child folderless. Otherwise work acting for a place (its turn, root, follow-up or helper;
     ``presence_caller_binding``) writes no intent of its own beyond an explicit one it carries (a folder, none or
     the system repository): its child keeps the place's binding, capabilities and default, never an inherited room
     default or a system repository nothing chose, wherever its parent's room has moved. For other work an inherited
@@ -1220,8 +1219,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             drive_root=str(child_drive) if child_drive is not None else "",
             child_drive_root=str(child_drive) if child_drive is not None else "",
             **child_facts,
-            # the call's access request, kept for its result's receipt line, outside its work order and event
-            requested_access=params.get("access"),
+            requested_access=params.get("access"),  # both for the result's receipt line only: no work order or event
+            scheduled_folderless=scheduled_folderless(workspace_root, resource_intent, PRESENCE_BINDING_AUTHORITY_KEY in evt),
             result="Subagent request queued. Awaiting supervisor acceptance.",
         )
     except Exception:

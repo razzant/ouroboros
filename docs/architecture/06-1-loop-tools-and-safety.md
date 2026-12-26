@@ -181,7 +181,7 @@ The host adds no regular questions, no self-check, no advice and no separate ste
 
 | Root | What it is | What a top-level task may do there |
 |---|---|---|
-| `active_workspace` | the task's workspace, else the Project's folder, else its scratch or my own repository (see "A folder that is missing") | everything |
+| `active_workspace` | the task's workspace, else the Project's folder, else scratch or my own repository (see "No folder") | everything |
 | `system_repo` | my own repository, also from within a Project | everything, within the Access level (see "Safety and runtime mode") |
 | `runtime_data` | the data folder where the task runs | read, write, edit |
 | `task_drive` | the task's own scratch, `task_drives/<task_id>/`, which is cleared after the work | read, write, run commands and services |
@@ -194,7 +194,9 @@ The host adds no regular questions, no self-check, no advice and no separate ste
 
 **A Project changes my place of work and nothing else.** My Constitution, my prompts and the rules of review are still read from my own repository, never from the Project. While I work on a separate body candidate, they come from the installed checkout.
 
-**A folder that is missing** keeps its address, and nothing is ever put in its place, least of all my repository. A direct conversation in the Project goes on with a note, a new queued task is refused unless a schedule starts it (§5), and a task whose folder vanished is held. In the missing folder a command is refused with `SHELL_CWD_BLOCKED`, while `write_file` creates the folder again. Work of a Project that has no folder, or work started with "no folder", uses its own scratch, and other work without a workspace uses my own repository. Helpers do not inherit scratch as a workspace. A helper with its own copy may still copy a Git repository out of the scratch of the task that starts it.
+**A missing folder** keeps its address: nothing, least of all my repository, replaces it. A direct conversation continues with a note, a new queued task is refused unless scheduled (§5), and a task whose folder vanished is held. A command there returns `SHELL_CWD_BLOCKED`; `write_file` recreates the folder.
+
+**No folder.** A Project without one uses task scratch. Main and places normally use my repository; in a Python package (§1), read-only to the editors, they use scratch. Reviewers keep the subject they were given (§6.10). Helpers never inherit scratch as a workspace, but can copy a repository out of it. `scheduled_folderless` tells both receipts where a session's inputs went, even after a change of installation.
 
 **One file, whatever it is called.** The resolver (`ouroboros/tools/tool_resolution.py`, `ouroboros/tool_access.py`) follows links and then checks that the result is still inside the chosen root. The checks and the tool use the same frozen result, so they judge the same file. An absolute path inside the chosen root means that same file, and one outside it is refused, except for reads of inherited places and saved results. `ToolContext.repo_path` and `ToolContext.drive_path` use the same resolver, from the active folder and from the task's data folder.
 

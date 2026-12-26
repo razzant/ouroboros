@@ -1444,6 +1444,30 @@ test('Web search opened cold follows the first read that lands, whoever made it,
     assert.deepEqual(facts(), ['openai', 'gpt-6', false, false, false], 'a read landing elsewhere does not rewrite the form being edited');
 });
 
+test('Retry keeps its place and the focus while it reads, and the page it brings takes that focus', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    fakeServer(env.routes, { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'gpt-5.2' });
+    const reads = gatedReads(env.routes), container = new NodeStub(), path = 'models/role/websearch';
+    const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings, openSettings() {}, state: { activePage: 'settings', settingsPath: path } } });
+    t.after(() => handle.unmount());
+    await settle();
+    await reads.answer(0, false);
+    const row = container.querySelector('[data-models-reading]'), [line, retry] = row.children;
+    const facts = () => [line.textContent, retry.hidden, env.document.activeElement === retry, reads.count()];
+    const press = () => retry.fire('click', { target: retry });
+    retry.focus();
+    await press();
+    await press();
+    assert.deepEqual(facts(), ['Reading…', false, true, 2], 'a second press while that read is out sends nothing');
+    await reads.answer(1, false);
+    assert.deepEqual(facts(), ['Could not be read', false, true, 2]);
+    await press();
+    await reads.answer(2);
+    assert.equal(row.hidden, true);
+    assert.ok(row.nextElementSibling.contains(env.document.activeElement), 'the first control of the form, not a hidden press');
+});
+
 test('Web search ends on the document the reader accepted when its own read answers late with an older one', async (t) => {
     forgetSettingRows();
     const env = setup(t);

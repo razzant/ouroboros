@@ -62,10 +62,11 @@ function rowHtml({ value, label }, active) {
  * rare rows, and a `solo` card is one row drawn as the card itself (its name the title, its meta the lead, its control
  * the body). Without `cards` the rows go straight into `host`, a part of a card the tab already has. The rows are read
  * when the tab comes on screen under either list (live_pages.js), painted after a save on any page and read again after
- * one of their own. `custom(row)` draws a custom control, `openDoor(row)` takes a door's press, `onSaved(rowId)` hears
- * this tab's own saves, and `words(settings)` says what a row adds from the last read: `{ [rowId]: { caption, value } }`,
- * the caption in its meta line and a door's value before its chevron. Answers `{ paint, dispose }`: `paint` says the
- * words again from the last settings read (a tab whose words also draw on its own read calls it after that read).
+ * one of their own. `custom(row, named)` draws a custom control (settingsRow), `openDoor(row)` takes a door's press,
+ * `onSaved(rowId)` hears this tab's own saves, and `words(settings)` says what a row adds from the last read:
+ * `{ [rowId]: { caption, value } }`, the caption in its meta line and a door's value before its chevron. Answers
+ * `{ paint, dispose }`: `paint` says the words again from the last settings read (a tab whose words also draw on its own
+ * read calls it after that read).
  */
 export function mountTabSettings(host, tab, { state, cards = null, custom = null, openDoor = null, words = null, onPaint = null, onSaved = null } = {}) {
     const page = tab;

@@ -76,6 +76,8 @@ STEPS: Dict[str, str] = {
     "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
                          "image, deploy a newer image."),
     "deploy_newer_ouroboros": "Ask the administrator of this deployment for a newer version of Ouroboros.",
+    "upgrade_ouroboros_package": ("Stop Ouroboros and upgrade its package. If you used uv, run uv tool upgrade ouroboros in a "
+                                  "terminal. Then start Ouroboros again."),
     "retry_self": "Ouroboros keeps trying by itself.",  # its next check is already set
     "restore_access": "Restore the existing access, for example by re-enabling the connection. Ouroboros keeps trying by itself.",
     "rebind_watch": "Ask Ouroboros to set up this subscription again with the connection or item you want to use.",

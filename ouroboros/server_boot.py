@@ -28,6 +28,7 @@ from ouroboros import store_switch
 from ouroboros.config import RESTART_NOTICE_SAVE_POLL_SEC, RESTART_NOTICE_SAVE_WAIT_SEC
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.host_notice import SAVED_QUEUE_WORDS as _SAVED_QUEUE_WORDS
+from ouroboros.launch_roots import packaged_body
 from ouroboros.server_entrypoint import bound_service_socket, finish_admitted_start
 from ouroboros.server_liveness import BOOT, HELD_WORDS, BootDocument
 from ouroboros.server_process import _embedded_uvicorn_server, log
@@ -819,6 +820,8 @@ def run_boot_update_check(fetch: bool, broadcast_ws_sync: Callable[[dict], Any],
     reason = result.get("reason")
     if reason in {"unknown_assisted_state", "colab_boot_source_mismatch", "foreign_colab_checkout", "managed update lock unavailable"}:
         status = {"check_ok": None if reason == "unknown_assisted_state" else False}
+    elif packaged_body(git_ops.current_repo_dir()):  # its installer updates it: nothing to check or to warn about
+        status = {"check_ok": None}
     else:
         repo = git_ops.current_repo_dir()
         refusal = (result.get("msg") or "Git checkout could not be verified") if reason == "git_checkout_unverified" else boot_checkout_refusal(repo)
@@ -1016,9 +1019,9 @@ def _defer_update_for_saved_queue(stopping: Callable[[], bool], *, body_stop: th
 def _owner_step(code: str, held: str = "") -> str:
     """The owner's step for ``code``, asked at each look. A newer queue under a pending update cannot take Update: its
     door refuses while the transaction is active, and only this boot's restore would finish that transaction; a
-    deployment its administrator replaces asks them for the newer version, as the engine floor does. A failed read
+    program another owner replaces names that owner's way, as the engine floor does. A failed read
     keeps ``held``, the step already said (#5136)."""
-    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.deployment_policy import newer_version_step
     from supervisor.update_merge import active_update_tx
 
     step = _SAVED_QUEUE_WORDS[code][1]
@@ -1027,7 +1030,7 @@ def _owner_step(code: str, held: str = "") -> str:
     try:
         if active_update_tx():
             return "restore_saved_queue"
-        return "deploy_newer_ouroboros" if body_replacement_refusal() else step
+        return newer_version_step()
     except Exception:
         return held or step
 

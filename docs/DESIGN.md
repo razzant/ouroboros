@@ -3609,12 +3609,12 @@ mark of its source and `Source · how it pays`, and a chevron; one line under th
 running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
 role of a list (Other work) is a row: its name over what it does, its value at the end.
 
-**No page-wide Save, no page draft.** Switches (including entries'), strips and choices write on press; typed
-values write on leaving the field. The line shows `Saved`, the prior value and `Undo` (secrets: `Saved` only).
-It names delays from the server: next model call or wake, new tasks (and the next owned Claudexor start), app or
-local model restart. Pending restart shows both values. A refusal keeps the typed text and says why. Raising
-Access, lowering a Safety level, opening to the network, turning automatic grants on, updating the local runtime
-past the verified version and removal ask first. Multi-field editors, a choice over a whole list (§5 “List
+**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur.
+Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy elsewhere even
+if a read replaces a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
+owned Claudexor start), app or local model restart. Pending restart shows both values. Refusal keeps text and
+says why. Ask before raising Access, lowering Safety, opening to the network, enabling automatic grants,
+updating the local runtime past the verified version or removing. Multi-field editors, whole lists (§5 “List
 editors”) and the owner's rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,

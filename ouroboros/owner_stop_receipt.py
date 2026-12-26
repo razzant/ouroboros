@@ -114,6 +114,51 @@ def _observed_text(detail: Mapping[str, Any]) -> tuple:
     return summary, "unknown", "summary" if summary else ""
 
 
+_COST_FACTS = ("cost_usd", "cost_final", "cost_partial", "cost_estimated", "cost_unread")
+
+
+def _stated_cost(cost: Mapping[str, Any]) -> dict:
+    """The amount with what qualifies it: a known part, an estimate, or a ledger to be read again (``cost_unread``)."""
+    known = cost["cost_usd"] is not None
+    return {"cost_usd": cost["cost_usd"], "cost_final": cost["cost_final"],
+            **{key: True for key in ("cost_partial", "cost_estimated") if known and cost.get(key)},
+            **({"cost_unread": True} if cost.get("cost_unread") else {})}
+
+
+def booked_run_ids(receipt: Any) -> list:
+    """The runs whose booked amount this stored receipt states or could not read."""
+    return [] if not isinstance(receipt, Mapping) else [
+        str(run["run_id"]) for run in _all_runs(receipt) if _states_booked_amount(run)]
+
+
+def _states_booked_amount(run: Mapping[str, Any]) -> bool:
+    money = run.get("accounting")
+    return bool(run.get("run_id") and isinstance(money, Mapping) and money.get("ledger_recorded")
+                and (money.get("cost_usd") is not None or money.get("cost_unread")))
+
+
+def restate_run_costs(receipt: Any, costs: Mapping[str, Any]) -> Any:
+    """``receipt`` with the cost of every run in ``costs`` as its ledger row states it; nothing else of it changes."""
+    if not isinstance(receipt, Mapping) or not costs:
+        return receipt
+
+    def runs(rows: Any) -> Any:
+        return [{**run, "accounting": {**{key: value for key, value in run["accounting"].items() if key not in _COST_FACTS},
+                                       **_stated_cost(costs[str(run["run_id"])])}}
+                if isinstance(run, Mapping) and str(run.get("run_id") or "") in costs
+                and isinstance(run.get("accounting"), Mapping) else run
+                for run in rows] if isinstance(rows, list) else rows
+
+    def child(row: Any) -> Any:
+        custody = row.get("custody") if isinstance(row, Mapping) else None
+        return {**row, "custody": {**custody, "terminal_runs": runs(custody["terminal_runs"])}} if isinstance(
+            custody, Mapping) and "terminal_runs" in custody else row
+
+    children = receipt.get("children")
+    return {**receipt, **({"runs": runs(receipt["runs"])} if "runs" in receipt else {}),
+            **({"children": [child(row) for row in children]} if isinstance(children, list) else {})}
+
+
 def retained_run_facts(root: Any, row: Any) -> dict:
     """One terminal run's facts: recorded custody plus ONE read of its retained observation.
 
@@ -131,8 +176,10 @@ def retained_run_facts(root: Any, row: Any) -> dict:
         "route_id": row.route_id, "reason": row.terminal_reason, "superseded_by": row.superseded_by,
         "accounting": {
         "settled": bool(row.settled), "ledger_recorded": bool(row.ledger_recorded),
-        "cost_usd": row.cost_usd if row.spend_disclosed else None,
-        "cost_final": bool(row.spend_disclosed and not row.spend_estimated and not row.cost_partial)},
+        **_stated_cost({  # custody's own copy; the capture puts the ledger row over it for every booked run
+            "cost_usd": row.cost_usd if row.spend_disclosed else None, "cost_partial": row.cost_partial,
+            "cost_estimated": row.spend_estimated,
+            "cost_final": bool(row.spend_disclosed and not row.spend_estimated and not row.cost_partial)})},
         "patch": {"captured": bool(row.patch_captured),
                   "disposition": row.patch_disposed or "not_recorded",
                   "apply_pending": bool(row.patch_apply_pending)},
@@ -189,15 +236,17 @@ def retained_run_facts(root: Any, row: Any) -> dict:
     return facts
 
 
-def _enriched(root: Any, rows: Any, state: Mapping[str, Any], *, owner_task_id: str = "") -> list:
-    """Published receipt rows plus Wrap up's facts for each run the addressed snapshot holds."""
+def _enriched(root: Any, rows: Any, state: Mapping[str, Any], held: dict, *, owner_task_id: str = "") -> list:
+    """Published receipt rows plus Wrap up's facts for each run the addressed snapshot holds, kept in ``held``."""
     enriched = []
     for run in rows if isinstance(rows, list) else []:
         if not isinstance(run, Mapping):
             continue
         entry = state.get(str(run.get("run_id") or ""))
         item = {**run, **retained_run_facts(root, entry)} if entry is not None else dict(run)
-        if entry is None:
+        if entry is not None:
+            held[entry.run_id] = entry
+        else:
             item["gaps"] = [*item.get("gaps", []), "custody_snapshot_unavailable"]
         if owner_task_id and not item.get("owner_task_id"):
             item["owner_task_id"] = owner_task_id
@@ -340,6 +389,8 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
         record_terminal_reconciliation,
         terminal_custody_disclosure,
     )
+    from ouroboros.delegate_custody_usage import stated_session_costs
+    from ouroboros.execution_domain import is_peer_ref
     from ouroboros.outcome_ending import outcome_ending
     from ouroboros.project_dialogue import TASK_CAUSE_PHRASES, _completion_verdict, outcome_phase
     from ouroboros.task_results import load_task_result
@@ -354,13 +405,13 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
                     "unreconciled": ["delegated_run_state_unknown:snapshot_unavailable"]}, {}
         return terminal_custody_disclosure(root, tid, snapshot=snapshot), snapshot.get("state") or {}
 
-    pred_runs = []
+    pred_runs, held = [], {}
     for pred_id in predecessors:
         try:
             pred_stored = load_task_result(root, pred_id) or {}
             pred_audit, pred_state = audited(pred_id)
             pred_custody = _merge_current_receipts(pred_stored, pred_audit, addressed=True)
-            pred_runs.extend(_enriched(root, pred_custody.get("terminal_runs"), pred_state, owner_task_id=pred_id))
+            pred_runs.extend(_enriched(root, pred_custody.get("terminal_runs"), pred_state, held, owner_task_id=pred_id))
             if pred_audit.get("audit_status") != "ok" or not pred_stored:
                 gap = gap or "predecessor_receipt_unavailable"
             if pred_stored:
@@ -376,7 +427,7 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
         stored_root = {}
         gap = gap or "task_result_unavailable"
     merged_root_audit = _merge_current_receipts(stored_root, audit, addressed=True)
-    own_runs = _enriched(root, merged_root_audit.get("terminal_runs"), state, owner_task_id=physical_id)
+    own_runs = _enriched(root, merged_root_audit.get("terminal_runs"), state, held, owner_task_id=physical_id)
     seen_runs = {str(r.get("run_id") or "") for r in own_runs if isinstance(r, Mapping)}
     runs = [*(r for r in pred_runs if str(r.get("run_id") or "") not in seen_runs), *own_runs]
     children = []
@@ -419,7 +470,7 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
             custody = (published if isinstance(published, Mapping) and published
                        else _merge_current_receipts(stored, child_audit, addressed=True))
             child["custody"] = {**custody, "terminal_runs": _enriched(
-                root, custody.get("terminal_runs"), child_state, owner_task_id=tid)}
+                root, custody.get("terminal_runs"), child_state, held, owner_task_id=tid)}
             if child_audit.get("terminal_runs") and not published:  # readers advertised, publication unconfirmed
                 child["gap"] = "receipt_publication_unconfirmed"
             if not stored:
@@ -436,9 +487,12 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
             and audit.get("audit_status") == "ok" and not gap and not previous):
         return audit
     known = {"task_id": stop[0], "request_id": stop[1]} if len(stop) == 2 and all(stop) else previous.get("stop")
-    receipt = merge_stop_receipt(previous, {
+    # One ledger read answers for every booked run of the capture; a run without a row keeps custody's own copy.
+    costs = stated_session_costs(root, [
+        entry for entry in held.values() if entry.ledger_recorded and not is_peer_ref(entry.engine_ref)])
+    receipt = merge_stop_receipt(previous, restate_run_costs({
         "task_id": physical_id, "children": children, "runs": runs, "full_source": result_read(physical_id),
-        **({"gap": gap} if gap else {}), **({"stop": dict(known)} if known else {})})
+        **({"gap": gap} if gap else {}), **({"stop": dict(known)} if known else {})}, costs))
     audit[FIELD] = receipt
     record_terminal_reconciliation(root, physical_id, audit)
     try:
@@ -447,6 +501,13 @@ def capture_receipt(root: Any, task_id: str, descendants: Mapping[str, str], *, 
         published = {}
     if (published.get("delegate_terminal_reconciliation") or {}).get(FIELD) != audit[FIELD]:
         audit[FIELD]["publication_gap"] = "receipt_publication_unconfirmed"
+    if any(cost.get("cost_unread") for cost in costs.values()):
+        from ouroboros.delegate_custody_current import owe_cost_refresh
+
+        try:
+            owe_cost_refresh(root, physical_id)  # its closing receipts may be paid already, and then nothing re-reads this
+        except Exception:
+            log.warning("Wrap up of %s keeps a cost its ledger could not state", physical_id, exc_info=True)
     return audit
 
 
@@ -618,7 +679,7 @@ def _run_line(row: dict) -> str:
     if money.get("settled") is False:
         parts.append("accounting not settled")
     if amount is not None and not money.get("cost_final"):
-        parts.append("cost not final")
+        parts.append("this is the known part, the rest unknown" if money.get("cost_partial") else "cost not final")
     if capture and not patch.get("captured") and not capture.get("result_lost"):
         parts.append("capture receipt unconfirmed")
     if patch.get("apply_pending"):
@@ -845,8 +906,10 @@ def _owner_run(run: Mapping[str, Any], prefix: str, *, details: bool = False) ->
     money = run.get("accounting") or {}
     amount = money.get("cost_usd")
     known = isinstance(amount, (int, float)) and not isinstance(amount, bool)
-    facts.append((f"cost {'' if money.get('cost_final') else 'about '}{{amount}}", {"amount": _usd(amount)})
-                 if known else ("cost unknown", {}))
+    words = ("cost {amount}" if money.get("cost_final") else "cost about {amount}" if not money.get("cost_partial") else
+             "estimated part of the cost {amount}, the rest unknown" if money.get("cost_estimated") else
+             "known part of the cost {amount}, the rest unknown")
+    facts.append((words, {"amount": _usd(amount)}) if known else ("cost unknown", {}))
     if money.get("settled") is False:
         facts.append(("accounting not settled", {}))
     facts.extend((_GAP_WORDS[gap], {}) for gap in (run.get("gaps") if isinstance(run.get("gaps"), list) else [])

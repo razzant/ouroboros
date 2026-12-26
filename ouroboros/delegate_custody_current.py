@@ -942,6 +942,18 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
     return owed
 
 
+def owe_cost_refresh(root, task_id: str) -> None:
+    """Owe ``task_id`` the ordinary cost refresh for a cost its stored result could not read. The ordinal is a new one:
+    a refresh already paying an earlier revision must not close this one."""
+    from ouroboros.delegate_invocation import ORDINAL
+
+    with store.open_store(root, write=True) as txn:
+        ordinal = int(txn.meta(ORDINAL) or 0) + 1
+        txn.set_meta(ORDINAL, ordinal)
+        debt = txn.get_row("delegated_runs", task_id) or {"task_id": task_id}
+        txn.put_row("delegated_runs", task_id, {**debt, "cost_revision": ordinal})
+
+
 def _cost_targets(event, state, invocation_row):
     """Custody-only changes owe own/root cost refresh, even without a money row."""
     from ouroboros import delegate_custody as c

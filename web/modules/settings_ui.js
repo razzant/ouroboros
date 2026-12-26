@@ -14,7 +14,7 @@ import { fmt } from './i18n.js';
 import { mountInterfaceSize } from './interface_size.js';
 import { getNotifier } from './notifications.js';
 import { bindAutostartControl } from './settings_autostart.js';
-import { CODECS, HIDDEN_WHEN, bindSettingRows, paintWithRow, settingsRow, settingsSnapshot } from './settings_controls.js';
+import { CODECS, CONFIRMS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, commitSetting, inTurn, isKeyMask, landed, paintWithRow, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { readSkills, skillFormTitle, skillForms } from './settings_extension_forms.js';
 import { bindLanguageSettings, languageBlockHtml } from './settings_language.js';
 import { registerSettingsPage } from './settings_pages.js';
@@ -219,8 +219,15 @@ function mountAppearance(container) {
         + languageBlockHtml();
     globalThis.ouroTheme?.mount();
     // The desktop app says where it keeps this device's choices (a fact of the app, which is not updated with the core).
-    const disposers = [mountInterfaceSize(container), bindLanguageSettings(container), mountDesktopShell(container)];
-    return { unmount() { disposers.forEach((dispose) => dispose()); } };
+    const language = bindLanguageSettings(container);
+    const disposers = [mountInterfaceSize(container), language, mountDesktopShell(container)];
+    // A page kept for a language being described stood outside the document, where theme.js paints no strip.
+    const onShown = (event) => { if (event.detail?.path === 'appearance') globalThis.ouroTheme?.mount(); };
+    globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
+    return { unsaved: language.unsaved, unmount() {
+        disposers.forEach((dispose) => dispose());
+        globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onShown);
+    } };
 }
 
 /* ---- Notifications ------------------------------------------------------------------------------------------------- */
@@ -325,22 +332,48 @@ const hostChoice = (host) => {
     const text = String(host ?? '').trim().toLowerCase();
     return /^(|localhost|127(\.\d+){3}|::1|\[::1\])$/.test(text) ? '127.0.0.1' : /^(0\.0\.0\.0|::|\[::\])$/.test(text) ? '0.0.0.0' : text;
 };
-let typedPassword = '';  // the password typed on this visit of the page, until an opening write carried it
 CODECS.network = {
     read: (settings) => (settings ? hostChoice(settings[HOST_KEY]) : undefined),
-    // Opening to the network carries the password typed beside it in the same write: the server wants one with it.
-    // (The Password row also saves itself when its field is left; the same value twice changes nothing.)
-    body: (value) => {
-        const password = value === '0.0.0.0' ? typedPassword : '';
-        typedPassword = '';
-        return { [HOST_KEY]: value, ...(password ? { [PASSWORD_KEY]: password } : {}) };
-    },
+    body: (value, { password }) => ({ [HOST_KEY]: value, ...(password ? { [PASSWORD_KEY]: password } : {}) }),
     running: (settings) => {
         // The address in force while the saved one waits for a restart, as one of the two choices.
         const applied = settings?._meta?.restart_state?.running?.[HOST_KEY];
         return applied === undefined ? undefined : hostChoice(applied);
     },
 };
+let passwordNode = null, passwordEdits = 0;  // the shown page's password row, and the number of the draft in its field
+/** The password typed on that row and not saved yet: what stands in its open field, the only copy (a password once saved
+ *  leaves it). '' while the row or the field is put away, and for the server's own mask, which a save passes over. */
+function unsavedPassword() {
+    const field = passwordNode?.querySelector('[data-secret-field]');
+    const text = !field || field.hidden || passwordNode.hidden ? '' : passwordNode.querySelector('[data-setting-control]').value;
+    return isKeyMask(PASSWORD_KEY, text) ? '' : text;
+}
+// Opening to the network carries that password in the same request: the server wants one with it. The draft that stands
+// there as My network is pressed belongs to that press and goes with its yes; an Undo and a closing have none to send.
+// The press keeps that draft's number and no copy of its text: the same text typed again is another draft.
+CONFIRMS.openWithPassword = (row, next, current, ask) => {
+    const draft = unsavedPassword() && passwordEdits, asked = CONFIRMS.openNetwork(row, next, current, ask);
+    return asked === true || asked.then((yes) => yes && { draft });
+};
+// The request takes the password's turn too: a save of its own still out is answered before it, a newer text goes after it.
+WRITERS.network = (row, value, options) => {
+    const { draft } = options.answer || {};
+    if (draft === undefined) return WRITERS.generic(row, value, options);
+    return inTurn(PASSWORD_KEY, (own) => {
+        const password = draft === passwordEdits ? unsavedPassword() : '';  // saved by itself, erased or edited since: not sent
+        const sent = WRITERS.generic({ ...row, password }, value, options);
+        if (password) void commitSetting(rowById(PASSWORD_KEY), password, { carriedBy: sent.then((outcome) => carried(outcome, own)) });
+        return sent;
+    });
+};
+GUARDED_WRITERS.add('network');  // the address keeps its Undo
+/** How an opening ended for the password it carried. One that wrote nothing leaves the text, and what its own save said. */
+function carried(outcome, own) {
+    const state = landed(outcome) || outcome.code === 'no_changes' ? 'saved' : outcome.state;
+    if (state === 'saved' || state === 'unknown') return { state, effect: 'now', withheld: 'secret', message: '', code: '' };
+    return own && !landed(own) ? own : { ...outcome, state: 'refused' };
+}
 /** The address other devices type, from a settings read's `_meta`: `{ url, copy, note, warning }` (the row's one line,
  *  and the server's warning about it), or null while only this computer reaches it. */
 export function lanAddress(meta) {
@@ -354,7 +387,7 @@ HIDDEN_WHEN.noLanAddress = (settings) => !lanAddress(settings?._meta);
 
 /** The network rows as a read leaves them (pure): the password row says what an unset one means (a set one says Saved
  *  in its place, settings_secrets.js), and a listener the way Ouroboros was started decides is said in place of what
- *  each choice would mean. */
+ *  each choice would mean. This page's address is asked about and written with the password typed beside it. */
 export function tuneComputerRows(rows, settings, row = (id) => rows.find((each) => each.id === id)) {
     const host = row(HOST_KEY);
     const password = row(PASSWORD_KEY);
@@ -364,6 +397,7 @@ export function tuneComputerRows(rows, settings, row = (id) => rows.find((each) 
     const listens = hostChoice(meta.bind_host);
     const pending = CODECS.network.running(settings) !== undefined;
     const outside = Boolean(settings) && Boolean(meta.bind_host) && listens !== saved && !pending;
+    Object.assign(host, { writer: 'network', confirm: 'openWithPassword' });
     host.control = { ...base.control, options: base.control.options.map((option) => (outside
         ? { ...option, note: fmt('It listens on {host} now: the way Ouroboros was started sets that, not this choice.', { host: meta.bind_host }) } : { ...option })) };
     host.meta = settings && !base.control.options.some((option) => option.value === saved) ? fmt('Listens on {host}: set outside Settings.', { host: saved }) : '';
@@ -424,9 +458,11 @@ const mountComputer = rowsPage('computer', {
         hook(container, 'OUROBOROS_DESKTOP_KEEP_RUNNING', '[data-setting-result]', 'data-background-status');
         const background = hook(container, 'OUROBOROS_DESKTOP_KEEP_RUNNING', '', 'data-background-row');
         if (background) background.hidden = true;
-        // Heard before the row helper takes the change and empties the field it saved.
-        const onTyped = (event) => { if (event.target?.id === `setting-${PASSWORD_KEY}` && event.target.value) typedPassword = event.target.value; };
-        container.addEventListener('change', onTyped, true);
+        const node = passwordNode = rowNode(container, PASSWORD_KEY);
+        // An edit makes another draft, and so does drawing the page again: its field may come back with an older text.
+        const onEdit = (event) => { if (event.target?.closest?.('[data-secret-row]')) passwordEdits += 1; };
+        passwordEdits += 1;
+        container.addEventListener('input', onEdit);
         // A password write that landed puts its field away (Remove writes '' through the row's own queue).
         const password = bindSecretRows(container, { rowOf: rowById, ask: ctx.ask });
         passwordRows.set(container, password);
@@ -435,8 +471,8 @@ const mountComputer = rowsPage('computer', {
         const disposers = [bindAutostartControl(container), bindNetworkHintCopy(container),
             bindWindowsHosting(container, { ask: ctx.ask || openConfirmDialog, copy: copyTextWithToast })];
         return () => {
-            typedPassword = '';
-            container.removeEventListener('change', onTyped, true);
+            if (passwordNode === node) passwordNode = null;
+            container.removeEventListener('input', onEdit);
             globalThis.window?.removeEventListener?.('ouro:settings-updated', onSaved);
             password.dispose();
             disposers.forEach((dispose) => dispose());

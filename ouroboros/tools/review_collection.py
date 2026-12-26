@@ -902,13 +902,14 @@ def _directories_without_entry(repo, names):
 def _unchanged_now(repo, names):
     """Of ``names``, those that differ from HEAD neither in the index nor on disk: tracked and clean, or absent from
     both (a directory Git stages as no entry there is none, ``_directories_without_entry``). An ignored file on disk
-    still differs, so staging answers for it as for any explicit selection."""
+    still differs, so staging answers for it as for any explicit selection; so may all that lies in an unread folder."""
     from ouroboros.mutation_attribution import _git_status_paths, _run_git
 
     changed, tracked = set(_git_status_paths(repo)), set(_run_git(repo, "ls-files", "-z").split("\0"))
-    gone = set(_directories_without_entry(repo, [name for name in names if name not in changed and name not in tracked]))
-    return [name for name in names if name not in changed
-            and (name in tracked or not os.path.lexists(repo / name) or name in gone)]
+    folders = tuple(name for name in changed if name.endswith("/"))
+    names = [name for name in names if name not in changed and not name.startswith(folders)]
+    gone = set(_directories_without_entry(repo, [name for name in names if name not in tracked]))
+    return [name for name in names if name in tracked or not os.path.lexists(repo / name) or name in gone]
 
 
 def replaced_by_directories(ctx, paths):

@@ -21,6 +21,7 @@ import subprocess
 import urllib.parse
 from typing import Iterable, List, Optional, Tuple
 
+from ouroboros.launch_roots import packaged_body
 from ouroboros.repo_remotes import (
     AUTOMATIC_PUSH_KEY, PERSONAL_REMOTE_NAME, OriginEndpoints, automatic_push_off, check_github_origin_url,
     github_copy_transport_refusal, github_https_scope as _https_scope, github_repo_slug, github_url_slug,
@@ -272,12 +273,31 @@ def refresh_personal_remote_token(repo_slug: str, token: str, previous: str = ""
     return True, ""
 
 
+# Revoking ends every copy, an older line in Git's shared store included. That store also holds the user's own entries, so
+# the only file named for deletion is the application's (_credential_file).
+_CHECKOUT_KEEPS_TOKEN = (
+    "If a source checkout has used this data, it may still keep its own copy of the GitHub token and push with it. An "
+    "installed package cannot delete that copy.\n\nRevoke the token on GitHub (Developer settings › Personal access tokens), "
+    "so that no copy of it works.\n\nTo delete the copy as well, run git rev-parse --git-common-dir in that "
+    "checkout and delete only ouroboros-code-copy.credentials from the folder it prints.")
+
+
+def removal_warnings() -> dict:
+    """``{setting key: words}`` for the question asked before a removal: what it leaves behind, as the save says after."""
+    return {"GITHUB_TOKEN": _CHECKOUT_KEEPS_TOKEN} if packaged_body() else {}
+
+
 def follow_settings_save(current: dict, previous: dict, changed: list) -> List[str]:
     """What a settings save changes in Git, as warnings for what failed. A token reaches only the credential the
-    application stored, never a remote: connecting, creating or repointing a copy has its own preview."""
+    application stored, never a remote: connecting, creating or repointing a copy has its own preview. An installed
+    package has no Git to change; a checkout on this data stores the saved token at its own start and keeps a removed
+    one, so every removal says how to end it."""
+
     def text(values: dict, key: str) -> str:
         return str(values.get(key) or "").strip()
 
+    if packaged_body(_go().REPO_DIR):
+        return [words for key, words in removal_warnings().items() if key in changed and not text(current, key)]
     warnings: List[str] = []
     repo = text(current, "GITHUB_REPO")
     try:

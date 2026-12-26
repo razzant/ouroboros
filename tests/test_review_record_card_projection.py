@@ -263,7 +263,8 @@ def test_pool_facts_reach_the_card_in_words_while_an_older_record_projects_as_be
 
 @pytest.mark.parametrize("surface", ["change", "plan"])
 @pytest.mark.parametrize("price", ["exact", "partial", "unpriced", "included", "unbooked", "unfinished", "invalid",
-                                  "estimated", "unknown-positive", "invalid-zero", "no-placeholder", "cash", "paid_credits"])
+                                  "estimated", "unknown-positive", "invalid-zero", "no-placeholder", "cash", "paid_credits",
+                                  "unclassified", "unchosen-speed"])
 def test_mixed_review_card_separates_observed_session_cash_from_its_route(surface, price):
     from ouroboros.plan_intention_ledger import _ledger_seat
     from ouroboros.review_execution import ReviewRouteKind
@@ -287,9 +288,11 @@ def test_mixed_review_card_separates_observed_session_cash_from_its_route(surfac
         bill = {"cashKnowledge": "estimated" if price == "estimated" else "exact",
                 "cashUsd": -0.37 if price == "invalid" else 0.37}
     attempt = {"attemptId": "a01", "usageCost": bill}
-    if price in {"included", "cash", "paid_credits"}:
-        attempt["processingCostBasis"] = {"kind": price}
-        bill["unknownUsd"] = 0 if price == "paid_credits" else 0.89
+    if price in {"included", "unclassified", "cash", "paid_credits"}:
+        attempt["processingCostBasis"] = {"kind": "included" if price == "unclassified" else price}
+        bill["unknownUsd"] = 0.89 if price in {"unclassified", "cash"} else 0
+    if price == "unchosen-speed":  # an ordinary Codex seat: the engine marks no plan work and calls the total unknown
+        attempt["processingCostBasis"] = {"kind": "unknown", "debit": "unobserved"}
     if price in {"exact", "partial", "unpriced", "estimated"}:
         attempt["creditAdmissions"] = [admission]
     session_usage = session_usage_chain("run-observed", requested_route="codex=selected",
@@ -297,7 +300,7 @@ def test_mixed_review_card_separates_observed_session_cash_from_its_route(surfac
         summary={"state": "running" if price == "unfinished" else "succeeded",
                  "spendUsd": 0.37 if price == "exact" else None, "spendEstimated": price != "exact"},
         attempt_execution=[attempt, {}] if price == "partial" else [attempt],
-        previous=[], ledger_recorded=price != "unbooked")
+        budget={"cashKnowledge": "unknown"} if price == "unchosen-speed" else None, previous=[], ledger_recorded=price != "unbooked")
     kind, cash = {"exact": ("measured", .37), "included": ("subscription", None),
                   "no-placeholder": ("subscription", None)}.get(price, ("unknown", None))
     if price in {"included", "unpriced", "cash", "paid_credits"}:
@@ -332,6 +335,11 @@ def test_mixed_review_card_separates_observed_session_cash_from_its_route(surfac
     assert ("Wave total: $0.79" if price == "exact" else
             "Wave total: $0.42 · 1 seat on a subscription" if subscriptions else
             "Wave total: $0.42 for the priced seats · 1 seat cost unknown") in shown
+    if price in {"included", "unchosen-speed"}:  # beside a paid earlier operation only the unknown one leaves a gap
+        record["rows"][0]["prior_operations"] = [{"operation_id": "earlier", "cost_kind": "measured", "cost_usd": 0.37}]
+        partial = {"partial": True} if unknown else {}
+        assert ledger_record_panel(record)["cost"] == {
+            "usd": 0.79, "seats": {"usd": 2 - unknown, "subscription": 0, "unknown": unknown}, **partial}
     if price == "exact":
         # The prior writer labelled even this measured number by its route. A
         # bound saved run was positive evidence; the requested Codex slot alone never was.
