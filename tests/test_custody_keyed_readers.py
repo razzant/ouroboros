@@ -959,6 +959,7 @@ def _consumer_decodes(root):
     from ouroboros.delegate_shared import orphan_disposition_status, retry_result_status
     from ouroboros.delegate_terminal import refresh_disposed_reconciliation
     from ouroboros.tools.registry import ToolContext
+    from ouroboros.worktree_removal import runs_of_snapshot
 
     reader = ToolContext(repo_dir=root / "repo", drive_root=root)
     reader.task_id = "reader"
@@ -973,7 +974,7 @@ def _consumer_decodes(root):
         "read answer": lambda: _read_answer(root),
         "disposed refresh": lambda: refresh_disposed_reconciliation(root, "run-disposed", reader_task_id="owner"),
         "refused start": lambda: _refused_start(root, "snap-1"),
-        "folder copy": lambda: current.runs_of_snapshot(root, "snap-2"),
+        "folder copy": lambda: runs_of_snapshot(root, "snap-2"),
         "payload inventory": lambda: current.payload_snapshot(root),
         "every row (old input)": lambda: custody.replay(root),
     }

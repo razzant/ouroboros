@@ -851,7 +851,7 @@ def _retire_orphaned_registration(ctx: ToolContext, gateway: Any, project_id: st
     A registration another start or run on its engine still uses stays, its retirement
     owed to the registration duty (``delegate_registration_policy.retire_unstarted``).
     """
-    from ouroboros.delegate_custody_current import runs_of_snapshot
+    from ouroboros.worktree_removal import runs_of_snapshot
 
     if snapshot_id and definite_refusal and not runs_of_snapshot(  # a continuation's predecessor snapshot stays its run's
             custody.custody_root(ctx), snapshot_id):
