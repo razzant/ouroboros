@@ -747,7 +747,8 @@ def unvoted_output(actor, message):
     """#3813: the one owner of which masked words of its own a seat carries to its room, from the message its
     durable producer receipt kept and never written back into that receipt. A seat whose verdict the Light model read
     from a story keeps that story as its answer, Light's reading (the receipt's ``content``) after it: the saved outcome
-    is what votes, and whoever opens the answer can compare the two. A seat that voted nothing carries a stopped run's partial output
+    is what votes, and whoever opens the answer can compare the two. A seat that told its verdict in words and then gave
+    the form itself (``native_transcript``) keeps both the same way. A seat that voted nothing carries a stopped run's partial output
     (``stopped_partial``), or both texts of a pair read without a combined verdict (``paired_output``: its final and
     its earlier answer, each masked whole or as its named gap, whatever method left it without one). While the
     earlier answer is still owed, the pair shows nothing yet; a final blocker's pair (``paired_final_blocker``) rides
@@ -764,6 +765,8 @@ def unvoted_output(actor, message):
         if told := unvoted_words({"paired_output": {"final": {"text": story}, "earlier": earlier if attested else {}}}):
             actor.raw_text = redact_projection(
                 f"{told}\n\nThe Light model read it as:\n\n```json\n{message.get('content') or ''}\n```").value
+    elif actor.outcome and usage.get("verdict_method") == "strict" and message.get("native_transcript") not in (None, "", message.get("content")):
+        actor.raw_text = redact_projection(message["native_transcript"]).value
     unvoted_pair = actor.status == "empty" or (usage.get("verdict_method") == "paired_final_blocker"
                                                and actor.status not in {"error", "not_dispatched"})
     if unvoted_pair and attested and not usage.get("earlier_answer_read_pending"):

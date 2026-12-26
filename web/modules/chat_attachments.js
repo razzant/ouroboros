@@ -299,12 +299,13 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
         onLayout();
     }
 
+    // Answers whether it took the files; a refusal has said why.
     function stage(files) {
         const incoming = Array.from(files || []).filter(Boolean);
-        if (!incoming.length) return;
+        if (!incoming.length) return false;
         if (uploading) {
             showToast('Wait for the current upload to finish before changing attachments.', 'error');
-            return;
+            return false;
         }
         pending = pending.concat(incoming.map((file) => ({
             id: (globalThis.crypto && typeof crypto.randomUUID === 'function')
@@ -316,6 +317,7 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
         })));
         onChange();
         render();
+        return true;
     }
 
     function setUploading(flag) {

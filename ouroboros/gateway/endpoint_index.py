@@ -98,6 +98,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/tasks",
     "GET /api/tasks/{task_id}",
     "GET /api/tasks/{task_id}/artifacts/{name}",
+    "GET /api/tasks/{task_id}/window-preview",
+    "POST /api/tasks/{task_id}/window-preview",
     "GET /api/tasks/{task_id}/reviews",
     "GET /api/tasks/{task_id}/reviews/skill/{job_id}",
     "GET /api/tasks/{task_id}/reviews/{record_id}/{seat_id}",
@@ -522,6 +524,28 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="task_id is the operation identity; 503 status unconfirmed is an unknown outcome: never resend under a new id"),
     "GET /api/tasks": Shape("200:TaskListResponse 503:ErrorResponse", query="status limit queue_only"),
     "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse", query="review_wait quiz_id"),
+    "GET /api/tasks/{task_id}/window-preview": Shape(
+        "200:file 204,403,409,503:empty", query="attempt room session after",
+        headers="X-Window-Preview! X-Profile-Scope!",
+        note="local desktop owner only; live image/png with X-Window-Frame ASCII JSON on 200; "
+             "204 with the same header when the current sequence equals after; "
+             "204 with X-Window-Preview-State: blank and X-Window-Preview-Hold ASCII JSON, no X-Window-Frame, "
+             "when there is no picture to show; either header may include hold_scope "
+             "(64 lowercase hex digits, one PID in this tool loop) for reminders; "
+             "503 with X-Window-Preview-State: withheld hides both pictures; all no-store"),
+    "POST /api/tasks/{task_id}/window-preview": Shape(
+        "200:file|json 400,403,409,503:empty",
+        "WindowPreviewGuideRequest|WindowPreviewLocateRequest|"
+        "WindowPreviewTakeOrClearRequest|WindowPreviewVerifyOrGiveRequest",
+        query="attempt room session after",
+        headers="X-Window-Preview! X-Profile-Scope! Content-Type!",
+        note="local desktop owner only. Send at most 1024 bytes of UTF-8 JSON with exactly the keys for one op, "
+             "each once. Integer ranges are 1 <= seq < 2**63, 0 <= x,y < 2**31 and 0 <= hold_generation < 2**53. "
+             "A successful guide returns the exact dated PNG with X-Window-Frame. Other commands return JSON. "
+             "Verify checks an existing hold; "
+             "a typed command refusal returns JSON with ok:false; a Guide 503 may also withhold both pictures as above; "
+             "a 403, 409 or 503 with X-Window-Preview-State: unconfirmed means that the command left and got no whole "
+             "answer, so it may still take effect; all no-store"),
     "GET /api/tasks/{task_id}/artifacts/{name}": Shape(
         "200,206:file 400,404,409,410,500,503:ErrorResponse", query="relpath archive source letter", headers="Range",
         note="Range supported; x-ouroboros-artifact-sha256 when the bytes are verified; ?letter=<letter id> with "

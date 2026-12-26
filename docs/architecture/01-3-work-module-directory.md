@@ -64,6 +64,7 @@ ouroboros/mcp_oauth.py — keeps and renews the sign-in to a remote MCP server (
 ouroboros/oauth_engine.py — runs the OAuth steps for MCP servers and skill services, from registration to revocation (§13 "Service sign-in")
 ouroboros/tools/mcp_sign_in.py — registers `remote_mcp_sign_in`: gets my human the sign-in link, finishes the sign-in or signs out
 ouroboros/mcp_task_session.py — keeps one stdio MCP server process for the calls of a running task (`task_session`)
+ouroboros/window_preview.py — carries pictures and commands of the Window panel between the gateway and a window server through a private socket; names the open windows of a task (`attach_offers`)
 ouroboros/mcp_browser_guard.py — tells an MCP browser server whether a page, script or request may go; admits uploads, at most 16 files and 20 MiB
 ouroboros/mcp_result_images.py — saves the images and files an MCP server returns; masks secrets in text, not in the bytes
 ouroboros/watch_reader.py — repeats one exact read of a skill or MCP server for a watching schedule, without a model (§5 "Schedules and follow-ups")
