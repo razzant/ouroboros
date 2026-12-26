@@ -657,7 +657,7 @@ SUBAGENT_INTENT_FIELDS: tuple[str, ...] = (
     # policy remains that could land the child elsewhere.
     "required_model_lane",
     "requested_executor",
-    # A writer's explicit placement (``schedule_subagent(workspace="in_place")``, owner 25.10 Q2-A).
+    # A writer's named placement (``schedule_subagent(workspace=...)``, owner 25.10 Q2-A); absent, the start decides.
     "workspace",
     # A session child's selected task documents for its first start (DELEGATED_ADMISSION §3a):
     # the relpaths, reuse/new, and the one new-import intent saved when the parent chose new.

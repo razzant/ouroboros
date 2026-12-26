@@ -121,13 +121,16 @@ def _append_or_merge_user_content(
     digests on (the loop's ToolContext). Merge only when that recorded send
     proves the tail absent; an unknown or sent tail stays intact. ``kind`` types
     the row at delivery (``context_budget.OWNER_WORDS_KIND``): a typed row is its
-    own row, and nothing merges into a typed tail, so provenance never has to be
-    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: that typed row is
-    also bound to its text (``bound_host_row``), so a reader can prove no words joined it.
+    own row, and nothing merges into a typed tail or into pictures a tool attached
+    (they leave with its turn), so provenance never has to be recovered from text.
+    ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: that typed
+    row is also bound to its text (``bound_host_row``), so a reader can prove no words joined it.
     """
     from ouroboros.context_compaction import _capsule_metadata
+    from ouroboros.context_renewal import _image_attachment
 
-    tail = messages[-1] if messages and not _capsule_metadata(messages[-1])[0] else {}  # a capsule is one block
+    tail = messages[-1] if messages and not (  # a capsule is one block
+        _capsule_metadata(messages[-1])[0] or _image_attachment(messages[-1])) else {}
     plain = set(tail) <= {"role", "content"}
     from ouroboros.transcript_prefix import sanction_rewrite, unsent_in_previous_send
 
@@ -1316,9 +1319,9 @@ def seal_refused_retry(ctx: Any, disposition: Any) -> None:
     seal's does, and where a refused candidate already carried that row, it stays where the round's seal placed it, never
     on the row's clock and money. Without that room the next request is most likely cut again, and an hour's write, twice
     the price of plain input, is never read; an unknown window proves no room. The retry then marks no row and buys no
-    entry of its own (the builder leaves the end of the system part unmarked too): reading one its route's last request
-    wrote would take proof of the account, options, bytes and tier it was written under, for a rare and small saving.
-    Its rows keep the form its marked requests gave them (``bare_retry`` in its attempt's prefix fact).
+    entry for that tail (the builder leaves the system part's end unmarked too; Anthropic's may mark the history before
+    its changing block): reading its route's last one would take proof of its account, options, bytes and tier, for a
+    rare and small saving. Its rows keep the form its marked requests gave them (``bare_retry`` in its prefix fact).
     """
     from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
     from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS

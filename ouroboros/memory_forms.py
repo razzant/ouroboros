@@ -15,13 +15,9 @@ LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7",
 STAGES = ("remote_events", "remote_told", "remote_unread", "remote_gists", "task_facts", "work_progress",
           "remote_mine", "remote_people", "remote_all", "work_final", "remote_last", "story_ordinary",
           "story_openings", "room_emergency", "task_only", "protected_replies", "remote_count", "story_count",
-          "unread_count", "physical_rows", "room_ranges", "accounts", "owner")
-# An account I selected stands whole in my story over the records of many rooms: it gives way after every other text of
-# mine, by its first sentence, and before my human's words, which yield last (owner, 15 Nov and 25 Dec 2026).
+          "unread_count", "physical_rows", "room_ranges", "owner")
 # My shortest telling of the whole horizon: before ``story_openings`` every source keeps my telling or its
 # conversation's line; from there on a form is an opening, an address, a range or a count (owner 15.11.2026, 3A, 4A).
-# An account is the telling I selected to stand for months: one sentence of it, marked or not, tells none of them. So the
-# Max gate and the Body Map's test weigh it whole, and the target of a chosen Low never takes it.
 TELLING_STAGES = frozenset(STAGES[:STAGES.index("story_openings")])
 # This room's own forms, which an owner's mode target never takes (SPEC 2.13: "this room does not yield to a target").
 ROOM_STEPS = frozenset({"F1", "F2", "F4", "F7p", "F7a", "F8", "F8a"})
@@ -77,8 +73,6 @@ def stage_of(snapshot, step, ident):
         return "unread_count" if ident == "unread" else "remote_count"
     if step in ("F5l", "F8"):
         record = cached["records"][ident]
-        if record.get("kind") == "account":
-            return "accounts"
         return "story_ordinary" if "lead_rule" in record and record.get("text", "").strip() else "story_openings"
     if step == "F4" and ident in cached["standing"]:
         return "story_ordinary"
@@ -379,15 +373,17 @@ def take_shortest_prefix(pairs, taken, current, target, level, measure):
         _return_counted_prefix([(pair, 0) for pair in reversed(pairs)], taken, least, target, current, level, measure)
 
 
-def restore(snapshot, table, taken, added, target, current, level, measure, price):
+def restore(snapshot, table, taken, added, target, current, level, measure, price, only=None):
     """Probe a stage's affordable prefix together; a failed batch searches its prefix lengths (``_return_counted_prefix``).
 
     Return order and blocking stay local to a stage. The accumulated price is
     only an estimate (a record that returns from a count costs its whole line, not its line less an address): every
     accepted batch has its complete price checked, and a failed one restores its choices before a shorter prefix.
+    ``only``: the forms that may return here, all of them without it.
     """
     if target is None:
         return current
+    added = added if only is None else [entry for entry in added if entry[0] in only]
     for _stage, entries in groupby(reversed(added), key=lambda item: table.stages[item[0]]):
         extra = _unread_return_prices(snapshot, price) if _stage == "remote_count" and ("F6a", "unread") in taken else {}
         pending = deque((pair, delta + extra.get(pair[1], 0)) for pair, delta in entries)
@@ -431,6 +427,30 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                 current = _return_counted_prefix(batch, taken, current, target, actual, level, measure)
             break
     return current
+
+
+def work_room_replies(snapshot, table):
+    """The forms of my replies here that may spend the work's room beside my human's words: one that passes those words
+    on, my last one, and each that their protected words answer."""
+    own = {r["address"] for r in (snapshot.room or {}).get("lane1", ()) if r.get("protected_reply") or r.get("owner_quoted")}
+    return {("F2", i) for i in table.ids.get("F2", ())
+            if i.removeprefix("bare:") in own or table.stages["F2", i] == "protected_replies"}
+
+
+def idle_addresses(snapshot, taken, old):
+    """The addresses this walk took for rows of this room no longer than them. Such an address says less in more
+    characters, so it stands only under the room's range, where a row costs nothing."""
+    return [pair for pair in snapshot.__dict__.get("_idle_addresses", ()) if pair in taken and pair not in old]
+
+
+def price_without(pairs, taken, price):
+    """``price()`` of the view with ``pairs`` given back for that moment."""
+    for pair in pairs:
+        taken.discard(pair)
+    priced = price()
+    for pair in pairs:
+        taken.add(pair)
+    return priced
 
 
 def list_elements(snapshot):
@@ -497,6 +517,10 @@ def list_elements(snapshot):
               if step in ("F1", "F5a", "F7a", "F8", "F8a", "F6a") or len(short) < len(whole)]
     stages = {(step, ident): stage_of(snapshot, step, ident) for step, ident, *_ in listed}
     object.__setattr__(snapshot, "_form_stages", stages)
+    lines = {r["address"]: r["line"] for r in lane1}
+    object.__setattr__(snapshot, "_idle_addresses", frozenset(
+        (step, ident) for step, ident, _whole, short in listed if step in ("F2", "F7p") and ident.startswith("bare:")
+        and mv.json_chars(short) >= mv.json_chars(lines[ident[5:]])))
     order = {stage: n for n, stage in enumerate(STAGES)}
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
 

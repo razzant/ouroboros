@@ -31,14 +31,14 @@ def _handle_deep_self_review_request(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
-    from ouroboros.deployment_policy import BODY_REFUSAL, body_replacement_refusal
+    from ouroboros.deployment_policy import BODY_REFUSALS, body_replacement_refusal
     from supervisor.git_ops import promote_branch_exact
 
-    if refusal := body_replacement_refusal():  # the recovery branch a failed restart serves is the administrator's
+    if refusal := body_replacement_refusal():  # the recovery branch a failed restart serves is the body owner's
         st = ctx.load_state()
         if st.get("owner_chat_id"):
             text, said = phrase("promotion_policy_refused", "Promotion to stable refused: {reason}",
-                                reason=refusal, terms={"reason": {"text": BODY_REFUSAL}} if refusal == BODY_REFUSAL else None)
+                                reason=refusal, terms={"reason": {"text": refusal}} if refusal in BODY_REFUSALS.values() else None)
             ctx.send_with_budget(int(st["owner_chat_id"]), f"❌ {text}", progress_meta=said,
                                  role="system", system_type="promotion_notice")
         return
@@ -264,12 +264,12 @@ def owner_evolution_start(objective: str, *, source: str = "owner_chat", origin:
     is minted), starts the campaign (which alone clears a recorded stop intent), then
     enables the projection. Returns ``{}`` on success, else the refusal: its ``text`` and, when it has raw facts
     (a state lock's reason), its host ``notice`` (DESIGN principle 7), which the command and the switch both send."""
-    from supervisor.evolution_lifecycle import evolution_block_reason, evolution_light_notice, start_evolution_campaign
+    from supervisor.evolution_lifecycle import evolution_block_reason, evolution_block_notice, start_evolution_campaign
     from supervisor.state import StateUnavailable, control_value, mark_unconfirmed, update_state
 
     block = evolution_block_reason()
     if block:
-        return {"text": block, **evolution_light_notice()}
+        return {"text": block, **evolution_block_notice()}
     prior: Dict[str, Any] = {}
 
     def _clear_owner_stop(live: Dict[str, Any]) -> None:
@@ -330,7 +330,7 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
 
     if enabled:
         from supervisor.evolution_lifecycle import (
-            evolution_block_reason, evolution_light_notice, evolution_stop_reason, start_evolution_campaign,
+            evolution_block_reason, evolution_block_notice, evolution_stop_reason, start_evolution_campaign,
         )
         from ouroboros.consciousness_authority import consciousness_origin_metadata
 
@@ -346,7 +346,7 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
             agent_may_clear = stopped_known and source_known and stop_source == "agent_tool"
             block = evolution_block_reason()
             if block:
-                _notify(block, evolution_light_notice())
+                _notify(block, evolution_block_notice())
                 return
             if not stopped_known or (stopped and not agent_may_clear) or evolution_stop_reason():
                 text, said = phrase(

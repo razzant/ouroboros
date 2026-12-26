@@ -967,7 +967,7 @@ def test_each_role_sees_its_parts_of_the_live_view(tmp_path):
     store.mark({"kind": "task", "task_id": "x"}, "For everyone", shared.MIND, room_id="1", scope="global")
     words = {"governing_owner_words": [{"text": "Find the cause", "source": "initial_user", "task_id": "root1"}]}
     main, main_text = _view(tmp_path, MAIN_TASK)
-    assert [mark["text"] for mark in main.marks] == ["Watch root1", "Watch alpha", "For everyone"]
+    assert [mark["text"] for mark in main.marks] == ["For everyone", "Watch root1", "Watch alpha"]  # global ones first
     wake, wake_text = _view(tmp_path, {"id": "w1", "chat_id": 1, "metadata": {"usage_category": "consciousness"}})
     assert "- [global; Main] For everyone" in wake_text and "Watch alpha" in wake_text  # all marks, as Main's turn
     assert _section(wake_text, "## This room (Main [chat_id=1])") == _section(main_text, "## This room (Main [chat_id=1])")  # byte for byte
@@ -1071,7 +1071,7 @@ def test_private_contact_reads_as_private_with_its_exact_source_in_main_and_its_
             sent, ["Ouroboros (task bound), privately to the owner"] * 2 + ["Owner", "Ouroboros (task bound)"])]
         assert heads[0] in words, task
         assert heads[1] in words and "[question qp]" in words
-        assert heads[2] in words and "[answer qp] chose (1) Research only" in words
+        assert heads[2] in words and "»] chose (1) Research only" in words
         assert words.count(source) == 3 and "f" * 64 not in words  # exact source facts, no fingerprints
         assert heads[3] in words  # an ordinary notice stays ordinary
     read = _memory_read(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="bound", current_chat_id=1), rows=True)
@@ -1402,14 +1402,15 @@ def test_the_release_call_is_stated_once_and_every_mark_fact_is_recoverable():
     for mark in marks:
         [at] = [n for n, line in enumerate(lines) if line.endswith(f"id {mark['id']}")]
         line = lines[at]
-        assert line.startswith(f"- [{mark['scope']}; {mark['room']}] {mark['text']} — marked by {mark['by']} on "
-                               f"{mark['date']}; target {mark['target']}; ")
+        # A view saved before marks named their speaker has the target alone; what was said there still comes first.
+        lead, on = f"- [{mark['scope']}; {mark['room']}] ", mark["target"]
+        assert line.startswith((f"{mv.INDENT}Mine: {mark['text']} — " if mark["quote"] else f"{lead}{mark['text']} — on {on}; ")
+                               + f"marked by {mark['by']} on {mark['date']}; ")
         anchor = mark.get("anchor")
         assert (f"tied to {anchor}; " in line) is bool(anchor)
-        following = lines[at + 1] if at + 1 < len(lines) else ""
-        assert (following == f"{mv.INDENT}quote: {mark['quote']}") is bool(mark["quote"])
+        assert (lines[at - 1] == f"{lead}{on}: \"{mark['quote']}\"") is bool(mark["quote"])
     same = [line for line in lines if "Check the release notes first." in line]
-    assert len(same) == 2 and same[0] != same[1]
+    assert len(same) == 2 and same[0] != same[1] and "### " not in section
 
 
 def test_my_humans_words_of_other_rooms_as_addresses_state_their_reader_once(tmp_path):

@@ -139,9 +139,96 @@ def test_a_plan_ask_has_its_own_price_and_never_moves_a_reviews(root):  # noqa: 
     assert review_price(root, "critic", LIGHT, category=PLAN_USAGE_CATEGORY) is None
 
 
-def test_credit_spend_without_a_final_bill_never_enters_the_measured_median(root):  # noqa: F811
+def _booked_seats(root, details):
+    """Settle one review session per wave; return its ledger rows and priced seats, both by wave."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_collection import record_terminal_money
     from ouroboros.delegate_custody_usage import session_attempt_id
-    from ouroboros.usage_accounting import record_subscription_session
+
+    for wave, detail in details.items():
+        entry = custody.RunCustody(run_id=wave, task_id="r", root_task_id="r", route_id="codex", model=MODEL,
+                                   category=REVIEW_USAGE_CATEGORY, review_wave_id=wave, review_slot_id="critic")
+        assert custody.record_started(root, entry) and record_terminal_money(root, entry, detail)["ledger_recorded"]
+    with usage_store.read(root) as txn:
+        seats = txn.review_seat_costs("category=?", (REVIEW_USAGE_CATEGORY,), limit=20)
+        return ({wave: txn.attempt(session_attempt_id(wave)) for wave in details},
+                {row["wave_id"]: (row["priced"], row["usd"]) for row in seats})
+
+
+def test_a_seat_whose_cash_the_engine_calls_unknown_is_not_included_usage(root):  # noqa: F811
+    from ouroboros.delegate_custody_usage import ReviewAttemptCosts, session_attempt_id
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+    from tests.test_session_cost_coverage import unknown_cash_reply
+
+    unknown = {"cashUsd": 0, "cashKnowledge": "unknown"}
+    details = {"older": {"summary": {"state": "succeeded", "spendUsd": None}},
+               "stopped": unknown_cash_reply(), "amount": unknown_cash_reply(spend=3.21),
+               "decision": unknown_cash_reply("succeeded", source="decision"),
+               "no-attempts": unknown_cash_reply("succeeded", source="decision", attempts=[]),
+               "one-unexplained": unknown_cash_reply("succeeded", source="decision", attempts=[
+                   {"processingCostBasis": {"kind": "included"}, "usageCost": unknown}, {"usageCost": unknown}])}
+    _, seats = _booked_seats(root, details)
+    assert seats == {wave: (int(wave == "older"), 0) for wave in details}
+    folded = {}
+    for wave in details:
+        costs = ReviewAttemptCosts()
+        with usage_scope(UsageScope(task_id="r", root_task_id="r", drive_root=root)):
+            costs.observe({"ledger_attempt_ids": [session_attempt_id(wave)]}, None)
+            folded[wave] = costs.project({})["cost_partial"]
+    assert folded == {wave: wave != "older" for wave in details}
+
+
+def test_unknown_cash_of_wholly_included_attempts_stays_subscription_work(root):  # noqa: F811
+    """An ordinary Codex or Grok session: the engine sees no allowance debit, so it calls the cash unknown."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.review_session_usage import session_usage_chain
+    from tests.test_session_cost_coverage import unknown_cash_reply
+
+    detail = unknown_cash_reply("succeeded", source="decision", attempts=[
+        {"processingCostBasis": {"kind": "included", "debit": "unobserved"},
+         "usageCost": {"cashUsd": 0, "cashKnowledge": "unknown", "valuationUsd": 3.21}}])
+    rows, seats = _booked_seats(root, {"ordinary": detail})
+    row = rows["ordinary"]
+    assert (row["cost_usd"], row["reservation_upper_bound_usd"], row["cost_final"]) == (None, None, False)
+    assert seats == {"ordinary": (1, 0)}
+    chain = session_usage_chain("ordinary", requested_route="codex", observed_attempt=None, summary=detail["summary"],
+                                attempt_execution=detail["attemptExecution"], budget=detail["budget"], previous=[],
+                                ledger_root=root, entry=custody.replay(root)["ordinary"])
+    assert chain["cost_disclosed_usd"] is None and chain["cost_partial"] is chain["cost_final"] is False
+
+
+def test_a_codex_seat_without_a_chosen_speed_is_unmeasured_beside_its_unmarked_earlier_row(root):  # noqa: F811
+    """No speed was chosen, so the engine does not mark plan work: the new row is ``cost_unsettled``. A row
+    booked before that mark existed is never rewritten and keeps its place in the same seat's sample."""
+    from ouroboros.delegate_custody_usage import session_attempt_id
+    from ouroboros.usage_accounting import record_subscription_session, usage_projection
+    from tests.test_session_cost_coverage import UNMARKED_CODEX, unknown_cash_reply
+
+    detail = unknown_cash_reply("succeeded", source="decision", attempts=[UNMARKED_CODEX])
+    rows, seats = _booked_seats(root, {"new": detail})
+    assert rows["new"]["cost_unsettled"] is True and seats == {"new": (0, 0)}
+    assert review_price(root, "critic", MODEL) is None  # no measured wave is left
+    record_subscription_session("earlier", drive_root=root, task_id="r", root_task_id="r", route="codex", model=MODEL,
+                                category=REVIEW_USAGE_CATEGORY, review_wave_id="earlier", review_slot_id="critic",
+                                attempt_execution=[UNMARKED_CODEX])  # as booked then: the total's meaning was not read
+    with usage_store.read(root) as txn:
+        earlier = txn.attempt(session_attempt_id("earlier"))
+        seats = {row["wave_id"]: row["priced"] for row in txn.review_seat_costs("category=?", (REVIEW_USAGE_CATEGORY,), limit=5)}
+    money = ("cost_usd", "cost_final", "cost_partial", "reservation_upper_bound_usd", "pricing_known")
+    assert "cost_unsettled" not in earlier and [earlier[key] for key in money] == [rows["new"][key] for key in money]
+    assert seats == {"new": 0, "earlier": 1}
+    ledger = usage_projection(root, global_limit_usd=10)
+    assert (ledger["remaining_known_usd"], ledger["unknown_unmetered"]) == (10, 2)  # both take nothing and both stay unpriced
+    rp._tables.clear()
+    (rp_file,) = (Path(root) / "state").glob("review_price_table.*.json")
+    rp_file.unlink()  # past the half hour in which the first answer stands
+    price = review_price(root, "critic", MODEL)
+    assert (price.reviews, price.usd) == (1, 0)
+
+
+def test_credit_spend_without_a_final_bill_never_enters_the_measured_median(root):  # noqa: F811
+    from ouroboros.delegate_custody_usage import ReviewAttemptCosts, session_attempt_id
+    from ouroboros.usage_accounting import UsageScope, record_subscription_session, usage_scope
 
     selection = {"client": "review", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}
     light = "claudexor::codex=light"
@@ -149,17 +236,18 @@ def test_credit_spend_without_a_final_bill_never_enters_the_measured_median(root
     exact = {"creditAdmissions": [selection], "usageCost": {"cashKnowledge": "exact", "cashUsd": 0.14}}
     sessions = {"unpriced-session": [unknown], "partial-session": [exact, unknown],
                 "paid-session": [exact]}
-    for kind in ("included", "cash", "paid_credits"):
-        sessions[kind] = [{"processingCostBasis": {"kind": kind},
+    for kind in ("included", "unclassified", "cash", "paid_credits"):
+        sessions[kind] = [{"processingCostBasis": {"kind": "included" if kind == "unclassified" else kind},
                            "usageCost": {"cashKnowledge": "unknown", "cashUsd": 0,
-                                         "unknownUsd": 0 if kind == "paid_credits" else 0.89}}]
-    raw = {"unpriced-raw": None, "paid-exact": 0.37, "paid-zero": 0.0}
+                                         "unknownUsd": 0.89 if kind in ("unclassified", "cash") else 0}}]
+    raw = {"unpriced-raw": None, "paid-exact": 0.37, "paid-zero": 0.0, "paid-basis-raw": None}
     rows = []
     for i, wave in enumerate([*raw, *sessions]):
         rows += _attempt(i * 2, wave=wave, row="critic", model=MODEL, cost=0.42)
         if wave in raw:
             rows += _attempt(i * 2 + 1, wave=wave, row="critic", model=light, cost=raw[wave],
-                             provider="claudexor", credit_admissions=[selection], credit_operation_id=f"op-{i}")
+                             provider="claudexor", **({"attempt_execution": sessions["paid_credits"]} if wave == "paid-basis-raw"
+                                                      else {"credit_admissions": [selection], "credit_operation_id": f"op-{i}"}))
     write_journal(root, rows)
     ledger_rows(root)
     # Sessions are one-shot terminal rows, not three physical-attempt transitions.
@@ -169,17 +257,28 @@ def test_credit_spend_without_a_final_bill_never_enters_the_measured_median(root
                                     spend_estimated=True, attempt_execution=execution)
     with usage_store.read(root) as txn:
         seats = {row["wave_id"]: row for row in txn.review_seat_costs("category=?", (REVIEW_USAGE_CATEGORY,), limit=20)}
-        for kind in ("included", "cash", "paid_credits"):
+        for kind in ("included", "unclassified", "cash", "paid_credits"):
             assert txn.attempt(session_attempt_id(kind))["cost_usd"] is None
     assert {wave: row["priced"] for wave, row in seats.items()} == {
         "included": 1, "paid-exact": 1, "paid-zero": 1, "paid-session": 1,
         "unpriced-raw": 0, "unpriced-session": 0, "partial-session": 0, "cash": 0, "paid_credits": 0,
+        "unclassified": 0, "paid-basis-raw": 0,
     }
     # A known subtotal does not make an incomplete wave a measured sample.
     assert {wave: row["usd"] for wave, row in seats.items()} == pytest.approx({
         "included": 0.42, "paid-exact": 0.79, "paid-zero": 0.42, "paid-session": 0.56,
         "unpriced-raw": 0.42, "unpriced-session": 0.42, "partial-session": 0.56, "cash": 0.42, "paid_credits": 0.42,
+        "unclassified": 0.42, "paid-basis-raw": 0.42,
     })
+    folded = {}
+    ids = {**{wave: session_attempt_id(wave) for wave in sessions},
+           **{wave: f"a-{i * 2 + 1}" for i, wave in enumerate(raw) if raw[wave] is None}}
+    for wave, attempt_id in ids.items():  # a finished seat's own fold reads the same row by the same rule
+        costs = ReviewAttemptCosts()
+        with usage_scope(UsageScope(task_id="r", root_task_id="r", drive_root=root)):
+            costs.observe({"ledger_attempt_ids": [attempt_id]}, None)
+            folded[wave] = costs.project({})["cost_partial"]
+    assert folded == {wave: not seats[wave]["priced"] for wave in ids}
     price = review_price(root, "critic", MODEL)
     assert price is not None and price.reviews == 4
     assert (price.low, price.usd, price.high) == pytest.approx((0.42, 0.49, 0.79))

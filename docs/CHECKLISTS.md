@@ -221,10 +221,10 @@ staged change Ouroboros reviews — in its own body or in any other repository
 it works on. This section is the universal core: its items hold for any
 codebase. When the subject is the Ouroboros body — the system repository, a
 worktree or copy of it, or a candidate whose upstream is this install's
-configured update source or the install's own fork, established by
-`ouroboros/review_body_fact.py` from git facts and the install manifest — the
-`Ouroboros Body Layer` section below is appended and its items continue this
-numbering. For any other subject this section is the whole rule set: the
+configured update source or own fork, established by
+`ouroboros/review_body_fact.py` from Git and the install manifest or package's
+PEP 610 source — the `Ouroboros Body Layer` below is appended and its items
+continue this numbering. For any other subject this section is the whole rule set: the
 subject's own documents are evidence, not law, and the constitution of
 Ouroboros binds Ouroboros as the author, never the subject repository.
 

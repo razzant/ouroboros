@@ -425,14 +425,14 @@ def test_a_mark_made_while_works_run_reaches_each_running_focus_of_its_scope_onc
     beta = _marked(writer, address=beta_address, room_id=beta_room, text="LIVE BETA: lock the orchard gate at night.")
     lines = {
         "global": [f"- #{glob['sequence']} mark {glob['mark_id']}: marked by main, task contract-main, in Main at "
-                   f"{_at(world, glob['sequence'])}; [global; Main]; target node {world.page}",
-                   "  LIVE GLOBAL: measure the bridge again before any route.", "  quote: eastern support"],
+                   f"{_at(world, glob['sequence'])}; [global; Main]; on node {world.page}: \"eastern support\"",
+                   "  Mine: LIVE GLOBAL: measure the bridge again before any route."],
         "alpha": [f"- #{alpha['sequence']} mark {alpha['mark_id']}: marked by main, task contract-main, in Main at "
                   f"{_at(world, alpha['sequence'])}; [room; Project Contract Alpha [chat_id={alpha_room}]]; "
-                  f"target {alpha_address}", "  LIVE ALPHA: read the compass twice."],
+                  f"on [My human; {alpha_address}]", "  LIVE ALPHA: read the compass twice."],
         "beta": [f"- #{beta['sequence']} mark {beta['mark_id']}: marked by main, task contract-main, in Main at "
                  f"{_at(world, beta['sequence'])}; [room; Project Contract Beta [chat_id={beta_room}]]; "
-                 f"target {beta_address}", "  LIVE BETA: lock the orchard gate at night."],
+                 f"on [My human; {beta_address}]", "  LIVE BETA: lock the orchard gate at night."],
     }
     reach = {"root": ("global", "alpha"), "child": ("global", "alpha"), "nanny": ("global", "alpha"),
              "beta": ("global", "beta"), "main": ()}
@@ -461,15 +461,15 @@ def test_my_own_mark_is_not_echoed_and_another_works_view_change_and_release_of_
     child_messages = _round(world, child, child_messages, 2)  # my helper is another work
     assert _changes(child_messages) == ["\n".join([
         HEADER, f"- #{own['sequence']} mark {own['mark_id']}: marked by root, task contract-root, in {alpha} at "
-                f"{_at(world, own['sequence'])}; [room; {alpha}]; target node {world.page}",
-        "  ROOT OWN: compare every bearing twice.", "  quote: eastern support"])]
+                f"{_at(world, own['sequence'])}; [room; {alpha}]; on node {world.page}: \"eastern support\"",
+        "  Mine: ROOT OWN: compare every bearing twice."])]
     assert json.loads(_memory_mark(writer, mark_id=own["mark_id"], visibility="meaning",
                                    reason="Its meaning is enough."))["ok"]
     view = ChronicleStore(world.memory.drive_root).records(kinds=["mark_view"])[-1]
     viewed = "\n".join([
         HEADER, f"- #{view['sequence']} mark {own['mark_id']}: view changed to meaning by main, task contract-main, "
                 f"in Main at {_at(world, view['sequence'])}; [room; {alpha}], marked by root on {marked_on}; "
-                f"target node {world.page}",
+                f"on node {world.page}",
         "  ROOT OWN: compare every bearing twice.", "  reason: Its meaning is enough."])
     root_messages, child_messages = _round(world, root, root_messages, 3), _round(world, child, child_messages, 3)
     assert _changes(root_messages)[-1] == viewed and _changes(child_messages)[-1] == viewed
@@ -477,7 +477,7 @@ def test_my_own_mark_is_not_echoed_and_another_works_view_change_and_release_of_
     shown = "\n".join([
         HEADER, f"- #{release['sequence']} mark {own['mark_id']}: released by main, task contract-main, in Main at "
                 f"{_at(world, release['sequence'])}; [room; {alpha}], marked by root on {marked_on}; "
-                f"target node {world.page}",
+                f"on node {world.page}",
         "  ROOT OWN: compare every bearing twice.", "  reason: Main settled the bearings."])
     for ctx, messages in ((root, root_messages), (child, child_messages)):
         assert _changes(_round(world, ctx, messages, 4))[-1] == shown, ctx.task_id
@@ -504,7 +504,7 @@ def test_another_rooms_words_reach_a_running_work_only_inside_a_mark_never_as_my
     assert messages[:len(sent)] == sent
     [mark] = [row["content"] for row in tail if row.get("_host_context_kind") == CHANGES]
     assert "LIVE GLOBAL ON BETA WORDS: the gate decision is for every room." in mark
-    assert "\n  quote: close the orchard gate" in mark
+    assert "]: \"close the orchard gate\" (" in mark
     shown = json.dumps(tail, ensure_ascii=False)
     assert words not in shown and "[Message from my human]" not in shown  # never whole, never as my human's words
     assert OWNER_WORDS_KIND not in {row.get("_host_context_kind") for row in messages}
@@ -539,7 +539,7 @@ def test_a_fold_leaves_each_changed_marks_current_change_stated(world, quiet_ros
     restated = "\n".join([
         HEADER, f"- #{release['sequence']} mark {glob['mark_id']}: released by main, task contract-main, in Main at "
                 f"{_at(world, release['sequence'])}; [global; Main], marked by main on {_at(world, glob['sequence'])[:10]}; "
-                f"target node {world.page}",
+                f"on node {world.page}",
         "  LIVE GLOBAL: measure the bridge again.", "  reason: The bridge is measured."])
     assert _changes(folded) == [restated]
     assert _changes(_round(world, ctx, folded, 5)) == [restated]  # once
@@ -558,9 +558,9 @@ def test_after_a_pause_a_change_made_meanwhile_arrives_and_nothing_stated_repeat
     later = _marked(writer, node_id=world.page, scope="global", text="LIVE GLOBAL LATER: report in millimetres.")
     released_line = (f"- #{release['sequence']} mark {first['mark_id']}: released by main, task contract-main, in Main "
                      f"at {_at(world, release['sequence'])}; [global; Main], marked by main on "
-                     f"{_at(world, first['sequence'])[:10]}; target node {world.page}")
+                     f"{_at(world, first['sequence'])[:10]}; on node {world.page}")
     later_line = (f"- #{later['sequence']} mark {later['mark_id']}: marked by main, task contract-main, in Main at "
-                  f"{_at(world, later['sequence'])}; [global; Main]; target node {world.page}")
+                  f"{_at(world, later['sequence'])}; [global; Main]; on node {world.page}")
     warm = _round(world, ctx, copy.deepcopy(messages), 3)  # the same process continues
     fresh, _cap, resumed = _request(world, "root")  # a new process captures its context again
     cold = _round(world, resumed, [fresh[0], *copy.deepcopy(saved[1:])], 3)  # the system row is the new capture's
@@ -729,7 +729,7 @@ def test_my_own_change_is_stated_once_the_result_that_carried_it_is_folded_away(
     assert f"- #{release['sequence']} mark {alpha}: released by root, task contract-root" in row
     assert "reason: The drawing is settled." in row
     assert f"- #{view['sequence']} mark {later['mark_id']}: view changed to meaning by root, task contract-root" in row
-    assert "quote: eastern support" not in row and "ROOT OWN LATER" not in row
+    assert "eastern support" not in row and "ROOT OWN LATER" not in row
     assert _changes(_round(world, ctx, folded, 5)) == [row]  # once
 
 
@@ -826,7 +826,7 @@ def test_a_change_row_that_joins_the_fold_round_is_foldable_and_the_folds_own_ro
     [row] = _changes(again)
     assert f"- #{release['sequence']} " in row  # the release is what stands
     assert f"- #{glob['sequence']} " not in row and f"- #{view['sequence']} " not in row
-    assert "quote: eastern support" not in row  # the stale quote of the folded row is gone
+    assert "eastern support" not in row  # the stale quote of the folded row is gone
     assert _changes(_round(world, ctx, again, 6)) == [row]  # the last change is not repeated
 
 

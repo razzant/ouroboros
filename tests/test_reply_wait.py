@@ -559,7 +559,7 @@ def test_an_engine_that_accepts_the_connection_and_says_nothing_is_no_silence_fo
     class Joined(Future):
         def result(self, timeout=None):
             hang(timeout)
-            raise TimeoutError
+            return super().result(timeout=0)  # its own TimeoutError: before Python 3.11 not the built-in one
 
     if where == "a read of it by another call":
         metadata._select(metadata.endpoint_generation(endpoint))[2] = Joined()

@@ -28,6 +28,7 @@ send opened, shut from another thread when that send must stop (``model_concurre
 call gives a local engine to the owner's turn; on Windows, where a shutdown wakes no read, the send's read
 checks its cut between slices). Every client of a route to such a server records them
 (``local_http_client``, the one-call clients, ``llm_ollama``), whether or not its server stated itself yet.
+And what a send's transport shows of how far it got (``send_facts_scope``): observation only, no wait or retry reads it.
 """
 from __future__ import annotations
 
@@ -353,6 +354,139 @@ def send_cut_scope(cut: Optional[SendCut]):
         yield cut
     finally:
         _SEND_CUT.reset(token)
+
+
+# How far one physical attempt got, kept in its ledger row (docs/USAGE_STORE.md §3 "Send facts"). A key that is absent
+# was not observed. Nothing here may hold a URL, a host, a header, a body or an error's words.
+_SEND_FACTS: contextvars.ContextVar = contextvars.ContextVar("ouroboros_send_facts", default=None)
+_REQUEST_FACTS = ("request_written", "response_started", "network_error")
+
+
+@contextlib.contextmanager
+def send_facts_scope(facts: Dict[str, Any]):
+    """Bind ``facts`` to the sends made in this context and in the copies a sender's thread takes of it."""
+    token = _SEND_FACTS.set(facts)
+    try:
+        yield
+    finally:
+        _SEND_FACTS.reset(token)
+
+
+def note_send_fact(key: str, value: Any) -> None:
+    """Record one fact of the attempt whose send runs here; nothing outside an attempt."""
+    if (facts := _SEND_FACTS.get()) is not None:
+        facts[key] = value
+
+
+def send_trace() -> Dict[str, Any]:
+    """The httpx ``extensions`` of one model request: httpcore reports its progress into the bound attempt's facts.
+
+    They describe the attempt's last HTTP request, so a new one (a redirect) starts them over. httpcore suppresses
+    a write that failed and goes on to read, so that write's code is kept here or lost. A proxy's ``CONNECT`` runs
+    through the same trace and is not the model request."""
+    facts = _SEND_FACTS.get()
+    if facts is None:
+        return {}
+    for key in _REQUEST_FACTS:
+        facts.pop(key, None)
+    tunnel = False
+
+    def trace(name: str, info: Dict[str, Any]) -> None:
+        nonlocal tunnel
+        with contextlib.suppress(Exception):  # an observation never ends a send
+            event = name.partition(".")[2]
+            if event == "send_request_headers.started":
+                tunnel = info["request"].method == b"CONNECT"
+                if not tunnel:
+                    facts.update(request_written=False, response_started=False)
+            elif tunnel:
+                return
+            elif event == "send_request_body.complete":
+                facts["request_written"] = True
+            elif event == "receive_response_headers.complete":
+                facts["response_started"] = True
+            elif event in ("send_request_headers.failed", "send_request_body.failed"):
+                note_network_error(facts, info["exception"])
+
+    return {"trace": trace}
+
+
+def answer_hook(*, follows_redirects: bool) -> Dict[str, Any]:
+    """One request's ``hooks`` for ``requests``: called at its headers, before any body. A followed redirect is no answer."""
+    def answered(response, **_kwargs):
+        if not (follows_redirects and response.is_redirect):
+            note_send_fact("response_started", True)
+    return {"response": answered}
+
+
+def _trace_request(request: Any) -> None:
+    request.extensions = {**request.extensions, **send_trace()}
+
+
+def observe_sends(client: Any) -> Any:
+    """``client`` (an openai or anthropic SDK client), its requests traced while an attempt's facts are bound. The hook
+    sits on its http client, so it reaches the SDK's own default one, proxy mounts and ``with_options`` copies too."""
+    hooks = getattr(getattr(client, "_client", None), "event_hooks", None)
+    if isinstance(hooks, dict) and isinstance(before := hooks.get("request"), list):
+        before.append(_trace_request)
+    return client
+
+
+def _error_symbol(error: BaseException) -> str:
+    """The symbolic code of an error of the TLS library, the name lookup or a socket; "" when it has none."""
+    import errno
+    import ssl
+
+    number = getattr(error, "errno", None)
+    if isinstance(error, ssl.SSLError):  # its errno, like gaierror's, is no errno of the system
+        reason = str(getattr(error, "reason", None) or "")
+        if re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", reason):
+            return reason
+        return next((code.name for code in ssl.SSLErrorNumber if code == number), "")
+    if isinstance(error, socket.gaierror):
+        return next((name for name in sorted(dir(socket), reverse=True)
+                     if name.startswith("EAI_") and getattr(socket, name) == number), "")
+    if isinstance(error, OSError) and type(number) is int:
+        return re.sub("^WSAE", "E", errno.errorcode.get(number, ""))  # Windows names its socket errors WSAE…
+    return ""
+
+
+def network_error_code(error: Any) -> str:
+    """The symbolic code (``ECONNRESET``, ``EAI_NONAME``, ``CERTIFICATE_VERIFY_FAILED``) under a failed send, or "".
+
+    Follows ``__cause__`` and the errors that requests and urllib3 nest in ``args`` or ``reason``; never
+    ``__context__``, which can link another send. Only an error under an HTTP library's own counts: a file or a lock
+    that failed here is no network error. A timeout the library measured itself has no code."""
+    import httpcore
+    import httpx
+    import requests
+    import urllib3
+
+    libraries = (httpx.TransportError, httpcore.NetworkError, httpcore.TimeoutException, httpcore.ProtocolError,
+                 httpcore.ProxyError, requests.RequestException, urllib3.exceptions.HTTPError)
+    pending, seen = [(error, False)], set()
+    while pending:
+        current, sent = pending.pop(0)
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        sent = sent or isinstance(current, libraries)
+        if sent and (code := _error_symbol(current)):
+            return code
+        pending += [(nested, sent) for nested in (current.__cause__, getattr(current, "reason", None), *current.args)]
+    return ""
+
+
+def note_network_error(facts: Optional[Dict[str, Any]], error: Any) -> None:
+    """Keep the first code of an attempt's request: its failed write's, else that of the error that ended it."""
+    with contextlib.suppress(Exception):
+        if facts is not None and (code := network_error_code(error)):
+            facts.setdefault("network_error", code)
+
+
+def note_dropped_error(error: Any) -> None:
+    """``note_network_error`` of the attempt whose send runs here, for a sender whose own error drops this cause."""
+    note_network_error(_SEND_FACTS.get(), error)
 
 
 def _record_stream(stream: Any) -> Any:
@@ -754,13 +888,13 @@ def new_openai_client(target: Dict[str, Any], **kwargs: Any):
     client_class = openai_client_class(target)
     account = target.get("sdk_account")
     if account is None:
-        return client_class(**kwargs)
+        return observe_sends(client_class(**kwargs))
     client = client_class(**{field: account[field] for field in _SDK_ACCOUNT_ENV if field in account}, **kwargs)
     client.organization, client.project = account.get("organization"), account.get("project")
     routed = kwargs.get("default_headers") or {}
     client._custom_headers = {name: value for name, value in client._custom_headers.items()
                               if name.lower() not in _SDK_ACCOUNT_HEADERS or name in routed}
-    return client
+    return observe_sends(client)
 
 
 def _keyless_client_class(base):
@@ -863,4 +997,4 @@ def web_search_openai_client(
         raise RuntimeError("this openai SDK cannot build a web search client that refuses redirects")
     if http_client is not None:
         kwargs["http_client"] = http_client
-    return OpenAI(**kwargs)
+    return observe_sends(OpenAI(**kwargs))

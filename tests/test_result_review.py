@@ -72,6 +72,7 @@ def test_split_drive_mcp_blob_enters_required_result_and_changes_subject(tmp_pat
     from ouroboros.tools import review_result as rr
 
     ctx = _floor_ctx(tmp_path, monkeypatch)
+    _baselined(ctx)
     canonical = ctx.drive_root
     ctx.drive_root = tmp_path / "child-drive"
     ctx.budget_drive_root = canonical
@@ -2763,6 +2764,7 @@ def test_case_variants_correlate_on_case_insensitive_volume_without_conflating_d
 
     # Live check on the affected file itself when this volume maps Report.md and report.md to one inode.
     live_ctx = _floor_ctx(tmp_path / "live_case", monkeypatch)
+    _baselined(live_ctx)
     assert _native_write(live_ctx, "write_file", {
         "root": "artifact_store", "path": "Report.md", "content": "Section 1\n",
     })["is_error"] is False

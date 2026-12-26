@@ -554,17 +554,19 @@ def test_ordinary_addressing_card_tracks_real_work_through_metrics_and_reload(
     wait_clone, tmp_path, monkeypatch, case, width,
 ):
     from playwright.sync_api import sync_playwright
+    from ouroboros.task_results import write_task_result
     from tests.system_e2e.harness import KeylessIsolatedServer
 
     direct_marker = "NATIVE_ADDRESSING_" + uuid.uuid4().hex
     child_marker = "MANAGED_FOLLOWUP_" + uuid.uuid4().hex
+    ended = "ended-work"
     start = {"tool": "start_task", "arguments": {
         "objective": child_marker, "workspace": "none", "title": "Admitted follow-up",
     }}
     steps = {
         "start_only": [start],
         "read_start": [{"tool": "read_file", "arguments": {"root": "system_repo", "path": "VERSION"}}, start],
-        "failed_tell": [{"tool": "tell_task", "arguments": {"task_id": "missing-live-task", "note": "Please continue"}}],
+        "failed_tell": [{"tool": "tell_task", "arguments": {"task_id": ended, "note": "Please continue"}}],
     }[case]
     direct_calls = []
     child_calls = []
@@ -590,6 +592,13 @@ def test_ordinary_addressing_card_tracks_real_work_through_metrics_and_reload(
     evidence = producer_evidence_dir(tmp_path / "evidence", "chat-addressing",
                                      env="OUROBOROS_BROWSER_EVIDENCE_OUT") / f"addressing-{case}-{width}"
     evidence.mkdir(parents=True, exist_ok=True)
+    if case == "failed_tell":
+        # The note goes to a work on record as finished, and the tool refuses it in its own answer. A note that the
+        # record does not settle is queued, and its refusal comes back as a letter, before this turn ends or after it:
+        # test_sent_acts.py has that road, an unreadable record included.
+        data = tmp_path / "instance" / "data"
+        data.mkdir(parents=True)
+        write_task_result(data, ended, "completed", result="Done.")
     with ToolCallOnlyModel([response] * 16) as stub:
         server = start_server(wait_clone, tmp_path / "instance", keyless_settings(stub, OUROBOROS_MAX_WORKERS=1))
         oracle = ArtifactOracle(server.data_root)
@@ -622,9 +631,12 @@ def test_ordinary_addressing_card_tracks_real_work_through_metrics_and_reload(
                     assert len(direct_calls) >= len(steps) + 1
                     message_id = task["metadata"]["origin_message_ref"]["client_message_id"]
                     if case != "failed_tell":
-                        annotations = [row for row in oracle._jsonl("logs/chat_annotations.jsonl")
-                                       if row.get("client_message_id") == message_id and row.get("status") == "scheduled"]
-                        assert len(annotations) == 1
+                        # The start is answered at once. The supervisor writes its receipt on a pass of its own,
+                        # sometimes after this turn has ended.
+                        annotations = wait_until(lambda: [
+                            row for row in oracle._jsonl("logs/chat_annotations.jsonl")
+                            if row.get("client_message_id") == message_id and row.get("status") == "scheduled"], 30)
+                        assert len(annotations or []) == 1, annotations
                         child_id = annotations[0]["target"]
                         assert child_id != task_id
                         wait_durable_result(oracle, child_id, timeout=90)
@@ -640,15 +652,11 @@ def test_ordinary_addressing_card_tracks_real_work_through_metrics_and_reload(
                         page.locator(f'.chat-live-card[data-task-id="{child_id}"]').wait_for(state="attached", timeout=30000)
                         assert page.locator(f'.chat-live-card[data-task-id="{child_id}"]').count() == 1
                     else:
-                        rows = oracle._jsonl("logs/chat_annotations.jsonl")
-                        # A tell that quotes none of his words is the turn's own note: it never speaks
-                        # for his message, and its refusal is the turn's own receipt.
-                        assert [row for row in rows if row.get("client_message_id") == message_id] == []
-                        annotations = [row for row in rows if row.get("target") == "missing-live-task"]
-                        assert len(annotations) == 1
-                        assert annotations[0]["action"] == "steer_task"
-                        assert annotations[0]["status"] == "needs_manual_target"
-                        assert annotations[0]["reason"] == "target_unknown"
+                        # Nothing was sent, so no receipt follows and nothing speaks for the owner's message.
+                        assert f"TELL_REJECTED: {ended}: target_finished." in json.dumps(direct_calls[-1]["messages"])
+                        annotations = [row for row in oracle._jsonl("logs/chat_annotations.jsonl")
+                                       if row.get("client_message_id") == message_id or row.get("target") == ended]
+                        assert annotations == []
                     # Wait for the actual aggregate task_metrics frame from the
                     # terminal producer, not a hand-authored approximation.
                     page.wait_for_function("id => window.__taskMetricsFrames.some(row => row.task_id === id)", arg=task_id, timeout=30000)
@@ -696,9 +704,7 @@ def test_ordinary_addressing_card_tracks_real_work_through_metrics_and_reload(
                         "observed_direct_calls": len(direct_calls), "errors": errors,
                     }, ensure_ascii=False, indent=2), encoding="utf-8")
                     if case == "failed_tell":
-                        # The integrated P5 producer types a rejected tell as
-                        # TOOL_REPORTED_FAILURE. Preserve this acceptance even
-                        # when an older preparation base still reports zero.
+                        # The refusal is a typed tool error, and that is what earns this turn its card.
                         assert metrics[-1]["tool_errors"] == 1
                 except Exception:
                     page.screenshot(path=str(evidence / "failure.png"), full_page=True, animations="disabled")

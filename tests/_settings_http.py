@@ -24,13 +24,18 @@ def isolated_settings(tmp_path, monkeypatch):
     cfg.reset_runtime_mode_baseline_for_tests()
 
 
-def settings_app(monkeypatch, settings_path):
+def settings_app(monkeypatch, settings_path, *, side_effects=False):
+    """The saving endpoint over ``settings_path`` without a boot. ``side_effects`` keeps what a save does next (MCP,
+    skills, the code copy's token), all but the queue's own timeouts, which would outlive the test."""
     from ouroboros.gateway import settings as settings_mod
 
     monkeypatch.setattr(settings_mod, "apply_runtime_provider_defaults", lambda s: (s, False, []))
     monkeypatch.setattr(settings_mod, "_start_supervisor_if_needed_for_request", lambda *_a, **_k: False)
     monkeypatch.setattr(settings_mod, "_apply_settings_to_env", lambda *_a, **_k: None)
-    monkeypatch.setattr(settings_mod, "_apply_settings_save_side_effects", lambda *_a, **_k: None)
+    if side_effects:
+        monkeypatch.setattr("supervisor.queue.refresh_timeouts_from_settings", lambda _settings: None)
+    else:
+        monkeypatch.setattr(settings_mod, "_apply_settings_save_side_effects", lambda *_a, **_k: None)
     app = Starlette(routes=[Route("/api/settings", endpoint=settings_mod.api_settings_post, methods=["POST"])])
     app.state.drive_root = settings_path.parent
     app.state.repo_dir = settings_path.parent

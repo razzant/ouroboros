@@ -557,14 +557,19 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         "queue and official_update are stamped snapshots, not live checks."
     )
     if str(task.get("workspace_root") or "").strip():
+        from ouroboros.tool_access import in_installed_package
+
         runtime_data["active_workspace"] = {
             "workspace_root": str(task.get("workspace_root") or ""),
             "workspace_mode": str(task.get("workspace_mode") or ""),
             "memory_mode": str(task.get("memory_mode") or ""),
             "rule": (
                 "File/process tools default to the active workspace; explicit typed root/cwd "
-                "targets other roots. Project focus keeps top-level tools: self-review/commit "
-                "tools remain available for system_repo; export external-project changes as artifacts."
+                "targets other roots. " + (
+                    "system_repo is the installed package, read-only: its installer owns it, and a change to my own "
+                    "code needs a separate source checkout; " if in_installed_package(ctx or env) else
+                    "Project focus keeps top-level tools: self-review/commit tools remain available for system_repo; "
+                ) + "export external-project changes as artifacts."
             ),
         }
     if str(runtime_mode).lower() == "light":

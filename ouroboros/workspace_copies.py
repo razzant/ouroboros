@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from ouroboros.launch_roots import packaged_body
 from ouroboros.platform_layer import IS_WINDOWS
 
 
@@ -46,6 +47,8 @@ def source_is_system_repo(source: Any, system_repo: Any, *, require_known: bool 
     source, system = Path(source).resolve(), Path(system_repo).resolve()
     if same_directory(source, system):
         return True
+    if packaged_body(system):  # it has no repository, so no copies: the one its library lies in is its owner's project
+        return source.is_relative_to(system)
 
     def common(root, *, plain_install_ok=False):
         try:
@@ -320,6 +323,17 @@ def protected_write_admitted(runtime_mode: str, *, acting: bool, grant: bool) ->
 
     return mode_allows_protected_write(runtime_mode) and (
         not acting or grant or mode_has_unrestricted_agency(runtime_mode))
+
+
+def guarded_body_copy(ctx: Any) -> bool:
+    """Whether CTX's helper works in a copy of the body whose protected paths it may not write itself: what a run of its
+    own did to them is then checked only when it applies that run's private copy (``delegate_directory.placed_workspace``)."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.tools.subagent_integration import _integration_runtime_mode
+
+    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+    return is_system_copy(ctx) and not protected_write_admitted(
+        _integration_runtime_mode(ctx), acting=True, grant=bool(constraint and constraint.protected_paths_grant))
 
 
 def protected_apply_refusal(*, path: str, runtime_mode: str, action: str, grant_ok: bool) -> str:

@@ -149,6 +149,34 @@ def test_delivery_history_survives_later_refusal_or_unconfirmed_send(
         assert not fact.get("refused_requests") and not fact.get("unconfirmed_requests")
 
 
+@pytest.mark.parametrize("refused", [False, True], ids=["delivered", "refused"])
+def test_inspect_after_a_picture_reports_the_asking_answers_own_cache_read(tmp_path, screenshot, monkeypatch, refused):
+    """A picture changes nothing in whose counts ``cached_prefix`` holds. The picture's send the provider refused
+    brought no answer, so its observation holds no counts: not the earlier answer's and not a zero."""
+    monkeypatch.setattr("ouroboros.vision_routing.supports_vision", lambda *a, **kw: True)
+    path, standing = _shot(tmp_path, screenshot), []
+
+    class Reviewer(_ScriptedLLM):
+        def chat(self, **kwargs):  # ``standing``: the counts the last observed send holds as the next one leaves
+            standing.append((getattr(executor._inspection_ctx, "_last_context_observation", None) or {}).get("cache_read"))
+            if refused and len(self.calls) == 1:
+                self.calls.append(copy.deepcopy(kwargs))
+                raise _overflow()
+            message, _ = super().chat(**kwargs)
+            given = 50_000 + len(self.calls)  # each answer's own, and no sum of answers equals one of them
+            return message, {"provider": "openrouter", "prompt_tokens": given, "cached_tokens": given - 1}
+
+    llm = Reviewer([{"tool_calls": [_tool_call("view_image", {"path": str(path)}, "picture")]}, _text_call("t2"),
+                    {"tool_calls": [_tool_call("compact_context", {"inspect": True}, "inspect")]}, {"content": _VERDICT}])
+    executor, _ = _executor(tmp_path, path, llm=llm)
+    assert executor.execute().raw_text == _VERDICT
+    page, asking = json.loads(_tool_text(llm.calls[-1], "inspect")), 3 + refused
+    read = page["cached_prefix"]
+    assert (read["round"], read["input_tokens"], read["cached_tokens"]) == (asking, 50_000 + asking, 49_999 + asking)
+    assert (read["first_uncached_unit"], read["uncached_units"]) == (page["units"][-1]["unit_id"], 1)
+    assert [counts and counts["round"] for counts in standing] == ([None, 1, None, 3, 4] if refused else [None, 1, 2, 3])
+
+
 @pytest.mark.parametrize("evict", [True, False])
 def test_eviction_gap_is_stable_across_later_sends(tmp_path, screenshot, monkeypatch, evict):
     monkeypatch.setattr("ouroboros.vision_routing.supports_vision", lambda *a, **kw: True)

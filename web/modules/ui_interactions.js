@@ -13,7 +13,8 @@ function available(element) {
         && element.ownerDocument.defaultView.getComputedStyle(element).visibility !== 'hidden';
 }
 
-function focusable(root) {
+/** What Tab reaches inside `root` now, in the document's order. */
+export function focusable(root) {
     return Array.from(root.querySelectorAll(
         'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable="true"]',
     )).filter((element) => element.tabIndex >= 0 && available(element));

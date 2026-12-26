@@ -830,12 +830,12 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
                 targets: bool = True, brief: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
     """``(rows, gap lines)`` read live at a handoff: my human's rows of the bound Project room (carrier ``room``),
     Project origins, then active marks (this room or Main outside Projects, plus global). Supplied ``marks`` reuse the
-    birth capture; otherwise read the store. Name failed reads, missing targets and ``room_appearances.read_gaps``;
-    keep readable rows. Name a failed place account read once if needed here (tree rows use ``tree_gaps``).
+    birth capture; otherwise read the store. Failed reads, missing targets and ``room_appearances.read_gaps`` are named once.
     ``project_words`` asks for chat addresses (``addressed``) and skips reply targets except selected passages
     (``targets=False``, see ``_chat_words``). ``brief``, for a helper and a session: ``answered_in_brief`` at global marks."""
     from ouroboros.chat_chain import address_text, format_address, resolve_row, room_rows, row_address
     from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_view_work import card_act
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.owner_relay import quotable_owner_row
     from ouroboros.project_dialogue import opening_words, project_origin_rows
@@ -847,7 +847,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         found = _chat_words(row, key=format_address(row_address(row)), carrier=carrier, source=source,
                             root=drive_root, addressed=addressed, targets=targets, brief=shorter)
         if addressed and carrier == "room":  # only this row passed room_rows; its quoted target did not
-            found[0]["room_id"] = str(room)
+            found[0].update({"room_id": str(room), "act": card_act(row)})
         return found
 
     def unread(why: Any, what: str, reader: str = "") -> None:  # what cannot be read: a named gap, never a withheld set
@@ -1524,14 +1524,13 @@ def words_block(row: Mapping[str, Any], indent: str = "", *, typed_stamps: bool 
 
 
 def project_words(drive_root: Any, room: int, *, open_rows: Any = (), indent: str = "") -> List[Dict[str, Any]]:
-    """A project root's rows of its human that left the open conversation: the set's room rows (``_live_words``,
-    carrier ``room``; only passages load a source, letter parts get a locator) whose reference or chat address no shown row
-    (``open_rows``: lane 1, the origins) holds, oldest first, whole (``line``) and as the dated address the floor folds it into
-    (``short``: its stamp, its size and the address that reads it; never a retelling); a store gap closes the list as a line with no address."""
+    """A project root's rows of its human that left the open conversation: the set's room rows (``_live_words``, carrier
+    ``room``; only passages load a source) whose reference or chat address no shown row (``open_rows``) holds, oldest first,
+    whole (``line``, an act on a card with its question) and as the dated address it folds into (``short``); a store gap is a last line."""
     rows, gaps = _live_words(drive_root, room, partial(owner_place_accounts, snapshots={}), [], addressed=True, targets=False)
     held = {key for item in open_rows for key in (item.get("ref"), item.get("address")) if key}
-    return [{"address": row["address"], "ref": row["ref"], "ts": row["ts"], "line": words_block(row, indent),
-             "short": f"{words_stamp(row)} (words, {len(row['text'])} chars — read by address {row['address']})"}
+    return [{"address": row["address"], "ref": row["ref"], "ts": row["ts"], "line": words_block({**row, **row["act"]}, indent),
+             "short": f"{words_stamp(row)} ({row['act'].get('size') or 'words, %d chars' % len(row['text'])} — read by address {row['address']})"}
             for row in named_parts([row for row in _deduped(rows) if row.get("carrier") == "room" and row.get("source") != REPLY_TARGET])
             if not {row["ref"], row["address"]} & held] + [{"line": line} for line in gaps]
 

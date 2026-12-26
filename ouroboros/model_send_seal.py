@@ -10,7 +10,7 @@ last host-controlled pre-transport seam (``llm_attempt._candidate_before_dispatc
   its digest to the attempt and reads back CAS bytes. A supplied original
   candidate also permits the exclusion-aware byte comparison
   (:func:`verify_sealed_candidate`); dispatch does no disk read-back.
-- **Reverse** (``logged ⟹ sent``, ``model_send`` records ONLY): a bounded
+- **Reverse** (``logged ⟹ accounted``, ``model_send`` records ONLY): a bounded
   fail-soft reconciliation sweep (:func:`reconcile_model_send_seals`) joins every
   seal to exactly one accounting attempt and every seam-dispatched attempt back
   to its seal. Orphans on either side become typed facts, never a repair.
@@ -722,8 +722,8 @@ def verify_sealed_candidate(
                 expected["sha256"] != observed["sha256"]
                 or expected["size"] != observed["size"]
             ):
-                # The durable claim and the wire bytes disagree about the raw
-                # candidate itself (§5.5 in-place mutation class).
+                # The durable claim and the caller's digest, taken before the
+                # send, disagree about the raw candidate itself (§5.5).
                 kind, divergence_class = "content_divergence", "sdk_mutation"
             else:
                 blob_bytes, cas_intact = _read_blob_bytes(manifest)

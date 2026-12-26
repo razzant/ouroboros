@@ -204,7 +204,7 @@ def test_quiz_question_renders_option_labels_and_answer_uses_quiz_text(monkeypat
 
     answer = _quiz_answer()
     assert render_row_text(answer) == plan_dialogue._quiz_text(answer)
-    assert render_row_text(answer).startswith("[answer q1] chose (1) five")
+    assert render_row_text(answer).startswith("[answer to my question «Five or six slides?»] chose (1) five")
     # Both reads delegate to the same renderer and preserve the requested mode.
     def quiz_text(row, *, addressed=False):
         mode = "addressed" if addressed else "ordinary"

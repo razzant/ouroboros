@@ -1368,7 +1368,8 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         booked = review_session_usage.record_observed_review_money(root, request.task_id, invocation, gateway, detail)
         usage = review_session_usage.session_usage_chain(
             run_id, requested_route=requested_route, observed_attempt=observed, summary=summary,
-            attempt_execution=detail.get("attemptExecution"), previous=[], ledger_recorded=booked,
+            attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"),
+            previous=[], ledger_recorded=booked is not None, ledger_root=root, entry=booked,
         )
         review_session_usage.observe_collected_review_usage(usage_ctx, request, slot, invocation, usage)
         text, earlier, ask_answer_framed, pinned = "", {}, False, ""

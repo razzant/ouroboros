@@ -1341,11 +1341,9 @@ class ToolRegistry:
         )
         if interpreter_block is not None:
             return interpreter_block
-        if name in _REPO_MUTATION_TOOLS and (managed := tool_resolution.serving_body_refusal(
-                self._ctx, resolved_binding, intrinsic=name in _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS)):
-            return ToolResult(status="blocked", code="MANAGED_BY_DEPLOYMENT", text=(
-                f"⚠️ MANAGED_BY_DEPLOYMENT: {name!r} would change the serving checkout. {managed} Author the change "
-                "in a body candidate or another workspace; it reaches this installation only through its administrator."))
+        if name in _REPO_MUTATION_TOOLS and (refused := tool_resolution.serving_body_refusal(
+                self._ctx, resolved_binding, name, intrinsic=name in _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS)):
+            return ToolResult(status="blocked", code=refused[0], text=f"⚠️ {refused[0]}: {refused[1]}")
         if name in tool_resolution._ROOT_ARG_REPO_WRITE_TOOLS and (
                 managed := tool_resolution.required_extension_refusal(resolved_binding)):
             return ToolResult(status="blocked", code="MANAGED_BY_DEPLOYMENT", text=f"⚠️ MANAGED_BY_DEPLOYMENT: {managed}")
