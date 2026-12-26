@@ -204,12 +204,15 @@ test('a cancel that finds the sign-in just finished leaves it standing: no secon
         assert.doesNotMatch(host.innerHTML, /Could not cancel|data-login-retry/);
         assert.deepEqual(calls.slice(1), ['cancel job-1', 'cancel job-1']);
     });
-    await t.test('another account asked for goes on', async (st) => {
-        const { ctl, calls, poll } = signIn(st, { app: true, cancel: finished });
-        await ctl.start('codex', 'work');
-        await poll();
-        await ctl.start('codex', 'home');
-        assert.deepEqual(calls.slice(1), ['cancel job-1', { harness: 'codex', login_flow: 'browser_callback', profile_id: 'home' }]);
+    await t.test('another sign-in asked for goes on: a named account, or Add another, which names none as the first did not', async (st) => {
+        for (const [harness, first, second] of [['codex', 'work', 'home'], ['codex', '', ''], ['claude', '', '']]) {
+            const { ctl, calls, poll } = signIn(st, { cancel: finished });
+            await ctl.start(harness, first);
+            await poll();
+            await ctl.start(harness, second);
+            assert.deepEqual(calls.slice(1), ['cancel job-1', { harness, login_flow: 'device_auth', ...(second ? { profile_id: second } : {}) }]);
+            st.mock.timers.reset();
+        }
     });
 });
 
@@ -225,8 +228,35 @@ test('a cancel that proves nothing leaves the sign-in standing, and its other wa
     assert.match(host.innerHTML, /data-open-signin[\s\S]*data-login-other-way>Sign in with a code</);
 });
 
-test('a code nobody signed in with says so, true of a refused one and of one left unused alike, with Try again, the other way and the engine\'s words behind Details', async (t) => {
-    for (const [state, reason, said] of UNFINISHED) {
+test('a sign-in that ends right after a cancel nobody answered is judged by its own way, not by the one asked for', async (t) => {
+    const { ctl, host, calls, poll } = signIn(t, { app: true, snapshot: shownThen(ended('timed_out', 'timed_out')), cancel: () => json(503, { error: 'no answer' }) });
+    await ctl.start('codex', '');
+    await poll();
+    await host.press(OTHER);
+    await poll();
+    assert.match(host.innerHTML, /The sign-in through ChatGPT’s page was not finished\.[\s\S]*data-login-other-way>Sign in with a code</);
+    await host.press(RETRY);
+    assert.equal(calls.at(-1).login_flow, 'browser_callback');
+});
+
+test('Try again after a cancel nobody answered goes the way that was asked for', async (t) => {
+    let away = true;
+    const { ctl, host, calls, poll } = signIn(t, { app: true,
+        cancel: () => (away ? json(503, { error: 'no answer' }) : json(200, ended('cancelled', 'cancelled_by_user'))) });
+    await ctl.start('codex', '');
+    await poll();
+    await host.press(OTHER);
+    await host.press(RETRY);
+    assert.match(host.innerHTML, /Could not cancel the active sign-in/);
+    away = false;
+    await host.press(RETRY);
+    assert.deepEqual(calls.slice(1), ['cancel job-1', 'cancel job-1', 'cancel job-1', { harness: 'codex', login_flow: 'device_auth' }]);
+    await poll();
+    assert.match(host.innerHTML, /WDJB-MJHT/);
+});
+
+test('a code nobody signed in with says so, or that it ran out, and where codes are turned on, with Try again, the other way and the engine\'s words behind Details', async (t) => {
+    for (const [state, reason, end, said] of UNFINISHED) {
         await t.test(reason, async (st) => {
             const { ctl, host, calls, poll } = signIn(st, { snapshot: shownThen(ended(state, reason, said)) });
             await ctl.start('codex', 'work');
@@ -320,7 +350,7 @@ test('no other way beside a sign-in the engine is checking, one only followed, o
         const { ctl, host, calls, poll } = signIn(st, { app: true,
             create: () => (open ? json(409, { code: 'internal_error', error: 'another login is active', context: { active_login: {
                 job_id: 'job-1', profile_id: null, transport: 'daemon', state: 'waiting_for_input' } } }) : null),
-            snapshot: () => ({ job: { ...running, ...WAITS }, deviceCode: CODE }),
+            snapshot: (job) => ({ job: { ...running, ...WAITS }, deviceCode: job.id === 'job-2' ? PAGE : CODE }),
             cancel: () => json(200, { job: { ...running, state: 'cancelled', outcome: { reason: 'cancelled_by_user' } } }) });
         await ctl.start('codex', 'work');
         st.mock.timers.tick(0);
@@ -333,6 +363,17 @@ test('no other way beside a sign-in the engine is checking, one only followed, o
         await host.press(RETRY);
         assert.deepEqual(calls.at(-1), { harness: 'codex', login_flow: 'browser_callback', profile_id: 'work' });
         await poll();
+        // Asked for by its code, and another account while that one waits behind the open sign-in: it starts as Connect starts.
+        open = true;
+        await host.press(OTHER);
+        await ctl.start('codex', 'home');
+        await flush();
+        assert.match(host.innerHTML, /data-login-observed/);
+        open = false;
+        await host.press('[data-login-cancel]');
+        await flush();
+        await host.press(RETRY);
+        assert.deepEqual(calls.at(-1), { harness: 'codex', login_flow: 'browser_callback', profile_id: 'home' });
     });
     await t.test('the owner\'s own terminal', async (st) => {
         const { ctl, host, poll } = signIn(st, { snapshot: () => ended('failed', 'command_failed', 'why') });

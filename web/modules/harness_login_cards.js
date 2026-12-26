@@ -790,7 +790,8 @@ export function createLoginCardController({
         const restart = (selector, transport, flow = () => active.loginFlow) => hostEl.querySelector(selector)?.addEventListener('click', () => {
             if (current()) return begin(active.harness, active.profile, transport, undefined, active.named, current, flow(active));
         });
-        restart('[data-login-retry]', active.transport);
+        // Beside the note of a lost cancel the retry goes the way that was asked for.
+        restart('[data-login-retry]', active.transport, () => (active.error && active.retryFlow) || active.loginFlow);
         restart('[data-login-external-terminal]', 'client_pty');
         restart('[data-login-other-way]', active.transport, otherLoginFlow);
         // Copy reads the latest in-place fact from the card on screen; the shared helper owns the fallback.
@@ -1193,7 +1194,7 @@ export function createLoginCardController({
     const start = (harness, profile, transport, opening) => begin(harness, profile, transport, opening, false);
     const addAccount = (harness, name, transport, opening) => begin(harness, name, transport, opening, true);
 
-    function begin(harness, profile, transport = '', opening, named = false, stillOffered = () => true,
+    function begin(harness, profile, transport = '', opening, named = false, stillOffered = null,
         loginFlow = startingLoginFlow(harness, inApp())) {
         if (!harness || ctl.disposed) return Promise.resolve();
         const followAtPress = ctl.active?.harness === harness && observedHeld(ctl.active) ? ctl.active : null;
@@ -1208,7 +1209,8 @@ export function createLoginCardController({
             if (shared.answered) { render(); opening?.(getHost()); }
             return shared.promise;
         }
-        const pending = { key, opening, show: opening || reveal(), answered: false, eligible: () => (pending.answered || stillOffered())
+        // `own`: a press on the card itself, about the sign-in it shows; only such a press can stop being offered.
+        const pending = { key, opening, show: opening || reveal(), answered: false, own: Boolean(stillOffered), eligible: () => (pending.answered || stillOffered?.() !== false)
             && (!followAtPress || (ctl.active === followAtPress && observedHeld(followAtPress))) };
         pending.promise = withLoginTransition(() => pending.eligible() && _startLocked(harness, profile, transport, named, loginFlow, pending));
         const clear = () => {
@@ -1249,7 +1251,7 @@ export function createLoginCardController({
         let block = refusalToStart(harness, { profile, named });
         if (block?.location) { notify(block.text); return; }
         const prior = observedHeld(prev) && prev.harness === harness ? prev.observed.requested : null;
-        const requested = observedRequest(store, harness, { profile, transport, named }, prior);
+        const requested = observedRequest(store, harness, { profile, transport, named, loginFlow }, prior);
         if (observedStart(prev, harness, requested, block?.text, notify)) {
             if (!block) { followObserved(prev); answer(pending.show); }
             return;
@@ -1272,16 +1274,18 @@ export function createLoginCardController({
                 if (result.status === LOGIN_CUSTODY_RETAINED) showRecovery(prev, result);
                 if (result.status === LOGIN_CUSTODY_UNKNOWN) {
                     prev.custodyStatus = LOGIN_CUSTODY_UNKNOWN;
+                    prev.retryFlow = pending.own && loginFlow;
                     prev.error = fmt('Could not cancel the active sign-in — it may still be running. Wait for it to finish, or dismiss it once the daemon is reachable.');
                 }
                 answer();
                 return;
             }
             held = false;
-            // The same account: a Close pressed meanwhile ends it here, and a sign-in the cancel found just finished stands.
-            const end = prev.harness === harness && prev.profile === profile ? loginVerdict(prev.envelope || {}) : null;
-            if (end && prev.closing) return;
-            if (end?.kind === 'success') { stopJobPolling(); dropError(prev); await settleVerdict(prev, end); answer(); return; }
+            // The same account: a Close pressed meanwhile ends it here. A press on the card itself lets a sign-in stand that the
+            // cancel found just finished; Connect and Add another ask for one more.
+            if (prev.closing && prev.harness === harness && prev.profile === profile) return;
+            const end = pending.own && loginVerdict(prev.envelope || {});
+            if (end?.kind === 'success') { stopJobPolling(); dropError(prev); await settleVerdict(prev, end); return; }
             block = refusalToStart(harness, { profile, named });
             if (block?.location) {
                 // The cancel proved release. Retire its controls; the local refusal needs no new card or read.
