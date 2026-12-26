@@ -4826,11 +4826,12 @@ UNDER_FINGER = """async ([root, frames, state, at]) => { frames.forEach(([type, 
         (""" + MAP + """)(root).nodes]; }"""
 
 
-@pytest.mark.parametrize("held", ["finger", "read", "keyboard"])
+@pytest.mark.parametrize("held", ["finger", "read", "keyboard", "nothing"])
 def test_a_fifth_helper_gives_the_last_row_to_the_rest_and_keeps_what_its_reader_holds(held):
     """Four readers stand by name and a fifth arrives, so the fourth row becomes the rest's. A finger down on that row: no
     row moves under it, its tap reads that reader, who then stands among the three. That reader already read: it keeps a
-    row, another gives way. The keyboard on that row, nobody read: it goes on on the last row, never to the page."""
+    row, another gives way. The keyboard on that row, nobody read: it goes on on the last row, never to the page. Nothing
+    held and the first reader done: the three names are chosen anew, so its row goes to one at work."""
     playwright = _skip_without_smoke()
     frames, state = _readers(4)
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 390, 844, coarse=True, state=state) as room:
@@ -4845,8 +4846,8 @@ def test_a_fifth_helper_gives_the_last_row_to_the_rest_and_keeps_what_its_reader
 
         arrival = _reader(4, "Reading page 1 of shore 5.", "22:42")
 
-        def fifth():
-            room["state"].update(_readers(5)[1])
+        def fifth(first=0):
+            room["state"].update(_ferry_state(*(kid for kid, _ in READERS[first:5]), root="p-root"))
             room["emit"]([arrival])
             page.evaluate("giveState", with_work_fields(room["state"]))
 
@@ -4881,6 +4882,16 @@ def test_a_fifth_helper_gives_the_last_row_to_the_rest_and_keeps_what_its_reader
             fifth()
             page.wait_for_function(five)
             facts = _at_rest(page, "p-root")
+        elif held == "nothing":
+            room["emit"](_kid_done("p-a", "p-root", "Ledger reader", _at("22:41:50"), "p-root"))
+            page.wait_for_function("() => (" + MAP + ")('p-root').nodes['p-a'].said === 'Done.'")
+            assert _at_rest(page, "p-root")["drawn"] == ["p-root", "p-a", "p-b", "p-c", "p-d"]
+            fifth(first=1)
+            page.wait_for_function(five)
+            facts = _at_rest(page, "p-root")
+            assert facts["drawn"] == ["p-root", "p-b", "p-c", "p-d", "more"], facts
+            assert facts["nodes"]["more"]["said"] == "1 working · 1 done", facts
+            return
         else:
             fourth.focus()
             fifth()
