@@ -402,7 +402,8 @@ _PASTE = """([id, value]) => { const field = document.getElementById(id); field.
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_setup_asks_the_provider_about_a_typed_key_and_stops_only_at_a_refused_one(direct_server_with_data, tmp_path, engine):
     """The real page, route and probe before anything is saved: only the provider is a stand-in, at the address the launch
-    gives Cloud.ru. Typing asks nothing; a finished key is asked about once; a refused one holds Continue; a provider
+    gives Cloud.ru. A key for an address of the install's own is not sent there unasked, so the page is then told that
+    this one is the vendor's. Typing asks nothing; a finished key is asked about once; a refused one holds Continue; a provider
     that is out of credits, limits, is down or cannot be reached says so and lets go; and the install is as new after it
     all as before."""
     from playwright.sync_api import expect, sync_playwright
@@ -414,11 +415,30 @@ def test_setup_asks_the_provider_about_a_typed_key_and_stops_only_at_a_refused_o
         ui["restart_server"]()
         (ui["data_dir"] / "settings.json").unlink()  # its absence is the first-install proof
         browser = getattr(pw, engine).launch(headless=True)
-        page = browser.new_page(viewport={"width": 980, "height": 752})  # the desktop setup window's inside
-        errors, failed = record_console_errors(page), record_failed_loads(page)
-        page.goto(ui["url"] + "/onboarding", wait_until="networkidle")
-        page.locator("[data-collapse='api-access'] > summary").click()
-        page.locator("[data-collapse='more-providers'] > summary").click()
+        def open_keys(told=None):
+            page = browser.new_page(viewport={"width": 980, "height": 752})  # the desktop setup window's inside
+            errors, failed = record_console_errors(page), record_failed_loads(page)
+            if told:
+                page.route("**/onboarding", told)
+            page.goto(ui["url"] + "/onboarding", wait_until="networkidle")
+            page.locator("[data-collapse='api-access'] > summary").click()
+            page.locator("[data-collapse='more-providers'] > summary").click()
+            return page, errors, failed
+
+        page, *_ = open_keys()
+        page.evaluate(_PASTE, ["cloudru-key", "fixture-mistyped"])
+        expect(page.locator("#wizard-more-providers-badge")).to_have_text("Configured")
+        page.click("#next-btn")
+        page.wait_for_selector('[data-model-role="main"]')
+        assert asked == [], "nobody was shown where this key would go"
+        page.close()
+
+        def vendors_own(route):
+            told, body = '"ownAddressKinds": ["cloudru"]', (reply := route.fetch()).text()
+            assert told in body
+            route.fulfill(response=reply, body=body.replace(told, '"ownAddressKinds": []'))
+
+        page, errors, failed = open_keys(vendors_own)
         key, line = page.locator("#cloudru-key"), page.locator('[data-key-check="cloudru-key"]')
         said, again = line.locator('[role="status"]'), line.get_by_role("button", name="Try again")
         next_step, reason = page.locator("#next-btn"), page.locator(".wizard-error")

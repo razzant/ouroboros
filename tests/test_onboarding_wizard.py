@@ -3,6 +3,7 @@ import pathlib
 import pytest
 
 from ouroboros.onboarding_wizard import build_onboarding_html, prepare_onboarding_settings
+from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_setup_contract import (
     SKIP_SUBSCRIPTION_PRESETS_FIELD,
     SUBSCRIPTIONS_CONNECTED_FIELD,
@@ -300,6 +301,20 @@ def test_the_bootstrap_carries_a_legacy_address_without_moving_it(saved, profile
     # No key is copied into another pair's field, and none leaves the server.
     assert state["compatibleApiKey"] == ""
     assert state["openaiKey"] == ("***set***" if saved.get("OPENAI_API_KEY") else "")
+
+
+@pytest.mark.parametrize("saved, relay, kinds", [
+    ({}, "", []),
+    # The shipped addresses, which a loaded document carries, are the vendors' own.
+    ({key: SETTINGS_DEFAULTS[key] for key in ("CLOUDRU_FOUNDATION_MODELS_BASE_URL", "GIGACHAT_BASE_URL", "OPENAI_BASE_URL")}, "", []),
+    ({"CLOUDRU_FOUNDATION_MODELS_BASE_URL": "https://proxy.example.invalid/v1"}, "", ["cloudru"]),
+    ({"GIGACHAT_BASE_URL": "https://giga.example.invalid/v1", "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1"}, "", ["openai", "gigachat"]),
+    ({}, "https://relay.example.invalid/v1", ["openrouter"]),  # its address is a line of our source, not a setting
+])
+def test_the_bootstrap_names_the_providers_whose_key_goes_to_an_address_of_the_installs_own(saved, relay, kinds, monkeypatch):
+    if relay:
+        monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", relay)
+    assert sorted(build_setup_bootstrap(saved, "web")["initialState"]["ownAddressKinds"]) == sorted(kinds)
 
 
 def test_a_finish_that_edits_nothing_keeps_the_legacy_pair_exactly():

@@ -799,6 +799,19 @@ test('Continue hears the provider first: a refused key holds it with one sentenc
     }, { fetch });
 });
 
+test('a key this install sends to an address of its own is not tried by setup: the bootstrap names its kind and Continue goes on', async () => {
+    const { asked, fetch } = keyServer({}, () => ({ items: [], model_sources: [], errors: [] }));
+    const own = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, ownAddressKinds: ['cloudru'] } };
+    await withWizard(own, 'key-own-address', async ({ doc }) => {
+        typeInto(doc)('cloudru-key', 'fixture-cloudru');
+        await leaveField(doc)('cloudru-key');
+        assert.equal(doc.getElementById('wizard-more-providers-badge').textContent, 'Configured', 'it counts as entered');
+        doc.getElementById('next-btn').fire('click');
+        await settle();
+        assert.deepEqual([doc.getElementById('root').innerHTML.match(/class="step-title">([^<]*)/)[1], asked], ['Choose models', []]);
+    }, { fetch });
+});
+
 test('a refusal goes with the answer that replaces it: after Try again nothing of it stands beside an open Continue', async () => {
     const answers = [{ ok: false, error: 'Invalid key' }, { ok: true }];
     const { asked, fetch } = keyServer({ 'sk-or-fixture': () => answers.shift() }, () => ({ items: [], model_sources: [], errors: [] }));

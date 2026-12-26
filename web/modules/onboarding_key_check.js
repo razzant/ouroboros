@@ -59,29 +59,29 @@ export function providerFieldHtml({ id, label, placeholder, note, inputType }, {
 /**
  * The answers about the keys typed in setup. `root` holds the fields for the page's life, however often they are drawn
  * again; `providerFields` is the setup contract's list; `saved` is what the install held when setup opened and `draft()`
- * what the form holds now, both by settings key; `changed()` runs when a question goes out and when its answer is in.
+ * what the form holds now, both by settings key; `elsewhere`: the kinds whose key this install sends to an address of its
+ * own (`initialState.ownAddressKinds`), which the page does not show: an explicit Test alone sends such a key there;
+ * `changed()` runs when a question goes out and when its answer is in.
  */
-export function createKeyChecks({ root, providerFields, saved, draft, test = (body) => apiClient.providerTest(body), changed = () => {} }) {
+export function createKeyChecks({ root, providerFields, saved, draft, elsewhere = [], changed = () => {},
+    test = (body) => apiClient.providerTest(body) }) {
     const rows = PROVIDER_CARDS.filter(({ kind }) => kind !== 'openai-compatible').map((card) => ({
         kind: card.kind, provider: card.title,
         regional: card.fields.some(({ rowField }) => rowField === 'region'), planned: card.fields.some(({ rowField }) => rowField === 'plan'),
         fields: card.fields.flatMap(({ settingKey, secret = false }) => providerFields
             .filter((field) => field.settingKey === settingKey).map((field) => ({ ...field, secret }))),
-        // The OpenAI key of an older setup may be the key of its own server at the legacy address, which OpenAI cannot
-        // judge: it is not asked about here, and that server's row below has its Test.
-        elsewhere: card.fields.some(({ older }) => older && text(saved[older.settingKey])),
     }));
     const answers = new Map();  // kind → the last question about its key and what came of it: { asked, state, tone, text, done }
     const shown = new WeakMap();  // a drawn line → the answer it shows
     let waiting = null;  // the press of Continue or Review & start that goes on once the answers are in
 
     // What the provider would be asked now: its fields as the form holds them, less a secret as it was saved. Null
-    // without a key typed here that makes this provider ready.
+    // without a key typed here that makes this provider ready and switched on.
     function question(row, settings = draft()) {
         const kept = ({ secret, settingKey }) => secret && text(settings[settingKey]) === text(saved[settingKey]);
         const key = row.fields.find(({ secret, settingKey }) => secret && text(settings[settingKey]));
-        if (!key || kept(key) || row.elsewhere
-            || !apiConnections(settings).some(({ id, configured }) => id === row.kind && configured)) return null;
+        if (!key || kept(key) || elsewhere.includes(row.kind)
+            || !apiConnections(settings).some(({ id, enabled, configured }) => id === row.kind && enabled && configured)) return null;
         const overrides = Object.fromEntries(row.fields.filter((field) => !kept(field))
             .map(({ settingKey }) => [settingKey, text(settings[settingKey])]));
         return { key, overrides, asked: JSON.stringify(overrides) };

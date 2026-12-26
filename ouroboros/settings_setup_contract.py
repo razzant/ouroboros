@@ -527,6 +527,17 @@ def setup_tier_read_token(settings: Mapping[str, Any], document: Mapping[str, An
                              ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
+def _own_address_kinds(settings: Mapping[str, Any]) -> list[str]:
+    """The provider kinds whose built-in key this install sends to an address of its own, not to the vendor's. Setup
+    does not show that address, so it tries no key there by itself."""
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
+
+    addresses = {kind: spec.flat_key("base_url") for kind, spec in PROVIDER_KINDS.items()} | {"openai": "OPENAI_BASE_URL"}
+    own = [kind for kind, key in addresses.items()
+           if key and _string(settings.get(key)) not in ("", _string(SETTINGS_DEFAULTS.get(key)))]
+    return own if is_public_openrouter_api(openrouter_base_url()) else ["openrouter", *own]
+
+
 def build_initial_setup_state(settings: dict, host_mode: str = "desktop", document: Optional[dict] = None) -> dict:
     profile = derive_provider_profile(settings)
     defaults = model_defaults_for_profile(profile)
@@ -551,6 +562,7 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         # Read-only here: an older install's endpoint, paired with OPENAI_API_KEY while the dedicated
         # address is empty (``compatible_endpoint``). No provider field: completion keeps it as saved.
         "legacyCompatibleBaseUrl": _string(settings.get("OPENAI_BASE_URL")),
+        "ownAddressKinds": _own_address_kinds(settings),
         "providerProfile": profile,
         "runtimeMode": _string(settings.get("OUROBOROS_RUNTIME_MODE")) or str(SETTINGS_DEFAULTS["OUROBOROS_RUNTIME_MODE"]),
         "skillsRepoPath": _string(settings.get("OUROBOROS_SKILLS_REPO_PATH")),

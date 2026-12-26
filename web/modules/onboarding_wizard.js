@@ -211,7 +211,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
     // What each provider said of a key typed here, under its field; only a refused key holds Continue.
     const keyChecks = createKeyChecks({ root, providerFields: PROVIDER_FIELDS, saved: savedSettings, draft: draftSettings,
-        changed: () => { if (!disposed) syncCurrentStepActionState(); } });
+        elsewhere: INITIAL_STATE.ownAddressKinds, changed: () => { if (!disposed) syncCurrentStepActionState(); } });
     function previewDraft() {
         const draft = draftSettings(), main = MODEL_SLOTS.find((slot) => slot.slot === 'main');
         const slots = MODEL_SLOTS.filter(mayProposeModel);

@@ -3339,7 +3339,8 @@ under the press that leaves the field. Only a key the provider itself calls wron
 Continue, whose reason is the same sentence; a press of Continue waits for an answer still out and then goes on by
 itself, or returns the focus to the refused key. No network, no answer, a limit, no credits or a provider that is down
 is said and lets go on, and Summary says it again in place of “configured”. “Configured” stands for access that answered
-or was saved. An OpenAI key that serves an older setup's own address is left to that server's Test.
+or was saved. Where the install sends a provider's key to an address of its own, or keeps that key switched off, setup asks
+nothing by itself: a Test in Settings does.
 
 Models and Agents edit assignments; connections widen choices. Wizard proposals replace only untouched roles in place; edits keep their input, focus and selection. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. For an unconfirmed source, setup disables the maximum and Apply and points to Settings › Models after Start. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Setup names the role's job below it (contract note, Fallback order), never on hover. Only Settings shows `model_roles.MAIN_FOLLOW_NOTE` under Main before Save. A model suggestion and the line under a role show the catalog's
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or

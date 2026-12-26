@@ -17,15 +17,15 @@ const no = (error) => ({ ok: false, error });
 const settle = async () => { for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
 /** The form of the Accounts step over the contract's fields. `saved`: what the install holds, by settings key; `answer`: what
- *  the provider test answers (a function of the request; one that returns a promise is held by the test). */
-function form(t, { saved = {}, answer = () => ({ ok: true }) } = {}) {
+ *  the provider test answers (a function of the request; one that returns a promise is held by the test); `elsewhere`: the kinds whose key goes to an address of the install's own. */
+function form(t, { saved = {}, answer = () => ({ ok: true }), elsewhere } = {}) {
     const dom = installCardDom();
     t.after(() => dom.restore());
     const root = dom.doc.createElement('div');
     dom.doc.body.append(root);
     const draft = { ...Object.fromEntries(FIELDS.map(({ settingKey }) => [settingKey, ''])), ...saved };
     const sent = [], pressed = [];
-    const checks = createKeyChecks({ root, providerFields: FIELDS, saved, draft: () => ({ ...draft }), changed: () => checks.paint(),
+    const checks = createKeyChecks({ root, providerFields: FIELDS, saved, draft: () => ({ ...draft }), changed: () => checks.paint(), elsewhere,
         test: async (body) => { sent.push(body); return answer(body); } });
     const draw = () => { root.innerHTML = FIELDS.map((field) => providerFieldHtml(field, { value: draft[field.settingKey] })).join(''); checks.paint(); };
     const input = (id) => root.querySelector(`[id="${id}"]`);
@@ -192,6 +192,18 @@ test('the provider gets its own fields as the form shows them, and nothing of a 
     assert.deepEqual(beside.sent, [{ provider_id: 'gigachat', overrides: { GIGACHAT_CREDENTIALS: 'fixture-authorization', GIGACHAT_USER: 'fixture-user' } }]);
 });
 
+test('a switched-off key is neither asked about nor able to hold Continue, and is once it is on', async (t) => {
+    const page = form(t, { answer: () => no('Invalid key') });
+    page.draft.OUROBOROS_CONNECTIONS = [{ kind: 'openrouter', name: 'default', enabled: false }];
+    page.paste('openrouter-key', KEY);
+    await settle();
+    assert.deepEqual([page.sent, page.said('openrouter-key'), page.press(), page.checks.refusal()], [[], 'hidden', false, '']);
+    page.draft.OUROBOROS_CONNECTIONS = [];
+    assert.equal(page.press(), true);
+    await settle();
+    assert.deepEqual([page.sent.length, page.pressed], [1, ['OpenRouter rejected this key. Copy it again or clear it.']]);
+});
+
 test('OpenAI\'s API chosen under the key asks again through it', async (t) => {
     const page = form(t);
     page.draft.OPENAI_API_SURFACE = 'responses';
@@ -208,13 +220,17 @@ test('OpenAI\'s API chosen under the key asks again through it', async (t) => {
         { OPENAI_API_KEY: 'sk-fixture', OPENAI_API_SURFACE: 'chat_completions' }]);
 });
 
-test('an OpenAI key that serves an older setup\'s own address is not judged by OpenAI', async (t) => {
-    const page = form(t, { saved: { OPENAI_BASE_URL: 'http://lab.lan/v1', OPENAI_API_KEY: MASK }, answer: () => no('Invalid key') });
-    page.paste('openai-key', 'lab-key');
-    page.leave('openai-key');
-    await settle();
-    assert.deepEqual([page.sent, page.said('openai-key'), page.checks.refusal(), page.press()], [[], 'hidden', '', false]);
-    assert.equal(page.checks.stands('openai'), true, 'it counts as entered, as before');
+test('a key the install sends to an address of its own is not tried unasked, and counts as entered', async (t) => {
+    const page = form(t, { elsewhere: ['openai', 'cloudru'], answer: () => no('Invalid key') });
+    for (const [id, kind] of [['openai-key', 'openai'], ['cloudru-key', 'cloudru']]) {
+        page.paste(id, 'fixture-key');
+        page.leave(id);
+        await settle();
+        assert.deepEqual([page.sent, page.said(id), page.checks.refusal(), page.press()], [[], 'hidden', '', false], id);
+        assert.equal(page.checks.stands(kind), true);
+    }
+    page.paste('openrouter-key', KEY);
+    assert.equal(page.sent.length, 1, 'the others are');
 });
 
 test('Continue waits for a key typed and not answered yet, then goes on by itself; an edit takes the press back', async (t) => {
