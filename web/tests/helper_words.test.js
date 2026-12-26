@@ -6,7 +6,7 @@ import { newestMessage } from '../modules/delegated_activity.js';
 import { endWords, executorWords, hearHelper, memberWords, offerWords, settleWords } from '../modules/helper_words.js';
 import { adoptCardAttempt, selectCardAttempt } from '../modules/settled_card.js';
 import { applyCardWorkViews, emptyWorkState, reconcileWorkState } from '../modules/work_status.js';
-import { at, epoch, helperRoom, lineage, member, rootRow, row, said, stateOf } from './helpers/helper_room.js';
+import { at, carrier, epoch, helperRoom, lineage, member, ROOT, rootRow, row, said, stateOf, UNENDED } from './helpers/helper_room.js';
 import { SERVER_REASONS } from './work_fixture.js';
 
 // A helper's card as this module sees it; `paints` is every text its line was given.
@@ -213,6 +213,95 @@ test('a standing helper keeps why it stands, in words and without its state\'s o
     read({ kid: member('paused', because('spending_limit')) });
     selectCardAttempt(record, 2);
     assert.equal(record.standingCause, '', 'the next attempt was not held by it');
+});
+
+/* --- the newest page --- */
+
+test('after a reload each helper says its last words, who carries it out and how it ended, and reads nothing for it', async (t) => {
+    const ended = (status, outcome, extra = {}) => ({ task_terminal_status: status, outcome_phase: outcome, outcome_final: true, ...extra });
+    const quiet = [
+        carrier('kid-working', { last_line: 'Reading the store.', last_line_at: at(40), ...UNENDED }, 'one'),
+        carrier('kid-mute', UNENDED, 'two'),
+        carrier('kid-done', { last_line: 'I have the numbers.', last_line_at: at(41), ...ended('completed', 'done') }, 'three'),
+        carrier('kid-warn', { last_line: 'Half of it stands.', last_line_at: at(42), ...ended('completed', 'warn') }, 'four'),
+        carrier('kid-error', { last_line: 'Trying again.', last_line_at: at(43), ...ended('completed', 'error') }, 'five'),
+        carrier('kid-cause', { last_line: 'Trying once more.', last_line_at: at(44), ...ended('failed', 'cancelled', { reason_code: 'provider_unavailable' }) }, 'six'),
+        carrier('kid-stop', { last_line: 'About to write.', last_line_at: at(45), ...ended('cancelled', 'cancelled',
+            { cancel_origin: { source: 'http_single', scope: 'single', stop_policy: 'immediate' } }) }, 'seven'),
+        carrier('lead', { last_line: 'I lead one.', last_line_at: at(46), ...UNENDED }, 'eight'),
+        carrier('leaf', { last_line: 'I am led.', last_line_at: at(47), ...UNENDED }, 'nine', 'lead'),
+    ];
+    const room = helperRoom(t, () => ({ messages: [rootRow(), ...quiet],
+        teams: { [ROOT]: quiet.slice(0, 8).map((helper) => helper.task_id), lead: ['leaf'] } }));
+    const shown = () => Object.fromEntries(quiet.map(({ task_id: id }) => [id, [room.title(id), room.chip(id), room.line(id), room.card(id).dataset.finished]]));
+    await room.refresh();
+    const first = shown();
+    assert.deepEqual(first, {
+        'kid-working': ['one', 'Activity unconfirmed', 'Reading the store.', '0'],
+        'kid-mute': ['two', 'Activity unconfirmed', '', '0'],
+        'kid-done': ['three', 'Done', 'I have the numbers.', '1'],
+        'kid-warn': ['four', 'Done with warnings', 'Half of it stands.', '1'],
+        'kid-error': ['five', 'Failed', 'Trying again.', '1'],
+        'kid-cause': ['six', 'Stopped', 'The task could not get a usable model answer, so it could not finish', '1'],
+        'kid-stop': ['seven', 'Stopped', 'Stopped from the app (Stop now)', '1'],
+        lead: ['eight', 'Activity unconfirmed', 'I lead one.', '0'],
+        leaf: ['nine', 'Activity unconfirmed', 'I am led.', '0'],
+    });
+    assert.ok(room.card('lead').contains(room.card('leaf')), 'a helper of a helper stands in its lead\'s card');
+    for (const { task_id: id } of quiet) {
+        assert.match(room.meta(id), /^Claude Code · requested claude-opus-5-6 · Effort High/, id);
+        assert.doesNotMatch(room.meta(id), /unknown/, 'what a carrier leaves in the result is no finding about the run');
+    }
+    // The state confirms who works, with newer words and none of the page's older ones.
+    room.state({ 'kid-working': member('working', { task_attempt: 1, started_at: epoch(1), last_line: 'Now the index.', last_line_at: at(60) }),
+        'kid-mute': member('working', { task_attempt: 2, started_at: epoch(50) }), lead: member('waiting', { task_attempt: 1, because: [{ code: 'sleeping', text: SERVER_REASONS.sleeping[''] }] }),
+        leaf: member('working', { task_attempt: 2, started_at: epoch(55) }) });
+    assert.deepEqual([room.chip('kid-working'), room.line('kid-working')], ['Working', 'Now the index.']);
+    assert.deepEqual([room.chip('lead'), room.line('lead')], ['Waiting', 'I lead one.']);
+    assert.equal(room.line('leaf'), '', 'the attempt at work has said nothing yet');
+    const live = shown();
+    await room.refresh();
+    assert.deepEqual(shown(), live, 'the same page again changes no word');
+    assert.deepEqual(room.reads.filter((url) => url.startsWith('/api/tasks/')), [], 'and no result was read for any of it');
+});
+
+test('a carrier with the axes of its ending says the same as one that leaves them in the result', async (t) => {
+    const ending = (status, outcome, axes) => ({ last_line: 'The last words.', last_line_at: at(40), task_terminal_status: status, outcome_phase: outcome,
+        outcome_final: true, ...(axes && { outcome_axes: axes }) });
+    const cases = [['completed', 'warn', { lifecycle: { status: 'completed' }, execution: { status: 'best_effort' } }],
+        ['completed', 'error', { lifecycle: { status: 'completed' }, objective: { status: 'fail' } }],
+        ['failed', 'cancelled', { lifecycle: { status: 'failed' } }], ['completed', 'done', { lifecycle: { status: 'completed' } }]];
+    const pairs = cases.map(([status, outcome, axes], i) => [carrier(`short-${i}`, ending(status, outcome), `short ${i}`), carrier(`whole-${i}`, ending(status, outcome, axes), `whole ${i}`)]);
+    const room = helperRoom(t, () => ({ messages: [rootRow(), ...pairs.flat()] }));
+    await room.refresh();
+    for (const [short, whole] of pairs) {
+        const [a, b] = [short, whole].map(({ task_id: id }) => [room.chip(id), room.line(id), room.meta(id), room.card(id).dataset.finished]);
+        assert.deepEqual(a, b);
+    }
+});
+
+test('opening a helper that a carrier ended reads its result: its report, or why it failed, takes the line and stays', async (t) => {
+    const ending = (id, second, status, outcome) => carrier(id, { last_line: `The last words of ${id}.`, last_line_at: at(second), task_terminal_status: status,
+        outcome_phase: outcome, outcome_final: true }, id);
+    const stored = (id, status, extra) => ({ task_id: id, status, task_attempt: 1, ts: at(50), parent_task_id: ROOT, delegation_role: 'subagent',
+        outcome_axes: { lifecycle: { status } }, ...extra });
+    const room = helperRoom(t, () => ({ messages: [rootRow(), ending('done', 41, 'completed', 'done'), ending('cut', 42, 'failed', 'cancelled')] }),
+        { done: stored('done', 'completed', { result: 'All 42 of them.' }), cut: stored('cut', 'failed', { error: 'The disk was full.' }) });
+    const read = async (id) => {
+        room.open(id);
+        for (let n = 0; n < 40 && !room.reads.includes(`/api/tasks/${id}`); n += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+        for (let n = 0; n < 5; n += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const shown = () => ['done', 'cut'].map((id) => [room.chip(id), room.lead(id), room.line(id)]);
+    await room.refresh();
+    assert.deepEqual(shown(), [['Done', '', 'The last words of done.'], ['Stopped', '', 'The last words of cut.']]);
+    await read('done');
+    await read('cut');
+    const whole = [['Done', 'Report to parent', 'All 42 of them.'], ['Stopped', '', 'The disk was full.']];
+    assert.deepEqual(shown(), whole);
+    await room.refresh();
+    assert.deepEqual(shown(), whole, 'the same carriers again say less than the cards know');
+    assert.deepEqual(['done', 'cut'].map((id) => room.reads.filter((url) => url === `/api/tasks/${id}`).length), [1, 1], 'and ask for nothing');
 });
 
 test('an older server sends none of it: a helper says what this page heard, else its state', async (t) => {

@@ -36,7 +36,7 @@ import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
 import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, grantStop, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, lateEnding, markBusy, newerSince, noteCardGap, noteCardLane, noteHandoverAttempt, outlivesStop, owesToolProof, readCardDetail, readLineFull, readMissingCardDetail, refreshSettledCardDetail, releaseStop, replayedTerminalRecords, revokeStop, scopeQualifies, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
-import { createChildLineage } from './child_lineage.js';
+import { createChildLineage, tellQuietHelper } from './child_lineage.js';
 import { endWords, executorWords, hearHelper } from './helper_words.js';
 import { createQuietCards, noteOrigin, noteQuiet, paintOrigin, quietFacts, resayOrigin } from './task_origin.js';
 import { createChatReadingPosition } from './chat_reading_position.js';
@@ -1111,6 +1111,12 @@ export function createChatInstance({
             else if (!row.task_terminal_status && !activity && !isPortal(record)) setHistoricalUnconfirmed(record);
             if (isPortal(record)) portals.present(record);
             else if (activity) syncParkedPhase(record, activity.phase, activity);
+            // It can be all this page tells of a helper: no other row names or paints its card.
+            if (record.isSubagent && _syncPass1Active) {
+                tellQuietHelper(record, row, replayOrder);
+                syncCardHeadline(record);
+                renderLiveCardMeta(record);
+            }
             syncCancelRunButton(record);
             return true;
         }
@@ -2204,12 +2210,18 @@ export function createChatInstance({
                         renderLiveCardMeta(record);
                     }
                 }
+                const lastRows = new Map();  // a task tree → its last saved row here
                 for (const row of messages) {
+                    let ids = historyRowIds(row);
+                    const tree = row.root_task_id || row.task_id;
+                    // A helper's carrier has no address of its own: its card stands while its tree's last row here does.
+                    if (ids.length) lastRows.set(tree, ids[0]);
+                    else if (row.system_type === 'task_evidence' && knownChild(row.task_id)) ids = [lastRows.get(tree)].filter(Boolean);
                     const record = liveCardRecords.get(row.presentation_owner_task_id || row.task_id);
                     if (!record) continue;
                     const revision = row.current_outcome?.revision;
                     if (revision && !(isoMicros(revision) < isoMicros(record.latestSourceTs))) record.latestSourceTs = revision;
-                    for (const id of historyRowIds(row)) (record.historyIds ??= new Set()).add(id);
+                    for (const id of ids) (record.historyIds ??= new Set()).add(id);
                 }
                 replayOrder = undefined;
                 // Restore changed cards from one layout and selection snapshot.

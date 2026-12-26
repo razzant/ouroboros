@@ -3838,6 +3838,26 @@ test('a focused parent heading holds the earlier helper row that places it, even
     assert.equal(child.isConnected, false);
 });
 
+// The host's carrier names a helper no row of the newest page tells of and has no address of its own (CLIENT_CONTRACT §5).
+test('a helper only a carrier tells of leaves with the last row of its task\'s tree, and holds no card after that', async (t) => {
+    offScreenCards(t);
+    const quiet = (id, parent) => ({ task_id: id, ts: '', role: 'system', system_type: 'task_evidence', text: '', is_progress: false,
+        narration: false, delegation_role: 'subagent', subagent_task_id: id, parent_task_id: parent, root_task_id: 'A',
+        task_attempt: 1, last_line: `${id} said this`, last_line_at: '2026-09-12T11:00:00Z', task_phase: 'unfinished' });
+    const said = (n) => row(`chat:${n}`, `A says ${n}`, { task_id: 'A', is_progress: true, narration: true });
+    const newest = (...rows) => ({ ...page([...rows, quiet('lead', 'A'), quiet('leaf', 'lead')]),
+        window: { complete: true, truncated_by: [], teams: { A: ['lead'], lead: ['leaf'] } } });
+    const f = fixture(t, newest(said(10), said(11)));
+    await f.refresh();
+    const cards = ['A', 'lead', 'leaf'].map(id => walkCard(f.messages, id));
+    assert.ok(cards[0].contains(cards[1]) && cards[1].contains(cards[2]), 'each stands in its own lead\'s card');
+    await f.refresh(newest(said(11), said(12)));
+    assert.deepEqual(cards.map(card => card.isConnected), [true, true, true], 'its first row left: the task is still here');
+    await f.refresh(page([row('chat:20', 'The conversation went on')]));
+    assert.deepEqual(cards.map(card => card.isConnected), [false, false, false]);
+    assert.equal(liveCards(f).length, 0, 'no card of it stays behind');
+});
+
 test('the middle episode\'s page leaving takes only its Details; the loaded one stays folded, returned ones fold back', async (t) => {
     offScreenCards(t);
     const pages = workPages([['C', 12]], [[['B', 11, 'C']], [['A', 10, 'B']]]);
