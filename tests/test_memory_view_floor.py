@@ -279,17 +279,58 @@ def test_a_max_start_keeps_memory_at_my_tellings_while_the_books_stay_whole():
     assert maps_steps.get("F2") and "Start room is smaller" not in maps.note
 
 
-def test_giveback_keeps_a_reply_prefix_and_never_returns_kept_choices():
+def test_giveback_passes_over_a_reply_that_does_not_fit_and_never_returns_kept_choices():
     replies = [syn.spoken(1, "ouroboros", 1_000), syn.spoken(2, "ouroboros", 20_000)]
     snapshot = syn.snapshot(room_facts=syn.room("1", lane1=replies))
     bound = tokens(snapshot) - 2_000
     level = mf.fit_memory_view(snapshot, frame(bound))
-    assert dict(level.addressed)["F2"] == tuple(r["address"] for r in replies)
+    assert dict(level.addressed)["F2"] == (replies[1]["address"],)
     kept = mv.FloorLevel((("F2", (replies[0]["address"],)),))
     later = mf.fit_memory_view(snapshot, frame(10**9), kept=kept)
     assert later == kept
     facts = mf.view_facts(snapshot, level, window_tokens=200_000, mode="max", allowances={})
     assert mf.kept_level(snapshot, facts) == level  # counts alone cannot reconstruct a give-back choice
+
+
+def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side():
+    """Owner, 22 and 25 Dec 2026: the fresh talk stands whole from both sides, by the room there is and by no day. My
+    human's words of other rooms, of any age, took all of it: a project silent for weeks showed hundreds of them and one
+    of my own replies. This conversation, their words elsewhere, my accounts and the lines of my other conversations now
+    take turns. A paste that does not fit holds up nothing older, and a view already shown narrows by the same rule."""
+    talk = [syn.spoken(i, "ouroboros", 1_600) for i in range(30)]
+    groups = [syn.conversation(20 + i, notes=1, words=1, word_chars=40_000 if i == 34 else 1_600, owner=True) for i in range(40)]
+    accounts = [{"kind": "account", "id": f"account-{n}", "room_id": "1", "label": "Mine", "scope": "conversation", "period": f"day {n}",
+                 "text": f"Account {n}. " + syn.prose(6_000), "status": "", "stamp": "", "fixes": [], "quotes": [], "selection": f"choice-{n}",
+                 "sources": [], "holds": {}, "floor_order": [n, n], "lead_rule": 1} for n in range(3)]
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=talk), conversations=groups, story=accounts)
+    words = [group["rooms"][0]["words"][0] for group in groups]
+    assert talk[-1]["ts"] < words[0]["ts"]  # the silent room: everything said here is older than all of theirs
+    paste, sides = words[34]["id"], {"talk": [row["address"] for row in talk], "theirs": [word["id"] for word in words],
+                                     "story": [entry["id"] for entry in accounts], "rooms": [group["key"] for group in groups]}
+
+    def left(level):  # of each side, what still stands shorter
+        gone = {ident.removeprefix("bare:") for _step, ids in level.addressed for ident in ids}
+        return {side: [ident for ident in ids if ident in gone] for side, ids in sides.items()}
+
+    whole, seen = tokens(snapshot), set()
+    for bound in range(whole // 3, whole, 1_000):
+        level = mf.fit_memory_view(snapshot, frame(bound))
+        short = left(level)
+        assert tokens(snapshot, level) <= bound
+        for side, ids in sides.items():  # each from its newest end, but for the paste
+            rest = [ident for ident in short[side] if ident != paste]
+            assert rest == [ident for ident in ids if ident != paste][:len(rest)], (bound, side)
+        back = {side: len(ids) - len(short[side]) for side, ids in sides.items()}
+        if short["talk"] and set(short["theirs"]) - {paste}:  # pieces of one size: neither side is ahead
+            assert abs(back["talk"] - back["theirs"]) <= 2 and all(back.values()), (bound, back)
+            seen.add("both sides")
+        if paste in short["theirs"] and sides["theirs"][30] not in short["theirs"]:
+            seen.add("words older than the paste")
+        later = left(mf.fit_memory_view(snapshot, frame(bound - 3_000), kept=level))
+        assert all(set(short[side]) <= set(later[side]) for side in sides) and talk[-1]["address"] not in later["talk"]
+        if not short["talk"] and short["theirs"]:
+            seen.add("the whole talk of a silent room")
+    assert seen == {"both sides", "words older than the paste", "the whole talk of a silent room"}, seen
 
 
 def test_floor_fact_records_index_runs_against_its_element_order():
@@ -986,7 +1027,7 @@ def test_my_humans_words_of_other_conversations_keep_the_work_room_while_this_ro
     theirs = [word["id"] for group in owner for word in group["rooms"][0]["words"]]
     folded = dict(level.addressed).get("F7", ())
     assert folded and tuple(theirs[:len(folded)]) == folded and tokens(snapshot, level) <= full // 3  # oldest first
-    assert here["address"] not in folded and "F6a" in dict(level.steps)  # owner addresses follow the common count
+    assert here["address"] not in folded and "F6a" not in dict(level.steps)  # the lines of those rooms had their turns
     assert len(calls) < 30, len(calls)
     words = tuple(word["id"] for word in owner[0]["rooms"][0]["words"])  # a group's line still saves once its owner
     lined = mv.FloorLevel((("F6g", ("all:" + owner[0]["key"],)), ("F7", words)))

@@ -1,13 +1,10 @@
 """One start allowance and a distance-ordered walk over an immutable memory snapshot.
 
-A replacement is my telling of that source in the same block beside its address,
-a host fact, or a recorded window/mode emergency. ``memory_forms.STAGES`` starts
-with remote ordinary forms, then this room's task facts and intermediate replies,
-remote untold words, this room's final replies, remote last-gist counts and story/notes;
-physical forms follow, then the accounts I selected, with owner words last. The clean-start guard excludes emergencies
-when ordinary forms fit the same complete frame with the work room.
-After the start, automatic fitting narrows selected forms only for a physical deficit.
-This room's uncovered owner words, and my replies they answer, may spend the work room.
+A replacement is my telling of that source in the same block beside its address, a host fact, or a recorded window/mode
+emergency; ``memory_forms.STAGES`` is their order. A window that cannot hold even my shortest tellings takes every form,
+and what it does hold comes back by turns (``memory_forms.by_turns``). The clean-start guard excludes emergencies when
+ordinary forms fit the same complete frame with the work room. After the start, automatic fitting narrows selected forms
+only for a physical deficit. This room's uncovered owner words, and my replies they answer, may spend the work room.
 """
 from __future__ import annotations
 
@@ -28,7 +25,7 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, restore, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
-                                    take_last_forms, work_room_replies)
+                                    take_last_forms, work_room_replies, by_turns)
 from ouroboros.memory_form_facts import forms_text
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
@@ -611,12 +608,15 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     last = {(step, ident) for step, ident, *_ in uncovered}
     added = []
     counted_groups = {i for s, i in old if s == "F6a" and i != "unread"}
+    stop = target
     for step, ident, whole, short in elements:
-        if target is not None and current <= target:
+        if stop is not None and current <= stop:
             current = measure(level(taken))
-        if target is None or current <= target:
+        if stop is None or current <= stop:
             break
         pair = step, ident
+        if floor is None and not clean and table.stages[pair] not in TELLING_STAGES:
+            stop = -math.inf  # past my shortest tellings every form is taken: what the room holds comes back by turns
         if pair in taken or pair in last or (clean and pair not in ordinary) or swallowed(snapshot, step, ident, taken):
             continue
         held = floor is not None and (step in keeps or table.stages[pair] not in floor)
@@ -654,7 +654,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
         if step == "F6a" and ident != "unread":
             counted_groups.add(ident)
     current = measure(level(taken))
-    current = restore(snapshot, table, taken, added, target, current, level, measure, view_tokens)
+    current = (restore if stop == target else by_turns)(snapshot, table, taken, added, target, current, level, measure, view_tokens)
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
