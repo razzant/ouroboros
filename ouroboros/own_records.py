@@ -11,8 +11,8 @@ own; a note is read by section, from one heading to the next, because a long not
 - **How it is told.** One line a room, by its newest match: how many records there hold the words, that match with its
   reader, and the call that lists them all. A note is a line of its own. Nothing is ranked. A room named in the call
   gives its records, a line each, and those recorded elsewhere over its rows.
-- **What a time bound means.** A record written inside it, or one that stands over rows of it; a note last written
-  before its beginning is out. What the bound left out is counted.
+- **What a time bound means.** A record written inside it, or one that stands over rows of it. A note has only the text
+  it holds now, so the end leaves none out and one last written before the beginning is out. Both are counted apart.
 - **What it costs.** One pass over the stored texts, a page of records at a time, each page its own short read, so no
   publisher waits behind it: a plain substring test first, then the predicate. No index of its own and no cache.
 
@@ -72,8 +72,9 @@ class NoteHit(NamedTuple):
 
 class Found(NamedTuple):
     records: List[Hit]  # inside the bound, newest first
-    outside: int  # records and notes that hold the words but fall outside the bound
+    outside: int  # records that hold the words but fall outside the bound
     notes: List[NoteHit]
+    older: int  # notes that hold them, last written before the bound begins
     gaps: List[str]
 
 
@@ -285,7 +286,9 @@ def find(root: Path, query: dw.WordQuery, *, room: str = "", bound: Optional[Bou
             gaps.append(f"my records were not read ({type(exc).__name__})")
     if notes and not room:
         held, passed = _note_hits(root, query, bound, gaps)
-    return Found(hits, outside + passed, held, gaps)
+    if room:
+        gaps.append("knowledge notes are searched only without room_id")
+    return Found(hits, outside, held, passed, gaps)
 
 
 # --- the lines ----------------------------------------------------------------------------------------
@@ -337,12 +340,13 @@ def _room_lines(query: dw.WordQuery, found: Found, room: str) -> List[Callable[[
 
 
 def _counted(found: Found, bound: Optional[Bound]) -> str:
-    rooms = len({hit.room for hit in found.records})
-    said = [f"{_n(len(found.records), 'record')} in {_n(rooms, 'room')}"] if found.records else []
-    said += [_n(len(found.notes), "knowledge note")] if found.notes else []
+    """The counts, with what the dates left out: a record is of its time, a note only reads as it does now."""
+    rooms, dated = len({hit.room for hit in found.records}), bound is not None
+    said = [f"{_n(len(found.records), 'record')} in {_n(rooms, 'room')}" + (" in these dates" if dated else "")
+            + (f", {found.outside} at other times" if found.outside else "")] if found.records or found.outside else []
+    said += [_n(len(found.notes), "knowledge note") + (" as they read now" if dated else "")
+             + (f", {found.older} last written before these dates" if found.older else "")] if found.notes or found.older else []
     text = " and ".join(said) or ("none in the part that was read" if found.gaps else "none")
-    if bound is not None and found.outside:
-        text += f" in these dates, {found.outside} at other times"
     return text + "".join(f"; {gap}" for gap in found.gaps)
 
 

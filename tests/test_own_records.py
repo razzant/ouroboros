@@ -261,7 +261,8 @@ def test_the_oldest_first_and_one_room(tmp_path):
     ctx, ids = install(tmp_path)
     newest, oldest = (said(tmp_path, ctx, ["lantern"], room_id="1", order=order)[1] for order in ("newest", "oldest"))
     assert newest == oldest[::-1] and len(newest) == 4 and ids["far"] not in "".join(newest)
-    assert "My own records: 4 records in 1 room." in said(tmp_path, ctx, ["lantern"], room_id="1")[0]
+    assert ("My own records: 4 records in 1 room; knowledge notes are searched only without room_id." in
+            said(tmp_path, ctx, ["lantern"], room_id="1")[0])
 
 
 def test_what_could_not_be_read_is_a_gap_never_none(tmp_path, monkeypatch):
@@ -327,11 +328,11 @@ def test_dates_keep_what_was_written_then_or_stands_over_rows_of_then(tmp_path):
         assert "1 record in 1 room" in header and ids["page"] in mine[0]  # written today over rows of then
     header, mine = said(tmp_path, ctx, ["lantern"], date_from="2026-10-01T00:00:00Z", date_to="2026-10-01T01:00:00Z")
     assert sum(ids["page"] in line for line in mine) == 1 and not any(ids["first"] in line for line in mine)  # by its correction
-    assert "4 at other times" in header and "at any date" not in "".join(mine)
+    assert "1 record in 1 room in these dates, 4 at other times and 2 knowledge notes as they read now." in header and "at any date" not in "".join(mine)
     old = knowledge.resolve_knowledge_address(tmp_path, "lamps").path
     os.utime(old, (1_700_000_000, 1_700_000_000))  # last written before the dates begin
     header, mine = said(tmp_path, ctx, ["lantern"], date_from="2026-10-01T00:00:00Z")
-    assert not any("note lamps" in line for line in mine) and "1 at other times" in header
+    assert not any("note lamps" in line for line in mine) and "1 knowledge note as they read now, 1 last written before these dates" in header
     assert any("; at any date: memory_read(words=['lantern'], room_id='1')" in line for line in mine)
 
 
