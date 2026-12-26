@@ -214,19 +214,62 @@ def test_a_run_found_late_proves_only_the_copy_it_worked_in(tmp_path, monkeypatc
     assert area.exists() is not goes
 
 
-@pytest.mark.parametrize("found, goes", [("op-before", False), ("op-holder", True)])
-def test_a_one_shot_copy_handed_to_a_continuation_goes_by_its_holders_run(tmp_path, monkeypatch, found, goes):
-    """Such a copy keeps the operation it was made for and names its holder apart. Made again after both starts were asked
-    for, it is ended by the holder's run, found late, and not by the one it was handed on from."""
+@pytest.mark.parametrize("found, asked_after_copy, goes", [
+    ("op-before", False, False), ("op-before", True, False), ("", True, False), ("op-holder", False, True),
+], ids=["earlier_start", "start_in_original_copy", "unknown_operation", "holder"])
+def test_a_one_shot_copy_handed_to_a_continuation_goes_by_its_holders_run(tmp_path, monkeypatch, found, asked_after_copy, goes):
+    """A one-shot handover keeps the original birth timestamp: a late-found run needs the holder's identity,
+    not just a start after the copy was made."""
     root, source = _frozen(tmp_path)
     area = _seat(root, source, "op-before")
     rc.terminal_seat_evidence(root, TASK, "op-before", {"summary": {"id": "run", "state": "interrupted"}}, hold=True)
     review_continuation.transfer_checking_copy(root, TASK, "op-before", "op-holder")
     _custody(monkeypatch, settled=[area])
     for run in current.task_snapshot(root, TASK)["runs"].values():
-        run.window_started_at, run.request_event = "", {"operation_id": found, "ts": "2026-01-01T00:00:00+00:00"}
+        run.window_started_at, run.request_event = "", {
+            "operation_id": found, "ts": utc_now_iso() if asked_after_copy else "2026-01-01T00:00:00+00:00"}
     rp.prune_review_checkouts(root, set())
     assert area.exists() is not goes
+
+
+def test_a_handed_on_copy_waits_for_its_holders_own_run(tmp_path):
+    """A predecessor's ordinary terminal STARTED row cannot prove the new holder has finished."""
+    from ouroboros import delegate_custody as custody
+
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-before")
+
+    def start(operation):
+        token = f"inv-{operation}"
+        assert custody.record_start_requested(root, run_id="", task_id=TASK, root_task_id=TASK,
+            invocation_id=token, idempotency_key=token, operation_id=operation, surface="scope_review",
+            slot_id="scope_slot_1", execution_root=str(area), route="test")
+        run = custody.RunCustody(run_id=f"run-{operation}", task_id=TASK, root_task_id=TASK,
+            invocation_id=token, idempotency_key=token, execution_root=str(area), route_id="test")
+        assert custody.record_started(root, run)
+        return run.run_id
+
+    def settle(run_id, state):
+        assert custody.emit(root, custody.SETTLED, {"run_id": run_id, "task_id": TASK, "state": state})
+
+    predecessor = start("op-before")
+    settle(predecessor, "interrupted")
+    rc.terminal_seat_evidence(root, TASK, "op-before",
+                              {"summary": {"id": predecessor, "state": "interrupted"}}, hold=True)
+    review_continuation.transfer_checking_copy(root, TASK, "op-before", "op-holder")
+    assert current.task_snapshot(root, TASK)["runs"][predecessor].request_event["operation_id"] == "op-before"
+
+    report = rp.prune_review_checkouts(root, {TASK})
+    assert report["released"] == 0 and (area / "check.py").read_bytes() == EDIT
+    assert rc._receipt(root, TASK, "op-holder") == {}
+
+    successor = start("op-holder")
+    assert rp.prune_review_checkouts(root, {TASK})["released"] == 0 and area.is_dir()
+    (area / "check.py").write_bytes(b"# continued work\n")
+    settle(successor, "succeeded")
+    assert rp.prune_review_checkouts(root, {TASK})["released"] == 1 and not area.exists()
+    receipt = rc._receipt(root, TASK, "op-holder")
+    assert (Path(receipt["evidence_dir"]) / "files" / "check.py").read_bytes() == b"# continued work\n"
 
 
 def test_views_used_since_the_process_began_are_kept(tmp_path, monkeypatch):
@@ -906,6 +949,8 @@ def test_a_finished_seat_whose_receipt_lives_under_another_operation_goes_with_a
         review_continuation.transfer_checking_copy(root, TASK, "turn-a", operation)
     tip = _own_repository(area / rc.EVIDENCE_DIRNAME / "comparison")
     _custody(monkeypatch, settled=[area])
+    for run in current.task_snapshot(root, TASK)["runs"].values():
+        run.request_event["operation_id"] = operation
     if layout == "thread":
         assert rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})["status"] == "retained"
         assert rp.prune_review_checkouts(root, {TASK})["kept"] == 1 and area.is_dir()  # its task lives: the thread stays
@@ -1091,6 +1136,9 @@ def _over(monkeypatch, root, area, proof):
     if proof == "own_run":
         monkeypatch.setattr(rc, "_git_delta", _boom)
         _custody(monkeypatch, settled=[area])
+        marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
+        for run in current.task_snapshot(root, TASK)["runs"].values():
+            run.request_event["operation_id"] = marker.get("holder_operation_id") or marker["operation_id"]
     else:
         seed_result(root, TASK, {"status": "completed"})
         _custody(monkeypatch)
