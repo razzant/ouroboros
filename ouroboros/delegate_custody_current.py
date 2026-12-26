@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ouroboros import store
 from ouroboros.delegate_documents import DOCUMENT_IMPORT_TYPES, fold_document_import, opens_release
 from ouroboros.delegate_pending import OPEN_FACT_TYPES, open_facts
-from ouroboros.utils import append_jsonl
+from ouroboros.utils import append_jsonl, machine_json
 
 log = logging.getLogger(__name__)
 
@@ -381,6 +381,13 @@ def run(root, run_id: str):
     with store.open_store(root, write=False) as txn:
         facts = txn.custody_row(str(run_id or ""))
     return None if facts is None else _decode(facts)
+
+
+def runs_of_snapshot(root, snapshot_id: str) -> list:
+    """The runs whose folder copy this is. No column holds the id: SQLite looks for it in every row's text, and only
+    the rows that say it are decoded."""
+    said = runs(root, "instr(facts, ?)", (machine_json(snapshot_id),))
+    return [run for run in said.values() if run.snapshot_id == snapshot_id]
 
 
 def tree_task_ids(root, tree_id: str) -> List[str]:

@@ -851,8 +851,10 @@ def _retire_orphaned_registration(ctx: ToolContext, gateway: Any, project_id: st
     A registration another start or run on its engine still uses stays, its retirement
     owed to the registration duty (``delegate_registration_policy.retire_unstarted``).
     """
-    if snapshot_id and definite_refusal and not any(  # a continuation's predecessor snapshot stays its run's
-            run.snapshot_id == snapshot_id for run in custody.replay(custody.custody_root(ctx)).values()):
+    from ouroboros.delegate_custody_current import runs_of_snapshot
+
+    if snapshot_id and definite_refusal and not runs_of_snapshot(  # a continuation's predecessor snapshot stays its run's
+            custody.custody_root(ctx), snapshot_id):
         # The C1 execution snapshot THIS attempt provisioned. Only a definite refusal
         # proves no run can be live against it; an unknown outcome keeps it — the
         # pending invocation names it durably; custody GC reconciles it once the owning task is proven over.
