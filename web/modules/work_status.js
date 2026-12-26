@@ -13,6 +13,7 @@
  */
 import { paintCardModel } from './card_model.js';
 import { noteRouting } from './model_routing.js';
+import { memberWords } from './helper_words.js';
 import { adoptCardAttempt, selectCardAttempt } from './settled_card.js';
 import { syncStandardRetry } from './standard_retry.js';
 import { catalogChrome, fmt, tr, tx } from './i18n.js';
@@ -387,14 +388,22 @@ export function lineReason(work = {}) {
     return deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
 }
 
+// A reason said beside the work's word: nothing where it only says that word again.
+function reasonBeside(word, reason) {
+    const said = reason?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(reason);
+    return said === word ? '' : said;
+}
+
+// Why a helper stands, in words: what holds or queues it, '' for one that works. One nobody confirms gives no reason
+// (displayedMember).
+const standingCause = (member) => (member.activity === 'working' ? '' : reasonBeside(activityWord(member), lineReason(member)));
+
 // `leave` the tails a root's subagent map says itself: its helpers on the fork and its Team door, its external runs on
 // the card's telemetry line (chat_activity.js renderLiveCardMeta; projectedCardView).
 const TEAM_TAILS = new Set(['helpers_running', 'delegated_running']), RUN_TAILS = new Set(['delegated_running']);
 const HELPER_TAILS = new Set(['helpers_running']);
 export function workLine(work = {}, word = activityWord(work), { leave = null } = {}) {
-    const first = lineReason(work);
-    const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
-    const sentence = said === word ? '' : said;
+    const first = lineReason(work), sentence = reasonBeside(word, first);
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';
     const tails = list(work.tails).filter((tail) => !leave?.has(tail?.code));
     return [sentence, pressed, ...tailWords(tails), resumeAttemptClause(work.last_resume)]
@@ -604,6 +613,7 @@ export function resayCardWorkView(record) {
     // Only translate an existing view. A census, a portal or an unconfirmed episode may own the chip instead.
     const view = record.workView && projectedCardView(source, record.isSubagent, false);
     applyCardWorkLook(record, source, view);
+    if (record.isSubagent && record.standingCause) record.standingCause = standingCause(source);
 }
 
 // What waits in the work, said as the room says it: the chip's name names that, never only "something".
@@ -627,8 +637,8 @@ export function applyPortalWorkView(record, work, census) {
 /**
  * Each room card's view from one state: the current episode speaks its status and turn, and its `lead` is painted
  * from the episode or the activity row. A portal's cross-room phase is applied separately, with no model fact.
- * A nested card speaks for its own member. A live frame accepted since a read began (`livePhaseAt`) outranks the
- * read's silence, not an explicit member state, a recorded hold or a failed read.
+ * A nested card speaks for its own member, its newest saved words and why it stands included. A live frame accepted since
+ * a read began (`livePhaseAt`) outranks the read's silence, not an explicit member state, a recorded hold or a failed read.
  */
 export function applyCardWorkViews(records, state) {
     let changed = false;
@@ -690,13 +700,15 @@ export function applyCardWorkViews(records, state) {
         // Before the look stores this view: a requeue is read against the view it replaces (task_phase_chip.js).
         const startChanged = child && observeChildMember(record, view);
         changed = applyCardWorkLook(record, subject, view) || changed;
+        const said = child && Boolean(subject) && memberWords(record, subject);
         // A root's telemetry says the external runs its line leaves to a standing map (chat_activity.js).
         if (!child) followRuns(record);
         if (child) {
             const desired = desiredLiveCardPhase(record);
-            if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged) {
+            if (subject) record.standingCause = standingCause(subject);
+            if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged || said) {
                 changed = true;
-                record.paintMeta?.();  // its line's clock reads the chip and attempt it moved (chat_activity.js clockLabel)
+                record.paintMeta?.();  // its line's clock reads the chip, the attempt and the words it moved (chat_activity.js clockLabel)
             }
         }
     }

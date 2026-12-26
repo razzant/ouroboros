@@ -37,6 +37,7 @@ import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
 import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, grantStop, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, lateEnding, markBusy, newerSince, noteCardGap, noteCardLane, noteHandoverAttempt, outlivesStop, owesToolProof, readCardDetail, readLineFull, readMissingCardDetail, refreshSettledCardDetail, releaseStop, replayedTerminalRecords, revokeStop, scopeQualifies, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
 import { createChildLineage } from './child_lineage.js';
+import { endWords, executorWords, hearHelper } from './helper_words.js';
 import { createQuietCards, noteOrigin, noteQuiet, paintOrigin, quietFacts, resayOrigin } from './task_origin.js';
 import { createChatReadingPosition } from './chat_reading_position.js';
 import { createRowSleep } from './chat_row_sleep.js';
@@ -1553,6 +1554,7 @@ export function createChatInstance({
         // A closed card drops a late live row (below); saved narration joins its timeline and may name it.
         const newest = !summary.timelineOnly && (!closedPhase || initialContent || _historyRow?.history_id)
             && reconcileAuthoredHeadline(record, summary, rawTs, _historyRow?.history_position, authoredLine);
+        const heard = record.isSubagent && !summary.terminal && hearHelper(record, summary, rawTs);
         if (summary.timelineOnly || _historyRow?.history_id && record.updates > 0 && !initialContent && !summary.terminal
                 && (record.finished || _historyAppending
                     || Date.parse(rawTs) < Date.parse(record.latestSourceTs || ''))) {
@@ -1560,6 +1562,7 @@ export function createChatInstance({
             reanchorTaskCard(record, rawTs);
             if (changed) { renderLiveCardTimeline(record); updateLiveCardCount(record); }
             if (newest || summary.lent) syncCardHeadline(record);
+            if (heard) renderLiveCardMeta(record);
             return changed || liveCardProjectionChanged(before, record);
         }
         const call = summary.toolCall;
@@ -1625,10 +1628,10 @@ export function createChatInstance({
         setLiveCardPhase(record, desiredPhase.phase, desiredPhase.text, desiredPhase.className,
             desiredPhase.secondary);
         // Collapsed: voice or outcome cause, never host notes; a cleared late cause restores voice. Expand keeps all activity.
-        const activityCandidate = (record.isSubagent && summary.human !== false
-            ? String(summary.activityPreview ?? summary.body ?? '')
-            : String(!summary.human && summary.terminal && summary.activityPreview || '')).trim();
-        syncOutcomeActivity(record, summary, boundActivityPreview(activityCandidate), asPanel && !isPortal(record) && Boolean(summary.providerIncident));
+        const cause = record.isSubagent || summary.human || !summary.terminal ? '' : String(summary.activityPreview || '').trim();
+        if (!record.isSubagent) {
+            syncOutcomeActivity(record, summary, boundActivityPreview(cause), asPanel && !isPortal(record) && Boolean(summary.providerIncident));
+        } else if (summary.terminal) endWords(record, summary, rawTs);
         syncCardHeadline(record);
 
         const shouldRenderLine = summary.visible !== false && Boolean(headline || summary.body);
@@ -1648,8 +1651,9 @@ export function createChatInstance({
             else if (!['none', 'duplicate-skip'].includes(fold.timelineUpdate)) timelineUpdate = 'render';
         }
         updateLiveCardCount(record);
-        // Cost does not move the activity clock.
-        if (ts && (summary.human || summary.reasoning || activityCandidate)) record.latestActivityTs = ts, record.latestActivityRaw = rawTs || '';
+        // Cost does not move the activity clock, nor does a helper's late frame turn it back.
+        if (ts && (summary.human || summary.reasoning || cause)
+            && !(record.isSubagent && isoMicros(rawTs) < isoMicros(record.latestActivityRaw))) record.latestActivityTs = ts, record.latestActivityRaw = rawTs || '';
         if (summary.requestedExecutor) record.requestedExecutor = summary.requestedExecutor;  // the child's selection
         const chip = summary.executorChip, adopt = chip && !keepStickyExecutorChip(record.executorChip, chip);
         record.executorChip = cardExecutorChip(record, adopt ? chip : null);
@@ -1660,6 +1664,7 @@ export function createChatInstance({
         if (summary.effort) record.effort = summary.effort;
         record._lastFrameMeta = Array.isArray(summary.meta) ? summary.meta : [];
         if (rawTs) record.latestSourceTs = rawTs;
+        if (!isReplayActive()) executorWords(record);  // a page's rows are read together, at its end
         renderLiveCardMeta(record, summary.costProjection);
         const lastItem = record.items[record.items.length - 1];
         if (timelineUpdate === 'render' || record._timelineDirty) {
@@ -1826,6 +1831,7 @@ export function createChatInstance({
         const summary = summarizeSubagentCardFrame(msg, childId, { content, text: content, subagent_event: 'running',
             status: preserveTerminal ? '' : (msg?.status || '') }, rawTs);
         if (!summary) return false;
+        summary.attempt = attemptOf(msg, true);
         // Live notes replace in place; every saved child line keeps its address.
         if (!summary.activity) Object.assign(summary, lineReplyFields(msg));
         const occurrence = `${childId}:${rawTs}:${content}`;
@@ -1846,6 +1852,7 @@ export function createChatInstance({
         const summary = summarizeSubagentCardFrame(msg, childId, { content: '', text: '', result: text, subagent_event: 'completed' }, rawTs);
         if (!summary) return false;
         if (text) Object.assign(summary, lineReplyFields(msg));
+        summary.attempt = attemptOf(msg, true);
         summary.dedupeKey = `subagent-result:${childId}`;
         if (ending || record.finished) Object.assign(summary, { phase: ending?.phase || replayTerminalPhase(record), terminal: true });
         return queueTaskLiveUpdate(summary, childId, rawTs);
@@ -2190,6 +2197,7 @@ export function createChatInstance({
                 // Cards without terminal or census evidence remain unconfirmed.
                 for (const [id, record] of liveCardRecords) {
                     mountReplayedCard(record);
+                    if (executorWords(record)) renderLiveCardMeta(record);
                     if (!prior.hasCard(id) && !record.finished && !isPortal(record) && !currentActivity(record)) {
                         setHistoricalUnconfirmed(record);
                         syncCancelRunButton(record);
@@ -3199,7 +3207,8 @@ export function createChatInstance({
             for (const [id, record] of liveCardRecords) {
                 if (isPortal(record)) continue;
                 record.childDetailRead = undefined;
-                if (record.isSubagent) record.parkedOffline = true;  // this client's own park, not the server's view
+                // This client's own park, not the server's view: no reason stands beside it.
+                if (record.isSubagent) Object.assign(record, { parkedOffline: true, standingCause: '' });
                 changed = syncParkedPhase(record, 'unknown', activeDirectActivities.get(id)) || changed;
             }
             return changed;

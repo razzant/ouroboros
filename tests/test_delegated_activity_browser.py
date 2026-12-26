@@ -257,7 +257,8 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     assert "Bash · tool_result" not in " ".join(child_rows), "the flattened label text is not what the row shows"
     assert any("Reviewer setup failed: model unavailable" in row for row in root_rows)
     assert kid_card.locator("[data-live-title]").first.inner_text() == "UI reviewer"
-    assert kid_card.locator("[data-live-activity]").first.inner_text() == "Watching the delegated run."
+    line = kid_card.locator("[data-live-activity]").first
+    assert line.inner_text() == "All checks pass.", "a helper's line says the newest message of the run it watches"
     assert root_card.get_attribute("data-finished") != "1" and kid_card.get_attribute("data-finished") != "1", \
         "a failed step or reviewer is a warning row, not a finished or failed task"
     capture(page, "1350-live-child-and-root")
@@ -334,6 +335,7 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     backfill.locator("[data-live-line-toggle]").click()
     caught_up = page.evaluate(SNAPSHOT, [ROOT, KID])
     assert any("Summary: the card leads with the executor." in row for row in caught_up[1])
+    assert line.inner_text() == "".join(words)
     capture(page, "1350-live-caught-up")
 
     fetched = len(served)
@@ -355,6 +357,7 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     reconnected = page.evaluate(SNAPSHOT, [ROOT, KID])
     capture(page, "1350-reconnected")
     assert reconnected == caught_up, "a reconnect adopts the live rows instead of drawing them again"
+    assert line.inner_text() == "".join(words)
 
     ui["errors"].watch(page)  # the reload may cut off the page's own reads (tests/ui_console_errors.py)
     page.reload()
@@ -367,6 +370,7 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     reloaded = page.evaluate(SNAPSHOT, [ROOT, KID])
     assert [row for row in reloaded[1] if "run-kid" in row] == [row for row in caught_up[1] if "run-kid" in row], \
         "history replay presents the same executor rows as live"
+    assert line.inner_text() == "".join(words), "and its line the same words"
     expect(backfill.locator(".chat-delegated-message")).to_have_text(["".join(words)])
     capture(page, "1350-reload-desktop")
     desktop = page.viewport_size

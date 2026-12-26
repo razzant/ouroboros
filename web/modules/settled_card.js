@@ -7,13 +7,14 @@
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { boundActivityPreview, cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
+import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
     TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { anchorCard, placedAttempt, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
 import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
+import { endWords, settleWords } from './helper_words.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
@@ -282,7 +283,7 @@ function lendEarlierWords(record, { report, childFailure: failure, phase, activi
             || reportedBy(record, selected) || record.phaseEl?.dataset.phase !== phase) return false;
     if (report.result || report.trace) record.childReport = selected;
     if (failure?.priority) record.childFailure = { attempt: selected, priority: failure.priority, source: failure.source };
-    Object.assign(record, { collapsedActivity: boundActivityPreview(activityPreview || ''), collapsedActivityLead: activityLead || '' });
+    endWords(record, { activityPreview, activityLead, attempt });
     return true;
 }
 
@@ -329,7 +330,7 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         if (!slot) { observeChildStart(record, evt); record.paintMeta?.(); return false; }
         const filled = slot.childCauseTs && write({ ...evt, enrichChildOutput: true }, rawTs);  // an older frame's words fill its line first
         if (slot.lentCause) summary = summarizeSubagentCardFrame(evt, childId, { ...facts, ...slot.lentCause }, rawTs);
-        Object.assign(summary, slot, slot.childCauseTs && { report: undefined, fullOutput: '', truncated: false });
+        Object.assign(summary, slot, { attempt }, slot.childCauseTs && { report: undefined, fullOutput: '', truncated: false });
         if (slot.timelineOnly) {
             summary.lent = lendEarlierWords(record, summary, attempt);
             return Boolean(summary.report && queueTaskLiveUpdate(summary, childId, rawTs));
@@ -561,8 +562,9 @@ export function selectCardAttempt(record, attempt, order) {
     bindStandardRetry(record, attempt);  // a repeat said before any attempt was known belongs to the first one selected
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
         toolCalls: record.portalActivity?.tool_calls ?? (observed ? journal.displayCount : null), toolErrors: journal?.errors ?? null,
-        toolCallsAtLeast: observed && journal.atLeast ? journal.calls : null,
-        quietEffective: false, spokeElsewhere: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
+        toolCallsAtLeast: observed && journal.atLeast ? journal.calls : null, standingCause: '',
+        quietEffective: false, spokeElsewhere: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '' });
+    settleWords(record);
 }
 
 /** A live card that missed its start (the page opened while its work ran) is told its attempt by the first live body that
@@ -579,6 +581,7 @@ export function adoptCardAttempt(record, attempt, order) {
     if (noteToolAttempt(record, attempt, { order }) || followsRun(record, attempt)) sayToolCount(record);
     record.cardAttempt = attempt;
     record.attemptMetrics = {};
+    settleWords(record);
     return true;
 }
 
