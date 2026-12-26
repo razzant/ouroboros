@@ -175,10 +175,13 @@ def _interactive_command(args: argparse.Namespace) -> int:
 
 
 def _server_command(args: argparse.Namespace) -> int:
+    from ouroboros.launch_roots import own_folder, own_server, packaged_body, same_location
+
     old_argv = sys.argv[:]
+    script, host = own_folder() / "server.py", (args.host or "").strip()  # the file ``own_server`` runs
+    by_path = [str(script), *([f"--host={host}"] if host else []), *([f"--port={args.port}"] if args.port else [])]
     reexec_argv: list[str] = []
     try:
-        import json
         import __main__
 
         # Preserve module-mode launches. When started via `python -m
@@ -188,7 +191,9 @@ def _server_command(args: argparse.Namespace) -> int:
         # and breaks every `from ouroboros...` import, so the self-restart
         # fails. __main__.__spec__.name carries the real `-m` module name.
         spec_name = getattr(getattr(__main__, "__spec__", None), "name", "") or ""
-        if spec_name.startswith("ouroboros"):
+        if packaged_body():  # `-m` would load the checkout an installed command may be started from
+            reexec_argv = by_path
+        elif spec_name.startswith("ouroboros"):
             reexec_argv = ["-m", spec_name, *old_argv[1:]]
         elif str(old_argv[0]).endswith(".py"):
             reexec_argv = old_argv
@@ -201,22 +206,13 @@ def _server_command(args: argparse.Namespace) -> int:
         os.environ["OUROBOROS_SERVER_HOST"] = args.host
     if args.port:
         os.environ["OUROBOROS_SERVER_PORT"] = str(args.port)
-    import server
-    from ouroboros.launch_roots import same_location
+    server = own_server()
     from ouroboros.server_entrypoint import CliResetReplay, cli_reset_scope
 
-    script = pathlib.Path(__file__).resolve().parents[1] / "server.py"
-    loaded = getattr(server, "__file__", "")
     replay = None
-    if (reexec_argv[:2] == ["-m", "ouroboros.cli"] and loaded
-            and script.is_file() and same_location(script, loaded)):
-        host = (args.host or "").strip()
-        tail = [str(script)]
-        if host:
-            tail.append(f"--host={host}")
-        if args.port:
-            tail.append(f"--port={args.port}")
-        replay = CliResetReplay(tuple(reexec_argv), tuple(tail), host)
+    if ((reexec_argv == by_path or reexec_argv[:2] == ["-m", "ouroboros.cli"])
+            and script.is_file() and same_location(script, getattr(server, "__file__", ""))):
+        replay = CliResetReplay(tuple(reexec_argv), tuple(by_path), host)
     with cli_reset_scope(replay):
         try:
             sys.argv = [old_argv[0]]
@@ -686,14 +682,13 @@ def _evolve_command(args: argparse.Namespace) -> int:
     if args.evolve_command == "status":
         _print_json(client.request("GET", "/api/state").get("evolution_state", {}))
     elif args.evolve_command == "start":
-        # Evolution is hard-blocked in light mode; refuse synchronously here so the
-        # CLI does not report success while the server silently rejects the start.
-        runtime_mode = str(client.request("GET", "/api/state").get("runtime_mode", "") or "")
-        if runtime_mode == "light":
-            _print_json({
-                "error": "evolution requires runtime_mode 'advanced', 'pro', or 'cyber_pro'; refused in 'light' mode",
-                "runtime_mode": runtime_mode,
-            })
+        # What the target server would refuse is refused here: its command answers before the refusal is known.
+        state = client.request("GET", "/api/state")
+        runtime_mode, evolution = str(state.get("runtime_mode", "") or ""), state.get("evolution_state") or {}
+        packaged = evolution.get("status") == "packaged_installation"
+        if packaged or runtime_mode == "light":
+            _print_json({"error": evolution.get("detail") if packaged else "evolution requires runtime_mode "
+                         "'advanced', 'pro', or 'cyber_pro'; refused in 'light' mode", "runtime_mode": runtime_mode})
             return 1
         objective = " ".join(getattr(args, "objective", []) or []).strip()
         cmd = "/evolve on" + (f" {objective}" if objective else "")
@@ -1220,20 +1215,22 @@ def _default_base_url(*, installation: bool = False) -> str:
 def _start_local_server(base_url: str) -> subprocess.Popen:
     if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1":
         raise CLIError("packaged CLI must launch the desktop app for --start, not source server.py")
-    from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, AmbiguousDataRoot, bind_caller_path, direct_data_dir
+    from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, StartRefused, bind_caller_path, direct_entry_environment, own_folder, packaged_body
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
+    source = own_folder()
     try:  # the server's own refusal would be lost with its discarded output
-        direct_data_dir()
-    except AmbiguousDataRoot as exc:
+        direct_entry_environment(source)
+    except StartRefused as exc:
         raise CLIError(f"server not started: {exc}") from None
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or DEFAULT_HOST
     port = int(parsed.port or DEFAULT_PORT)
     # The caller's project is not an import root for this installation. Resolve its explicit path overrides
     # before changing cwd; unselected roots still derive in the server's ordinary launch entry.
-    source = pathlib.Path(__file__).resolve().parents[1]
-    env = {**os.environ, "PYTHONPATH": str(source)}
+    packaged = packaged_body()
+    env = {**os.environ, **({} if packaged else {"PYTHONPATH": str(source)})}
+    env.pop("OUROBOROS_SERVER_REEXEC_ARGV_JSON", None)  # a calling server's own command line, never this one's restart
     for key in TUPLE_KEYS:
         if key in env and (key != "OUROBOROS_PORT_FILE" or env[key].strip()):
             value = env[key].strip() if key == "OUROBOROS_PORT_FILE" else env[key]
@@ -1241,10 +1238,12 @@ def _start_local_server(base_url: str) -> subprocess.Popen:
     for key in WORK_ROOT_KEYS:
         if (value := env.get(key, "").strip()) and not value.startswith("~"):
             env[key] = str(bind_caller_path(pathlib.Path(value)))
-    cmd = [sys.executable, "-m", "ouroboros.cli", "server", "--host", host, "--port", str(port)]
+    # An installed package's folder is a library, not a place to run in; its script finds its own siblings from any other.
+    entry = [str(source / "server.py")] if packaged else ["-m", "ouroboros.cli", "server"]
+    cmd = [sys.executable, *entry, "--host", host, "--port", str(port)]
     return subprocess.Popen(
         cmd,
-        cwd=source,
+        cwd=pathlib.Path.home() if packaged else source,
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

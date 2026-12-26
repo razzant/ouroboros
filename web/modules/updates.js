@@ -7,7 +7,7 @@ import { apiClient, apiFetch } from './api_client.js';
 import { fmt, isEnglish, lookupString, tx, withPassiveLookups } from './i18n.js';
 import {
     ASSISTED_RECOVERY_TITLE, RECOVERY_RETRY, UPDATE_QUEUE_WAIT, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows, announceableTarget,
-    assistedBootWait, assistedUpdatePhase, attemptOutcome, attemptTime, dashboardInstallFacts, checkedSince, failureWords,
+    assistedBootWait, assistedUpdatePhase, attemptOutcome, attemptTime, bodyOwner, dashboardInstallFacts, checkedSince, failureWords,
     unfinishedRecovery, updateAttemptView, updateReadTicket,
     updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan, relativeAge, progressVerdict,
     bindUpdateRefreshEvents, heldStatusOutranks, newerStamp, sameHead, shareLocalRestart, shareStatusRead, statusReadFailed,
@@ -104,8 +104,8 @@ export const updateReadingForDashboard = (status, v = updateVerdict(status), pha
 });
 
 // Durable status × local phase × clock → headline, facts and a real next action (ARCHITECTURE §3).
-// The App chip stamps the launching app, while the headline names the running code. A chip or a hint that is an id or
-// someone's own words (`authored`, `reported`) is shown as written; the rest are sentences of the page.
+// The App chip stamps the launching app, while the headline names the running code. A chip that is an id or
+// someone's own words (`authored`) is shown as written; a `reported` hint is the server's sentence, the rest the page's.
 export function channelVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
     const checkedAge = relativeAge(data.checked_at);
     const checkedAgo = checkedAge ? `checked ${checkedAge}` : '';
@@ -338,17 +338,17 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
     };
 }
 
-/** The verdict every Updates surface paints (its page, the Dashboard's row, Settings): the channel's own, except that a
- *  managed deployment's administrator replaces the serving program (deployment_policy), whatever was checked: no check
- *  or update is offered there (`managed`), only a restart of the same program. */
+/** The verdict every Updates surface paints (its page, the Dashboard's row, Settings): the channel's own, except where
+ *  another owner replaces the serving program (bodyOwner), whatever was checked: no check or update is offered there
+ *  (`managed`), only a restart of the same program. */
 export function updateVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
     const verdict = channelVerdict(data, phase, appVersion, checkFailed);
-    const managed = String(data.managed_by_deployment || '');
-    return !managed ? verdict : { ...verdict, managed: true, headline: 'Managed by your organization', hint: managed, reported: true,
+    const owner = bodyOwner(data);
+    return !owner ? verdict : { ...verdict, managed: true, ...owner, reported: true,
         action: verdict.action?.id === 'restart' ? verdict.action : null };
 }
 
-const hintWords = (verdict) => (verdict.reported ? verdict.hint : tx(verdict.hint));
+const hintWords = (verdict) => tx(verdict.hint, '', verdict.reported ? { said: 'server' } : {});
 
 // A whole read failed. Keep the last attempt as presentation only: no live transaction,
 // available range or Restore target can be inferred from it.
@@ -922,7 +922,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         // Rewritten only when the record changes, so a refresh keeps the owner's selection in it.
         const raw = observed ? JSON.stringify(observed, null, 2) : '';
         if (attemptRawText.textContent !== raw) attemptRawText.textContent = raw;
-        attemptRestore.hidden = !view.restoreTarget || Boolean(latestStatus?.managed_by_deployment) || statusReadFailed(latestStatus); // unread, the attempt offers no Restore
+        attemptRestore.hidden = !view.restoreTarget || Boolean(bodyOwner(latestStatus)) || statusReadFailed(latestStatus); // unread, the attempt offers no Restore
         attemptRestore.dataset.target = view.restoreTarget || '';
         attemptRestore.disabled = replaceInFlight || Boolean(latestStatus?.update_tx?.active)
             || ['preflighting', 'updating', 'restarting'].includes(phase);
@@ -932,7 +932,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     function render() {
         if (letterRefreshError && checkedSince(latestStatus?.checked_at, letterRefreshError.checkedAt)) letterRefreshError = null; // a check recorded since ends it for every later read (checkFailure)
         const verdict = updateVerdict(latestStatus || {}, phase, lastAppVersion(), Boolean(letterRefreshError));
-        // Its replace, restore and recovery point leave with the update a managed deployment does not offer.
+        // Its replace, restore and recovery point leave with the update that another owner of the program does not offer.
         const managed = Boolean(verdict.managed);
         page.querySelector('.updates-recovery').hidden = managed || updateCheckoutUnverified(latestStatus);
         paintStatusMark(dot, { shape: TONE_MARKS[verdict.tone] ? 'dot' : 'none', hue: TONE_MARKS[verdict.tone] || 'ink' });
@@ -949,7 +949,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             ? (lastGood ? tx(`The last good check was ${lastGood}.`) : hintWords(verdict)) : latestStatus?.checked_at && tx('Showing the last successful check.')].filter(Boolean).join(' ');
         const hintText = [!(failed && unchecked) && hintWords(verdict), lastGuidance && fmt('Last reported · {words}', { words: lastGuidance }), failed,
             ...(verdict.warnings || []).map((w) => fmt('Warning: {code}', { code: w }))].filter(Boolean).join(' · ');
-        hint.textContent = hintText;
+        // A package's upgrade command is code in its sentence; an unchanged sentence stays, with what the owner selected in it.
+        if (hint.textContent !== hintText) hint.innerHTML = escapeHtml(hintText).replace('uv tool upgrade ouroboros', '<code>$&</code>');
         hint.hidden = !hintText;
         const chips = verdict.chips || [];
         meta.innerHTML = chips.filter((chip) => HEADLINE_FACTS.has(chip.label)).map(factLine).join(' · ');
@@ -1142,7 +1143,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                         continue; // a transport failure neither reconfirms Git nor retracts the known refusal
                     }
                     latestStatus = keepUnreadLetter({
-                        managed: latestStatus?.managed, managed_by_deployment: latestStatus?.managed_by_deployment, lastObservedAttempt: lastObservedAttempt(latestStatus),
+                        managed: latestStatus?.managed, managed_by_deployment: latestStatus?.managed_by_deployment,
+                        packaged_installation: latestStatus?.packaged_installation, lastObservedAttempt: lastObservedAttempt(latestStatus),
                         warnings: [`status_error:${err.message || err}`], letter_unavailable: true, lastConfirmed: failedCheck || !confirmed?.words ? null : confirmed,
                         check_ok: failedCheck ? false : null, checked_at: failedCheck ? latestStatus?.checked_at : null,
                     });

@@ -835,21 +835,19 @@ def maintain_tracked_children() -> None:
 
 
 def _shell_env_for_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> dict:
-    """For a command whose cwd is OUTSIDE the Ouroboros system repo (an external
-    workspace / target project, e.g. SWE-bench dig-direct ``/app``), return an
-    env copy with the repo dir scrubbed from ``PYTHONPATH`` so the target cannot
-    shadow-import Ouroboros's own modules (R2). ``ctx.repo_dir`` stays pinned to
-    the Ouroboros repo even in workspace mode, so this is the authoritative
-    in-repo test. Every child receives the task environment; in-repo commands
-    retain the repository Python path. A cwd inside the bound body candidate gets
-    the candidate's own isolated environment instead (``body_candidate``): its
-    code must never resolve the serving data root or repository."""
+    """For a command whose cwd is OUTSIDE the Ouroboros system repo (an external workspace / target project, e.g.
+    SWE-bench dig-direct ``/app``), return an env copy with the repo dir scrubbed from ``PYTHONPATH`` so the target
+    cannot shadow-import Ouroboros's own modules (R2); in-repo commands keep it. ``ctx.repo_dir`` stays pinned to the
+    Ouroboros repo even in workspace mode, so this is the authoritative in-repo test. Every child receives the task
+    environment. A cwd inside the bound body candidate gets the candidate's own isolated environment instead
+    (``body_candidate``): its code must never resolve the serving data root or repository."""
     from ouroboros import body_candidate
+    from ouroboros.workspace_admission import package_git_env
 
     isolated = body_candidate.process_environment(ctx, work_dir)
     if isolated is not None:
         return isolated
-    env = runtime_environ()
+    env = package_git_env(work_dir, runtime_environ())  # in an installed package's library or data: no repository above
     from ouroboros.node_runtime import forward_playwright_node
 
     forward_playwright_node(env)

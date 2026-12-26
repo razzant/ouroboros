@@ -34,6 +34,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional
 
 from ouroboros import subagent_worktrees as _wt, worktree_removal
+from ouroboros.launch_roots import packaged_body
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -142,7 +143,8 @@ def _serving_worktree(serving: Any) -> bool:
     False only for Git's whole plain discovery miss (nothing on stdout, the canonical stderr) with
     no ``.git`` where Git searched (``workspace_admission.has_git_metadata``, bounded by a
     filesystem boundary Git names and by ``GIT_CEILING_DIRECTORIES`` as Git reads it):
-    a wheel/image install, the disclosed in-place contract. Anything else refuses
+    an image without Git, the disclosed in-place contract. An installed package refuses
+    ``PACKAGED_INSTALLATION`` before Git is asked. Anything else refuses
     ``CANDIDATE_UNAVAILABLE`` and never provisions (#4277): a folder inside another
     repository's working tree (no packaging contract proves an in-place install there),
     a directory Git answers is outside the working tree (``false``), a probe Git failed
@@ -150,6 +152,11 @@ def _serving_worktree(serving: Any) -> bool:
     error class only, never the raw exception).
     """
     from ouroboros.workspace_admission import _git_root_probe_failure, has_git_metadata, kept_path
+
+    if packaged_body(serving):  # before any Git: neither a candidate nor an edit in place
+        from ouroboros.deployment_policy import body_replacement_refusal
+
+        raise CandidateRefused("PACKAGED_INSTALLATION", body_replacement_refusal())
 
     # Git on macOS reads its cwd as the spelling the volume keeps (getcwd) and compares a
     # GIT_CEILING_DIRECTORIES entry against that spelling literally, so the confirmation
@@ -185,6 +192,17 @@ def _serving_worktree(serving: Any) -> bool:
     raise CandidateRefused("CANDIDATE_UNAVAILABLE", f"{refusal} could not be confirmed a Git working tree ({diagnostic}).")
 
 
+def packaged_refusal(ctx: Any, resume: str = "") -> CandidateRefused:
+    """Why an installed package opens no candidate, and where this work's (or the one ``resume`` names) goes on: its
+    record, branch and files stay with the source checkout that made them, which may share this data root (#6067)."""
+    from ouroboros.deployment_policy import body_replacement_refusal
+
+    row = _select(resume) if resume else find(owner_id(ctx)) or find(continuation_predecessor(ctx))
+    kept = (f" Candidate {row.get('candidate_id')} (branch {row.get('branch')}, folder {row.get('path')}) is kept. To "
+            f"continue it, run Ouroboros from its source checkout {row.get('repo_dir')}." if row else "")
+    return CandidateRefused("PACKAGED_INSTALLATION", body_replacement_refusal() + kept)
+
+
 def _rows(data_dir: Optional[Any] = None, *, op: str = "", strict: bool = False) -> List[Dict[str, Any]]:
     return [row for row in _wt._records(data_dir, op=op, strict=strict) if row.get("kind") == KIND]
 
@@ -205,8 +223,10 @@ def context_fact(owner: str = "", data_dir: Optional[Any] = None, *, limit: int 
 
     The mind sees what exists and who owns it, so continuing one is a deliberate
     ``prepare_self_change(resume=...)`` and never an inference from a room or a date.
-    A candidate the GC is retiring is left out: no resume would accept it.
+    A candidate the GC is retiring is left out: no resume would accept it. An installed
+    package opens none, so there each names the source checkout to continue it in.
     """
+    elsewhere = packaged_body()
     rows = sorted((row for row in list_candidates(data_dir) if not row.get("retiring")),
                   key=lambda row: float(row.get("created_at") or 0), reverse=True)
     shown: List[Dict[str, Any]] = [{
@@ -214,6 +234,7 @@ def context_fact(owner: str = "", data_dir: Optional[Any] = None, *, limit: int 
         "path": row.get("path"), "base": str(row.get("base_sha") or "")[:12],
         "reviewed_commits": len(row.get("reviewed_commits") or []),
         "yours": bool(owner) and row.get("task_id") == owner,
+        **({"continue_in_source_checkout": row.get("repo_dir")} if elsewhere else {}),
     } for row in rows[:limit]]
     if len(rows) > limit:
         shown.append({"omitted": len(rows) - limit, "source": "state/private_copies/*.json (kind=body_candidate records)"})
@@ -689,7 +710,11 @@ def attribution_note(attribution: Optional[Dict[str, Any]]) -> str:
 
 
 def restore(ctx: Any) -> Dict[str, Any]:
-    """Rebind the candidate this lineage already owns (retry, Resume, new worker)."""
+    """Rebind the candidate this lineage already owns (retry, Resume, new worker). An installed package binds none: it
+    is a source checkout's, and work bound to it would take that checkout, not the package, for the running body."""
+    if packaged_body():
+        _metadata(ctx).pop("body_candidate", None)  # nor the binding a task brought along; the record and files stay
+        return {}
     try:
         if str(_metadata(ctx).get("delegation_role") or "").lower() == "subagent":
             return {}
@@ -763,6 +788,8 @@ def _prepare_locked(ctx: Any, resume: str) -> Dict[str, Any]:
         raise refusal
     owner = owner_id(ctx)
     serving = serving_repo_dir_for(ctx)
+    if packaged_body(serving):  # no candidate starts from, or returns to, an installed package
+        raise packaged_refusal(ctx, resume)
     state = "resumed"
     if resume:
         row = _select(resume)
@@ -851,9 +878,12 @@ def authoring_seam(ctx: Any, name: str, args: Dict[str, Any]) -> CandidateRefuse
         return None
     if held:  # the result that carried this work's roads never returned (a refused first write): this write carries them
         return entry_contact(ctx) or None
+    serving = serving_repo_dir_for(ctx)
+    if packaged_body(serving):
+        return packaged_refusal(ctx)
     try:
-        if not _serving_worktree(serving_repo_dir_for(ctx)):
-            # No Git body (wheel/image install): the legacy in-place contract, disclosed in the map; its first write
+        if not _serving_worktree(serving):
+            # No Git body (an image without it): the legacy in-place contract, disclosed in the map; its first write
             # is this work's entry into a body change all the same.
             return entry_contact(ctx) or None
         bound = prepare(ctx)

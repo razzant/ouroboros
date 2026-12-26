@@ -4,7 +4,7 @@ What runs where, in the desktop app, as a Linux service or on Android: launcher,
 
 ### Runtime topology
 
-`launcher.py`, the outer program, ships inside the app. It holds the lock that allows one running launcher per app folder (`ouroboros.pid`), prepares my code, shows the window, starts and restarts the server and cleans up after it. Whenever my checkout holds different launcher code, it runs that code instead of its own, without writing into the app (§2). `server.py`, part of my body, serves the gateway and runs the supervisor in a thread. The supervisor assigns tasks to a pool of worker processes, where I think. Two cases run in the server itself: a live voice call, and a turn whose worker cannot start (§5 "Conversation lane"). A plain container, Colab and a start from source run `server.py` directly, without a launcher.
+`launcher.py`, the outer program, ships inside the app. It holds the lock that allows one running launcher per app folder (`ouroboros.pid`), prepares my code, shows the window, starts and restarts the server and cleans up after it. Whenever my checkout holds different launcher code, it runs that code instead of its own, without writing into the app (§2). `server.py`, part of my body, serves the gateway and runs the supervisor in a thread. The supervisor assigns tasks to a pool of worker processes, where I think. Two cases run in the server itself: a live voice call, and a turn whose worker cannot start (§5 "Conversation lane"). A plain container, Colab, an installed Python package and a start from source run `server.py` directly, without a launcher.
 
 The shared engine, Claudexor, is the program that runs outside coding agents such as Claude Code or Codex for me and keeps their accounts. It runs apart from all of these. A restart of my server ends other programs' runs only when my new code asks for a newer build of the engine, and `kill_worker_tree`, the cleanup of a server or a worker, spares it and what runs under it (§6.9, §9).
 
@@ -132,6 +132,10 @@ Packaged programs are looked for in this order (`bundled_resource_bases()`): `OU
 
 A signed app must not be written into. So `embedded_python_env()` sends compiled bytecode to `state/pycache.noindex` and packages installed later to `state/python-userbase`; `pip_install_target_args()` adds `--user` only for the package's Python, never for a virtual environment. Such packages win over the app's own (`site-packages`) and are never removed automatically, so an old one can hide a newer version. Deleting `state/python-userbase` and starting again repairs that but removes them all.
 
+**An installed Python package** (`uv tool install`) keeps my code and its files together in `_ouroboros_body` (§8). `launch_roots.packaged_body` checks where the running code lies: that folder name and the absence of the source build recipes (`packaging/`) distinguish the wheel from a checkout with the same name, even if a shipped file is missing. The working folder and installed metadata cannot tell them apart: an image serves `/app` beside an installed wheel.
+
+Both commands load their own `server.py` (`launch_roots.own_server`). Restart runs it by its full path so a checkout in the current folder cannot take its place. `deployment_policy.body_owner` gives an administrator's deployment policy precedence over the package installer. With neither, I can update my checkout myself. See [installing and upgrading with uv](../DEPLOYMENT.md#python-package-installed-with-uv).
+
 **The terminal.** `ouroboros` alone in a terminal, or `ouroboros interactive`, joins the rooms of the app through `/api` and `/ws` ([where the client lives](../CLIENT_CONTRACT.md#2-where-the-client-lives)), on the server recorded on this computer unless told otherwise (`cli_rooms.py`). Only on a connection proved to be local may it match the current folder with a Project or attach it; for a checkout inside a Project's folder it asks which is meant. `cli_receipts.py` reports separately that a message was saved and where it went; if the room is unclear, the saved history of the rooms decides. The terminal only carries messages and controls such as Stop; the server keeps the conversation, the decisions and the work. Use and limits: [Talk in a terminal](../../README.md#talk-in-a-terminal).
 
 ### A task in somebody's folder
@@ -154,7 +158,7 @@ The data folder of a forked or an empty task is `state/headless_tasks/<task_id>/
 
 ### Data layout (`~/Ouroboros/`)
 
-The launcher uses this folder unless a setting names another one (§7.1). So does a server started from source without a launcher: only its code comes from its own checkout. The tree helps to find things and gives no right to delete them. `docs/PERSISTENCE.md` says of each lasting file in `data/` who writes it, in which form, how long it stays and what is lost when it is deleted while the server is stopped (the column "Reset").
+The launcher uses this folder unless a setting names another one (§7.1). So does a server started without a launcher, from source or from a Python package: only its code comes from its own folder. The tree helps to find things and gives no right to delete them. `docs/PERSISTENCE.md` says of each lasting file in `data/` who writes it, in which form, how long it stays and what is lost when it is deleted while the server is stopped (the column "Reset").
 
 ```
 ~/Ouroboros/

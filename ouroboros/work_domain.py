@@ -41,6 +41,7 @@ import uuid
 from functools import cache
 from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from ouroboros.launch_roots import package_git_answer
 from ouroboros.work_domain_commands import local_runner, stdin_source, work_runner
 
 log = logging.getLogger(__name__)
@@ -498,16 +499,36 @@ def _work_location(cmd: Sequence[Any], cwd: Any, env: Optional[Dict[str, str]]) 
     return spellings[0] if cwd is not None else work_spelling(base) or spellings[0]
 
 
+def _answered(cmd: Sequence[Any], said: str, *, capture_output: bool = False, stdout: Any = None, stderr: Any = None,
+              text: Any = None, universal_newlines: Any = None, encoding: Any = None, errors: Any = None,
+              check: bool = False, **_options: Any) -> subprocess.CompletedProcess:
+    """What ``subprocess.run`` gives for a command that exited 128 with ``said`` on standard error."""
+    err = said if text or universal_newlines or encoding or errors else said.encode()
+    done = subprocess.CompletedProcess(list(cmd), 128, err[:0] if capture_output or stdout == subprocess.PIPE else None,
+                                       err if capture_output or stderr == subprocess.PIPE else None)
+    if check:
+        done.check_returncode()
+    return done
+
+
 def run(cmd: Sequence[Any], *, local_run: Any = None, stop: Any = None, **kwargs: Any) -> subprocess.CompletedProcess:
     """``subprocess.run`` for a command that may act on a work folder: unchanged (the very same call, ``input`` bytes
     read from a file as in the work domain, ``stdin_source``, or from the stdlib's pipe when no temporary file can be
-    made) unless its folder is the work domain's (``_work_location``); then it runs there (``run_in_work``) with its
+    made; Git of an installed package's folder is answered without a start, ``package_git_answer``, and in its data
+    looks for no repository above, ``package_git_env``)
+    unless its folder is the work domain's (``_work_location``); then it runs there (``run_in_work``) with its
     own options — ``input``/``stdin``, captured or streamed output, ``text``/``encoding``/``errors``, ``timeout`` and
     ``check`` —
     and only Git's and the locale's variables crossing (``_forwarded``). Absolute work paths take the container's
     spelling. ``stop`` is the container wait's reader; a caller owning the local process supplies ``local_run``."""
+    from ouroboros.workspace_admission import package_git_env
+
     where = _work_location(cmd, kwargs.get("cwd"), kwargs.get("env"))
     if not where:
+        if said := package_git_answer(cmd, kwargs.get("cwd")):
+            return _answered(cmd, said, **kwargs)
+        if env := package_git_env(kwargs.get("cwd"), kwargs.get("env")):
+            kwargs["env"] = env
         local_run = local_run or local_runner(subprocess.run)
         if isinstance(kwargs.get("input"), (bytes, bytearray)) and kwargs.get("stdin") is None:
             try:

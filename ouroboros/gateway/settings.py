@@ -140,14 +140,14 @@ def _build_policy_state(settings: Dict[str, Any], *, raw: dict | None, unreadabl
                         environ: dict | None = None) -> dict:
     """Project configured versus process-effective owner policy for Settings UI.
 
-    Persisted values are the pending choices.  Runtime access is boot-bound;
-    Supervisor is hot-reloaded for the next task through the
-    existing settings path.  The projection deliberately carries no authority
-    and writes no second state record.  A managed deployment adds what its
-    policy file fixes (``deployment``); the values above already read under it.
+    Persisted values are the pending choices.  Runtime access is boot-bound; Supervisor is hot-reloaded for the
+    next task through the existing settings path.  The projection deliberately carries no authority and writes no
+    second state record.  A managed deployment adds what its policy file fixes (``deployment``; the values above
+    already read under it). A package reports who updates it, including under a deployment policy.
     """
     from ouroboros import config as _config
-    from ouroboros.deployment_policy import policy_state
+    from ouroboros.deployment_policy import PACKAGED_BODY, body_status, policy_state
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.safety_config import supervisor_settings_view
 
     configured_access = _config.normalize_runtime_mode(
@@ -167,6 +167,7 @@ def _build_policy_state(settings: Dict[str, Any], *, raw: dict | None, unreadabl
                                   running=running_task_snapshot, environ=environ),
         "running_task_snapshot": running_task_snapshot,
         **({"deployment": _with_requirement_states(deployment)} if (deployment := policy_state()) is not None else {}),
+        **({PACKAGED_BODY: body_status()} if packaged_body() else {}),
     }
 
 
@@ -956,6 +957,9 @@ def _settings_get_response(request: Request) -> JSONResponse:
             safe[key] = level
         else:
             safe.pop(key, None)
+    from supervisor.git_ops_remotes import removal_warnings
+    if left := removal_warnings():
+        meta["removal_warnings"] = left
     meta["custom_secret_keys"] = sorted(key for key in own if settings[key])
     meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY)}  # a Fallback Save may write it
     token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
@@ -1296,7 +1300,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
     """Merge a patch; the boundary separates its durable commit from subsequent projection."""
     from ouroboros.gateway.github_origin import (
         LocalCodeChoiceFailure, code_copy_credential_effect_keys, commit_local_code_choice,
-        local_code_choice_refusal, local_code_fields,
+        local_code_choice_refusal, local_code_fields, unconfirmed_code_copy_refusal,
     )
     from ouroboros.gateway.owner_authorship import check_fallback_options, role_map_request, role_maps_in_force
     from ouroboros.repo_remotes import settings_keep_code_local
@@ -1412,11 +1416,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             return unsaved_error(pool_error, 400, code="empty_review_pool")
         current = _merge_settings_payload(old_effective_settings, body, authored := set())
         current.update(restored)
-        # Clearing the code copy is the owner's choice like any other; naming one needs its GitHub preview first.
-        code_copy = str(current.get("GITHUB_REPO") or "").strip()
-        if code_copy and code_copy != str(old_settings.get("GITHUB_REPO") or "").strip():
-            return unsaved_error("Preview and confirm a GitHub code copy first: Settings › Accounts and keys, or "
-                                 "POST /api/settings/github-origin.", 409, code="github_origin_confirmation_required")
+        if (refusal := unconfirmed_code_copy_refusal(current, old_settings)) is not None:
+            return refusal
         from ouroboros.runtime_mode_policy import runtime_mode_at_least
         requested_runtime_mode = _norm_runtime_mode(current.get(mode_key))
         runtime_authored = mode_key in authored

@@ -862,6 +862,26 @@ test('Updates: the channel is a card of three choices with their sentences; a pr
     mounted.dispose();
 });
 
+test('an installed package leaves the settings of its own evolution out, and Consciousness says it never runs', async (t) => {
+    const stored = { OUROBOROS_POST_TASK_EVOLUTION: true, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'llm',
+        OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD: 0, OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE: '' };
+    const server = settingsServer(t, stored);
+    const host = new NodeStub();
+    server.mount.appendChild(host);
+    const mounted = mountTabSettings(host, 'evolution', { state: { activePage: 'dashboard', dashboardActiveSubtab: 'evolution' }, custom: () => '',
+        cards: [{ label: 'Cycles after your tasks' }, { label: 'What to work on', solo: true, rows: ['OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'] }] });
+    const hidden = () => [...host.querySelectorAll('[data-setting-row]'), ...host.querySelectorAll('section')].map((node) => Boolean(node.hidden));
+    await settle();
+    assert.deepEqual(hidden(), Array(5).fill(false), 'a checkout keeps its three rows and both cards');
+    const packaged = { ...stored, _meta: { policy_state: { packaged_installation: 'how' } } };
+    server.routes.set('/api/settings', () => response(packaged));
+    shown(server.window, 'evolution');
+    await settle();
+    assert.deepEqual(hidden(), Array(5).fill(true));
+    assert.deepEqual([stored, packaged].map((settings) => cardWords(settings)['consciousness-evolution'].value), [[true, 'llm'], [false]].map(whenName));
+    mounted.dispose();
+});
+
 test('a card says what its rows add from the last read, and only then: captions and door values are spans made once', async (t) => {
     const server = settingsServer(t, { OUROBOROS_CONSCIOUSNESS_MAX_TASKS: 2 });
     const host = new NodeStub();

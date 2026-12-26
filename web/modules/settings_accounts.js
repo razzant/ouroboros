@@ -35,6 +35,7 @@ import { apiConnections, modelKeyCounts } from './route_editor_primitives.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { editorLine, keyHeads, keyPath, keyTitle, mountKeyPage, parseKeyPath, referencesLine, setKeyEnabled } from './settings_connections.js';
 import { bindSettingRows, doorSign, landed, onSettingsRead, outcomeLine, settingsReadSnapshot, settingsRow, settingsSnapshot } from './settings_controls.js';
+import { installedPackage } from './settings_policy.js';
 import { GITHUB_CODE_PATH, mountGitHubOrigin } from './settings_github_origin.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { installedSkills, onSkillsRead, readSkills } from './settings_extension_forms.js';
@@ -533,11 +534,12 @@ function mountList(container, { ctx = {} }) {
         // The others move around the row in focus: a field taken out of the page loses the caret and writes half a key.
         patchRows(otherEl, next, { key: ({ id }) => id, make: ({ id }) => otherRows.get(id).node });
         // The saved choice; which address Git uses now is read on the copy's own page.
-        const copy = otherEl.querySelector('[data-code-copy]'), repo = String(settings.GITHUB_REPO || '');
-        if (copy && copy.dataset.codeCopy !== (repo || '-')) {
-            copy.dataset.codeCopy = repo || '-';
+        const packaged = installedPackage(settings), repo = packaged ? '' : String(settings.GITHUB_REPO || '');
+        const copy = otherEl.querySelector('[data-code-copy]'), said = repo || (packaged ? 'Needs a source checkout' : 'Not chosen');
+        if (copy && copy.dataset.codeCopy !== said) {
+            copy.dataset.codeCopy = said;
             copy.toggleAttribute('data-i18n-authored', Boolean(repo));
-            copy.textContent = repo || 'Not chosen';
+            copy.textContent = said;
         }
         if (focused >= 0 && !keep.has(before[focused].row.id)) {
             const neighbour = [...before.slice(focused + 1), ...before.slice(0, focused).reverse()]

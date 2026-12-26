@@ -2166,3 +2166,31 @@ test('the Voice row says the chosen dictation engine in its page\'s words as the
         globalThis.isSecureContext = kept;
     }
 });
+
+test('typed words are searched again when a read changes the kind of install', async (t) => {
+    const { env, content } = world(t);
+    let packaged = false;
+    env.routes.set('/api/settings', async () => reply({ ...ANSWERS['/api/settings'],
+        _meta: packaged ? { policy_state: { packaged_installation: 'how' } } : {} }));
+    const { home } = listHome(t, content);
+    await home.refresh();
+    await settle();
+    const search = content.querySelector('#settings-search');
+    const found = () => content.querySelectorAll('[data-settings-result]').map((row) => row.dataset.settingsResult);
+    const settingsReads = () => env.calls.filter((call) => call === '/api/settings').length;
+    search.value = 'update';
+    await search.fire('input', { target: search });
+    const before = found();
+    assert.ok(before.includes('OUROBOROS_UPDATE_CHANNEL'), before.join());
+    const held = before.find((id) => id !== 'OUROBOROS_UPDATE_CHANNEL');
+    content.querySelector(`[data-settings-result="${held}"]`).focus();
+    const reads = settingsReads();
+    for (const [install, listed] of [[true, false], [false, true]]) {
+        packaged = install;
+        await readSettings();
+        await settle();
+        assert.equal(found().includes('OUROBOROS_UPDATE_CHANNEL'), listed);
+        assert.equal(env.document.activeElement, content.querySelector(`[data-settings-result="${held}"]`), 'the held result keeps the focus');
+    }
+    assert.equal(settingsReads(), reads + 2, 'only the two reads this test asked for');
+});

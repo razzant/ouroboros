@@ -601,6 +601,10 @@ test('a wait for the restart records or a managed newer queue says its own cause
     assert.equal(managed.step, 'waiting for the saved queue');
     assert.match(managed.detail, /newer version.*Ask the administrator of this deployment for a newer version/);
     assert.doesNotMatch(managed.detail, /until Ouroboros is updated|working backup/);
+    const packaged = startingStatus({ ...CHAT_READY, steps: [
+        { name: 'startup:queue_restore', state: 'running', wait: { code: 'newer', step: 'upgrade_ouroboros_package' } }] });
+    assert.match(packaged.detail, /newer version.*run uv tool upgrade ouroboros/);
+    assert.doesNotMatch(packaged.detail, /until Ouroboros is updated|administrator/);
     const ended = startingStatus({ ...CHAT_READY, steps: [
         { name: 'startup:delegate_pre_adopt', state: 'done', wait: { code: 'restart_record' } },
         { name: 'startup:custody', state: 'running' }] });

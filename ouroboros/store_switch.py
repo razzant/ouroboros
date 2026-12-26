@@ -51,6 +51,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tu
 
 from ouroboros import evidence_packs, store, store_bindings, store_import, task_source_export, task_source_store, usage_store
 from ouroboros.git_selection import selected_git
+from ouroboros.launch_roots import packaged_body, packaged_commit
 from ouroboros.store import EXPORTING, GENERATION_KEY, PUBLISHED, RETIRED, supervisor_row, utc_stamp as _stamp
 from ouroboros.usage_ledger import LEDGER_REL, UsageAccountingError
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
@@ -587,7 +588,9 @@ def _unbound(recorded: str, intent: Dict[str, Any], what: str) -> Optional[Tuple
 
 
 def rev_parse(repo_dir: Any, ref: str) -> str:
-    """The commit ``ref`` names in ``repo_dir``, ``""`` when it names none."""
+    """The commit ``ref`` names in ``repo_dir``, ``""`` when it names none; an installed package names only its own."""
+    if packaged_body(repo_dir):
+        return packaged_commit(repo_dir) if ref == "HEAD" else ""
     try:
         result = subprocess.run([selected_git(), "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=str(repo_dir),
                                 capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
@@ -861,10 +864,10 @@ def resume_pending_switch(root: Any, *, repo_dir: Any, owner: Optional[Owner] = 
     ran is recorded for the startup owner notice (press the door again), never replayed."""
     root = pathlib.Path(root)
     if read_switch_intent(root) is not None:
-        from ouroboros.deployment_policy import body_replacement_refusal
+        from ouroboros.deployment_policy import body_owner, body_replacement_refusal
 
-        if refusal := body_replacement_refusal():  # recorded before this deployment was managed: it waits, untouched
-            return {"status": "managed_by_deployment", "message": refusal}
+        if refusal := body_replacement_refusal():  # recorded before this body had another owner: it waits, untouched
+            return {"status": body_owner(), "message": refusal}
         from supervisor.git_ops_updates import boot_checkout_refusal
 
         if owner is None and (refusal := boot_checkout_refusal(pathlib.Path(repo_dir))):
@@ -1017,8 +1020,10 @@ def restart_preflight(root: Any, repo_dir: Any) -> str:
     (``export_sources_for_older_body``, best effort: a failure is recorded loudly and the restart goes on; the older body
     starts without those sources, which stay in the containers for the next roll-forward). "" lets the restart go on
     (the exit branch reuses the export)."""
+    if not repo_dir or packaged_body(repo_dir):  # a package starts the files in its folder again: no checkout moved
+        return ""
     try:
-        head = "" if read_switch_intent(root) or not repo_dir else rev_parse(repo_dir, "HEAD")  # a door's intent: the seam
+        head = "" if read_switch_intent(root) else rev_parse(repo_dir, "HEAD")  # a door's intent: the seam
     except Exception:
         return ""  # unknown here: the restart exit's own branch decides and records it
     if not head:
@@ -1105,7 +1110,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
 
     with exit_finalization():
         git_refusal = boot_checkout_refusal(pathlib.Path(repo_dir)) if repo_dir else "No checkout was supplied"
-    if intent and git_refusal:
+    if intent is not None and git_refusal:  # leave even an empty record untouched, as at boot (resume_pending_switch)
         log.warning("Deferred store switch kept at restart: %s", git_refusal)
         return {"status": "git_checkout_unverified", "message": git_refusal}
     if intent is None:

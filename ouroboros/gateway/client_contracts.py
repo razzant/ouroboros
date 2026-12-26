@@ -370,13 +370,15 @@ class SettingsPolicyAxis(TypedDict, total=False):
 
 class SettingsPolicyState(TypedDict):
     """``_meta.policy_state`` of ``GET /api/settings``: configured versus effective Access and Supervisor
-    (``gateway.settings._build_policy_state``), plus what a managed deployment's policy fixes."""
+    (``gateway.settings._build_policy_state``), plus who else decides here: a managed deployment's policy, or the
+    installer of a Python package."""
 
     access: SettingsPolicyAxis
     supervisor: SettingsPolicyAxis
     consciousness_supervisor: NotRequired[SettingsPolicyAxis]
     running_task_snapshot: bool
     deployment: NotRequired[SettingsDeploymentPolicy]  # absent outside a managed deployment
+    packaged_installation: NotRequired[str]  # who updates an installed package, including an administrator if managed
 
 
 class SettingsDeploymentChecker(TypedDict):

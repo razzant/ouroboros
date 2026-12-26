@@ -202,6 +202,7 @@ def test_source_spawn_uses_its_code_root_and_resolves_overrides_in_the_caller(tm
     monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
     for key in (*TUPLE_KEYS, *WORK_ROOT_KEYS):
         monkeypatch.setenv(key, f"custom/{key}")
+    monkeypatch.setenv("OUROBOROS_SERVER_REEXEC_ARGV_JSON", '["another server"]')
     launch = Mock()
     monkeypatch.setattr(cli.subprocess, "Popen", launch)
 
@@ -213,4 +214,5 @@ def test_source_spawn_uses_its_code_root_and_resolves_overrides_in_the_caller(tm
     assert kwargs["env"]["PYTHONPATH"] == str(source)
     for key in (*TUPLE_KEYS, *WORK_ROOT_KEYS):
         assert Path(kwargs["env"][key]) == tmp_path.resolve() / "custom" / key
+    assert "OUROBOROS_SERVER_REEXEC_ARGV_JSON" not in kwargs["env"], "it restarts as itself, not as the caller's server"
     assert cli._caller_folder() == str(tmp_path.resolve())

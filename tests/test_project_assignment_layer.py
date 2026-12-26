@@ -339,21 +339,39 @@ def test_a_place_without_its_own_choice_gives_its_child_no_folder_intent(tmp_pat
     ("place-folder", {}, "", True, "folder", False),
     ("work-scratch", {}, "room-a", False, {"kind": "explicit_none"}, True),
     ("work-system-repo", {}, "", False, {"kind": "system_repo"}, False),
-], ids=["place-own", "place-moved", "place-explicit-none", "place-folder", "work-scratch", "work-system-repo"])
+    # In an installed package no work is done in the program's folder: every child without a folder has its scratch.
+    ("package-place-own", {}, "", False, {"kind": "explicit_none"}, True),
+    ("package-place-explicit-none", {"kind": "explicit_none"}, "moved", False, {"kind": "explicit_none"}, True),
+    ("package-place-folder", {}, "", True, "folder", False),
+    ("package-work", {}, "", False, {"kind": "explicit_none"}, True),
+], ids=["place-own", "place-moved", "place-explicit-none", "place-folder", "work-scratch", "work-system-repo",
+        "package-place-own", "package-place-explicit-none", "package-place-folder", "package-work"])
 def test_the_receipt_says_where_a_childs_selected_file_and_lineage_land_as_its_start_prepares_them(
         tmp_path, monkeypatch, case, inherited, room, folder, intent, scratch):
     """The child's own reader (``receiving_reader``, as its worker builds it) and its first read-only start
     (``prepare_readonly_inputs``) with one fictitious allowed file: inside its own scratch, outside its folder, or no
-    automatic staging at all. The scheduling receipt's ``folder`` and ``inputs_outside`` say the same; a place's
-    child has no scratch whatever its intent says, so its receipt promises no lineage copy."""
+    automatic staging at all. The scheduling receipt's ``folder`` and ``inputs_outside`` say the same; in a checkout a
+    place's child has no scratch whatever its intent says, so its receipt promises no lineage copy, while in an
+    installed package it has one like any child without a folder."""
+    from ouroboros import launch_roots
     from ouroboros.delegate_readonly_inputs import prepare_readonly_inputs, receiving_reader, schedule_selected_inputs
     from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY, presence_binding_authority_metadata
-    from ouroboros.helper_receipt import task_result_line
+    from ouroboros.helper_receipt import scheduled_folderless, task_result_line
     from ouroboros.tool_access import folderless_scratch_dir
     from ouroboros.tools.control_scheduling import _schedule_receipt_facts, _schedule_resource_intent
     from tests.test_delegated_skill_payload import _payload_ctx
 
     ctx = _payload_ctx(tmp_path, monkeypatch)
+
+    def from_package(patch):
+        package = tmp_path / "site-packages" / launch_roots.PACKAGE_FOLDER
+        (package / "ouroboros").mkdir(parents=True, exist_ok=True)
+        (package / "ouroboros" / "launch_roots.py").write_text("# installed by a wheel\n", encoding="utf-8")
+        patch.setattr(launch_roots, "__file__", str(package / "ouroboros" / "launch_roots.py"))
+        return package
+
+    if case.startswith("package"):
+        ctx.repo_dir = ctx.system_repo_dir = from_package(monkeypatch)
     drive = tmp_path / "data" / "task_drives" / ctx.task_id
     drive.mkdir(parents=True)
     (drive / "brief.md").write_bytes(b"A fictitious brief.\n")
@@ -364,7 +382,7 @@ def test_the_receipt_says_where_a_childs_selected_file_and_lineage_land_as_its_s
         given = str(tmp_path / "given")
     ctx.project_id = room
     ctx.task_metadata.update({"resource_intent": dict(inherited)} if inherited else {})
-    if case.startswith("place"):
+    if "place" in case:
         ctx.task_metadata[PRESENCE_BINDING_AUTHORITY_KEY] = {"binding_id": "mail-room"}
     chosen = _schedule_resource_intent(ctx, ctx.task_metadata, given, {"source": "system_repo"}, room)
     assert chosen == ({"kind": "explicit_resource", "root": given} if intent == "folder" else intent)
@@ -388,8 +406,16 @@ def test_the_receipt_says_where_a_childs_selected_file_and_lineage_land_as_its_s
         assert facts["inputs_outside"] == sum(row["carrier"] == "outside_scope_path" for row in staged.selected or ())
         assert ("task/artifact lineage" in facts["folder"]) is (scratch and not chosen_files)
         result = {"resource_intent": chosen, "metadata": child.task_metadata, "prepared_input_files": chosen_files,
+                  "scheduled_folderless": scheduled_folderless(given, chosen, place_bound),  # as the requested row
                   "configured_subagent": {"route": {"kind": "agent_session"}}}
-        assert ("outside the session's folder" in task_result_line(result)) is bool(facts["inputs_outside"])
+        line = task_result_line(result)
+        assert ("outside the session's folder" in line) is bool(facts["inputs_outside"])
+        if case.startswith("place") and chosen_files:  # the same saved row, read by an installed program
+            unmarked = {key: value for key, value in result.items() if key != "scheduled_folderless"}
+            with monkeypatch.context() as patch:
+                from_package(patch)
+                assert task_result_line(result) == line
+                assert "outside the session's folder" in task_result_line(unmarked)  # the checkout's rule
 
 
 def test_a_child_refused_at_its_final_admission_stays_never_admitted_in_its_prepared_room(tmp_path, monkeypatch):

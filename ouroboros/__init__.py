@@ -80,9 +80,9 @@ def _git_head(git_dir):
 def _direct_server_source():
     """The server entry's checkout, witnessed before any serving code it did not already load.
 
-    Entries: ``-m ouroboros.cli [--url URL] server`` and the ``ouroboros`` script load this package first;
-    ``server.py`` and the ``ouroboros-web`` script compiled ``server.py`` before importing it, so that already
-    loaded module code must equal ``server.py`` at the witnessed commit. Multiprocessing children replaying a
+    Entries: ``-m ouroboros.cli [--url URL] server`` and the installed scripts load this package first;
+    ``server.py`` and an ``ouroboros-web`` script of an earlier install compiled ``server.py`` before importing it,
+    so that already loaded module code must equal ``server.py`` at the witnessed commit. Multiprocessing children replaying a
     main module did not enter through any of these commands. An unrelated import need not inspect Git at all.
     """
     import json

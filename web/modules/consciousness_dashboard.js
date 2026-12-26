@@ -24,6 +24,7 @@ import { openCircles, openPlaceSheet } from './place_sheet.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { writeTextInPlace, writeTextNodeInPlace } from './selection_lifecycle.js';
 import { CODECS, GUARDED_WRITERS, WRITERS, settingsSnapshot } from './settings_controls.js';
+import { installedPackage } from './settings_policy.js';
 import { mountTabSettings } from './dashboard.js';
 import { liveDoor, livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { whenName } from './evolution.js';
@@ -79,7 +80,8 @@ export function cardWords(settings, route = null) {
         'consciousness-model': { value: modelRouteWords(route), authored: true },  // the model's name, or words said there
         'consciousness-safety': { value: safety?.label || '',
             ...(safety?.value === 'full' ? { caption: 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.' } : {}) },
-        'consciousness-evolution': { value: 'OUROBOROS_POST_TASK_EVOLUTION' in settings ? whenName(CODECS.evolutionWhen.read(settings)) : '' },
+        'consciousness-evolution': { value: 'OUROBOROS_POST_TASK_EVOLUTION' in settings
+            ? whenName(installedPackage(settings) ? [false] : CODECS.evolutionWhen.read(settings)) : '' },
     };
 }
 

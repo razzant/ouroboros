@@ -31,7 +31,8 @@ def git_apply(target: pathlib.Path, patch_path: Any, flags: List[str], **options
             return work_domain.run(["git", "apply", *flags, "-"], cwd=str(target), stdin=patch, capture_output=True,
                                    **{key: value for key, value in options.items() if key in ("text", "env")})
     try:
-        return subprocess.run(["git", "apply", *flags, str(patch_path)], cwd=str(target), capture_output=True, **options)
+        return work_domain.run(["git", "apply", *flags, str(patch_path)], cwd=str(target), local_run=subprocess.run,
+                               capture_output=True, **options)
     except OSError as exc:
         if exc.filename in ("git", str(target)):  # exec or chdir failed, not a pipe error after spawn
             exc.process_not_started = True

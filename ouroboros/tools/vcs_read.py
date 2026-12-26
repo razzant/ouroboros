@@ -69,6 +69,7 @@ def _capture_read_git(repo: pathlib.Path, args: list[str]) -> subprocess.Complet
     use: their filters, excludes, autocrlf and safe.directory decide what "clean" means.
     """
     from ouroboros import work_domain
+    from ouroboros.workspace_admission import package_git_env
 
     cmd, env = _read_git_command(args)
     if work_domain.is_work(repo):  # its config, links and objects are the work domain's: read there, flags kept
@@ -83,8 +84,8 @@ def _capture_read_git(repo: pathlib.Path, args: list[str]) -> subprocess.Complet
             prefix.extend(chunk[:max(0, limit - len(prefix))])
         return bytes(prefix), total - len(prefix)
 
-    with subprocess.Popen(cmd, cwd=repo, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, env=env) as process, ThreadPoolExecutor(max_workers=2) as pool:
+    with subprocess.Popen(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=package_git_env(repo, env)) as process, ThreadPoolExecutor(max_workers=2) as pool:
         stdout = pool.submit(drain, process.stdout, _CAPTURE_BYTES)
         stderr = pool.submit(drain, process.stderr, _CAPTURE_STDERR_BYTES)
         try:

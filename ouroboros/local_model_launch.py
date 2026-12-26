@@ -14,6 +14,14 @@ from typing import Any, Callable, Optional, Tuple
 
 from ouroboros.platform_layer import IS_MACOS, IS_WINDOWS
 
+_TREE = str(pathlib.Path(__file__).resolve().parent.parent)  # the checkout or installed package this code runs from
+# ``python -m`` for a module of this installation. ``-m`` looks first in the folder the server was called from, where
+# another checkout's ``ouroboros`` may lie, and Python 3.10 cannot leave that folder out. This single argument stands in
+# its place and puts this tree first; the caller's folder stays the working folder and next on the path, because a
+# relative model path and the runtime's import check need it.
+RUN_OWN_MODULE = (f"-cimport runpy, sys; sys.path.insert(0, {_TREE!a}); del sys.argv[0]; "
+                  "runpy.run_module(sys.argv[0], run_name='__main__', alter_sys=True)")
+
 # Asked only for -1, in a process of its own: a GPU driver that crashes it leaves the model on the processor with that
 # reason, never a missing runtime. ``gpu_offload=1`` names a GPU the installed build can offload layers to.
 GPU_PROBE = "import llama_cpp; print('gpu_offload=%d' % bool(llama_cpp.llama_supports_gpu_offload()))"
@@ -150,10 +158,10 @@ def runtime_install_offer() -> str:
     """Whether this server installs or updates its own local runtime: "offered", or "managed" when a deployment's
     administrator provides it (its install refuses with 403 before pip); "" while its policy cannot be read, which
     offers neither until a read succeeds."""
-    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.deployment_policy import interpreter_refusal
 
     try:
-        return "managed" if body_replacement_refusal() else "offered"
+        return "managed" if interpreter_refusal() else "offered"
     except Exception:
         return ""
 
@@ -342,7 +350,7 @@ def server_popen_kwargs(port: int) -> dict:
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     environ = {key: value for key, value in os.environ.items() if key.lower() not in ("host", "port")}
-    paths = (str(pathlib.Path(__file__).resolve().parent.parent), environ.get("PYTHONPATH", ""))
+    paths = (_TREE, environ.get("PYTHONPATH", ""))
     environ.update(HOST="127.0.0.1", PORT=str(port), PYTHONPATH=os.pathsep.join(filter(None, paths)))
     return {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "stdin": subprocess.DEVNULL,
             "env": with_whole_streams(with_last_position_logits(environ)), **subprocess_new_group_kwargs()}

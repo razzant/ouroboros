@@ -28,6 +28,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from ouroboros.launch_roots import packaged_body, packaged_commit
 from ouroboros.utils import append_jsonl, read_json_dict, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -640,9 +641,10 @@ def _prepare_startup_state(root, *, rebuild, repo_dir=None, initialize_journal=F
         log.warning("Retired global processing migration for concrete Project rooms did not finish; "
                     "the next start repeats it", exc_info=True)
     started = time.monotonic()
+    body = Path(repo_dir or Path(__file__).resolve().parents[1])
     try:
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir or Path(__file__).resolve().parents[1],
-                              capture_output=True, text=True, check=True).stdout.strip()
+        head = packaged_commit(body) if packaged_body(body) else subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=body, capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         head = ""  # unknown current body is recorded; never substitute the previous body's SHA
     report = ensure_current_store(root, rederive=rebuild, body_sha=head, initialize_journal=initialize_journal)
