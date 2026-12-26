@@ -64,9 +64,10 @@ test('a team is the server\'s list in its order, then the members heard since', 
     assert.deepEqual([team.teamOf(ROOT).length, team.teamOf('lead')], [6, ['leaf']]);
     team.learnPage([]);
     assert.deepEqual([team.teamOf(ROOT).length, team.teamOf('lead'), team.teamOf('nobody')], [6, ['leaf'], []]);
-    team.forget('newest');
-    team.forget('lead');
-    assert.deepEqual([team.children.has('newest'), team.teamOf('lead')], [false, []]);
+    team.registerChild(said('heard', 'x', 3));
+    assert.equal(team.teamOf(ROOT).at(-1), 'heard');
+    for (const id of ['heard', 'lead']) team.forget(id);
+    assert.deepEqual([team.children.has('heard'), team.teamOf(ROOT).includes('heard'), team.teamOf('lead')], [false, false, []]);
 });
 
 test('an ended helper is known as ended by its event or its stored end; a refusal and an interruption end none', () => {

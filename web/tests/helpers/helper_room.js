@@ -73,7 +73,7 @@ export function helperRoom(t, page = () => ({ messages: [rootRow()] }), tasks = 
         card, reads,
         line: (id) => part(id, 'activity').textContent, lead: (id) => part(id, 'activity').dataset.lead || '',
         title: (id) => part(id, 'title').textContent, chip: (id) => part(id, 'phase').textContent, lineEl: (id) => part(id, 'activity'),
-        meta: (id) => part(id, 'meta').innerHTML.replace(/<[^>]*>/g, '').replaceAll('&nbsp;', ' '),
+        meta: (id) => part(id, 'meta').innerHTML.replace(/<[^>]*>/g, '').replaceAll('&nbsp;', ' '), facts: (id) => part(id, 'facts').innerHTML,
         open: (id) => part(id, 'disclosure').listeners.get('click')[0]({ detail: 0 }),
         refresh: () => instance.refreshHistory({ revision: ++revision }),
         chat: (frame) => handlers.get('chat')({ chat_id: 1, ...frame }),

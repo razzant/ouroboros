@@ -57,13 +57,14 @@ export function settleWords(record) {
     return put(record, '', '', null);
 }
 
-/** A helper's frame that ends nothing: its own narration speaks at once, a record of its executor's session once the card has
- *  joined it to the others (`executorWords`). A host's note is no word of the helper's. A card that has ended keeps what
- *  its ending said, whatever attempt the frame is of, until another ending takes the card. Returns whether the line changed. */
+/** A helper's frame that ends nothing: its own narration speaks at once, a record of its executor's session, which is no voice
+ *  of the helper's, once the card has joined it to the others (`executorWords`); a host's note says no word. A card that has
+ *  ended keeps what its ending said, whatever attempt the frame is of, until another ending takes the card. Returns whether
+ *  the line changed. */
 export function hearHelper(record, summary, at) {
     const left = !record.finished && settleWords(record);
     if (summary.activity) record.executorSpoke = true;
-    return summary.human !== false && !summary.activity
+    return summary.human !== false
         && offerWords(record, { text: summary.activityPreview ?? summary.body, at, attempt: summary.attempt }) || left;
 }
 

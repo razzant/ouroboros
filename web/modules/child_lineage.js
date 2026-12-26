@@ -12,7 +12,6 @@ import { effortFact } from './effort_chip.js';
 import { cardExecutorChip, executorChip, keepStickyExecutorChip, requestedExecutor } from './executor_card_facts.js';
 import { offerWords } from './helper_words.js';
 import { adoptCardAttempt, attemptOf, selectCardAttempt } from './settled_card.js';
-import { observeChildStart } from './task_phase_chip.js';
 
 const taskKey = (value) => String(value || '').trim();
 
@@ -114,14 +113,12 @@ export function createChildLineage({ records, nest, repaint }) {
 /**
  * A helper that no row of a newest page tells of, as the server's carrier for it does (`task_evidence`, CLIENT_CONTRACT §5):
  * its attempt, who carries it out and the last words it saved. How it ended goes the way of every replayed ending
- * (settled_card.js), and what only a receipt proves of its run stays in its result. A carrier of an attempt the card is
- * past tells it nothing. `order` is the read that brought it (api_client.js `readOrder`).
+ * (settled_card.js), and what only a receipt proves of its run stays in its result. `order` is the read that brought it
+ * (api_client.js `readOrder`).
  */
 export function tellQuietHelper(record, row, order) {
     const attempt = attemptOf(row, true);
-    if (attempt < record.cardAttempt) return;
     if (!adoptCardAttempt(record, attempt, order)) selectCardAttempt(record, attempt, order);
-    observeChildStart(record, row);
     record.requestedExecutor = requestedExecutor(row) || record.requestedExecutor;
     const { task_terminal_status: ended, outcome_axes: _ending, ...work } = row, sent = executorChip(work, record.requestedExecutor);
     if (ended && sent?.dispatchTitle) sent.dispatchTitle.receipt = false;  // none is due any more

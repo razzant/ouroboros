@@ -1858,7 +1858,6 @@ export function createChatInstance({
         const summary = summarizeSubagentCardFrame(msg, childId, { content: '', text: '', result: text, subagent_event: 'completed' }, rawTs);
         if (!summary) return false;
         if (text) Object.assign(summary, lineReplyFields(msg));
-        summary.attempt = attemptOf(msg, true);
         summary.dedupeKey = `subagent-result:${childId}`;
         if (ending || record.finished) Object.assign(summary, { phase: ending?.phase || replayTerminalPhase(record), terminal: true });
         return queueTaskLiveUpdate(summary, childId, rawTs);

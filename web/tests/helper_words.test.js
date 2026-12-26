@@ -5,7 +5,8 @@ import test from 'node:test';
 import { newestMessage } from '../modules/delegated_activity.js';
 import { endWords, executorWords, hearHelper, memberWords, offerWords, settleWords } from '../modules/helper_words.js';
 import { adoptCardAttempt, selectCardAttempt } from '../modules/settled_card.js';
-import { applyCardWorkViews, emptyWorkState, reconcileWorkState } from '../modules/work_status.js';
+import { applyPayload } from '../modules/i18n.js';
+import { applyCardWorkViews, emptyWorkState, reconcileWorkState, resayCardWorkView } from '../modules/work_status.js';
 import { at, carrier, epoch, helperRoom, lineage, member, ROOT, rootRow, row, said, stateOf, UNENDED } from './helpers/helper_room.js';
 import { SERVER_REASONS } from './work_fixture.js';
 
@@ -55,6 +56,12 @@ test('the same words told again repaint nothing: only their time moves', () => {
     for (const nothing of [{ text: '' }, { text: '  \n ' }, {}]) assert.equal(offerWords(cut, { ...nothing, at: at(9) }), false, 'no words say nothing');
 });
 
+test('beside Finalizing… the line goes on saying why the work ended; what is said meanwhile waits under it', () => {
+    const record = helper({ cardAttempt: 1, finalizingHold: true, observedOutcome: 'cancelled', observedCause: { outcome: 'cancelled', text: 'Stopped from the app' } });
+    assert.equal(offerWords(record, { text: 'Writing it down.', at: at(3), attempt: 1 }), true);
+    assert.deepEqual([record.activityEl.textContent, record.collapsedActivity], ['Stopped from the app', 'Writing it down.']);
+});
+
 test('a frame that comes late turns neither the line nor its clock back', async (t) => {
     const room = helperRoom(t);
     await room.refresh();
@@ -65,6 +72,16 @@ test('a frame that comes late turns neither the line nor its clock back', async 
     assert.deepEqual([room.line('kid'), room.meta('kid')], ['The newest.', clock]);
     room.chat(said('kid', 'The newest.', 900));
     assert.notEqual(room.meta('kid'), clock, 'the same words said later are later words');
+    // The clock follows a thought too, which is no word: a line saved before it is newer than the one here, the clock is not.
+    const saves = (text, second) => room.state({ kid: member('working', { task_attempt: 1, started_at: epoch(0), last_line: text, last_line_at: at(second) }) });
+    saves('The newest.', 900);
+    room.chat(said('kid', 'What next?', 1500, { reasoning: true }));
+    const thought = room.meta('kid');
+    saves('Saved before that thought.', 1200);
+    assert.deepEqual([room.line('kid'), room.meta('kid')], ['Saved before that thought.', thought]);
+    saves('Saved after it.', 2100);
+    assert.equal(room.line('kid'), 'Saved after it.');
+    assert.notEqual(room.meta('kid'), thought, 'and a state body moves the clock when nothing else on the card changed');
 });
 
 test('what one attempt said never stands on the next one', () => {
@@ -89,6 +106,11 @@ test('what one attempt said never stands on the next one', () => {
     memberWords(early, { task_attempt: 2, started_at: epoch(40) });
     assert.equal(early.collapsedActivity, '');
 
+    // A state body read before the attempt began can land after its start.
+    const stale = helper({ cardAttempt: 2 });
+    memberWords(stale, { task_attempt: 1, started_at: epoch(0), last_line: 'Almost done.', last_line_at: at(30) });
+    assert.equal(stale.collapsedActivity, undefined);
+
     // The first number a card learns is that of the words it already shows.
     const first = helper();
     hearHelper(first, { activityPreview: 'I begin.', human: true }, at(1));
@@ -98,12 +120,38 @@ test('what one attempt said never stands on the next one', () => {
     assert.equal(first.collapsedActivity, '');
 });
 
+const start = (second, attempt) => said('kid', 'Subagent running.', second, { role: 'system', narration: false, system_type: 'subagent_started', subagent_event: 'running', task_attempt: attempt });
+
+test('in a room too: late frames and a session\'s messages stay with the attempt they name', async (t) => {
+    const room = helperRoom(t);
+    await room.refresh();
+    room.chat(said('kid', 'Almost done.', 30));
+    room.chat(start(40, 2));
+    assert.equal(room.line('kid'), '', 'the next attempt has said nothing yet');
+    room.chat(said('kid', 'A late frame of the first.', 35));
+    room.chat({ ...said('kid', 'run-9 @seq 3', 36), role: 'system', narration: false, delegated_activity: seqs(0, 3, [words('A late message of the first.', 3)]) });
+    assert.equal(room.line('kid'), '');
+    room.chat(said('kid', 'The second begins.', 41, { task_attempt: 2 }));
+    assert.equal(room.line('kid'), 'The second begins.');
+    // The end of a third whose start and words never came.
+    room.chat(said('kid', 'Subagent completed.', 60, { role: 'system', narration: false, system_type: 'subagent_terminal_notice', subagent_event: 'completed', status: 'completed', task_attempt: 3 }));
+    assert.deepEqual([room.chip('kid'), room.line('kid')], ['Done', '']);
+});
+
+test('after a reload the start of the next attempt takes the words before it off the line', async (t) => {
+    const first = [said('kid', 'Almost done.', 10), { ...said('kid', 'run-9 @seq 4', 11), role: 'system', narration: false, delegated_activity: seqs(0, 4, [words('A message of the first.', 4)]) }];
+    const room = helperRoom(t, () => ({ messages: [rootRow(), ...[...first, start(20, 2)].map((frame, i) => row(frame, 10 + i))] }));
+    await room.refresh();
+    assert.equal(room.line('kid'), '');
+});
+
 test('a finished helper keeps its report, or why it stopped, whatever is told after it', () => {
     const later = (record) => [offerWords(record, { text: 'A straggler.', at: at(90), attempt: 1 }),
         offerWords(record, { text: 'Its saved line.', at: at(91), saved: true })];
-    const reported = helper({ cardAttempt: 1, finished: true });
+    const reported = helper({ cardAttempt: 1, finished: true, standingCause: 'Spending limit reached' });
     endWords(reported, { activityPreview: 'The report.', activityLead: 'Report to parent', attempt: 1 }, at(20));
     assert.deepEqual(later(reported), [false, false]);
+    assert.equal(reported.standingCause, '', 'it stands no more');
     assert.deepEqual([reported.collapsedActivity, reported.collapsedActivityLead], ['The report.', 'Report to parent']);
     const stopped = helper({ cardAttempt: 1, finished: true, childFailure: { attempt: 1, priority: 2 } });
     assert.deepEqual(later(stopped), [false, false]);
@@ -134,6 +182,11 @@ test('a closed card keeps the words that closed it; a wordless ending takes away
         await room.refresh();
         assert.deepEqual([room.chip('kid'), room.line('kid')], ['Done', 'The second try.'], when);
     }
+    // An ending that named no attempt gives its line up to the numbered one, which has nothing to say.
+    room.chat({ ...refused, ...said('old', 'Subagent failed.', 6), task_attempt: undefined, role: 'system', narration: false, subagent_event: 'failed' });
+    assert.deepEqual([room.chip('old'), room.line('old')], ['Stopped', 'No disk.']);
+    room.log({ type: 'task_done', task_id: 'old', status: 'completed', ts: at(12), task_attempt: 1, outcome_axes: { lifecycle: { status: 'completed' } } });
+    assert.deepEqual([room.chip('old'), room.line('old')], ['Done', '']);
 });
 
 test('an ending the host words itself says why on the helper\'s line, whichever way it comes', async (t) => {
@@ -219,6 +272,18 @@ test('the page read again after a gap brings the words it missed, their time too
     assert.deepEqual(paints, []);
 });
 
+test('words a gap swallowed come with their time though later frames of another kind were heard', async (t) => {
+    let messages = [rootRow(), row(said('kid', 'I begin.', 60), 100)];
+    const room = helperRoom(t, () => ({ messages }));
+    await room.refresh();
+    room.log({ type: 'task_heartbeat', task_id: 'kid', phase: 'running', ts: at(900), ...lineage('kid') });
+    const clock = room.meta('kid');
+    messages = [...messages, row(said('kid', 'Said in the gap.', 600), 101)];
+    await room.refresh();
+    assert.equal(room.line('kid'), 'Said in the gap.');
+    assert.notEqual(room.meta('kid'), clock);
+});
+
 test('an abandoned draft is no message, and the newest message names its own time and attempt', () => {
     const items = [seqs(0, 2, [words('Reading.', 1)]), seqs(2, 3, [piece('I will rewri', 3, 'k2')]),
         seqs(3, 4, [], { speech_abandoned: [{ actor: 'claude/a01', key: 'k2', seq: 4 }] })]
@@ -253,6 +318,12 @@ test('a standing helper keeps why it stands, in words and without its state\'s o
     read({ kid: member('paused', because('spending_limit')) });
     selectCardAttempt(record, 2);
     assert.equal(record.standingCause, '', 'the next attempt was not held by it');
+    read({ kid: member('paused', because('spending_limit')) });
+    try {
+        applyPayload({ language: 'ru', english: false, entries: { 'code:work.because.spending_limit': { text: 'Достигнут предел трат' } } });
+        resayCardWorkView(record);
+        assert.equal(record.standingCause, 'Достигнут предел трат', 'in the reader\'s language once it changes');
+    } finally { applyPayload(null); }
 });
 
 /* --- the newest page --- */
@@ -294,6 +365,7 @@ test('after a reload each helper says its last words, who carries it out and how
     for (const { task_id: id } of quiet) {
         assert.match(room.meta(id), /^Claude Code · requested claude-opus-5-6 · Effort High/, id);
         assert.doesNotMatch(room.meta(id), /unknown/, 'what a carrier leaves in the result is no finding about the run');
+        assert.equal(/run evidence arrives/.test(room.facts(id)), first[id][3] === '0', `${id}: only one that works is still owed its run's receipt`);
     }
     // The state confirms who works, with newer words and none of the page's older ones.
     room.state({ 'kid-working': member('working', { task_attempt: 1, started_at: epoch(1), last_line: 'Now the index.', last_line_at: at(60) }),
@@ -351,7 +423,13 @@ test('an older server sends none of it: a helper says what this page heard, else
     const room = helperRoom(t, () => ({ messages: [rootRow(), row(said('kid', 'I read the store.', 5, { task_attempt: undefined }), 5)] }));
     await room.refresh();
     room.chat({ ...said('mute', '', 6), content: 'Subagent running (reader).', narration: false, role: 'system', system_type: 'subagent_started', subagent_event: 'running' });
-    room.state({ kid: member('working', { queue_attempt: 1 }), mute: member('waiting', { queue_attempt: 1 }) });
+    // It numbers a retry by the queue alone: what was said before is the earlier attempt's, and no later frame brings it back.
+    room.chat({ ...said('retried', 'run-9 @seq 4', 6, { task_attempt: undefined }), role: 'system', narration: false, delegated_activity: seqs(0, 4, [words('The first try.', 4)]) });
+    for (const [queue, line] of [[1, 'The first try.'], [2, '']]) {
+        room.state({ kid: member('working', { queue_attempt: 1 }), mute: member('waiting', { queue_attempt: 1 }), retried: member('working', { queue_attempt: queue }) });
+        room.log({ type: 'task_heartbeat', task_id: 'retried', phase: 'running', ts: at(7 + queue), ...lineage('retried') });
+        assert.deepEqual([room.chip('retried'), room.line('retried')], ['Working', line]);
+    }
     assert.deepEqual([room.chip('kid'), room.line('kid')], ['Working', 'I read the store.']);
     assert.deepEqual([room.chip('mute'), room.line('mute')], ['Waiting', '']);
     room.chat(said('kid', 'And the index.', 9, { task_attempt: undefined }));
