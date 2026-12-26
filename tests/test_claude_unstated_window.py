@@ -621,14 +621,26 @@ def test_a_reply_cut_off_again_keeps_the_whole_map_while_old_results_stand(work,
     assert all("Whole map material. " * 1_000 in str(request["messages"][:8]) for request in sent)
 
 
-def test_a_reply_cut_after_this_hosts_own_forecast_takes_ordinary_results_before_a_page_the_work_chose(work, settings, monkeypatch):
-    """This host's count refuses the request first and spends both passes on what it measures. The provider then cuts the
-    reply. What is left of the ordinary results pays for its room, although nobody has read them, and the chosen page stays."""
+@pytest.mark.parametrize("refusal", [CUT_TWICE[0], REFUSED], ids=["its-reply-cut", "without-a-number"])
+def test_a_refusal_after_this_hosts_own_forecast_takes_ordinary_results_before_a_page_the_work_chose(work, settings, monkeypatch, refusal):
+    """This host's count refuses the request first and spends both passes on what it measures. The provider then refuses too.
+    What is left of the ordinary results pays, although nobody has read them, and the chosen page stays."""
     settings.catalog = _catalog(**_stated(400_000))
     unread = [row for at in range(12) for row in _exchange(f"new-{at}", 60_000)]
     page = _exchange("page", 60_000, path="page.md", start_line=1)
-    sent, held = _held_through(work, monkeypatch, CUT_TWICE[:1], (), [*unread, *page])
-    assert 13 > len(held[0]) > len(held[1]) > 1 and all("page" in whole for whole in held), held
+    _sent, held = _held_through(work, monkeypatch, (refusal,), (), [*unread, *page])
+    assert 13 > len(held[0]) > len(held[1]) and all("page" in whole for whole in held), held
+
+
+def test_a_model_never_counted_here_gets_the_retry_its_refusal_measured_whatever_this_host_estimates(work, settings, monkeypatch):
+    """The model has never been counted on this installation, and this host's estimate of the text is half as much again. Its
+    refusal counts the request, cuts the reply and first states the window. One page makes the room; beside the window now
+    known the estimate of the retry is still too large. It goes out all the same, and the other three pages with it."""
+    settings.catalog = lambda _profile: _catalog(**(_stated(400_000) if work.gateway.uploads else {}))
+    said = {"role": "user", "content": "word " * 184_000}
+    pages = [row for at in range(4) for row in _exchange(f"page-{at}", 144_000, path=f"page-{at}.md", start_line=1)]
+    sent, held = _held_through(work, monkeypatch, (_begun(400_000, 396_000, 4_400),), [said], pages)
+    assert [len(whole) for whole in held] == [4, 3] and said["content"] in str(sent[1]["messages"]), held
 
 
 def test_a_provider_that_refuses_what_only_this_host_doubted_is_heard_to_the_last_chosen_page(work, settings, monkeypatch):
@@ -642,12 +654,14 @@ def test_a_provider_that_refuses_what_only_this_host_doubted_is_heard_to_the_las
 
 
 def test_refusal_after_refusal_only_ever_takes_away(work, settings, monkeypatch):
-    """Each refusal starts the order over. Nothing an earlier pass gave up comes back, neither a result nor memory."""
-    old = [row for at in range(4) for row in _exchange(f"old-{at}", 60_000)]
+    """Three refusals nothing measures, then an answer. Nothing a pass gave up comes back, neither a result nor memory. Each
+    pass took all it could, so none runs again for the few rows of the host that a retry leaves behind."""
+    old, passes = [row for at in range(4) for row in _exchange(f"old-{at}", 60_000)], _passes(monkeypatch)
     sent, held = _held_through(work, monkeypatch, (REFUSED,) * 3, old, _exchange("unread", 60_000), core=_core(40, conversations=10))
     sizes = [len(json.dumps(request["messages"], ensure_ascii=False)) for request in sent]
     pages = [sum(f"page-{at:03d}" in str(request["messages"]) for at in range(40)) for request in sent]
     assert sizes == sorted(set(sizes), reverse=True) and pages == sorted(pages, reverse=True), (sizes, pages)
+    assert passes == [*REFUSAL_PASSES]
     assert all(set(after) <= set(before) for before, after in zip(held, held[1:])), held
 
 

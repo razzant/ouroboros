@@ -202,8 +202,8 @@ def test_a_later_entry_into_the_round_still_knows_what_was_refused_in_it(limited
     then enters it again in Nano, and that request is held back before its bytes: the refusal lies with the round, in
     whatever view it was met. Of a model no answer has counted yet the estimate measures nothing: it is asked again."""
     if counted:
-        held = lmc.over_refused_limit
-        monkeypatch.setattr(lmc, "over_refused_limit", lambda ctx, request: held(ctx, replace(request, physical_context=replace(
+        held = lmc.uncounted_after_refusal
+        monkeypatch.setattr(lmc, "uncounted_after_refusal", lambda ctx, request: held(ctx, replace(request, physical_context=replace(
             request.physical_context, measurement_basis="fresh_model_usage"))))
     work = limited.begin(300_000, known=True, window=0, words=280_000)
     work.live(limited.turn)

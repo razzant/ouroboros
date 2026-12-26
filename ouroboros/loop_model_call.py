@@ -52,7 +52,7 @@ from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_pr
 from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import (ASKED, NANO_STEP_KEY, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
                                        HEARD, holds_low_start, in_nano, in_walk, leave_nano, nano_follows, note_bound_route, note_nano, only_long, over_refused_limit, past_estimate, route_schema_trials,
-                                       sent_as, step_route, stopped_by_size, unbound_route, within_preparation_limit)
+                                       sent_as, step_route, stopped_by_size, unbound_route, uncounted_after_refusal, within_preparation_limit)
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -809,6 +809,8 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
                 and getattr(ctx, "past_estimate", None) == getattr(getattr(request, "physical_context", None), "route_fp", "")):
             refused = None  # the send past this host's own estimate (``window_learning.past_estimate``) and the retries its refusal sized
         refused = refused or over_refused_limit(ctx, request)
+        if refused is not None and uncounted_after_refusal(ctx, request):
+            refused = None
         if refused is None:
             admitted_any = True
             if ctx is not None:
@@ -1486,12 +1488,12 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         refused_there = refused_there or getattr(failed_capture, "predicted_free_tokens", None) is None
         if asking:  # the provider refused what only this host's estimate had: its word opens the reads, and judges their retries
             provider_started, opened, passes = refused_there, failed_capture, iter(READ_PASSES)
-        fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
+        fit, in_part = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit, target is not None
         target, slack = _refusal_target(ctx, fit, failed_capture, rebound=rebound)
         fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit) if ctx.refused_density else fit
-        if refused_limit(ctx):  # Claude Code's names no number, and a pass may have taken in part: the order starts over on what is left
+        if refused_limit(ctx) and (in_part or target is not None):  # Claude Code's: a sized pass takes in part, so the order starts over on the rest
             done.difference_update({(fit.measurement.round_id, "+".join(spent)) for spent in (*REFUSAL_PASSES, *READ_PASSES)})
-            opened, passes = None, iter((*REFUSAL_PASSES, *BOOK_YIELD_PASSES))  # and my chosen reads open once more at its end
+            passes = iter((*REFUSAL_PASSES, *BOOK_YIELD_PASSES))
     return None, cost, ctx.active_context_mode
 
 

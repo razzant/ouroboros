@@ -383,8 +383,8 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
 
 def over_refused_limit(ctx, request):
     """The forecast of a request to Claude Code more than one ordinary round's room above the number its refusal in this
-    round left out (``refused_limit``), whether or not a window is stated; None where it goes out, as one does whose
-    estimate no count supports. The few requests it answered above that number were estimated within that room of it."""
+    round left out (``refused_limit``), whether or not a window is stated; None where it goes out. The few requests it
+    answered above that number were estimated within that room of it."""
     from ouroboros.context_anchor import refused_limit
     from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
     from ouroboros.context_measurement import reclaim_low_water_margin
@@ -392,7 +392,7 @@ def over_refused_limit(ctx, request):
 
     physical = getattr(request, "physical_context", None)
     planned = physical is not None and physical.route_fp == getattr(getattr(ctx, "context_fit_plan", None), "route_fp", None)
-    limit = refused_limit(ctx, physical.window_record) if planned and physical.measurement_basis != "cold_estimate" else 0
+    limit = refused_limit(ctx, physical.window_record) if planned else 0
     size = math.ceil(request.prompt_tokens_bounded_estimate * (physical.measurement_density or 1.0)) if limit else 0
     if not limit or size <= limit + REFUSED_RETRY_ROOM_TOKENS:
         return None
@@ -401,6 +401,16 @@ def over_refused_limit(ctx, request):
         request, capacity_total_tokens=limit + reserve, response_reserve_tokens=reserve, free_tokens=limit - size,
         cause="known_window_prediction", estimated_input_tokens=size, predicted_free_tokens=limit - size,
         predicted_slack_tokens=reclaim_low_water_margin(None, limit))
+
+
+def uncounted_after_refusal(ctx, request) -> bool:
+    """No count supports this host's estimate of ``request`` (``cold_estimate``), and Claude Code refused its model in this
+    round. Then the estimate holds nothing back, stated window or not: it can be half as much again as the refusal counted,
+    each retry is smaller than the one before, and the provider's word costs one refusal at most."""
+    from ouroboros.context_anchor import refused_limit
+
+    physical = getattr(request, "physical_context", None)
+    return ctx is not None and getattr(physical, "measurement_basis", "") == "cold_estimate" and refused_limit(ctx) > 0
 
 
 def take_failed_route(error, usage, model) -> None:
