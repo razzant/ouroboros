@@ -23,6 +23,8 @@ of mine stands by less than my telling the note names the call that weighs my me
 The 39 sections that hold my story moved on 26.12.2026, when an account came to stand over one room or many and its heading,
 label and count lost the words "across rooms": with those words put back every section gave the digest it had before. With
 them, the two captures that hold what waits (``main.snapshot``, ``alpha.snapshot``) gained the size of all open rows there.
+One section moved once more that day, compared line by line: where Low cuts for the window, my last reply stands whole in
+the room kept for the work instead of in a range line (``main.fit.low.max``).
 """
 from __future__ import annotations
 
@@ -61,7 +63,7 @@ DAY0 = {
     "main.at.story_openings": "b0bac949498f3d51b6e4", "main.at.protected_replies": "ff932dc8abb4efde5bd4",
     "main.at.story_count": "bcaac9f5feff3baafd08", "main.at.room_ranges": "e796da094d5f411f0072",
     "main.at.owner": "98858ff1ab3c10c31f2d", "main.fit.max.max": "b119d4cac2c813a0fe93",
-    "main.fit.low.max": "7866d22a5ee60c1d3074", "main.fit.low.low": "a622b79bcc45e71b0f0e",
+    "main.fit.low.max": "703fc9a08346c0c286b4", "main.fit.low.low": "a622b79bcc45e71b0f0e",
     "main.fit.nano.nano": "e5843e8a9fc01603fd2e", "alpha.elements": "0bde4a8f3202f1891c91",
     "alpha.at.remote_told": "64b413b57fb91194ddda", "alpha.at.remote_gists": "2ad474f7f981fbe35553",
     "alpha.at.remote_all": "c7c2489a9d31dac6dde2", "alpha.at.remote_last": "220f6bd07fc64d6765ad",
