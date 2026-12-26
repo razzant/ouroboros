@@ -122,13 +122,17 @@ brew install --cask razzant/ouroboros/ouroboros
     <p>The AppImage can run from a user-writable path. Pass <code>--cli</code> for the packaged CLI or set <code>APPIMAGE_EXTRACT_AND_RUN=1</code> when FUSE is unavailable. Chromium and WebKit binaries are bundled, but distro shared libraries remain host dependencies. If needed, extract the AppImage and run <code>./squashfs-root/usr/lib/ouroboros/_internal/python-standalone/bin/python3 -m playwright install-deps chromium webkit</code>.</p>
 
     <h2>Advanced: headless CLI with uv</h2>
-    <p>Use this for a user-level CLI/server install without a checkout. This follows the contribution branch and resolves <code>pyproject.toml</code>; it does not consume the repository's <code>uv.lock</code>.</p>
-    <pre><code>uv tool install "git+https://github.com/razzant/ouroboros.git@ouroboros"
-ouroboros --help
-uv tool upgrade ouroboros
-# Later: uv tool uninstall ouroboros</code></pre>
+    <p>Use this for a user-level CLI and server without a checkout. uv builds them from the <code>ouroboros</code> (Development) branch on GitHub, not from a PyPI release, and resolves <code>pyproject.toml</code>; it does not consume the repository's <code>uv.lock</code>. You need <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a> and Git; uv downloads Python 3.12 if your computer has none. Install and start:</p>
+    <pre><code>uv tool install --python 3.12 "git+https://github.com/razzant/ouroboros.git@ouroboros"
+ouroboros server</code></pre>
+    <p>On the computer running the server, open the address shown in the terminal, usually <code>http://127.0.0.1:8765</code>. The server runs in that terminal; press Ctrl+C there to stop it. If your shell does not find <code>ouroboros</code>, run <code>uv tool update-shell</code> and open a new terminal.</p>
+    <p>An upgrade replaces the program's files, so first save any edits you made there in another folder. To update, first stop the server, then upgrade and start it again:</p>
+    <pre><code>uv tool upgrade ouroboros
+ouroboros server</code></pre>
+    <p>Dashboard → Updates does not update this installation. Ouroboros also does not change an installed package from inside: its own evolution and edits to its code need a separate <a href="#from-source">source checkout</a>, with the server started from that checkout once the installed one has stopped.</p>
+    <p>If you no longer want the program, <code>uv tool uninstall ouroboros</code> removes it and keeps your data in <code>~/Ouroboros</code>.</p>
 
-    <h2>Develop or run from source</h2>
+    <h2 id="from-source">Develop or run from source</h2>
     <p>Clone the repository only to contribute, modify Ouroboros, run tests, or create a lock-verified development environment. Source mode needs Python 3.10 or newer, Git, and uv 0.13.13.</p>
     <pre><code>curl -LsSf https://astral.sh/uv/0.13.13/install.sh | sh
 # Windows PowerShell:
