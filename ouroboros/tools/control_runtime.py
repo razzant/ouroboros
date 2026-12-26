@@ -1287,7 +1287,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         # read as before.
         printed = {local_lane_label(*rt): rt for rt in map(route_choice.following_route, ("light", "main")) if rt[1]}
         if model not in available and model not in printed:
-            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=beyond_main_and_light(model)))
+            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text="⚠️ " + beyond_main_and_light(model)))
         use_local = False
         if model in printed:
             model, use_local = printed[model]
