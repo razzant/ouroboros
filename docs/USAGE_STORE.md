@@ -96,7 +96,8 @@ types match its encoding. No network work runs in the transaction.
   (`settle_reason="late_receipt"`) or a typed never-started release (a living
   sender applies its own proof only to the row it dispatched). Ordinary
   terminal rows are immutable; an identical repeat returns the stored row, a
-  conflicting one is refused. A bound exact-attempt provider-price receipt can
+  conflicting one is refused. A session booked at an estimate can only become
+  unknown (§9). A bound exact-attempt provider-price receipt can
   finalize a nonfinal `settled` price, including after an error reply with a
   malformed bill. It cannot release the attempt or replace a final price, and
   leaves open-set/continuation ownership unchanged.
@@ -280,9 +281,9 @@ After confirmed absence, an advancing ledger revision in the same epoch with
 unchanged result arrivals selects newer dirty revisions plus still-present owners.
 A clean full pass (no task owners, rests or diagnostic owed) lets exact repeats
 skip selection; changed inputs or restart require a new full pass.
-`Txn.dirty_owners()` seeks a non-review attempt or aggregate by task or distinct
-root: with both partial indexes, up to two probes per dirty key examined. The
-remaining work grows with the number of distinct keys, not a single key's history.
+`Txn.dirty_owners()` seeks a non-review attempt or aggregate, or a corrected
+session (§9), by task or root: with the partial indexes, up to four probes per
+dirty key, whatever that key's history.
 A batched presence query precedes ownership reads. A successful or equal projection
 acknowledges the selected revision; failures, newer receipts, live owners and
 missing results retain debt for retry, including after copyback or quarantine
@@ -307,22 +308,22 @@ cannot be charged the seat's money; an abandoned or unknown outcome does not pro
 no send. A wave is measured by
 its bills, not by what the catalog knew before the send: every attempt was
 released unsent, settled with a final non-partial sum, or settled on a subscription
-without a sum, credit selection or explicit paid service basis. An open attempt
-or one missing a required bill leaves the seat out. The median of a row's
+without a sum, `cost_unsettled`, credit selection or paid service basis. An open
+attempt or missing required bill leaves the seat out. The median of a row's
 recent measured waves on its current model is shown with its count and range, no
 history reads `cost unknown`. The grouped selection (at most 5,000 newest seats of
 the category) is reduced to one answer per `(row, model)`, without wave IDs. Active
 readers publish the answers to `state/review_price_table.<category>.json`, a hint the
 installation can reuse for half an hour from computation. The ledger owns the money.
-Review cards show the current operation's cost on its seat. Wave totals include exact charges from that
-seat's distinct superseded operations in `prior_operations`, without counting those as new seats. A seat
-with both known and unpriced operations contributes its known charges to the subtotal; its full cost is
-unknown. Ordinary included usage adds no cash or unknown charge. With null run spend, unknown
-`cashKnowledge` can carry a zero placeholder even when `spendEstimated` is true. On a booked terminal
-session, credit selection or `processingCostBasis.kind` of `cash` or `paid_credits` keeps a missing
-price unknown. Neither the basis nor `unknownUsd` establishes a debit. An unbooked attach-only
-receipt keeps the disclosed cash for retry but reports no price or finality. Costs retains any known
-subtotal separately from its unpriced remainder.
+Review cards show the current operation's cost on its seat. Wave totals add exact charges of a
+seat's distinct superseded `prior_operations`, not as new seats. A seat with known and unpriced
+operations adds its known charges; its total is unknown. Included usage adds no cash or
+unknown charge; only `exact` or `unknown` `cashKnowledge` lets a zero count as included. A booked session's
+own row decides: `cost_unsettled` (no known part, §6.3), credit selection or
+`processingCostBasis.kind` of `cash` or `paid_credits` keeps a missing price unknown. So does Codex
+without a chosen speed; its older unmarked rows count as included. Neither basis nor `unknownUsd`
+proves a debit. An unbooked attach-only receipt keeps disclosed cash for retry, without price or
+finality. Costs keeps a known subtotal apart from its unpriced remainder.
 `GET /api/review-pool` never writes the hint. A reader with an unpublished sample
 adopts a fresh shared file if one exists; otherwise it rechecks the sample's age
 after the file read. Only an active reader can publish a still-fresh sample, with
@@ -475,8 +476,8 @@ non-display reads can import, and joining an import uses the caller's budget.
    before it refuses the import. For every attempt id the LAST row is stored
    (open rows included); compacted `usage_baseline_group` rows become weighted
    aggregates; bindings are the `BindingIndex` fold of every row; summaries
-   are the reducer over the imported rows; `dirty_owners` holds owners whose stored cost projection is missing or differs
-   from the imported summaries; one-shot identities are stored.
+   are the reducer over the imported rows; `dirty_owners` holds owners of a corrected session or of a stored cost that is
+   missing or differs from the imported summaries; one-shot identities are stored.
 3. An install whose pre-ledger import never completed imports its `llm_usage`
    events and `state.json` totals in the same job (source hashes, archived
    copies under `archive/usage_import/`, the watermark). Ambiguity is disclosed;
@@ -596,24 +597,22 @@ evidence: the imported journal and the archive segments, a plain id scan
 without chain verification. Evidence that cannot be read is unknown, never an
 orphan accusation.
 
-## 9. Explicit OpenRouter price reconciliation
+## 9. Explicit price corrections
+
+### OpenRouter price reconciliation
 
 From a source checkout with its dependencies installed:
 
 ```bash
-python scripts/reconcile_openrouter_cost.py --attempt-id ID
-python scripts/reconcile_openrouter_cost.py --attempt-id ID --fetch
-python scripts/reconcile_openrouter_cost.py --attempt-id ID --apply
+python scripts/reconcile_openrouter_cost.py --attempt-id ID [--fetch] [--apply]
 ```
 
-Repeat `--attempt-id` to select several physical attempts; duplicate selections
-are processed once. `--data-root PATH` selects an existing store, otherwise the
-configured data root is used. Inspect is the default: no HTTP or monetary
-mutation. `--fetch` permits one GET per selected attempt without a retained
+Repeat `--attempt-id` for several attempts. `--data-root PATH` replaces the
+configured data root. Inspect, the default, makes no request and changes no
+money. `--fetch` permits one GET per selected attempt without a retained
 price (5-second connect / 15-second read allowance, no redirect, retry or sleep).
-`--apply` independently permits applying a retained validated receipt. Combine
-both flags for an explicit fetch-and-apply. Output is JSON; exit 1 means at
-least one selected attempt could not complete the requested action.
+`--apply` permits applying a retained validated receipt; combine both to fetch
+and apply. Output is JSON; exit 1 means an attempt could not complete the action.
 
 `openrouter_cost.py` owns generation metadata parsing and private receipt CAS.
 New sends bind the original endpoint and credential SHA-256, then the first
@@ -636,10 +635,9 @@ python scripts/reconcile_openrouter_cost.py --attempt-id ID --fetch \
 ```
 
 Confirmation authorizes only that invocation's GET and cannot set its destination.
-The legacy binding stays as recorded; the actual GET recipient and explicit
-confirmation are retained separately, including for a non-price outcome. A new GET
-after a non-price outcome still needs a new explicit confirmation. Existing valid
-prices/receipts require no key or confirmation. Missing, incompatible or ambiguous
+The legacy binding stays as recorded; the actual recipient and the confirmation are
+kept separately, even without a price, and another GET needs a new confirmation.
+Existing valid prices/receipts require no key or confirmation. Missing, incompatible or ambiguous
 bindings are not guessed. The built-in base is source-editable; named connections stay public.
 `openai-compatible` connections bind no OpenRouter receipt.
 
@@ -732,13 +730,13 @@ Existing dirty-owner maintenance refreshes terminal task/root projections after
 the ledger write, including after restart. Completed review attribution permits
 price recovery; live review operations (including a review wave that settles after
 the author's task ends), live owners and post-task work remain protected. Price
-uncertainty grants no continuation rights. Applying a price to an unresolved attempt closes its monetary row, removing that row's model-handoff blocker; separate live ownership checks and incomplete-response facts remain. Refining an already-settled nonfinal row never expands the open-attempt set.
+uncertainty grants no continuation rights. A price applied to an unresolved attempt closes its monetary row and that row's
+model-handoff blocker; live ownership checks and incomplete-response facts remain.
+Refining a settled nonfinal row opens no attempt.
 
-Standalone command custody uses the selected data root's existing current queue
-snapshot, never the imported process's empty maps. Missing or stale ownership
-evidence refuses task-backed mutation. Every live focus, a direct turn included,
-is a row of that snapshot (the retired direct-roots fragment is read by nothing);
-its absence or staleness carries no proof that every stack ended. Explicit `system:<source>` accounting
+The standalone command reads ownership from the selected data root's current queue
+snapshot, where every live focus, a direct turn included, is a row. A missing or
+stale snapshot proves no stack ended and refuses task-backed mutation. Explicit `system:<source>` accounting
 scopes from one-shot provider/capability probes are not task-backed review
 owners; real review task IDs still require review-operation custody. The final
 ownership recheck and monetary revision CAS cannot atomically fence a task
@@ -761,13 +759,31 @@ beside monetary custody state; typed terminal local rejection keeps its existing
 provider-error policy. A failed first-generation binding can recover from the
 stream receipt using the explicit attempt reservation after ambient accounting
 context is cleared.
-Generation binding is a post-dispatch evidence write: it uses the existing
-bounded money-lock acquisition (up to 45 seconds), not the sliced pre-send wait.
-Stop/cancellation may wait for that bound at this point; no new timeout or retry
-policy is introduced.
+Generation binding, written after dispatch, waits for the money lock up to 45
+seconds, and Stop/cancellation can wait as long.
 
-Only the operator's explicit, separately authorized action on live history
-fetches a generation or applies a price. Fetch-only previews make no changes.
+### Sessions booked at an estimate
+
+`python scripts/correct_estimated_sessions.py --manifest FILE --count N [--apply]`
+makes listed settled sessions, whose amount was only an engine estimate, unknown
+(`session_cost_correction.py`). The list holds `owner_choice`,
+`total_original_cost_usd` and `rows` (`attempt_id`, `run_id`, `task_id`,
+`expected_revision`, `expected_ts_last`, `original_cost_usd`, `cost_final: false`,
+`corrected_cost_usd: null`, `evidence` with `path` and `sha256`). Without `--apply`
+it only reports. One mismatch, a final, zero, unknown or partly paid row, a partly
+applied list or another list over corrected rows refuses all; otherwise one
+transaction writes all, and the same list again answers `already_applied`. The
+evidence hash is recorded, not checked against the file.
+
+Only the cost fields change, to those of a session booked without a price, and
+`cost_correction` keeps the original amount and revision, evidence, reason and
+list hash; the row keeps its time, so past periods lose the amount too. Custody
+events and saved engine answers still name it. The cost pass restates the task
+results and Wrap up receipts that copied it; the running server must know this
+correction before it is applied.
+
+Only the operator's separately authorized action on live history fetches a
+generation, applies a price or corrects a session.
 
 ## 10. Residuals
 

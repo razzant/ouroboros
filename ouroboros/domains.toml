@@ -1383,6 +1383,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/credit_admission_evidence.py" = "D16"
 "ouroboros/_usage_cache_splits.py" = "D16"
 "ouroboros/usage_journal.py" = "D16"
+"ouroboros/session_cost_correction.py" = "D16"
 "ouroboros/usage_ledger.py" = "D16"
 "ouroboros/usage_period_reads.py" = "D16"
 "ouroboros/usage_store.py" = "D16"

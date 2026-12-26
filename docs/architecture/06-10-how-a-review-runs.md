@@ -212,7 +212,7 @@ An unsent round must not hide an earlier answer to the same request, so the comm
 
 **The bill belongs to the run.** A finished run keeps its bill under its own id, also when the reviewer failed or was cancelled (`docs/USAGE_STORE.md`). A later reader of the run acknowledges no output to the engine and ends no run. If the run of a claimed start (§6.9 "Claimed starts") is found only later, the host reads it once my own records name exactly this run under the invocation id of that start (`STARTED`, `ouroboros/review_state_custody.py`). Until then the seat stays open, that of a plan too.
 
-**What is known of a price.** Plan cards and Last review in Settings show what kind of price was seen (`cost_kind`): `measured`, `subscription` or `unknown`. Even $0 can be measured, as the exact bill of credits. If a native seat spent credits of unknown amount, its total is marked incomplete (`cost_partial`); finished requests within the subscription do not do this.
+**What is known of a price.** Plan cards and Last review in Settings show what kind of price was seen (`cost_kind`): `measured`, `subscription` or `unknown`. Even $0 can be measured, as an exact bill of credits. Credits of unknown amount leave a native seat's total incomplete (`cost_partial`); finished subscription requests do not, except Codex with no chosen speed.
 
 **What a seat without an answer costs.**
 
