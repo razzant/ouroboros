@@ -69,6 +69,7 @@ def direct_restart(tmp_path, monkeypatch):
     monkeypatch.setattr(pc, "pid_is_alive", lambda pid: pid == case.pid)
     monkeypatch.setattr(pc, "pid_is_zombie", lambda pid: False)
     monkeypatch.setattr(pc, "kill_process_tree", case.killed.append)
+    monkeypatch.setattr(pc, "windows_end_held", lambda proc, **_kw: case.killed.append(proc))
 
     @contextlib.contextmanager
     def inheritable():  # the Windows parent handle the successor inherits

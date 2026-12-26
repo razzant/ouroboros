@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from ouroboros import process_custody as custody
-from ouroboros import claudexor_daemon as daemon
+from ouroboros import claudexor_daemon as daemon, platform_layer
 
 
 def test_reaper_prunes_superseded_pid_rows_in_one_sweep(tmp_path):
@@ -171,8 +171,7 @@ def test_failed_stop_retains_live_identity_and_does_not_publish_stopped(tmp_path
     )
     try:
         before = custody.ledger_path(tmp_path).read_bytes()
-        monkeypatch.setattr(custody, "kill_process_group_id", lambda _: None)
-        monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda _: None)
+        monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda *_a, **_kw: None)
         assert custody.stop_ledgered_processes(tmp_path, {daemon.CUSTODY_PURPOSE}, timeout_sec=0) == []
         assert proc.poll() is None
         assert custody.ledger_path(tmp_path).read_bytes() == before
@@ -192,12 +191,12 @@ def test_successful_stop_only_prunes_the_observed_identity(tmp_path, monkeypatch
     opaque = b'{"unfinished":\xff\n'
     with path.open("ab") as stream:
         stream.write(opaque)
-    original_kill = custody.kill_process_group_id
+    original_kill = platform_layer.kill_pid_tree
     appended = {"pid": 99999999, "scope": "session", "purpose": "concurrent"}
-    def kill_and_append(pgid):
+    def kill_and_append(pid, **kwargs):
         assert custody.append_jsonl(path, appended)
-        original_kill(pgid)
-    monkeypatch.setattr(custody, "kill_process_group_id", kill_and_append)
+        original_kill(pid, **kwargs)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", kill_and_append)
     try:
         assert custody.stop_ledgered_processes(tmp_path, {daemon.CUSTODY_PURPOSE}) == [proc.pid]
         proc.wait(timeout=5)

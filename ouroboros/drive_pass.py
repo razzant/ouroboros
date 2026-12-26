@@ -24,7 +24,6 @@ unanswered), and its report last.
 from __future__ import annotations
 
 import contextlib
-import functools
 import json
 import logging
 import os
@@ -325,7 +324,7 @@ def request(closing: Callable[[], bool]) -> None:
 class _Asked:
     """One child's questions, answered on the lane's thread: the queue lock is that thread's while the child has it."""
 
-    def __init__(self, process: Any, signal: Callable[[Any], None], root: pathlib.Path, closing: Callable[[], bool]) -> None:
+    def __init__(self, process: Any, interrupt: Callable[[Any], None], root: pathlib.Path, closing: Callable[[], bool]) -> None:
         from ouroboros.drive_use import DriveUse
         from supervisor.queue import task_settlement_liveness
 
@@ -335,15 +334,20 @@ class _Asked:
         self._drained: Optional[contextlib.ExitStack] = None
         self._since: Optional[float] = None  # when the child was given the lock it has now
         self._over = threading.Event()
-        threading.Thread(target=self._watch, args=(functools.partial(signal, process),), name="drive-pass-watch",
-                         daemon=True).start()
+        threading.Thread(target=self._watch, args=(process, interrupt), name="drive-pass-watch", daemon=True).start()
 
-    def _watch(self, end: Callable[[], None]) -> None:
-        """End a child that hangs with the lock, and one whose generation closed: between two answers it cannot see that."""
+    def _watch(self, process: Any, interrupt: Callable[[Any], None]) -> None:
+        """End a child that hangs with the lock, and one whose generation closed: between two answers it cannot see that.
+        INTERRUPT may have to leave it running (no process table could be read); with the lock it is then killed by its
+        handle, since everybody waits for that lock, and its launch is settled as one that was cut short."""
         while not self._over.wait(min(1.0, HOLD_SEC)):
             since = self._since
-            if self.closing() or since is not None and time.monotonic() - since > HOLD_SEC:
-                end()
+            hangs = since is not None and time.monotonic() - since > HOLD_SEC
+            if hangs or self.closing():
+                interrupt(process)
+                if hangs and self._since == since and process.poll() is None:
+                    with contextlib.suppress(OSError):
+                        process.kill()
 
     def live(self, task: str) -> Optional[bool]:
         return self._live(task)
@@ -440,8 +444,8 @@ def _gone(process: Any) -> int:
 _ASKED = frozenset({"live", "family", "queued", "words", "drain", "undrain", "enter", "goes_on", "leave"})
 
 
-def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, closing: Callable[[], bool],
-          days: Optional[int] = None) -> Tuple[bytes, int]:
+def serve(process: Any, interrupt: Callable[[Any], None], *, root: pathlib.Path, closing: Callable[[], bool],
+          interrupted: Callable[[], bool] = lambda: False, days: Optional[int] = None) -> Tuple[bytes, int]:
     """Answer the lane's child until its report: ``read_job_report``'s sibling for a child that asks while it works. A torn,
     stray or oversized line ends the child, and what it was moving stays as its last finished step left it. A child that
     ended without a report, unasked, is a fact on the job's row, as a pass that threw is (Dashboard -> Storage). DAYS is the
@@ -461,7 +465,7 @@ def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, cl
             over.set()
         return over.is_set()
 
-    asked = _Asked(process, signal, root, ending)
+    asked = _Asked(process, interrupt, root, ending)
 
     def heard(raw: bytes) -> None:
         message = json.loads(raw)
@@ -489,18 +493,16 @@ def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, cl
         process.stdin.flush()
 
     try:
-        exit_code = read_job_lines(process, heard, signal, line_bytes=LINE_BYTES)
+        exit_code = read_job_lines(process, heard, interrupt, line_bytes=LINE_BYTES)
     except Exception:  # the child is gone, or what it wrote is no line of this channel
         log.debug("Drive pass channel ended early", exc_info=True)
         report[0] = b""
         with contextlib.suppress(Exception):
-            signal(process)
+            interrupt(process)
         exit_code = _gone(process)
     finally:
         asked.close()  # it has exited: nothing it began under the lock can go on
-        with contextlib.suppress(OSError):
-            process.stdin.close()
     fields = _report_fields(report[0])
-    if not (asked.closing() or fields and (fields["status"] != "failed" or NAME in fields["jobs"])):
+    if not (asked.closing() or interrupted() or fields and (fields["status"] != "failed" or NAME in fields["jobs"])):
         maintenance_jobs.record_threw(root, NAME, DrivePassInterrupted(f"exit {exit_code}"))
     return report[0], exit_code

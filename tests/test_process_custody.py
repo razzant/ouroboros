@@ -695,6 +695,7 @@ def test_spawn_supervised_kills_child_when_custody_record_fails(tmp_path, monkey
         lambda *_a, **_k: (_ for _ in ()).throw(OSError("ledger full")),
     )
     monkeypatch.setattr(process_custody, "kill_process_tree", lambda value: killed.append(value))
+    monkeypatch.setattr(process_custody, "windows_end_held", lambda value, **_kw: killed.append(value))
 
     with pytest.raises(RuntimeError, match="durable custody"):
         spawn_supervised(
@@ -708,9 +709,9 @@ def test_spawn_supervised_kills_child_when_custody_record_fails(tmp_path, monkey
 
 
 @_POSIX_ONLY
-def test_update_quiesce_kills_service_group_that_outlives_leader(tmp_path):
-    """Its leader already exited and was reaped; the member it left in its group is ended by its
-    measured identity (born after the row), and the row leaves the ledger only once that is confirmed."""
+def test_update_quiesce_names_an_old_service_group_that_outlives_leader_and_never_signals_it(tmp_path):
+    """An unmarked row whose leader exited and was reaped keeps only a number, which may be another program's by
+    now (#6007): a service is not waived like maintenance, so it blocks the update by name and its row stays."""
     from ouroboros.process_census import IDENTITY_ALIVE, measure_birth, read_identities
 
     leader = spawn_supervised(
@@ -725,12 +726,12 @@ def test_update_quiesce_kills_service_group_that_outlives_leader(tmp_path):
         assert leader.wait(timeout=20) == 0 and birth  # gone and reaped; its group lives on in the child
         assert process_custody.process_group_has_live_members(leader.pid)
 
-        ok, blockers = process_custody.quiesce_custodied_services(tmp_path)
+        ok, blockers = process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0)
 
         identity = read_identities([child])[child]
-        assert not (identity.state == IDENTITY_ALIVE and identity.birth == birth)
-        assert (ok, blockers) == (True, [])
-        assert '"service:background-child"' not in ledger_path(tmp_path).read_text(encoding="utf-8")
+        assert identity.state == IDENTITY_ALIVE and identity.birth == birth
+        assert (ok, blockers) == (False, [f"custody_service:{leader.pid} (service:background-child): not proven ours, so not stopped"])
+        assert '"service:background-child"' in ledger_path(tmp_path).read_text(encoding="utf-8")
     finally:
         identity = read_identities([child])[child]
         if identity.state == IDENTITY_ALIVE and identity.birth == birth:
@@ -808,19 +809,20 @@ def test_the_sweep_ends_a_companion_only_of_an_earlier_generation(tmp_path, monk
 
 
 @_POSIX_ONLY
-@pytest.mark.parametrize("ends", [True, False])
-def test_the_sweep_claims_the_end_of_a_leaderless_service_group_only_once_it_sees_it(tmp_path, monkeypatch, ends):
-    """A service whose leader is gone is still its group. Asked to end, a group that still runs keeps its row."""
-    members, asked = [True], []
+@pytest.mark.parametrize("purpose", ["service:web", "maintenance"])
+def test_the_sweep_keeps_a_leaderless_old_group_and_never_signals_its_number(tmp_path, monkeypatch, purpose):
+    """An old row whose leader is gone names only a number, maybe another program's: kept, not signalled (#6007)."""
+    asked = []
     monkeypatch.setattr(process_custody, "pid_is_alive", lambda _pid: False)
-    monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda _group: members[0])
-    monkeypatch.setattr(process_custody, "kill_process_group_id",
-                        lambda group, **_: (asked.append(group), members.__setitem__(0, not ends)))
-    monkeypatch.setattr(process_custody, "_REAP_CONFIRM_SEC", 0.0)
+    monkeypatch.setattr(process_custody, "pid_provably_gone", lambda _pid: True)
+    monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda _group: True)
+    for name in ("kill_process_group_id", "kill_pid_tree", "deliver_signal"):
+        monkeypatch.setattr(f"ouroboros.platform_layer.{name}", lambda target, *_a, **_kw: asked.append(target))
+    monkeypatch.setattr(process_custody, "kill_process_group_id", lambda group, **_: asked.append(group))
     process_custody.append_jsonl(process_custody.ledger_path(tmp_path), {
-        "pid": 600, "pgid": 600, "purpose": "service:web", "scope": "session", "session_id": "earlier", "fingerprint": {}})
-    assert reap_orphaned_processes(tmp_path) == ([600] if ends else [])
-    assert asked == [600] and len(process_custody._read_ledger(tmp_path)) == (0 if ends else 1)
+        "pid": 600, "pgid": 600, "purpose": purpose, "scope": "session", "session_id": "earlier", "fingerprint": {}})
+    assert reap_orphaned_processes(tmp_path) == [] and asked == []
+    assert [row["pid"] for row in process_custody._read_ledger(tmp_path)] == [600]
 
 
 @_POSIX_ONLY
@@ -1593,12 +1595,14 @@ def test_an_update_names_a_service_it_cannot_prove_and_leaves_it_alone(tmp_path,
            "fingerprint": {"start_time": _P, "cmd_sha256": "recorded"}}
     assert process_custody.append_jsonl(ledger_path(tmp_path), row)
     monkeypatch.setattr(process_custody, "pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(process_custody, "pid_provably_gone", lambda pid: False)
     monkeypatch.setattr(process_custody, "pid_is_zombie", lambda pid: False)
     monkeypatch.setattr(process_custody, "_recorded_identity", lambda entry: (None, {}, []))
     monkeypatch.setattr(process_custody, "kill_process_group_id", lambda pgid, **kw: pytest.fail("signalled a guess"))
     done, blockers = process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0)
     assert not done and blockers == ["custody_service:4242 (maintenance): not proven ours, so not stopped"]
-    assert process_custody._read_ledger(tmp_path) == [row]
+    [kept] = process_custody.without_superseded(process_custody._read_ledger(tmp_path))
+    assert {**kept, **row} == kept and kept["exit_unmeasured"] is True, "the same row, saying its leader was still met"
 
 
 # --- the current generation's own session rows ---

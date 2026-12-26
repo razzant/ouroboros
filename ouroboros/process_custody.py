@@ -24,6 +24,7 @@ Windows Job Objects).
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -41,12 +42,19 @@ from ouroboros.platform_layer import (
     kill_process_group_id,
     kill_process_tree,
     pid_is_alive,
+    pid_provably_gone,
     process_command,
     process_group_id,
     process_start_date,
     process_start_time,
     process_start_time_legacy,
+    still_running,
     subprocess_new_group_kwargs,
+    windows_boot_id,
+    windows_end_held,
+    windows_end_tree,
+    windows_tree_asked,
+    windows_tree_owed,
 )
 from ouroboros.process_containment import pid_is_zombie, process_group_has_live_members
 from ouroboros.process_identity import birth_identity, same_birth
@@ -59,6 +67,7 @@ LIMITED_LEDGER_CAP = 8 * 1024 * 1024  # the most of the ledger the launcher's li
 # One ledger generation per server process; recorded into every entry so the
 # reaper can tell "mine" from "previous generation" without guessing.
 _SESSION_ID = uuid.uuid4().hex
+_THIS_PROCESS = uuid.uuid4().hex  # never adopted: a worker shares its server's session, not the handles it holds
 _VALID_SCOPES = ("task", "session", "daemon")
 
 
@@ -194,6 +203,7 @@ def spawn_supervised(
     new_process_group: bool = True,
     on_spawn: Any = None,
     scope_marker: str = "",
+    contain: Any = None,
     **popen_kwargs: Any,
 ) -> subprocess.Popen:
     """Popen + durable custody record (the single supervised chokepoint).
@@ -204,7 +214,10 @@ def spawn_supervised(
     residual — such a child is unledgered and the reaper cannot see it.
     ``on_spawn`` publishes the Popen into its existing owner before custody I/O;
     it must not wait or persist. Callback failure follows normal spawn cleanup.
-    The returned Popen retains its exact durable row as ``_ouroboros_custody``.
+    The returned Popen retains its exact durable row as ``_ouroboros_custody``;
+    ``_ouroboros_scope_marker`` names its launch before that row exists.
+    ``contain`` (``contained_popen``): on POSIX the exited leader keeps its number, and so proves its group, until the
+    owner lets go. Windows starts it as ever.
     """
     from ouroboros.install_identity import require_owned_root
 
@@ -217,15 +230,19 @@ def spawn_supervised(
 
     from ouroboros.tool_custody import external_handoff
     confirmed = external_handoff("supervised_process")
-    proc = None
+    proc, start, whole = None, subprocess.Popen, None
+    if contain is not None and not IS_WINDOWS:
+        start = functools.partial(contain, start)
     try:
         with operation_start():
-            proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603 — callers pass vetted argv lists
+            proc = start(cmd, **popen_kwargs)  # noqa: S603 — callers pass vetted argv lists
     except BaseException:
         if proc is None:
             confirmed()
         raise
     try:
+        if scope_marker:
+            proc._ouroboros_scope_marker = scope_marker
         if on_spawn is not None:
             on_spawn(proc)
         proc._ouroboros_custody = record_process(
@@ -239,15 +256,18 @@ def spawn_supervised(
         )
     except Exception as exc:
         log.warning("process custody record failed for pid %s (%s)", proc.pid, purpose, exc_info=True)
-        kill_process_tree(proc)
+        if IS_WINDOWS:  # by birth: ``taskkill /T`` would follow the new PID to another program's child
+            whole = windows_end_held(proc, force=True)
+        else:
+            kill_process_tree(proc)
         try:
             proc.wait(timeout=5)
         except Exception:
             pass
-        ended = proc.poll() is not None
+        ended = proc.poll() is not None and whole is not False  # a tree not seen to end may still write
         if ended:
             confirmed()
-        # The caller's report names why and whether its own handle ended the process.
+        # The caller's report names why and whether its own handle ended the process, on Windows with its tree.
         raise RuntimeError(f"spawned process could not enter durable custody: {exc}"
                            + ("" if ended else "; its end is not confirmed")) from exc
     confirmed()
@@ -293,8 +313,8 @@ def _fingerprint_matches(entry: Dict[str, Any], *, require_measured: bool = Fals
 
     Sparing a process and keeping its row may rest on "cannot tell". A signal never does: it asks ``require_measured``."""
     pid = int(entry.get("pid") or 0)
-    if pid <= 0 or not pid_is_alive(pid) or pid_is_zombie(pid):
-        return False
+    if pid <= 0 or pid_is_zombie(pid) or not pid_is_alive(pid) and (not IS_WINDOWS or pid_provably_gone(pid)):
+        return False  # Windows: an open refused for a reason nobody knows is not an exit
     same = _recorded_identity(entry)[0]
     return same is True or (same is None and not require_measured)
 
@@ -351,31 +371,79 @@ def _service_group_survives_leader(entry: Dict[str, Any]) -> bool:
     )
 
 
+def recorded_tree_owed(entry: Dict[str, Any]) -> bool:
+    """Windows: the row's process may have exited, but this server asked for its tree and has not seen that end whole.
+    The open handle still keeps its number (``windows_tree_owed``)."""
+    return windows_tree_owed(int(entry.get("pid") or 0)) and _recorded_identity(entry)[0] is True
+
+
+def tree_left_unended(entry: Dict[str, Any]) -> bool:
+    """Windows: a stop asked for this launch's tree and nobody has seen it end whole (``held_launches.note_met_leader``).
+    It holds the launch and gives no right to signal. The process that said so answers by the handles it still holds.
+    To any other the note stays true until the computer starts again, by Windows' own count of its starts
+    (``windows_boot_id``) and never by a clock or an age; a count it does not tell ends nothing."""
+    note = entry.get("exit_unmeasured") if IS_WINDOWS else None
+    if not note:
+        return False
+    boot, by = (note.get("boot"), note.get("by")) if isinstance(note, dict) else (0, "")
+    if by == _THIS_PROCESS:
+        return windows_tree_owed(int(entry.get("pid") or 0))
+    return not boot or windows_boot_id() in (0, boot)
+
+
+def trees_left(custody: Any) -> Dict[tuple, Dict[str, Any]]:
+    """``tree_left_unended`` over one read of custody (``launch_custody.read_custody``), by custody key: this drive's rows,
+    and the ownership set's copies, which alone name a launch of another drive or a note no stop could lock in."""
+    copies = (record.get("ledger_entry") for record in custody.records or ())
+    return {custody_key(row): row for row in [*custody.rows, *copies] if isinstance(row, dict) and tree_left_unended(row)}
+
+
 def recorded_alive(entry: Dict[str, Any]) -> bool:
-    """What an unmarked row names may still run: its process, or a service group whose leader is gone."""
-    return _fingerprint_matches(entry) or _service_group_survives_leader(entry)
+    """What an unmarked row names may still run: its process, what that started, or a service group whose leader is gone."""
+    return (_fingerprint_matches(entry) or _service_group_survives_leader(entry) or recorded_tree_owed(entry)
+            or tree_left_unended(entry))
 
 
-def signal_recorded(entry: Dict[str, Any], retained: Any = ()) -> bool:
-    """Request the forced end of what one unmarked row names: its process, proven by birth, with the group it leads, or
-    a service group whose leader is gone. False: neither is proven, and nothing was signalled.
-    ``retained``: installation daemon roots, spared with their descendants."""
+def signal_recorded(entry: Dict[str, Any], retained: Any = (), *, at_once: bool = False, wait: float = 2.0,
+                    before: Any = None) -> bool:
+    """Request the forced end of what one unmarked row names: its process, proven by birth, with the group it leads,
+    or, where that group takes no signal, with all below it, each by its own birth (``kill_measured_tree``).
+    False: it is not proven and nothing was signalled (once that process is gone, its number may lead another program's
+    group), the system took no signal for it, or its Windows tree did not end whole. ``retained``: installation daemon
+    roots, spared with their descendants. ``at_once`` (Panic): a Windows root is asked before its children are read, and
+    nobody waits; ``wait`` and ``before`` are ``windows_end_tree``'s otherwise."""
     from ouroboros.platform_layer import kill_pid_tree
 
     pid, group, spared = int(entry.get("pid") or 0), _led_group(entry), {"exclude_pids": set(retained)} if retained else {}
-    proven = _fingerprint_matches(entry, require_measured=True)
-    if not proven and (_fingerprint_matches(entry) or not _service_group_survives_leader(entry)):
+    birth = "" if IS_WINDOWS else process_start_time(pid)  # read first: the proof that follows is of its bearer
+    if not _fingerprint_matches(entry, require_measured=True) and not recorded_tree_owed(entry):
         return False
-    if group:
-        kill_process_group_id(group, **spared)
-    if proven and (not group or (retained and pid_is_alive(pid))):
-        kill_pid_tree(pid, **spared)
-    return True
+    if IS_WINDOWS:
+        same, measured, _ = _recorded_identity(entry)
+        return same is True and windows_end_tree(pid, measured["start_time"], retained, wait=0.0 if at_once else wait,
+                                                 force=at_once, before=(lambda: True) if at_once else before)
+    sent = bool(group) and kill_process_group_id(group, **spared) is not False
+    if not sent or (retained and pid_is_alive(pid)):  # a spared root in that group refuses it whole: the others by PID
+        sent = kill_pid_tree(pid, **spared, birth=birth) is not False or sent
+    return sent
+
+
+def _instance(entry: Dict[str, Any]) -> str:
+    """The id of the one process an unmarked row was written for: a PID passes on, this does not."""
+    named = [entry.get(key) for key in ("pid", "purpose", "session_id", "fingerprint")]
+    return hashlib.sha256(json.dumps(named, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
+
+
+def without_superseded(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``rows`` without the unmarked ones a stop has since recorded as launches (``measured_row``)."""
+    launches = {str(row.get("instance")) for row in rows if row.get("instance")}
+    return rows if not launches else [row for row in rows if custody_key(row)[0] == "launch" or _instance(row) not in launches]
 
 
 def custody_key(entry: Dict[str, Any]) -> tuple:
     """The one key both custody stores keep a ledger row under: a launch's own marker
-    (``record_process(scope_marker=...)``), else the row's PID. A launch's obligation lasts until
+    (``record_process(scope_marker=...)``), an older row's ``instance`` (``held_launches``),
+    else the row's PID. A launch's obligation lasts until
     its own stop settles it, so a later process given its leader's PID is another key and neither
     replaces nor settles it; an unmarked row keeps the PID key it always had. Storage and reach
     only: measured pid and birth still decide every signal."""
@@ -383,7 +451,8 @@ def custody_key(entry: Dict[str, Any]) -> tuple:
 
     pid = int(entry.get("pid") or 0)
     marker = str(entry.get("scope_marker") or "")
-    return ("launch", marker[len(LAUNCH_SCOPE_PREFIX):]) if pid > 0 and is_launch_marker(marker) else ("pid", pid)
+    name = marker[len(LAUNCH_SCOPE_PREFIX):] if is_launch_marker(marker) else str(entry.get("instance") or "")
+    return ("launch", name) if pid > 0 and name else ("pid", pid)
 
 
 def custody_record_id(entry: Dict[str, Any]) -> str:
@@ -444,7 +513,7 @@ def _read_ledger_records(
                 return False, [], snapshot
             continue
     by_key.pop(("pid", 0), None)
-    return True, list(by_key.values()), snapshot
+    return True, without_superseded(list(by_key.values())), snapshot
 
 
 def _read_ledger_strict(drive_root: pathlib.Path) -> tuple[bool, List[Dict[str, Any]]]:
@@ -803,13 +872,16 @@ def spared_daemon_roots(drive_root: Any) -> "Optional[set[int]]":
 
 def _owned_service_row(entry: Dict[str, Any]) -> bool:
     """A service launch that recorded its own identity (``record_process(scope_marker=...)``): its stop
-    ends by that identity (``process_scope.end_owned_processes``). Older rows keep their group stop. The
+    ends by that identity (``process_scope.end_owned_processes``). A maintenance child's the same, and
+    an older row's once its leader was measured (``measured_row``); an ``instance`` without that birth
+    (``note_met_leader``) keeps the stop of an unmarked row. The
     marker alone makes a launch: a leader birth the registration could not read only withholds the
     leader's own signal authority (``process_scope._unmeasured_leaders``), never its marker's reach."""
     from ouroboros.process_census import is_launch_marker
 
-    return (not IS_WINDOWS and str(entry.get("purpose") or "").startswith(_LAUNCH_PURPOSES)
-            and is_launch_marker(str(entry.get("scope_marker") or "")))
+    purpose = str(entry.get("purpose") or "")
+    return (not IS_WINDOWS and (purpose == "maintenance" or purpose.startswith(_LAUNCH_PURPOSES))
+            and (is_launch_marker(str(entry.get("scope_marker") or "")) or bool(entry.get("instance") and entry.get("scope_birth"))))
 
 
 def _launch_target(entry: Dict[str, Any], copy: Any = ()) -> Dict[str, Any]:
@@ -822,7 +894,7 @@ def _launch_target(entry: Dict[str, Any], copy: Any = ()) -> Dict[str, Any]:
         pid = 0
     known = [item for item in entry.get("known_members") or [] if isinstance(item, dict)]
     return {"key": id(entry), "pid": pid, "birth": birth, "markers": [str(entry.get("scope_marker") or "")],
-            "known": owed_after(known, (), copy, stale=True) if copy else known}
+            "leads": bool(_led_group(entry)), "known": owed_after(known, (), copy, stale=True) if copy else known}
 
 
 def _owned_copies(drive_root: Any, entries: List[Dict[str, Any]]) -> Optional[Dict[int, Dict[str, Any]]]:
@@ -906,8 +978,7 @@ def settle_foreground_records(drive_root: Any, *, wait: bool) -> List[Dict[str, 
     marked = [(path, record) for path, record in records if wait and executor._recorded_launch(record)]
     together = end_held_processes([], others=executor._record_targets(marked), others_spared=spared_daemon_roots(drive_root),
                                   graceful=False) if marked else {}
-    return [executor._settle_durable_record(path, record, wait=wait, ended=together.get(str(path)))
-            for path, record in records]
+    return executor._settle_records(records, wait=wait, together=together)
 
 
 def launch_stop_pass(root: Any, entries: List[Dict[str, Any]], retained: Any) -> Optional[Dict[str, Any]]:
@@ -1006,10 +1077,10 @@ def latest_launch_row(drive_root: Any, fallback: Dict[str, Any], ledgers: Dict[s
 
 
 def _publish_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str, Any]], judged: Any,
-                  lock_timeout_sec: Optional[float]) -> tuple:
+                  lock_timeout_sec: Optional[float], **noted: Any) -> tuple:
     """``_reconcile_owed``, whose failure is one launch's alone: ``(None, False)``, never the batch's signals."""
     try:
-        return _reconcile_owed(drive_root, entry, known, judged, lock_timeout_sec)
+        return _reconcile_owed(drive_root, entry, known, judged, lock_timeout_sec, **noted)
     except Exception:
         log.warning("owed identities of process %s could not be published", entry.get("pid"), exc_info=True)
         return None, False
@@ -1023,7 +1094,7 @@ def _owed_names(items: Any) -> set:
 
 
 def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str, Any]], judged: Any,
-                    lock_timeout_sec: Optional[float]) -> tuple:
+                    lock_timeout_sec: Optional[float], unmeasured: bool = False) -> tuple:
     """One stop's answer ``known`` into its launch's custody: the launch's latest row (by its marker, so a stop still
     registering needs no row of its own) and its ownership copy (``_owned_copies``) meet it in ``owed_after`` with
     ``judged``. When both, read strictly, say the result already, that row is the answer and no lock is asked for.
@@ -1033,23 +1104,37 @@ def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str
     ``row``: what the launch has now; ``None`` when that is not known: an unreadable store, or a change without its lock
     or append. ``durable``: a later judge reads ``known``. Without the lock or a readable ledger nothing is discharged:
     the answer, added to what the launch already owed, lands as a pending ownership copy (it only adds; an identity only
-    it names is held) unless the ledger names it all. No store and no row: ``(entry, True)`` or, owing, ``(None, False)``."""
+    it names is held) unless the ledger names it all. No store and no row: ``(entry, True)`` or, owing, ``(None, False)``.
+    ``unmeasured`` stays on the row as ``exit_unmeasured`` (``settle_launch``, ``held_launches.note_met_leader``): a fact
+    beside ``known_members``, whose identities alone carry the right to stop, on Windows with the start of the computer
+    and the process it is true for (``tree_left_unended``); the first to say it stays. An older row's birth measured
+    since joins it."""
     from ouroboros.owned_shutdown import record_ledgered_process
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.utils import jsonl_append_lock_path
 
+    facts: Dict[str, Any] = {}  # what neither store's row of this launch says yet
+
     def meet(*, strict: bool, locked: bool) -> tuple:
+        nonlocal unmeasured, facts
         copies = _owned_copies(drive_root, [entry])  # read first: a publisher writes the ledger, then its copy
         readable, rows, _ = _read_ledger_records(pathlib.Path(drive_root), strict=strict)
         stored = next((row for row in rows if custody_key(row) == custody_key(entry)), None)
         copy = (copies or {}).get(id(entry))
+        unmeasured = unmeasured or bool((copy or {}).get("exit_unmeasured"))  # noted without the lock: only there yet
         latest = stored or copy or (entry if entry.get("purpose") else None)
         current = owed_after((latest or {}).get("known_members"), (), _copy_names(copy), stale=True)
         settled = readable and locked
         owed = owed_after(current, judged if settled else (), known, stale=not settled)
         # The copy's word too: a child only it names, ended since, is a debt to discharge there. ``entry`` is no store's.
         said = (stored or {}).get("known_members"), () if latest is entry else current
-        same = all(_owed_names(names) == _owed_names(owed) for names in said)
+        facts = {}
+        if unmeasured and (latest is entry or not (latest or {}).get("exit_unmeasured")):
+            facts["exit_unmeasured"] = ((copy or {}).get("exit_unmeasured") or entry.get("exit_unmeasured")
+                                        or not IS_WINDOWS or {"boot": windows_boot_id(), "by": _THIS_PROCESS})
+        if entry.get("instance") and entry.get("scope_birth") and not (latest or {}).get("scope_birth"):
+            facts["scope_birth"] = entry["scope_birth"]
+        same = not facts and all(_owed_names(names) == _owed_names(owed) for names in said)
         return readable, stored, copies, latest, owed, same
 
     readable, stored, copies, latest, owed, same = meet(strict=True, locked=True)  # as if it held the lock
@@ -1063,9 +1148,9 @@ def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str
     try:
         readable, stored, copies, latest, owed, same = meet(strict=False, locked=lock_fd is not None)
         if latest is None:
-            return (entry, True) if not known else (None, False)
+            return (entry, True) if not known and not unmeasured else (None, False)
         row = {"ts": utc_now_iso(), **{key: value for key, value in latest.items() if key != "ts"},
-               "known_members": owed}
+               "known_members": owed, **facts}
         written = lock_fd is not None and readable and (same or append_jsonl(
             path, row, ensure_record_boundary=True, lock_held=True, lock_timeout_sec=0.0))
     finally:
@@ -1087,10 +1172,10 @@ def _reconcile_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str
 
 
 def note_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str, Any]], *, judged: Any = (),
-              lock_timeout_sec: Optional[float] = None) -> Optional[Dict[str, Any]]:
+              lock_timeout_sec: Optional[float] = None, **noted: Any) -> Optional[Dict[str, Any]]:
     """Reconcile a stop's answer into its launch's custody (``_publish_owed``): the launch's row as now persisted, or
     ``None`` when the caller must keep the launch unconfirmed."""
-    return _publish_owed(drive_root, entry, known, judged, lock_timeout_sec)[0]
+    return _publish_owed(drive_root, entry, known, judged, lock_timeout_sec, **noted)[0]
 
 
 def write_ahead(custody: tuple, members: List[Dict[str, Any]], lock_timeout_sec: Optional[float] = None) -> bool:
@@ -1103,12 +1188,24 @@ def settle_launch(custody: tuple, outcome: Dict[str, Any], judged: List[Dict[str
     """Finish one pass over a launch (``process_scope.end_owned_processes``): its answer meets the launch's custody, and
     ``outcome`` then says what is really left, for every record of the launch alike. An identity another stop recorded
     outside what this pass ``judged`` is read once more: provably gone it is discharged, otherwise it stays owed and
-    the launch stays unconfirmed, so nothing retires around it; custody that cannot be reconciled confirms nothing."""
-    from ouroboros.process_scope import gone_identities
+    the launch stays unconfirmed, so nothing retires around it; custody that cannot be reconciled confirms nothing.
+    A maintenance launch whose leader this pass still met, and whose end it could not confirm, is noted
+    ``exit_unmeasured``: once that leader is gone no later pass can ask what it knew, so none may waive the group. An
+    end is confirmed only beside the group's own liveness: one that still answers to the number, or cannot be read, is
+    unverified, kept and never signalled. A pass without the leader's birth judged no group; one that judged it met a
+    table that did not show it whole, and that is a failed reading, which nothing waives."""
+    from ouroboros.held_launches import met_leader_unconfirmed
+    from ouroboros.process_scope import UNVERIFIED_CENSUS, UNVERIFIED_GROUP, gone_identities
 
     drive_root, entry = custody
+    if (outcome["exit_confirmed"] and (group := _led_group(entry)) not in outcome["groups_reused"]
+            and _service_group_survives_leader(entry)):
+        outcome["exit_confirmed"] = False
+        outcome["unverified"].append({"pid": group, "birth": "", "reason": (
+            UNVERIFIED_CENSUS if "group" in outcome["reach"] else UNVERIFIED_GROUP)})
     known = outcome["known_members"]
-    row = note_owed(drive_root, entry, known, judged=judged, lock_timeout_sec=lock_wait())
+    row = note_owed(drive_root, entry, known, judged=judged, lock_timeout_sec=lock_wait(),
+                    **({"unmeasured": True} if met_leader_unconfirmed(entry, outcome) else {}))
     answered = {(int(item["pid"]), str(item.get("birth"))) for item in known}
     others = [item for item in _copy_names(row) if (int(item["pid"]), str(item.get("birth"))) not in answered]
     gone = gone_identities(others) if others else []
@@ -1133,17 +1230,20 @@ def pending_process_stops(drive_root: pathlib.Path, purposes: "set[str]") -> Lis
         if entry.get("purpose") not in purposes:
             continue
         pid, group = int(entry.get("pid") or 0), _led_group(entry)
-        if _fingerprint_matches(entry) or (group and process_group_has_live_members(group)):
+        if (_fingerprint_matches(entry) or (group and process_group_has_live_members(group))
+                or recorded_tree_owed(entry) or tree_left_unended(entry)):
             pending.append(f"process {pid} remains alive or unconfirmed")
     return pending
 
 
 def process_stop_snapshot(drive_root: pathlib.Path, purposes: "set[str]") -> List[Dict[str, Any]]:
-    """Capture this stop's ledger rows before an asynchronous shutdown request."""
+    """Capture this stop's ledger rows before an asynchronous shutdown request, one whose root has exited beside a
+    Windows tree this process still owes included."""
     readable, entries = _read_ledger_strict(pathlib.Path(drive_root))
     if not readable:
         raise OSError("process custody ledger is unreadable or corrupt")
-    return [entry for entry in entries if entry.get("purpose") in purposes and _fingerprint_matches(entry)]
+    return [entry for entry in entries if entry.get("purpose") in purposes
+            and (_fingerprint_matches(entry) or recorded_tree_owed(entry))]
 
 
 def stop_ledgered_processes(
@@ -1169,24 +1269,28 @@ def stop_ledgered_processes(
     _, entries, previous = _read_ledger_records(drive_root, strict=False)
     failures = unconfirmed if unconfirmed is not None else []
     for entry in entries:
-        purpose = str(entry.get("purpose") or "")
+        purpose, pid = str(entry.get("purpose") or ""), int(entry.get("pid") or 0)
+        birth = "" if IS_WINDOWS or purpose not in purposes else process_start_time(pid)  # read before its proof
         if (purpose not in purposes
                 or (expected_entries is not None and entry not in expected_entries)
-                or not _fingerprint_matches(entry, require_measured=True)):
+                or not (_fingerprint_matches(entry, require_measured=True) or recorded_tree_owed(entry))):
             survivors.append(entry)
             continue
-        pid = int(entry.get("pid") or 0)
         pgid = _led_group(entry)
         from ouroboros.platform_layer import collect_descendant_pids, kill_pid_tree
 
-        children = collect_descendant_pids(pid)
+        # there the tree's own end answers for them; here each is awaited by its birth, not by a number that passes on
+        children = {} if IS_WINDOWS else {
+            child: born for child in collect_descendant_pids(pid) if (born := process_start_time(child))}
         deadline = time.monotonic() + max(0.0, timeout_sec)
         try:
-            # Harness children lead their own groups. Capture and stop the PID
-            # tree before its parent dies, then sweep the original group too.
-            kill_pid_tree(pid)
-            if pgid > 0:
-                kill_process_group_id(pgid)
+            # Harness children lead their own groups: the tree is captured first with its births, and its own group is
+            # asked while its proven leader still holds that number, never after it.
+            if IS_WINDOWS:
+                if not signal_recorded(entry, at_once=timeout_sec <= 0, wait=timeout_sec) and not windows_tree_asked(pid):
+                    raise OSError("nobody of its tree could be asked to end")  # else only its exit is unconfirmed
+            else:
+                kill_pid_tree(pid, include_process_group=pgid > 0, birth=birth)
         except Exception:
             log.warning("Failed to stop ledgered process %s", pid, exc_info=True)
             failures.append(f"process {pid} signal failed")
@@ -1194,8 +1298,9 @@ def stop_ledgered_processes(
             continue
         while True:
             alive = (
-                _fingerprint_matches(entry) or (pgid > 0 and process_group_has_live_members(pgid))
-                or any(pid_is_alive(child) and not pid_is_zombie(child) for child in children)
+                _fingerprint_matches(entry) or recorded_tree_owed(entry)
+                or (pgid > 0 and process_group_has_live_members(pgid))
+                or any(not pid_is_zombie(child) for child in still_running(children))
             )
             if not alive or time.monotonic() >= deadline:
                 break
@@ -1230,8 +1335,14 @@ def quiesce_custodied_services(
     A row that recorded its launch identity (``_owned_service_row``) ends in ONE pass with the others by that identity
     (``end_service_rows``), even after its leader died or its pid was reused. A measured stranger on that pid is recorded
     (``process_not_ours``) only once the launch's end is confirmed: it refutes the leader, never the launch. An older row
+    joins that pass while its leader proves its group (``measured_row``), else
     is signalled only where ``signal_recorded`` proves it. A target stays in custody and blocks the replacement, named with
-    what its stop recorded, until its end and the row's own liveness both confirm; so does a store that cannot be read."""
+    what its stop recorded, until its end and the row's own liveness both confirm; so does a store that cannot be read,
+    and any launch of the installation whose Windows tree was not seen to end (``trees_left``): it may still write.
+    One kind does not block: earlier maintenance of which only a number is left (``unproven_group``) keeps its row, is
+    never signalled and is journaled ``process_group_unproven``. Maintenance whose leader this attempt still met is not
+    that kind, now or on any retry: the row says so before anything is signalled (``note_met_leader``)."""
+    from ouroboros.held_launches import end_recorded, measured_row, met_leader, note_met_leader, noted_row, unproven_group
     from ouroboros.launch_custody import read_custody
 
     drive_root = pathlib.Path(drive_root)
@@ -1244,31 +1355,59 @@ def quiesce_custodied_services(
     survivors: List[Dict[str, Any]] = []
     blockers: List[str] = []
 
-    for entry in custody.rows:
+    unattributed: List[Dict[str, Any]] = []
+    settled: List[Dict[str, Any]] = []
+    rows = [(met_leader(row), measured_row(row), row) for row in custody.rows]
+    stored = {id(entry): row for _met, entry, row in rows}  # what the ledger holds stays until its end is confirmed
+    met = {id(entry) for there, entry, _row in rows if there}
+    left = trees_left(custody)
+
+    for _met, entry, _row in rows:
         purpose, scope = str(entry.get("purpose") or ""), str(entry.get("scope") or "")
         if scope not in {"task", "session"} or not (purpose == "maintenance" or purpose.startswith(_LAUNCH_PURPOSES)):
             survivors.append(entry)
-        elif _owned_service_row(entry) or recorded_alive(entry):
+        elif id(entry) not in met and unproven_group(entry):
+            unattributed.append(entry)
+        elif _owned_service_row(entry) or recorded_alive(entry) or custody_key(entry) in left:
             targets.append(entry)  # a launch whatever its leader pid names now: its own reach is read below
         else:
             mismatch = measured_identity_mismatch(entry)
             if mismatch and not record_not_ours(drive_root, entry, mismatch):
                 survivors.append(entry)
                 blockers.append(f"custody_identity_unrecorded:{int(entry.get('pid') or 0)}")
+            else:
+                settled.append(entry)  # an ``instance`` only the ownership set still names goes with its row
 
-    measured = [entry for entry in targets if _owned_service_row(entry)]
-    unproven = {id(entry) for entry in targets if not _owned_service_row(entry) and not signal_recorded(entry)}
+    noted = {id(entry): note_met_leader(drive_root, entry) for entry in targets if id(entry) in met}
+
+    def unnoted(entry: Dict[str, Any]) -> bool:  # nothing of it is signalled
+        return not noted.get(id(entry), (None, True))[1]
+
+    def unended(row: Dict[str, Any]) -> str:
+        return ("its stop was refused or did not end it whole" if recorded_tree_owed(row) else
+                "what it started was not seen to end; restart the computer, then update")
+
+    measured = [entry for entry in targets if _owned_service_row(entry) and not unnoted(entry)]
+    unproven = {id(entry) for entry in targets if not _owned_service_row(entry) and (
+        unnoted(entry) or not end_recorded(drive_root, entry, noted=noted))}
     ended = end_service_rows(drive_root, measured, retained=live_daemon_root_pids(drive_root)) if measured else {}
-    settled: List[Dict[str, Any]] = []
+    unattributed += (waived := [entry for entry in measured if unproven_group(entry, ended[id(entry)])])
+    targets = [entry for entry in targets if entry not in waived]
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
     while time.monotonic() < deadline and any(recorded_alive(entry) for entry in targets):
         time.sleep(0.05)
+    left = trees_left(custody)
     for entry in targets:
         outcome = ended.get(id(entry))  # a launch row's answer; an older row's end is its liveness below
-        if (outcome is not None and not outcome["exit_confirmed"]) or recorded_alive(entry):
+        unseen = left.pop(custody_key(entry), None)
+        if unnoted(entry) or (outcome is not None and not outcome["exit_confirmed"]) or unseen or recorded_alive(entry):
             survivors.append(entry)
             facts = outcome or {}
-            said = [*(["not proven ours, so not stopped"] if id(entry) in unproven else []),
+            said = [*(["its stop could not be recorded first, so nothing was stopped"] if unnoted(entry) else
+                      [unended(unseen)] if unseen else
+                      [] if id(entry) not in unproven else ["its stop was refused or did not end it whole"]
+                      if _fingerprint_matches(entry, require_measured=True) or recorded_tree_owed(entry)
+                      else ["not proven ours, so not stopped"]),
                     *(["did not end"] if facts.get("survivors") else []),
                     *(["census_failed"] if facts.get("census_failed") else []),
                     *sorted({item["reason"] for item in facts.get("unverified") or []}),
@@ -1281,9 +1420,8 @@ def quiesce_custodied_services(
             survivors.append(entry)  # its end is confirmed; the stranger on its pid is not recorded yet
             blockers.append(f"custody_identity_unrecorded:{int(entry.get('pid') or 0)}")
             continue
-        if outcome is not None:
-            settled.append(outcome.get("row") or {})
-        if outcome is None or outcome["ended"]:  # a launch with nothing left is only forgotten
+        settled.append((outcome or {}).get("row") or noted_row(drive_root, entry, noted))
+        if outcome["ended"] if outcome is not None else id(entry) not in unproven:  # nothing of ours ended: only forgotten
             append_jsonl(drive_root / "logs" / "supervisor.jsonl", {
                 "ts": utc_now_iso(),
                 "type": "process_reaped_for_update",
@@ -1291,7 +1429,15 @@ def quiesce_custodied_services(
                 "pgid": int(entry.get("pgid") or 0),
                 "purpose": entry.get("purpose"),
             })
-    _rewrite_ledger(drive_root, survivors, previous=custody.previous, settled=settled)
+    blockers += [f"custody_service:{int(row['pid'])} ({row.get('purpose')}): {unended(row)}" for row in left.values()]
+    for entry in unattributed:
+        done = (ended.get(id(entry)) or {}).get("ended") or []  # what the pass proved this launch's own beside that number
+        append_jsonl(drive_root / "logs" / "supervisor.jsonl", {
+            "ts": utc_now_iso(), "type": "process_group_unproven", "pid": int(entry["pid"]), "pgid": int(entry["pgid"]),
+            "purpose": entry.get("purpose"), "record_id": custody_record_id(entry),
+            "recorded_session": str(entry.get("session_id") or ""), "signalled": bool(done), "ended": done})
+    _rewrite_ledger(drive_root, [stored[id(entry)] for entry in [*survivors, *unattributed]],
+                    previous=custody.previous, settled=settled)
     return not blockers, blockers
 
 
@@ -1328,6 +1474,11 @@ def reap_orphaned_processes(
         an ownership copy names too: ``launch_custody.read_custody``) follows the same owners, but no dead or
         reused leader pid prunes it: its stop ends by launch identity in ONE pass, and only a
         confirmed end retires the row; a reaped pid and event name what that stop actually ended.
+        A maintenance launch of this generation whose leader is gone has no owner left either.
+      - an older service or maintenance row joins that pass while its leader proves its group (``measured_row``); one
+        whose leader is gone and whose group number still answers is kept and never signalled. Earlier maintenance
+        whose leader this sweep still met is noted before any of that (``held_launches.met_leader``), and so is every
+        Windows launch before its first process is asked, a companion aside: its supervisor starts another beside it.
       - ``retained_purposes`` lets the lifecycle owner preserve legacy records
         of its installation-owned process, only after fingerprint identity
         matches. The ledger's drive root and exact recorded process remain the
@@ -1338,6 +1489,7 @@ def reap_orphaned_processes(
         current generation's are its supervisor's alone (``CompanionSupervisor``).
     """
     drive_root = pathlib.Path(drive_root)
+    from ouroboros.held_launches import end_recorded, measured_row, met_leader, note_met_leader, noted_row
     from ouroboros.launch_custody import read_custody
 
     custody = read_custody(drive_root, strict=False)
@@ -1360,17 +1512,27 @@ def reap_orphaned_processes(
     survivors: List[Dict[str, Any]] = []
     measured: List[Dict[str, Any]] = []
     stopping: List[Dict[str, Any]] = []
+    stored: Dict[int, Dict[str, Any]] = {}  # what the ledger holds of a row this pass measured
+    noted: Dict[int, tuple] = {}  # as ``note_met_leader`` answered
+    settled: List[Dict[str, Any]] = []
+    unseen = trees_left(custody)
     for entry in entries:
+        met = met_leader(entry)
         pid = int(entry.get("pid") or 0)
         scope = str(entry.get("scope") or "task")
         same_session = str(entry.get("session_id") or "") == _SESSION_ID
-        leader_matches = _fingerprint_matches(entry)
+        leader_matches = _fingerprint_matches(entry) or recorded_tree_owed(entry)
         group_survives = not leader_matches and _service_group_survives_leader(entry)
         launch = _owned_service_row(entry)  # custody of its marker outlives its leader and that leader's pid
+        if not leader_matches and custody_key(entry) in unseen:
+            survivors.append(entry)  # nobody left to signal here, and its end is not proven
+            continue
         if not leader_matches and not group_survives and not launch:
             mismatch = measured_identity_mismatch(entry)
             if mismatch and not record_not_ours(drive_root, entry, mismatch):
                 survivors.append(entry)
+            else:
+                settled.append(entry)
             continue  # dead, or a recorded refutation with no surviving service group
         if leader_matches and entry.get("purpose") in (retained_purposes or set()):
             survivors.append(entry)
@@ -1383,33 +1545,46 @@ def reap_orphaned_processes(
             and owner_task
             and owner_task not in running_task_ids
         )
-        if (scope == "daemon" and not purpose.startswith("companion:")) or (same_session and not task_owner_gone):
+        left = launch and purpose == "maintenance" and pid_provably_gone(pid)
+        if (scope == "daemon" and not purpose.startswith("companion:")) or (same_session and not task_owner_gone and not left):
             survivors.append(entry)
             continue
-        if launch:
-            measured.append(entry)  # ended below, with the others, in one pass
+        row = measured_row(entry)
+        if met and not noted.setdefault(id(entry), note_met_leader(drive_root, row))[1]:
+            log.warning("Ledgered process %s (%s) is not signalled: its leader could not be recorded first", pid, purpose)
+            survivors.append(entry)
+            continue
+        if _owned_service_row(row):
+            measured.append(row)  # ended below, with the others, in one pass
+            stored[id(row)] = entry
+            continue
+        if group_survives:
+            survivors.append(entry)  # only its number is left: nothing to signal, and a server's start has nobody to tell
             continue
         try:
-            if signal_recorded(entry, retained_roots):
+            if signal_recorded(entry, retained_roots) if scope == "daemon" else end_recorded(
+                    drive_root, entry, retained=retained_roots, noted=noted):
                 stopping.append(entry)
                 continue
-            log.warning("Ledgered process %s (%s) is not proven ours, so not stopped; its record is kept", pid, purpose)
+            log.warning("Ledgered process %s (%s) is not proven ours, could not be recorded first, or did not end; its "
+                        "record is kept", pid, purpose)
             survivors.append(entry)
         except Exception:
             log.warning("Failed to reap ledgered process %s", pid, exc_info=True)
             survivors.append(entry)
     deadline = time.monotonic() + _REAP_CONFIRM_SEC  # one window for all: the sweep runs on the start's own path
-    while (alive := [entry for entry in stopping if recorded_alive(entry)]) and time.monotonic() < deadline:
+    while (alive := [entry for entry in stopping if recorded_alive(entry) or custody_key(entry) in trees_left(custody)]
+           ) and time.monotonic() < deadline:
         time.sleep(0.05)
     for entry in stopping:
         if entry in alive:  # requested, not ended: its row stays for the next sweep
             log.warning("Ledgered process %s did not end; its record is kept", entry.get("pid"))
             survivors.append(entry)
             continue
+        settled.append(noted_row(drive_root, entry, noted))
         reaped.append(int(entry["pid"]))
         append_jsonl(drive_root / "logs" / "supervisor.jsonl", _reaped_row(entry))
     ended = end_service_rows(drive_root, measured, retained=retained_roots)
-    settled: List[Dict[str, Any]] = []
     for entry in measured:
         outcome = ended[id(entry)]
         mismatch = measured_identity_mismatch(entry) if outcome["exit_confirmed"] else {}
@@ -1421,5 +1596,5 @@ def reap_orphaned_processes(
             reaped.extend(outcome["ended"])
             append_jsonl(drive_root / "logs" / "supervisor.jsonl", {
                 **_reaped_row(entry), "reach": "launch identity", "ended": outcome["ended"]})
-    _rewrite_ledger(drive_root, survivors, previous=previous, settled=settled)
+    _rewrite_ledger(drive_root, [stored.get(id(entry), entry) for entry in survivors], previous=previous, settled=settled)
     return reaped

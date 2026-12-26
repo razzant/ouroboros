@@ -26,6 +26,9 @@ from ouroboros.platform_process_target import (  # noqa: F401 — platform facad
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
     linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
     process_name, process_start_date, process_start_time_legacy, set_apart, still_running, end_measured,
+    port_listeners, linux_process_children, windows_process_children, windows_end_process, windows_end_tree,
+    windows_boot_id, windows_end_held, windows_end_owed, windows_tree_asked, windows_tree_owed, end_held_now,
+    kill_measured_tree, seen_ended,
 )
 
 log = logging.getLogger(__name__)
@@ -658,13 +661,13 @@ SIGNAL_SENT, SIGNAL_ABSENT, SIGNAL_DENIED = "sent", "absent", "denied"
 SIGNAL_FAILED, SIGNAL_UNSUPPORTED = "failed", "unsupported"
 
 
-def deliver_signal(pid: int, *, graceful: bool) -> str:
+def deliver_signal(pid: int, *, graceful: bool, birth: str = "") -> str:
     """Send TERM (``graceful``) or KILL to ONE POSIX pid, never to a group; the typed outcome is evidence about
     the SIGNAL alone: ``denied`` (EPERM: it exists and refuses us) and ``failed`` (any other OSError) are unknowns
-    the scope reaper discloses, never counts as ended; it re-measures the pid's birth before calling. Windows:
-    ``unsupported`` — its Job/TerminateProcess paths stay the truth."""
+    the scope reaper discloses, never counts as ended; it re-measures the pid's birth before calling. Windows
+    has only the forced end of the process that bears ``birth`` (``windows_end_process``); else ``unsupported``."""
     if IS_WINDOWS:
-        return SIGNAL_UNSUPPORTED
+        return windows_end_process(pid, birth) if birth and not graceful else SIGNAL_UNSUPPORTED
     if pid <= 1 or pid == os.getpid():
         return SIGNAL_FAILED
     try:
@@ -915,26 +918,32 @@ def process_command(pid: int) -> str:
         return ""
 
 
-def force_kill_pid(pid: int) -> None:
-    """Force-kill a single process by positive PID; ignore nonpositive targets."""
+def force_kill_pid(pid: int) -> bool | None:
+    """Force-kill a single process by positive PID; ignore nonpositive targets. False: POSIX did not deliver it."""
     if pid <= 0:
-        return
+        return None
     if IS_WINDOWS:
         with contextlib.suppress(Exception):
             _hidden_run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=10)
-    else:
-        signal_pid(pid, getattr(signal, "SIGKILL", 9))  # spelled portably: a test may drive this branch on Windows
+        return None
+    return signal_pid(pid, getattr(signal, "SIGKILL", 9))  # spelled portably: a test may drive this branch on Windows
 
 
 def kill_pid_tree(pid: int, exclude_pids: "set[int] | None" = None, *,
-                  include_process_group: bool = False) -> None:
-    """Ignore nonpositive roots; PID callers kill selectively, Popen also uses unspared groups."""
+                  include_process_group: bool = False, birth: "str | None" = None,
+                  left: "dict[int, str] | None" = None, force: bool = True) -> bool | None:
+    """Ignore nonpositive roots; PID callers kill selectively, Popen also uses unspared groups. The answer is the root's
+    own (``force_kill_pid``). On Windows ``taskkill /T`` follows a dead parent's number to whoever holds it now: a
+    process whose birth is known ends by ``windows_end_tree`` instead. ``birth``, a recorded POSIX root's (an unread one
+    is ""): ``kill_measured_tree``, whose ``left`` and ``force`` these are."""
     if pid <= 0:
-        return
+        return None
+    if birth is not None and not IS_WINDOWS:
+        return kill_measured_tree(pid, birth, exclude_pids, group=include_process_group, left=left, force=force)
     if IS_WINDOWS and not exclude_pids:
         with contextlib.suppress(Exception):
             _hidden_run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10)
-        return
+        return None
 
     targets, spared = _tree_kill_targets(pid, exclude_pids)
     if include_process_group and not IS_WINDOWS:
@@ -942,41 +951,41 @@ def kill_pid_tree(pid: int, exclude_pids: "set[int] | None" = None, *,
         # A child left in the caller's own group dies by PID below: a killpg there would kill the caller (#2353).
         if pgid > 0 and pgid != current_process_group_id() and not any(process_group_id(p) == pgid for p in spared):
             kill_process_group_id(pgid)
-    for dpid in targets:
-        force_kill_pid(dpid)
+    delivered = None
+    for dpid in targets:  # the root last
+        delivered = force_kill_pid(dpid)
+    return delivered
 
 
-def _tree_kill_targets(pid: int, exclude_pids: "set[int] | None") -> tuple[list[int], set[int]]:
-    """Capture before signalling; a spared root keeps its entire branch alive."""
+def _tree_kill_targets(pid: int, exclude_pids: "set[int] | None",
+                       unread: "list[int] | None" = None) -> tuple[list[int], set[int]]:
+    """Capture before signalling; a spared root keeps its entire branch alive. ``unread`` gains the root when the table
+    could not be read: whoever is named then was found one by one, and others may be missing."""
     exclude = {int(p) for p in (exclude_pids or ())}
     children = _process_children()
+    if children is None and unread is not None:
+        unread.append(pid)
     descendants = _snapshot_descendants(pid, children)
     spared = exclude | {p for root in exclude for p in _snapshot_descendants(root, children)}
     return [p for p in [*descendants, pid] if p not in spared], spared
 
 
 def _process_children() -> dict[int, list[int]] | None:
-    """One PID/PPID snapshot per walk; unavailable POSIX snapshots retain pgrep."""
-    children: dict[int, list[int]] = {}
+    """One PID/PPID snapshot per walk; unavailable POSIX snapshots retain pgrep. A Linux without ``ps`` has ``/proc``."""
     if IS_WINDOWS:
-        import psutil
-        for process in psutil.process_iter(["pid", "ppid"]):
-            parent = process.info.get("ppid")
-            if parent is not None:
-                children.setdefault(int(parent), []).append(process.pid)
-    else:
-        try:
-            out = subprocess.run(["ps", "-axo", "pid=,ppid="],
-                                 capture_output=True, text=True, timeout=3, check=True)
-            for line in out.stdout.splitlines():
-                pid, parent = map(int, line.split())
-                if pid <= 0 or parent < 0:
-                    return None
-                children.setdefault(parent, []).append(pid)
-            return children or None
-        except Exception:
-            return None
-    return children
+        return windows_process_children()
+    children: dict[int, list[int]] = {}
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="],
+                             capture_output=True, text=True, timeout=3, check=True)
+        for line in out.stdout.splitlines():
+            pid, parent = map(int, line.split())
+            if pid <= 0 or parent < 0:
+                return None
+            children.setdefault(parent, []).append(pid)
+        return children or None
+    except Exception:
+        return linux_process_children() if IS_LINUX else None
 
 
 def _snapshot_descendants(pid: int, children: dict[int, list[int]] | None) -> list[int]:
@@ -1040,30 +1049,6 @@ def tcp_keepalive_socket_options() -> List[tuple]:
         if hasattr(socket, name):
             options.append((socket.IPPROTO_TCP, getattr(socket, name), value))
     return options
-
-
-def port_listeners(port: int, among: Any = ()) -> dict[int, str]:
-    """Who listens on a TCP port, PID and program name, to be named to a person and never stopped by it: a port says
-    who holds it, not who started that program. ``among`` asks these PIDs alone, at once; every process of a busy Mac
-    can take it more than five seconds. Empty where the system does not tell."""
-    try:
-        if IS_WINDOWS:
-            # psutil's socket table, not netstat's text, whose state words and code page are localized.
-            import psutil
-
-            named = {conn.pid: "" for conn in psutil.net_connections(kind="tcp")
-                     if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid}
-            for pid in named:
-                with contextlib.suppress(psutil.Error):  # another account's program may keep its name to itself
-                    named[pid] = psutil.Process(pid).name()
-            return named
-        # LISTEN only: a bare port also names its connected clients. -nP: no slow resolver.
-        only = ["-a", "-p", ",".join(map(str, among))] if among else []
-        res = subprocess.run(["lsof", "-nP", "+c0", *only, f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"],
-                             capture_output=True, text=True, timeout=20)
-        return {int(pid): name for pid, name in re.findall(r"^p(\d+)\nc(.*)$", res.stdout, re.M)}
-    except Exception:
-        return {}
 
 
 # Embedded Python paths.

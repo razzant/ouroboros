@@ -10,6 +10,7 @@ spawner publishes its handle then rechecks Stop, closing both race orderings.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -25,7 +26,8 @@ _REPORT_BYTES = 4096
 def spawn_maintenance_job(data_root, repo_dir, purpose, *, args=(), extra_env=None, direct_interpreter=False, **popen):
     """The audit, the maintenance child and the storage count share session custody, a dedicated
     group and containment env. ARGS follow the child's standard arguments; POPEN overrides the
-    stream defaults. DIRECT_INTERPRETER is for a pipe owner that attests its own PID."""
+    stream defaults. DIRECT_INTERPRETER is for a pipe owner that attests its own PID. A POSIX maintenance child is
+    a launch: it carries a marker of its own, and its handle keeps its number until ``settle_held_launch``."""
     from ouroboros.config import (SETTINGS_PATH, get_deliverables_root, get_subagent_projects_root,
                                   get_subagent_worktree_root, resolve_app_root)
     from ouroboros.launch_roots import BASIS_ENV, WorkRootUnavailable
@@ -65,6 +67,13 @@ def spawn_maintenance_job(data_root, repo_dir, purpose, *, args=(), extra_env=No
 
         argv, launcher_env = direct_python_command(argv)
         env.update(launcher_env)
+    if purpose == "maintenance" and os.name != "nt":
+        from ouroboros.process_census import LAUNCH_SCOPE_PREFIX, SCOPE_VALUE, mint_marker
+        from ouroboros.tools.shell_process import contained_popen
+
+        marker = mint_marker(LAUNCH_SCOPE_PREFIX)
+        env[marker] = SCOPE_VALUE
+        popen = {"scope_marker": marker, "contain": contained_popen, **popen}
     # Never share the server group: custody-publication failure kills this group.
     return spawn_supervised(
         argv,
@@ -73,52 +82,64 @@ def spawn_maintenance_job(data_root, repo_dir, purpose, *, args=(), extra_env=No
     )
 
 
-def read_job_lines(process, on_line, signal, *, line_bytes=16 * _REPORT_BYTES):
+def _let_go(process):
+    """Close this side of the child's pipes, always before its exit is waited for: a child that its owner's interrupt had
+    to leave running (no process table could be read) then ends at its next line instead of waiting for a reader."""
+    for pipe in (getattr(process, "stdin", None), process.stdout):
+        if pipe is not None:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+
+def read_job_lines(process, on_line, interrupt, *, line_bytes=16 * _REPORT_BYTES):
     """Streaming IPC, the report reader's sibling for a child that talks while it works (the
-    storage count): ON_LINE gets each complete line; a line past the bound signals the captured
-    child and ends the read; the pipe always closes."""
+    storage count): ON_LINE gets each complete line; a line past the bound ends the read and,
+    as its owner ends it (INTERRUPT), the captured child."""
     try:
         while True:
             raw = process.stdout.readline(line_bytes + 1)
             if not raw:
                 break
             if len(raw) > line_bytes:
-                signal(process)
+                interrupt(process)
                 break
             on_line(raw)
-        return process.wait()
     finally:
-        process.stdout.close()
+        _let_go(process)
+    return process.wait()
 
 
-def read_job_report(process, signal):
-    """Bounded IPC; overflow signals the captured child and the pipe always closes."""
+def read_job_report(process, interrupt):
+    """Bounded IPC; a report past the bound ends the captured child as its owner ends it (INTERRUPT)."""
     try:
         raw = process.stdout.read(_REPORT_BYTES + 1)
         if len(raw) > _REPORT_BYTES:
-            signal(process)
-        return raw, process.wait()
+            interrupt(process)
     finally:
-        process.stdout.close()
+        _let_go(process)
+    return raw, process.wait()
 
 
 def finish_maintenance_job(job, process, data_root, started, parse, record, ending=None, read=read_job_report):
     """Publish custody before rechecking Stop; owners retain report schemas and error policy. ENDING is the
     owner's wider "this child must not go on" (the maintenance lanes add the update door's refusal or interruption
     of the pass to Stop); a child it ended without a clean exit is recorded ``yielded``, apart from Stop's ``stopped``."""
-    ending = ending or job._stopped.is_set
+    from ouroboros.held_launches import settle_held_launch
+
+    ending, interrupt = ending or job._stopped.is_set, job._signal if ending is None else job._interrupt
     with job._lock:
         job._process = process
     if ending():
-        job._signal(process)
+        interrupt(process)
     record(data_root, phase="started", pid=process.pid)
-    raw, exit_code = read(process, job._signal)
+    raw, exit_code = read(process, interrupt)
     fields = parse(raw)
     phase = ("stopped" if job._stopped.is_set() else "yielded" if exit_code and ending() else "unknown" if not fields
              else "failed" if exit_code else fields.pop("status", "unknown"))
     fields.pop("status", None)
     record(data_root, phase=phase, exit_code=exit_code,
            duration_seconds=time.monotonic() - started, **fields)
+    settle_held_launch(data_root, process, interrupted=ending(), final=job._stopped.is_set())
     return fields
 
 

@@ -94,6 +94,7 @@ ouroboros.workspace_executor.kill_all_foreground = lambda *a, **kw: []
 ouroboros.extension_companion.panic_kill_all = lambda **kw: []
 platform_layer.request_process_tree_kill = lambda proc: {"requested": True, "pid": proc.pid}
 process_custody.kill_process_tree = lambda proc: None
+process_custody.windows_end_held = lambda proc, **kw: None
 
 class Successor:
     pid = 4242

@@ -69,8 +69,8 @@ def test_maintenance_completion_contract(tmp_path, monkeypatch, kind, case):
             self.waited = True
             return -9 if signals else 1 if case in {"nonzero", "held_child_fails_alone"} else 0
 
-        def poll(self):  # like Popen: no exit code before somebody waited for it
-            return self.wait() if self.waited else None
+        def poll(self):  # like Popen: no exit code before somebody waited for it, or it was killed
+            return self.wait() if self.waited or signals else None
 
     child = Child()
 
@@ -94,6 +94,7 @@ def test_maintenance_completion_contract(tmp_path, monkeypatch, kind, case):
 
     monkeypatch.setattr(module, "spawn_maintenance_job", spawn)
     monkeypatch.setattr("ouroboros.platform_layer.kill_process_tree", lambda process: process.kill())  # the door's request
+    monkeypatch.setattr("ouroboros.platform_layer.windows_end_held", lambda process, **_kw: process.kill())
     if kind == "maintenance":
         monkeypatch.setattr(maintenance, "due", lambda _root: ["evidence_index"])
         monkeypatch.setattr(maintenance, "_record", record)
@@ -128,3 +129,26 @@ def test_maintenance_completion_contract(tmp_path, monkeypatch, kind, case):
     assert child.stdout.closed is (case != "record_error" or kind == "maintenance")
     assert job._process is (None if kind == "maintenance" else child)
     assert job._stopped.is_set() is (stopped or (errors and kind == "audit"))
+
+
+@pytest.mark.parametrize("read", [
+    audit.read_job_report,
+    lambda child, end: audit.read_job_lines(child, lambda _line: None, end, line_bytes=audit._REPORT_BYTES)],
+    ids=["report", "lines"])
+def test_a_child_past_its_bound_is_ended_by_its_owner_alone_and_waited_for_with_no_pipe_open(read):
+    """The owner's interrupt may have to leave it running: a closed pipe is then what ends it at its next line."""
+    order = []
+
+    class Child:
+        stdin, stdout = io.BytesIO(), io.BytesIO(b" " * (audit._REPORT_BYTES + 1))
+
+        def kill(self):
+            order.append("killed")
+
+        def wait(self):
+            order.append(("waited", self.stdin.closed, self.stdout.closed))
+            return 0
+
+    child = Child()
+    read(child, lambda process: order.append(("interrupted", process is child)))
+    assert order == [("interrupted", True), ("waited", True, True)]

@@ -101,7 +101,7 @@ def read_custody(drive_root: Any, *, strict: bool = True, every_drive: bool = Fa
             blind = f"a pending ownership copy ({record_id}) cannot be read, and no other store says whose launch it is"
     if ledger_reads is not None:
         ledger_reads.update(ledgers)  # let a folder reader reuse its already addressed ledger
-    return LaunchCustody(readable, rows, copies, unknown, blind, previous, records, frozenset(damaged))
+    return LaunchCustody(readable, pc.without_superseded(rows), copies, unknown, blind, previous, records, frozenset(damaged))
 
 
 def unsettled_rows(drive_root: Any, owners: Any, *, gaps: Optional[List[str]] = None, member_rows=None) -> List[tuple]:
@@ -244,10 +244,10 @@ def unconfirmed_process_blocker(row: dict, state: str) -> dict[str, Any]:
 
 
 def _singleton_task_row(entry: dict) -> bool:
-    """A task PID with no independent launch or group obligation, including on Windows."""
+    """A task PID that alone answers for its row, on Windows too: no launch, no group, no stop's note beside it."""
     purpose = str(entry.get("purpose") or "")
     return (entry.get("scope") == "task" and bool(entry.get("owner_task"))
-            and not entry.get("scope_marker") and not entry.get("known_members")
+            and not any(entry.get(key) for key in ("scope_marker", "known_members", "exit_unmeasured"))
             and purpose != "maintenance" and not purpose.startswith(pc._LAUNCH_PURPOSES))
 
 
@@ -316,13 +316,14 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
                                          spared=(read_spared_roots or pc.spared_daemon_roots)(drive_root))
         states = {key: "unknown" if state == "settled" and key in custody.unknown else state
                   for key, state in states.items()}
-    found = []
+    found, left = [], pc.trees_left(custody)
     for entry in entries:
         if id(entry) in states:
             if states[id(entry)] != "settled":
                 found.append((entry, states[id(entry)]))
-        elif pc.recorded_alive(entry):  # a PID given to another process since is not this row's
-            found.append((entry, "live"))
+        elif (noted := pc.tree_left_unended(entry) or pc.custody_key(entry) in left) or pc.recorded_alive(entry):
+            # a PID given to another process since is not this row's; what a noted one started was not seen to end
+            found.append((entry, "unknown" if noted and not pc._fingerprint_matches(entry) else "live"))
     return found
 
 
@@ -339,9 +340,10 @@ def _legacy_retention(entry, identity):
         return "live"
     if not pc.IS_WINDOWS and pc._service_group_survives_leader(entry):
         return "live"
-    if ended or "start_time" in pc.measured_identity_mismatch(entry).get("mismatches", ()):
+    if not (pc.tree_left_unended(entry) or pc.recorded_tree_owed(entry)) and (
+            ended or "start_time" in pc.measured_identity_mismatch(entry).get("mismatches", ())):
         return ""
-    return "pending"  # a command change or failed identity read is not exit
+    return "pending"  # a command change, a failed identity read or a Windows tree not seen to end is not exit
 
 
 def _executor_retention(record, pid):
@@ -465,7 +467,6 @@ def name_ledger_debt(root: Any, timeout_sec: float) -> Dict[str, Any]:
         log.warning("Debt only the ledger names was not read at this exit; the next start's sweep ends it", exc_info=True)
         error = f"{type(exc).__name__}: {exc}"[:200]
     return {key: value for key, value in (("records", unwritten), ("error", error)) if value}
-
 
 
 # --------------------------------------------------------------------------- kept services
@@ -726,14 +727,15 @@ def _kept_selection(drive_root: Any) -> tuple:
 
 
 def _kept_launches(root: pathlib.Path) -> tuple:
-    """``(rows, indexed, unknown, gaps)``: the kept launch rows (``_kept_row``) of this installation's ledger and of
-    every launch its ownership set names on another drive, in ONE read of the set and each named ledger
-    (``read_custody``, lenient lines), no census and no signal. ``indexed``: the record ids the set names; ``unknown``:
-    ``id(row)`` of each row whose stores could not be read whole; ``gaps``: why a kept launch may be missing."""
+    """``(rows, indexed, custody, gaps, owing)``: the kept launch rows (``_kept_row``) of this installation's ledger and of
+    every launch its ownership set names on another drive, in ONE read of the set and each named ledger (``custody``:
+    ``read_custody``, lenient lines), no census and no signal. ``indexed``: the record ids the set names; ``gaps``: why
+    a kept launch may be missing; ``owing``: ``id(row)`` of each row that names a member its leader left."""
     custody = read_custody(root, strict=False, every_drive=True)
     rows = [row for row in custody.rows if _kept_row(row) and int(row.get("pid") or 0) > 0]
     gaps = [note for note in (custody.blind, "" if custody.readable else "the process ledger cannot be read") if note]
-    return rows, {str(record.get("record_id") or "") for record in custody.records}, custody.unknown, gaps
+    owing = {id(row) for row in rows if row.get("known_members") or custody.copies.get(id(row))}  # some store names a member of it
+    return rows, {str(record.get("record_id") or "") for record in custody.records}, custody, gaps, owing
 
 
 def _kept_leaders(rows: List[Dict[str, Any]]) -> Dict[int, Optional[bool]]:
@@ -768,12 +770,12 @@ def kept_service_spare(drive_root: Any) -> KeptSpare:
 
     pids = pc._ledger_kept_pids(pathlib.Path(drive_root))
     try:
-        rows, indexed, unknown, gaps = _kept_launches(installation_root(drive_root))
+        rows, indexed, custody, gaps, _ = _kept_launches(installation_root(drive_root))
         rows = [row for row in rows if "kernel_birth" in row and pc.custody_record_id(row) in indexed
                 and int(row["pid"]) not in pids]
         leaders = _kept_leaders(rows)
         pids |= {int(row["pid"]) for row in rows if leaders[id(row)] is True}
-        unread = sorted(pc.custody_record_id(row) for row in rows if leaders[id(row)] is None or id(row) in unknown)
+        unread = sorted(pc.custody_record_id(row) for row in rows if leaders[id(row)] is None or id(row) in custody.unknown)
         if unread:
             gaps.append(f"kept launch(es) {', '.join(unread)} may run: their leader or their stores could not be read")
         return KeptSpare(pids, "; ".join(gaps))
@@ -788,38 +790,37 @@ _PANIC_RECORD_STOP_SEC = 0.2  # the record stop's share of Panic's request windo
 def panic_stop_kept(drive_root: Any) -> Dict[str, Any]:
     """Panic's request for the kept launches no Popen here holds (ARCHITECTURE §9 "Panic path").
 
-    A kept launch outlives the worker that started it, so no worker tree or Popen reaches it once that worker
-    retired, and on macOS a platform binary hides its markers from the scope census. A launch of this release that
-    the ownership set names, that neither this process's service nor executor table holds (their native requests
-    do) and whose leader its kernel birth proves (``_kept_leaders``) is stamped ``stop_requested_at`` with no lock
-    wait (a contended stamp lands as a pending copy), so ``finish_unconfirmed_stops`` retries what the hard exit cuts
-    short, then ended by the exit's own record stop (``owned_shutdown._stop_records``: its measured identity, owed
-    members and daemon roots), never by a signal of its own. That stop reads the process table first, and may wait
-    for a ledger lock, so its first signal can come after the hard exit; the census and the stamp remain. Never
-    joined past Panic's deadline. ``completed``: every target's exit confirmed by a strict re-read of the set;
-    ``unconfirmed`` names what stays recorded; ``unknown`` adds ``note``: a store, a leader or a stamp it could not
-    read or write."""
+    A kept launch outlives the worker that started it, so no worker tree or Popen reaches it once that worker retired,
+    and on macOS a platform binary hides its markers from the scope census. A launch the ownership set names, that
+    neither this process's service nor executor table holds (their native requests do) and whose leader its kernel birth
+    proves (``_kept_leaders``) or whose custody names a member that leader left is stamped ``stop_requested_at`` with no
+    lock wait (a contended stamp lands as a pending copy), so ``finish_unconfirmed_stops`` retries what the hard exit cuts
+    short, then ended by the exit's own record stop (``owned_shutdown._stop_records``: its measured identity, owed members
+    and daemon roots), never by a signal of its own. On POSIX that stop reads the process table first, and may wait for a
+    ledger lock, so its first signal can come after the hard exit; the census and the stamp remain. Never joined past
+    Panic's deadline. ``completed``: every target's exit confirmed by a strict re-read of the set; ``unconfirmed`` names
+    what stays recorded, and any launch whose Windows tree a stop did not see end (``process_custody.trees_left``: from
+    the same read, and no right to signal); ``unknown`` adds ``note``: a store, leader or stamp it could not read or write."""
     from ouroboros.owned_shutdown import _stamp, _stop_records, installation_root, owned_records
     from ouroboros.process_census import launch_id
 
     root = installation_root(drive_root)
-    rows, indexed, unknown, gaps = _kept_launches(root)
+    rows, indexed, custody, gaps, owing = _kept_launches(root)
     tables = [getattr(sys.modules.get(name), "_SERVICES", {}).copy().values()  # one never loaded here holds none
               for name in ("ouroboros.tools.services", "ouroboros.workspace_executor")]
     held = {launch_id(record.scope_marker) for record in tables[0]}
     held |= {launch_id(record.scope_marker) for record in tables[1] if record.local_proc is not None}
     wanted = indexed - held
-    rows = [row for row in rows if "kernel_birth" in row and pc.custody_record_id(row) in wanted]
-    leaders = _kept_leaders(rows)
-    ids = {pc.custody_record_id(row) for row in rows if leaders[id(row)] is True}
-    unread = sorted(pc.custody_record_id(row) for row in rows if leaders[id(row)] is None or id(row) in unknown)
+    rows = [row for row in rows if ("kernel_birth" in row or id(row) in owing) and pc.custody_record_id(row) in wanted]
+    leaders = _kept_leaders([row for row in rows if "kernel_birth" in row])
+    ids = {pc.custody_record_id(row) for row in rows if leaders.get(id(row)) or id(row) in owing}
+    unread = sorted(pc.custody_record_id(row) for row in rows if leaders.get(id(row), False) is None or id(row) in custody.unknown)
     try:
-        targets = (_stamp(root, "stop_requested_at", lambda entry: entry.get("record_id") in ids, timeout_sec=0.0)
-                   if ids else [])
+        targets = _stamp(root, "stop_requested_at", lambda entry: entry.get("record_id") in ids, timeout_sec=0.0) if ids else []
     except Exception:
         log.warning("Panic could not stamp the kept launches of %s", root, exc_info=True)
         targets = []
-    remaining = _stop_records(root, targets, time.monotonic() + _PANIC_RECORD_STOP_SEC) if targets else []
+    remaining = _stop_records(root, targets, time.monotonic() + _PANIC_RECORD_STOP_SEC, at_once=True) if targets else []
     unstamped = sorted(ids - {entry["record_id"] for entry in targets})
     if ids:  # the stop's own last read is lenient, and a contended stamp's pending write is not checked: read strictly
         try:
@@ -829,6 +830,7 @@ def panic_stop_kept(drive_root: Any) -> Dict[str, Any]:
                          if not (named[record_id].get("stop_requested_at") or named[record_id].get("unconfirmed_since"))]
         except Exception:
             gaps.append("the ownership set cannot be re-read after the stop")
+    remaining = sorted({*remaining, *map(pc.custody_record_id, pc.trees_left(custody).values())})
     gaps += [*([f"kept launch(es) {', '.join(unread)}: their leader or their stores could not be read"] if unread
                else []), *([f"not stamped: {', '.join(unstamped)}"] if unstamped else [])]
     return {"state": "unknown" if gaps else "unconfirmed" if remaining else "completed",

@@ -238,7 +238,7 @@ def test_a_recorded_floor_that_cannot_be_read_owes_the_group_instead_of_a_weaker
         assert view["members"] == {} and view["groups_gone"] == view["groups_reused"] == []
         assert view["captured_unverified"] == [{"pid": PID, "birth": "", "reason": ps.UNVERIFIED_IDENTITY}]
     view = ps.scope_members(rows, groups=[{"pgid": PID, "leader_pid": PID, "leader_birth": "",
-                                           "floor": "Mon Oct 12 12:00:00 2026"}])
+                                           "floor": "Mon Oct 12 12:00:00 2026"}], witnesses={(MEMBER, birth)})
     assert set(view["members"]) == {MEMBER}, "a readable floor still judges the group"
     _Kernel(monkeypatch, {}, environ=_env(TZ="UTC"))  # no zone: the engine's ISO opened_at stays recorded, unread
     assert ps._iso_floor("2026-10-12T12:00:00.000Z") == "2026-10-12T12:00:00.000Z"
@@ -296,8 +296,8 @@ def test_a_recorded_leader_a_partial_table_omits_is_read_by_name(monkeypatch, an
 
 @pytest.mark.parametrize("answer", ["unreadable", "absent", "alive", "reborn"])
 def test_an_unreadable_recorded_leader_never_authorizes_a_guessed_group(monkeypatch, answer):
-    """A member of the recorded group IS in the table, its leader is not. Only absence (the
-    ``cmd &`` orphan) or the leader alive with its birth lets the members be ended."""
+    """A member of the recorded group IS in the table, its leader is not. Only the leader alive with its birth lets the
+    members be ended; once it is absent the number proves nobody (#6007) and the group stays owed."""
     denied = PermissionError(13, "denied")
     leader = {"unreadable": denied, "alive": [denied, _stat(PID)], "reborn": [denied, _stat(PID, ticks=TICKS + 9000)]}
     stats = {MEMBER: _stat(MEMBER, pgid=PID, ticks=TICKS + 100), **({PID: leader[answer]} if answer in leader else {})}
@@ -305,9 +305,10 @@ def test_an_unreadable_recorded_leader_never_authorizes_a_guessed_group(monkeypa
     sent = _signals(monkeypatch, kernel)
     birth = pc.canonical_birth(pc.lstart_text(BOOT + TICKS // HZ))
     outcome = ps.end_scope(groups=[_leader_group(birth)], exclude={os.getpid(), 1}, grace_sec=0, rescans=0)
-    assert sorted(sent) == {"unreadable": [], "absent": [MEMBER], "alive": [PID, MEMBER], "reborn": []}[answer]
+    assert sorted(sent) == {"unreadable": [], "absent": [], "alive": [PID, MEMBER], "reborn": []}[answer]
     assert outcome["groups_reused"] == ([PID] if answer == "reborn" else [])
-    assert outcome["settled"] is (answer != "unreadable")
+    assert outcome["settled"] is (answer in ("alive", "reborn"))
+    assert (ps.UNVERIFIED_GROUP in {row["reason"] for row in outcome["unverified"]}) is (answer == "absent")
 
 
 def test_a_recorded_leader_that_left_its_group_is_ended_from_a_full_table_too(monkeypatch):
@@ -319,7 +320,7 @@ def test_a_recorded_leader_that_left_its_group_is_ended_from_a_full_table_too(mo
 
 
 def test_a_leaderless_groups_omitted_leader_keeps_the_disclosed_residual(monkeypatch):
-    """No recorded leader birth: nothing to read by name, and the floor alone judges the members."""
+    """No recorded leader birth: nothing to read by name, and a floor refutes older members but proves none."""
     kernel = _Kernel(monkeypatch, {PID: PermissionError(13, "denied"), MEMBER: _stat(MEMBER, pgid=PID, ticks=TICKS + 100)})
     sent = _signals(monkeypatch, kernel)
     asked = []
@@ -327,7 +328,8 @@ def test_a_leaderless_groups_omitted_leader_keeps_the_disclosed_residual(monkeyp
     monkeypatch.setattr(ps, "read_identities", lambda pids: asked.append(sorted(pids)) or real_read(pids))
     outcome = ps.end_scope(groups=[_leader_group("")], scope_start_epoch=float(BOOT), exclude={os.getpid(), 1},
                            grace_sec=0, rescans=0)
-    assert sent == [MEMBER] and outcome["ended"] == [MEMBER] and all(PID not in call for call in asked)
+    assert sent == [] and outcome["ended"] == [] and all(PID not in call for call in asked)
+    assert outcome["unverified"] == [{"pid": PID, "birth": "", "reason": ps.UNVERIFIED_GROUP}]
 
 
 def test_a_task_record_keeps_a_recorded_leader_a_partial_table_could_not_read(tmp_path, monkeypatch):

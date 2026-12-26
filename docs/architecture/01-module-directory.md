@@ -48,7 +48,7 @@ ouroboros/server_control.py, server_restart.py, installation_stop.py, panic_sour
 supervisor/steering.py, ouroboros/owner_source.py — notes to running tasks, and my human's words behind a task (§6.7)
 ouroboros/owner_quiz.py, quiz_input_facts.py, answer_facts.py, question_answers.py — my questions to my human and how answers get back (§5, §11.1)
 ouroboros/model_wait.py, reply_wait.py, supervisor/task_model_wait.py — waiting for a model's quota or login (§6.8)
-ouroboros/process_custody.py, process_scope.py, process_census.py, process_identity.py, launch_custody.py, owned_shutdown.py, ouroboros/gateway/kept_services.py — the processes and services I start, and who stops them (§9)
+ouroboros/process_custody.py, process_scope.py, process_census.py, process_identity.py, launch_custody.py, held_launches.py, engine_scopes.py, owned_shutdown.py, ouroboros/gateway/kept_services.py — the processes and services I start, and who stops them (§9)
 ouroboros/process_containment.py, process_lifeline.py, process_overload.py, test_parallelism.py, command_memory.py — contained test runs and the memory bounds of commands (§9)
 ```
 
