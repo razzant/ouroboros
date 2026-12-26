@@ -286,7 +286,7 @@ A protected reply is my last one or one my human answered. Only a window that is
 
 **A range** stands for rows of this room in one line: their number by kind, their time and a reader. It takes in the rows and finished works that stand by their address, and rows shorter than theirs would be. A work that still stands by its gist stays beside it.
 
-**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then come the first words of each message of theirs elsewhere, which would else stand as a bare address, the newest first. They take turns with all the rest together, so where room is short this first pass gives them no more than half of it. Then six sides take turns, each but the fourth from its newest end:
+**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then come the first words of each message of theirs elsewhere, which would else stand as a bare address, the newest first. They take turns with all the rest together, so where room is short this first pass gives them no more than half of it. It gives more only where a message that the whole room could hold would stand as a bare address: a short message has no form between the two. Then six sides take turns, each but the fourth from its newest end:
 
 1. the rows of this conversation, whole;
 2. a line with the gist for each of its finished works, then my notes here, whole;

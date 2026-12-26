@@ -377,6 +377,28 @@ def test_my_humans_words_elsewhere_come_back_whole_from_the_newest_and_from_the_
     assert seen == {"bare", "fresh and short"}, seen
 
 
+def test_a_message_of_my_humans_that_the_whole_room_would_hold_never_stands_by_a_bare_address():
+    """A short message has no first words: between whole and a bare address there is nothing. Where most of theirs elsewhere
+    were short, equal turns left dozens of them by their addresses in a room that had held every one whole. They come first
+    there, and the others share what is left, as soon as there is any."""
+    base = ordinary_install()
+    groups = [syn.conversation(20 + i, notes=1, words=8, word_chars=(130, 160, 100)[i % 3], owner=True) for i in range(20)]
+    snapshot = syn.snapshot(room_facts=base.room, conversations=groups, story=(*[account(n, 3_000) for n in range(3)], *base.story))
+    words, replies = [word for group in groups for word in group["rooms"][0]["words"]], 0
+    least = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0)))
+    for room in range(500, 15_000, 500):
+        level = mf.fit_memory_view(snapshot, frame(least + room))
+        bare, left = {ident for ident in dict(level.addressed).get("F7", ()) if ident.startswith("bare:")}, room - 60
+        for word in sorted(words, key=lambda word: -word["pos"]):  # what all of the room would hold whole, from the newest
+            left -= tokens_of_line(word["line"]) - tokens_of_line(owner_pointer(word))
+            if left < 0:
+                break
+            assert "bare:" + word["id"] not in bare, (room, word["id"])
+        assert tokens(snapshot, level) <= least + room
+        replies = max(replies, sum(row["line"] in mv.render_room(snapshot, level) for row in snapshot.room["lane1"]))
+    assert replies > 3
+
+
 def test_the_two_turns_of_my_humans_words_count_their_need_once():
     """Both turns hold the same messages. Counted twice, what they need made every other part look smaller, and the newest
     reply, larger than that part, had to wait behind two older and shorter ones, which took its room."""

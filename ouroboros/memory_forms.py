@@ -528,7 +528,8 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     """How a view that had to step down gives back what the room still holds. The replies my human's words need come first
     and may spend the room kept for the work (``work_room``: the window's own bound). Then the first words of each message of
     theirs elsewhere, which else stands as a bare address, take turns with all the rest together: they weigh little, and
-    this first pass gives them no more than one half of the room. The sides (``_sides``) share the rest by turns, each from
+    this first pass gives them no more than one half of the room, or as much as a text needs for each message that all the
+    room would hold whole. The sides (``_sides``) share the rest by turns, each from
     its newest end, and my human's words elsewhere once more from those that need the least room. Always the piece that
     leaves its side with the least, so each may have an equal part and what one does not need goes to the others. A piece
     that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge paste holds up
@@ -560,7 +561,12 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     held = [entry for entry in added if entry[0] in taken and entry[0] not in needed]
     if first := {pair: saving for pair, saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}:  # no bound where both fit
         half = _equal_part(target - current, [sum(first.values()), sum(saving for pair, saving in held if pair not in first)])
-        current = restore(snapshot, table, taken, added, min(target, current + half), current, level, measure, price, first)
+        rest, whole, kept = dict(held), 0, 0  # a message that all this room would hold whole never stands as a bare address
+        for pair in reversed(first):
+            kept, whole = kept + first[pair], whole + first[pair] + rest.get(("F7", pair[1].removeprefix("bare:")), 0)
+            if whole > target - current:
+                break
+        current = restore(snapshot, table, taken, added, min(target, current + max(half, kept)), current, level, measure, price, first)
     queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, fits or apart, apart)
     def in_order(piece):  # a telling that comes back inside my story
         step, ident = piece[0][0]
