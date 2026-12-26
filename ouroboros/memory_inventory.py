@@ -640,7 +640,7 @@ def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_
                     missing.update(unknown_target_rooms(meta, facts.project_chat_ids, facts.rooms))
                 is_place = sealed is not None and row_provenance(meta) == "place"
                 is_quiet = quiet is not None and meta.get("quiet_finish") is True
-                for room in rooms:
+                for room in sorted(rooms):  # a set's own order differs from process to process
                     kept = opened.setdefault(room, [])  # first appearance orders even a room's later open rows
                     if room not in refs:
                         refs[room] = store.sealed_row_refs(room)

@@ -62,6 +62,96 @@ def test_a_pool_workers_context_build_holds_the_jobs_view(tmp_path, monkeypatch)
     assert "_job" not in vars(here.memory_view)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no such read there, and none is asked for")
+def test_the_index_is_read_ahead_whole_and_stays_open_and_a_failure_is_only_named(tmp_path, monkeypatch, caplog):
+    from ouroboros.chronicle_store import ChronicleStore
+
+    index = ChronicleStore(tmp_path).index_path
+    index.parent.mkdir(parents=True)
+    opened, passed, real_open, real_read = [], [], os.open, os.readv
+    monkeypatch.setattr(job.os, "open", lambda *a, **k: opened.append(real_open(*a, **k)) or opened[-1])
+    monkeypatch.setattr(job.os, "readv", lambda fd, into: passed.append(real_read(fd, into)) or passed[-1])
+    job._index_ahead(tmp_path)
+    assert not opened and not caplog.records, "nothing written yet"
+    index.write_bytes(b"x" * ((1 << 20) + 5))
+    job._index_ahead(tmp_path)
+    assert passed == [1 << 20, 5, 0] and os.fstat(opened[0]).st_size == (1 << 20) + 5, "whole, once, and still open"
+    index.unlink()
+    index.mkdir()
+    job._index_ahead(tmp_path)
+    assert "was not read ahead" in caplog.text
+    for held in opened:
+        os.close(held)
+
+
+def test_a_job_reads_the_index_ahead_after_its_command_and_before_a_capture_of_all_rooms(tmp_path, monkeypatch):
+    """Only on a Mac, never for a helper's own room, and under the owner's Pause not at all. A read that fails half way
+    leaves the view what it was."""
+    from ouroboros import context_timing, owner_pause
+    from ouroboros.task_results import write_task_result
+
+    env, _memory, _rooms = world(tmp_path)
+    root, trace = env.drive_root, tmp_path / "trace"
+    local = job.held_view(root, dict(_TASK), _spec(root))  # activates the chronicle: from here on there is an index
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "LAST_JOB", {})
+    monkeypatch.setattr(job, "_ENTRY", ("-c", f"""
+import os
+from ouroboros import memory_view_job as j
+real, capture = getattr(os, "readv", None), j._captured
+def said(word):
+    with open({str(trace)!r}, "a", encoding="utf-8") as out: out.write(word + " ")
+def readv(fd, into):
+    said("ahead")
+    real(fd, into)
+    raise OSError("fixture: the disk failed half way")
+def captured(*args):
+    said("capture")
+    return capture(*args)
+os.readv, j._captured = readv, captured
+j.main()"""))
+    with context_timing.measured_sections():
+        assert mv.snapshot_json(job.held_view(root, dict(_TASK), _spec(root))) == mv.snapshot_json(local)
+        assert ("memory_view.index_ahead" in context_timing.section_spans()["sections_ms"]) == (sys.platform == "darwin")
+    assert 0 < job.LAST_JOB["cpu_seconds"]
+    ahead = "ahead " if sys.platform == "darwin" else ""
+    assert trace.read_text(encoding="utf-8") == ahead + "capture "
+    job.held_view(root, dict(_TASK), dataclasses.replace(mv.ROLE_DEFAULTS["child"], room_id="1"))
+    assert trace.read_text(encoding="utf-8") == ahead + "capture capture "
+    write_task_result(root, _TASK["id"], "running", root_task_id=_TASK["id"])
+    owner_pause.install_fence(root, _TASK["id"], request_id="pause")
+    job.held_view(root, dict(_TASK), _spec(root))
+    assert trace.read_text(encoding="utf-8") == ahead + "capture capture ", "told nothing, it read nothing"
+
+
+def test_a_view_does_not_depend_on_the_order_a_rows_rooms_come_in(tmp_path, monkeypatch):
+    """A set of rooms has another order in every process, and each job is a new process. The gist of
+    a finish that opens both an outside chat and its work's Project stood under one or the other; one state, one view."""
+    from ouroboros import memory_inventory
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from tests._memory_inventory_shared import append, msg
+
+    env, _memory, _rooms = world(tmp_path)
+    root = env.drive_root
+    mv.capture_memory_view(root, dict(_TASK), _spec(root))
+    bind_task_to_project(root, "told", create_project(root, "gamma", name="Gamma")["id"],
+                         origin={"absent": "system"})
+    append(root / "logs" / "chat.jsonl", msg("2026-09-04T00:00:00+00:00", "", chat_id=888, direction="system", task_id="told",
+                                             source="presence", type="task_summary", status="completed",
+                                             wake_summary="the gist of the work"))
+    real, views, opened = memory_inventory.rooms_of_row, [], []
+    for back in (False, True):
+        def ordered(meta, *args, **kwargs):
+            rooms = sorted(real(meta, *args, **kwargs), reverse=back)
+            opened.extend(rooms if meta.get("task_id") == "told" else ())
+            return rooms
+
+        monkeypatch.setattr(memory_inventory, "rooms_of_row", ordered)
+        views.append(mv.snapshot_json(mv.capture_memory_view(root, dict(_TASK), _spec(root))))
+    assert len(set(opened)) == 2 and "the gist of the work" in views[0]
+    assert views[0] == views[1]
+
+
 def test_a_child_view_carries_its_parents_story_floor_through_the_job(tmp_path, monkeypatch):
     env, _memory, _rooms = world(tmp_path)
     root = env.drive_root
