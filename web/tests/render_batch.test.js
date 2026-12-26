@@ -440,7 +440,7 @@ test('chat.js wires the replay flag around the replay and keeps live callsites i
     // The viewport now wraps both the replay batch and its final typing geometry.
     const status = readFileSync(new URL('../modules/chat_status.js', import.meta.url), 'utf8');
     assert.match(status, /function withHistoryRoomUpdate\(write\)[\s\S]*withStableViewport\(\(\) => \{[\s\S]*value = write\(\)[\s\S]*paintChatStatus\(\)/);
-    assert.match(replaySection, /messages\.forEach\(learnSubagentLineage\);/);
+    assert.match(replaySection, /lineage\.learnPage\(messages, bounds\?\.teams\);/);
     assert.doesNotMatch(replaySection, /await /);
     // Both finished-transition paths share settleLiveCard; the task-bound
     // review lifecycle keeps its own trigger. The replay decision stays ONLY
