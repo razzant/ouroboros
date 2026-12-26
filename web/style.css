@@ -8746,7 +8746,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 
 .toast-stack {
-    --toast-top: calc(76px + var(--inset-top));
+    --toast-top: calc(76px + var(--inset-top));  /* while no bar is measured (toast.js placeStack) */
     position: fixed;
     inset-inline-end: 18px;
     top: var(--toast-top);
@@ -14446,16 +14446,11 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
    as their reach. */
 html[data-telegram-fullscreen="active"][data-layout="stack"] {
     --tg-row-top: max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top));
-    --tg-row-h: var(--tg-content-safe-area-inset-top);
+    --tg-row-h: max(var(--tg-content-safe-area-inset-top), var(--touch-target-min));  /* a finger's, reported short or late */
     --tg-row-start: 104px;
     --tg-row-end: 102px;
 }
 html[data-telegram-fullscreen="active"][data-layout="stack"][data-telegram-back="close"] { --tg-row-start: 124px; }
-/* In a room there is no second header below Telegram's row. Leave its finger reach clear even if Telegram reports a
-   short row. The drawer and section pages keep the ordinary reserve; toast.js can still place the stack below a sheet. */
-html[data-telegram-fullscreen="active"][data-layout="stack"] body.chat-page-active:not(.nav-drawer-open) > #toast-stack {
-    --toast-top: calc(var(--tg-row-top) + max(var(--tg-row-h), var(--touch-target-min)) + var(--space-2));
-}
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) {
     --control-h-float: 30px;
     box-sizing: border-box;
