@@ -157,12 +157,13 @@ const UNEXPLAINED_ENDS = ['command_failed', 'timed_out'];
 export const loginEndUnexplained = (active) => active.verdict?.kind === 'failure' && Boolean(active.linkShown && loginWay(active))
     && UNEXPLAINED_ENDS.includes(active.verdict.reason);
 
-/** What a failed sign-in says: the engine's typed reason; where that explains nothing, only what holds for a refused and an unused one. */
+/** What a failed sign-in says: the engine's typed reason; where that explains nothing, only what holds for a refused and an unused
+ *  one. A refused code usually runs out too, so the advice stands beside either end. */
 export function loginFailureText(active) {
     if (!loginEndUnexplained(active)) return failureText(active.verdict.reason);
-    return loginByCode(active)
-        ? fmt('Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on in ChatGPT → Settings → Security.')
-        : fmt('The sign-in through ChatGPT’s page was not finished.');
+    if (!loginByCode(active)) return fmt('The sign-in through ChatGPT’s page was not finished.');
+    return [active.verdict.reason === 'timed_out' ? fmt('The code ran out. Try again gives a new one.') : fmt('Nobody signed in with this code.'),
+        fmt('Some ChatGPT accounts do not allow codes until they are turned on under Security in ChatGPT’s settings.')].join(' ');
 }
 
 // A bounded re-check that RAN OUT is not a failure. The verdict it re-checks

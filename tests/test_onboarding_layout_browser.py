@@ -411,7 +411,7 @@ def test_a_browser_starts_with_the_code_and_a_refused_one_says_why_with_both_way
     expect(card.locator("[data-login-other-way-where]")).to_contain_text("only in a browser on the computer where Ouroboros runs")
     page.screenshot(path=str(evidence / f"browser-code-{size[0]}.png"), animations="disabled")
     expect(card.locator("[data-login-verdict]")).to_have_text(
-        "Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on in ChatGPT → Settings → Security.",
+        "Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on under Security in ChatGPT’s settings.",
         timeout=20_000)
     expect(card.get_by_text(REFUSED)).to_be_hidden()
     card.locator(OTHER_WAY).scroll_into_view_if_needed()

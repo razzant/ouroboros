@@ -22,9 +22,9 @@ const shownThen = (end) => { const seen = new Set(); return (job) => (seen.has(j
 /** The two ends of a sign-in nobody finished, each in the pinned engine's own words: its advice about codes comes with every failed
  *  command, the ordinary page's too, and never with a time-out. */
 const UNFINISHED = [
-    ['failed', 'command_failed', 'codex login command failed. Last output: codex reported the device-code login did not succeed If the sign-in page'
+    ['failed', 'command_failed', 'Nobody signed in with this code.', 'codex login command failed. Last output: codex reported the device-code login did not succeed If the sign-in page'
         + ' rejected your one-time code, enable ChatGPT → Settings → Security → "Allow device code login" and retry.'],
-    ['timed_out', 'timed_out', 'codex login timed_out.'],
+    ['timed_out', 'timed_out', 'The code ran out. Try again gives a new one.', 'codex login timed_out.'],
 ];
 const behindDetails = (host) => (host.innerHTML.match(/<details[^>]*data-login-engine-said>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p><\/details>/)?.[1] || '')
     .replaceAll('&quot;', '"');
@@ -283,7 +283,7 @@ test('a code nobody signed in with says so, or that it ran out, and where codes 
             await poll();
             assert.match(host.innerHTML, /WDJB-MJHT/);
             await poll();
-            assert.match(host.innerHTML, /data-login-verdict data-i18n-fmt>Nobody signed in with this code\. Some ChatGPT accounts do not allow codes until they are turned on in ChatGPT → Settings → Security\.</);
+            assert.ok(host.innerHTML.includes(`data-login-verdict data-i18n-fmt>${end} Some ChatGPT accounts do not allow codes until they are turned on under Security in ChatGPT’s settings.<`), host.innerHTML);
             assert.match(host.innerHTML, /data-login-retry>Try again<[\s\S]*data-login-other-way>Sign in without a code</);
             assert.equal(behindDetails(host), said);
             assert.doesNotMatch(host.innerHTML, /data-login-detail|Sign-in failed/);
@@ -297,7 +297,7 @@ test('a code nobody signed in with says so, or that it ran out, and where codes 
         });
     }
     await t.test('ChatGPT\'s page, cancelled there or left open, speaks of the page and not of a code', async (st) => {
-        for (const [state, reason, said] of UNFINISHED) {
+        for (const [state, reason, , said] of UNFINISHED) {
             const { ctl, host, poll } = signIn(st, { app: true, snapshot: shownThen(ended(state, reason, said)) });
             await ctl.start('codex', '');
             await poll();
@@ -353,7 +353,7 @@ test('the way the engine disclosed wins over the one asked for, and outlives the
     assert.match(host.innerHTML, /WDJB-MJHT[\s\S]*data-login-other-way>Sign in without a code</);
     over = true;
     await poll();
-    assert.match(host.innerHTML, /Nobody signed in with this code/);
+    assert.match(host.innerHTML, /The code ran out/);
     await host.press(RETRY);
     assert.equal(calls.at(-1).login_flow, 'device_auth');
 });
