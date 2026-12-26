@@ -14,7 +14,7 @@ import { createProjectsNav, whenWords } from './modules/projects_nav.js';
 import { bindRowMenuGesture } from './modules/row_menu_gesture.js';
 import { initFiles } from './modules/files.js';
 import { initCircles } from './modules/circles.js';
-import { draftPort, getContributions, widgetCardOf } from './modules/contributions.js';
+import { draftPort, getContributions } from './modules/contributions.js';
 import { modelCatalog } from './modules/model_catalog_store.js';
 import { bridgeContributedActions } from './modules/message_actions.js';
 import { registerMessageShare } from './modules/message_share.js';
@@ -1390,23 +1390,6 @@ window.addEventListener('ouro:open-project', (event) => {
     if (!project?.id) return;
     openProjectPanel({ id: String(project.id), name: project.name }, { openOnly: true, taskId: event.detail.task_id || '',
         quizId: event.detail.quiz_id || '', pointer: event.detail.pointer === true, answer: event.detail.answer || null });
-});
-
-// A contribution's `open.tab` or a placed card's door (contributions.js): the Widgets page, at the card it names once
-// it is drawn (the tab its key names; a skill alone, that skill's first card).
-window.addEventListener('ouro:open-widgets', async (event) => {
-    const named = { skill: String(event?.detail?.skill || ''), key: String(event?.detail?.key || '') };
-    const page = document.getElementById('page-widgets');
-    if (!named.skill || !page || !await showPage('widgets')) return;
-    const card = () => widgetCardOf(page, named);
-    if (card()) return card().scrollIntoView({ block: 'nearest' });
-    const observer = new MutationObserver(() => {
-        if (!card()) return;
-        observer.disconnect();
-        card().scrollIntoView({ block: 'nearest' });
-    });
-    observer.observe(page, { childList: true, subtree: true });
-    setTimeout(() => observer.disconnect(), 10000);  // a card that never comes leaves the page as it is
 });
 
 onReadAheadChange(() => { updateUnreadBadge(); mergeProjectSeenRevisions(); });  // a message read in full elsewhere
