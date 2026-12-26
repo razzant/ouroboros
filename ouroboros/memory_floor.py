@@ -4,7 +4,7 @@ A replacement is my telling of that source in the same block beside its address,
 a host fact, or a recorded window/mode emergency. ``memory_forms.STAGES`` starts
 with remote ordinary forms, then this room's task facts and intermediate replies,
 remote untold words, this room's final replies, remote last-gist counts and story/notes;
-physical forms follow, then the accounts I selected, with owner words last. The clean-start guard excludes emergencies
+then the accounts I selected; physical forms follow, with owner words last. The clean-start guard excludes emergencies
 when ordinary forms fit the same complete frame with the work room.
 After the start, automatic fitting narrows selected forms only for a physical deficit.
 This room's uncovered owner words, and my replies they answer, may spend the work room.

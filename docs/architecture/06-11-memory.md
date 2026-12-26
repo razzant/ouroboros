@@ -284,10 +284,10 @@ The receipt then says what later starts will hold: each telling in place of what
 | 4 | `story_ordinary` * | The records of my story that have a lead, except accounts | Their first sentences. |
 | after 4 | `story_openings` | Unmarked records of my story, except accounts | Their openings. |
 | then | `story_openings`, its second step | The pages, parts and tellings of my story, marked ones too, except tellings across conversations | Their bare addresses. |
+| then | `accounts` | The accounts I selected | Their first sentences. |
 | then | `room_emergency` | The old retellings of each room | One line for each room. |
 | then | `room_emergency` to `protected_replies` | Ordinary rows in this room, then task lines that alone still hold a gist, then the protected replies: my last one and those my human answered | Openings of the rows, the number of the tasks, and for a protected reply the gist of its focus or, without a shorter one, its opening. |
 | after that | `remote_count` to `room_ranges` | My other conversations, the list of my story, and the rows again | Numbers, bare addresses and ranges. |
-| after those | `accounts` | The accounts I selected | Their first sentences. |
 | last | `owner` | My human's words | See "My human's words come last". |
 
 The steps after 4 reach my tellings and the lines of conversations too. Only a window that is too small or the target of a chosen Nano goes that far.
@@ -296,7 +296,7 @@ The steps after 4 reach my tellings and the lines of conversations too. Only a w
 
 **Within a stage** one kind of thing yields after another, for example all replies of mine in this room before the words of other people here. Among things of one kind the one untouched for longest yields first, and a record of the story counts by its newest row. Notes of this room that no page holds yield with the story and after it. A note in another conversation shrinks with the line of that conversation.
 
-**The accounts I selected are the last of my own texts to yield**, apart from the replies that my human's words need (above). A few of them tell the long past of all my rooms. An account is the telling I selected to stand for those months, the top level of my story, and one sentence of it does not tell them. So Max holds only where it stands whole beside the Body Map and the work, the Map steps down before it does, and the target of a chosen Low does not reach it. It never takes the place of my human's words: what room is left goes to them first, in their own order of return, and only what that leaves brings an account back whole. A helper that runs on a model itself starts with the accounts as its parent held them.
+**The accounts I selected yield last of my story.** A few of them tell the long past of all my rooms. An account is the telling I selected to stand for those months, the top level of my story, and one sentence of it does not tell them. So Max holds only where it stands whole beside the Body Map and the work, the Map steps down before it does, and the target of a chosen Low does not reach it. But an old story is no reason to shorten a living talk or to lose sight of another room. So an account yields before the rows of this room, before my other conversations come down to numbers and before my human's words, and what room is left goes to all of these first. A helper that runs on a model itself starts with the accounts as its parent held them.
 
 **My human's words come last.** Inside this last group the order is:
 

@@ -14,10 +14,11 @@ LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7",
 # The owner's order A keeps work_final before remote_last.
 STAGES = ("remote_events", "remote_told", "remote_unread", "remote_gists", "task_facts", "work_progress",
           "remote_mine", "remote_people", "remote_all", "work_final", "remote_last", "story_ordinary",
-          "story_openings", "room_emergency", "task_only", "protected_replies", "remote_count", "story_count",
-          "unread_count", "physical_rows", "room_ranges", "accounts", "owner")
-# An account I selected stands whole in my story over the records of many rooms: it gives way after every other text of
-# mine, by its first sentence, and before my human's words, which yield last (owner, 15 Nov and 25 Dec 2026).
+          "story_openings", "accounts", "room_emergency", "task_only", "protected_replies", "remote_count",
+          "story_count", "unread_count", "physical_rows", "room_ranges", "owner")
+# An account I selected stands whole in my story over the records of many rooms: it gives way last of my story, by its
+# first sentence (owner, 25 Dec 2026). The rows of this room and the lines of my other conversations outlast it: an old
+# story is no reason to shorten a living talk or to lose sight of another room.
 # My shortest telling of the whole horizon: before ``story_openings`` every source keeps my telling or its
 # conversation's line; from there on a form is an opening, an address, a range or a count (owner 15.11.2026, 3A, 4A).
 # An account is the telling I selected to stand for months: one sentence of it, marked or not, tells none of them. So the
