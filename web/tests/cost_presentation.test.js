@@ -12,6 +12,7 @@ import { costPresentationDetail, costPresentationMeta, renderLiveCardMeta } from
 import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation, costDashboardPresentation, initCosts, monthPresentation, totalBudgetHoldLine,
     roomTimeText } from '../modules/costs.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
+import { monthRules } from '../modules/consciousness_words.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
 import { setup } from './dashboard_dom_fixture.js';
 import { ENGLISH, RUSSIAN, overlayPage, speak } from './helpers/overlay_page.js';
@@ -418,6 +419,10 @@ test('an amount of the month that is not known is said as not known, never as $0
     assert.deepEqual(monthPresentation(december({ ...none, counting: true })), { counting: true, line: '', lead: { state: 'counting', when: resets } });
     assert.deepEqual(monthPresentation(december({ ...none, limit_usd: null })), { counting: false, line: '', lead: null });
     assert.deepEqual(monthPresentation(december({ ...none, limit_usd: null, counting: true })), { counting: true, line: 'Counting this month…', lead: null });
+    // The card and the sentences of the consciousness ask the same facts whether a month rules.
+    for (const facts of [december(), december(none), december({ limit_usd: null })]) {
+        assert.equal(monthRules({ month: facts }), monthPresentation(facts).lead !== null);
+    }
 });
 
 test('in another language the month\'s sentences are asked for by their templates and their dates by the page\'s words', async () => {
@@ -977,8 +982,8 @@ test('a wake held by the total budget is said under that card: raising it alone 
 
 test('a held wake says what Resume on its card may add only as the host says it', () => {
     const now = Date.UTC(2026, 10, 10, 19, 0);
-    const note = (extra, bg = {}) => allowancePresentation(state({ ...HELD, ...bg,
-        live_wake_hold: { ...HELD.live_wake_hold, ...extra } }), { now }).lines[0].note;
+    const note = (extra, options = {}) => allowancePresentation(state({ ...HELD,
+        live_wake_hold: { ...HELD.live_wake_hold, ...extra } }), { now, ...options }).lines[0].note;
     const stop = ' Stop now on its card ends it and frees the clock for its next check.';
     // The host's field in three states: absent, null (it cannot tell), a number (the room now).
     assert.equal(state(HELD).holdAdditionalUsd, undefined);
@@ -998,6 +1003,9 @@ test('a held wake says what Resume on its card may add only as the host says it'
         `Estimated room on Resume: $7.60 from the allowance, $3.00 available now because the total budget has less left${alone}`);
     assert.equal(note({ resume_additional_usd: null, resume_available_usd: 0 }),
         `Estimated room on Resume: none now, the total budget has nothing left${alone}`);
+    // While a monthly sum is that shared limit, it is the one named.
+    assert.equal(note({ resume_additional_usd: 7.6, resume_available_usd: 3 }, { monthly: true }),
+        `Estimated room on Resume: $7.60 from the allowance, $3.00 available now because the monthly limit has less left${alone}`);
     for (const available of [7.6, 9, -1, 'soon', null]) {  // as much, or unreadable: nothing narrower is claimed
         assert.equal(note({ resume_additional_usd: 7.6, resume_available_usd: available }), `Estimated room on Resume: $7.60${alone}`);
     }

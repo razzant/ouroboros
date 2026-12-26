@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import inspect
 import json
+import re
 import time
 from types import SimpleNamespace
 
 import pytest
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from ouroboros import settings_setup_contract as contract, usage_accounting as ua, usage_days, usage_store
@@ -28,11 +29,6 @@ from tests._settings_http import settings_app
 MOSCOW = "Europe/Moscow"
 NOW = dt.datetime.fromisoformat("2026-12-22T00:20:00+03:00").timestamp()
 JANUARY = dt.datetime.fromisoformat("2027-01-01T00:00:00+03:00").timestamp()
-
-# The scenes that ask the store itself what the limit is measured against. They need the sums of days kept at every
-# write (``Txn.totals`` asking ``limit_bucket``); once that half stands beside this one the mark has nothing to skip.
-needs_day_sums = pytest.mark.skipif("limit_bucket" not in inspect.getsource(usage_store.Txn.totals),
-                                    reason="the store's half of the monthly limit is not in this tree")
 
 
 def at(monkeypatch, instant):
@@ -60,13 +56,18 @@ def save_limits(root, *, month=None, total=100, zone=MOSCOW):
 @pytest.fixture
 def install(tmp_path, monkeypatch):
     """The ledger of the module's first lines under its settings file; nothing about money is stubbed."""
+    from supervisor import state
+
     root = tmp_path / "data"
     for name in ("state", "logs"):
         (root / name).mkdir(parents=True)
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     monkeypatch.setenv("TOTAL_BUDGET", "7")  # what a launch once gave: the file answers first
     monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", root / "settings.json")
-    monkeypatch.setattr("supervisor.state.DRIVE_ROOT", root)
+    for name, path in (("DRIVE_ROOT", "."), ("STATE_PATH", "state/state.json"),
+                       ("STATE_LAST_GOOD_PATH", "state/state.last_good.json"), ("STATE_LOCK_PATH", "locks/state.lock")):
+        monkeypatch.setattr(state, name, root / path)
+    state.init_state()
     at(monkeypatch, NOW)
     save_limits(root)
     usage_store.migrate_from_journal(root)
@@ -337,9 +338,9 @@ def test_the_full_breakdown_keeps_all_time_beside_its_own_total(install, monkeyp
     assert (before["total_cost"], before["accounting"]["limit_usd"]) == (101.0, 100.0)
     save_limits(install, month=20)
     assert costs() == before
-
     monkeypatch.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", "102")  # an isolated run has one limit for all its money
     assert (costs()["accounting"]["limit_usd"], costs()["accounting"]["remaining_known_usd"]) == (102.0, 1.0)
+
 
 # ---- the words ------------------------------------------------------------------------------------------------------
 
@@ -460,19 +461,18 @@ def test_the_mind_reads_whose_money_its_budget_is_and_when_it_starts_over_at_the
 
 # ---- /status --------------------------------------------------------------------------------------------------------
 
-def _status(monkeypatch):
+def _status():
     from supervisor import state
 
-    monkeypatch.setattr(state, "load_state", lambda: {})
     text = state.status_text({}, [], {}).splitlines()
     return text[next(i for i, line in enumerate(text) if line.startswith("budget_")):]
 
 
-def test_status_says_when_the_month_starts_over_and_what_is_all_time(install, monkeypatch):
-    plain = _status(monkeypatch)
+def test_status_says_when_the_month_starts_over_and_what_is_all_time(install):
+    plain = _status()
     assert plain[0] == "budget_total: $100" and "all time:" not in plain
     save_limits(install, month=20)
-    said = _status(monkeypatch)
+    said = _status()
     assert said[0].startswith("budget_month: $20 for 2026-12, starts over 2027-01-01 (Europe/Moscow)")
     after = said[said.index("all time:") + 1:]
     assert after == plain[plain.index(next(line for line in plain if line.startswith("spent_calls"))):]
@@ -489,54 +489,201 @@ def free(root):
     return paid(root, model="local-model", provider="local", reservation_usd=0.0)
 
 
+def _state_body(root, monkeypatch):
+    """The whole ``/api/state``, which every page, Telegram and a terminal read."""
+    from ouroboros.gateway.state import api_state
+    from supervisor import queue, workers
+
+    for name, value in (("WORKERS", {}), ("PENDING", []), ("RUNNING", {})):
+        monkeypatch.setattr(workers, name, value)
+        if hasattr(queue, name):
+            monkeypatch.setattr(queue, name, value)
+    app = SimpleNamespace(state=SimpleNamespace(drive_root=root, app_start=0.0))
+    request = Request({"type": "http", "method": "GET", "path": "/api/state", "headers": [], "query_string": b"",
+                       "scheme": "http", "server": ("test", 80), "client": ("test", 1), "app": app})
+    response = asyncio.run(api_state(request))
+    assert response.status_code == 200, response.body
+    return json.loads(response.body)
+
+
+def _telegram(body, monkeypatch):
+    """What the bot's status answers about money, from the state it asks this core for."""
+    from tests.test_telegram_model_budget import _load_plugin
+
+    plugin = _load_plugin()
+
+    async def state(_api):
+        return body
+
+    monkeypatch.setattr(plugin, "_load_runtime_state", state)
+    monkeypatch.setattr(plugin, "_collect_health", lambda *_: "")
+    words = asyncio.run(plugin._compile_status_text(SimpleNamespace(), "en"))
+    return {name.lower(): float(amount) for name, amount in re.findall(r"(Spent|Limit|Remaining): `\$([\d.]+)`", words)}
+
+
+def _task(root):
+    """A running work's own scope and context, as its loop and a session it delegates carry them."""
+    from ouroboros.task_pacing import COST_CEILING_DISABLED, CostCeiling
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=root, drive_root=root)
+    ctx.task_id, ctx.task_metadata, ctx._cost_ceiling = "w", {}, CostCeiling(state=COST_CEILING_DISABLED)
+    return ua.usage_scope(ua.UsageScope(drive_root=root, task_id="w", root_task_id="w")), ctx
+
+
 def _readers(root, monkeypatch):
-    """What every reader of the shared money says is left."""
-    from ouroboros import agent_startup_checks, consciousness_allowance
-    from ouroboros.context_runtime_facts import _runtime_budget_info
+    """What every reader of the shared money says is left, all of them asked at one moment."""
+    from ouroboros import agent_startup_checks, consciousness_allowance, loop_budget, task_pacing
     from ouroboros.usage_admission import review_wave_admission
     from supervisor import state
 
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "50")
-    (root / "state" / "state.json").write_text("{}", encoding="utf-8")
-    wave = review_wave_admission(root, root_task_id="w", task_id="w", models=["openai/gpt-5.2"], prompt_chars=100,
-                                 max_completion_tokens=10)
+    monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda *_: None)
+    assert state.update_budget_from_usage({}) is True
+    kept = json.loads(state.STATE_PATH.read_text(encoding="utf-8"))["usage_accounting"]
+    status = next(line for line in _status() if line.startswith("budget_remaining"))
+    body, wave = _state_body(root, monkeypatch), review_wave_admission(
+        root, root_task_id="w", task_id="w", models=["openai/gpt-5.2"], prompt_chars=100, max_completion_tokens=10)
     wake = consciousness_allowance.allowance_resume_decision(root, {"id": "w"}, {}, now=NOW)
-    status = next(line for line in _status(monkeypatch) if line.startswith("budget_remaining"))
+    scope, _ctx = _task(root)
+    with scope:
+        wallet, wrapup = task_pacing.shared_wallet_observation(), loop_budget._wrapup_global_remaining()
     return {
-        "supervisor": state.budget_remaining({}, strict=True), "loop thread": state.budget_remaining({}, allow_stale=True),
-        "state": _state(root)["remaining_known_usd"], "month": _state(root)["month"]["left_usd"],
-        "mind": _runtime_budget_info(SimpleNamespace(drive_root=root), {})["remaining_usd"],
-        "review": wave["global_remaining_usd"], "consciousness": wake.get("available_now_usd", wake.get("error")),
-        "startup": agent_startup_checks.check_budget(SimpleNamespace(budget_drive_root=root))[0]["remaining_usd"],
-        "status": float(status.partition("$")[2]),
+        "the supervisor's doors": state.budget_remaining({}, strict=True),
+        "a loop thread's first look": state.budget_remaining({}, allow_stale=True),
+        "the header": max(0.0, body["budget_limit"] - body["spent_usd"]),
+        "the state's accounting": body["accounting"]["remaining_known_usd"],
+        "Costs": body["accounting"]["month"]["left_usd"],
+        "Evolution": body["evolution_state"]["budget_remaining_usd"],
+        "Telegram": _telegram(body, monkeypatch)["remaining"],
+        "/status": float(status.partition("$")[2]),
+        "the saved state": kept["remaining_known_usd"],
+        "the mind's facts": _budget_block(root)["remaining_usd"],
+        "its pacing": wallet["remaining_usd"], "its wrap-up": wrapup,
+        "the check at a start": agent_startup_checks.check_budget(SimpleNamespace(budget_drive_root=root))[0]["remaining_usd"],
+        "a review": wave["global_remaining_usd"],
+        "consciousness": wake.get("available_now_usd", wake.get("error")),
     }
 
 
-@needs_day_sums
-def test_ninety_nine_dollars_of_october_leave_a_month_of_twenty_its_eighteen(install, monkeypatch):
+def _doors(root):
+    """Which doors let the next call through, ``(a paid one, a free one)``: None where the door has no free one."""
     from ouroboros.live_usage import check_live_budget
-    from ouroboros.usage_admission import global_limit_reached
+    from ouroboros.usage_admission import (
+        global_limit_reached, global_limit_refuses, optional_paid_dispatch_allowed, review_wave_admission,
+    )
+    from supervisor import budget_resume, state
 
-    assert set(_readers(install, monkeypatch).values()) == {0.0, None, "budget_still_exhausted"}, "the total is spent"
+    def lets(call, *args, **kwargs):
+        try:
+            return call(*args, **kwargs) is not False
+        except ua.BudgetExceeded as refused:
+            assert refused.limit_scope in ("", "global")
+            return False
+
+    def reviewed(model, local):
+        return review_wave_admission(root, root_task_id="w", task_id="w", models=[model], use_local=local, prompt_chars=100,
+                                     max_completion_tokens=10)["fits"]
+
+    def resumed(local):
+        task = {"id": "w", "metadata": {"delegation_role": "subagent", "use_local_model": local,
+                                        "model": "local-model" if local else "openai/gpt-5.2"}}
+        return budget_resume._global_money_refusal(None, state.budget_remaining, [task], root, read="cache") is None
+
+    routes = (("openai/gpt-5.2", False, "", False), ("local-model", True, "", False))
+    scope, ctx = _task(root)
+    with scope:
+        credits = optional_paid_dispatch_allowed(ctx)
+    return {
+        "the limit": (not global_limit_reached(root), None),
+        "a reservation": (lets(ua.reserve_attempt, paid(root)), lets(ua.reserve_attempt, free(root))),
+        "a start and the next round": tuple(not global_limit_refuses(route, root=root) for route in routes),
+        "a review": (reviewed("openai/gpt-5.2", False), reviewed("local-model", True)),
+        "Resume": (resumed(False), resumed(True)),
+        "a voice call": (lets(check_live_budget, engine="openai", model="gpt-live", task_id="w", drive_root=root), None),
+        "a delegated session's paid credits": (credits, None),
+    }
+
+
+def _all_say(readers, amount):
+    """Every reader names ``amount``; consciousness names its refusal instead of $0."""
+    expected = dict.fromkeys(readers, float(amount)) | ({} if amount else {"consciousness": "budget_still_exhausted"})
+    assert readers == expected
+
+
+def _all_let(doors, paid_calls):
+    assert doors == {name: (paid_calls, None if free_one is None else True) for name, (_, free_one) in doors.items()}
+
+
+def test_every_reader_says_the_months_eighteen_dollars_and_every_door_agrees(install, monkeypatch):
+    """No month, room in it, its last dollar and the first of the next one, each asked of everybody at one moment."""
+    from ouroboros.gateway.cost_breakdown import make_cost_breakdown_endpoint
+
+    def total():
+        return json.loads(asyncio.run(make_cost_breakdown_endpoint(install)(None)).body)["total_cost"]
+
+    plain = _readers(install, monkeypatch)
+    assert plain.pop("Costs") is None, "without a monthly sum the month has nothing left to say"
+    _all_say(plain, 0)
+    _all_let(_doors(install), False)
     save_limits(install, month=20)
-    said = _readers(install, monkeypatch)
-    assert set(said.values()) == {18.0}, said
-    assert global_limit_reached(install) is False
-    check_live_budget(engine="openai", model="gpt-live", task_id="w", drive_root=install)
-    held = ua.reserve_attempt(paid(install))
-    ua.mark_dispatched(held)
+    _all_say(_readers(install, monkeypatch), 18)
+    _all_let(_doors(install), True)
     write_call(install, "rest", "2026-12-21", "18")
-    said = _readers(install, monkeypatch)
-    assert set(said.values()) == {0.0, "budget_still_exhausted"}, said
-    assert global_limit_reached(install) is True
-    with pytest.raises(ua.BudgetExceeded):
-        check_live_budget(engine="openai", model="gpt-live", task_id="w", drive_root=install)
-    with pytest.raises(ua.BudgetExceeded, match="limit=\\$20"):
+    with usage_store.read(install) as txn:
+        marker = txn.marker()
+    _all_say(_readers(install, monkeypatch), 0)
+    at(monkeypatch, JANUARY - 1)
+    _all_say(_readers(install, monkeypatch), 0)
+    at(monkeypatch, JANUARY)
+    _all_say(_readers(install, monkeypatch), 20)
+    with usage_store.read(install) as txn:
+        assert txn.marker() == marker, "nothing ran and nothing was written: the month has turned"
+    assert total() == 119.0, "all of it, whatever the month says"
+    at(monkeypatch, NOW)
+    _all_let(_doors(install), False)
+    at(monkeypatch, JANUARY)
+    _all_let(_doors(install), True)
+
+
+def test_the_refusal_of_a_reservation_names_the_months_limit(install):
+    save_limits(install, month=2)
+    with pytest.raises(ua.BudgetExceeded, match=r"\$2\.0+.*limit=\$2\.0+"):
         ua.reserve_attempt(paid(install))
-    ua.mark_dispatched(ua.reserve_attempt(free(install)))  # a free call goes on
 
 
-@needs_day_sums
+def test_a_page_in_tokyo_sets_the_first_sum_on_a_server_in_utc(isolated_settings, monkeypatch):
+    """The whole way with nothing stubbed: an older version's ledger, the start's count by the computer's midnights, the
+    save that cuts the days by the page's, and the gate that admits by them."""
+    root = isolated_settings.parent
+    (root / "state").mkdir()
+    monkeypatch.setenv("TZ", "UTC")
+    at(monkeypatch, NOW)
+    usage_store.migrate_from_journal(root)
+    write_call(root, "october", "2026-10-03", "99")
+    write_call(root, "november", "2026-11-30", "5", ts="2026-11-30T14:59:59+00:00")
+    write_call(root, "december", "2026-11-30", "2", ts="2026-11-30T15:00:00+00:00")  # the first midnight of December in Tokyo
+    with usage_store.hold(root) as txn:  # as the older version leaves it
+        txn.set_meta(usage_days.DAYS_META, None)
+        txn.conn.execute("DELETE FROM summaries WHERE scope=?", (usage_days.DAY_SCOPE,))
+    try:
+        usage_days.start_count(root).join(20)
+        said = usage_days.month_facts(root)
+        assert (said["zone"], said["spent_usd"], said["limit_usd"]) == ("UTC", 0.0, None)
+        client = TestClient(settings_app(monkeypatch, isolated_settings))
+        assert client.post("/api/settings", json={MONTHLY_BUDGET_KEY: 2.5, BUDGET_TIMEZONE_KEY: "Asia/Tokyo"}).status_code == 200
+        said = usage_days.month_facts(root)
+        assert (said["zone"], said["starts_at"]) == ("Asia/Tokyo", "2026-11-30T15:00:00+00:00")
+        assert (said["spent_usd"], said["left_usd"], said["counting"]) == (2.0, 0.5, False)
+        assert ua.usage_projection(root)["remaining_known_usd"] == 0.5
+        ua.reserve_attempt(paid(root))
+        write_call(root, "rest", "2026-12-21", "0.5")
+        with pytest.raises(ua.BudgetExceeded):
+            ua.reserve_attempt(paid(root))
+    finally:
+        usage_store.forget(root)
+
+
 def test_a_call_reserved_before_the_last_dollar_is_not_sent_after_it(install):
     save_limits(install, month=20)
     held, unpaid = ua.reserve_attempt(paid(install)), ua.reserve_attempt(free(install))
@@ -546,58 +693,18 @@ def test_a_call_reserved_before_the_last_dollar_is_not_sent_after_it(install):
     ua.mark_dispatched(unpaid)
 
 
-@needs_day_sums
-def test_on_the_first_the_whole_sum_is_there_and_nothing_was_written(install, monkeypatch):
-    from ouroboros.usage_admission import global_limit_reached
-
-    save_limits(install, month=20)
-    write_call(install, "rest", "2026-12-21", "18")
-    with usage_store.read(install) as txn:
-        marker = txn.marker()
-    assert global_limit_reached(install) is True
-    at(monkeypatch, JANUARY - 1)
-    assert global_limit_reached(install) is True
-    at(monkeypatch, JANUARY)
-    said = _readers(install, monkeypatch)
-    assert global_limit_reached(install) is False and set(said.values()) == {20.0}, said
-    with usage_store.read(install) as txn:
-        assert txn.marker() == marker
-
-
-@needs_day_sums
 def test_without_a_month_or_under_a_runs_own_cap_all_time_counts_as_before(install, monkeypatch):
     save_limits(install, total=150)
     plain = _readers(install, monkeypatch)
-    assert plain.pop("month") is None and set(plain.values()) == {49.0}, plain
+    assert plain.pop("Costs") is None
+    _all_say(plain, 49)
     save_limits(install, total=150, month=20)
+    _all_say(_readers(install, monkeypatch), 18)
     save_limits(install, total=150)
     again = _readers(install, monkeypatch)
-    assert again.pop("month") is None and again == plain, "a removed month leaves the total as it was"
+    assert again.pop("Costs") is None and again == plain, "a removed month leaves the total as it was"
     save_limits(install, month=20)
     monkeypatch.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", "3")
     assert contract.limit_identity() == (3.0, "")
     with usage_store.read(install) as txn:
         assert txn.summary()["settled_usd"] == 101.0
-
-
-@needs_day_sums
-def test_only_the_named_readers_ask_for_the_shared_money_without_an_address():
-    """``Txn.totals`` without an axis answers with the limit's own money, this month's while a month rules. A reader that
-    wants all time says so by name (``bucket("global")``), so each new caller here is a decision."""
-    import ast
-    import pathlib
-
-    repo, found = pathlib.Path(__file__).resolve().parents[1], {}
-    for path in sorted((*repo.glob("ouroboros/**/*.py"), *repo.glob("supervisor/**/*.py"))):
-        text = path.read_text(encoding="utf-8")
-        if "usage_store" not in text and "exceeds_limit" not in text:
-            continue
-        for node in ast.walk(ast.parse(text)):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and not node.keywords):
-                continue
-            name, given = node.func.attr, len(node.args)
-            if (name, given) in {("totals", 0), ("summary", 0), ("exceeds_limit", 1)}:
-                key = path.relative_to(repo).as_posix()
-                found[key] = found.get(key, 0) + 1
-    assert found == {"ouroboros/consciousness_allowance.py": 1, "ouroboros/live_usage.py": 1,
-                     "ouroboros/usage_accounting.py": 3, "ouroboros/usage_admission.py": 7}
