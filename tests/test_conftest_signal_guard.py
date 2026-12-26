@@ -47,7 +47,8 @@ def test_the_products_real_stops_end_what_a_run_started_and_leave_a_stranger_ali
 
 
 def test_this_session_answers_for_an_older_process_as_if_nobody_had_its_number():
-    """The parent of this process; what is sent would do it no harm either, should the guard be off."""
+    """The parent of this process. Should the guard be off, SIGCONT does it no harm, and ``taskkill`` without ``/F`` only
+    asks its windows to close."""
     older = os.getppid()
     if not POSIX:
         assert subprocess.run(["taskkill", "/PID", str(older)], capture_output=True, timeout=30).returncode == 128
@@ -78,6 +79,7 @@ def test_a_test_that_blinds_the_products_readers_still_ends_its_own_child(monkey
         assert child.wait(timeout=30) != 0
     finally:
         child.kill()
+        child.wait(timeout=30)
 
 
 @pytest.mark.parametrize("start", ["unreadable", "in this process's own tick", "a moment later", "nobody"])

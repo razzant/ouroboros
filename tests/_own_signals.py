@@ -7,7 +7,8 @@ when nobody has the number. Whatever a test starts is younger, and the real sign
 
 Not held back: a stranger born during the run, a group whose leader has ended, a kill through a handle opened by number
 (``pidfd_open``, ``OpenProcess``), what a child process of a test signals by itself, and ``taskkill`` in a run against
-live data, where conftest wraps no child.
+live data, where conftest wraps no child. Held back by mistake: the signal to a child born after macOS or Windows set its
+clock back by more than this process had lived. Such a child stays, and the test that ends it turns red.
 """
 import errno
 import functools
@@ -19,6 +20,7 @@ import types
 _WINDOWS = os.name == "nt"
 _REAL = {name: getattr(os, name) for name in ("kill", "killpg") if hasattr(os, name)}
 _open, _get, _close = os.open, os.read, os.close  # taken now: a test that replaces one keeps no signal from its own child
+_group = getattr(os, "getpgrp", lambda: 4)  # Windows has none: 0 is a whole console there, and process 4, the system's, answers
 _own_pid, _own_start, _read = os.getpid(), None, None
 
 if _WINDOWS:
@@ -37,7 +39,7 @@ def _linux_start(pid):
         return 0
     try:
         return int(_get(stat, 4096).rpartition(b")")[2].split()[19])
-    except OSError:
+    except (OSError, IndexError, ValueError):
         return 0
     finally:
         _close(stat)
@@ -66,9 +68,8 @@ def _start_of(pid):
 
 
 def _ours(number):
-    """A group answers by its leader, 0 by that of the test's own group (on Windows a whole console: by the system's
-    process 4), and -1, everyone, by the first process of the system."""
-    pid = abs(number) or (4 if _WINDOWS else os.getpgrp())
+    """A group answers by its leader, 0 by that of the test's own group, and -1, everyone, by the system's first process."""
+    pid = abs(number) or _group()
     if not _own_start or pid == _own_pid:  # not put on yet, or a system whose starts it cannot read
         return True
     start = _start_of(pid)
@@ -115,5 +116,7 @@ def install():
 
 
 def remove():
+    global _own_start
+    _own_start = None
     for name, real in _REAL.items():
         setattr(os, name, real)
