@@ -1882,7 +1882,7 @@ test('a server that stopped is asked again from the card: its row says so, says 
         'one question however often it is pressed');
     assert.deepEqual([c.button() === kept, c.env.document.activeElement === kept], [true, true], 'the same button, the keyboard still on it');
     await c.reply({ server_id: 'slack', ok: false, published: true, retained_previous: true, tool_count: 11, error: DOWN });
-    assert.deepEqual([c.says(), kept.getAttribute('aria-disabled')], [['Slack stopped', 'Listing failed. The previous tool list was kept.', 'Reconnect'], null]);
+    assert.deepEqual([c.says(), kept.getAttribute('aria-disabled')], [['Slack stopped', 'Its tools still could not be listed', 'Reconnect'], null]);
     assert.equal(c.need().querySelector('.ui-result-details').textContent, DOWN);
     assert.equal(c.count().textContent, 'One thing needs you');
 

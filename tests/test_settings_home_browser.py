@@ -119,7 +119,7 @@ def test_a_stopped_tool_server_is_named_on_the_list_and_asked_again_from_the_car
     asked = []
     page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=phone)
     page.route("**/api/mcp/status", lambda route: route.fulfill(json={"enabled": True, "sdk_available": True, "servers": [slack], "weights": {}}))
-    page.route("**/api/mcp/refresh", asked.append)
+    page.route("**/api/mcp/refresh", lambda route: asked.append(route))
     page.goto(ui["url"] + "/#settings")
     card = show_card(page)
     row = card.locator('[data-need-id="slack"]')
@@ -144,7 +144,10 @@ def test_a_stopped_tool_server_is_named_on_the_list_and_asked_again_from_the_car
     assert button.evaluate("button => document.activeElement === button") and button.bounding_box() == place, "held where it stands"
     assert [route.request.post_data_json for route in asked] == [{"server_id": "slack"}], "one question"
     asked.pop().fulfill(json={"server_id": "slack", "ok": False, "published": True, "retained_previous": True, "tool_count": 11, "error": DOWN})
-    expect(note).to_have_text("Listing failed. The previous tool list was kept.")
+    expect(note).to_have_text("Its tools still could not be listed")
+    stands, words = button.bounding_box(), [title.bounding_box(), note.bounding_box()]
+    assert [stands[side] for side in ("x", "width", "height")] == [place[side] for side in ("x", "width", "height")], (place, stands)
+    assert words[0]["y"] <= stands["y"] and stands["y"] + stands["height"] <= words[1]["y"] + words[1]["height"], "beside the words, not under Details"
     details = row.locator("summary")
     details.tap() if phone else details.click()
     expect(row.locator(".ui-result-details")).to_have_text(DOWN)

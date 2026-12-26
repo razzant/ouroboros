@@ -242,6 +242,7 @@ test('a sign-in slot keeps its Sign-in options in every state, so the paste and 
             const led = !blocked && ['more_access', 'needed'].includes(state);
             assert.deepEqual([html.includes('data-mcp-sign-in-action="begin"'), html.includes('data-mcp-sign-in-fact')], [!blocked && !led, !led],
                 `${state}: Sign in only when nothing blocks it, and never twice on a page`);
+            assert.equal(html.includes(signInResultHtml('begin', true)), led, `${state}: the line of a press made in the lead takes no room before it has words`);
             assert.equal(html.includes('data-mcp-sign-in-blocked'), Boolean(blocked));
             assert.equal(html.includes('data-mcp-sign-in-action="complete" disabled'), Boolean(blocked), `${state}: Finish sign-in waits with it`);
             const begun = signInSlotHtml(view(state, { blocked, begun: true }));  // unless a sign-in begun before is pending
@@ -265,14 +266,14 @@ test('a sign-in slot keeps its Sign-in options in every state, so the paste and 
         .map((part) => slot.indexOf(part));
     assert.deepEqual(order, [...order].sort((a, b) => a - b), 'in order');
     assert.ok(!order.includes(-1));
-    // Where the slot offers no sign-in its result line waits quiet, hidden until a step has words there.
+    // Where nothing is pressed in the slot its result line waits quiet, hidden until a step has words there.
     assert.equal(signInResultHtml('begin', true), '<span class="ui-result" data-mcp-sign-in-result="begin" role="status" aria-live="polite" data-mcp-quiet hidden></span>');
 });
 
 test('a server that signs in elsewhere is told how it is mended and checked, whether or not anything failed', () => {
     // A local program, a skill's server, two counted servers of one ID and a missing MCP client: their page says these words
     // (settings_tools_models.test.js). Here the cases it does not reach.
-    assert.match(fixHint(on({ code: 'MCP_CONFIG_ERROR', last_error: 'bad' })), /saved settings could not be loaded.*Save, then press Test/);
+    assert.match(fixHint(on({ code: 'MCP_CONFIG_ERROR', last_error: 'bad' })), /^Correct its saved settings here, Save, then press Test\.$/);
     const twins = fixHint(on({ code: 'MCP_ID_AMBIGUOUS', last_error: 'two' }));
     assert.equal(twins, `More than one configured server uses this ID, so none of them runs. ${TWINS_FIX}`, 'uncounted');
     // A remote server without a sign-in here: where a key or token would go, never that one is saved (a header's name proves

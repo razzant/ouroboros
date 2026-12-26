@@ -5,7 +5,7 @@
  *  for, then what `mendSaid` made of the answer. */
 import { jsonPost } from './api_client.js';
 import { fmt } from './i18n.js';
-import { writeHtml } from './kept_rows.js';
+import { writeHtml, writeText } from './kept_rows.js';
 import { LIST_CHANGED, LIST_CHANGED_FACT, listChanged, listingOutcome, refreshOutcome, toolCountLabel } from './mcp_recovery.js';
 import { errorWords, escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 
@@ -31,11 +31,13 @@ export function refreshSaid({ answer, failure }, { button = '' } = {}) {
 }
 
 /** What came of a Reconnect: `answers` only where the server itself gave its list, then with the count that list returned;
- *  otherwise what did not happen, in the words every listing uses. `details` is the raw text, for Details. */
+ *  otherwise what did not happen: a list that failed again in the words of that cause (mcpMove), the rest in the words every
+ *  listing uses. `details` is the raw text, for Details. */
 export function mendSaid({ answer, failure }) {
     if (failure) return { answers: false, ...(listChanged(failure) ? { text: LIST_CHANGED, tone: 'warn' } : errorWords(failure)) };
     const { kind, text, tone, details, count } = listingOutcome(answer);
-    return { answers: ['listed', 'partial', 'unpublished'].includes(kind), text: kind === 'listed' ? toolCountLabel(count) : text, tone, details };
+    const said = { listed: toolCountLabel(count), failed: 'its tools still could not be listed' }[kind] || text;
+    return { answers: ['listed', 'partial', 'unpublished'].includes(kind), text: said, tone, details };
 }
 
 /** One press of Reconnect in one place: `line` is what stands there (mendLine), `ask` puts the question (askForTools) and
@@ -50,13 +52,13 @@ export async function reconnect(id, line, { mends, ask, paint, still = () => tru
     paint();
 }
 
-/** What a server's line says: what it waits for (`move`), with what this visit's Reconnect is doing about it or why it did not
- *  help; that it answers again; or null, where its ordinary state stands. The status decides: a server that still waits is
- *  never said to answer, and one that answered meanwhile needs no press. `name` is for a place where the server's name does
- *  not already stand. */
+/** What a server's line says: what it waits for (`move`), with what this visit's Reconnect is doing about it or what came of
+ *  it, unless that was its whole list (then something failed since, which the status says); that it answers again; or null,
+ *  where its ordinary state stands. The status decides: a server that still waits is never said to answer, and one that
+ *  answered meanwhile needs no press. `name` is for a place where the server's name does not already stand. */
 export function mendLine(move, mend, name = '') {
     if (mend?.asking) return { ...mend.asking, why: 'asking again...', asking: true };
-    if (move) return mend && !mend.answers && move.act === 'reconnect' ? { ...move, why: mend.text, details: mend.details } : move;
+    if (move) return mend && mend.tone !== 'ok' && move.act === 'reconnect' ? { ...move, why: mend.text, details: mend.details } : move;
     return mend?.answers ? { said: fmt('{name} answers again', { name }), fact: 'Answers again', why: mend.text, details: mend.details, tone: mend.tone } : null;
 }
 
@@ -71,7 +73,7 @@ export function mendButtonHtml(line) {
 
 /** The lead of a server's page, filled by paintServerLead; `retry` is the page's own way to read the status again. */
 export const serverLeadHtml = (retry) => `<div class="settings-page-lead ui-action-row" data-mcp-lead><span data-mcp-state></span>`
-    + `<button type="button" class="btn btn-default btn-sm" data-mcp-lead-act hidden></button>${retry}<span data-mcp-lead-raw></span></div>`;
+    + `<button type="button" class="btn btn-default btn-sm" data-mcp-lead-act hidden></button>${retry}<span data-mcp-lead-raw hidden></span></div>`;
 
 /** Its `text` and `tone`: the server's ordinary state, or its `line` with the one button that mends it, or `issue`, that nothing
  *  could be read, with Retry in the button's place. What has to be corrected is corrected on this page, so an Open is not
@@ -81,12 +83,12 @@ export function paintServerLead(lead, { text, tone, line, issue = '', checking =
     const [words, button, raw] = ['[data-mcp-state]', '[data-mcp-lead-act]', '[data-mcp-lead-raw]'].map((part) => lead.querySelector(part));
     const marked = Boolean(line) || ['danger', 'warn'].includes(tone);
     if (line?.asking) words.setAttribute('role', 'status');
-    if (words.textContent !== text) words.textContent = text;
+    writeText(words, text);
     words.classList.toggle('ui-status', marked);
     if (marked) words.dataset.tone = tone; else delete words.dataset.tone;
     if (!issue) {
         const set = (name, on, value = '') => (on ? button.setAttribute(name, value) : button.removeAttribute(name));
-        if (button.textContent !== (line?.button || '')) button.textContent = line?.button || '';
+        writeText(button, line?.button || '');
         set('data-mcp-mend', line?.act === 'reconnect');
         set('data-mcp-sign-in-action', line?.act === 'sign_in', 'begin');
         set('aria-disabled', line?.asking, 'true');
@@ -94,4 +96,5 @@ export function paintServerLead(lead, { text, tone, line, issue = '', checking =
     button.hidden = Boolean(issue) || !['reconnect', 'sign_in'].includes(line?.act) || (line.act === 'sign_in' && checking);
     lead.querySelector('[data-mcp-status-retry]').hidden = !issue;
     writeHtml(raw, line?.details ? detailsHtml(line.details) : '');
+    raw.hidden = !line?.details;
 }

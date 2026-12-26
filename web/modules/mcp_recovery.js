@@ -245,8 +245,8 @@ export const signInResultHtml = (at, quiet = false) => `<span class="ui-result" 
  *  line while the form holds unsaved changes; and, in every state, Sign-in options: the requested access, the paste of a
  *  return the browser did not bring back with Finish sign-in and its result, and the owner's own app registration (with the
  *  return address a refusal names), so a step another answer names is always there. While the server waits for its sign-in
- *  the page's lead says so and holds the button (`mcpMove`), so the slot keeps the rest. A result's raw words keep their
- *  own Details. `opener` is the sign-in page's link. */
+ *  the page's lead says so and holds the button (`mcpMove`); the slot keeps the rest, and the result of that button once
+ *  it has words. A result's raw words keep their own Details. `opener` is the sign-in page's link. */
 export function signInSlotHtml(view, { opener = '', unsaved = false } = {}) {
     const signedIn = view.state === 'signed_in' || view.state === 'more_access', led = waitsForSignIn(view);
     const [tone, fact] = { signed_in: ['ok', 'Signed in'], more_access: ['warn', 'Signed in; a call needs more access'],
@@ -254,7 +254,7 @@ export function signInSlotHtml(view, { opener = '', unsaved = false } = {}) {
     const step = (action, words, off = false) => `<button type="button" class="btn btn-default" data-mcp-sign-in-action="${action}"${off ? ' disabled' : ''}>${words}</button>`;
     const begin = view.blocked ? `<span class="ui-field-help" data-mcp-sign-in-blocked>${escapeHtml(view.blocked)}</span>` : step('begin', signInWords(view));
     return `${led ? '' : `<span class="mcp-server-status mcp-server-status-${tone}" data-mcp-sign-in-fact>${escapeHtml(fact)}</span>
-        ${begin}`}${signedIn ? step('sign_out', 'Sign out') : ''}${opener}${signInResultHtml('begin')}
+        ${begin}`}${signedIn ? step('sign_out', 'Sign out') : ''}${opener}${signInResultHtml('begin', led)}
         <p class="ui-field-help" data-mcp-sign-in-unsaved${unsaved ? '' : ' hidden'}>${UNSAVED_SIGN_IN}</p>
         <details class="ui-disclosure mcp-sign-in-details"><summary>Sign-in options</summary>
             ${view.scope ? `<p class="ui-field-help">Requested access: <code data-i18n-skip>${escapeHtml(view.scope)}</code></p>` : ''}
@@ -369,7 +369,7 @@ export const TWINS_FIX = 'This page can’t tell their saved values apart, so no
  *  way is unknown. */
 export function fixHint(row, { envelope = null } = {}) {
     if (!row || typeof row !== 'object') return '';
-    if (row.code === 'MCP_CONFIG_ERROR') return 'Its saved settings could not be loaded. Correct them here, Save, then press Test.';
+    if (row.code === 'MCP_CONFIG_ERROR') return 'Correct its saved settings here, Save, then press Test.';
     if (row.code === 'MCP_ID_AMBIGUOUS') {
         return row.configured_count > 1 ? fmt(`{n} configured servers use this ID, so none of them runs. ${TWINS_FIX}`, { n: row.configured_count })
             : `More than one configured server uses this ID, so none of them runs. ${TWINS_FIX}`;

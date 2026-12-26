@@ -7039,7 +7039,7 @@ test('a server that stopped leads its page with the cause and Reconnect: one que
     assert.deepEqual([says(), button.getAttribute('aria-disabled'), page.document.activeElement === button, state.getAttribute('role')],
         [['Stopped · asking again...', 'warn', 'Reconnect', ''], 'true', true, 'status'], 'held without losing the focus');
     await answer({ server_id: 'archive', ok: false, published: true, retained_previous: true, tool_count: 3, error: DOWN });
-    assert.deepEqual([says(), button.getAttribute('aria-disabled')], [['Stopped · Listing failed. The previous tool list was kept.', 'warn', 'Reconnect', ''], null]);
+    assert.deepEqual([says(), button.getAttribute('aria-disabled')], [['Stopped · its tools still could not be listed', 'warn', 'Reconnect', ''], null]);
     assert.equal(lead.querySelector('.ui-result-details').textContent, DOWN, 'the server\'s raw words behind Details');
     assert.equal(page.container.querySelector('[data-mcp-refresh-result]')._text || '', '', 'Refresh was not pressed');
 
@@ -7122,7 +7122,7 @@ test('on the list a stopped server says its cause on its own line with the butto
     t.after(() => mounted.unmount());
     await settle();
     assert.deepEqual([own.querySelector('[data-mcp-state]').textContent, own.querySelector('[data-mcp-lead-act]').hidden], ['Stopped · its saved settings could not be loaded', true]);
-    assert.match(own.querySelector('[data-mcp-fix]').textContent, /Correct them here, Save, then press Test\.$/);
+    assert.equal(own.querySelector('[data-mcp-fix]').textContent, 'Correct its saved settings here, Save, then press Test.', 'the step; the cause is said once');
 });
 
 test('the lead offers a sign-in only from reads made for this visit, and a press begins it there', async (t) => {

@@ -49,7 +49,7 @@ test('a server answers again only when it gave its list, with the count that lis
         .map(({ answers, text, tone, details }) => [answers, text, tone, details]), [
         [true, 'Only part of its tool list arrived.', 'warn', ''], [true, 'Listed, but the catalog was not published.', 'warn', 'disk full']]);
     // The count of a failed answer is the old list's, so it is never said as news.
-    assert.deepEqual(mendSaid({ answer: FAILED }), { answers: false, text: 'Listing failed. The previous tool list was kept.', tone: 'danger', details: DOWN });
+    assert.deepEqual(mendSaid({ answer: FAILED }), { answers: false, text: 'its tools still could not be listed', tone: 'danger', details: DOWN });
     for (const [answer, text] of [[{ ok: false, not_started: true, error: 'MCP listing NOT STARTED: paused' }, 'Listing did not start.'],  // the owner paused
         [{ ok: false, not_started: true, code: 'MCP_DISABLED' }, 'Listing did not start: this server or all MCP servers are off.'],
         [{ ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'token_rejected' }, 'The server did not accept the sign-in, so it listed no tools.'],
@@ -78,10 +78,13 @@ test('a server\'s line: asked, still stopped with the reason and the button, ans
     const asking = mendLine(STOPPED, { asking: STOPPED });
     assert.deepEqual([asking.said, asking.fact, asking.why, asking.button, asking.asking], ['Slack stopped', 'Stopped', 'asking again...', 'Reconnect', true]);
     const failed = mendLine(STOPPED, mendSaid({ answer: FAILED }));
-    assert.deepEqual([failed.fact, failed.why, failed.button, failed.details], ['Stopped', 'Listing failed. The previous tool list was kept.', 'Reconnect', DOWN]);
+    assert.deepEqual([failed.fact, failed.why, failed.button, failed.details], ['Stopped', 'its tools still could not be listed', 'Reconnect', DOWN]);
     const healed = mendSaid({ answer: LISTED }), again = mendLine(null, healed, 'Slack');
     assert.deepEqual([again.said, again.fact, again.why, again.tone, again.button, again.act], ['Slack answers again', 'Answers again', '11 tools', 'ok', undefined, undefined]);
     assert.equal(mendLine(STOPPED, healed), STOPPED, 'a call failed since: it is never said to answer beside that');
+    const part = mendLine(STOPPED, mendSaid({ answer: { ...LISTED, complete: false, partial: true } }));
+    assert.deepEqual([part.fact, part.why, part.button], ['Stopped', 'Only part of its tool list arrived.', 'Reconnect'],
+        'a part of the list ends no unanswered call: the press is answered all the same');
     assert.equal(mendLine(null, mendSaid({ answer: FAILED })), null, 'it came back by itself: no old failure stands');
     const signIn = mcpMove({ id: 'slack', name: 'Slack', enabled: true, tool_count: 11, sign_in: { state: 'sign_in_required', reason: 'expired' } });
     assert.equal(mendLine(signIn, mendSaid({ answer: FAILED })), signIn, 'the press found out what it is: the sign-in speaks');

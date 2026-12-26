@@ -3608,11 +3608,12 @@ never on the card.
 and on its line of the list; the rows that lead there name it before their counts (`Slack stopped`) and wear the
 owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not answer or its list failed
 (it is asked for its tools again), `Sign in again` when its sign-in ended (`Sign in` for the first one), `Open` when
-something has to be corrected, which its own page does not repeat. A press is answered where it was made: that the
+something has to be corrected, which its own page does not repeat. `Reconnect` is answered in the same line: that the
 server is asked, why it did not help, with the button kept, or `Slack answers again` with the count that list
-returned, and that only when the server itself gave its list. A failed list keeps the last tools, so none is said to
-be lost; times, codes and raw errors stay among the page's facts. A server that answers with something missing from
-its list is a fact without the mark (`1 failing`), since no press mends it.
+returned, and that only when the server itself gave its list; a sign-in step in the page's sign-in row. A failed list
+keeps the last tools, so none is said to be lost; times and codes stay among the page's facts, raw errors behind
+Details. A server that answers with something missing from its list is a fact without the mark (`1 failing`), since no
+press mends it.
 
 **A current choice is its role and its value.** A role that holds one choice (Main model) is a card whose head
 names the role and what it does, then one door row: the value in the primary ink at the title size, under it the
