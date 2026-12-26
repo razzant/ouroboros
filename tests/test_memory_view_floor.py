@@ -501,13 +501,13 @@ def test_what_a_start_holds_beside_my_tellings_is_shared_by_the_fresh_talk_and_m
         talk, told = (sum(len(text) for text, stands in zip(texts, shown) if stands) // 4 for texts, shown in (
             ([row["line"] for row in lane], whole), ([entry["text"] for entry in snapshot.story], mine)))
         assert all(whole) or all(mine) or abs(talk - told) < 2_000, (bound, sum(whole), kept, sum(pages))
-        seen.add((any(whole), any(kept), any(pages), all(whole) and all(pages)))
+        seen.add((any(whole), any(kept), any(pages), all(whole)))
         window = math.ceil((bound + 100_000 + 16_384) / (1 - snapshot.spec.work_room_levels / 8))  # Max holds my tellings: the same room
         shown = mf.render_view_for_mode(snapshot, mode="max", owner_mode="max", window_tokens=window, known_window=True,
                                         output_reserve=16_384, ratio=1, non_memory_tokens=100_000)
         in_max = [row["line"] in shown.room for row in lane]
         assert in_max == sorted(in_max) and sum(whole) - 2 <= sum(in_max) <= sum(whole) + 1, (bound, sum(whole), sum(in_max))
-    assert {(False, False, False, False), (True, True, True, False)} <= seen, seen
+    assert {(False, False, False, False), (True, True, True, False), (True, True, True, True)} <= seen, seen
 
 
 @pytest.mark.parametrize("install", [(), (0, 700)], ids=["an ordinary install", "all of it in this room"])
@@ -575,7 +575,7 @@ def test_the_earlier_results_of_my_other_conversations_come_back_beside_the_fres
         replies, pages = [row["line"] in room for row in lane], [page["id"] not in gone.get("F5l", ()) for page in snapshot.story]
         assert results == sorted(results) and sum(results) >= 10 * stand, (extra, results)  # the oldest conversation's go first
         assert replies == sorted(replies) and any(replies) is (extra >= 3_000), (extra, replies)
-        assert pages == sorted(pages) and sum(pages) * 1_600 // 4 <= extra / 2 + 400, (extra, sum(pages))
+        assert pages == sorted(pages) and (extra == 9_000) <= sum(pages) and sum(pages) * 1_600 // 4 <= extra / 2 + 400, (extra, sum(pages))
 
 
 @pytest.mark.parametrize("one_work", [True, False], ids=["the replies of its own work", "replies of others"])
@@ -783,6 +783,14 @@ def test_story_giveback_does_not_restore_an_old_small_page_over_a_newer_retellin
     level = mf.fit_memory_view(snapshot, frame(tokens(snapshot) - 2_000))
     assert dict(level.addressed)["F5l"] == (old["id"], part["id"])
     assert mf.fit_memory_view(snapshot, frame(tokens(snapshot))) == mv.FULL_VIEW
+    # The same of two that take turns with the talk, and the newer one that fits nowhere holds up no account I selected.
+    old, part = dict(syn.placed_pages(1, 1_000)[0]), dict(syn.placed_pages(2, 8_000)[1])
+    mine = {**account(0, 3_000), "floor_order": [1, 1]}
+    lane = [syn.spoken(n, "ouroboros", size) for n, size in enumerate((6_000, 200))]
+    lane[0].update(task_id="w", work_id="w", gist={"summary": "The count is done.", "ts": lane[0]["ts"], "address": lane[0]["address"], "room_id": "1"})
+    snapshot = syn.snapshot(story=[mine, old, part], room_facts=syn.room(lane1=lane))
+    leads = tokens(snapshot, mf.telling_level(snapshot))
+    assert dict(mf.fit_memory_view(snapshot, frame(leads + 1_000)).addressed)["F5l"] == (old["id"], part["id"])
 
 
 def _held_story(count, chars, shortened):

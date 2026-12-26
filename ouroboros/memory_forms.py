@@ -440,14 +440,13 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
     return current
 
 
-def _sides(snapshot, table, taken, added, price, laid=(), beside=None):
+def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside=False):
     """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
     conversation's own rows; a line for each of its finished works, beside my notes here; my human's words elsewhere; my
     story, the accounts I selected and then my newest tellings; a line for each of my other conversations, then its earlier
     results. A piece is ``(the forms to lift together, what then stands in words, whether it stood by my telling)``; a finished
-    work's replies are two, the last one and those before it. ``beside``: where a record of my story comes back whole: beside
-    the talk (``BESIDE``), so that the story reads the same in every room; inside it, where all my tellings fit (False); an
-    account alone, just below that (None). ``laid``: those the view had beside the talk."""
+    work's replies are two, the last one and those before it. ``tellings``: they take their turn, not my accounts alone, and
+    ``beside`` the talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those the view had there."""
     form, line, text = _catalogued(snapshot), {}, {}
     unread = _unread_return_prices(snapshot, price) if ("F6a", "unread") in taken else {}
     for step, ident, whole, short in table.priced:  # what a conversation's shortest line, listed last, adds to its count
@@ -477,7 +476,7 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=None):
         elif step == "F7":
             theirs.setdefault(ident.removeprefix("bare:"), []).append((pair, saving))
         elif (step == "F5l" or step == "F5" and ident not in table.positions.get("F5l", ())) and (  # one sentence: only an address
-                beside is not None or form["records"][ident].get("kind") == "account"):
+                tellings or form["records"][ident].get("kind") == "account"):
             apart = beside and ident in table.positions.get(BESIDE, ())
             records[ident] = [(BESIDE, ident)] if apart else [pair], text[ident] if apart else saving, True
         elif step == "F6a" and ident != "unread":
@@ -491,10 +490,10 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=None):
     theirs = [([pair for pair, _saving in forms], sum(saving for _pair, saving in forms), False)
               for _ident, forms in sorted(theirs.items(), key=lambda item: form["words"][item[0]]["pos"])]
     records.update({ident: ([(BESIDE, ident)], text[ident], True) for _step, ident in laid if ident in text})
-    accounts, tellings = [], []  # one without a lead yields later
+    accounts, pages = [], []  # one without a lead yields later
     for ident in sorted(records, key=lambda ident: tuple(form["records"][ident].get("floor_order", ()))):
-        (accounts if form["records"][ident].get("kind") == "account" else tellings).append(records[ident])
-    return [queue for queue in (talk, results, theirs, tellings + accounts, earlier + others) if queue]
+        (accounts if form["records"][ident].get("kind") == "account" else pages).append(records[ident])
+    return [queue for queue in (talk, results, theirs, pages + accounts, earlier + others) if queue]
 
 
 class _Lifted:
@@ -557,14 +556,14 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     if first := {pair: saving for pair, saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}:  # no bound where both fit
         half = _equal_part(target - current, [sum(first.values()), sum(saving for pair, saving in held if pair not in first)])
         current = restore(snapshot, table, taken, added, min(target, current + half), current, level, measure, price, first)
-    queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, apart or (False if fits else None))
+    queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, fits or apart, apart)
     def in_order(piece):  # a telling that comes back inside my story
         step, ident = piece[0][0]
         return step == "F5l" and _catalogued(snapshot)["records"][ident].get("kind") != "account"
     part, spent = _equal_part(target - current, [
         sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
         for queue in queues]), [0] * len(queues)
-    queues = [sorted(queue, key=lambda piece: piece[1] <= part or in_order(piece)) for queue in queues]
+    queues = [sorted(queue, key=lambda piece: 0 if in_order(piece) else 1 + (piece[1] <= part)) for queue in queues]
     def waiting(pairs, cost, told):  # too large now, or replies before a last one that stays short, which would not show
         return cost > (min(left, missing) if told else left) or swallowed(snapshot, *pairs[-1], taken)
     while True:
