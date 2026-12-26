@@ -188,10 +188,11 @@ details[data-settings-fold] > .settings-rows { margin-top: var(--space-3); }
 .settings-need > .ui-row-meta { grid-area: meta; }
 .settings-need > .settings-need-raw { grid-column: 2 / -1; }
 .settings-need > .ui-row-actions { grid-area: actions; flex-wrap: nowrap; justify-content: flex-end; }
-/* A long list shows its first lines (two on a phone, three on a desk) and one quiet line that opens the rest. */
+/* A long list shows the first that wait (two on a phone, three on a desk) and one quiet line that opens the rest; a server
+   that answers again waits for nothing and hides none of them. */
 .settings-needs-more { align-self: flex-start; display: none; }
-.settings-needs:not([data-all]) > .settings-need:nth-child(n + 4) { display: none; }
-html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-need:nth-child(n + 3) { display: none; }
+.settings-needs:not([data-all]) > :nth-child(n + 4 of [data-waits]) { display: none; }
+html[data-layout="stack"] .settings-needs:not([data-all]) > :nth-child(n + 3 of [data-waits]) { display: none; }
 .settings-needs:not([data-all], [data-count="3"]) > .settings-needs-more,
 html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more { display: inline-flex; }
 

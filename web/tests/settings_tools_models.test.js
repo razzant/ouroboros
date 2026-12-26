@@ -7074,6 +7074,46 @@ test('a server that stopped leads its page with the cause and Reconnect: one que
     assert.deepEqual([says()[2], sent.length, page.server.posts], ['', 4, []]);
 });
 
+test('the words of a Reconnect end with what follows on its page: a Refresh, a Sign out, an edited address, which leaves no Reconnect until it is saved', async (t) => {
+    const path = 'tools/archive', signed = { state: 'signed_in', since: LISTED_AT }, sent = [];
+    const page = await open(t, path, { values: { MCP_SERVERS: [ARCHIVE] }, status: statusOfArchive({ ...stoppedRow, sign_in: signed }) });
+    const find = (selector) => page.container.querySelector(selector), says = () => find('[data-mcp-state]').textContent;
+    const press = async (node) => { await node.fire('click', { target: node }); await settle(); };
+    const answers = (row, answer) => {
+        page.routes.set('/api/mcp/status', statusOfArchive(row));
+        page.routes.set('/api/mcp/refresh', async (_url, init) => { sent.push(JSON.parse(init.body)); return response({ server_id: 'archive', ok: true, complete: true, published: true, ...answer }); });
+    };
+    answers({ ...healthyRow, sign_in: signed }, { tool_count: 4 });
+    await press(find('[data-mcp-lead-act]'));
+    assert.equal(says(), 'Answers again · 4 tools');
+    const NEWER = '2026-12-20T14:00:00Z', eight = { tool_count: 8, listed_at: NEWER, latest_attempt: { ok: true, at: NEWER, error: '', partial: false } };
+    answers({ ...eight, sign_in: signed }, { tool_count: 8 });
+    await press(find('[data-mcp-refresh]'));
+    assert.match(says(), /^8 tools · listed/, 'one count, not two');
+
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...stoppedRow, sign_in: signed }));
+    await refreshStatus();
+    answers({ ...healthyRow, sign_in: signed }, { tool_count: 4 });
+    await press(find('[data-mcp-lead-act]'));
+    assert.equal(says(), 'Answers again · 4 tools');
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...healthyRow, sign_in: { state: 'sign_in_required', reason: 'signed_out' } }));
+    await refreshStatus();
+    assert.match(says(), /^4 tools · listed/, 'signed out: its ordinary state');
+
+    // The usual cure of a stopped server is another address: until it is saved, a press would ask the old one.
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...stoppedRow, sign_in: signed }));
+    await refreshStatus();
+    const button = find('[data-mcp-lead-act]'), asked = sent.length;
+    assert.deepEqual([says(), button.hidden], ['Stopped · no answer in time', false]);
+    await typeInto(find('[data-mcp-field="url"]'), 'https://mcp.example.test/notes-moved');
+    assert.deepEqual([says(), button.hidden], ['Stopped · no answer in time · save your changes first, then it is asked again', true]);
+    assert.equal(find('[data-mcp-sign-in-unsaved]').hidden, false);
+    await press(button);
+    assert.equal(sent.length, asked, 'nothing is asked');
+    await press(find('[data-editor-discard]'));
+    assert.deepEqual([says(), find('[data-mcp-lead-act]').hidden], ['Stopped · no answer in time', false]);
+});
+
 test('an answer to Reconnect says nothing of another server saved under that ID meanwhile, nor on the next visit of the page', async (t) => {
     const path = 'tools/archive', page = await open(t, path, { values: { MCP_SERVERS: [ARCHIVE] }, status: statusOfArchive(stoppedRow) });
     const listed = { server_id: 'archive', ok: true, complete: true, published: true, tool_count: 4 };

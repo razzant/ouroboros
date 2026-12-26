@@ -21,7 +21,7 @@ import { endpointChange, openMcpImportDialog } from './mcp_import_dialog.js';
 import { clientIdDraft, followList, holdsLine, hushLine, paintCardReceipts, paintReceipt, pressFor, readLine, receiptOf, retainSignIns,
     editDoubts, editObservation, observeTestList, receiptBasis, takeLine, testPress,
     listShown, editorShown, routeOwns, editorOwns } from './mcp_receipts.js';
-import { askForTools, detailsHtml, mendButtonHtml, mendLine, paintServerLead, reconnect, refreshSaid, serverLeadHtml } from './mcp_mend.js';
+import { askForTools, detailsHtml, mendButtonHtml, mendLine, paintServerLead, reconnect, refreshSaid, seenOf, serverLeadHtml } from './mcp_mend.js';
 import { MCP_ADD_ENTRY, MCP_ADD_PATH, VIA, configuredServerCount, fixHint, listChanged, LIST_CHANGED, LIST_CHANGED_FACT, listingSummary,
     mcpMove, signInResultHtml, signInSaid, signInSlotHtml, signInView, signInWords, statusWords,
     stepStale, STEP_STALE, STEP_STALE_FACT, testStale, toolCountLabel, twinsHtml, UNSAVED_SIGN_IN } from './mcp_recovery.js';
@@ -163,8 +163,7 @@ function serverEdited(server) {
     paintEndpointNotice(server);
     dirty.add(server);
     paintSaid();
-    const unsaved = cardFor(server)?.querySelector('[data-mcp-sign-in-unsaved]');
-    if (unsaved) unsaved.hidden = false;
+    if (cardFor(server)) paintSignIn(cardFor(server), server);  // its lead and its sign-in say what waits for a Save
     if (isLive(server)) cardFor(server)?.querySelector('[data-editor-discard]')?.removeAttribute('hidden');
 }
 
@@ -241,11 +240,13 @@ const when = (iso) => absoluteTime(iso) || String(iso || '');
  *  status's own words, with this page's times. A held form has no status of its own (statusOf). */
 function stateOf(server, view, issue = '') {
     if (issue || heldEditor(server)) return { text: issue || HELD_STATE, tone: 'warn' };
-    const line = mendLine(moveOf(server), view?.visit.mends?.get(pageId(server)));
+    const unsaved = view === editorView && dirty.has(server);
+    const line = mendLine(moveOf(server), view?.visit.mends?.get(pageId(server)), seenServer(server, unsaved), { unsaved });
     if (line) return { line, text: [line.fact, line.why].filter(Boolean).join(' · '), tone: line.tone || 'warn' };
     const { label: text, tone } = statusWords(statusOf(server), { age, when });
     return { text, tone };
 }
+const seenServer = (server, unsaved) => seenOf(listToken, statusOf(server), mcpStatusEnvelope, unsaved);
 const moveOf = (server) => mcpMove(statusOf(server), { envelope: mcpStatusEnvelope, enabled: savedMcpSecrets.get(server)?.enabled === true });
 
 /** A saved server's facts (mcp_recovery.js statusWords) and its discovered tools' list items. */
@@ -411,16 +412,16 @@ function paintLead(card, server) {
 /** The one question behind Refresh and Reconnect, named by the list shown here; then what its words rest on is read. */
 function askServer(view, server) {
     const current = ownsVisit(view);
-    return askForTools(savedMcpSecrets.get(server).identity, { list: shownList(), read: async (changed) => {
+    return askForTools(savedMcpSecrets.get(server).identity, { list: listToken, read: async (changed) => {
         if (changed && current()) await reload(view);
         await statusNow();
     } });
 }
-/** Reconnect, on a server's page or its line of the list. Another server saved under this ID meanwhile was asked nothing. */
+/** Reconnect, on a server's page or its line of the list. A read can bring the entry as a new object, so it is found by its ID. */
 function mendServer(view, server) {
-    const asked = askedOf(server);
-    void reconnect(asked.id, stateOf(server, view).line, { mends: view.visit.mends ||= new Map(), paint: paintStatus,
-        ask: () => askServer(view, server), still: () => Boolean(liveOf(asked)) });
+    const id = pageId(server);
+    void reconnect(id, stateOf(server, view).line, { mends: view.visit.mends ||= new Map(), paint: paintStatus,
+        ask: () => askServer(view, server), seen: () => seenServer(serverOfPage(id)) });
 }
 
 const toolsListHtml = (toolItems) => (toolItems

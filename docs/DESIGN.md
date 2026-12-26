@@ -3605,15 +3605,16 @@ read that waits for the owner here, each with its one action; a fact it has not 
 never on the card.
 
 **An MCP server that does not work says so with its cause and one button**, alike on the card, first on its own page
-and on its line of the list; the rows that lead there name it before their counts (`Slack stopped`) and wear the
-owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not answer or its list failed
-(it is asked for its tools again), `Sign in again` when its sign-in ended (`Sign in` for the first one), `Open` when
-something has to be corrected, which its own page does not repeat. `Reconnect` is answered in the same line: that the
-server is asked, why it did not help, with the button kept, or `Slack answers again` with the count that list
-returned, and that only when the server itself gave its list; a sign-in step in the page's sign-in row. A failed list
-keeps the last tools, so none is said to be lost; times and codes stay among the page's facts, raw errors behind
-Details. A server that answers with something missing from its list is a fact without the mark (`1 failing`), since no
-press mends it.
+and on its line of the list; the rows that lead there name it before their counts (`Slack stopped`, in the narrow rail
+`Stopped: Slack`) and wear the owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not
+answer or its list failed (it is asked for its tools again), `Sign in again` when its sign-in ended (`Sign in` for the
+first one), `Open` when something has to be corrected, which its own page does not repeat. `Reconnect` is answered in the
+same line: that the server is asked, why it did not help, with the button kept, or `Slack answers again` with the count
+that list returned, and that only when the server itself gave its list; the first status that says something newer ends
+these words. Beside unsaved changes the page offers no `Reconnect` and says to save them first: a Save has it asked. A
+sign-in step is answered in the page's sign-in row. A failed list keeps the last tools, so none is said to be lost; their
+count, times and codes stay among the page's facts, raw errors behind Details. A server that answers with something
+missing from its list is a fact without the mark (`1 failing`), since no press mends it.
 
 **A current choice is its role and its value.** A role that holds one choice (Main model) is a card whose head
 names the role and what it does, then one door row: the value in the primary ink at the title size, under it the

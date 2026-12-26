@@ -30,7 +30,7 @@ import { START_FAILED_LEAD, bootPhase, createHostStart, heldWords, startHeld, st
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { patchMarkupRows } from './kept_rows.js';
 import { modelKeyCounts } from './route_editor_primitives.js';
-import { askForTools, detailsHtml, mendLine, reconnect } from './mcp_mend.js';
+import { askForTools, detailsHtml, mendLine, reconnect, seenOf } from './mcp_mend.js';
 import { mcpStatusSeen, refreshStatus, statusNow } from './mcp_settings.js';
 import { configuredServerCount, mcpMove, mcpServerOn, serverFacts } from './mcp_recovery.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
@@ -76,11 +76,12 @@ const capital = (words) => words.charAt(0).toUpperCase() + words.slice(1);
 
 /** One tool server's row, or null: what it waits for (mcp_recovery.js mcpMove), its cause and the one button. Reconnect is
  *  pressed here (`mend`, what of it is under way or was answered in this visit); a sign-in and a correction are done on the
- *  server's page. One that answers again keeps its row, with no button and nothing for the owner, until the list is left. */
-function serverRow(server, mend) {
-    const name = serverName(server), id = String(server.id ?? name), line = mendLine(mcpMove(server), mend, name);
-    return line && { kind: 'mcp-server', id, owner: !line.tone, text: line.said, note: capital(tx(line.why)), details: line.details, action: line.button,
-        asking: line.asking, ...(line.act === 'reconnect' ? { mend: line } : line.act ? { open: `tools/${encodeURIComponent(id)}` } : {}) };
+ *  server's page, or on the list for an entry without an ID. One that answers again keeps its row, with no button and nothing
+ *  for the owner, until its status says something newer or the list is left. */
+function serverRow(server, tools, mend) {
+    const name = serverName(server), id = String(server.id ?? name), line = mendLine(mcpMove(server), mend, seenOf(tools.server_list_token, server, tools), { name });
+    return line && { kind: 'mcp-server', id, owner: !line.tone, text: line.said, note: capital(tx(line.why)), details: line.details, action: line.button, label: line.label,
+        asking: line.asking, ...(line.act === 'reconnect' ? { mend: line } : line.act ? { open: id ? `tools/${encodeURIComponent(id)}` : 'tools' } : {}) };
 }
 
 /**
@@ -114,7 +115,8 @@ export function needRows(facts = {}) {
         }
     }
     const servers = tools?.enabled === false || tools?.sdk_available === false ? [] : tools?.servers || [];
-    rows.push(...servers.map((server) => serverRow(server, facts.mends?.get(String(server.id)))).filter(Boolean));
+    const asked = servers.map((server) => serverRow(server, tools, facts.mends?.get(String(server.id)))).filter(Boolean);
+    rows.push(...asked.filter((row, at) => row.id || at === asked.findIndex((each) => !each.id)));  // entries without an ID share one row
     for (const item of pageModuleCases(facts.pageModules || {})) {
         rows.push({ kind: 'page-module', id: item.id, owner: true, action: item.label, text: item.text, note: item.note,
             ...(item.action === 'start' ? { start: item } : { skill: item.skill }) });
@@ -415,12 +417,12 @@ export function resultsHtml(query, found) {
 // Its parts are named (`data-row-key`, kept_rows.js): a note that comes or goes leaves the button beside it.
 function needRowHtml(row) {
     const words = `settings-need-${row.kind}-${row.id}`.replace(/[^\w-]/g, '-');
-    return `<div class="ui-row settings-need" data-needs="${escapeHtml(row.kind)}" data-need-id="${escapeHtml(row.id)}">`
+    return `<div class="ui-row settings-need" data-needs="${escapeHtml(row.kind)}" data-need-id="${escapeHtml(row.id)}"${row.owner ? ' data-waits' : ''}>`
         + `<span class="settings-need-lead" data-row-key="lead">${statusMarkHtml('', { shape: 'dot', hue: row.owner ? 'owner' : 'ok' })}</span>`
         + `<p class="ui-row-title" data-row-key="words" id="${words}" data-i18n-fmt="settings.need">${escapeHtml(row.text)}</p>`
         + `${row.note ? `<p class="ui-row-meta" data-row-key="note" data-i18n-fmt="settings.need">${escapeHtml(row.note)}</p>` : ''}`
         + `${row.details ? `<div class="settings-need-raw" data-row-key="raw">${detailsHtml(row.details)}</div>` : ''}`
-        + `${row.action ? `<div class="ui-row-actions" data-row-key="actions"><button type="button" class="btn btn-default btn-sm" data-need-action aria-describedby="${words}">${escapeHtml(row.action)}</button></div>` : ''}</div>`;
+        + `${row.action ? `<div class="ui-row-actions" data-row-key="actions"><button type="button" class="btn btn-default btn-sm" data-need-action${row.label ? ` aria-label="${escapeHtml(row.label)}"` : ''} aria-describedby="${words}">${escapeHtml(row.action)}</button></div>` : ''}</div>`;
 }
 
 // The facts the mounted home last read (its updates and storage reads among them), so another list of the same pages
@@ -513,19 +515,19 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         countEl.hidden = !waiting;
         sepEl.hidden = !waiting;
         const htmls = needs.map(needRowHtml);
-        if (needs.length > 2) htmls.push(`<button type="button" class="btn btn-ghost btn-sm settings-needs-more" data-needs-more>${escapeHtml(fmt('Show all {n}', { n: needs.length }))}</button>`);
+        if (waiting > 2) htmls.push(`<button type="button" class="btn btn-ghost btn-sm settings-needs-more" data-needs-more>${escapeHtml(fmt('Show all {n}', { n: needs.length }))}</button>`);
         // A row keeps its nodes, and the button the keyboard is on, while its need stands.
         if (needsHtml !== htmls.join('')) patchMarkupRows(needsEl, htmls, [...needs.map((row) => `${row.kind}:${row.id}`), 'more']);
         needsHtml = htmls.join('');
         needsEl.hidden = !needs.length;
-        needsEl.dataset.count = String(needs.length);
+        needsEl.dataset.count = String(waiting);
         needsEl.querySelectorAll('[data-need-action]').forEach((button) => {
-            const row = button.closest('[data-needs]');
-            const running = busy === `${row.dataset.needs}:${row.dataset.needId}`;
+            const { needs: kind, needId: id } = button.closest('[data-needs]').dataset;
+            const running = busy === `${kind}:${id}`;
             button.disabled = running;
             if (running) button.setAttribute('aria-busy', 'true'); else button.removeAttribute('aria-busy');
             // Held while its server is asked, without losing the focus: the answer can take as long as a call may.
-            const asking = needs.some((need) => need.asking && need.id === row.dataset.needId);
+            const asking = needs.some((need) => need.asking && need.kind === kind && need.id === id);
             if (asking) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled');
         });
     }
@@ -714,7 +716,9 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     async function runNeed(row) {
         if (row.mend) {
             const visit = mends;  // an answer that comes after the list was left is no news of its next visit
-            await reconnect(row.id, row.mend, { mends: visit, paint: () => { if (mends === visit) paint(); }, ask: () => askForTools(row.id, { read: () => statusNow() }) });
+            const seen = () => { const now = mcpStatusSeen(); return seenOf(now?.server_list_token, now?.servers?.find((server) => String(server.id) === row.id), now); };
+            await reconnect(row.id, row.mend, { mends: visit, seen, paint: () => { if (mends === visit) paint(); },
+                ask: () => askForTools(row.id, { list: facts.tools?.server_list_token, read: () => statusNow() }) });
             return;
         }
         busy = `${row.kind}:${row.id}`;

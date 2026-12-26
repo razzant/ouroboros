@@ -171,6 +171,37 @@ def test_a_stopped_tool_server_is_named_on_the_list_and_asked_again_from_the_car
     page.close()
 
 
+@pytest.mark.parametrize("width,first", [(1087, 3), (390, 2)])
+def test_servers_that_answer_again_hide_none_of_those_that_wait(subscription_ui, width, first):
+    """The card shows its first two or three rows; a row that only says a server answers again takes no place among them."""
+    from playwright.sync_api import expect
+
+    ui, names = subscription_ui, ["Slack", "Docs", "Mail", "Notes", "Files", "Maps"]
+    bad = {"at": AT, "ok": False, "error": DOWN, "partial": False}
+    servers = [{"id": name.lower(), "name": name, "enabled": True, "transport": "stdio", "tool_count": 3, "listed_at": AT, "last_error": DOWN,
+                "latest_attempt": bad} for name in names]
+    page = ui["new_page"](viewport={"width": width, "height": 844}, has_touch=width < 720)
+    page.route("**/api/mcp/status", lambda route: route.fulfill(json={"enabled": True, "sdk_available": True, "servers": servers, "weights": {}}))
+
+    def listed(route):
+        server = next(one for one in servers if one["id"] == route.request.post_data_json["server_id"])
+        server.update(last_error="", latest_attempt={**bad, "ok": True, "error": ""})
+        route.fulfill(json={"server_id": server["id"], "ok": True, "complete": True, "published": True, "tool_count": 3})
+
+    page.route("**/api/mcp/refresh", listed)
+    page.goto(ui["url"] + "/#settings")
+    card = show_card(page)
+    waits, more = card.locator("[data-waits]:visible"), card.locator("[data-needs-more]")
+    expect(waits).to_have_count(first)
+    for back in names[:2]:
+        card.get_by_role("button", name=f"Reconnect: {back}", exact=True).click()
+        expect(card.locator(f'[data-need-id="{back.lower()}"]')).to_contain_text(f"{back} answers again")
+        expect(waits).to_have_count(first)
+    expect(more).to_be_visible()
+    setup_browser.capture(page, f"settings-servers-back-{width}")
+    page.close()
+
+
 @pytest.mark.parametrize("width,height", [(1087, 740), (320, 640)])
 def test_search_opens_a_row_where_it_lives_and_the_ask_line_leaves_a_draft(subscription_ui, width, height):
     ui = subscription_ui

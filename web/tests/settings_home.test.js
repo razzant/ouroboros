@@ -128,6 +128,10 @@ test('a tool server that waits for the owner is a row with its cause and its one
         ['Keyed stopped', 'The server could not be reached or refused the call', 'Reconnect', undefined, true]]);
     assert.deepEqual(homeAnswers({ tools: { enabled: true, servers: trouble } })['page:skills'],
         { text: '2 servers stopped · 3 of 3 MCP servers on', owner: true });
+    // Hand-written entries the loader rejected and could not name are one row, and it leads to the list, which shows them.
+    const nameless = { id: '', enabled: true, tool_count: 0, code: 'MCP_CONFIG_ERROR' };
+    assert.deepEqual(needRows({ tools: { enabled: true, servers: [nameless, servers[4], nameless] } }).map((row) => [row.text, row.action, row.open]),
+        [['An MCP server stopped', 'Open', 'tools'], ['local stopped', 'Open', 'tools/local']]);
     assert.deepEqual(homeAnswers({ skills, tools: { enabled: true, servers: [trouble[0], trouble[2]] } })['page:skills'],
         { text: 'Notes stopped · 2 skills · 2 of 2 MCP servers on', owner: true }, 'the one that stopped is named, before what is counted');
 });
@@ -1854,17 +1858,17 @@ const DOWN = 'ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception) 
 const slackRow = (row) => ({ id: 'slack', name: 'Slack', enabled: true, tool_count: 11, ...row });
 const slackStopped = slackRow({ last_error: DOWN, latest_attempt: { ok: false, at: '2026-12-20T12:00:00Z', error: DOWN }, latest_call: { ok: false, code: 'MCP_TIMEOUT' } });
 const slackListed = slackRow({ tool_count: 12, latest_attempt: { ok: true, at: '2026-12-20T13:00:00Z', error: '' } });
-async function stoppedCard(t) {
+async function stoppedCard(t, options = {}) {
     orderedText(t);
-    const { env, content } = world(t), sent = [], gates = [], shown = { servers: [slackStopped] };
-    env.routes.set('/api/mcp/status', async () => reply({ enabled: true, servers: shown.servers }));
+    const { env, content } = world(t), sent = [], gates = [], shown = { servers: [slackStopped], list: 'list@1' };
+    env.routes.set('/api/mcp/status', async () => reply({ enabled: true, servers: shown.servers, server_list_token: shown.list }));
     env.routes.set('/api/mcp/refresh', (_url, init) => { sent.push(JSON.parse(init.body)); const gate = deferred(); gates.push(gate); return gate.promise; });
-    const { home, answer } = listHome(t, content);
+    const { home, answer } = listHome(t, content, {}, options);
     await home.refresh();
     await settle();
     const card = content.querySelector('[data-settings-card]'), need = () => card.querySelector('[data-need-id="slack"]');
     const button = () => need().querySelector('[data-need-action]');
-    return { env, home, answer, sent, shown, need, button, count: () => card.querySelector('[data-being-count]'),
+    return { env, home, card, answer, sent, shown, need, button, count: () => card.querySelector('[data-being-count]'),
         says: () => [need().querySelector('.ui-row-title').textContent, need().querySelector('.ui-row-meta')?.textContent, button()?.textContent],
         press: async () => { await card.fire('click', { target: button() }); await settle(); },
         reply: async (body, status = 200) => { gates.at(-1).resolve({ ok: status < 400, status, json: async () => body }); await settle(); } };
@@ -1878,8 +1882,9 @@ test('a server that stopped is asked again from the card: its row says so, says 
     kept.focus();
     await c.press();
     await c.press();
-    assert.deepEqual([c.sent, c.says(), kept.getAttribute('aria-disabled')], [[{ server_id: 'slack' }], ['Slack stopped', 'Asking again...', 'Reconnect'], 'true'],
-        'one question however often it is pressed');
+    assert.deepEqual([c.sent, c.says(), kept.getAttribute('aria-disabled')], [[{ server_id: 'slack', if_unchanged: { MCP_SERVERS: 'list@1' } }], ['Slack stopped', 'Asking again...', 'Reconnect'], 'true'],
+        'one question however often it is pressed, for the list the row was drawn from');
+    assert.equal(kept.getAttribute('aria-label'), 'Reconnect: Slack', 'several servers have several of these buttons');
     assert.deepEqual([c.button() === kept, c.env.document.activeElement === kept], [true, true], 'the same button, the keyboard still on it');
     await c.reply({ server_id: 'slack', ok: false, published: true, retained_previous: true, tool_count: 11, error: DOWN });
     assert.deepEqual([c.says(), kept.getAttribute('aria-disabled')], [['Slack stopped', 'Its tools still could not be listed', 'Reconnect'], null]);
@@ -1898,6 +1903,57 @@ test('a server that stopped is asked again from the card: its row says so, says 
     await c.home.refresh();
     await settle();
     assert.equal(c.need(), null, 'the next visit is told only what waits then');
+});
+
+test('what a press was told leaves the card with the first status that says something newer, another server under that ID among it', async (t) => {
+    for (const newer of [{ servers: [{ ...slackListed, tool_count: 5, listed_at: '2026-12-20T13:30:00Z' }] }, { servers: [{ ...slackListed, enabled: false }] },
+        { servers: [{ ...slackListed, sign_in_supported: true, sign_in: { state: 'sign_in_required', reason: 'signed_out' } }] },
+        { list: 'list@2', servers: [slackRow({ name: 'Mail' })] }]) {
+        const c = await stoppedCard(t);
+        await c.press();
+        c.shown.servers = [slackListed];
+        await c.reply({ server_id: 'slack', ok: true, complete: true, published: true, tool_count: 12 });
+        assert.deepEqual(c.says(), ['Slack answers again', '12 tools', undefined]);
+        Object.assign(c.shown, newer);
+        await c.home.refresh(['tools']);
+        await settle();
+        assert.equal(c.need(), null, JSON.stringify(newer));
+    }
+    // The same for a press that did not help: a call that timed out since is another cause.
+    const c = await stoppedCard(t);
+    await c.press();
+    await c.reply({ server_id: 'slack', ok: false, published: true, retained_previous: true, tool_count: 11, error: DOWN });
+    assert.equal(c.says()[1], 'Its tools still could not be listed');
+    c.shown.servers = [{ ...slackListed, latest_call: { ok: false, code: 'MCP_TIMEOUT' } }];
+    await c.home.refresh(['tools']);
+    await settle();
+    assert.deepEqual([c.says(), c.need().querySelector('.ui-result-details')], [['Slack stopped', 'No answer in time', 'Reconnect'], null]);
+});
+
+test('servers that answer again do not count among the first rows', async (t) => {
+    const c = await stoppedCard(t), needs = c.need().closest('[data-being-needs]');
+    const others = ['docs', 'mail', 'notes'].map((id) => ({ ...slackStopped, id, name: id }));
+    c.shown.servers = [slackStopped, ...others];
+    await c.home.refresh();
+    await settle();
+    const shape = () => [needs.dataset.count, needs.querySelectorAll('[data-waits]').length, Boolean(needs.querySelector('[data-needs-more]'))];
+    assert.deepEqual(shape(), ['4', 4, true]);
+    await c.press();
+    c.shown.servers = [slackListed, ...others.slice(0, 2)];
+    await c.reply({ server_id: 'slack', ok: true, complete: true, published: true, tool_count: 12 });
+    assert.deepEqual([c.says()[0], ...shape()], ['Slack answers again', '2', 2, false], 'two wait, and nothing hides them');
+
+});
+
+test('a server named like an account\'s service holds its own button only while it is asked', async (t) => {
+    const snapshot = { daemon: { state: 'running' }, harnesses: [], quota: [], profiles: { profiles: [
+        { profile: { harness_id: 'slack', profile_id: 'fixture', enabled: true }, status: { verification: 'failed', verification_source: 'vendor' }, identity: {} }] } };
+    const c = await stoppedCard(t, { store: { reads: { accounts: 'ok' }, snapshot, everSettled: true, subscribe: () => () => {} } });
+    const needs = c.card.querySelector('[data-being-needs]');
+    const button = (kind) => needs.querySelectorAll('[data-need-action]').find((one) => one.closest('[data-needs]').dataset.needs === kind);
+    await c.card.fire('click', { target: button('mcp-server') });
+    await settle();
+    assert.deepEqual(['mcp-server', 'sign-in'].map((kind) => button(kind).getAttribute('aria-disabled')), ['true', null]);
 });
 
 test('the status decides what the card says after a press: a call that failed since, a refused question, an answer after the list was left', async (t) => {
