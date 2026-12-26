@@ -306,7 +306,7 @@ async function monthPage(t, { month = monthFacts(), stored = month?.limit_usd ??
     const snapshots = createStateSnapshotSequencer(() => {});
     const page = costsPage(t, knows ? { [MONTH]: stored } : {}, {}, { stateSnapshots: snapshots,
         state: { activePage: 'dashboard', dashboardActiveSubtab: 'costs' } });
-    const server = { month, reads: 0, answer: null };
+    const server = { month, reads: 0, answer: null, absent: stored === 'unlimited' };  // `absent`: the saved file never named a sum
     page.routes.set('/api/cost-breakdown', response(ALL_TIME));
     page.routes.set('/api/state', () => { server.reads += 1; return response({ accounting: { available: true, ...(server.month ? { month: server.month } : {}) } }); });
     const document = page.routes.get('/api/settings');
@@ -315,10 +315,11 @@ async function monthPage(t, { month = monthFacts(), stored = month?.limit_usd ??
         const body = JSON.parse(init.body);
         page.posts.push({ body });
         if (server.answer) return server.answer(body);
-        const old = page.stored[MONTH], sum = body[MONTH];
+        const [old, old_absent, sum] = [page.stored[MONTH], server.absent, body.unset ? 'unlimited' : body[MONTH]];
+        server.absent = Boolean(body.unset);
         page.stored[MONTH] = sum;  // the zone is the server's to keep: its receipt names the one key the person changed
         server.month = monthFacts(sum === 'unlimited' ? {} : { ...RULES, limit_usd: sum, left_usd: sum - 27799.996 });
-        return response({ status: 'saved', changes: { [MONTH]: { old, new: sum, token: `${MONTH}@${page.posts.length}` } } });
+        return response({ status: 'saved', changes: { [MONTH]: { old, old_absent, new: sum, token: `${MONTH}@${page.posts.length}` } } });
     });
     const text = (selector) => page.mount.querySelector(selector).textContent;
     const row = page.mount.querySelector(`[data-setting-row="${MONTH}"]`);
@@ -379,7 +380,7 @@ test('a sum goes with the page\'s zone, the first card turns to the month at onc
     assert.deepEqual([page.meta(MONTH), page.meta(TOTAL)], [rowById(MONTH).meta, 'Used when no monthly limit is set.']);
     assert.deepEqual([page.act.hidden, page.act.textContent, page.act.hasAttribute('aria-pressed')], [false, 'Remove the monthly limit', false]);
     await page.press(page.row.querySelector('[data-setting-undo]'));
-    assert.deepEqual(page.posts[1].body, { [MONTH]: 'unlimited', if_unchanged: { [MONTH]: `${MONTH}@1` } }, 'no zone goes with "no limit"');
+    assert.deepEqual(page.posts[1].body, { unset: [MONTH], if_unchanged: { [MONTH]: `${MONTH}@1` } }, 'the first sum leaves the file as it was, and no zone goes');
     assert.deepEqual([page.lead(), page.when(), page.fold()], [TODAY, null, ['Details', 'Final']]);
     assert.deepEqual([page.meta(TOTAL), page.act.hidden, how()], [rowById(TOTAL).meta, true, 'How the total and per-task limits count']);
 });
@@ -398,7 +399,7 @@ test('the monthly limit is removed by its own words and comes back by Undo; an e
     assert.equal(page.lead()[0], 'This month');
     page.server.answer = null;
     await page.press(page.act);
-    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited' });
+    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited' }, 'no zone goes with "no limit"');
     assert.deepEqual([page.line(MONTH), page.field(MONTH).value, page.act.hidden], ['Saved · was 40000 · Undo', '', true]);
     assert.deepEqual(page.lead(), TODAY);
     await page.press(page.row.querySelector('[data-setting-undo]'));
