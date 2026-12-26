@@ -263,9 +263,14 @@ def evidence_refusal(ctx: Any, address: Any) -> Any:
     Else the result of a call that did not run, with the reason."""
     from ouroboros.tools.tool_result import ToolResult
 
+    from ouroboros.tools.arg_feedback import full_row_arguments
+
     if address in (None, ""):
         return None
-    named, accounts = str(address).strip(), _accounts(ctx)
+    given = {OWNER_EVIDENCE: str(address).strip()}
+    if (refused := full_row_arguments(ctx, OWNER_EVIDENCE, given)) is not None:  # beside a call's arguments, so not yet read
+        return refused
+    named, accounts = given[OWNER_EVIDENCE], _accounts(ctx)
     row, app, refusal = _opened(ctx, named, accounts)
     if row and _shown_view(ctx, named, row, accounts, app=app)[1] > _SHOWN_CHARS:
         row, refusal = None, "that message is too long for a check to read beside the call; point at a shorter one"

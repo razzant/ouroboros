@@ -192,9 +192,10 @@ def test_a_reply_that_waits_for_its_model_says_so_where_it_was_asked(tmp_path, m
         turn = types.SimpleNamespace(_last_progress_ts=None, _event_queue=events, _current_chat_id=chat, _current_task_id=f"turn-{chat}",
                                      tools=types.SimpleNamespace(_ctx=types.SimpleNamespace(task_attempt=0)),
                                      _subagent_progress_meta=lambda _event: {})
-        for text, mark in (("The request did not reach the provider", None), ("Still waiting", {"reply_wait": "entered"}),
-                           ("Another loss", None), ("Connection restored", {"reply_wait": "recovered"})):
-            OuroborosAgent._emit_progress(turn, text, incident=mark)
+        for text, mark in (("The request did not reach the provider", ""), ("Still waiting", "entered"),
+                           ("Another loss", ""), ("Connection restored", "recovered")):
+            asked_here = {"kind": "telegram", "conversation_id": "42", "bot_id": "123", "host_address": "reply", "reply_wait": mark}
+            OuroborosAgent._emit_progress(turn, text, incident={"transport": asked_here} if mark and chat == 42 else None)
             delivery._handle_send_message(events.get_nowait(), host)
     assert [(chat, text) for chat, text, *_rest in _Rec.sent] == [(42, "💬 Still waiting"), (42, "💬 Connection restored")]
 

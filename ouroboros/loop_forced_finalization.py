@@ -27,6 +27,7 @@ import queue
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import delivery_seal
+from ouroboros.chat_chain import written_out  # as the loop writes the short row ids of an ordinary answer out
 from ouroboros.deadline_utils import owner_deadline_exhausted
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros._usage_wait import receiver_abandonable
@@ -948,7 +949,7 @@ def _call_forced_model_once(
                             round_idx=ctx.round_idx, usage=ctx.accumulated_usage)
         from ouroboros.own_time_seed import spend_offer  # its own physical request spends a one-time fact, as a round's
         spend_offer(owner_ctx, _loop().last_physical_attempt_capture())
-    return str((final_msg or {}).get("content") or "").strip()
+    return written_out(owner_ctx, str((final_msg or {}).get("content") or "").strip())
 
 
 def _publish_model_forced_candidate(
@@ -1181,10 +1182,10 @@ def _forced_fallback_result(
             )
             return candidate.full_text, ctx.accumulated_usage, llm_trace
 
-    # Model bytes stay exact; a host notice quoting a provider sanitized that quote where
-    # it was composed (``loop_transport``).
+    # Model bytes stay exact but for short row ids, as in any answer; a host notice quoting a provider sanitized that
+    # quote where it was composed (``loop_transport``).
     quoted = quoted_kept_answer(ctx) if host_line else ""
-    fallback_text += quoted
+    fallback_text = written_out(tool_ctx, fallback_text) + quoted
     candidate = _publish_model_forced_candidate(ctx, llm_trace, fallback_text, reason_code, quotes_prior=bool(quoted))
     if fallback_is_retained_model_text:
         ctx.accumulated_usage["_best_effort_extracted"] = True

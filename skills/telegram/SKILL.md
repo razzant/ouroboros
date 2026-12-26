@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.23
+version: 1.6.24
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -272,8 +272,8 @@ its whole tree: `$3.42` when final, `up to $3.42` while costs may still arrive,
 `Tracked:` when some step has no price; an unknown cost adds nothing.
 The bridge sends Wrap up's saved-work receipt, which the host types as a terminal
 receipt, even with progress mirroring off; other card rows still follow that toggle.
-So it does the host's two lines about a reply asked for here whose model is out of reach:
-that it waits, once a minute of redials has not helped, and that the model answers again.
+So it does the host's lines about a reply asked for here that waits for its model: what it
+waits for, what the owner can do, and once that the model answers again.
 The bridge sends no finish notification for a run that finished quietly.
 The bridge paints the Mini App's connecting page in the interface's light or dark:
 the Mini App's saved Light or Dark, else Telegram's own, as the page that follows it does.
@@ -282,7 +282,7 @@ Ouroboros's own technical notes included, arrive without sound, every authored m
 stays its own message, and only a one-message progress note is replaced, by the next one
 of its task episode and reply origin (Continue episodes stay separate). If an older read of the
 same run arrives during that episode, it neither replaces the note nor creates a new one.
-Questions, files and problems keep their sound. A question card is the
+Questions, files, problems and a reply that waits for the owner keep their sound. A question card is the
 answer's receipt: it shows the answer Ouroboros recorded, never the words or option sent
 from here, and whether its delivery is saved for the task, pending or unknown; no line
 says the task read it. A tap also gets a toast. A tap or a reply gets one message

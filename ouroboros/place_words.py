@@ -121,8 +121,10 @@ def _can_stay(ctx: Any, root: Any, address: str) -> str:
     the word covers more than this call is the mind's to judge."""
     if not address:
         return ""
+    from ouroboros.chat_chain import full_addresses
     from ouroboros.owner_citation import row_at
 
+    address = full_addresses(root, address)
     place = next(filter(lambda place: _own_place(ctx, place), places.place_records(root).places.values()), None)
     if place is None or any(address in note.text for note in place.notes) or row_at(ctx, address)[0] is None:
         return ""

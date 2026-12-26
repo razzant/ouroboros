@@ -7,7 +7,7 @@ account for every escaped character, without keeping its words in the map.
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
 from ouroboros.memory_view_work import (works, folded_work_rows, task_gists_before_work_lines, told_by_count, snapshot_works,
                                         work_folds)
-from ouroboros.memory_view_account import without_acceptances
+from ouroboros.memory_view_account import counted_changes
 from ouroboros.memory_view_conversation_forms import folds
 from ouroboros.memory_view_parts import standing_story
 
@@ -198,9 +198,9 @@ def _rendered_changes(kind, form, source):
     """Readers of the signed changes the drawn form prints, never their words: a record's ``fixes`` where
     ``_fix_lines`` runs, an account's ``told_fixes`` and its sources' later changes (``account_lines``).
     A nested change keeps both readers: the change's, and the frozen revision its citing edge names
-    (``source_change_lines``); a directly cited draft's later acceptance names its decision where captured."""
-    if form in ("lead", "opening"):  # beside a first sentence my acceptances are one count, never printed each
-        source = without_acceptances(source)[0]
+    (``source_change_lines``). What stands as one count (``counted_changes``) is named by that count's own reader."""
+    if source.get("kind") in ("account", "telling"):  # what stands beside this form as one count is not printed each
+        source = counted_changes(source, short=form in ("lead", "opening"))[0]
     if form != "address" and (kind == "story_record" or kind == "room_record" and "stamp" in source):
         changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
         if source.get("kind") != "telling":  # a telling's held records stand beside it as an account's sources do
@@ -218,12 +218,9 @@ def _rendered_changes(kind, form, source):
                     for n in range(printed)]
         if src.get("status_now") == "rejected" and src.get("status") != "rejected":
             changes.append(_change("rejection", src.get("rejection_id"), ident))
-        elif src.get("status") == "draft" and src.get("status_now") == "accepted":
-            changes.append(_change("acceptance", src.get("acceptance_id"), ident,
-                                   "Snapshot predates the captured acceptance id; only the accepted source is named."))
         for nested in src.get("nested_changes") or ():
             event = nested.get("event") or {}
-            name = "correction" if event.get("kind") == "correction" else "acceptance" if event.get("accepted") else "rejection"
+            name = "correction" if event.get("kind") == "correction" else "rejection"
             member = str(nested.get("source_id"))
             cited = ({"read": {"tool": "memory_read", "arguments": {"node_id": member, "revision": nested["revision"]}}}
                      if nested.get("revision") else
@@ -475,7 +472,8 @@ def _count_forms(snapshot, level):
             if step == "F5" and entry["id"] in gone.get(step, ()):
                 add("emergency", label + " pointers", 1, 1)
             elif entry["id"] in gone.get("F5l" if step == "F5" else step, ()):
-                lead = "lead_rule" in entry and bool(entry.get("text", "").strip())
+                lead = ("lead_rule" in entry and entry.get("kind") != "account"  # one sentence tells no months
+                        and bool(entry.get("text", "").strip()))
                 lines = _kept(snapshot, ("label lines", step, id(entry)), lambda: len(
                     (mv._page_label(entry) if step == "F5" else mv._note_pointer(entry)).splitlines()))
                 add("retold" if lead else "emergency", label + (" leads" if lead else " openings"), lines, 1)
