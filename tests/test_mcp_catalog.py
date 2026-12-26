@@ -976,17 +976,47 @@ def test_a_local_refusal_before_sending_is_not_a_server_failure_but_a_timeout_is
     assert call_now() == opened
 
 
-def test_a_call_mark_never_rewrites_the_published_catalog_and_a_new_listing_keeps_the_mark():
+def test_a_call_mark_never_rewrites_the_published_catalog():
     manager = publisher()
     assert manager.refresh_server("demo")["published"]
     catalog = mcp_catalog.catalog_path("demo")
     published = catalog.stat().st_mtime_ns, catalog.read_bytes()
     assert call_with(manager, TimeoutError("slow")).code == "MCP_TIMEOUT"
-    mark = call_now()
-    assert mark["ok"] is False  # the call is dated...
+    assert call_now()["ok"] is False  # the call is dated...
     assert (catalog.stat().st_mtime_ns, catalog.read_bytes()) == published  # ...and the server's listing is untouched
-    assert manager.refresh_server("demo")["published"] and catalog.read_bytes() != published[1]
-    assert call_now() == mark  # a new listing does not erase it
+
+
+def test_a_complete_listing_ends_an_older_series_of_unanswered_calls_and_the_same_stop_opens_a_new_one():
+    from ouroboros.tools.tool_result import ToolResult
+
+    def row():
+        return manager.status_payload()["servers"][0]
+
+    async def partial(cfg, timeout):
+        return [*listing("ping"), {"_pagination_truncated": True}]
+
+    manager = publisher()
+    whole = manager._async_list_tools
+    assert manager.refresh_server("demo")["published"]
+    call_with(manager, TimeoutError("slow"))
+    first = call_now()
+    assert first["ok"] is False
+    fail(manager)
+    manager._async_list_tools = partial
+    assert manager.refresh_server("demo")["partial"] and call_now() == first  # neither says that the server answers
+    manager._async_list_tools = whole
+    assert manager.refresh_server("demo")["published"] and call_now() is None and "latest_call" not in row()
+    call_with(manager, TimeoutError("slow"))  # the same kind of failure as before
+    again = row()["latest_call"]
+    assert again["ok"] is False and again["since"] >= row()["listed_at"]  # seen, with its own start
+    cfg = manager.server_config("demo")
+    later = {"ok": False, "code": "MCP_ERROR", "method": "ping", "at": "2999-01-01T00:00:00+00:00"}
+    assert mcp_catalog.record_call(cfg, **later)  # another process saw the server stop after this listing answered
+    assert manager.refresh_server("demo")["published"] and call_now()["at"] == later["at"]
+    mcp_catalog.calls_path("demo").unlink()
+    call_with(manager, ToolResult(status="ok", code="OK", text="pong"))
+    answered = call_now()
+    assert manager.refresh_server("demo")["published"] and call_now() == answered  # an answering server stays so
 
 
 def test_a_call_record_goes_with_its_server_at_a_configuration_event():
