@@ -90,7 +90,7 @@ test('an account Google refuses where it runs is no sign-in need on the home, an
     assert.equal(homeAnswers({ accounts: accounts([expired, abroad]) }).accounts.owner, true);
 });
 
-test('a tool server that needs sign-in is a row; unreadable MCP status is named apart from the skills count', () => {
+test('a tool server that waits for the owner is a row with its cause and its one button; unreadable MCP status is named apart from the skills count', () => {
     const servers = [
         { id: 'journalbox', name: 'Journalbox', enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required', reason: 'expired' } },
         { id: 'docs', name: 'Docs', enabled: true, tool_count: 0, sign_in: { state: 'signed_in', reason: 'insufficient_scope', required_scope: 'write' } },
@@ -99,10 +99,14 @@ test('a tool server that needs sign-in is a row; unreadable MCP status is named 
         { id: 'local', enabled: true, tool_count: 0, code: 'MCP_CONFIG_ERROR' },
     ];
     const rows = needRows({ tools: { enabled: true, servers } });
-    assert.deepEqual(kinds(rows), ['tool-sign-in:journalbox', 'tool-sign-in:docs']);
-    // Its old address: Settings opens it in Extensions › MCP servers, with Back to Settings (settings.js).
-    assert.deepEqual([rows[0].text, rows[0].open, rows[0].owner], ['MCP server Journalbox needs sign-in', 'tools/journalbox', true]);
-    assert.deepEqual(needRows({ tools: { enabled: true, servers: servers.slice(2) } }), []);
+    assert.deepEqual(kinds(rows), ['mcp-server:journalbox', 'mcp-server:docs', 'mcp-server:local']);
+    // A sign-in and a correction are done on the server's page. Its old address: Settings opens it in Extensions › MCP
+    // servers, with Back to Settings (settings.js).
+    assert.deepEqual(rows.map((row) => [row.text, row.note, row.action, row.open, row.owner]), [
+        ['Journalbox stopped', 'The sign-in expired', 'Sign in again', 'tools/journalbox', true],
+        ['Docs needs more access', '', 'Sign in again', 'tools/docs', true],
+        ['local stopped', 'Its saved settings could not be loaded', 'Open', 'tools/local', true]]);
+    assert.deepEqual(needRows({ tools: { enabled: true, servers: servers.slice(2, 4) } }), []);
     // A status that could not be read is no line of the card: the Extensions row says it was not checked.
     assert.deepEqual(needRows({ tools: null }), []);
     assert.deepEqual(homeAnswers({ tools: null })['page:skills'], { text: 'MCP status unavailable', owner: false });
@@ -111,16 +115,21 @@ test('a tool server that needs sign-in is a row; unreadable MCP status is named 
     assert.deepEqual(homeAnswers({ skills, tools: null })['page:skills'], { text: '2 skills · MCP status unavailable', owner: false });
     assert.equal(homeAnswers({ tools: null }).tools, undefined, 'Settings has no Tools row now');
     // A server waiting for its sign-in is the owner's move on Extensions' one door.
-    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers } })['page:skills'], { text: '3 of 5 MCP servers on · 1 failing', owner: true });
+    assert.deepEqual(homeAnswers({ tools: { enabled: true, servers } })['page:skills'],
+        { text: '2 servers stopped · 3 of 5 MCP servers on · 1 needs sign-in', owner: true });
     assert.deepEqual(needRows({ tools: undefined }), []);
     assert.deepEqual(needRows({ tools: { enabled: true, sdk_available: false, servers } }), []);
-    // A failing or silent server is a fact on Extensions' door, never a row of the card; signed out on purpose is neither.
-    const trouble = [{ id: 'notes', name: 'Notes', enabled: true, tool_count: 0, last_error: 'HTTP 502' },
+    // A server whose list failed or that did not answer is asked again right here; signed out on purpose is no need.
+    const trouble = [{ id: 'notes', name: 'Notes', enabled: true, tool_count: 0, last_error: 'HTTP 502', latest_attempt: { ok: false, error: 'HTTP 502' } },
         { id: 'keyed_api', name: 'Keyed', enabled: true, tool_count: 2, latest_call: { ok: false, code: 'MCP_ERROR', at: '2026-12-20T10:00:00Z' } },
         { id: 'docs', name: 'Docs', enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required', reason: 'signed_out' } }];
-    assert.deepEqual(needRows({ tools: { enabled: true, servers: trouble } }), []);
+    assert.deepEqual(needRows({ tools: { enabled: true, servers: trouble } }).map((row) => [row.text, row.note, row.action, row.open, Boolean(row.mend)]), [
+        ['Notes stopped', 'Its tools could not be listed', 'Reconnect', undefined, true],
+        ['Keyed stopped', 'The server could not be reached or refused the call', 'Reconnect', undefined, true]]);
     assert.deepEqual(homeAnswers({ tools: { enabled: true, servers: trouble } })['page:skills'],
-        { text: '3 of 3 MCP servers on · 1 failing · 1 not answering', owner: false });
+        { text: '2 servers stopped · 3 of 3 MCP servers on', owner: true });
+    assert.deepEqual(homeAnswers({ skills, tools: { enabled: true, servers: [trouble[0], trouble[2]] } })['page:skills'],
+        { text: 'Notes stopped · 2 skills · 2 of 2 MCP servers on', owner: true }, 'the one that stopped is named, before what is counted');
 });
 
 test('saved settings that wait for a restart are one row; a local model\'s pending change is its own, not a restart', () => {
@@ -436,13 +445,13 @@ test('each page-module case is an entry with its action, and the Extensions row 
     assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'] })), { text: '1 skill · 1 needs you', owner: true });
     assert.deepEqual(door(moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] })), { text: '1 skill · 2 need you', owner: true },
         'two modules of one skill are two cases');
-    assert.deepEqual(door(moduleFacts(), signIn), { text: '1 skill · 1 of 1 MCP server on', owner: true }, 'a sign-in keeps its own mark');
-    assert.deepEqual(door(moduleFacts({ held: ['voice:tts'] }), signIn), { text: '1 skill · 1 of 1 MCP server on · 1 needs you', owner: true });
+    assert.deepEqual(door(moduleFacts(), signIn), { text: '1 skill · 1 of 1 MCP server on · 1 needs sign-in', owner: true }, 'a sign-in keeps its own mark');
+    assert.deepEqual(door(moduleFacts({ held: ['voice:tts'] }), signIn), { text: '1 skill · 1 of 1 MCP server on · 1 needs sign-in · 1 needs you', owner: true });
     assert.deepEqual(homeAnswers({ pageModules: moduleFacts({ held: ['voice:tts'] }) })['page:skills'], { text: '1 needs you', owner: true },
         'a case is known in this page before any read');
 
     const rows = needRows({ tools: signIn, pageModules: moduleFacts({ faults: ['voice:stt'], held: ['voice:tts'] }) });
-    assert.deepEqual(kinds(rows), ['tool-sign-in:journalbox', 'page-module:voice:stt@r1', 'page-module:voice:tts@r1'], 'sign-in keeps its entry');
+    assert.deepEqual(kinds(rows), ['mcp-server:journalbox', 'page-module:voice:stt@r1', 'page-module:voice:tts@r1'], 'sign-in keeps its entry');
     assert.deepEqual(rows.slice(1).map((row) => [row.owner, row.text, row.note, row.action, row.skill, row.start?.key, row.start?.revision]), [
         [true, 'stt (Voice) stopped working', 'boom', 'Open', 'voice', undefined, undefined],
         [true, 'tts (Voice) did not start', 'Held back: the page stopped while this was starting last time.', 'Start it', undefined, 'voice:tts', 'r1'],
@@ -1596,8 +1605,8 @@ test('the MCP servers status writer updates Extensions\' door beside another pag
     const before = [...env.calls];
     pending.resolve(reply(status(true)));  // the page's completed status is stored by refreshStatus
     await settle();
-    assert.equal(answer('page:skills'), '1 skill · 1 of 1 MCP server on');
-    assert.ok(content.querySelector('[data-needs="tool-sign-in"]'));
+    assert.equal(answer('page:skills'), '1 skill · 1 of 1 MCP server on · 1 needs sign-in');
+    assert.ok(content.querySelector('[data-needs="mcp-server"]'));
     assert.deepEqual(env.calls, before, 'adopting the completed status starts no request');
     const late = deferred();
     env.routes.set('/api/mcp/status', () => late.promise);
@@ -1614,7 +1623,7 @@ test('the MCP servers status writer updates Extensions\' door beside another pag
     env.routes.set('/api/mcp/status', () => recovery.promise);
     const reopened = home.refresh(['tools']);
     assert.equal(answer('page:skills'), '1 skill · MCP status unavailable', 'use the shared completed failure before the new read settles');
-    assert.equal(content.querySelector('[data-needs="tool-sign-in"]'), null, 'no flash of the old sign-in need');
+    assert.equal(content.querySelector('[data-needs="mcp-server"]'), null, 'no flash of the old sign-in need');
     recovery.resolve(reply(status(false)));
     await reopened;
     assert.equal(answer('page:skills'), '1 skill · 0 of 1 MCP server on', 'the status updates when the new read answers');
@@ -1838,6 +1847,83 @@ test('another dictionary says the open page\'s answer again on its Settings row,
     home.dispose();
     language({ language: 'en', english: true });
     assert.deepEqual([answer('storage'), total.textContent], ['байт: 23', '23 bytes'], 'a disposed home paints nothing');
+});
+
+// A server that stopped, its one button on the card (mcp_mend.js): the same row from the press to the answer.
+const DOWN = 'ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception) [ConnectError: All connection attempts failed]';
+const slackRow = (row) => ({ id: 'slack', name: 'Slack', enabled: true, tool_count: 11, ...row });
+const slackStopped = slackRow({ last_error: DOWN, latest_attempt: { ok: false, at: '2026-12-20T12:00:00Z', error: DOWN }, latest_call: { ok: false, code: 'MCP_TIMEOUT' } });
+const slackListed = slackRow({ tool_count: 12, latest_attempt: { ok: true, at: '2026-12-20T13:00:00Z', error: '' } });
+async function stoppedCard(t) {
+    orderedText(t);
+    const { env, content } = world(t), sent = [], gates = [], shown = { servers: [slackStopped] };
+    env.routes.set('/api/mcp/status', async () => reply({ enabled: true, servers: shown.servers }));
+    env.routes.set('/api/mcp/refresh', (_url, init) => { sent.push(JSON.parse(init.body)); const gate = deferred(); gates.push(gate); return gate.promise; });
+    const { home, answer } = listHome(t, content);
+    await home.refresh();
+    await settle();
+    const card = content.querySelector('[data-settings-card]'), need = () => card.querySelector('[data-need-id="slack"]');
+    const button = () => need().querySelector('[data-need-action]');
+    return { env, home, answer, sent, shown, need, button, count: () => card.querySelector('[data-being-count]'),
+        says: () => [need().querySelector('.ui-row-title').textContent, need().querySelector('.ui-row-meta')?.textContent, button()?.textContent],
+        press: async () => { await card.fire('click', { target: button() }); await settle(); },
+        reply: async (body, status = 200) => { gates.at(-1).resolve({ ok: status < 400, status, json: async () => body }); await settle(); } };
+}
+
+test('a server that stopped is asked again from the card: its row says so, says why it did not help and keeps the button, and says "answers again" only once the server gave its list', async (t) => {
+    const c = await stoppedCard(t);
+    assert.deepEqual([c.says(), c.answer('page:skills')], [['Slack stopped', 'No answer in time', 'Reconnect'], 'Slack stopped · 1 skill · 1 of 1 MCP server on']);
+    assert.deepEqual([c.sent, c.count().textContent], [[], 'One thing needs you'], 'showing the home asks nothing');
+    const kept = c.button();
+    kept.focus();
+    await c.press();
+    await c.press();
+    assert.deepEqual([c.sent, c.says(), kept.getAttribute('aria-disabled')], [[{ server_id: 'slack' }], ['Slack stopped', 'Asking again...', 'Reconnect'], 'true'],
+        'one question however often it is pressed');
+    assert.deepEqual([c.button() === kept, c.env.document.activeElement === kept], [true, true], 'the same button, the keyboard still on it');
+    await c.reply({ server_id: 'slack', ok: false, published: true, retained_previous: true, tool_count: 11, error: DOWN });
+    assert.deepEqual([c.says(), kept.getAttribute('aria-disabled')], [['Slack stopped', 'Listing failed. The previous tool list was kept.', 'Reconnect'], null]);
+    assert.equal(c.need().querySelector('.ui-result-details').textContent, DOWN);
+    assert.equal(c.count().textContent, 'One thing needs you');
+
+    await c.press();
+    c.shown.servers = [slackListed];
+    await c.reply({ server_id: 'slack', ok: true, complete: true, published: true, tool_count: 12 });
+    assert.deepEqual(c.says(), ['Slack answers again', '12 tools', undefined], 'the count that listing returned');
+    assert.equal(c.need().querySelector('.status-mark').dataset.hue, 'ok');
+    assert.deepEqual([c.count().hidden, c.answer('page:skills')], [true, '1 skill · 1 of 1 MCP server on'], 'nothing waits for the owner any more');
+    await c.home.refresh(['places']);
+    assert.ok(c.need(), 'a neighbour read again takes nothing of it');
+    c.home.hide();
+    await c.home.refresh();
+    await settle();
+    assert.equal(c.need(), null, 'the next visit is told only what waits then');
+});
+
+test('the status decides what the card says after a press: a call that failed since, a refused question, an answer after the list was left', async (t) => {
+    const c = await stoppedCard(t);
+    await c.press();
+    c.shown.servers = [{ ...slackListed, latest_call: { ok: false, code: 'MCP_ERROR' } }];
+    await c.reply({ server_id: 'slack', ok: true, complete: true, published: true, tool_count: 12 });
+    assert.deepEqual(c.says(), ['Slack stopped', 'The server could not be reached or refused the call', 'Reconnect'], 'never said to answer beside that');
+    await c.press();
+    await c.reply({ ok: false, code: 'MCP_SETTINGS_CHANGED', error: 'MCP settings changed.' }, 409);
+    assert.equal(c.says()[1], 'Nothing was done: the server list changed elsewhere. Check the current settings, then try again.', 'changed settings, not the server\'s failure');
+    // The press found out that the sign-in ended: the row turns into that act, on the server's page.
+    await c.press();
+    c.shown.servers = [slackRow({ sign_in_supported: true, sign_in: { state: 'sign_in_required', reason: 'token_rejected' }, latest_attempt: { ok: false, error: 'MCPAuthRequired' } })];
+    await c.reply({ server_id: 'slack', ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'token_rejected' });
+    assert.deepEqual(c.says(), ['Slack stopped', 'The provider no longer accepts the sign-in', 'Sign in again']);
+    c.shown.servers = [slackStopped];
+    await c.home.refresh();
+    await settle();
+    await c.press();
+    c.home.hide();
+    c.shown.servers = [slackListed];
+    await c.reply({ server_id: 'slack', ok: true, complete: true, published: true, tool_count: 12 });
+    await c.home.refresh();
+    await settle();
+    assert.equal(c.need(), null, 'an answer for a list that was left is no news of the next visit');
 });
 
 test('what waits for the owner is said again in place: another dictionary, a neighbour or a cause that comes keeps the button the keyboard is on', async (t) => {

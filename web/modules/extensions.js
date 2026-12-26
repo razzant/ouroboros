@@ -28,7 +28,7 @@ import { markView, paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 // The registry pages this section opens: each registers its family when it is imported (settings_pages.js).
 import { refreshStatus, retireMcpStatusRead } from './mcp_settings.js';
-import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, troubleFacts } from './mcp_recovery.js';
+import { configuredServerCount, mcpServerOn, serverFacts } from './mcp_recovery.js';
 import './settings_extension_forms.js';
 
 const PLACE = 'skills';   // the registry id (pages.js), the address every other module already uses
@@ -46,9 +46,8 @@ export const EXTENSIONS_PAGES = Object.freeze([
 const VIEWS = new Set(['installed', 'browse', 'sources']);
 export { extensionsPageOf };
 
-/** The MCP servers row's answer from the passive status read (`GET /api/mcp/status`): a server whose configuration
- *  could not be loaded has no runtime facts and is not on; a server that waits for a sign-in is the owner's move; one
- *  failing or not answering is said as a fact, its page says what to do. */
+/** The MCP servers row's answer from the passive status read (`GET /api/mcp/status`): what stopped first, then how many are
+ *  on (a server whose configuration could not be loaded has no runtime facts and is not) and the rest (serverFacts). */
 export function mcpServersAnswer(tools) {
     if (tools === null) return { text: fmt('Not checked'), owner: false };
     if (!tools || typeof tools !== 'object') return null;
@@ -56,11 +55,9 @@ export function mcpServersAnswer(tools) {
     if (tools.sdk_available === false) return { text: fmt('MCP client unavailable'), owner: false };
     const servers = Array.isArray(tools.servers) ? tools.servers : [];
     if (!servers.length) return { text: fmt('None yet'), owner: false };
-    const on = servers.filter(mcpServerOn).length;
-    const waiting = servers.filter(mcpNeedsSignIn).length;
-    const words = fmt('{on} of {n} on', { on, n: configuredServerCount(servers) });
-    const signIn = waiting ? fmt(waiting === 1 ? '{n} needs sign-in' : '{n} need sign-in', { n: waiting }) : '';
-    return { text: [words, signIn, ...troubleFacts(servers)].filter(Boolean).join(' · '), owner: waiting > 0 };
+    const words = fmt('{on} of {n} on', { on: servers.filter(mcpServerOn).length, n: configuredServerCount(servers) });
+    const { owner, stopped, rest } = serverFacts(servers);
+    return { text: [stopped, words, ...rest].filter(Boolean).join(' · '), owner };
 }
 
 /** The Skills row's answer: how many are installed and how many wait for the owner (the Needs you filter's count). */

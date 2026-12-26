@@ -5,8 +5,8 @@ import { fmt } from '../modules/i18n.js';
 import { overlayPage } from './helpers/overlay_page.js';
 import { hushLine, pressFor, readLine, receiptOf, takeLine } from '../modules/mcp_receipts.js';
 import { LIST_CHANGED, MCP_ADD_ENTRY, MCP_ADD_PATH, STEP_STALE, TWINS_FIX, UNSAVED_SIGN_IN, finishedSignIn, fixHint, listChanged, listingOutcome,
-    mcpNeedsSignIn, mcpServerOn, mcpServerPath, mcpServerPlace, mcpTrouble, refreshOutcome, returnAddressHtml, returnAddressOf, signInOutcome,
-    signInRefusal, signInResultHtml, signInSaid, signInSlotHtml, signInView, signInWords, statusWords, stepStale, troubleFacts, twinsHtml } from '../modules/mcp_recovery.js';
+    mcpMove, mcpServerOn, mcpServerPath, mcpServerPlace, refreshOutcome, returnAddressHtml, returnAddressOf, serverFacts, signInOutcome,
+    signInRefusal, signInResultHtml, signInSaid, signInSlotHtml, signInView, signInWords, statusWords, stepStale, twinsHtml } from '../modules/mcp_recovery.js';
 
 // Fictional servers: a remote one that signs in here, one whose headers carry a key, a local program, a skill's server.
 const on = (row) => ({ id: 'notes', enabled: true, transport: 'streamable_http', tool_count: 2, last_error: null, ...row });
@@ -106,31 +106,74 @@ test('a sign-in the status offers: its state, why it waits, and none where the s
     assert.equal(signInView(needed).begun, false, 'nothing begun');
 });
 
-test('needing a sign-in is the owner\'s move; signing out on purpose is not, and a failure or a silence is a fact', () => {
-    const needed = on({ sign_in: { state: 'sign_in_required', reason: 'expired' } });
-    assert.equal(mcpNeedsSignIn(needed), true);
-    assert.equal(mcpNeedsSignIn(on({ sign_in: { state: 'signed_in', reason: 'insufficient_scope' } })), true);
-    assert.equal(mcpNeedsSignIn(on({ sign_in: { state: 'sign_in_required', reason: 'signed_out' } })), false, 'the owner\'s own choice');
-    assert.equal(mcpNeedsSignIn({ ...needed, enabled: false }), false, 'a server that is off');
-    assert.equal(mcpNeedsSignIn({ ...needed, code: 'MCP_CONFIG_ERROR' }), false);
-    assert.equal(mcpServerOn({ ...needed, code: 'MCP_ID_AMBIGUOUS' }), false);
-    const failing = on({ last_error: 'connection refused' });
-    // `latest_call` as ouroboros/mcp_catalog.py marks it: `ok` false is a call the server did not answer.
-    const silent = on({ latest_call: { ok: false, code: 'MCP_TIMEOUT', method: 'search', at: '2026-12-20T15:00:00Z',
-        since: '2026-12-20T14:00:00Z' } });
-    assert.deepEqual([failing, on({ latest_attempt: { ok: false } }), on({ skill_error: 'off' })].map(mcpTrouble), ['failed', 'failed', 'failed']);
-    assert.equal(mcpTrouble(silent), 'unanswered');
-    assert.equal(mcpTrouble(on({ latest_call: { ok: false, code: 'MCP_ERROR', at: '2026-12-20T15:00:00Z' } })), 'unanswered', 'no connection');
-    // An answer that reports an error is an answer; a mark without `ok` says nothing.
-    assert.equal(mcpTrouble(on({ latest_call: { ok: true, code: '', at: '2026-12-20T15:00:00Z' } })), '');
-    assert.equal(mcpTrouble(on({ latest_call: { at: '2026-12-20T15:00:00Z' } })), '');
-    assert.equal(mcpTrouble({ ...silent, last_error: 'HTTP 502' }), 'failed', 'one fact per server, its listing first');
-    assert.equal(mcpTrouble({ ...failing, sign_in: { state: 'sign_in_required', reason: 'expired' } }), '', 'its sign-in speaks for it');
-    assert.equal(mcpTrouble({ ...failing, enabled: false }), '');
-    assert.deepEqual(troubleFacts([failing, failing, silent, needed, on({})]), ['2 failing', '1 not answering']);
-    assert.deepEqual(troubleFacts([on({}), needed]), []);
-    assert.deepEqual(troubleFacts([on({ latest_attempt: { partial: true } }), on({ publication_error: 'I/O' }),
-        on({ code: 'MCP_ID_AMBIGUOUS' })]), ['3 failing']);
+// A listing that failed and a call that got no answer, as the status row gives them (ouroboros/mcp_catalog.py): `latest_attempt.ok`
+// and `latest_call.ok` false; the library's own words are in `error` and `last_error`.
+const DOWN = 'ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception) [ConnectError: All connection attempts failed]';
+const unlisted = { listed_at: '2026-12-20T09:00:00Z', latest_attempt: { ok: false, at: '2026-12-20T14:00:00Z', error: DOWN, partial: false }, last_error: DOWN };
+const silent = (code) => ({ latest_call: { ok: false, code, at: '2026-12-20T15:00:00Z', since: '2026-12-20T14:00:00Z' } });
+const ended = (reason) => ({ sign_in_supported: true, sign_in: { state: 'sign_in_required', reason } });
+
+test('a server that does not work is said in one fact, with its cause in plain words and the one act its cause allows', () => {
+    const slack = (row) => mcpMove(on({ id: 'slack', name: 'Slack', ...row }));
+    const cases = [
+        // It did not answer, or its list failed: it is asked again. A call that got no answer says more than a list that failed.
+        [unlisted, 'its tools could not be listed', 'reconnect', 'Reconnect'],
+        [silent('MCP_TIMEOUT'), 'no answer in time', 'reconnect', 'Reconnect'],
+        [silent('MCP_ERROR'), 'the server could not be reached or refused the call', 'reconnect', 'Reconnect'],
+        [silent('MCP_SOMETHING_NEW'), 'no answer', 'reconnect', 'Reconnect'],
+        [{ ...unlisted, ...silent('MCP_ERROR') }, 'the server could not be reached or refused the call', 'reconnect', 'Reconnect'],
+        // Its sign-in ended: that is the act, whatever else fails with it.
+        [{ ...ended('expired'), ...silent('MCP_AUTH_REQUIRED') }, 'the sign-in expired', 'sign_in', 'Sign in again'],
+        [{ ...ended('refresh_rejected'), ...unlisted }, 'the provider no longer accepts the sign-in', 'sign_in', 'Sign in again'],
+        // Something has to be corrected, and no press of a button does that.
+        [{ code: 'MCP_CONFIG_ERROR', tool_count: 0, last_error: 'MCP_CONFIG_ERROR: unsupported transport' }, 'its saved settings could not be loaded', 'open', 'Open'],
+        [{ code: 'MCP_ID_AMBIGUOUS', tool_count: 0, configured_count: 2 }, '2 saved servers use this ID, so none of them runs', 'open', 'Open'],
+        [{ code: 'MCP_ID_AMBIGUOUS', tool_count: 0 }, 'more than one saved server uses this ID, so none of them runs', 'open', 'Open'],
+        [{ transport: 'stdio', skill: 'slack_skill', skill_error: 'MCP_SKILL_UNAVAILABLE: disabled', ...unlisted }, 'its skill can’t run it now', 'open', 'Open'],
+    ];
+    for (const [row, why, act, button] of cases) {
+        assert.deepEqual(slack(row), { said: 'Slack stopped', fact: 'Stopped', why, act, button, stopped: true }, JSON.stringify(row));
+        const words = Object.values(slack(row)).join(' ');
+        assert.doesNotMatch(words, /tools? off|\d+ tools?\b|since|ago/, 'a failed list keeps the last tools, and times stand among the facts of its page');
+        assert.doesNotMatch(words, /MCP_|TaskGroup/, 'codes and library text stay behind Details');
+    }
+    assert.equal(mcpMove(on({ id: 'files', name: '', ...unlisted })).said, 'files stopped', 'a server without a name by its ID');
+    // Waiting for a first sign-in or for more access, it has not stopped, and a first sign-in is no "again".
+    const { why: _none, ...first } = slack(ended('not_signed_in'));
+    assert.deepEqual(first, { said: 'MCP server Slack needs sign-in', fact: 'Sign-in needed: not signed in yet', act: 'sign_in', button: 'Sign in' });
+    assert.deepEqual([slack(ended('')).fact, slack(ended('some_new_reason')).button], ['Sign-in needed', 'Sign in']);
+    const more = slack({ sign_in_supported: true, sign_in: { state: 'signed_in', reason: 'insufficient_scope' } });
+    assert.deepEqual([more.said, more.fact, more.act, more.button, more.stopped], ['Slack needs more access', 'Signed in; a call needs more access', 'sign_in', 'Sign in again', undefined]);
+});
+
+test('a server that works, is off or was signed out on purpose waits for nothing; one whose list came with a note answers, and no press mends that', () => {
+    const none = (row, options) => assert.equal(mcpMove(row, options), null, JSON.stringify([row, options]));
+    none(null);
+    none(on({}));
+    none(on({ latest_call: { ok: true, code: '', at: '2026-12-20T15:00:00Z' } }));  // an answer that reports an error is an answer
+    none(on({ latest_call: { at: '2026-12-20T15:00:00Z' } }));
+    const down = on({ ...unlisted, ...silent('MCP_ERROR') });
+    none({ ...down, enabled: false });
+    none(down, { enabled: false });  // switched off since the status was read
+    none(down, { envelope: { enabled: false, sdk_available: true } });
+    none(down, { envelope: { enabled: true, sdk_available: false } });
+    none({ ...down, code: 'MCP_CONFIG_ERROR', enabled: false });
+    none(on({ ...ended('signed_out'), ...unlisted }));
+    // The listing itself was answered. Its note, its limit of pages or a full disk would be there after every press.
+    const answered = { listed_at: '2026-12-20T14:00:00Z', latest_attempt: { ok: true, at: '2026-12-20T14:00:00Z', error: '', partial: false } };
+    const noted = [on({ ...answered, last_error: 'MCP_SCHEMA_OPTIONAL_DROPPED: search (format)' }),
+        on({ latest_attempt: { ok: true, partial: true } }), on({ ...answered, publication_error: 'No space left on device' })];
+    noted.forEach((row) => none(row));
+
+    // The summaries: what stopped comes first, by name when it is one; what no press mends is a fact beside it.
+    assert.deepEqual(serverFacts([on({}), ...noted]), { owner: false, stopped: '', rest: ['3 failing'] });
+    assert.deepEqual(serverFacts([on({}), on({ name: 'Slack', ...unlisted }), noted[0]]), { owner: true, stopped: 'Slack stopped', rest: ['1 failing'] });
+    assert.deepEqual(serverFacts([on(unlisted), on(silent('MCP_TIMEOUT')), on(ended('expired')), on(ended('not_signed_in')), on(ended('signed_out'))]),
+        { owner: true, stopped: '3 servers stopped', rest: ['1 needs sign-in'] });
+    assert.deepEqual(serverFacts([on(ended('not_signed_in')), on({ sign_in: { state: 'signed_in', reason: 'insufficient_scope' } })]),
+        { owner: true, stopped: '', rest: ['2 need sign-in'] });
+    assert.deepEqual(serverFacts([]), { owner: false, stopped: '', rest: [] });
+    assert.equal(mcpServerOn(on({ code: 'MCP_ID_AMBIGUOUS' })), false, 'a configuration that could not be loaded is not on');
 });
 
 test('a finished sign-in is signed in only where the server did not ask again and its settings held, with the step each leaves', () => {
@@ -185,7 +228,8 @@ test('a Refresh says what its answer confirms and names the step its page offers
 test('a sign-in slot keeps its Sign-in options in every state, so the paste and the owner\'s own app are always reachable; a step that waits is off', () => {
     const view = (state, extra = {}) => ({ state, blocked: '', scope: '', reason: '', ...extra });
     assert.deepEqual([null, view('needed', { blocked: 'This server is off. Switch it on to sign in.' }), view('signed_in'), view('more_access'),
-        view('signed_out'), view('needed')].map(signInWords), ['', '', 'Sign in again', 'Sign in again', 'Sign in', 'Sign in']);
+        view('signed_out'), view('needed'), view('needed', { reason: 'not signed in yet' }), view('needed', { reason: 'the sign-in expired' })].map(signInWords),
+    ['', '', 'Sign in again', 'Sign in again', 'Sign in', 'Sign in', 'Sign in', 'Sign in again'], '"again" only where there was a sign-in');
     for (const state of ['signed_in', 'more_access', 'signed_out', 'needed']) {
         for (const blocked of ['', 'All MCP servers are off. Switch them on in the MCP servers list to sign in.',
             'MCP servers cannot run here, so signing in waits. The MCP servers list says why.']) {
@@ -194,11 +238,14 @@ test('a sign-in slot keeps its Sign-in options in every state, so the paste and 
             for (const part of ['data-mcp-sign-in-action="complete"', 'data-mcp-sign-in-returned', 'data-mcp-sign-in-client-id',
                 'data-mcp-sign-in-client-secret', 'data-mcp-sign-in-result="begin"', 'data-mcp-sign-in-result="complete"',
                 'data-mcp-sign-in-register hidden']) assert.ok(html.includes(part), `${state}: ${part}`);
-            assert.equal(html.includes('data-mcp-sign-in-action="begin"'), !blocked, `${state}: Sign in only when nothing blocks it`);
+            // The one the server waits for is the button of the page's lead, beside the sentence that asks for it.
+            const led = !blocked && ['more_access', 'needed'].includes(state);
+            assert.deepEqual([html.includes('data-mcp-sign-in-action="begin"'), html.includes('data-mcp-sign-in-fact')], [!blocked && !led, !led],
+                `${state}: Sign in only when nothing blocks it, and never twice on a page`);
             assert.equal(html.includes('data-mcp-sign-in-blocked'), Boolean(blocked));
             assert.equal(html.includes('data-mcp-sign-in-action="complete" disabled'), Boolean(blocked), `${state}: Finish sign-in waits with it`);
             const begun = signInSlotHtml(view(state, { blocked, begun: true }));  // unless a sign-in begun before is pending
-            assert.deepEqual([begun.includes('action="complete" disabled'), begun.includes('action="begin"')], [false, !blocked], state);
+            assert.deepEqual([begun.includes('action="complete" disabled'), begun.includes('action="begin"')], [false, !blocked && !led], state);
             // Signing out needs no new sign-in: it stays wherever there is one to end, the MCP client missing included.
             assert.equal(html.includes('data-mcp-sign-in-action="sign_out"'), ['signed_in', 'more_access'].includes(state));
         }
@@ -207,13 +254,13 @@ test('a sign-in slot keeps its Sign-in options in every state, so the paste and 
     const signedIn = on({ sign_in: { state: 'signed_in' } });
     assert.deepEqual([signInView(signedIn, { envelope: { enabled: false } }).blocked, signInView({ ...signedIn, enabled: false }).blocked],
         ['All MCP servers are off.', 'This server is off.']);
-    assert.match(signInSlotHtml(view('needed', { reason: 'the sign-in expired' })), /Sign-in needed: the sign-in expired/);
+    assert.match(signInSlotHtml(view('needed', { reason: 'the sign-in expired', blocked: 'This server is off. Switch it on to sign in.' })), /Sign-in needed: the sign-in expired/);
     assert.match(signInSlotHtml(view('more_access', { scope: 'notes.write <all>' })), /<code data-i18n-skip>notes\.write &lt;all&gt;<\/code>/);
     assert.ok(signInSlotHtml(view('needed')).includes(`data-mcp-sign-in-unsaved hidden>${UNSAVED_SIGN_IN}`), 'the unsaved line waits hidden');
     assert.ok(signInSlotHtml(view('needed'), { unsaved: true }).includes(`data-mcp-sign-in-unsaved>${UNSAVED_SIGN_IN}`));
     // Each step's result stands on the line of its control: Sign in's after it, Finish sign-in's beside it in Sign-in options,
     // where the return address a refusal names waits hidden before the owner's own app.
-    const slot = signInSlotHtml(view('needed'));
+    const slot = signInSlotHtml(view('signed_out'));
     const order = ['action="begin"', 'result="begin"', '<summary>', 'action="complete"', 'result="complete"', 'register hidden', 'client-id']
         .map((part) => slot.indexOf(part));
     assert.deepEqual(order, [...order].sort((a, b) => a - b), 'in order');

@@ -1,11 +1,11 @@
 /** Extensions › MCP servers (docs/DESIGN.md "Settings"; a page of the registry Extensions opens, extensions.js). The
  *  list (`tools`, its old Settings address kept): the tool client's switch, one head per tool
- *  server with its state, its Sign in when the status asks and its switch, Add, and the fold. A server's page
- *  (`tools/<id>`; Add's form is `tools/+new`, mcp_recovery.js): its form with Test, its own Save and Remove, and the
- *  way back to working its status allows. A head's switch and a form's Save each write one entry of MCP_SERVERS from
- *  a fresh read (settings_controls.js writeEntry); a list that changed meanwhile is refused and shown again. A saved
- *  credential stays masked and kept until the owner edits it. The status is read when a page is shown; only Test,
- *  Refresh and Sign in start anything. */
+ *  server with its state (one that does not work says why, with the one button that mends it: mcp_recovery.js mcpMove)
+ *  and its switch, Add, and the fold. A server's page (`tools/<id>`; Add's form is `tools/+new`): that state and button
+ *  first, its form with Test, its own Save and Remove, and its sign-in. A head's switch and a form's Save each write one
+ *  entry of MCP_SERVERS from a fresh read (settings_controls.js writeEntry); a list that changed meanwhile is refused and
+ *  shown again. A saved credential stays masked and kept until the owner edits it. The status is read when a page is
+ *  shown; only Test, Refresh, Reconnect and Sign in start anything. */
 import { fetchJson, jsonPost } from './api_client.js';
 import { fmt, tx } from './i18n.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml, safeExternalUrl } from './utils.js';
@@ -21,8 +21,9 @@ import { endpointChange, openMcpImportDialog } from './mcp_import_dialog.js';
 import { clientIdDraft, followList, holdsLine, hushLine, paintCardReceipts, paintReceipt, pressFor, readLine, receiptOf, retainSignIns,
     editDoubts, editObservation, observeTestList, receiptBasis, takeLine, testPress,
     listShown, editorShown, routeOwns, editorOwns } from './mcp_receipts.js';
+import { askForTools, detailsHtml, mendButtonHtml, mendLine, paintServerLead, reconnect, refreshSaid, serverLeadHtml } from './mcp_mend.js';
 import { MCP_ADD_ENTRY, MCP_ADD_PATH, VIA, configuredServerCount, fixHint, listChanged, LIST_CHANGED, LIST_CHANGED_FACT, listingSummary,
-    refreshOutcome, signInResultHtml, signInSaid, signInSlotHtml, signInView, signInWords, statusWords,
+    mcpMove, signInResultHtml, signInSaid, signInSlotHtml, signInView, signInWords, statusWords,
     stepStale, STEP_STALE, STEP_STALE_FACT, testStale, toolCountLabel, twinsHtml, UNSAVED_SIGN_IN } from './mcp_recovery.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { EXTERNAL_LINK_MARK, controlIcon, doorNameHtml } from './page_icons.js';
@@ -235,21 +236,27 @@ const weightLabel = (server, status = statusOf(server)) => (status?.schema_token
 const age = (iso) => formatRelativeAge(Date.parse(String(iso || '')), 'just now');
 const when = (iso) => absoluteTime(iso) || String(iso || '');
 
-/** A saved server's status in parts: its state with its tone and its facts (mcp_recovery.js statusWords, with this page's
- *  times), and its discovered tools' list items. A held form has none of its own (statusOf). */
+/** What a server's line says (`view`: the list or its page, which keeps this visit's Reconnects): why it cannot be read
+ *  (`issue`), what it waits for from the owner or what came of a Reconnect (`line`, mcp_mend.js), else its state in the
+ *  status's own words, with this page's times. A held form has no status of its own (statusOf). */
+function stateOf(server, view, issue = '') {
+    if (issue || heldEditor(server)) return { text: issue || HELD_STATE, tone: 'warn' };
+    const line = mendLine(moveOf(server), view?.visit.mends?.get(pageId(server)));
+    if (line) return { line, text: [line.fact, line.why].filter(Boolean).join(' · '), tone: line.tone || 'warn' };
+    const { label: text, tone } = statusWords(statusOf(server), { age, when });
+    return { text, tone };
+}
+const moveOf = (server) => mcpMove(statusOf(server), { envelope: mcpStatusEnvelope, enabled: savedMcpSecrets.get(server)?.enabled === true });
+
+/** A saved server's facts (mcp_recovery.js statusWords) and its discovered tools' list items. */
 function statusParts(server) {
-    if (heldEditor(server)) return { badgeText: HELD_STATE, tone: 'warn', factItems: '', toolItems: '' };
-    const status = statusOf(server);
-    const { label, tone, facts } = statusWords(status, { age, when });
+    const status = statusOf(server), { facts } = heldEditor(server) ? { facts: [] } : statusWords(status, { age, when });
     const tools = status && Array.isArray(status.tools) ? status.tools : [];
     // Keep the engine's raw diagnostic behind Details and out of translation, as in the action result.
-    const factItems = facts.map(([name, value, raw]) =>
-        `<div><dt>${escapeHtml(name)}</dt><dd>${raw
-            ? `<details class="ui-disclosure"><summary>Details</summary><pre class="ui-result-details" data-i18n-skip>${escapeHtml(value)}</pre></details>`
-            : escapeHtml(value)}</dd></div>`).join('');
+    const factItems = facts.map(([name, value, raw]) => `<div><dt>${escapeHtml(name)}</dt><dd>${raw ? detailsHtml(value) : escapeHtml(value)}</dd></div>`).join('');
     const toolItems = tools.map((t) => `<li data-i18n-authored><strong>${escapeHtml(t.name || t.prefixed_name || '')}</strong>
                 ${t.description ? `<span class="mcp-tool-desc">${escapeHtml(String(t.description).slice(0, 220))}</span>` : ''}</li>`).join('');
-    return { badgeText: label, tone, factItems, toolItems };
+    return { factItems, toolItems };
 }
 
 /** The status row of a saved server, by its saved identity (the backend keys a row by the canonical id, slug or name): a form's
@@ -273,12 +280,6 @@ function signInParts(server) {
 }
 const signInKey = (server) => signInParts(server).key;
 
-/** The word of a head's Sign in: a sign-in the status asks for and nothing blocks, else ''. */
-function signInNeed(server) {
-    const { view } = signInParts(server);
-    return ['needed', 'more_access'].includes(view?.state) ? signInWords(view) : '';
-}
-
 function signInRow(server, issue = '') {
     const { view, hint, link } = issue ? {} : signInParts(server);  // the line of a step's result is in every form of the slot
     if (!view) return `${hint ? `<p class="ui-field-help" data-mcp-fix>${escapeHtml(hint)}</p>` : ''}${signInResultHtml('begin', true)}`;
@@ -290,6 +291,7 @@ function signInRow(server, issue = '') {
 const STATUS_MADE = '[data-mcp-sign-in-fact], [data-mcp-sign-in-action], [data-mcp-sign-in-link], [data-mcp-sign-in-blocked], [data-mcp-fix]';
 const TYPED = ['returned', 'client-id', 'client-secret'];
 function paintSignIn(card, server) {
+    paintLead(card, server);
     const el = card.querySelector('[data-mcp-sign-in]');
     if (!el) return;
     const unavailable = Boolean(readIssue() || editorView?.checking);
@@ -398,18 +400,27 @@ async function signInAction(card, server, action) {
     say(words, { ...said, at: changed ? 'begin' : at, basis: statusBasis(live || server) });
 }
 
-// A server's state in the status's own words; a warning or a failure takes its tone and dot.
-const LOUD = ['danger', 'warn'];
-function paintState(el, server, issue = '') {
-    if (!el) return;
-    const { badgeText, tone } = issue ? { badgeText: issue, tone: 'warn' } : statusParts(server);
-    paintLine(el, badgeText, false);
-    el.classList.toggle('ui-status', LOUD.includes(tone));
-    if (LOUD.includes(tone)) el.dataset.tone = tone; else delete el.dataset.tone;
+const LOUD = ['danger', 'warn'];  // the tones a line wears with their dot
+
+// The lead of a server's page. A sign-in is offered only from reads made for this visit.
+function paintLead(card, server) {
+    const lead = card.querySelector('[data-mcp-lead]'), issue = readIssue();
+    if (lead) paintServerLead(lead, { ...stateOf(server, editorView, issue), issue, checking: Boolean(editorView?.checking) });
 }
-function stateHtml(server, issue = '') {
-    const { badgeText, tone } = issue ? { badgeText: issue, tone: 'warn' } : statusParts(server);
-    return `<span${LOUD.includes(tone) ? ` class="ui-status" data-tone="${tone}"` : ''} data-mcp-state>${escapeHtml(badgeText)}</span>`;
+
+/** The one question behind Refresh and Reconnect, named by the list shown here; then what its words rest on is read. */
+function askServer(view, server) {
+    const current = ownsVisit(view);
+    return askForTools(savedMcpSecrets.get(server).identity, { list: shownList(), read: async (changed) => {
+        if (changed && current()) await reload(view);
+        await statusNow();
+    } });
+}
+/** Reconnect, on a server's page or its line of the list. Another server saved under this ID meanwhile was asked nothing. */
+function mendServer(view, server) {
+    const asked = askedOf(server);
+    void reconnect(asked.id, stateOf(server, view).line, { mends: view.visit.mends ||= new Map(), paint: paintStatus,
+        ask: () => askServer(view, server), still: () => Boolean(liveOf(asked)) });
 }
 
 const toolsListHtml = (toolItems) => (toolItems
@@ -430,13 +441,9 @@ function paintEditorStatus() {
     const card = server && editorShown(editorView) && cardFor(server);
     if (!card) { paintSaid(); return; }
     const { factItems, toolItems } = statusParts(server);
-    const issue = readIssue();
     paintPhrases(card, server);
     const facts = card.querySelector('[data-mcp-facts]');
     if (facts && facts.innerHTML !== factItems) facts.innerHTML = factItems;
-    paintState(card.querySelector('[data-mcp-state]'), server, issue);
-    const retry = card.querySelector('[data-mcp-status-retry]');
-    if (retry) retry.hidden = !issue;
     paintUse();
     paintSignIn(card, server);
     paintEditorActions(editorView);
@@ -497,7 +504,7 @@ function editorHtml(server) {
             'Ordinary values passed directly to the process. A saved key overrides the same name.')}`;
     return `
         <article class="settings-stack tools-editor" data-mcp-card data-mcp-index="${index}"${live ? ` data-entry-id="${escapeHtml(pageId(server))}"` : ''}>
-            ${live ? `<p class="settings-page-lead">${stateHtml(server, issue)} ${retryHtml(!issue)}</p>` : ''}
+            ${live ? serverLeadHtml(retryHtml(true)) : ''}
             <section class="ui-card settings-card">
                 <div class="settings-rows"><div class="ui-row settings-row" data-kind="switch">
                     <p class="ui-row-title">Use this server</p>
@@ -1003,27 +1010,21 @@ function bindCardEvents(card, rowServer) {
         setPending(server, 'test', false);
         await refreshStatus(); // a draft that asked for sign-in shows its Sign in
     });
+    card.querySelector('[data-mcp-lead-act]')?.addEventListener('click', ({ target }) => {
+        if (target.hasAttribute('data-mcp-mend')) mendServer(boundView, rowServer);
+        else if (target.hasAttribute('data-mcp-sign-in-action')) void signInAction(card, rowServer, 'begin');
+    });
     card.querySelector('[data-mcp-refresh]')?.addEventListener('click', async () => {
         if (heldEditor(rowServer)) return;
         const current = ownsVisit(boundView), press = pressFor(askedOf(rowServer));
         setPending(rowServer, 'refresh', true);
         setSaid(boundView, 'refresh', receiptOf(press, ['Listing its tools again...', 'muted']));
-        let answer, failure = null;
-        // The saved catalog belongs to the saved identity (id, slug or name); its answer is read as a listing.
-        try { answer = await jsonPost('/api/mcp/refresh', { server_id: saved.identity, ...shownList() }); }
-        catch (err) { failure = err; }
-        if (current() && (listChanged(failure) || answer?.code === 'MCP_REFRESH_STALE')) await reload(boundView);
-        await statusNow();
+        const asked = await askServer(boundView, rowServer);
         setPending(rowServer, 'refresh', false);
         if (!current()) return;
         const live = liveOf(press.asked) || rowServer;
-        const button = dirty.has(live) ? '' : signInWords(signInParts(live).view);
-        const outcome = listChanged(failure) ? { text: LIST_CHANGED_FACT, tone: 'warn', next: 'Check the current settings, then try again.' }
-            : failure ? { text: 'Refresh failed.', tone: 'danger', details: String(failure.message || failure), next: '' }
-                : refreshOutcome(answer, { button });
-        const { text, tone, details, next, kind } = outcome;
-        setSaid(boundView, 'refresh', receiptOf(press, [[text, kind === 'auth' && !button ? '' : next].filter(Boolean).join(' '), tone, details],
-            { fact: [text, tone, details], basis: statusBasis(live) }));
+        const { words, fact } = refreshSaid(asked, { button: dirty.has(live) ? '' : signInWords(signInParts(live).view) });
+        setSaid(boundView, 'refresh', receiptOf(press, words, { fact, basis: statusBasis(live) }));
     });
 }
 
@@ -1035,7 +1036,7 @@ function editorFocus(host) {
     const row = at.closest('[data-mcp-header-row]');
     const headerName = node => node.querySelector('[data-mcp-header-field="name"]').value;
     const name = row && headerName(row);
-    const button = ['data-mcp-header-remove', 'data-entry-switch', 'data-editor-save', 'data-editor-remove', 'data-mcp-test', 'data-mcp-refresh', 'data-mcp-header-add']
+    const button = ['data-mcp-header-remove', 'data-entry-switch', 'data-editor-save', 'data-editor-remove', 'data-mcp-test', 'data-mcp-refresh', 'data-mcp-header-add', 'data-mcp-lead-act']
         .find(key => at.hasAttribute(key));
     const selector = at.dataset.mcpField ? `[data-mcp-field="${at.dataset.mcpField}"]`
         : at.dataset.mcpHeaderField ? `[data-mcp-header-field="${at.dataset.mcpHeaderField}"]`
@@ -1081,27 +1082,26 @@ function drawEditor({ keepFocus = true, restoreClientId } = {}) {
     const card = cardFor(view.server);
     bindCardEvents(card, view.server);
     restoreClientId?.();  // hide stale steps after restoring the public field, without hiding its open Sign-in options
-    if (view.checking) paintSignIn(card, view.server);
+    if (view.checking) paintSignIn(card, view.server); else paintLead(card, view.server);
     paintEditorActions(view);
     if (focus) focus(view.host);
 }
 
-/** A server's head on the list: its name and the sign of where its press leads, its state in the status's own words, how
- *  it is reached and its ID (the name a message elsewhere, such as Telegram's, gives its page); Sign in when the status asks
- *  for it; its switch alone ends it. Pressing the head opens its page. Entries that share an ID have no switch or Sign in:
- *  none of them runs, and their page says how to tell them apart. */
+/** A server's head on the list: its name and the sign of where its press leads, its state (stateOf), how it is reached and
+ *  its ID (the name a message elsewhere, such as Telegram's, gives its page); the button that mends it, where one press can;
+ *  its switch alone ends it. Pressing the head opens its page. Entries that share an ID have no switch and no button: none
+ *  of them runs, and their page says how to tell them apart. */
 function headHtml(server, twin) {
     const id = pageId(server);
-    const issue = readIssue() || (twin ? 'Duplicate server ID · not used' : '');
-    const need = issue ? '' : signInNeed(server);
-    const busy = wanted.has(server);
-    return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(id)}"${need ? ' data-actions' : ''}>
+    const state = stateOf(server, listView, readIssue() || (twin ? 'Duplicate server ID · not used' : '')), { line } = state;
+    const mend = mendButtonHtml(line), busy = wanted.has(server);
+    return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(id)}"${mend ? ' data-actions' : ''}>
         <span class="settings-head-glyph" aria-hidden="true">${controlIcon('plug', 16)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
             <span class="ui-row-title"><span>${doorNameHtml(serverName(server))}</span></span>
-            <span class="ui-row-meta">${stateHtml(server, issue)}<span> · ${VIA[server.transport] || escapeHtml(String(server.transport))} · ID </span><span data-i18n-skip data-entry-server-id>${escapeHtml(id)}</span></span>
+            <span class="ui-row-meta"><span${line || LOUD.includes(state.tone) ? ` class="ui-status" data-tone="${state.tone}"` : ''} data-mcp-state>${escapeHtml(state.text)}</span><span> · ${VIA[server.transport] || escapeHtml(String(server.transport))} · ID </span><span data-i18n-skip data-entry-server-id>${escapeHtml(id)}</span></span>
         </button>
-        <div class="ui-row-actions">${need ? `<button type="button" class="btn btn-default btn-sm" data-entry-sign-in>${need}</button>` : ''}
+        <div class="ui-row-actions">${mend}
             ${twin ? '' : switchHtml(`data-entry-switch aria-label="${escapeHtml(fmt('Use {server}', { server: serverName(server) }))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}</div>
     </div>`;
 }
@@ -1161,7 +1161,7 @@ function paintList() {
     const list = view.el.querySelector('[data-tools-list]');
     const doc = list.ownerDocument;
     const at = list.contains(doc.activeElement) ? doc.activeElement : null;  // a head drawn again keeps the caret on its control
-    const held = at && [at.closest('[data-entry-id]')?.dataset.entryId, ['data-entry-switch', 'data-entry-sign-in', 'data-entry-open'].find((name) => at.hasAttribute(name))];
+    const held = at && [at.closest('[data-entry-id]')?.dataset.entryId, ['data-entry-switch', 'data-entry-mend', 'data-entry-sign-in', 'data-entry-open'].find((name) => at.hasAttribute(name))];
     list.innerHTML = heads;
     view.heads = heads;
     if (held?.[0] && held[1]) list.querySelector(`[data-entry-id="${held[0]}"] [${held[1]}]`)?.focus?.({ preventScroll: true });
@@ -1213,7 +1213,7 @@ export function refreshStatus({ join = false } = {}) {
 }
 
 /** The same for what goes on from the answer: a newer read can replace this one on its way, and then only that one's stands. */
-async function statusNow(options) {
+export async function statusNow(options) {
     await refreshStatus(options);
     while (statusRead) await statusRead.done;
 }
@@ -1336,6 +1336,7 @@ function mountList(container, { path, ctx }) {
         }
         const server = serverOf(event.target);
         if (!server) return;
+        if (hit('[data-entry-mend]')) { mendServer(view, server); return; }
         if (hit('[data-entry-sign-in]')) { void signInAction(null, server, 'begin'); return; }
         if (!hit('.ui-switch')) ctx.openSettings(`tools/${pageId(server)}`, { opener: hit('[data-entry-open]') });
     };

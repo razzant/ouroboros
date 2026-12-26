@@ -146,7 +146,8 @@ test('the MCP servers list: the client switch is a plain row, each server is a h
     // The sizes are said as the status gives them; no sentence advises switching a server off.
     const lead = () => page.container.querySelector('[data-mcp-global]').textContent;
     assert.equal(lead(), '2 servers configured, 3 tools discovered. Main Low/Max estimate (tokens): map ≈420; schemas ≈0 at start, others on demand.');
-    assert.equal(inside(head(page.container, 'journalbox'), '[data-entry-sign-in]').textContent, 'Sign in', 'the status asks for it');
+    assert.equal(inside(head(page.container, 'journalbox'), '[data-entry-sign-in]').textContent, 'Sign in again', 'the status asks for it');
+    assert.equal(inside(head(page.container, 'journalbox'), '[data-mcp-state]').textContent, 'Stopped · the sign-in expired', 'and says why');
     assert.doesNotMatch(readFileSync(new URL('../modules/mcp_settings.js', import.meta.url), 'utf8'), /fewer tools|shorter requests|to save tokens|adds .* to every request/i);
     input.checked = false;
     await page.change(input);
@@ -346,7 +347,7 @@ test('an open MCP editor keeps its live client ID control across a neighbouring 
         assert.equal(input.closest('details').open, true);
     };
 
-    assert.match(listState(), /^3 tools · listed/);
+    assert.equal(listState(), 'Stopped · the sign-in expired');
     assert.ok(listSignIn());
     await markShown();  // an ordinary equivalent settings/status read while actively typing
     retained();
@@ -376,7 +377,7 @@ test('an open MCP editor keeps its live client ID control across a neighbouring 
     page.routes.set('/api/mcp/status', () => status({ state: 'sign_in_required', reason: 'expired' }));
     await refreshStatus();
     assert.match(lead(), /^1 server configured, 5 tools discovered/);
-    assert.match(listState(), /^5 tools · listed/);
+    assert.equal(listState(), 'Stopped · the sign-in expired');
     assert.ok(listSignIn());
     retained();
 
@@ -385,6 +386,7 @@ test('an open MCP editor keeps its live client ID control across a neighbouring 
     Object.defineProperty(page.container, 'isConnected', { get: () => connected });
     page.routes.set('/api/mcp/status', () => status({ state: 'signed_in' }));
     await refreshStatus();
+    assert.match(listState(), /^5 tools · listed/);
     assert.equal(listSignIn(), null);
     retained();
     connected = true;
@@ -5398,7 +5400,10 @@ const openArchive = (t) => open(t, 'tools/archive', { values: { MCP_SERVERS: [{ 
     status: statusOfArchive({ sign_in: { state: 'sign_in_required', reason: 'expired' } }) });
 const statusOfArchive = (row) => () => response({ enabled: true, sdk_available: true, servers: [{ id: 'archive', enabled: true, tool_count: 3,
     listed_at: new Date().toISOString(), transport: 'streamable_http', sign_in_supported: true, ...row }] });
-const action = (root, name) => root.querySelectorAll('[data-mcp-sign-in-action]').find((node) => node.dataset.mcpSignInAction === name) || null;
+// A step of a server's sign-in stands in its slot; the one the server waits for is the button of the page's lead (mcp_mend.js).
+const action = (root, name) => (root.closest('[data-mcp-card]') || root).querySelectorAll('[data-mcp-sign-in-action]')
+    .find((node) => node.dataset.mcpSignInAction === name) || null;
+const pressStep = (slot, name) => { const target = action(slot, name); return (target.closest('[data-mcp-lead]') ? target : slot).fire('click', { target }); };
 
 test('a server whose ID is new keeps its own page, Add has an address no ID can take, and a page without its server leads to the list', async (t) => {
     const page = await open(t, 'tools/new', { values: { MCP_SERVERS: [{ ...NOTES, id: 'archive' }, NOTES] },
@@ -5448,13 +5453,14 @@ test('while the MCP status cannot be read the page and the list say so with Retr
     const state = () => page.container.querySelector('[data-mcp-state]');
     const retry = () => page.container.querySelector('[data-mcp-status-retry]');
     const slot = () => page.container.querySelector('[data-mcp-sign-in]');
-    assert.match(state().textContent, /^3 tools · listed/);
-    assert.deepEqual([retry().hidden, slot().hidden, action(slot(), 'begin').textContent], [true, false, 'Sign in']);
+    const waits = 'Stopped · the sign-in expired';
+    assert.equal(state().textContent, waits);
+    assert.deepEqual([retry().hidden, slot().hidden, action(slot(), 'begin').textContent], [true, false, 'Sign in again']);
 
     page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
     await refreshStatus();
     assert.deepEqual([state().textContent, state().dataset.tone, retry().hidden], ['MCP status unavailable', 'warn', false]);
-    assert.equal(slot().hidden, true, 'no Sign in drawn from the read before');
+    assert.deepEqual([slot().hidden, action(slot(), 'begin').hidden], [true, true], 'no Sign in drawn from the read before');
 
     const list = new NodeStub();
     const handle = settingsPageFor('tools').mount(list, { path: 'tools', ctx: page.ctx });
@@ -5473,12 +5479,12 @@ test('while the MCP status cannot be read the page and the list say so with Retr
     page.routes.set('/api/mcp/status', good);
     await page.press(retry());
     assert.equal(statusReads(), before + 1, 'Retry starts its own read');
-    assert.match(state().textContent, /^3 tools · listed/);
-    assert.deepEqual([retry().hidden, slot().hidden, action(slot(), 'begin').textContent], [true, false, 'Sign in']);
-    assert.deepEqual([listRetry().hidden, head(list, 'archive').querySelector('[data-entry-sign-in]').textContent], [true, 'Sign in']);
+    assert.equal(state().textContent, waits);
+    assert.deepEqual([retry().hidden, slot().hidden, action(slot(), 'begin').textContent, action(slot(), 'begin').hidden], [true, false, 'Sign in again', false]);
+    assert.deepEqual([listRetry().hidden, head(list, 'archive').querySelector('[data-entry-sign-in]').textContent], [true, 'Sign in again']);
     late.resolve(response({}, 503));
     await settle();
-    assert.match(state().textContent, /^3 tools · listed/, 'the read Retry replaced draws nothing');
+    assert.equal(state().textContent, waits, 'the read Retry replaced draws nothing');
 
     // The list's Retry reads afresh too; a page mounted while the status cannot be read draws no sign-in at all.
     page.routes.set('/api/mcp/status', () => response({}, 503));
@@ -5540,10 +5546,12 @@ for (const endpoint of ['/api/settings', '/api/mcp/status']) test(`503 from ${en
     assert.deepEqual(page.server.posts, []);
 });
 
-test('a server\'s sign-in says its state: signed in keeps Sign in again beside Sign out, signing out is no need, a server that is off waits', async (t) => {
+test('a server\'s sign-in says its state: signed in keeps Sign in again beside Sign out, one the server waits for is the lead\'s, signing out is no need, a server that is off waits', async (t) => {
     const path = 'tools/archive';
     const page = await openArchive(t);
     const slot = () => page.container.querySelector('[data-mcp-sign-in]');
+    const lead = () => ['[data-mcp-state]', '[data-mcp-lead-act]'].map((part) => page.container.querySelector(part)).map((node) => (node.hidden ? '' : node.textContent));
+    assert.deepEqual([lead(), slot().querySelector('[data-mcp-sign-in-fact]')], [['Stopped · the sign-in expired', 'Sign in again'], null], 'said once, with its one button');
     const view = () => ({ fact: slot().querySelector('[data-mcp-sign-in-fact]')?.textContent ?? null,
         actions: slot().querySelectorAll('[data-mcp-sign-in-action]').map((node) => [node.dataset.mcpSignInAction, node.textContent]),
         details: Boolean(slot().querySelector('details')), blocked: slot().querySelector('[data-mcp-sign-in-blocked]')?.textContent || '' });
@@ -5559,13 +5567,15 @@ test('a server\'s sign-in says its state: signed in keeps Sign in again beside S
         details: true, blocked: '' }, 'its Sign-in options stay: a provider that registers no apps needs the client ID there');
     assert.equal(headSignIn(), '', 'nothing waits for the owner');
     await show({ sign_in: { state: 'signed_in', reason: 'insufficient_scope', required_scope: 'notes.write' } });
-    assert.deepEqual(view(), { fact: 'Signed in; a call needs more access',
-        actions: [['begin', 'Sign in again'], ['sign_out', 'Sign out'], ['complete', 'Finish sign-in']], details: true, blocked: '' });
+    assert.deepEqual([lead(), view()], [['Signed in; a call needs more access', 'Sign in again'],
+        { fact: null, actions: [['sign_out', 'Sign out'], ['complete', 'Finish sign-in']], details: true, blocked: '' }]);
     assert.equal(slot().querySelector('details').querySelector('code').textContent, 'notes.write');
     assert.equal(headSignIn(), 'Sign in again');
     await show({ sign_in: { state: 'sign_in_required', reason: 'signed_out' } });
     assert.deepEqual(view(), { fact: 'Signed out', actions: [['begin', 'Sign in'], ['complete', 'Finish sign-in']], details: true, blocked: '' });
-    assert.equal(headSignIn(), '', 'signing out on purpose is the owner\'s choice, not a need');
+    assert.deepEqual([lead()[1], headSignIn()], ['', ''], 'signing out on purpose is the owner\'s choice, not a need');
+    await show({ sign_in: { state: 'sign_in_required', reason: 'not_signed_in' } });
+    assert.deepEqual([lead(), headSignIn()], [['Sign-in needed: not signed in yet', 'Sign in'], 'Sign in'], 'a first one is no "again"');
 
     // Its headers carry its key: no sign-in row, where to mend it instead. A call that got no answer is a fact with its why.
     await show({ sign_in_supported: false, sign_in: { state: 'sign_in_required', reason: 'expired' }, auth_configured: true,
@@ -5573,7 +5583,7 @@ test('a server\'s sign-in says its state: signed in keeps Sign in again beside S
     assert.equal(view().fact, null);
     assert.match(slot().querySelector('[data-mcp-fix]').textContent, /goes in its address or in a header under More: add or replace it, Save, then press Test\.$/);
     assert.equal(headSignIn(), '');
-    assert.match(page.container.querySelector('[data-mcp-state]').textContent, /calls not answered/);
+    assert.deepEqual(lead(), ['Stopped · the server asked for a sign-in', 'Reconnect']);
     const facts = page.container.querySelector('[data-mcp-facts]');
     assert.match(facts.textContent, /not answered since .* · the server asked for a sign-in/);
     assert.equal(facts.querySelector('pre[data-i18n-skip]')._text, 'MCP_AUTH_REQUIRED', 'the code stays under Details');
@@ -5622,7 +5632,7 @@ test('a pasted return finishes the sign-in with its server and list revision bes
     const listed = { ok: true, complete: true, published: true, tool_count: 4, listed_at: '2026-12-20T10:00:00Z' };
     // The status read after it still says the sign-in expired: the exchange finished, and the server is not called signed in.
     answers.push({ ok: true, listing: listed });
-    assert.deepEqual(await finish(), ['The sign-in finished, but this server is not signed in now. 4 tools discovered. Press Sign in above.', 'warn', '']);
+    assert.deepEqual(await finish(), ['The sign-in finished, but this server is not signed in now. 4 tools discovered. Press Sign in again above.', 'warn', '']);
     assert.deepEqual(sent[0], { action: 'complete', server_id: 'archive', returned_url: returned, if_unchanged: { MCP_SERVERS: 'MCP_SERVERS@0' } });
     assert.equal(page.container.querySelector('[data-mcp-message]')._text || '', '', 'the line beside Save stays for Save and Test');
     signIn({ state: 'signed_in' });
@@ -5640,11 +5650,11 @@ test('a pasted return finishes the sign-in with its server and list revision bes
         'HTTP 403 insufficient_scope']);
     signIn({ state: 'sign_in_required', reason: 'token_rejected' });
     answers.push({ ok: true, listing: { ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'token_rejected', signed_in: false, error: 'HTTP 401 from mcp.example.test' } });
-    assert.deepEqual(await finish(), ['The server did not accept the sign-in, so it listed no tools. Press Sign in above.', 'warn', 'HTTP 401 from mcp.example.test']);
+    assert.deepEqual(await finish(), ['The server did not accept the sign-in, so it listed no tools. Press Sign in again above.', 'warn', 'HTTP 401 from mcp.example.test']);
     // An older host's ask again, or settings that changed meanwhile: neither is called signed in, and the step is the one its
     // page offers now, never Refresh. A list set aside for changed settings has them read again.
     answers.push({ ok: true, listing: { ok: false, code: 'MCP_AUTH_REQUIRED', retained_previous: true, tool_count: 3, error: 'HTTP 401 from mcp.example.test' } });
-    assert.match((await finish())[0], /^The server asked for a sign-in or more access before listing its tools\. Press Sign in above\.$/);
+    assert.match((await finish())[0], /^The server asked for a sign-in or more access before listing its tools\. Press Sign in again above\.$/);
     // That receipt, about the connection the sign-in was begun on, stands on the sign-in's own line, outside Sign-in options
     // (closed or not), and nothing is left beside Finish sign-in to contradict it.
     const said = () => page.container.querySelector('[data-mcp-sign-in-result="begin"]');
@@ -5690,7 +5700,7 @@ test('a stale sign-in step does not claim a listing; a current grant can still b
         const slot = page.container.querySelector('[data-mcp-sign-in]');
         const button = action(slot, key);
         assert.ok(button && !button.disabled && !button.hidden);
-        await slot.fire('click', { target: button });
+        await pressStep(slot, key);
         await settle();
         const said = page.container.querySelector('[data-mcp-sign-in-result="begin"]');
         assert.match(said._text, /changed during this step/);
@@ -5760,7 +5770,7 @@ test('what a sign-in step answered stays in its slot this visit when the status 
     const slot = () => page.container.querySelector('[data-mcp-sign-in]');
     const line = () => slot().querySelector('[data-mcp-sign-in-result="begin"]');
     const seen = () => [line()._text || '', line().dataset.tone, line().hidden, slot().hidden];
-    const press = async (key) => { await slot().fire('click', { target: action(slot(), key) }); await settle(); };
+    const press = async (key) => { await pressStep(slot(), key); await settle(); };
     const expired = statusOfArchive({ sign_in: { state: 'sign_in_required', reason: 'expired' } });
     // Signed out, and the status after it offers no sign-in (the MCP client cannot run here): its words stay, with no step.
     const away = () => response({ enabled: true, sdk_available: false, servers: [{ id: 'archive', enabled: true, tool_count: 0,
@@ -5879,7 +5889,7 @@ for (const moved of [false, true]) {
             return response({ ok: false, reason: 'no_self_registration', redirect_uri: redirect, error: `Register at ${redirect}` });
         });
         const slot = page.container.querySelector('[data-mcp-sign-in]');
-        await slot.fire('click', { target: action(slot, 'begin') }); await settle();
+        await pressStep(slot, 'begin'); await settle();
         const line = page.container.querySelector('[data-mcp-sign-in-result="begin"]');
         assert.equal(line._text, `${moved ? 'Earlier request: ' : ''}The provider did not register an app for this sign-in.`);
         assert.equal(line.hidden, false);
@@ -5925,7 +5935,7 @@ const PRESSES = [
         older: { ok: false, error: 'HTTP 502' }, answer: { ok: true, tool_count: 2 },
         words: 'The connection works. 2 tools discovered. No tool was called.' },
     { name: 'Sign in', url: '/api/mcp/sign-in', line: '[data-mcp-sign-in-result="begin"]',
-        press: (root) => { const slot = root.querySelector('[data-mcp-sign-in]'); return slot.fire('click', { target: action(slot, 'begin') }); },
+        press: (root) => { const slot = root.querySelector('[data-mcp-sign-in]'); return pressStep(slot, 'begin'); },
         older: { ok: false, reason: 'no_self_registration' }, answer: NOT_SENT, words: NOT_SENT.error },
     { name: 'Sign in on the list', list: true, url: '/api/mcp/sign-in', line: '[data-entry-result]', press: (root) => pressListSignIn(root),
         older: { ok: false, reason: 'no_self_registration' }, answer: NOT_SENT, words: NOT_SENT.error },
@@ -6021,7 +6031,7 @@ for (const olderFirst of [true, false]) {
 const UNREGISTERED = 'The provider did not register an app for this sign-in.';
 for (const { what, change = () => {}, words, tone, address = false } of [
     { what: 'nothing else changed', tone: 'danger', address: true,
-        words: 'Register an app with this provider, then enter its client ID under Sign-in options on this server’s page and press Sign in.' },
+        words: 'Register an app with this provider, then enter its client ID under Sign-in options on this server’s page and press Sign in again.' },
     { what: 'its server was replaced', change: (page) => saveElsewhere(page, [MOVED]), words: `Earlier request: ${UNREGISTERED}`, tone: 'warn' },
     { what: 'its server was removed', change: (page) => saveElsewhere(page, []), words: `Earlier request: ${UNREGISTERED}`, tone: 'warn' },
     { what: 'the status cannot be read', change: (page) => page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503)),
@@ -6052,7 +6062,7 @@ const linkOf = (page) => {
 };
 const beginOn = async (page) => {
     const slot = page.container.querySelector('[data-mcp-sign-in]');
-    await slot.fire('click', { target: action(slot, 'begin') });
+    await pressStep(slot, 'begin');
     await settle();
 };
 
@@ -6228,7 +6238,7 @@ for (const { code, fact, advice } of CHANGED_ELSEWHERE) {
                 return response({ ok: false, code, error: 'Fixture changed' }, 409);
             });
             const slot = page.container.querySelector('[data-mcp-sign-in]');
-            await slot.fire('click', { target: action(slot, key) });
+            await pressStep(slot, key);
             await settle();
             const line = page.container.querySelector('[data-mcp-sign-in-result="begin"]');
             assert.deepEqual([line._text, line.dataset.tone, line.hidden, line.closest('[data-mcp-sign-in]').hidden], [fact, 'warn', false, false]);
@@ -6859,7 +6869,7 @@ test('returning to the same mounted page retires both progress and late answers,
         await responseGate.promise;
         return response(step === 'test' ? { ok: true, tool_count: 1 } : { ok: false, reason: 'no_self_registration', error: 'Previous visit' });
     });
-    const first = slot.fire('click', { target: action(slot, 'begin') });
+    const first = pressStep(slot, 'begin');
     const second = page.container.querySelector('[data-mcp-refresh]').fire('click');
     const third = page.container.querySelector('[data-mcp-test]').fire('click');
     const lines = () => ['[data-mcp-sign-in-result="begin"]', '[data-mcp-refresh-result]', '[data-mcp-message]'].map(selector => page.container.querySelector(selector)._text || '');
@@ -6975,7 +6985,7 @@ test('Refresh calls a list confirmed only when it finished, was published and co
     // Asked for a sign-in or a wider grant before it listed: the step is the sign-in its page offers now, never Refresh again.
     assert.deepEqual(await refresh({ server_id: 'archive', ok: false, code: 'MCP_AUTH_REQUIRED', retained_previous: true, tool_count: 3,
         error: 'HTTP 403 insufficient_scope' }),
-    ['The server asked for a sign-in or more access before listing its tools. Press Sign in above.', 'warn', 'HTTP 403 insufficient_scope']);
+    ['The server asked for a sign-in or more access before listing its tools. Press Sign in again above.', 'warn', 'HTTP 403 insufficient_scope']);
     assert.deepEqual(await refresh({ ...listing, tool_count: 2, published: false, publication_error: 'disk full' }),
         ['Listed, but the catalog was not published.', 'warn', 'disk full']);
     // Part of the list arrived and its catalog was not published: both are said, both raw texts under Details.
@@ -7002,6 +7012,137 @@ test('Refresh calls a list confirmed only when it finished, was published and co
     await list.fire('click', { target: all });
     await settle();
     assert.deepEqual([result._text, result.dataset.tone], ['Listed again. No tool was called.', 'ok']);
+});
+
+// A server that does not work (mcp_recovery.js mcpMove) leads its page and its line of the list with the cause and the one button.
+const DOWN = 'ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception) [ConnectError: All connection attempts failed]';
+const stoppedRow = { listed_at: LISTED_AT, last_error: DOWN, latest_attempt: { ok: false, at: '2026-12-20T12:00:00Z', error: DOWN, partial: false },
+    latest_call: { ok: false, code: 'MCP_TIMEOUT', at: '2026-12-20T12:00:00Z', since: '2026-12-20T12:00:00Z' } };
+const healthyRow = { tool_count: 4, listed_at: LISTED_AT, latest_attempt: { ok: true, at: LISTED_AT, error: '', partial: false } };
+
+test('a server that stopped leads its page with the cause and Reconnect: one question, then why it did not help with the button kept, and "Answers again" only for a list the server gave', async (t) => {
+    const path = 'tools/archive', sent = [], gates = [];
+    const page = await open(t, path, { values: { MCP_SERVERS: [ARCHIVE] }, status: statusOfArchive(stoppedRow) });
+    page.routes.set('/api/mcp/refresh', (_url, init) => { sent.push(JSON.parse(init.body)); const gate = deferred(); gates.push(gate); return gate.promise; });
+    const lead = page.container.querySelector('[data-mcp-lead]');
+    const [state, button, retry] = ['[data-mcp-state]', '[data-mcp-lead-act]', '[data-mcp-status-retry]'].map((part) => lead.querySelector(part));
+    const says = () => [state.textContent, state.dataset.tone, button.hidden ? '' : button.textContent, retry.hidden ? '' : retry.textContent];
+    const press = async () => { await button.fire('click', { target: button }); await settle(); };
+    const answer = async (body, status = 200) => { gates.at(-1).resolve(response(body, status)); await settle(); };
+    assert.deepEqual(says(), ['Stopped · no answer in time', 'warn', 'Reconnect', '']);
+    assert.deepEqual(sent, [], 'showing the page asks nothing');
+
+    button.focus();
+    await press();
+    await press();
+    assert.deepEqual(sent, [{ server_id: 'archive', if_unchanged: { MCP_SERVERS: 'MCP_SERVERS@0' } }], 'one question, for the list shown here');
+    assert.deepEqual([says(), button.getAttribute('aria-disabled'), page.document.activeElement === button, state.getAttribute('role')],
+        [['Stopped · asking again...', 'warn', 'Reconnect', ''], 'true', true, 'status'], 'held without losing the focus');
+    await answer({ server_id: 'archive', ok: false, published: true, retained_previous: true, tool_count: 3, error: DOWN });
+    assert.deepEqual([says(), button.getAttribute('aria-disabled')], [['Stopped · Listing failed. The previous tool list was kept.', 'warn', 'Reconnect', ''], null]);
+    assert.equal(lead.querySelector('.ui-result-details').textContent, DOWN, 'the server\'s raw words behind Details');
+    assert.equal(page.container.querySelector('[data-mcp-refresh-result]')._text || '', '', 'Refresh was not pressed');
+
+    for (const [body, status, words] of [[{ server_id: 'archive', ok: false, not_started: true, error: 'MCP listing NOT STARTED: paused' }, 200, 'Listing did not start.'],
+        [{ ok: false, code: 'MCP_SETTINGS_CHANGED', error: 'changed' }, 409, 'Nothing was done: the server list changed elsewhere. Check the current settings, then try again.']]) {
+        const reads = page.server.reads;
+        await press();
+        await answer(body, status);
+        assert.deepEqual(says(), [`Stopped · ${words}`, 'warn', 'Reconnect', '']);
+        assert.equal(page.server.reads > reads, status === 409, 'a refused question reads the saved list again');
+    }
+
+    // While nothing can be read the way out is Retry, never both.
+    page.routes.set('/api/mcp/status', () => response({ error: 'unavailable' }, 503));
+    await refreshStatus();
+    assert.deepEqual(says(), ['MCP status unavailable', 'warn', '', 'Retry']);
+    page.routes.set('/api/mcp/status', statusOfArchive(stoppedRow));
+    await refreshStatus();
+
+    await press();
+    page.routes.set('/api/mcp/status', statusOfArchive(healthyRow));
+    await answer({ server_id: 'archive', ok: true, complete: true, published: true, tool_count: 4, listed_at: LISTED_AT });
+    assert.deepEqual([says(), lead.querySelector('.ui-result-details')], [['Answers again · 4 tools', 'ok', '', ''], null]);
+    // A call that fails after it is the newer fact; the next visit is told only what stands then.
+    page.routes.set('/api/mcp/status', statusOfArchive({ ...healthyRow, latest_call: { ok: false, code: 'MCP_ERROR', at: '2026-12-20T13:00:00Z' } }));
+    await refreshStatus();
+    assert.deepEqual(says(), ['Stopped · the server could not be reached or refused the call', 'warn', 'Reconnect', '']);
+    page.routes.set('/api/mcp/status', statusOfArchive(healthyRow));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+    await settle();
+    assert.match(says()[0], /^4 tools · listed/);
+    assert.deepEqual([says()[2], sent.length, page.server.posts], ['', 4, []]);
+});
+
+test('an answer to Reconnect says nothing of another server saved under that ID meanwhile, nor on the next visit of the page', async (t) => {
+    const path = 'tools/archive', page = await open(t, path, { values: { MCP_SERVERS: [ARCHIVE] }, status: statusOfArchive(stoppedRow) });
+    const listed = { server_id: 'archive', ok: true, complete: true, published: true, tool_count: 4 };
+    const words = () => page.container.querySelector('[data-mcp-state]').textContent;
+    const pressed = async (meanwhile) => {
+        const gate = deferred();
+        page.routes.set('/api/mcp/refresh', () => gate.promise);
+        const button = page.container.querySelector('[data-mcp-mend]');
+        await button.fire('click', { target: button });
+        await settle();
+        assert.equal(words(), 'Stopped · asking again...');
+        await meanwhile();
+        page.routes.set('/api/mcp/status', statusOfArchive(healthyRow));
+        gate.resolve(response(listed));
+        await settle();
+    };
+    await pressed(async () => { saveElsewhere(page, [MOVED]); applyMcpSettings(page.server.document()); });
+    assert.match(words(), /^4 tools · listed/, 'its own state, and no word of an answer it did not give');
+    page.routes.set('/api/mcp/status', statusOfArchive(stoppedRow));
+    await refreshStatus();
+    await pressed(async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } })); await settle(); });
+    assert.match(words(), /^4 tools · listed/, 'the visit that asked is over');
+});
+
+test('on the list a stopped server says its cause on its own line with the button beside its switch; the press asks there and opens no page, and a correction has no button', async (t) => {
+    const status = (row) => () => response({ enabled: true, sdk_available: true, servers: [{ id: 'archive', enabled: true, transport: 'streamable_http', tool_count: 3, ...row },
+        { id: 'shelf', enabled: true, tool_count: 0, last_error: 'MCP_CONFIG_ERROR: unsupported transport', code: 'MCP_CONFIG_ERROR', sign_in_supported: false }] });
+    const page = await open(t, 'tools', { values: { MCP_SERVERS: [ARCHIVE, SHELF] }, status: status(stoppedRow) });
+    const sent = [], gate = deferred();
+    page.routes.set('/api/mcp/refresh', async (_url, init) => { sent.push(JSON.parse(init.body).server_id); return gate.promise; });
+    const line = (id) => { const one = head(page.container, id), button = one.querySelector('[data-entry-mend]');
+        return [one.querySelector('[data-mcp-state]').textContent, button?.textContent || '', button?.getAttribute('aria-disabled') ?? null]; };
+    assert.deepEqual(line('archive'), ['Stopped · no answer in time', 'Reconnect', null]);
+    assert.deepEqual(line('shelf'), ['Stopped · its saved settings could not be loaded', '', null], 'its page says how it is corrected');
+    await page.press(head(page.container, 'archive').querySelector('[data-entry-mend]'));
+    await page.press(head(page.container, 'archive').querySelector('[data-entry-mend]'));
+    assert.deepEqual([line('archive'), sent, page.opened], [['Stopped · asking again...', 'Reconnect', 'true'], ['archive'], []]);
+    page.routes.set('/api/mcp/status', status(healthyRow));
+    gate.resolve(response({ server_id: 'archive', ok: true, complete: true, published: true, tool_count: 4 }));
+    await settle();
+    assert.deepEqual(line('archive'), ['Answers again · 4 tools', '', null]);
+
+    // The page of what has to be corrected says the same cause and offers no Open: this is the place.
+    const own = new NodeStub();
+    const mounted = await settingsPageFor('tools/shelf').mount(own, { path: 'tools/shelf', row: '', ctx: page.ctx });
+    t.after(() => mounted.unmount());
+    await settle();
+    assert.deepEqual([own.querySelector('[data-mcp-state]').textContent, own.querySelector('[data-mcp-lead-act]').hidden], ['Stopped · its saved settings could not be loaded', true]);
+    assert.match(own.querySelector('[data-mcp-fix]').textContent, /Correct them here, Save, then press Test\.$/);
+});
+
+test('the lead offers a sign-in only from reads made for this visit, and a press begins it there', async (t) => {
+    const page = await openArchive(t), status = deferred(), sent = [];
+    const act = page.container.querySelector('[data-mcp-lead-act]');
+    assert.deepEqual([act.textContent, act.hidden], ['Sign in again', false]);
+    const good = page.routes.get('/api/mcp/status');
+    page.routes.set('/api/mcp/status', async () => { await status.promise; return good(); });
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive', place: 'skills' } }));
+    await settle();
+    assert.equal(act.hidden, true, 'while the page is checked anew no old sign-in is offered');
+    status.resolve();
+    await settle();
+    assert.equal(act.hidden, false);
+    page.routes.set('/api/mcp/sign-in', async (_url, init) => { sent.push(JSON.parse(init.body)); return response(NOT_SENT); });
+    await act.fire('click', { target: act });
+    await settle();
+    assert.deepEqual(sent, [{ action: 'begin', server_id: 'archive', if_unchanged: { MCP_SERVERS: 'MCP_SERVERS@0' } }]);
+    assert.equal(page.container.querySelector('[data-mcp-sign-in-result="begin"]')._text, NOT_SENT.error);
+    assert.equal(page.container.querySelectorAll('[data-mcp-sign-in-action="begin"]').length, 1, 'one button on the page');
 });
 
 test('a local program, a skill\'s server and a duplicated ID say how they are mended and checked, whether or not anything failed', async (t) => {
@@ -7120,7 +7261,7 @@ test('Sign in again for a provider that registers no apps opens Sign-in options 
     const register = () => slot().querySelector('[data-mcp-sign-in-register]');
     const details = () => slot().querySelector('.mcp-sign-in-details');
     const field = (name) => slot().querySelector(`[data-mcp-sign-in-${name}]`);
-    const begin = async () => { await slot().fire('click', { target: action(slot(), 'begin') }); await settle(); };
+    const begin = async () => { await pressStep(slot(), 'begin'); await settle(); };
     assert.deepEqual([details().hasAttribute('open'), action(slot(), 'begin').textContent, register().hidden], [false, 'Sign in again', true]);
     await begin();
     assert.deepEqual([said()._text, said().dataset.tone],
@@ -7183,7 +7324,7 @@ test('a step on a saved server names the list revision it was drawn from; a list
     await page.container.querySelector('[data-mcp-refresh]').fire('click');
     await settle();
     const slot = page.container.querySelector('[data-mcp-sign-in]');
-    await slot.fire('click', { target: action(slot, 'begin') });
+    await pressStep(slot, 'begin');
     await settle();
     await page.container.querySelector('[data-mcp-test]').fire('click');
     await settle();

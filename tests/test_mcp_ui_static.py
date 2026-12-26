@@ -439,8 +439,8 @@ applyPayload(EN);
 
 
 def test_mcp_cards_show_a_remote_servers_sign_in_with_one_fact_in_view():
-    """A remote server that asked for sign-in (``mcp_oauth``) shows why and one button; the paste and the
-    owner's own app registration stay under Sign-in options, so a signed-in server can renew with the owner's
+    """A remote server that asked for sign-in (``mcp_oauth``) leads its page with why and one button; the paste and
+    the owner's own app registration stay under Sign-in options, so a signed-in server can renew with the owner's
     own app, or sign out; others show nothing."""
     _run(r"""
 const status = { enabled: true, sdk_available: true, servers: [
@@ -451,9 +451,10 @@ const settings = { MCP_ENABLED: true, MCP_SERVERS: [{ id: 'superset', url: 'http
     { id: 'docs', url: 'https://d.test/mcp', enabled: true }, { id: 'plain', url: 'https://p.test/mcp', enabled: true }] };
 const strip = (page) => page.container.querySelector('[data-mcp-sign-in]');
 const actions = (page) => strip(page).querySelectorAll('[data-mcp-sign-in-action]').map((node) => node.dataset.mcpSignInAction);
+const lead = (page) => ['[data-mcp-state]', '[data-mcp-lead-act]'].map((part) => page.container.querySelector(part)).map((node) => (node.hidden ? '' : node.textContent));
 const asked = await open('tools/superset', settings, status);
-assert.match(strip(asked).textContent, /Sign-in needed: the provider no longer accepts the sign-in/);
-assert.deepEqual(actions(asked), ['begin', 'complete']);
+assert.deepEqual(lead(asked), ['Stopped · the provider no longer accepts the sign-in', 'Sign in again']);
+assert.deepEqual([actions(asked), strip(asked).querySelector('[data-mcp-sign-in-fact]')], [['complete'], null], 'said once, with its one button');
 const details = strip(asked).querySelector('.mcp-sign-in-details');
 assert.equal(details.querySelector('summary').textContent, 'Sign-in options');
 assert.ok(details.querySelector('[data-mcp-sign-in-returned]') && details.querySelector('[data-mcp-sign-in-client-id]'));
@@ -468,7 +469,7 @@ assert.ok(strip(plain).hidden && strip(plain).dataset.signInKey === '');
 // The list offers Sign in on the head of the one server whose status asks for it.
 const list = await open('tools', settings, status);
 assert.deepEqual(list.all('[data-entry-id]').map((head) => [head.dataset.entryId, head.querySelector('[data-entry-sign-in]')?.textContent || '']),
-    [['superset', 'Sign in'], ['docs', ''], ['plain', '']]);
+    [['superset', 'Sign in again'], ['docs', ''], ['plain', '']]);
 """)
 
 
@@ -485,12 +486,12 @@ const settings = { MCP_ENABLED: true, MCP_SERVERS: [
 const strip = (page) => page.container.querySelector('[data-mcp-sign-in]');
 const actions = (page) => strip(page).querySelectorAll('[data-mcp-sign-in-action]').map((node) => `${node.dataset.mcpSignInAction}:${node.textContent}`);
 const named = await open('tools/superset', settings, status);  // its page is found by the identity its name gives
-assert.match(strip(named).textContent, /Sign-in needed: not signed in yet/);
-assert.equal(actions(named)[0], 'begin:Sign in');
+const lead = (page) => ['[data-mcp-state]', '[data-mcp-lead-act]'].map((part) => page.container.querySelector(part).textContent);
+assert.deepEqual(lead(named), ['Sign-in needed: not signed in yet', 'Sign in'], 'a first sign-in is no "again"');
 const wider = await open('tools/files', settings, status);
-assert.match(strip(wider).querySelector('[data-mcp-sign-in-fact]').textContent, /Signed in; a call needs more access/);
+assert.deepEqual(lead(wider), ['Signed in; a call needs more access', 'Sign in again']);
 assert.match(strip(wider).querySelector('.mcp-sign-in-details').textContent, /Requested access: files:read files:write/);
-assert.deepEqual(actions(wider), ['begin:Sign in again', 'sign_out:Sign out', 'complete:Finish sign-in']);  // a step-up finishes by paste too
+assert.deepEqual(actions(wider), ['sign_out:Sign out', 'complete:Finish sign-in']);  // a step-up finishes by paste too
 assert.ok(strip(wider).querySelector('[data-mcp-sign-in-returned]'));
 const list = await open('tools', settings, status);
 assert.deepEqual(list.all('[data-entry-sign-in]').map((button) => button.textContent), ['Sign in', 'Sign in again']);

@@ -30,8 +30,9 @@ import { START_FAILED_LEAD, bootPhase, createHostStart, heldWords, startHeld, st
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { patchMarkupRows } from './kept_rows.js';
 import { modelKeyCounts } from './route_editor_primitives.js';
-import { mcpStatusSeen, refreshStatus } from './mcp_settings.js';
-import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, troubleFacts } from './mcp_recovery.js';
+import { askForTools, detailsHtml, mendLine, reconnect } from './mcp_mend.js';
+import { mcpStatusSeen, refreshStatus, statusNow } from './mcp_settings.js';
+import { configuredServerCount, mcpMove, mcpServerOn, serverFacts } from './mcp_recovery.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { ownSourceMark } from './model_source_mark.js';
 import { readNotifyPrefs } from './notifications.js';
@@ -71,14 +72,24 @@ const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(val
 const count = (n, one, many) => fmt(n === 1 ? one : many, { n });
 
 const serverName = (server) => String(server?.name || server?.label || server?.id || server?.slug || '');
+const capital = (words) => words.charAt(0).toUpperCase() + words.slice(1);
+
+/** One tool server's row, or null: what it waits for (mcp_recovery.js mcpMove), its cause and the one button. Reconnect is
+ *  pressed here (`mend`, what of it is under way or was answered in this visit); a sign-in and a correction are done on the
+ *  server's page. One that answers again keeps its row, with no button and nothing for the owner, until the list is left. */
+function serverRow(server, mend) {
+    const name = serverName(server), id = String(server.id ?? name), line = mendLine(mcpMove(server), mend, name);
+    return line && { kind: 'mcp-server', id, owner: !line.tone, text: line.said, note: capital(tx(line.why)), details: line.details, action: line.button,
+        asking: line.asking, ...(line.act === 'reconnect' ? { mend: line } : line.act ? { open: `tools/${encodeURIComponent(id)}` } : {}) };
+}
 
 /**
- * What waits for the owner here, one row each: `{ kind, id, text, note, owner, action, open | run | skill | start }`.
+ * What waits for the owner here, one row each: `{ kind, id, text, note, details, owner, action, open | run | skill | start | mend }`.
  * `facts` holds what was read (`undefined`: not read yet, nothing is said; `null`: the read failed): `accounts`
  * `{ read, rows, kind }` from the shared accounts store, `tools` the tool servers' status, `settings` the settings
- * document, `pageModules` this page's page-module facts (one row per case: Start it in place, or Open its skill). An account row
- * stands only over an accounts facet that was really read. The list never says that nothing waits, and never what
- * was not read: that is the answer of the row it concerns.
+ * document, `pageModules` this page's page-module facts (one row per case: Start it in place, or Open its skill), `mends`
+ * this visit's Reconnects by the server's id. An account row stands only over an accounts facet that was really read. The
+ * list never says that nothing waits, and never what was not read: that is the answer of the row it concerns.
  */
 export function needRows(facts = {}) {
     const rows = [];
@@ -102,11 +113,8 @@ export function needRows(facts = {}) {
                     : fmt('{n} {label} accounts need sign-in again', { n: list.length, label }) });
         }
     }
-    for (const server of (tools?.enabled === false || tools?.sdk_available === false ? [] : tools?.servers || []).filter(mcpNeedsSignIn)) {
-        rows.push({ kind: 'tool-sign-in', id: String(server.id ?? serverName(server)), owner: true, action: 'Open',
-            open: `tools/${encodeURIComponent(String(server.id ?? serverName(server)))}`,
-            text: fmt('MCP server {name} needs sign-in', { name: serverName(server) }) });
-    }
+    const servers = tools?.enabled === false || tools?.sdk_available === false ? [] : tools?.servers || [];
+    rows.push(...servers.map((server) => serverRow(server, facts.mends?.get(String(server.id)))).filter(Boolean));
     for (const item of pageModuleCases(facts.pageModules || {})) {
         rows.push({ kind: 'page-module', id: item.id, owner: true, action: item.label, text: item.text, note: item.note,
             ...(item.action === 'start' ? { start: item } : { skill: item.skill }) });
@@ -173,28 +181,24 @@ function accountsWords(accounts, settings) {
 }
 
 function toolsWords(tools) {
-    if (tools.enabled === false) return fmt('MCP servers off');
-    if (tools.sdk_available === false) return fmt('MCP client unavailable');
+    if (tools.enabled === false) return { text: fmt('MCP servers off') };
+    if (tools.sdk_available === false) return { text: fmt('MCP client unavailable') };
     const servers = Array.isArray(tools.servers) ? tools.servers : [];
-    if (!servers.length) return fmt('No MCP servers');
-    const on = servers.filter(mcpServerOn).length;
-    const n = configuredServerCount(servers);
-    // A failing or silent server is a fact here; only a sign-in it waits for is the owner's move.
-    const words = fmt(n === 1 ? '{on} of {n} MCP server on' : '{on} of {n} MCP servers on', { on, n });
-    return { text: [words, ...troubleFacts(servers)].join(' · '), owner: servers.some(mcpNeedsSignIn) };
+    if (!servers.length) return { text: fmt('No MCP servers') };
+    const n = configuredServerCount(servers), { owner, stopped, rest } = serverFacts(servers);
+    const words = fmt(n === 1 ? '{on} of {n} MCP server on' : '{on} of {n} MCP servers on', { on: servers.filter(mcpServerOn).length, n });
+    return { stopped, text: [words, ...rest].join(' · '), owner };
 }
 
-/** Extensions' one door: its skills and its MCP servers, with independent read outcomes, then how many page-module
- *  cases wait in this page; a sign-in and a case are the owner's move. */
+/** Extensions' one door: the server that stopped (first: the row has two lines), its skills and its MCP servers, with
+ *  independent read outcomes, then how many page-module cases wait in this page. What a server waits for and a case are
+ *  the owner's move. */
 function extensionsWords(skills, tools, pageModules) {
-    const parts = [];
-    if (skills !== undefined) parts.push(Array.isArray(skills?.skills) ? count(skills.skills.length, '{n} skill', '{n} skills') : fmt(NOT_CHECKED));
-    const servers = tools ? toolsWords(tools) : tools === null ? fmt('MCP status unavailable') : undefined;
-    if (servers !== undefined) parts.push(typeof servers === 'string' ? servers : servers.text);
+    const servers = tools ? toolsWords(tools) : { text: tools === null ? fmt('MCP status unavailable') : '' };
     const waiting = pageModuleCases(pageModules || {}).length;
-    if (waiting) parts.push(count(waiting, '{n} needs you', '{n} need you'));
-    if (!parts.length) return undefined;
-    return { text: parts.join(' · '), owner: Boolean(servers?.owner) || waiting > 0 };
+    const parts = [servers.stopped, skills === undefined ? '' : Array.isArray(skills?.skills) ? count(skills.skills.length, '{n} skill', '{n} skills') : fmt(NOT_CHECKED),
+        servers.text, waiting ? count(waiting, '{n} needs you', '{n} need you') : ''].filter(Boolean);
+    return parts.length ? { text: parts.join(' · '), owner: Boolean(servers.owner) || waiting > 0 } : undefined;
 }
 
 function updateWords(update) {
@@ -412,10 +416,11 @@ export function resultsHtml(query, found) {
 function needRowHtml(row) {
     const words = `settings-need-${row.kind}-${row.id}`.replace(/[^\w-]/g, '-');
     return `<div class="ui-row settings-need" data-needs="${escapeHtml(row.kind)}" data-need-id="${escapeHtml(row.id)}">`
-        + `<span class="settings-need-lead" data-row-key="lead">${statusMarkHtml('', row.owner ? { shape: 'dot', hue: 'owner' } : { shape: 'ring', hue: 'ink' })}</span>`
+        + `<span class="settings-need-lead" data-row-key="lead">${statusMarkHtml('', { shape: 'dot', hue: row.owner ? 'owner' : 'ok' })}</span>`
         + `<p class="ui-row-title" data-row-key="words" id="${words}" data-i18n-fmt="settings.need">${escapeHtml(row.text)}</p>`
         + `${row.note ? `<p class="ui-row-meta" data-row-key="note" data-i18n-fmt="settings.need">${escapeHtml(row.note)}</p>` : ''}`
-        + `<div class="ui-row-actions" data-row-key="actions"><button type="button" class="btn btn-default btn-sm" data-need-action aria-describedby="${words}">${escapeHtml(row.action)}</button></div></div>`;
+        + `${row.details ? `<div class="settings-need-raw" data-row-key="raw">${detailsHtml(row.details)}</div>` : ''}`
+        + `${row.action ? `<div class="ui-row-actions" data-row-key="actions"><button type="button" class="btn btn-default btn-sm" data-need-action aria-describedby="${words}">${escapeHtml(row.action)}</button></div>` : ''}</div>`;
 }
 
 // The facts the mounted home last read (its updates and storage reads among them), so another list of the same pages
@@ -473,6 +478,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     let shownPackage = false;  // the same query can lead to different rows after a read or a restart
     let handed = '';  // the words `search` put into the field, until the owner types there
     let busy = '';
+    let mends = new Map();  // this visit's Reconnects (mcp_mend.js): what one visit was told never stands on the next
     let needsHtml = '';
     let hidden = true;          // off screen until the shell shows it (`refresh`); off screen it starts no read
     let updateTicket = 0;       // the issue order of the update status `facts.update` holds (updateReadTicket)
@@ -498,7 +504,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (stateEl.dataset.tone !== being.tone) stateEl.dataset.tone = being.tone;
         // The start's row reads the readiness the word reads, never the home's copy, so the two never disagree: a
         // failure forgotten at a close drops its Restart with the word, and a body that states nothing keeps both.
-        needs = needRows({ ...facts, state: { supervisor_ready: hostStart.ready(), boot: hostStart.status().bootPhase } });
+        needs = needRows({ ...facts, mends, state: { supervisor_ready: hostStart.ready(), boot: hostStart.status().bootPhase } });
         const waiting = needs.filter((row) => row.owner).length;
         put(countEl, waiting ? count(waiting, 'One thing needs you', '{n} things need you') : '');
         // The list's own Ouroboros row (two panes from the first showing, settings.js): its state, and how many
@@ -518,6 +524,9 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             const running = busy === `${row.dataset.needs}:${row.dataset.needId}`;
             button.disabled = running;
             if (running) button.setAttribute('aria-busy', 'true'); else button.removeAttribute('aria-busy');
+            // Held while its server is asked, without losing the focus: the answer can take as long as a call may.
+            const asking = needs.some((need) => need.asking && need.id === row.dataset.needId);
+            if (asking) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled');
         });
     }
 
@@ -676,8 +685,10 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     const readDevice = () => {
         facts.device = { theme: globalThis.window?.ouroTheme?.choice, notify: readNotifyPrefs(globalThis.localStorage), dictation: chosenDictation() };
     };
-    // The list on screen reads `names` (every source when it comes on screen) and repaints what the window knows.
-    function refresh(names = Object.keys(READS)) {
+    // The list on screen reads `names` (every source when it comes on screen, a visit of its own) and repaints what the
+    // window knows.
+    function refresh(names) {
+        if (!names) mends = new Map();
         hidden = false;
         readDevice();
         facts.state = ctx.stateSnapshots?.latest?.() || facts.state;
@@ -686,11 +697,12 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (facts.settings === undefined && settingsReadSnapshot()) facts.settings = settingsReadSnapshot();
         readAccounts();
         paint();
-        return Promise.all(names.map(read)).finally(flushPaint);
+        return Promise.all((names || Object.keys(READS)).map(read)).finally(flushPaint);
     }
     // Off screen: home-owned reads release their connections; the shared MCP read can still serve the other section.
     function hide() {
         hidden = true;
+        mends = new Map();
         frame = null;
         flights.forEach((flight) => flight.controller.abort());
         flights.clear();
@@ -700,6 +712,11 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     const rowAt = (where) => HOME_ROWS.find((row) => row.to === String(where || '').split('/')[0]);
 
     async function runNeed(row) {
+        if (row.mend) {
+            const visit = mends;  // an answer that comes after the list was left is no news of its next visit
+            await reconnect(row.id, row.mend, { mends: visit, paint: () => { if (mends === visit) paint(); }, ask: () => askForTools(row.id, { read: () => statusNow() }) });
+            return;
+        }
         busy = `${row.kind}:${row.id}`;
         paintCard();
         try {

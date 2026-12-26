@@ -58,15 +58,19 @@ test('the rows\' answers say both kinds by their own names, and the owner\'s mov
     servers.push({ enabled: true, tool_count: 0 }, { enabled: true, tool_count: 0, code: 'MCP_CONFIG_ERROR' },
         { enabled: true, tool_count: 0, code: 'MCP_ID_AMBIGUOUS', configured_count: 2 });
     const tools = { enabled: true, servers };
-    assert.deepEqual(mcpServersAnswer(tools), { text: '3 of 7 on · 1 needs sign-in · 2 failing', owner: true });
-    assert.deepEqual(homeAnswers({ tools })['page:skills'], { text: '3 of 7 MCP servers on · 2 failing', owner: true });
+    assert.deepEqual(mcpServersAnswer(tools), { text: '2 servers stopped · 3 of 7 on · 1 needs sign-in', owner: true });
+    assert.deepEqual(homeAnswers({ tools })['page:skills'], { text: '2 servers stopped · 3 of 7 MCP servers on · 1 needs sign-in', owner: true });
     assert.deepEqual(mcpServersAnswer({ enabled: false, servers }), { text: 'Off', owner: false });
     assert.deepEqual(mcpServersAnswer(null), { text: 'Not checked', owner: false });
-    // A failed listing and a call that got no answer are facts beside the count; signing out on purpose is no need.
-    const trouble = { enabled: true, servers: [{ enabled: true, tool_count: 0, last_error: 'HTTP 502' },
-        { enabled: true, tool_count: 2, latest_call: { ok: false, code: 'MCP_TIMEOUT', at: '2026-12-20T10:00:00Z' } },
-        { enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required', reason: 'signed_out' } }] };
-    assert.deepEqual(mcpServersAnswer(trouble), { text: '3 of 3 on · 1 failing · 1 not answering', owner: false });
+    // A failed listing and a call that got no answer are the owner's move, the one server named first: a row has two lines.
+    const failed = { id: 'slack', name: 'Slack', enabled: true, tool_count: 11, last_error: 'HTTP 502', latest_attempt: { ok: false, error: 'HTTP 502' } };
+    const silent = { id: 'docs', name: 'Docs', enabled: true, tool_count: 2, latest_call: { ok: false, code: 'MCP_TIMEOUT', at: '2026-12-20T10:00:00Z' } };
+    const signedOut = { enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required', reason: 'signed_out' } };
+    assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [failed, signedOut] }), { text: 'Slack stopped · 2 of 2 on', owner: true });
+    assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [failed, silent, signedOut] }), { text: '2 servers stopped · 3 of 3 on', owner: true });
+    // Signing out on purpose is no need, and a note on a list that did arrive is a fact no press mends.
+    const noted = { enabled: true, tool_count: 3, last_error: 'MCP_SCHEMA_OPTIONAL_DROPPED: search', latest_attempt: { ok: true, error: '' } };
+    assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [noted, signedOut] }), { text: '2 of 2 on · 1 failing', owner: false });
 });
 
 // Real page-navigation and section owners; only the DOM, geometry and page data are fixtures. Browser tests
@@ -341,7 +345,8 @@ test('a room\'s button opens one MCP server\'s page from Main with its first ste
     assert.equal(w.state.activePage, 'skills');
     const card = w.section.page.querySelector('[data-mcp-card]');
     assert.equal(card?.dataset.entryId, 'notes');
-    assert.equal(card.querySelectorAll('[data-mcp-sign-in-action]').find((node) => node.dataset.mcpSignInAction === 'begin')?.textContent, 'Sign in');
+    assert.equal(card.querySelectorAll('[data-mcp-sign-in-action]').find((node) => node.dataset.mcpSignInAction === 'begin')?.textContent, 'Sign in again');
+    assert.equal(card.querySelector('[data-mcp-state]').textContent, 'Stopped · the sign-in expired', 'the page leads with the cause');
     assert.equal(w.back().getAttribute('aria-label'), 'Back to Main');
     assert.deepEqual(w.posts, []);
     assert.deepEqual(w.env.calls.filter((url) => ['/api/mcp/sign-in', '/api/mcp/refresh', '/api/mcp/test'].includes(url)), []);
@@ -407,7 +412,7 @@ test('passive MCP mounts and reconnects share a fresh status request, never a pr
     requests[3].resolve(reply(status(true)));
     requests[2].resolve(reply(status(false)));
     await settle();
-    assert.ok(w.settings.page.querySelector('[data-needs="tool-sign-in"]'));
+    assert.ok(w.settings.page.querySelector('[data-needs="mcp-server"]'));
 
     await w.section.open('tools', { map: true });
     await settle();
@@ -450,7 +455,7 @@ test('the MCP card reached from Main keeps its visit across a socket reopen and 
     await settle();
     const find = selector => w.section.page.querySelector(selector);
     const slot = () => find('[data-mcp-sign-in]');
-    const begin = () => slot().fire('click', { target: slot().querySelector('[data-mcp-sign-in-action="begin"]') });
+    const begin = () => { const button = find('[data-mcp-sign-in-action="begin"]'); return button.fire('click', { target: button }); };
     const listed = () => find('[data-mcp-refresh-result]').textContent;
     const signIn = () => find('[data-mcp-sign-in-result="begin"]').textContent;
     const register = () => find('[data-mcp-sign-in-register]');

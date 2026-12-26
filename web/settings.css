@@ -184,6 +184,7 @@ details[data-settings-fold] > .settings-rows { margin-top: var(--space-3); }
 .settings-need-lead { grid-area: lead; display: grid; place-items: center; }
 .settings-need > .ui-row-title { grid-area: words; display: block; overflow: visible; }
 .settings-need > .ui-row-meta { grid-area: meta; }
+.settings-need > .settings-need-raw { grid-column: 2 / -1; }
 .settings-need > .ui-row-actions { grid-area: actions; grid-column: auto; grid-row: auto; flex-wrap: nowrap; justify-content: flex-end; }
 /* A long list shows its first lines (two on a phone, three on a desk) and one quiet line that opens the rest. */
 .settings-needs-more { align-self: flex-start; display: none; }

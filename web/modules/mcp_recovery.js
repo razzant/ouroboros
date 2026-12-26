@@ -1,8 +1,9 @@
 /** One MCP server's way back to working (docs/DESIGN.md "Settings"): the page a message in a room opens for it, what a
- *  listing's answer confirms and the step it leaves, what its status says of it and the sign-in it offers, where a server
- *  that signs in elsewhere is mended, and how saved servers that share one ID are told apart. It keeps no state, so a
- *  room's link (chat_media.js), the summaries (settings_home.js, extensions.js), the server's page (mcp_settings.js) and
- *  the provider's return page (provider_return.js) read one answer each. */
+ *  listing's answer confirms and the step it leaves, what its status says of it, what it waits for from the owner
+ *  (`mcpMove`) and the sign-in it offers, where a server that signs in elsewhere is mended, and how saved servers that
+ *  share one ID are told apart. It keeps no state, so a room's link (chat_media.js), the summaries (settings_home.js,
+ *  extensions.js), the server's page (mcp_settings.js) and the provider's return page (provider_return.js) read one
+ *  answer each. */
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 
@@ -181,9 +182,13 @@ export function signInView(row, { envelope = null, enabled = row?.enabled === tr
         reason: Object.hasOwn(SIGN_IN_REASONS, signIn.reason) ? SIGN_IN_REASONS[signIn.reason] : '' };
 }
 
-/** The words of a server's sign-in button for its view (its page, its head and the words that send the owner to it say
- *  the same), '' where it offers none. */
-export const signInWords = (view) => (!view || view.blocked ? '' : ['signed_in', 'more_access'].includes(view.state) ? 'Sign in again' : 'Sign in');
+// A sign-in the server waits for and nothing holds; and whether there was one before, which stands or has ended.
+const waitsForSignIn = (view) => Boolean(view) && !view.blocked && ['needed', 'more_access'].includes(view.state);
+const signedInBefore = (view) => ['signed_in', 'more_access'].includes(view.state)
+    || (view.state === 'needed' && view.reason !== '' && view.reason !== SIGN_IN_REASONS.not_signed_in);
+/** The words of a server's sign-in button for its view (every place that offers it and the words that send the owner to
+ *  it say the same), '' where it offers none. */
+export const signInWords = (view) => (!view || view.blocked ? '' : signedInBefore(view) ? 'Sign in again' : 'Sign in');
 export const UNSAVED_SIGN_IN = 'Save or discard changes first. Account actions use the saved settings.';
 
 /** What a sign-in step's answer says when it signed nothing in or out, [text, tone, details], or null for a step that went
@@ -239,16 +244,17 @@ export const signInResultHtml = (at, quiet = false) => `<span class="ui-result" 
  *  Finish sign-in for a sign-in already begun while the MCP client can run), then the result of the step pressed there; a
  *  line while the form holds unsaved changes; and, in every state, Sign-in options: the requested access, the paste of a
  *  return the browser did not bring back with Finish sign-in and its result, and the owner's own app registration (with the
- *  return address a refusal names), so a step another answer names is always there. A result's raw words keep their own
- *  Details. `opener` is the sign-in page's link. */
+ *  return address a refusal names), so a step another answer names is always there. While the server waits for its sign-in
+ *  the page's lead says so and holds the button (`mcpMove`), so the slot keeps the rest. A result's raw words keep their
+ *  own Details. `opener` is the sign-in page's link. */
 export function signInSlotHtml(view, { opener = '', unsaved = false } = {}) {
-    const signedIn = view.state === 'signed_in' || view.state === 'more_access';
+    const signedIn = view.state === 'signed_in' || view.state === 'more_access', led = waitsForSignIn(view);
     const [tone, fact] = { signed_in: ['ok', 'Signed in'], more_access: ['warn', 'Signed in; a call needs more access'],
         signed_out: ['muted', 'Signed out'], needed: ['warn', view.reason ? `Sign-in needed: ${view.reason}` : 'Sign-in needed'] }[view.state];
     const step = (action, words, off = false) => `<button type="button" class="btn btn-default" data-mcp-sign-in-action="${action}"${off ? ' disabled' : ''}>${words}</button>`;
     const begin = view.blocked ? `<span class="ui-field-help" data-mcp-sign-in-blocked>${escapeHtml(view.blocked)}</span>` : step('begin', signInWords(view));
-    return `<span class="mcp-server-status mcp-server-status-${tone}" data-mcp-sign-in-fact>${escapeHtml(fact)}</span>
-        ${begin}${signedIn ? step('sign_out', 'Sign out') : ''}${opener}${signInResultHtml('begin')}
+    return `${led ? '' : `<span class="mcp-server-status mcp-server-status-${tone}" data-mcp-sign-in-fact>${escapeHtml(fact)}</span>
+        ${begin}`}${signedIn ? step('sign_out', 'Sign out') : ''}${opener}${signInResultHtml('begin')}
         <p class="ui-field-help" data-mcp-sign-in-unsaved${unsaved ? '' : ' hidden'}>${UNSAVED_SIGN_IN}</p>
         <details class="ui-disclosure mcp-sign-in-details"><summary>Sign-in options</summary>
             ${view.scope ? `<p class="ui-field-help">Requested access: <code data-i18n-skip>${escapeHtml(view.scope)}</code></p>` : ''}
@@ -262,33 +268,55 @@ export function signInSlotHtml(view, { opener = '', unsaved = false } = {}) {
         </details>`;
 }
 
-/** A server whose status asks for a sign-in. A recorded sign-out alone is not a need. */
-export const mcpNeedsSignIn = (row) => mcpServerOn(row) && ['needed', 'more_access'].includes(signInView(row)?.state);
-
-// Its listing or its skill failed; its latest tool call got no answer (`latest_call.ok` false, ouroboros/mcp_catalog.py:
-// a timeout, no connection, a refusal by an HTTP status or a refused sign-in; an answer that reports an error is an answer).
-const failed = (row) => Boolean(row.skill_error || row.last_error || row.latest_attempt?.ok === false);
-export const callUnanswered = (row) => row?.latest_call?.ok === false;
-
-/** A server that is on and waits for no sign-in, whose latest listing failed ('failed') or whose latest call got no
- *  answer ('unanswered'), else ''. A summary says it as a fact; it is not the owner's move. */
-export function mcpTrouble(row) {
-    if (row?.enabled && rejectedConfig(row)) return 'failed';
-    if (!mcpServerOn(row) || mcpNeedsSignIn(row)) return '';
-    return failed(row) || row.publication_error || row.latest_attempt?.partial ? 'failed' : callUnanswered(row) ? 'unanswered' : '';
-}
-
-/** The summaries' facts of servers in trouble, beside how many are on. */
-export function troubleFacts(rows) {
-    const kinds = rows.map(mcpTrouble);
-    const count = (kind) => kinds.filter((each) => each === kind).length;
-    return [count('failed') ? fmt('{n} failing', { n: count('failed') }) : '',
-        count('unanswered') ? fmt('{n} not answering', { n: count('unanswered') }) : ''].filter(Boolean);
-}
-
-// Why its latest tool call got no answer (`latest_call.code`, ouroboros/mcp_catalog.py failure_mark).
+// Its latest tool call got no answer (`latest_call.ok` false, ouroboros/mcp_catalog.py: a timeout, no connection, a refusal by an
+// HTTP status or a refused sign-in; an answer that reports an error is an answer), and why (`latest_call.code`, failure_mark).
+const callUnanswered = (row) => row?.latest_call?.ok === false;
 const UNANSWERED = { MCP_TIMEOUT: 'no answer in time', MCP_ERROR: 'the server could not be reached or refused the call',
     MCP_AUTH_REQUIRED: 'the server asked for a sign-in' };
+
+/** What a server that is on waits for from the owner, or null. One fact, its cause and one act, the same on Ouroboros's card
+ *  (settings_home.js), on the server's page and on its line of the list (mcp_settings.js): `said` names the server; `fact` says
+ *  it where the name already stands; `why` is the cause ('' where the fact is the whole of it); `button` is the act's word and
+ *  `act` what a press does: 'reconnect' asks the server for its tool list again, 'sign_in' begins a sign-in, 'open' leads to
+ *  what has to be corrected. `stopped`: it does not work now; without it, it waits for its first sign-in or for more access.
+ *  Null where it works, is off, cannot run here or was signed out on purpose, and where it answers but its list came with a
+ *  note, in part or could not be stored (`serverFacts` counts those): no press of the owner's mends that. */
+export function mcpMove(row, { envelope = null, enabled = row?.enabled === true } = {}) {
+    if (!row || !enabled || row.enabled === false || envelope?.enabled === false || envelope?.sdk_available === false) return null;
+    const name = String(row.name || row.id || '');
+    const stopped = (why, act = 'open', button = 'Open') => ({ said: fmt('{name} stopped', { name }), fact: 'Stopped', why, act, button, stopped: true });
+    if (row.code === 'MCP_ID_AMBIGUOUS') {
+        return stopped(row.configured_count > 1 ? fmt('{n} saved servers use this ID, so none of them runs', { n: row.configured_count })
+            : 'more than one saved server uses this ID, so none of them runs');
+    }
+    if (row.code === 'MCP_CONFIG_ERROR') return stopped('its saved settings could not be loaded');
+    if (row.skill_error) return stopped('its skill can’t run it now');
+    const signIn = signInView(row, { envelope, enabled });
+    if (signIn?.state === 'signed_out') return null;
+    if (waitsForSignIn(signIn)) {
+        const step = { why: '', act: 'sign_in', button: signInWords(signIn) };
+        if (signIn.state === 'more_access') return { said: fmt('{name} needs more access', { name }), fact: 'Signed in; a call needs more access', ...step };
+        return signedInBefore(signIn) ? stopped(signIn.reason, step.act, step.button)
+            : { said: fmt('MCP server {name} needs sign-in', { name }), fact: signIn.reason ? `Sign-in needed: ${signIn.reason}` : 'Sign-in needed', ...step };
+    }
+    if (callUnanswered(row)) return stopped(UNANSWERED[row.latest_call.code] || 'no answer', 'reconnect', 'Reconnect');
+    return row.latest_attempt?.ok === false ? stopped('its tools could not be listed', 'reconnect', 'Reconnect') : null;
+}
+
+/** What the summaries say of these servers beside how many are on, and whether one waits for the owner (`owner`). `stopped` is
+ *  said first, since it is what the row is looked at for: the one server that does not work by its name, several by their
+ *  number. `rest`: how many wait for a first sign-in or for more access, and how many are on with something wrong in their
+ *  list, which is a fact and no move of the owner's. */
+export function serverFacts(rows) {
+    const moves = rows.map((row) => mcpMove(row)).filter(Boolean);
+    const stopped = moves.filter((move) => move.stopped), signIn = moves.length - stopped.length;
+    const failing = rows.filter((row) => mcpServerOn(row) && !mcpMove(row)
+        && (row.last_error || row.publication_error || row.latest_attempt?.partial || row.latest_attempt?.ok === false)).length;
+    return { owner: moves.length > 0,
+        stopped: stopped.length > 1 ? fmt('{n} servers stopped', { n: stopped.length }) : stopped[0]?.said || '',
+        rest: [signIn ? fmt(signIn === 1 ? '{n} needs sign-in' : '{n} need sign-in', { n: signIn }) : '',
+            failing ? fmt('{n} failing', { n: failing }) : ''].filter(Boolean) };
+}
 
 /** A saved server's status row in words, on its head and its page (`row` null: none read for it): `label`, its state as
  *  one typed line with its `tone` (`age` says a time relative to now), and `facts`, [name, value, raw]: the exact stamps

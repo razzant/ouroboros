@@ -51,7 +51,7 @@ Pages
   costs*.js, cost_project_days.js — Costs, and days by room
   files.js, files_say.js — Files, and its status lines
   extensions.js, section_levels.js, skills.js, skill_*.js — Extensions: skills, their cards and publishing
-  mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js — MCP servers in Extensions: editing, importing, recovering
+  mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js, mcp_mend.js — MCP servers in Extensions: editing, importing, recovering; the last asks a server for its tools again, also from the card in Settings
   widgets.js, widget_*.js, masonry.js — the Widgets board, its frames and its columns; Browse uses the same columns; cards, Settings and sharing use the same renderers
 Settings and accounts (§3.2)
   settings_ui.js, settings_home.js, settings_rows.js, settings_controls.js, settings_policy.js — the pages, the searchable home, the rows, how they save, which settings a deployment prescribes
@@ -152,7 +152,7 @@ Save is offered for a new draft and for a text that was read whole and exactly, 
 
 ### Extensions and Widgets
 
-**Extensions** (`extensions.js`, the page `skills`) holds four views: Skills, MCP servers, Browse and Sources. A link in the chat opens an MCP server by its id. For a server opened in this way, whichever way my human returns from signing in, the page reports sign-in and tool listing separately (`mcp_recovery.js`), as a signed-in server may show no tools.
+**Extensions** (`extensions.js`, the page `skills`) holds four views: Skills, MCP servers, Browse and Sources. A link in the chat opens an MCP server by its id. For a server opened in this way, whichever way my human returns from signing in, the page reports sign-in and tool listing separately (`mcp_recovery.js`), as a signed-in server may show no tools. What a server that does not work waits for is judged once, from its status row (`mcp_recovery.mcpMove`): Ouroboros's card in Settings, the server's page and its line of the list show that one cause with one button, and the two summaries name the server. *Reconnect* and *Refresh* are one request (`mcp_mend.js`, `POST /api/mcp/refresh`); showing a page asks no server anything.
 
 *Skills* (`skills.js`) joins the list of installed skills with the state of the change queue. The server lets a later Off from my human win over a queued change. If a page module failed or was held back, its card, the list of skills that need something from my human (*Needs you*) and *Browse* all say so (`host_modules.pageModuleFacts()`); a held module can be started only while page modules are running (`startHeldModule`).
 
