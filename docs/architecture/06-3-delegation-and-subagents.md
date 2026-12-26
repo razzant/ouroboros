@@ -129,7 +129,7 @@ Keeping the totals holds up no call: the writer of a measurement reads the event
 
 ### Delegated spend and token reads
 
-**What a run costs.** The engine reports cash attempt by attempt (`attemptExecution[].usageCost`). If it lists any attempts, the host adds up what they disclose, exact and estimated, and ignores the run's total, even when no attempt has a price (`delegate_custody_usage.disclosed_cost`). A total could hide an unpriced attempt and pass for the final cost, so it counts only without such a list. A run that is read again keeps its first entry in the usage ledger ([Usage store](../USAGE_STORE.md)), with the known, unpriced and estimated parts; no later price changes it.
+**What a run costs.** The engine reports cash attempt by attempt (`attemptExecution[].usageCost`). If it lists any, the host adds up what they disclose, exact and estimated, and ignores the run's total, even if none has a price (`delegate_custody_usage.disclosed_cost`). An unknown cash total (`budget.cashKnowledge`) or unexplained `unknownUsd` beside inexact cash leaves a positive known subtotal or no amount (`cost_unsettled`, unless every attempt is wholly included). Reports repeat the booked entry ([Usage store](../USAGE_STORE.md)), never a later reading. Only an [explicit correction](../USAGE_STORE.md#9-explicit-price-corrections) changes it; a kept answer shows it apart (`current_cost`). If unreadable, they say unknown and the receipt waits.
 
 | The engine reports | The ledger's entry (`subscription_session`, whoever pays) holds | Is it final (`cost_final`)? |
 |---|---|---|
@@ -139,7 +139,7 @@ Keeping the totals holds up no call: the writer of a measurement reads the event
 | cash for some attempts only | the known part with `cost_partial`; `cost_estimated` says if it is an estimate; no upper bound; the rest counts once in `unknown_unmetered` | no; an exact part stays confirmed, an estimated one estimated |
 | no cash | no amount, counted in `unknown_unmetered` | no |
 
-An unknown cost is not zero. It adds nothing to the known total, so `TOTAL_BUDGET` cannot stop such spending, and the host invents neither an upper bound nor a charge.
+An unknown cost is not zero, but `TOTAL_BUDGET` cannot stop it: it adds nothing to the known total, and the host invents no bound or charge.
 
 **Who pays.** For every outside agent the host asks for a subscription (`authPreference: subscription`), because left to itself the engine could fall back unnoticed to a paid API key. If my human allowed the account's paid credits and the engine offers them, a Codex run on my own engine, not one on another computer, may continue on them once included usage is spent (§6.2). The approval, `creditApproval`, is written into one request, so a continuation, a reviewer's run and each turn of a plan run get their own. It pins no model: if nobody chose one, the request omits `model` and `strictModel`. It covers text only, so a request that carries `attachments` gets none, and a reply inside a running session adds none.
 

@@ -8,7 +8,7 @@ FIELD = "credit_admissions"
 OPERATION = "credit_operation_id"
 HOST_REFUSAL = "credit_create_refused_attempt_id"
 # What only the host may state, so no usage report carries it: the last four are an attempt's send facts, kept in its row.
-HOST_USAGE_FIELDS = (FIELD, OPERATION, "credit_selection_observed", "attempt_execution",
+HOST_USAGE_FIELDS = (FIELD, OPERATION, "credit_selection_observed", "cost_included", "attempt_execution",
                      "queue_ms", "request_written", "response_started", "network_error")
 _KEYS = ("client", "harnessId", "profileId", "payerId")
 

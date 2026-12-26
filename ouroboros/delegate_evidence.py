@@ -55,6 +55,16 @@ def record_start_blocked(ctx: Any, task_id: str, reason: str) -> None:
         log.debug("start-blocked row failed", exc_info=True)
 
 
+def _booked_costs(drive_root: Any, runs: Dict[str, Any]) -> Dict[str, Any]:
+    """The ledger row's cost of each booked run here (``stated_session_costs``); no key without a row."""
+    from ouroboros.delegate_custody_usage import stated_session_costs
+    from ouroboros.execution_domain import is_peer_ref
+
+    return stated_session_costs(drive_root, [
+        entry for entry in runs.values()
+        if entry.settled and entry.ledger_recorded and not entry.review_owned and not is_peer_ref(entry.engine_ref)])
+
+
 def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failure: bool = False) -> Dict[str, Any]:
     """Aggregate ONE task's delegated-run facts from its custody rows (indexed reads).
 
@@ -99,6 +109,8 @@ def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failu
     nudge_recorded = bool(mark.get("nanny_nudge"))
     start_attempted = bool(mark.get("start_attempted"))
     partial_work_order_seen = False
+    booked = _booked_costs(drive_root, runs)
+    cost_unread = any(cost.get("cost_unread") for cost in booked.values())
     for run_id, entry in runs.items():
         if entry.review_owned:
             continue
@@ -128,6 +140,13 @@ def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failu
         if is_peer_ref(entry.engine_ref):
             # Paid and booked on the receiving Ouroboros, never an undisclosed sender subscription charge.
             pass
+        elif run_id in booked:  # the ledger's row, corrected or not; an unread one is unknown, never custody's copy
+            row = booked[run_id]
+            if row["cost_usd"] is not None:
+                cost_known = True
+                cost_total += row["cost_usd"]
+                cost_estimated = cost_estimated or row["cost_estimated"]
+            cost_partial = cost_partial or row["cost_usd"] is None or row["cost_partial"]
         elif entry.spend_disclosed and entry.cost_usd is not None:
             cost_known = True
             cost_total += float(entry.cost_usd)
@@ -229,6 +248,7 @@ def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failu
         # dropped: an estimated sum must never render as an exact receipt.
         "subscription_cost_estimated": bool(settled and cost_known and cost_estimated),
         "subscription_cost_partial": bool(settled and cost_partial),
+        **({"subscription_cost_unread": True} if cost_unread else {}),
         "harness_models": models,
         # Additive (D29 projection): the access the engine actually served,
         # from SETTLED rows only. Empty list = no receipt disclosed it.

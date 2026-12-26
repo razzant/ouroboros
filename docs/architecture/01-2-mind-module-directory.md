@@ -320,6 +320,7 @@ ouroboros/_usage_settlement.py — works out what an ended attempt cost: the pro
 ouroboros/_usage_rows.py — sums the ledger's rows by one rule, for totals, limits and breakdowns (USAGE_STORE)
 ouroboros/_usage_money.py — adds and subtracts dollars as exact decimals and compares them with a limit (USAGE_STORE)
 ouroboros/usage_ledger.py — defines the ledger's errors, row rules and money lock (§6.2 "Usage ledger substrate vs. accounting policy")
+ouroboros/session_cost_correction.py — makes listed sessions that were booked at an estimate unknown, and restates results that copied the amount (USAGE_STORE)
 ouroboros/_usage_open_sets.py — finds attempts still open, for recovery, Stop and replies nobody has taken over (USAGE_STORE)
 ouroboros/_usage_cache_splits.py — remembers how much of a task's last prompt was cached, for the next reservation (§6.2 "Budget tracking")
 ouroboros/usage_period_reads.py — reads the calls and credit choices of one period for Costs (USAGE_STORE)

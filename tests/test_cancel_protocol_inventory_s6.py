@@ -96,6 +96,8 @@ TERMINAL_WRITERS = {
     # disclosure without changing the task's terminal status (same preserved
     # read as its record_terminal_reconciliation sibling).
     ('ouroboros/delegate_terminal.py::_rewrite_execution_evidence', 'str(existing.get("status") or STATUS_RUNNING)'): 'dynamic',
+    # A booked session's cost is restated in a settled result; the projector keeps the CURRENT status.
+    ('ouroboros/session_cost_correction.py::restate_stored_session_costs', 'current["status"]'): 'dynamic',
     # Disposition removes only this run's resolved debt. The locked projector
     # preserves the current lifecycle; "running" is the writer's placeholder.
     ('ouroboros/delegate_terminal.py::refresh_disposed_reconciliation', '"running"'): 'dynamic',
