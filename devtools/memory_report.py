@@ -11,7 +11,8 @@ models, days and times, never words, and names no room, work or account.
 - days: the figures to compare, one line a day. ``room_…`` is one room's memory, so that a busy day elsewhere does not
   move it: the room ``--room`` names, else the one with most receipts. Compare two periods with the same ``--room``.
   ``room_talk_since`` is since when the room's conversation stands whole where no telling covers it, the middle of the
-  day's starts: ``all`` is no row shortened, ``none`` is even the newest one, ``-`` is starts that did not say it yet.
+  day's starts (the earlier of two): the earlier, the more stands. ``all`` is no row shortened, ``none`` is even the
+  newest one shortened, ``-`` is starts that did not say it yet.
 - starts: ``context_memory_view`` receipts of integrating roles (all but a child and a nanny). One work writes one at
   its start and one at each later rebuild. The Max gate weighs the memory in host tokens: ``memory_whole`` in its
   ordinary form, ``memory_told`` in its shortest telling, weighed only where the ordinary form did not fit. ``need``
@@ -111,8 +112,8 @@ def _view(row: dict, ts: str, task: str) -> dict:
             "held": mode == "max" and weighed, "whole": None if None in whole else sum(whole), "told": gate.get("telling"),
             "sent": (sent.get("story_tokens") or 0) + (sent.get("room_tokens") or 0) if sent and mode != UNKNOWN_WINDOW else None,
             "need": need if weighed else None, "window": window if weighed else None,
-            # None: this start did not say it. Its three answers sort as they mean: "" (nothing) < a time < "all".
-            "since": None if "talk_since" not in floor else "all" if floor["talk_since"] is None else str(floor["talk_since"]),
+            # None: this start did not say it. The rest sort from most to least that stands: "" (all), a time, "none".
+            "since": None if "talk_since" not in floor else "" if floor["talk_since"] is None else str(floor["talk_since"] or "none"),
             "holding": (floor.get("holding") or {}).get("tokens") or {}}
 
 
@@ -383,7 +384,7 @@ def report(root: Path, since: str = "", until: str = "", room: str = "") -> dict
         days[day] = {"receipts": len(rows), "held_max": sum(v["held"] for v in rows), "room_receipts": len(own),
                      "room_memory_whole": _median(v["whole"] for v in own), "room_memory_told": _median(v["told"] for v in own),
                      "room_memory_sent": _median(v["sent"] for v in own),
-                     "room_talk_since": (median_low(whole_since) or "none") if whole_since else None,
+                     "room_talk_since": (median_low(whole_since) or "all") if whole_since else None,
                      "cached_share": day_cache.get("cached_share"), "first_cached_share": day_cache.get("first_cached_share"),
                      "told_tokens": words, "told_unsized": unsized, "fold_requests": fold_days.get(day, 0)}
     return {"period": {"since": since or None, "until": until or None, "room": "named" if room else "busiest"},

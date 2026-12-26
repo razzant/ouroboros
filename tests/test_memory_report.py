@@ -158,22 +158,22 @@ def test_the_whole_and_the_told_memory_are_two_series(tmp_path: Path) -> None:
 
 
 def test_a_day_says_since_when_the_rooms_conversation_stands_whole(tmp_path: Path) -> None:
-    """The middle of the day's starts: nothing whole, then a time, then all; a start that did not say it is no answer."""
-    def start(minute: int, day: str, room: int = 1, **said) -> dict:
-        row = view(f"w{minute}", "integrator", room, minute, day=day)
-        return {**row, "floor": {**row["floor"], **said}}
+    """The middle of the day's starts, from most to least that stands: all, an early time, a late one, none."""
+    early, late, unsaid = "2026-12-01 08:00Z", "2026-12-04 18:00Z", object()
 
-    early, late = "2026-12-01 08:00Z", "2026-12-04 18:00Z"
+    def day(date: str, *answers, room: int = 1) -> list:
+        rows = [view(f"w{date}{n}", "integrator", room, n, day=date) for n in range(len(answers))]
+        return [{**row, "floor": {**row["floor"], **({} if answer is unsaid else {"talk_since": answer})}} for row, answer in zip(rows, answers)]
+
     put(tmp_path / "logs" / "events.jsonl", [
-        start(0, "2026-12-05", talk_since=late), start(1, "2026-12-05", talk_since=None), start(2, "2026-12-05", talk_since=early),
-        start(3, "2026-12-05"), start(4, "2026-12-05", room=9, talk_since=""),  # one that said nothing, and another room
-        start(0, "2026-12-06", talk_since=""), start(1, "2026-12-06", talk_since=""), start(2, "2026-12-06", talk_since=late),
-        start(0, "2026-12-07", talk_since=None), start(0, "2026-12-08")])
+        *day("2026-12-05", late, None, early, unsaid), *day("2026-12-05", "", "", room=9),  # another room is not this one
+        *day("2026-12-06", early, "", late), *day("2026-12-07", late, early), *day("2026-12-08", None), *day("2026-12-09", ""),
+        *day("2026-12-10", unsaid)])
 
-    result = memory_report.report(tmp_path, "2026-12-05", "2026-12-08")
+    result = memory_report.report(tmp_path, "2026-12-05", "2026-12-10")
 
-    assert result["period"] == {"since": "2026-12-05", "until": "2026-12-08", "room": "busiest"}
-    assert [day["room_talk_since"] for day in result["days"].values()] == [late, "none", "all", None]
+    assert result["period"] == {"since": "2026-12-05", "until": "2026-12-10", "room": "busiest"}
+    assert [line["room_talk_since"] for line in result["days"].values()] == [early, late, early, "all", "none", None]
     assert f"room_talk_since {late}" in memory_report.render(result)
 
 
