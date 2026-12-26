@@ -315,8 +315,8 @@ def test_observed_review_start_joins_live_or_reports_unviewable_acceptance(tmp_p
     monkeypatch.setattr(execution_domain, "run_gateway", lambda *a, **k: engine.gateway())
     observed_runs = []
 
-    def observe(_root, request, _slot, _operation, run_id, invocation, *_args, raise_source_busy, stop=None):
-        assert not raise_source_busy
+    def observe(_root, request, _slot, _operation, run_id, invocation, *_args, raise_source_busy, stop=None, producer=None):
+        assert not raise_source_busy and producer is None
         assert invocation["task_id"] == request.task_id and invocation["run_id"] == run_id
         observed_runs.append(run_id)
 
@@ -443,7 +443,8 @@ def test_a_claim_bound_run_is_read_only_against_its_original_schema(tmp_path, mo
     observed, readable, bind, unreadable = [], observability.read_blob_ref, delegate_accepted.recover, [False]
 
     def attach(_root, _request, _slot, _operation, run_id, invocation, _usage_ctx, _prompt_ref, wait, *, raise_source_busy,
-               stop=None):
+               stop=None, producer=None):
+        assert producer is None  # no paid producer's receipt stands beside this claim
         observed.append((run_id, invocation["request"].get("outputSchema"), wait is seat.wait))  # the run is still live
 
     def start_body(root, ref, **kwargs):

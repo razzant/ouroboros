@@ -186,8 +186,13 @@ def test_a_helper_its_owner_ended_passes_the_sweep_without_a_process_table_read(
         else:
             monkeypatch.setattr(process_custody, "kill_process_group_id", lambda _pgid: False)  # a signal that failed
             monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda *_a, **_kw: None)
-            assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (
-                False, [f"custody_service:{leader.pid} (maintenance): did not end, or its end could not be read"])
+            monkeypatch.setattr(platform_layer, "deliver_signal", lambda *_a, **_kw: platform_layer.SIGNAL_FAILED)
+            ok, blockers = process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0)
+            assert not ok and len(blockers) == 1
+            assert blockers[0].startswith(f"custody_service:{leader.pid} (maintenance): ")
+            # Linux measures it without ``ps`` and tells the refusal; a Mac cannot, and says that much
+            assert blockers[0].endswith("signal_failed" if os.path.isdir("/proc") else
+                                        "did not end, or its end could not be read"), blockers
     finally:
         monkeypatch.setattr(subprocess, "run", run)
         leader.kill()  # the exact child this test started
