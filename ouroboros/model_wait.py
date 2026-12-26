@@ -1240,6 +1240,9 @@ class TaskModelWait:
         with self.lock:
             self.closed = True
             bound = self.answer_consumer_bound
+            self.tool_context = None
+            if (rw := getattr(self, "reply_wait", None)) is not None:
+                rw.emit_progress = None
         from ouroboros.budget_pause import forget_tool_scope
         # Native review scopes may never enter loop cleanup. Use THIS frozen
         # owner even when close is called under a different current context.

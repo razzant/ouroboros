@@ -184,21 +184,8 @@ def _row_settled_locked(row: Dict[str, Any]) -> bool:
 
 
 def _finish_tool_row(row: dict) -> None:
-    with _TOOL_LOCK:
-        if not _row_settled_locked(row):
-            return
-    outcome = row.get("outcome")
-    if outcome is not None:
-        from ouroboros.tool_custody import settle_invocation
-        settle_invocation(outcome)
-    with _TOOL_LOCK:
-        if row.get("forgotten"):
-            rows = _TOOL_FUTURES.get(row["scope"], {})
-            if rows.get(row["operation_id"]) is row:
-                rows.pop(row["operation_id"])
-            if not rows:
-                _TOOL_FUTURES.pop(row["scope"], None)
-        row["settled"].set()
+    from ouroboros.tool_custody import finalize_tool_row
+    finalize_tool_row(row, _TOOL_LOCK, _TOOL_FUTURES, _row_settled_locked)
 
 
 def _hold_tool_row(row: dict) -> Callable[[], None]:
@@ -220,7 +207,7 @@ def _hold_tool_row(row: dict) -> Callable[[], None]:
 def _new_tool_row(ctx: Any, operation_id: str, tool: str, *, outcome=None) -> dict:
     scope = tool_scope_key(ctx)
     row = {"operation_id": operation_id, "tool": tool, "future": None,
-           "settled": threading.Event(), "holds": 0, "done": False,
+           "settled": threading.Event(), "holds": 0, "done": False, "finalizing": False,
            "scope": scope, "outcome": outcome}
     with _TOOL_LOCK:
         rows = _TOOL_FUTURES.setdefault(scope, {}) if scope else {}

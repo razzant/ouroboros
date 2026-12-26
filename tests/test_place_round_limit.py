@@ -112,3 +112,28 @@ def test_a_retained_pre_places_turn_keeps_its_recorded_cap(tmp_path, monkeypatch
     assert h.calls == 4 and _round_limit_prompts(h) == [3]
     assert "MAX_ROUNDS (3)" in json.dumps(h.inputs[3])
     assert load_task_result(h.data, result.task_id)["reason_code"] == "round_limit"
+
+
+def test_direct_presence_turn_frees_agent_and_context_without_cyclic_gc(contact_runtime, monkeypatch):
+    """A real direct run_presence_turn releases agent/tools/ctx references by refcount without cyclic GC."""
+    import gc
+    import weakref
+
+    r = contact_runtime
+    h = install_bootstrap_harness(monkeypatch, r.root, review_mode="off")
+    h.script = [_finish()]
+    result = start(r, h).result.result(timeout=120)
+    assert (result.outcome, result.text) == ("message", ANSWER)
+    ag = h.agents.pop()
+    ctx = ag.tools._ctx
+    assert ctx.task_id == result.task_id and ctx.messages is None and ctx.context_fit_plan is None
+    assert callable(ctx.emit_progress_fn)
+    agent_ref, tools_ref, ctx_ref = weakref.ref(ag), weakref.ref(ag.tools), weakref.ref(ctx)
+    gc.disable()
+    try:
+        del ag, ctx
+        assert agent_ref() is None, "Presence agent stayed trapped in a reference cycle"
+        assert tools_ref() is None, "Presence agent.tools stayed trapped in a reference cycle"
+        assert ctx_ref() is None, "Presence ToolContext stayed trapped in a reference cycle"
+    finally:
+        gc.enable()

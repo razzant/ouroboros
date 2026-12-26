@@ -382,3 +382,20 @@ def subagent_message_meta(
     if event:
         meta["subagent_event"] = str(event)
     return meta
+
+
+def detached_progress_target(agent_ref: Any, event_queue: Any, agent_cls: Any) -> Any:
+    """Return the live agent or a minimal carrier bound to its progress method without pinning it."""
+    if (agent := agent_ref()) is not None:
+        return agent
+    carrier_cls = getattr(agent_cls, "_detached_progress_cls", None)
+    if carrier_cls is None:
+        class _DetachedProgress:
+            __slots__ = ("_event_queue", "_last_progress_ts")
+            _emit_progress = agent_cls._emit_progress
+
+        carrier_cls = _DetachedProgress
+        agent_cls._detached_progress_cls = carrier_cls
+    carrier = carrier_cls()
+    carrier._event_queue = event_queue
+    return carrier

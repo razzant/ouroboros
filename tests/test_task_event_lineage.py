@@ -242,6 +242,254 @@ def test_a_pool_worker_frees_the_cycles_of_an_ended_turn_before_it_waits_again(t
         gc.enable()
 
 
+def test_agent_turn_exit_releases_transcript_and_breaks_registry_cycles_without_cyclic_gc(tmp_path, monkeypatch):
+    """An ended turn releases ctx.messages and breaks registry<->context/closure cycles by refcount alone,
+    while preserving identity fields on ctx."""
+    import gc
+    import weakref
+
+    from ouroboros import memory_view_job
+    from ouroboros.agent import Env, OuroborosAgent
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.tool_discovery import bind_resident_schemas
+    from supervisor.worker_process import run_worker_task
+
+    monkeypatch.setattr(memory_view_job, "JOBS_SINCE", None)  # prove release_turn does not run gc.collect()
+
+    (tmp_path / "logs").mkdir()
+    agent = OuroborosAgent(Env(repo_dir=tmp_path, drive_root=tmp_path))
+
+    class _Blob:
+        pass
+
+    class _ResidentList(list):
+        pass
+
+    blob = _Blob()
+    resident = _ResidentList([{"type": "function", "function": {"name": "read_file"}}])
+    blob_ref = weakref.ref(blob)
+    resident_ref = weakref.ref(resident)
+    ctx_ref = None
+    turn_tools_ref = None
+
+    def fake_prepare(task, _authority_refusal):
+        nonlocal ctx_ref, turn_tools_ref
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=task["id"])
+        agent.tools.set_context(ctx)
+        bind_resident_schemas(agent.tools, resident, gateway=True)
+        ctx.messages = [{"role": "user", "content": "payload", "_blob": blob}]
+        ctx_ref = weakref.ref(ctx)
+        turn_tools_ref = weakref.ref(agent.tools)
+        return ctx, ctx.messages, {"budget_remaining": 10.0}
+
+    monkeypatch.setattr("ouroboros.agent.validate_task_authority_sources", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.agent._persist_early_origin_stub", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.agent.prepare_turn_step", lambda _self, _task, fn, *a, **k: fn(*a, **k))
+    monkeypatch.setattr(agent, "_prepare_task_context", fake_prepare)
+    monkeypatch.setattr(agent, "_record_executor_facts", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent, "_start_task_heartbeat_loop", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.agent.run_llm_loop", lambda **_k: ("ok", {}, {"reasoning_notes": [], "tool_calls": []}))
+    monkeypatch.setattr("ouroboros.agent.emit_task_results", lambda *_a, **_k: [])
+
+    # Direct handle_task path (no run_worker_task): ctx stays attached with task_id, but transcript and cycles are cleared.
+    agent._handle_task_scoped({"id": "direct-turn", "chat_id": 1, "text": "hi", "type": "task"})
+    assert agent.tools._ctx.task_id == "direct-turn"
+    assert agent.tools._ctx.messages is None
+    assert getattr(agent.tools._ctx, "_schema_reference_registry", None) is None
+    assert getattr(agent.tools._ctx, "_resident_tool_schemas", None) is None
+    del blob, resident
+    gc.disable()
+    try:
+        assert blob_ref() is None, "transcript must be released without cyclic GC"
+        assert resident_ref() is None, "bound resident schemas must be released without cyclic GC"
+
+        # Pooled/inline run_worker_task path: the turn's copied catalog and ToolContext are freed by refcount alone.
+        blob2 = _Blob()
+        resident2 = _ResidentList([{"type": "function", "function": {"name": "read_file"}}])
+        blob = blob2
+        resident = resident2
+        blob2_ref, res2_ref = weakref.ref(blob2), weakref.ref(resident2)
+        del blob2, resident2
+        _captured, inner = _capture()
+        run_worker_task(agent, {"id": "worker-turn", "chat_id": 1, "text": "hi", "type": "task",
+                                "_execution_owner": {"kind": "pooled", "lane": "project"}},
+                        wid=0, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+        del blob, resident
+        assert blob2_ref() is None
+        assert res2_ref() is None
+        assert turn_tools_ref() is None, "turn ToolRegistry copy must not stay trapped in a reference cycle"
+        assert ctx_ref() is None, "turn ToolContext must not stay trapped in a reference cycle"
+    finally:
+        gc.enable()
+
+
+def test_task_model_wait_close_during_live_wait_publishes_resolved_and_frees_without_gc(tmp_path, monkeypatch):
+    """Closing TaskModelWait while wait() is active must keep ReplyWait.left() working, publish resolved,
+    leave quota, raise typed ModelWaitInterrupted('task_ended'), and still free waiter without cyclic GC."""
+    import gc
+    import threading
+    import weakref
+
+    from ouroboros import config
+    from ouroboros.model_wait import ModelWaitInterrupted, TaskModelWait
+
+    (tmp_path / "logs").mkdir()
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="wait-close")
+    waiter = TaskModelWait(
+        task={"id": "wait-close", "chat_id": 1, "type": "task"},
+        drive_root=tmp_path,
+        event_queue=None,
+        worker_slot_held=False,
+    )
+    ctx.model_wait_context = waiter
+    waiter.tool_context = ctx
+    waiter.reply_wait.emit_progress = lambda _text, **_kw: ctx.task_id
+    waiter_ref, ctx_ref = weakref.ref(waiter), weakref.ref(ctx)
+    published = []
+    quota_left = []
+    entered_sleep = threading.Event()
+    release_sleep = threading.Event()
+    orig_publish = TaskModelWait._publish
+
+    def track_publish(self_w, row, *, resolution=None):
+        res = orig_publish(self_w, row, resolution=resolution)
+        if self_w.task_id == "wait-close":
+            published.append((row.get("state"), resolution))
+        return res
+
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+
+    write_task_result(tmp_path, "wait-close", STATUS_RUNNING)
+    monkeypatch.setattr(TaskModelWait, "_publish", track_publish)
+    monkeypatch.setattr(TaskModelWait, "quota_leave", lambda _s, wid, sid: quota_left.append((wid, sid)))
+    monkeypatch.setattr("ouroboros.model_wait.model_wait_reason", lambda *_a, **_k: "quota")
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.01)
+    monkeypatch.setattr("ouroboros.model_wait.time.sleep", lambda _s: (entered_sleep.set(), release_sleep.wait(10)))
+
+    caught = []
+
+    def run_wait():
+        try:
+            waiter.wait(
+                SimpleNamespace(),
+                RuntimeError("quota exhausted"),
+                {"model": "openai::gpt-5", "use_local": False, "model_role": "main"},
+            )
+        except BaseException as exc:
+            caught.append(exc)
+
+    t = threading.Thread(target=run_wait, daemon=True)
+    t.start()
+    assert entered_sleep.wait(10)
+    waiter.close()
+    release_sleep.set()
+    t.join(timeout=10)
+    assert not t.is_alive()
+    assert len(caught) == 1 and isinstance(caught[0], ModelWaitInterrupted)
+    assert caught[0].control_reason == "task_ended"
+    assert any(state == "resolved" and res == "task_ended" for state, res in published), published
+    assert len(quota_left) == 1
+    assert waiter.tool_context is None and waiter.reply_wait.emit_progress is None
+    monkeypatch.undo()
+    caught.clear()
+    gc.disable()
+    try:
+        del waiter, ctx, orig_publish, track_publish, run_wait, t
+        assert waiter_ref() is None, "TaskModelWait <-> ReplyWait stayed alive without cyclic GC"
+        assert ctx_ref() is None, "ToolContext bound to TaskModelWait stayed alive without cyclic GC"
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("fail_tool", [False, True], ids=["late_ok", "late_exception"])
+def test_late_tool_future_releases_registry_and_context_without_cyclic_gc(tmp_path, monkeypatch, fail_tool):
+    """Real _execute_with_timeout timeout + logical turn exit before worker settlement keeps emit_progress_fn
+    callable and messages/plan/_custom_schema_reads readable while live, then clears and frees all refs by refcount."""
+    import gc
+    import threading
+    import time
+    import weakref
+
+    from ouroboros import agent as agent_module, budget_pause, loop_tool_execution, safety
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_kw: (True, ""))
+    (tmp_path / "logs").mkdir()
+    release_worker = threading.Event()
+    worker_entered = threading.Event()
+    emitted, out_q = _capture()
+
+    def _run_once():
+        ag = agent_module.OuroborosAgent(agent_module.Env(repo_dir=tmp_path, drive_root=tmp_path), event_queue=out_q)
+        ag._current_chat_id, ag._current_task_id, ag._current_task_metadata = 77, "late-tool", {}
+        bound_emit = ag._bind_task_progress_for_task({"id": "late-tool", "chat_id": 77, "_attempt": 1})
+        agent_ref = weakref.ref(ag)
+        ctx = ToolContext(
+            repo_dir=tmp_path, drive_root=tmp_path, task_id="late-tool", current_chat_id=77,
+            event_queue=out_q, emit_progress_fn=bound_emit,
+        )
+        ctx.messages = [{"role": "user", "content": "keep readable until late worker settles"}]
+        ctx.context_fit_plan = SimpleNamespace(core="heavy-plan")
+        ctx._custom_schema_reads = {"demo": True}
+        tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+        tools.set_context(ctx)
+        del ag, bound_emit
+        assert agent_ref() is None, "task-bound emit_progress_fn must not strongly pin OuroborosAgent"
+
+        def slow_probe(tool_ctx, *, _resolved_binding=None, **_kw):
+            worker_entered.set()
+            assert release_worker.wait(10)
+            assert tool_ctx.messages and tool_ctx.context_fit_plan is not None
+            assert tool_ctx._custom_schema_reads == {"demo": True}
+            assert tool_ctx.emit_progress_fn("late plan failure notice") is True
+            return "late-ok"
+
+        tools.override_handler("list_files", slow_probe)
+        if fail_tool:
+            def _failing_single_tool(reg, *_a, **_kw):
+                slow_probe(reg._ctx)
+                raise RuntimeError("late boom")
+            monkeypatch.setattr(loop_tool_execution, "_execute_single_tool", _failing_single_tool)
+        slot: dict = {}
+        tc = {"id": "tc-1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+        try:
+            timed_out = loop_tool_execution._execute_with_timeout(
+                tools, tc, tmp_path / "logs", timeout_sec=0.2, task_id="late-tool", slot=slot,
+            )
+            assert timed_out["is_error"] is True and worker_entered.wait(10)
+            fut_ref = weakref.ref(slot["invocation"]["_worker_future"])
+            # Logical turn exits BEFORE the timed-out worker settles.
+            tools.release_turn_refs()
+            assert callable(ctx.emit_progress_fn)
+            assert ctx.messages is not None and ctx.context_fit_plan is not None and ctx._custom_schema_reads == {"demo": True}
+            release_worker.set()
+            drained = budget_pause.drain_local_tool_futures(ctx, timeout_sec=10)
+            assert drained["drained"] is True
+            assert "_worker_future" not in slot["invocation"], "_execute_with_timeout must pop _worker_future on late settlement"
+            assert ctx.messages is None and ctx.context_fit_plan is None and ctx._custom_schema_reads is None
+            budget_pause.forget_tool_scope(ctx)
+            return agent_ref, weakref.ref(tools), weakref.ref(ctx), fut_ref
+        finally:
+            release_worker.set()
+
+    gc.disable()
+    try:
+        agent_ref, tools_ref, ctx_ref, fut_ref = _run_once()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (tools_ref() is not None or ctx_ref() is not None or fut_ref() is not None):
+            time.sleep(0.01)
+        assert agent_ref() is None, "OuroborosAgent stayed alive across detached emit_progress_fn"
+        assert tools_ref() is None, "late tool settlement kept ToolRegistry in a cycle"
+        assert ctx_ref() is None, "late tool settlement kept ToolContext in a cycle"
+        assert fut_ref() is None, "budget_pause row / worker traceback <-> Future cycle survived settlement"
+    finally:
+        gc.enable()
+    assert any(row.get("type") == "send_message" and "late plan failure notice" in str(row.get("text", ""))
+               for row in emitted), emitted
+
+
 @pytest.mark.parametrize("dispatch_evidence", [None, "started"])
 def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path, dispatch_evidence):
     """#2862: a pooled root's endpoint feeds the same start-phase producer as a carried turn (``TurnPhaseFrames``):

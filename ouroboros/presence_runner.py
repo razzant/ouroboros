@@ -1447,47 +1447,54 @@ def run_presence_turn(
                 raise_call_preparation_failure(live_turn, task, exc)
             raise PresenceTurnError("presence_start_unwritable", "source_event_id", turn_ref=task_id) from exc
         try:
-            from supervisor.worker_chat_lane import name_wake_on_admission
-            name_wake_on_admission(drive_root, task, broadcast=(
-                (lambda msg: event_queue.put(dict(msg))) if event_queue is not None else None))
-            lease.intake_agent = agent
-            # The author's intake is a durable fact beside its mailbox (``conversation_lease``):
-            # a Host in another process offers an arrival to this author only while it reads.
-            # Closed after the body returns (its wait scope already closed), never inside the
-            # agent's release: a store write there sat between the final's publication and the
-            # wait's close, where a consumer reads "no author left".
-            from ouroboros.conversation_lease import close_author_intake, open_author_intake
-            intake_open = False
             try:
-                intake_open = open_author_intake(Path(drive_root), task_id, event.conversation_key)
-            except Exception:
-                log.debug("author intake fact not written for %s", task_id, exc_info=True)
-            try:
-                events = agent.handle_task(task)
-            finally:
-                if intake_open:
-                    try:
-                        close_author_intake(Path(drive_root), task_id)
-                    except Exception:
-                        log.debug("author intake fact not closed for %s", task_id, exc_info=True)
-            # Unlike a pooled worker, this runner has no end-of-task event drain.
-            # Private owner contact still uses the existing durable delivery owners
-            # when there was no live queue (or its enqueue acknowledgement failed).
-            from ouroboros.presence_owner_contact import flush_owner_events
-            flush_owner_events(Path(drive_root), events, sink=event_sink)
-        except BaseException:  # its executor ended without a terminal: record that end, never a re-run
-            if settle_failed_start is None:
-                _notify_unresolved_turn(Path(drive_root), task_id)
-            raise
-        from ouroboros.presence_carrier import park_moved_turn
+                from supervisor.worker_chat_lane import name_wake_on_admission
+                name_wake_on_admission(drive_root, task, broadcast=(
+                    (lambda msg: event_queue.put(dict(msg))) if event_queue is not None else None))
+                lease.intake_agent = agent
+                # The author's intake is a durable fact beside its mailbox (``conversation_lease``):
+                # a Host in another process offers an arrival to this author only while it reads.
+                # Closed after the body returns (its wait scope already closed), never inside the
+                # agent's release: a store write there sat between the final's publication and the
+                # wait's close, where a consumer reads "no author left".
+                from ouroboros.conversation_lease import close_author_intake, open_author_intake
+                intake_open = False
+                try:
+                    intake_open = open_author_intake(Path(drive_root), task_id, event.conversation_key)
+                except Exception:
+                    log.debug("author intake fact not written for %s", task_id, exc_info=True)
+                try:
+                    events = agent.handle_task(task)
+                finally:
+                    if intake_open:
+                        try:
+                            close_author_intake(Path(drive_root), task_id)
+                        except Exception:
+                            log.debug("author intake fact not closed for %s", task_id, exc_info=True)
+                # Unlike a pooled worker, this runner has no end-of-task event drain.
+                # Private owner contact still uses the existing durable delivery owners
+                # when there was no live queue (or its enqueue acknowledgement failed).
+                from ouroboros.presence_owner_contact import flush_owner_events
+                flush_owner_events(Path(drive_root), events, sink=event_sink)
+            except BaseException:  # its executor ended without a terminal: record that end, never a re-run
+                if settle_failed_start is None:
+                    _notify_unresolved_turn(Path(drive_root), task_id)
+                raise
+            from ouroboros.presence_carrier import park_moved_turn
 
-        # A moved turn that saved an exact pause parks in the queue (#2566): its waiters are answered from
-        # that custody, and this author keeps the conversation until its own effects settled.
-        parked = park_moved_turn(Path(drive_root), task, events, agent=agent, lease=lease, event=event,
-                                 identity=identity, sink=event_sink)
-        if parked is not None:
-            raise parked
-        return finish_turn(Path(drive_root), task, task_id, identity, event, events, own_start=own_start)
+            # A moved turn that saved an exact pause parks in the queue (#2566): its waiters are answered from
+            # that custody, and this author keeps the conversation until its own effects settled.
+            parked = park_moved_turn(Path(drive_root), task, events, agent=agent, lease=lease, event=event,
+                                     identity=identity, sink=event_sink)
+            if parked is not None:
+                raise parked
+            return finish_turn(Path(drive_root), task, task_id, identity, event, events, own_start=own_start)
+        finally:
+            if getattr(lease, "intake_agent", None) is agent:
+                lease.intake_agent = None
+            for attr in ("review_wait_callback", "owner_wait_callback"):
+                if hasattr(agent, attr):
+                    setattr(agent, attr, None)
 
     if admitted is not None:
         if admitted.conversation_key != str(event.conversation_key or "").strip():

@@ -252,3 +252,147 @@ def test_agent_turn_finally_closes_the_session_its_loop_left_open(tmp_path, monk
     assert len(rows(log, "start")) == 2  # discovery, then the turn's one session
     assert [row["tool"] for row in rows(log, "call")] == [
         "bump", "browser_navigate", "browser_tabs", "browser_navigate", "browser_tabs", "browser_snapshot"]
+
+
+def test_closed_task_session_and_real_agent_turn_release_context_without_cyclic_gc(tmp_path, monkeypatch):
+    """A real OuroborosAgent.handle_task turn with TaskModelWait, resident schemas, and a live stdio MCP
+    session (including BrowserGuard) releases its ToolContext and ToolRegistry copy by refcount alone."""
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    from ouroboros import agent as agent_module
+    from ouroboros import agent_task_pipeline, config, memory_view_job, safety
+    from ouroboros.tools.tool_discovery import bind_resident_schemas
+    from supervisor.worker_process import run_worker_task
+
+    raw, log = fixture_server(tmp_path, task_session=True, browser_policy=True)
+    settings = {**config.SETTINGS_DEFAULTS, "MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 20, "MCP_SERVERS": [raw]}
+    monkeypatch.setattr(config, "load_settings", lambda: dict(settings))
+    manager = mcp_client.get_manager()
+    manager.reconfigure(settings)
+    assert manager.refresh_server("fx")["ok"]
+    monkeypatch.setenv("OUROBOROS_MODEL", "provider::main")
+    monkeypatch.setattr(agent_module.OuroborosAgent, "_log_worker_boot_once", lambda _self: None)
+    monkeypatch.setattr(agent_module, "build_llm_messages", lambda **_: ([{"role": "user", "content": "hi"}], {}))
+    monkeypatch.setattr(agent_task_pipeline, "_run_post_task_processing_async", lambda *_a, **_kw: None)
+    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *_a, **_kw: pytest.fail("no model round in this turn"))
+    monkeypatch.setattr(memory_view_job, "JOBS_SINCE", None)  # ensure release_turn does not run gc.collect()
+
+    refs = {}
+
+    class _ResidentList(list):
+        pass
+
+    def loop_with_mcp_and_schemas(**kw):
+        tools = kw["tools"]
+        resident = _ResidentList([{"type": "function", "function": {"name": "read_file"}}])
+        bind_resident_schemas(tools, resident, gateway=True)
+        refs["resident"] = weakref.ref(resident)
+        refs["ctx"] = weakref.ref(tools._ctx)
+        refs["tools"] = weakref.ref(tools)
+        refs["waiter"] = weakref.ref(tools._ctx.model_wait_context)
+        refs["pid"] = body(call(tools, "bump"))["pid"]
+        return "done", {}, {"reasoning_notes": [], "tool_calls": []}
+
+    monkeypatch.setattr(agent_module, "run_llm_loop", loop_with_mcp_and_schemas)
+    repo, drive = tmp_path / "repo", tmp_path / "drive"
+    repo.mkdir()
+    (drive / "logs").mkdir(parents=True)
+    task = {"id": "turn-gc", "type": "task", "chat_id": 1, "text": "use the fixture", "_attempt": 1,
+            "_execution_owner": {"kind": "pooled", "lane": "project"}}
+    agent = agent_module.OuroborosAgent(agent_module.Env(repo_dir=repo, drive_root=drive))
+    out_q = SimpleNamespace(put=lambda _item: None)
+
+    gc.disable()
+    try:
+        run_worker_task(agent, dict(task), wid=0, out_q=out_q, repo_dir=str(repo), drive_root=str(drive))
+        assert not alive(refs["pid"])
+        assert refs["resident"]() is None, "bound resident schemas stayed alive"
+        assert refs["tools"]() is None, "turn ToolRegistry copy stayed trapped in a cycle"
+        assert refs["waiter"]() is None, "TaskModelWait stayed trapped in a cycle with ToolContext"
+        assert refs["ctx"]() is None, "ToolContext stayed trapped in a cycle (TaskModelWait or MCP session)"
+    finally:
+        gc.enable()
+
+
+def test_wait_for_returns_resolved_result_when_teardown_clears_stop_requested(monkeypatch):
+    """Clearing _stop_requested concurrently during _observe_stop must never mask a resolved MCP future with TypeError."""
+    import concurrent.futures
+    from contextlib import contextmanager
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import store_access
+    from ouroboros.mcp_task_session import TaskSession
+
+    cfg = mcp_client.MCPServerConfig(id="race", name="race", enabled=True, transport="stdio", url="",
+                                     command="echo", args=[], auth_header="", auth_token="", allowed_tools=[],
+                                     task_session=True, browser_policy=False)
+    probed = []
+    session = TaskSession(cfg, stop_requested=lambda: (probed.append(True), False)[1])
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+
+    @contextmanager
+    def racy_acquisition_until(_deadline):
+        session._stop.set()
+        session._finished.set()
+        session._stop_requested = None
+        fut.set_result({"ok": True, "answer": 42})
+        yield
+
+    monkeypatch.setattr(store_access, "acquisition_until", racy_acquisition_until)
+    assert session._wait_for(fut, time.monotonic() + 5.0) is True
+    assert fut.result(timeout=0) == {"ok": True, "answer": 42}
+    assert probed == [True]
+
+
+def test_early_startup_failure_preserves_guard_tokens_in_masking_cfg_after_guard_released(monkeypatch):
+    """Real worker startup failure in _run() keeps callback tokens redacted via masking_cfg and drops guard/session without cyclic GC."""
+    import gc
+    import time
+    import weakref
+
+    from ouroboros.mcp_schema import _exception_text
+    from ouroboros.mcp_task_session import TaskSession
+
+    class _FakeGuard:
+        def __init__(self):
+            self.token = "guard-tok-secret-111"
+            self.stop_token = "stop-tok-secret-222"
+            self.closed = False
+        def close(self):
+            self.closed = True
+
+    cfg = mcp_client.MCPServerConfig(id="mask", name="mask", enabled=True, transport="stdio", url="",
+                                     command="echo", args=[], auth_header="", auth_token="", allowed_tools=[],
+                                     task_session=True, browser_policy=True)
+
+    async def _fail_serve(self):
+        raise RuntimeError("startup failed with guard-tok-secret-111 and stop-tok-secret-222")
+
+    monkeypatch.setattr(TaskSession, "_serve", _fail_serve)
+    session = TaskSession(cfg, start_deadline=time.monotonic() + 5.0)
+    guard = _FakeGuard()
+    guard_ref, session_ref = weakref.ref(guard), weakref.ref(session)
+    session.attach_guard(guard)
+    del guard
+    session.start()
+    assert session.wait_closed(5.0) == "closed"
+    session._thread.join(timeout=5.0)
+    assert session.guard is None
+    snap = session.masking_cfg
+    assert "guard-tok-secret-111" in snap.secret_values and "stop-tok-secret-222" in snap.secret_values
+    with pytest.raises(RuntimeError) as caught:
+        session.call("bump", {}, deadline=time.monotonic() + 5.0, exited=lambda *_a: None)
+    redacted = _exception_text(caught.value, snap)
+    assert "guard-tok-secret-111" not in redacted and "stop-tok-secret-222" not in redacted
+    del caught, snap
+    gc.disable()
+    try:
+        del session
+        assert guard_ref() is None, "guard must be freed by refcount after failed startup"
+        assert session_ref() is None, "failed-startup TaskSession must not cycle through _ready exception traceback"
+    finally:
+        gc.enable()

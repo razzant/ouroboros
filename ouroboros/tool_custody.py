@@ -139,7 +139,9 @@ def retain_invocation(outcome: dict, update=None) -> None:
                 holder = outcome["root_task_id"]
             outcome["claim_task"] = holder
             if not exists(root, holder):
-                if getattr(outcome["source"], "task_lifecycle_bound", None) is not False:
+                bound = (getattr(outcome["source"], "task_lifecycle_bound", None)
+                         if "source" in outcome else outcome.get("task_lifecycle_bound"))
+                if bound is not False:
                     raise OwnerPauseRefused("owner_pause_authority_unreadable")
                 return
         outcome["durable_attempted"] = True  # an unknown COMMIT still needs settlement
@@ -203,6 +205,110 @@ def settle_invocation(outcome: dict) -> None:
                         outcome["operation_id"], exc_info=True)
         _owe_settlement(outcome)
         return
+
+
+def release_settled_outcome(outcome: dict) -> None:
+    """Break the future_row <-> outcome cycle and drop context refs once a tool future has settled."""
+    if "task_lifecycle_bound" not in outcome and "source" in outcome:
+        outcome["task_lifecycle_bound"] = getattr(outcome["source"], "task_lifecycle_bound", None)
+    for key in ("future_row", "source", "admission_context"):
+        outcome.pop(key, None)
+
+
+_SCOPE_SETTLED_HOOKS: dict[str, list] = {}
+
+
+def _row_released_locked(row: dict) -> bool:
+    return bool(row.get("done")) and int(row.get("holds") or 0) <= 0
+
+
+def live_tool_op_ids(ctx: Any) -> frozenset:
+    """Return operation_ids in ``ctx``'s tool scope that have not yet finished releasing."""
+    from ouroboros import budget_pause
+
+    if scope := budget_pause.tool_scope_key(ctx):
+        with budget_pause._TOOL_LOCK:
+            rows = budget_pause._TOOL_FUTURES.get(scope)
+            if rows:
+                return frozenset(op for op, r in rows.items() if not _row_released_locked(r))
+    return frozenset()
+
+
+def defer_until_tools_settled(ctx: Any, callback: Any, *, op_ids: Any = None) -> bool:
+    """Run ``callback`` now if no watched tool future for ``ctx`` is live; else once it settles."""
+    from ouroboros import budget_pause
+
+    if scope := budget_pause.tool_scope_key(ctx):
+        with budget_pause._TOOL_LOCK:
+            rows = budget_pause._TOOL_FUTURES.get(scope)
+            if rows:
+                if op_ids is not None:
+                    live_rows = [r for op in op_ids if (r := rows.get(op)) is not None and not _row_released_locked(r)]
+                    if live_rows:
+                        remaining = [len(live_rows)]
+                        def _on_one() -> None:
+                            with budget_pause._TOOL_LOCK:
+                                remaining[0] -= 1
+                                fire = remaining[0] == 0
+                            if fire:
+                                callback()
+                        for r in live_rows:
+                            r.setdefault("on_released", []).append(_on_one)
+                        return True
+                elif any(not _row_released_locked(r) for r in rows.values()):
+                    _SCOPE_SETTLED_HOOKS.setdefault(scope, []).append(callback)
+                    return True
+    callback()
+    return False
+
+
+def release_settled_row(row: dict, scope_rows: dict) -> list:
+    """Release settled row refs under ``budget_pause._TOOL_LOCK`` and pop deferred hooks once idle."""
+    if (outcome := row.get("outcome")) is not None:
+        release_settled_outcome(outcome)
+    row["outcome"], row["done"], row["future"] = None, True, None
+    hooks = list(row.pop("on_released", None) or ())
+    scope = row.get("scope")
+    if scope and not any(not _row_released_locked(r) for r in scope_rows.values()):
+        hooks.extend(_SCOPE_SETTLED_HOOKS.pop(scope, []))
+    return hooks
+
+
+def run_scope_settled_hooks(hooks: list) -> None:
+    for hook in hooks:
+        try:
+            hook()
+        except Exception:
+            log.debug("Deferred tool-scope cleanup failed", exc_info=True)
+
+
+def finalize_tool_row(row: dict, lock: Any, tool_futures: dict, row_settled_locked: Any) -> None:
+    """Single-finalizer row settlement: run custody and deferred cleanup before marking settled."""
+    with lock:
+        if not row_settled_locked(row) or row.get("finalizing") or row["settled"].is_set():
+            return
+        row["finalizing"] = True
+    try:
+        if (outcome := row.get("outcome")) is not None:
+            settle_invocation(outcome)
+        with lock:
+            if not row_settled_locked(row):
+                row["finalizing"] = False
+                return
+            hooks = release_settled_row(row, tool_futures.get(row["scope"], {}))
+        run_scope_settled_hooks(hooks)
+        with lock:
+            if row.get("forgotten"):
+                rows = tool_futures.get(row["scope"], {})
+                if rows.get(row["operation_id"]) is row:
+                    rows.pop(row["operation_id"])
+                if not rows:
+                    tool_futures.pop(row["scope"], None)
+            row["settled"].set()
+    except BaseException:
+        with lock:
+            row["finalizing"] = False
+        raise
 
 
 def _owe_settlement(outcome: dict) -> None:

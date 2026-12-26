@@ -22,6 +22,7 @@ import logging
 import math
 import sqlite3
 import time
+import weakref
 from typing import Any, Callable, NamedTuple
 
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
@@ -74,7 +75,12 @@ class ReplyWait:
     """One work's fact. The wait owner's lock keeps it one across the calls that wait at once."""
 
     def __init__(self, owner: Any):
-        self.owner = owner
+        try:
+            self._owner_ref: weakref.ReferenceType[Any] | None = weakref.ref(owner)
+            self._owner_strong: Any = None
+        except TypeError:
+            self._owner_ref = None
+            self._owner_strong = owner
         self.emit_progress: Callable[..., Any] | None = None  # the work's typed progress path, bound by its agent
         self.told: Waits | None = None  # what the chat heard last, until the model answers
         self.before: Waits | None = None  # what ``told`` replaced: the fact again when the line about it is refused
@@ -83,6 +89,10 @@ class ReplyWait:
         self.since: dict[str, float] = {}  # monotonic, by what is waited for: since when the chat has not heard of it
         self.outage = ""  # the cause of the outage at its last look
         self.declined: tuple[Waits | None, float] = (None, 0.0)  # a line the queue refused; monotonic: not offered before
+
+    @property
+    def owner(self) -> Any:
+        return self._owner_ref() if self._owner_ref is not None else self._owner_strong
 
     def _question(self) -> dict:
         """The owner message this work answers, by reference."""

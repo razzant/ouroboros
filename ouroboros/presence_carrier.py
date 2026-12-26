@@ -1262,28 +1262,32 @@ def carry_saved_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_root
                                cursor=_saved_cursor(root, task, stored, record.get("cursor")))
     state = _SavedCarrier(task, root, lease, binding, agent, event)
     token = _CARRIER.set(state)
+    parked = None
     try:
-        events = agent.handle_task(task)
-    except BaseException:
-        lease.release()
-        raise
-    finally:
-        _CARRIER.reset(token)
-        state.leave()
-    try:
+        try:
+            events = agent.handle_task(task)
+        finally:
+            _CARRIER.reset(token)
+            state.leave()
         flush_owner_events(root, events, sink=lambda rows: [out_q.put(dict(row)) for row in rows])
         parked = park_moved_turn(root, task, events, agent=agent, lease=lease, event=event, identity=identity,
                                  sink=lambda rows: [out_q.put(dict(row)) for row in rows])
-        if parked is not None:
-            lease.release()
-            return settle(parked)
-        if state.entered and lease.held():
+        if parked is None and state.entered and lease.held():
             try:
                 finish_turn(root, task, turn_id, identity, event, events, own_start=state.own_start)
             except PresenceTurnError:
                 pass  # a refused or unknown terminal is its row's own answer; no request waits on saved work
     finally:
-        lease.release()
+        try:
+            if getattr(lease, "intake_agent", None) is agent:
+                lease.intake_agent = None
+            for attr in ("review_wait_callback", "owner_wait_callback"):
+                if hasattr(agent, attr):
+                    setattr(agent, attr, None)
+        finally:
+            lease.release()
+    if parked is not None:
+        return settle(parked)
     return [dict(row) for row in events if isinstance(row, dict) and row.get("type") != "presence_result"]
 
 

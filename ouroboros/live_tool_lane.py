@@ -128,7 +128,8 @@ async def _effect(host, fresh, cached, silent):
     from ouroboros.loop_tool_execution import process_tool_results
     from ouroboros.realtime_setup import rows_for_engine
     from ouroboros.tool_call_log import batch_member_not_started
-    from ouroboros.tools.tool_discovery import bind_resident_schemas
+    from ouroboros.tool_custody import defer_until_tools_settled, live_tool_op_ids
+    from ouroboros.tools.tool_discovery import bind_resident_schemas, unbind_resident_schemas
     from ouroboros.capability_breakage import append_change_row
     async with host._tools_lock:
         host.rounds += 1
@@ -149,11 +150,17 @@ async def _effect(host, fresh, cached, silent):
         host.ctx._issued_views = {call["id"]: host.requested[call["id"]].pop("view", None) for call in fresh}
     ordinary = [call for call in fresh if call["function"]["name"] not in host.call_tools]
     results, failure, changes = [], None, []
+    before_ops = live_tool_op_ids(host.ctx) if ordinary else frozenset()
     try:
         if ordinary:  # what ended the batch comes back beside its results and leaves only after they are history
             results, failure = await joined(asyncio.to_thread(_ordinary_batch, host, ordinary, lane))
     finally:
         host.ctx.messages, host.ctx._issued_views = host.messages, {}
+        batch_ops = (live_tool_op_ids(host.ctx) - before_ops) if ordinary else frozenset()
+        if batch_ops:
+            defer_until_tools_settled(host.ctx, functools.partial(unbind_resident_schemas, lane), op_ids=batch_ops)
+        else:
+            unbind_resident_schemas(lane)
     if isinstance(failure, PhysicalDispatchInterrupted):
         call_end = await _dispatch_refusal(host)
         if call_end is not None and getattr(call_end, "control_reason", None) == failure.control_reason:
