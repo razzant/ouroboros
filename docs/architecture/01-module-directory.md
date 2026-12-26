@@ -226,6 +226,7 @@ ouroboros/gateway/routing_decision.py — settles a click on an older card that 
 ouroboros/gateway/completion_gist.py — shortens a work's closing summary to its first sentence for pages (`wake_summary`, PERSISTENCE)
 ouroboros/gateway/history.py — turns a room's rows into the answer of `/api/chat/history` (§3.1 "Timeline ownership and ordering")
 ouroboros/gateway/history_paging.py — chooses which rows make one page and finds the latest message (`latest_arrival`, §3.1 "History reads and the SSE v2 transport")
+ouroboros/gateway/history_lineage.py — gives each helper that has no row on a room's newest page one row, and names every team whole (`window.teams`, §3.1 "Liveness census and the chat header")
 ouroboros/gateway/history_chronology.py — orders a room's pages by sending time if earlier messages were imported late (§3.1 "History reads and the SSE v2 transport")
 ouroboros/gateway/history_reader.py — keeps one child process that builds history pages, two at a time (§3.1 "History reads and the SSE v2 transport")
 ouroboros/gateway/history_live.py — copies for the history process what only the server's memory holds (§3.1 "History reads and the SSE v2 transport")

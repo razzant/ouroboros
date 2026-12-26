@@ -16,6 +16,7 @@ import json
 import logging
 import pathlib
 from functools import cache
+from itertools import chain
 from typing import Any, Callable, Dict, Optional
 
 from ouroboros import dialogue_store as ds
@@ -39,6 +40,7 @@ from ouroboros.gateway.history_paging import (
     chat_quota_predicate, window_metadata, IMPORTING, PROJECTION_FAILED, _PROBE_ROWS, _RECENT_WINDOW_BYTES, _RECENT_WINDOW_ROWS,
 )
 from ouroboros.gateway.history_deliveries import delivery_fields
+from ouroboros.gateway.history_lineage import quiet_helpers
 from ouroboros.gateway.history_live import LIVE
 from ouroboros.gateway.history_response import make_history_endpoint
 from ouroboros.cost_projection import carry_cost_meta, live_root_cost_projection
@@ -1488,14 +1490,17 @@ def _render_history_response(
         parent_chat = rooms(parent) or rooms.lineage(parent).get("chat_id")
         if parent_chat is not None and row_matches_thread.evidence_matches(parent_chat, {"task_id": parent}):
             evidence_anchors.setdefault(parent, str(row.get("ts") or ""))
+
+    def in_room(task_id):  # whether a card of this task belongs in this room
+        return row_matches_thread.evidence_matches(rooms(task_id) or thread_id, {"task_id": task_id})
+
     timed(
         "truth", _annotate_terminal_task_truth, messages, data_dir, result_cache=result_cache,
         floor=floor, anchored_children=anchored_children,
         historical_terminals=historical_terminals, ending_rows=ending_rows,
         deferred_lineage=deferred_lineage,
         evidence_anchors=evidence_anchors,
-        evidence_scope=lambda task_id: row_matches_thread.evidence_matches(
-            rooms(task_id) or thread_id, {"task_id": task_id}),
+        evidence_scope=in_room,
         exact_row=(page.get("anchor") or {}).get("history_id", "") if exact else "",  # the exact target, not its room
     )
     for source in ("chat", "progress"):
@@ -1521,8 +1526,15 @@ def _render_history_response(
             message["model_waits"] = {key: served_wait(row, roles) for key, row in waits.items()}
     messages.extend(replay_evidence_rows(messages, replay_evidence))
     reads = result_cache[_READS]
+    quiet, teams = [], None
+    if recent:  # read before ``partial`` is known, since a failed read decides it; sent after the tokens, which skip them
+        carded = {str(row.get("task_id") or "") for row in messages
+                  if row.get("system_type") not in (*alone, *QUESTION_EVIDENCE_KINDS)} - {""}
+        quiet, teams = timed("truth", quiet_helpers, reads, rooms, thread_id,
+                             chain(filter(in_room, carded), evidence_anchors), carded, _LINEAGE_CAP)
     partial = reads.failed or reads.projection_failed or PROJECTION_FAILED in (chat_gaps | progress_gaps)
     tokens = history_page_tokens(page, messages, reads, partial)
+    messages.extend(quiet)
     stream_gaps = delivered_history_gaps(data_dir, page, {
         "chat": chat_gaps | selections["chat"][2], "progress": progress_gaps | selections["progress"][2]})
     if not classified and not named:  # direct-address reads can miss rows a Project would inherit
@@ -1550,7 +1562,7 @@ def _render_history_response(
         window["truncated_by"] = window["truncated_by"] or ["quota"]
     payload = {
         "messages": [short_gist(message) for message in messages],
-        "window": {**window, **arrival},
+        "window": {**window, **arrival, **({"teams": teams} if teams is not None else {})},
         "coverage": history_page_coverage(page, stream_gaps),
         **tokens, **({"profile_scope": profile_scope} if profile_scope else {}),  # the generation's frozen scope (#3294)
     }
