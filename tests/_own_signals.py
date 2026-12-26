@@ -16,20 +16,27 @@ import sys
 
 _WINDOWS = os.name == "nt"
 _REAL = {name: getattr(os, name) for name in ("kill", "killpg") if hasattr(os, name)}
-_read = _own_start = None  # taken at the start of the session, so a test that replaces the product's readers changes nothing here
+_own_pid, _own_start, _read = os.getpid(), None, None  # taken before the first test: one that replaces a reader changes nothing here
+
+if _WINDOWS:
+    from _winapi import CloseHandle, OpenProcess
+    from ctypes import WinDLL, byref, c_void_p
+    from ctypes.wintypes import FILETIME
+
+    _times_of = WinDLL("kernel32").GetProcessTimes
 
 
 def _start_of(pid):
     """When this number's holder started, as its system counts; None: nobody holds it; 0: somebody whose start is unreadable."""
     if _WINDOWS:
-        import psutil
-
         try:
-            return _read(pid & ~3).create_time()  # Windows opens 4240 for 4242: it does not look at the last two bits
-        except psutil.NoSuchProcess:
-            return None
-        except psutil.Error:
-            return 0
+            handle = OpenProcess(0x1000, False, pid)  # as a kill would: Windows opens 4240 for 4242 too
+        except OSError as refused:
+            return None if refused.winerror == 87 else 0
+        times = [FILETIME() for _ in range(4)]
+        known = _times_of(c_void_p(handle), *map(byref, times))
+        CloseHandle(handle)
+        return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime if known else 0
     if start := _read(pid):
         return start if isinstance(start, int) else start[0] * 10**6 + start[1]  # Linux ticks; macOS seconds and microseconds
     try:
@@ -43,10 +50,11 @@ def _start_of(pid):
 
 def _ours(number):
     """A group answers by its leader, 0 is the test's own group, and -1, everyone, by the first process of the system."""
-    if not _own_start:
-        return True  # not put on yet, or a system whose starts it cannot read
-    start = _start_of(abs(number) or (0 if _WINDOWS else os.getpgrp()))
-    return start is None or start >= _own_start
+    pid = abs(number) or (0 if _WINDOWS else os.getpgrp())
+    if not _own_start or pid == _own_pid:  # not put on yet, or a system whose starts it cannot read
+        return True
+    start = _start_of(pid)
+    return start is None or start > _own_start  # a Linux tick is 10 ms, and no test starts anything in this process's first one
 
 
 def _nobody():
@@ -76,13 +84,11 @@ def command(argv):
 
 def install():
     global _read, _own_start
-    if _WINDOWS:
-        from psutil import Process as _read
-    elif sys.platform == "darwin":
+    if sys.platform == "darwin":
         from ouroboros.platform_darwin_abi import kernel_birth as _read
-    else:
+    elif not _WINDOWS:
         from ouroboros.platform_process_target import proc_start_ticks as _read
-    _own_start = _start_of(os.getpid())
+    _own_start = _start_of(_own_pid)
     for name, real in _REAL.items():
         setattr(os, name, _only_to_ours(real))
 

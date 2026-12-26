@@ -50,7 +50,7 @@ def test_this_session_answers_for_an_older_process_as_if_nobody_had_its_number()
     older = os.getppid()
     if not POSIX:
         assert subprocess.run(["taskkill", "/PID", str(older)], capture_output=True, timeout=30).returncode == 128
-        assert not _own_signals._ours(older + 1), "os.kill opens the same process by this number"
+        assert not _own_signals._ours(older + 1), "os.kill opens the same process by this number too"
         return
     with pytest.raises(ProcessLookupError, match="this test run"):
         os.kill(older, signal.SIGCONT)
@@ -58,17 +58,23 @@ def test_this_session_answers_for_an_older_process_as_if_nobody_had_its_number()
     os.kill(os.getpid(), signal.SIGCONT)
 
 
-@pytest.mark.skipif(not POSIX, reason="how a missing start is told apart is the POSIX reader's")
-def test_a_holder_whose_start_cannot_be_read_gets_nothing_and_a_free_number_gets_the_systems_own_answer(monkeypatch):
+@pytest.mark.parametrize("start", ["unreadable", "in this process's own tick", "a moment later", "nobody"])
+def test_only_a_later_start_or_a_free_number_lets_a_signal_through(monkeypatch, start):
+    own = _own_signals._own_start
+    seen = {"unreadable": 0, "in this process's own tick": own, "a moment later": own + 1, "nobody": None}[start]
+    monkeypatch.setattr(_own_signals, "_start_of", lambda _pid: seen)
+    assert _own_signals._ours(4240) is (start in ("a moment later", "nobody"))
+    assert _own_signals._ours(os.getpid())
+
+
+@pytest.mark.skipif(not POSIX, reason="Windows says itself why it opens no process")
+def test_a_holder_whose_start_is_unreadable_is_told_from_a_free_number(monkeypatch):
     child = subprocess.Popen(SLEEPER)
     try:
-        monkeypatch.setattr(_own_signals, "_read", lambda _pid: None)
-        with pytest.raises(ProcessLookupError, match="this test run"):
-            os.kill(child.pid, signal.SIGCONT)
+        with monkeypatch.context() as blind:
+            blind.setattr(_own_signals, "_read", lambda _pid: None)
+            assert _own_signals._start_of(child.pid) == 0
     finally:
-        monkeypatch.undo()
         child.kill()
         child.wait(timeout=30)
-    with pytest.raises(ProcessLookupError) as gone:
-        os.kill(child.pid, signal.SIGCONT)
-    assert "this test run" not in str(gone.value)
+    assert _own_signals._start_of(child.pid) is None
