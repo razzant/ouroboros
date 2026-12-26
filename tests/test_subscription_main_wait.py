@@ -72,6 +72,21 @@ def test_native_account_repair_rebinds_real_physical_candidate_before_send(main_
     assert ctx.context_fit_plan.core_sha256 == "a" * 64
 
 
+@pytest.mark.parametrize("code, kind", [("context_overflow", "context_overflow"), ("provider_failed", "provider_error")])
+def test_a_refusal_after_a_repaired_send_comes_through_with_its_type_and_its_route(main_call, monkeypatch, code, kind):
+    """The sign-in changed before the first send, so the request was built anew. What refuses that one is told as it is."""
+    ctx, gateway, _controller, _events, _decide, _observations = main_call
+    monkeypatch.setattr("ouroboros.loop_model_call._recover_context_overflow", lambda *_a, **_kw: (None, None, "max"))
+    refused = _failed(code, ROUTE_B)
+    refused["problem"].update(retryable=False, context={"failure": {"cause": code, "scope": "request", "generation": "not_started"}})
+    gateway.results, gateway.dispatch = [_failed("auth_changed", ROUTE_B), refused], ["not_started", "response_received"]
+    answer, _cost, _mode = _dispatch(replace(ctx, max_retries=1))
+    usage = ctx.accumulated_usage
+    assert answer is None and len(gateway.accepted_operations) == 2
+    assert (usage["_last_llm_error_kind"], usage["_model_route"]) == (kind, ROUTE_B)
+    assert code in usage["_last_llm_error"] and "AttributeError" not in usage["_last_llm_error"], usage["_last_llm_error"]
+
+
 def test_quota_auto_wait_rejoins_same_round_then_repairs_changed_account(main_call, monkeypatch):
     ctx, gateway, _controller, events, _decide, observations = main_call
     saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")  # no configured route: the wait is in place

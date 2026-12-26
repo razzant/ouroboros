@@ -352,28 +352,92 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
     (``ASKED``). An answer says the number was wrong; a refusal, that one's or one the passes met after the refusal they
     ``opened`` on (``HEARD``: nothing to ask), is the fact 2A asks for, of a request that carried all this round changed:
     ``rounds`` (its passes walked, its changes) forget it, and the steps of those reads open (``READ_PASSES``), once for each
-    such refusal. Every retry is strictly smaller by a reading at least, so this ends with the last of them. A single server
-    nobody saw refuse a size is not asked (``openai-compatible`` without a native load): one that cuts its history in silence
-    would answer a request it never read whole; nor is one asked to take a handbook this task requires where that alone is
-    too much, which is its owner's to resolve (1.11.2026). An exact local count is that server's own refusal, which the ask
-    does not pass (``loop_model_call._presend_context_fit``)."""
+    such refusal. Every retry is strictly smaller by a reading at least, so this ends with the last of them. After a
+    refusal of Claude Code's a size its limit surely leaves out (``over_refused_limit``) is heard too. A single
+    server nobody saw refuse a size is not asked (``openai-compatible`` without a native load): one that cuts its
+    history in silence would answer a request it never read whole; nor is one asked to take a handbook this task
+    requires where that alone is too much, which is its owner's to resolve (1.11.2026). An exact local count is that
+    server's own refusal, which the ask does not pass (``loop_model_call._presend_context_fit``)."""
+    from ouroboros.context_anchor import refused_limit
+    from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
     from ouroboros.context_compaction import context_units
     from ouroboros.context_source_view import chosen_read_units
 
-    plan, measurement, refused = ctx.context_fit_plan, fit.measurement, getattr(failed, "predicted_free_tokens", None) is None
+    plan, measurement, forecast = ctx.context_fit_plan, fit.measurement, getattr(failed, "predicted_free_tokens", None) is not None
+    limit = refused_limit(ctx, measurement.window_record) if forecast else 0
+    heard = not forecast or 0 < limit < failed.estimated_input_tokens - REFUSED_RETRY_ROOM_TOKENS
     record = getattr(plan, "window_record", None)
     silent = (getattr(plan, "provider", "") == "openai-compatible" and getattr(record, "load", None) is None
               and getattr(getattr(record, "limiting", None), "source", "") != "refusal")
-    if (failed is opened if refused else silent or ctx.past_estimate == measurement.route_fp
-            or 0 < (measurement.capacity_deficit_tokens or 0) <= measurement.required_book_tokens) or not chosen_read_units(
+    if (failed is opened if heard else silent or ctx.past_estimate == measurement.route_fp) or (
+            forecast and 0 < (measurement.capacity_deficit_tokens or 0) <= measurement.required_book_tokens) or not chosen_read_units(
             ctx.messages, context_units(ctx.messages, scope="tool"), density=measurement.measurement_density, usable_input=read_room(ctx, fit)):
         return ()
     for kept in rounds:
         kept.difference_update({key for key in kept if measurement.round_id in (key, key[0])})
-    if refused:
+    if heard:
         return HEARD
     ctx.past_estimate = measurement.route_fp
     return ASKED
+
+
+def over_refused_limit(ctx, request):
+    """The forecast of a request to Claude Code more than one ordinary round's room above the number its refusal in this
+    round left out (``refused_limit``), whether or not a window is stated; None where it goes out, as one does whose
+    estimate no count supports. The few requests it answered above that number were estimated within that room of it."""
+    from ouroboros.context_anchor import refused_limit
+    from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.context_measurement import reclaim_low_water_margin
+    from ouroboros.llm_attempt import main_context_response_reserve, refused_candidate_facts
+
+    physical = getattr(request, "physical_context", None)
+    planned = physical is not None and physical.route_fp == getattr(getattr(ctx, "context_fit_plan", None), "route_fp", None)
+    limit = refused_limit(ctx, physical.window_record) if planned and physical.measurement_basis != "cold_estimate" else 0
+    size = math.ceil(request.prompt_tokens_bounded_estimate * (physical.measurement_density or 1.0)) if limit else 0
+    if not limit or size <= limit + REFUSED_RETRY_ROOM_TOKENS:
+        return None
+    reserve = main_context_response_reserve(request)
+    return refused_candidate_facts(
+        request, capacity_total_tokens=limit + reserve, response_reserve_tokens=reserve, free_tokens=limit - size,
+        cause="known_window_prediction", estimated_input_tokens=size, predicted_free_tokens=limit - size,
+        predicted_slack_tokens=reclaim_low_water_margin(None, limit))
+
+
+def take_failed_route(error, usage, model) -> None:
+    """The route and the limits a failed operation states, both of that one attempt: an earlier answer's limits are not its
+    own. Its route may name no model: then it is the one it asked. One without a route leaves the last known one, which a
+    return to the primary compares, and no limits."""
+    if isinstance(route := getattr(error, "route", None), dict):
+        usage["_model_route"] = {**route, "model": route.get("model") or str(model).partition("=")[2]}
+    usage["_model_limits"] = ((getattr(error, "usage", None) or {}).get("claudexor") or {}).get("model_limits")
+
+
+def unbound_route(slot, usage, plan):
+    """The route an answer or an error names, where ``plan`` still has to be bound to it; else None. Claude Code names the
+    plan's own route in other words (the model's full name, no account), so the two never compare equal: a plan once bound
+    to an answer (``note_bound_route``) is bound again only when one states another route or other limits. One that states
+    no limits says nothing new of them."""
+    observed = usage.get("_model_route")
+    if plan is None or not isinstance(observed, dict) or observed == getattr(plan, "model_route", {}):
+        return None
+    bound, stated = getattr(slot, "_answer_binding", None), _answer_binding(usage, plan)
+    if bound and not usage.get("_model_limits"):
+        stated = (stated[0], bound[1], *stated[2:])
+    return None if bound == stated else observed
+
+
+def note_bound_route(slot, usage, plan) -> None:
+    """``plan`` was bound to that answer. Where the engine's catalogue could not be read for it (a failure, or an older
+    window kept past one), nothing is remembered and the next answer binds again."""
+    from ouroboros.capability_evidence import STATUS_FAILED
+
+    unread = plan.status == STATUS_FAILED or plan.stale and plan.window_tokens
+    slot._answer_binding = None if unread else _answer_binding(usage, plan)
+
+
+def _answer_binding(usage, plan) -> tuple:
+    limits = {**(usage.get("_model_limits") or {}), "firstInputTokens": None}  # that one is each input's own
+    return dict(usage["_model_route"]), limits, getattr(plan, "model_route", None), getattr(plan, "route_fp", "")  # on its engine
 
 
 def overfills(ctx, plan, mode) -> bool:
@@ -499,7 +563,8 @@ def within_preparation_limit(ctx: Any, fit: Any) -> Any:
     stand past it. The first pass of a size refusal (``REFUSAL_PASSES``) folds it, by that pass's own order and
     protections: superseded host rows, then tool bodies a reply was already shown, oldest first, then memory's detail.
     My human's words, chosen reads, results no reply was shown and required books stay. Whatever is left goes out as it
-    is: the limit refuses nothing and is recorded nowhere, and only the provider's own refusal starts the later passes."""
+    is: before a refusal the limit stops nothing (after one: ``over_refused_limit``), it is recorded nowhere, and only the
+    provider's own refusal starts the later passes."""
     from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR, REFUSAL_PASSES
     from ouroboros.loop_model_call import _apply_refusal_pass, _loop
     from ouroboros.response_limits import preparation_limit

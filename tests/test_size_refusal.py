@@ -1171,6 +1171,24 @@ def test_a_returned_claude_size_refusal_is_bound_to_its_observed_send(extra, sou
     assert sr.response_counts(capture, {**result, "modelMismatch": {"requested": "a", "observed": "b"}}) is None
 
 
+@pytest.mark.parametrize("wrote, window, told, says", [
+    (54_000, 1_000_000, {}, "provider answer (its reply was cut off where the window ended): input 990,000, reply 54,000."),
+    (3_000, 1_000_000, {}, "provider answer (its whole reply was lost): input 990,000, reply 3,000."),
+    (3_000, None, {}, "provider answer: input 990,000, reply 3,000."),
+    (0, 1_000_000, {}, "provider answer: input not established."),
+    *((wrote, 1_000_000, {"providerResponses": 1, "apiRetries": 6, "continuationRequests": 0, "lastInputTokens": 990_000},
+       "provider answer: input not established.") for wrote in (3_000, 54_000)),
+], ids=["cut", "lost", "no-window", "no-reply", "lost-after-retries", "cut-after-retries"])
+def test_a_lost_reply_is_told_with_its_counts_and_how_it_ended(wrote, window, told, says):
+    """The engine leaves its count of replies out where there was one and nothing was repeated: the counts are that one's.
+    Where it states that count, they may be sums, and nothing is told by them."""
+    result = {"outcome": "incomplete", "message": None, "route": {"source": "claude"},
+              "usage": {"input_tokens": 990_000, "output_tokens": wrote},
+              "modelLimits": {"model": "opus", "maxOutputTokens": None, "contextWindow": window, "firstInputTokens": 990_000}, "problem": {
+                  "code": "context_overflow", "message": "No model reply returned.", "context": {**told, "failure": {"cause": "context_overflow"}}}}
+    assert sr.response_counts(_capture(provider="claudexor"), result)["text"].endswith(says)
+
+
 @pytest.mark.parametrize("n", [0, 140_001])
 def test_typed_input_without_a_token_limit_is_display_only(n):
     inner = {"error": {"type": "invalid_request_error", "message": f"Input too long: {n} input tokens, limit is 120000 for this model"}}

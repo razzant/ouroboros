@@ -1322,9 +1322,12 @@ def seal_refused_retry(ctx: Any, disposition: Any) -> None:
     entry for that tail (the builder leaves the system part's end unmarked too; Anthropic's may mark the history before
     its changing block): reading its route's last one would take proof of its account, options, bytes and tier, for a
     rare and small saving. Its rows keep the form its marked requests gave them (``bare_retry`` in its prefix fact).
+    Claude Code writes the whole request into the cache with or without a mark, and only the mark lets the next request
+    read it: there the retry is marked as one with room.
     """
     from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
     from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.response_limits import claude_code_route
     from ouroboros.transcript_prefix import ATTEMPT_PREFIX_KEY
     from ouroboros.window_learning import NANO_STEP_KEY
     usage, measurement = ctx.accumulated_usage, getattr(disposition, "measurement", None)
@@ -1333,7 +1336,8 @@ def seal_refused_retry(ctx: Any, disposition: Any) -> None:
     end, refusal = _unsent_facts_row(ctx.messages, usage, ctx.round_idx), size_refusal(usage, ctx.round_idx) or {}
     own = refusal.get("route_fp") and refusal["route_fp"] == getattr(measurement, "route_fp", None)
     room = _refused_retry_room(ctx, measurement, refusal if own or not refusal.get("route_fp") else {})
-    if (getattr(ctx, "fallback_source", None) is None or own) and (room is None or room < REFUSED_RETRY_ROOM_TOKENS):
+    if (getattr(ctx, "fallback_source", None) is None or own) and (room is None or room < REFUSED_RETRY_ROOM_TOKENS) and (
+            not claude_code_route(getattr(ctx, "active_model", ""), getattr(ctx, "active_use_local", None))):
         end = 0
         if isinstance(fact := usage.get(ATTEMPT_PREFIX_KEY), dict):
             fact["bare_retry"] = True

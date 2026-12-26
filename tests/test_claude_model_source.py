@@ -880,7 +880,7 @@ def main_work(main_call, monkeypatch, tmp_path):  # noqa: F811
             ctx.messages[:] = [*plan.messages_for("max"), *deepcopy(list(history))]
         before = len(gateway.uploads)
         gateway.results += results
-        gateway.dispatch += ["not_started" if (row["problem"] or {}).get("code") == "unsupported_input" else
+        gateway.dispatch += ["not_started" if (row["problem"] or {}).get("code") in {"unsupported_input", "auth_changed"} else
                              "response_received" for row in results]
         with monkeypatch.context() as bounded:
             _bounded_creates(bounded, gateway, before + len(results))
@@ -979,6 +979,39 @@ def test_auto_advice_tracks_a_usable_response_and_never_creates_a_binding(monkey
                 for priced in (True, False, False)] == [bare, bare, prefer]
     finally:
         _FAILED_PROFILE.reset(token)
+
+
+def _reply_lost(**limits):
+    """990,000 read and 3,000 written, both inside the stated million, and no reply: a further request was refused."""
+    refused = _answered(message=None, outcome="incomplete", problem={"code": "context_overflow", "message": "It did not fit.",
+        "retryable": False, "context": {"terminalReason": "blocking_limit", "failure": {
+            "cause": "context_overflow", "scope": "request", "generation": "started"}}})
+    return {**refused, "usage": {**refused["usage"], "input_tokens": 990_000, "output_tokens": 3_000}, "modelLimits": {
+        "model": "claude-opus-5-6", "contextWindow": 1_000_000, "maxOutputTokens": 64_000, "firstInputTokens": 990_000, **limits}}
+
+
+def test_a_lost_reply_after_a_repaired_send_is_asked_for_again_under_the_rebuilt_calls_own_admission(main_work, monkeypatch):
+    """The sign-in changed before the send, so the work built its request anew. That request's reply is lost: it goes once more
+    as it was, held to its own fit and checked by its own predicate."""
+    from ouroboros import loop_model_call
+
+    prepared, checked, prepare = [], [], loop_model_call._reprepare_waiting_main
+
+    def rebuilt(*args, **kwargs):
+        call = prepare(*args, **kwargs)
+        own = dataclasses.replace(call, physical_context=dataclasses.replace(call.physical_context, capacity_total_tokens=1_234_567),
+                      candidate_predicate=lambda request: checked.append(request.physical_context) or True)
+        prepared.append(own)
+        return own
+
+    monkeypatch.setattr(loop_model_call, "_reprepare_waiting_main", rebuilt)
+    changed = _answered(message=None, outcome="failed", problem={"code": "auth_changed", "message": "Signed in anew.", "retryable": True})
+    text, sent, _usage = main_work.run(main_work.start("task-one"), changed, _reply_lost(), _answered("Done."))
+    assert text == "Done." and len(prepared) == 1
+    assert len(sent[1]["messages"]) == len(sent[2]["messages"]) and sent[1]["options"] == sent[2]["options"]
+    totals = [row["physical_context"]["capacity_total_tokens"] for row in main_work.rows()]
+    assert totals[0] != 1_234_567 and totals[1:] == [1_234_567] * 2
+    assert [context.capacity_total_tokens for context in checked] == [1_234_567] * 2
 
 
 def _tool_answers(payload):

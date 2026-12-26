@@ -22,7 +22,8 @@ from ouroboros._usage_response import ModelResponse, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
 from ouroboros.claudexor_model_source import (
-    SOURCE_ID, cache_choices, explain_unoffered, refuse_unkept_choice, replayable_continuation, unavailable_words, with_cache_options)
+    LOST_REPLY_WORDS, REPLY_LOST, SOURCE_ID, begun_reply, cache_choices, explain_unoffered, keep_within_reach,
+    refuse_unkept_choice, remember_boundary, replayable_continuation, reply_end, unavailable_words, with_cache_options)
 from ouroboros.claudexor_model_recovery import (
     capture_flags, lookup_credit_operation, model_operation_usage as _usage, observed_model_result,
     operation_dispatch_facts, processing_failure as _processing_failure, result_rejection)
@@ -41,10 +42,10 @@ from ouroboros.llm_capability_policy import (
 from ouroboros.send_clock import stamp_clock_note
 from ouroboros.llm_substitution import (
     CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
-    _PROCESSING_REPLACEMENT, _processing_replacement_key, replacing_processing_repair as replacing_processing_repair,
+    _PROCESSING_REPLACEMENT, _processing_replacement_key, _redo_allowed, replacing_processing_repair as replacing_processing_repair,
     binds_continuations, capability_refusal_text, clear_avoided_profiles, first_refusal_stands, send_account,
     sought_continuation, substitution_fact)
-from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope, current_model_wait,
+from ouroboros.model_wait import (ModelWaitInterrupted, PreparedModelCall, accepted_operation_scope, current_model_wait,
                                   dispatch_deadline_remaining_sec, model_wait_reason, prepared_call_scope)
 from ouroboros.observability import persist_call, update_call_manifest_metadata
 from ouroboros.context_timing import host_step, mark, span_since, timed
@@ -138,6 +139,7 @@ class ClaudexorModelError(RuntimeError):
 
     content_policy_denial = False  # Only finish may prove the received, settled denial.
     engine_content_refusal = False  # Only finish may prove a settled request-scoped content refusal.
+    begun_reply = None  # ``claudexor_model_source.begun_reply``, read once from the result by finish
 
     def __init__(self, problem: dict, *, model_role: str = "", operation_id: str = "",
                  route: dict | None = None, unknown: bool = False, same_operation_recoverable: bool = False):
@@ -397,11 +399,14 @@ class ModelTurnState:
     A reprepared send is the SAME logical turn, so the slot survives the
     existing deep copy of a call's keyword arguments by identity: the copy IS
     this object, which is what lets a quota wait, a connection rejoin or a
-    context rebuild update the ORIGINAL owner instead of a fork. Nothing else
-    is stored here — no route comparison, no expiry, no history.
+    context rebuild update the ORIGINAL owner instead of a fork. Beside it stand
+    only where Claude Code's last answered request ended its repeated rows
+    (``boundary``) and the work's own usage, which every saved state keeps and
+    which names the round a request was asked twice in (``RESENT_ROUND_KEY``) —
+    no route comparison, no expiry, no history.
     """
 
-    __slots__ = ("envelope", "engine", "identity")
+    __slots__ = ("envelope", "engine", "identity", "boundary", "usage")
 
     def __init__(self, envelope: dict | None = None, engine: str = ""):
         self.envelope = envelope
@@ -409,6 +414,8 @@ class ModelTurnState:
         # That engine's full identity as the dispatch bound it (``turn_engine_identity``; "" = owned): a connection
         # name re-pointed at another address, home or store is another engine, and its token never goes there.
         self.identity = ""
+        self.boundary = None  # (rows, their digest): ``claudexor_model_source.remember_boundary``
+        self.usage: dict = {}  # the loop's own (``run_llm_loop``): a Pause saves it and its Resume enters the same round
 
     def __deepcopy__(self, memo):
         return self
@@ -590,12 +597,14 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
         # conversation, so ``bind_engine_identity`` refuses another engine behind the same name before any upload.
         slot.identity = issued
     opted_in, turn_state = _requested_turn_state(slot, str(target.get("connection") or ""), target["source"])
-    return {"source": target["source"], "model": target["resolved_model"], "account": account,
+    built = {"source": target["source"], "model": target["resolved_model"], "account": account,
             "messages": prepared, "tools": _wire_ordered_tools(tools),
             # Absent is the legacy stateless shape; explicit null opts into an
             # active turn that has no captured state yet.
             **({"nativeContinuation": turn_state} if opted_in else {}),
             "toolChoice": copy.deepcopy(parameters.get("tool_choice", "auto")), "options": options}
+    keep_within_reach(slot, built)
+    return built
 
 
 def _wire_ordered_tools(tools: list | None) -> list:
@@ -1152,7 +1161,12 @@ class _ModelInvocation:
             if problem.get("code") == "processing_unavailable" and _proved_processing_refusal(result):
                 error = _ClaudexorProcessingRefused(problem, **identity)
             else:
+                # A cancelled operation ended by that alone, whatever body the engine still holds of it.
+                begun = None if self.detail.get("state") == "cancelled" else begun_reply(result)
+                if reply_end(begun) == REPLY_LOST:
+                    problem = {**problem, "message": LOST_REPLY_WORDS.format(begun)}
                 error = ClaudexorModelError(problem, **identity)
+                error.begun_reply = begun
                 if problem.get("code") == "processing_unavailable":
                     error.processing_refusal_conflict = True
                 error.content_policy_denial = _typed_denial(self, result)
@@ -1388,9 +1402,35 @@ def _unstarted_repair(target: dict, payload: dict, parameters: dict, invocation:
     if prepared is None:
         return None
     if cause == "auth":
-        append_jsonl(invocation.root / "logs" / "events.jsonl", {"ts": utc_now_iso(), "type": "model_operation_reissued",
-            "cause": error.code, "task_id": invocation.task_id, "model_role": invocation.role, "operation_id": invocation.operation_id})
+        _note_reissued(invocation, error.code)
     return (*repair, prepared)
+
+
+def _note_reissued(invocation: _ModelInvocation, cause: str) -> None:
+    append_jsonl(invocation.root / "logs" / "events.jsonl", {"ts": utc_now_iso(), "type": "model_operation_reissued",
+        "cause": cause, "task_id": invocation.task_id, "model_role": invocation.role, "operation_id": invocation.operation_id})
+
+
+RESENT_ROUND_KEY = "_reply_resent_round"  # in the work's usage: the round whose lost reply was asked for once more
+
+
+def _resend_lost_reply(invocation: _ModelInvocation, error: ClaudexorModelError, repaired: set) -> bool:
+    """Whether the same request goes once more after a whole reply was lost (``claudexor_model_source.reply_end``).
+
+    It fits, and the provider holds its beginning at the mark it carries: any smaller view would write the whole
+    conversation there again. It goes unchanged, its account preference included, so a final answer admitted at a price
+    is still the admitted one. Once in a round, whose later calls share the caller's slot, also after a Pause and its
+    Resume; the next loss is an ordinary size refusal, which the caller answers with less."""
+    round_id = getattr(current_physical_attempt_context(), "round_id", "")
+    usage = getattr(invocation.model_turn_state, "usage", {})
+    if (reply_end(error.begun_reply) != REPLY_LOST or "reply" in repaired or (round_id and usage.get(RESENT_ROUND_KEY) == round_id)
+            or _redo_allowed({})):  # the deadline and the caller's sends; a pinned sign-in is asked again as any other
+        return False
+    repaired.add("reply")
+    if round_id:
+        usage[RESENT_ROUND_KEY] = round_id
+    _note_reissued(invocation, "reply_lost")
+    return True
 
 
 def chat_claudexor(target: dict, messages: list, tools: list | None, **parameters: Any) -> tuple[dict, dict]:
@@ -1410,7 +1450,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
     substitution, rotation, capability = SubstitutionBudget(ClaudexorModelError), AccountRotation(), CapabilityRetry()
     all_operations_not_started = True
     quota_attempt_ids, asks_again = (), None
-    for _preparation in range(5 + substitution.redos + rotation.CEILING):
+    for _preparation in range(6 + substitution.redos + rotation.CEILING):
         first, asks_again = asks_again, None  # the refusal whose very re-ask this pass sends, a repair's never
         invocation = _ModelInvocation(target, payload, parameters, included_only="included_only" in repaired)
         try:
@@ -1431,6 +1471,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                         retry_preparation, parameters, payload = rotation.reask(parameters, payload)
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
+                    remember_boundary((prepared or parameters).get("model_turn_state"), invocation.payload, result)
                 out = capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
                 clear_avoided_profiles(target, parameters)
                 return out
@@ -1473,6 +1514,11 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 continue
             if capability.ends_chain(error):
                 raise
+            if _resend_lost_reply(invocation, error, repaired):
+                asks_again = error  # as it was sent: a rebuilt call's own fit and reply room stay with it
+                parameters = {**parameters, "max_tokens": invocation.output_reserve}
+                retry_preparation = replace(retry_preparation, kwargs={}) if isinstance(retry_preparation, PreparedModelCall) else None
+                continue
             if not rotation.refused_call(target, parameters, invocation, error):
                 raise
             asks_again = error

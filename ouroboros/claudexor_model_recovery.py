@@ -238,6 +238,9 @@ def model_operation_usage(result: dict, effort: dict | None = None, *, request_k
         usage["processing"] = copy.deepcopy(result["processing"])
     if cost_evidence:
         usage["cost_evidence"] = copy.deepcopy(cost_evidence)
+    # Only what the reply confirms: the asked lifetime stays among the request's options (``requested_options``).
+    if (applied := (result.get("appliedOptions") or {}).get("promptCacheTtl")) in ("5m", "1h"):
+        usage["prompt_cache_ttl"] = applied
     usage["total_tokens"] = (
         int(usage["prompt_tokens"] or 0) + int(usage["completion_tokens"] or 0)
         if all(usage[key] is not None for key in ("prompt_tokens", "completion_tokens")) else None

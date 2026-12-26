@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import capability_evidence as ce, context_fit as cf
+from ouroboros.context_budget import READ_PASSES, REFUSAL_PASSES
 from ouroboros.response_limits import CLAUDE_CODE_MAXIMUM
 from tests import _memory_view_synthetic as syn
 from tests._context_source_fixtures import _observation, _tool
@@ -465,3 +466,234 @@ def test_a_refused_start_goes_on_smaller_and_its_first_reply_sizes_this_work_and
     forgotten = _start(core)
     assert (known.window_tokens, forgotten.window_tokens) == (900_000, 0)
     assert {start.projection("max").calibration_ratio for start in (known, forgotten)} == {density}
+
+
+def _begun(window, counted, reply):
+    """A refusal after Claude Code had begun the reply: it states its window, the input it counted and what it wrote."""
+    row = {**_counted(first=counted), "message": None, "outcome": "incomplete", "problem": {
+        **REFUSED["problem"], "context": {"terminalReason": "blocking_limit", "failure": {
+            "cause": "context_overflow", "scope": "request", "generation": "started"}}}}
+    row["usage"] = {**row["usage"], "input_tokens": counted, "output_tokens": reply}
+    row["modelLimits"]["contextWindow"] = window
+    return row
+
+
+@pytest.mark.parametrize("reply,asked,documented,pages", [
+    (3_400, 2, 400_000, 40), (54_000, 1, 400_000, 40), (90_000, 1, 400_000, 4), (10_000, 1, 1_000_000, 4)],
+    ids=["a-whole-reply-lost-twice", "a-reply-that-ran-out", "a-reply-longer-than-the-reserve", "of-a-smaller-window-stated-only-here"])
+def test_a_refusal_that_counted_its_input_and_the_reply_it_began_leaves_the_retry_room_for_that_reply(
+        work, settings, monkeypatch, reply, asked, documented, pages):
+    """The input fitted, and the reply it began ran out of room, or was lost whole (then the request is first asked again as it
+    was). Both counts are the refusal's own: the retry leaves the whole of that reply and one ordinary round beside its
+    input, at the density the refused request was counted at, and takes no more old results than that asks for. Unmeasured,
+    every one of them went. The window is the one stated beside the counts, also where nothing stated it before. The input
+    was taken, so nothing of this work says later that it was refused."""
+    from ouroboros import response_limits
+    from ouroboros.context_anchor import REFUSED_INPUTS_KEY
+    from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.context_measurement import estimate_context_prompt_tokens as estimate
+
+    limit, counted = 400_000, 390_000  # the same rule at a size that runs quickly
+    monkeypatch.setattr(response_limits, "CLAUDE_CODE_MAXIMUM", documented)
+    old = [row for at in range(10) for row in _exchange(f"old-{at}", 30_000)]
+    shown = [{"role": "system", "content": "Saved."}, *old, {"role": "assistant", "content": "Next."}]
+    plan = _start(_core(pages, conversations=pages // 4), resumed=work.resume(shown, shown))
+    text, sent, usage = work.run(plan, *[_begun(limit, counted, reply)] * asked, _answered("Done."))
+    sent = sent[asked - 1:]
+    whole, smaller = (estimate(row["messages"], row["tools"], provider="claudexor", reasoning_effort="high") for row in sent)
+    kept = [{at for at in range(10) if any(old[2 * at + 1]["content"] in str(row["content"]) for row in request["messages"])}
+            for request in sent]
+    retried, room = counted * smaller / whole, reply + REFUSED_RETRY_ROOM_TOKENS
+    assert text == "Done." and retried <= limit - room and len(kept[0]) == 10, (whole, smaller, kept)
+    assert kept[1] and kept[1] == set(range(min(kept[1]), 10)), (whole, smaller, kept)  # the oldest went, the rest stand
+    assert REFUSED_INPUTS_KEY not in usage and "refused at ~" not in str(sent[-1]["messages"])
+
+
+HTTP_400 = {**REFUSED, "problem": {**REFUSED["problem"], "context": {
+    **REFUSED["problem"]["context"], "terminalReason": "prompt_too_long", "httpStatus": 400}}}
+
+
+def _passes(monkeypatch):
+    """The passes that recover this work's requests, in order, as they are tried."""
+    from ouroboros import loop_model_call
+
+    tried, run = [], loop_model_call._apply_refusal_pass
+    monkeypatch.setattr(loop_model_call, "_apply_refusal_pass",
+                        lambda ctx, steps, *args, **kwargs: tried.append(steps) or run(ctx, steps, *args, **kwargs))
+    return tried
+
+
+def _cut_or_refused(work, monkeypatch, refusal, old, unseen=(), facts="", fresh="Newer facts."):
+    """One request of 390,000 tokens beside a limit of 400,000: it holds ``old`` results, shown, and ``unseen`` ones. It is
+    refused as ``refusal`` says, or its reply of 54,000 is cut off (None), and the retry is answered. ``(both requests,
+    the room the retry leaves beside the limit at the first one's density, the results it still holds whole)``."""
+    from ouroboros import context_sections, response_limits
+    from ouroboros.context_measurement import estimate_context_prompt_tokens as estimate
+
+    limit, counted = 400_000, 390_000  # the same rule at a size that runs quickly
+    monkeypatch.setattr(response_limits, "CLAUDE_CODE_MAXIMUM", limit)
+    monkeypatch.setattr(context_sections, "refresh_runtime_for_overflow", lambda ctx: any(
+        row.update(content=fresh) is None for row in ctx.messages if facts and row["content"] == facts))
+    before = [{"role": "user", "content": facts}] if facts else []
+    shown = [{"role": "system", "content": "Saved."}, *before, *old, {"role": "assistant", "content": "Next."}]
+    plan = _start(_core(4, conversations=2), resumed=work.resume([*shown, *unseen], shown))
+    text, sent, _usage = work.run(plan, refusal or _begun(limit, counted, 54_000), _answered("Done."))
+    whole, smaller = (estimate(row["messages"], row["tools"], provider="claudexor", reasoning_effort="high") for row in sent)
+    held = [row["content"].partition(":")[0] for row in (*old, *unseen) if row["role"] == "tool" and any(
+        row["content"] in str(kept["content"]) for kept in sent[1]["messages"])]
+    assert text == "Done."
+    return sent, limit - counted * smaller / whole, held
+
+
+@pytest.mark.parametrize("refusal", [None, REFUSED, HTTP_400], ids=["a-reply-that-ran-out", "an-ordinary-refusal", "one-with-http-400"])
+def test_a_retry_after_a_cut_reply_goes_out_only_with_room_for_it_or_with_nothing_left_to_free(work, settings, monkeypatch, refusal):
+    """The first pass has one small old result to give, the rest stands in a result no reply was shown. A cut reply was
+    asked again in the room that pass freed and cut again. The next pass joins the same request, and new runtime facts
+    alone are no reason for one. An ordinary refusal, by either of its two typed reasons, still asks after each step."""
+    facts = "Older runtime facts. " * 50
+    sent, room, held = _cut_or_refused(work, monkeypatch, refusal, _exchange("small", 6_000), _exchange("unseen", 200_000), facts)
+    assert (room >= 54_000, held) == ((False, ["small", "unseen"]) if refusal else (True, [])), room
+    assert "Newer facts." in str(sent[1]["messages"])
+
+
+@pytest.mark.parametrize("chosen", [{}, {"path": "unseen.md", "start_line": 1}], ids=["an-unread-result", "an-unread-page-it-chose"])
+def test_what_no_reply_was_shown_pays_for_a_cut_reply_and_never_for_the_estimate_beside_it(work, settings, monkeypatch, chosen):
+    """Old results alone leave the reply its room and an ordinary round. The eighth the passes take beside that is an
+    estimate: no further pass opens for it, so the result nobody has read yet goes out whole."""
+    old, passes = [row for at in range(10) for row in _exchange(f"old-{at}", 60_000)], _passes(monkeypatch)
+    _sent, room, held = _cut_or_refused(work, monkeypatch, None, old, _exchange("unseen", 60_000, **chosen))
+    assert room >= 54_000 + 32_768 and "unseen" in held, (room, held)
+    assert passes[-1] == REFUSAL_PASSES[0]
+
+
+@pytest.mark.parametrize("chosen", [False, True], ids=["unread-results", "unread-pages-it-chose"])
+def test_of_what_nobody_has_read_only_that_goes_which_the_cut_reply_itself_needs(work, settings, monkeypatch, chosen):
+    """Four large results no reply was shown are all there is. One of them makes the reply's room and an ordinary round's.
+    With the eighth beside that a second would go: it stays."""
+    unseen = [row for at in range(4) for row in _exchange(
+        f"new-{at}", 240_000, **({"path": f"new-{at}.md", "start_line": 1} if chosen else {}))]
+    _sent, room, held = _cut_or_refused(work, monkeypatch, None, (), unseen)
+    assert room >= 54_000 and len(held) == 3, (room, held)
+
+
+def _held_through(work, monkeypatch, refusals, old, unseen, core=None):
+    """The requests of one round, each but the last refused by ``refusals``, and the results each of them holds whole: of
+    ``old`` ones a reply was shown and ``unseen`` ones."""
+    from ouroboros import response_limits
+
+    monkeypatch.setattr(response_limits, "CLAUDE_CODE_MAXIMUM", 400_000)  # the same rule at a size that runs quickly
+    shown = [{"role": "system", "content": "Saved."}, *old, {"role": "assistant", "content": "Next."}]
+    plan = _start(core or _core(4, conversations=2), resumed=work.resume([*shown, *unseen], shown))
+    text, sent, _usage = work.run(plan, *refusals, _answered("Done."))
+    assert text == "Done."
+    return sent, [[row["content"].partition(":")[0] for row in (*old, *unseen) if row["role"] == "tool" and any(
+        row["content"] in str(kept["content"]) for kept in request["messages"])] for request in sent]
+
+
+CUT_TWICE = (_begun(400_000, 395_000, 6_000), _begun(400_000, 320_000, 85_000))  # and the second time the model wrote more
+
+
+def test_a_reply_cut_off_again_is_given_its_longer_room_by_shown_results_and_not_by_pages_nobody_has_read(work, settings, monkeypatch):
+    """Old results are left after the first retry and pay for the longer reply too. The two pages the work had just asked for
+    go out whole every time."""
+    old = [row for at in range(6) for row in _exchange(f"old-{at}", 60_000)]
+    pages = [row for at in range(2) for row in _exchange(f"page-{at}", 64_000, path=f"page-{at}.md", start_line=1)]
+    _sent, held = _held_through(work, monkeypatch, CUT_TWICE, old, pages)
+    assert 8 == len(held[0]) > len(held[1]) > len(held[2]) > 2, held
+    assert all(whole[-2:] == ["page-0", "page-1"] for whole in held), held
+
+
+def test_a_reply_cut_off_again_takes_only_some_of_the_results_nobody_has_read(work, settings, monkeypatch):
+    """Nothing old was there, so the first retry took of the unread results what its reply needed. The longer reply takes a
+    few more. The pass that takes them runs once in a round, and without another turn all of them left with a renewed view."""
+    _sent, held = _held_through(work, monkeypatch, CUT_TWICE, (), [row for at in range(8) for row in _exchange(f"new-{at}", 60_000)])
+    assert 8 == len(held[0]) > len(held[1]) > len(held[2]) > 2, held
+
+
+def test_a_reply_cut_off_again_keeps_the_whole_map_while_old_results_stand(work, settings, monkeypatch, tmp_path):
+    """In Max the pass after a further refusal gives up the Map first. With old results left, they pay and Max stays."""
+    core = dataclasses.replace(_core(4, conversations=2), body_map="## Body map\n\n" + "Whole map material. " * 1_000,
+                               body_map_parts="## Body map (parts and addresses)\n\n- Core: `docs/core.md`",
+                               section_root=str(tmp_path / "sections"), section_task_id="tstart")
+    old = [row for at in range(6) for row in _exchange(f"old-{at}", 60_000)]
+    sent, held = _held_through(work, monkeypatch, CUT_TWICE, old, (), core=core)
+    assert 6 == len(held[0]) > len(held[1]) > len(held[2]) > 0, held
+    assert all("Whole map material. " * 1_000 in str(request["messages"][:8]) for request in sent)
+
+
+def test_a_reply_cut_after_this_hosts_own_forecast_takes_ordinary_results_before_a_page_the_work_chose(work, settings, monkeypatch):
+    """This host's count refuses the request first and spends both passes on what it measures. The provider then cuts the
+    reply. What is left of the ordinary results pays for its room, although nobody has read them, and the chosen page stays."""
+    settings.catalog = _catalog(**_stated(400_000))
+    unread = [row for at in range(12) for row in _exchange(f"new-{at}", 60_000)]
+    page = _exchange("page", 60_000, path="page.md", start_line=1)
+    sent, held = _held_through(work, monkeypatch, CUT_TWICE[:1], (), [*unread, *page])
+    assert 13 > len(held[0]) > len(held[1]) > 1 and all("page" in whole for whole in held), held
+
+
+def test_a_provider_that_refuses_what_only_this_host_doubted_is_heard_to_the_last_chosen_page(work, settings, monkeypatch):
+    """The passes are spent on this host's own count and two chosen pages are left, one shown and one nobody has read. The
+    provider is asked, and refuses without a number. The shown page goes, and after its next refusal the other one too."""
+    settings.catalog = _catalog(**_stated(400_000))
+    said = {"role": "user", "content": "word " * 100_000}
+    small, large = _exchange("small", 6_000, path="small.md", start_line=1), _exchange("large", 240_000, path="large.md", start_line=1)
+    sent, held = _held_through(work, monkeypatch, (REFUSED, REFUSED), [said, *small], large)
+    assert held == [["small", "large"], ["large"], []] and all(said["content"] in str(request["messages"]) for request in sent)
+
+
+def test_refusal_after_refusal_only_ever_takes_away(work, settings, monkeypatch):
+    """Each refusal starts the order over. Nothing an earlier pass gave up comes back, neither a result nor memory."""
+    old = [row for at in range(4) for row in _exchange(f"old-{at}", 60_000)]
+    sent, held = _held_through(work, monkeypatch, (REFUSED,) * 3, old, _exchange("unread", 60_000), core=_core(40, conversations=10))
+    sizes = [len(json.dumps(request["messages"], ensure_ascii=False)) for request in sent]
+    pages = [sum(f"page-{at:03d}" in str(request["messages"]) for at in range(40)) for request in sent]
+    assert sizes == sorted(set(sizes), reverse=True) and pages == sorted(pages, reverse=True), (sizes, pages)
+    assert all(set(after) <= set(before) for before, after in zip(held, held[1:])), held
+
+
+def test_counts_that_fit_the_window_take_an_eighth_from_shown_results_and_nothing_nobody_has_read(work, settings, monkeypatch):
+    """A reply as long as the model writes at most: the request to go on was refused, and the counts leave room to spare. They
+    say nothing of what is too long. Old results give an eighth of the window, and the unread one stays whole."""
+    capped = _begun(400_000, 300_000, 64_000)
+    capped["modelLimits"]["maxOutputTokens"] = 64_000
+    old = [row for at in range(6) for row in _exchange(f"old-{at}", 60_000)]
+    _sent, held = _held_through(work, monkeypatch, (capped,), old, _exchange("unread", 60_000))
+    assert 7 == len(held[0]) > len(held[1]) > 2 and held[1][-1] == "unread", held
+
+
+@pytest.mark.parametrize("words", [21_000, 800], ids=["with-room-for-the-reply", "with-nothing-else-to-free"])
+def test_the_room_new_runtime_facts_leave_counts_for_a_cut_reply_and_is_sent_whatever_the_passes_add(work, settings, monkeypatch, words):
+    """Only the host's runtime facts became shorter. Where that is room enough for the reply, no result pays. Where it is not
+    and nothing else can yield, the request still goes out with what they freed."""
+    facts = "Older runtime facts. " * words
+    old = _exchange("small", 6_000) if words > 1_000 else ()
+    sent, room, held = _cut_or_refused(work, monkeypatch, None, old, facts=facts)
+    assert facts in str(sent[0]["messages"]) and facts not in str(sent[1]["messages"]) and "Newer facts." in str(sent[1]["messages"])
+    assert held == (["small"] if old else []) and (room >= 54_000 + 32_768 or not old), room
+
+
+def test_a_cut_reply_to_a_request_only_this_host_had_forecast_too_long_joins_its_reads_in_one(work, settings, monkeypatch):
+    """The sign-in states 400,000, this host counts more than that leaves beside a reply, and only two pages the work chose
+    could still yield. The provider is asked first and cuts its reply. The small page, which it was shown, does not make
+    room for that reply, so the large one nobody has read joins the same request."""
+    settings.catalog = _catalog(**_stated(400_000))
+    small, large = _exchange("small", 6_000, path="small.md", start_line=1), _exchange("large", 240_000, path="large.md", start_line=1)
+    said, passes = {"role": "user", "content": "word " * 100_000}, _passes(monkeypatch)
+    sent, room, held = _cut_or_refused(work, monkeypatch, None, [said, *small], large)
+    assert all(row["content"] in str(sent[0]["messages"]) for row in (small[1], large[1]))
+    assert held == [] and room >= 54_000 and said["content"] in str(sent[1]["messages"]), room
+    assert passes == [*REFUSAL_PASSES, *REFUSAL_PASSES]  # the order started over at the cut, and its last step took the unread page
+
+
+def test_a_reply_cut_in_a_recovery_this_host_had_forecast_gets_its_room_from_a_chosen_read_at_once(work, settings, monkeypatch):
+    """This host's own count opens the recovery: an old result goes, and the page my work chose stays, since no provider has
+    refused. The first request the provider sees has its reply cut off. What else could yield is a small unread result, so the
+    large page joins that same request. Without it the reply was asked for once more in too little room."""
+    settings.catalog = _catalog(**_stated(400_000))
+    said, passes = {"role": "user", "content": "word " * 75_000}, _passes(monkeypatch)
+    old, unread = _exchange("old", 200_000), _exchange("unread", 3_000)
+    page = _exchange("page", 240_000, path="page.md", start_line=1)
+    sent, room, held = _cut_or_refused(work, monkeypatch, None, [said, *old], [*unread, *page])
+    assert passes == [REFUSAL_PASSES[0], *REFUSAL_PASSES, *READ_PASSES]
+    assert old[1]["content"] not in str(sent[0]["messages"]) and page[1]["content"] in str(sent[0]["messages"])
+    assert held == [] and room >= 54_000 and said["content"] in str(sent[1]["messages"]), room
