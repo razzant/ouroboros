@@ -1,4 +1,6 @@
-"""Host projections of existing tool claims and physical custody, never results.
+"""Tells which calls and processes of a task may still act after the wait for them ended.
+
+Host projections of existing tool claims and physical custody, never results.
 
 An invocation that unwound cannot launch again. Its known executor or supervisor
 receipt can still be pending. These readers preserve that distinction for Pause,

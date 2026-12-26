@@ -1,5 +1,5 @@
 """
-Ouroboros — self-modifying AI agent.
+Runs before the other modules: finishes an ordered change of the body and gives the version.
 
 Philosophy: BIBLE.md
 Architecture: agent.py (orchestrator), tools/ (plugin tools),

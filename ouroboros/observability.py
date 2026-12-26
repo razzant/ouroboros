@@ -1,4 +1,4 @@
-"""Private forensic execution ledger.
+"""Keeps the private record of model calls: a small manifest each, the content stored by hash.
 
 The JSONL logs stay UI/API-friendly and compact. Full decision-affecting
 payloads live here as content-addressed bodies plus small call manifests that

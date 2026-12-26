@@ -1,3 +1,5 @@
+"""Registers `list_skills`, `skill_review`, `skill_exec`, `toggle_skill` and `skill_owner_action`, and runs a skill's
+scripts."""
 from __future__ import annotations
 
 import json

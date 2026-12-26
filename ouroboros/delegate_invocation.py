@@ -1,4 +1,7 @@
-"""Delegated invocation identity and the canonical first-request projection.
+"""Reads one saved start of a delegated run: who made it, its request body, runs and decisions, and names what is
+missing.
+
+Delegated invocation identity and the canonical first-request projection.
 
 The custody facade re-exports these readers; the chain oracle stays independent
 of the store reducer so imports and live publication can be compared directly.

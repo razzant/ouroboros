@@ -1,4 +1,6 @@
-"""Small process-qualified projections for extension lifecycle receipts."""
+"""Says whether an answer about the loading of a skill speaks of the server or of a worker.
+
+Small process-qualified projections for extension lifecycle receipts."""
 
 from __future__ import annotations
 

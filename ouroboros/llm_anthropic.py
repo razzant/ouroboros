@@ -1,4 +1,4 @@
-"""The native Anthropic lane.
+"""Speaks Anthropic's own Messages API: its blocks for text, tools, thinking and cache marks.
 
 Anthropic is not OpenAI-compatible: system text is its own block list, tool
 calls and tool results are content blocks, thinking is a request-level setting,

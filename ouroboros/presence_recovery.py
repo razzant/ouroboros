@@ -1,4 +1,6 @@
-"""Retained Presence facts, projected from the existing task and conversation sources.
+"""Tells whether an interrupted turn in a place can still finish; starts nothing again.
+
+Retained Presence facts, projected from the existing task and conversation sources.
 
 The runner owns eligibility and execution custody. This module never retries a turn:
 it says whether an attempt can still change (``attempt_ended``, the one rule the work

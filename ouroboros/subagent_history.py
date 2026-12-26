@@ -1,4 +1,6 @@
-"""Dated execution disclosure in the existing subagent receipt, never routing policy."""
+"""Records for each row of the helper catalog when it last ran, on which model and account; it never steers the choice.
+
+Dated execution disclosure in the existing subagent receipt, never routing policy."""
 
 from __future__ import annotations
 

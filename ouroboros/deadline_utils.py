@@ -1,4 +1,4 @@
-"""Small shared helpers for deadline-aware task behavior."""
+"""Computes how long a wait, a send or a review may still take before a deadline."""
 
 from __future__ import annotations
 

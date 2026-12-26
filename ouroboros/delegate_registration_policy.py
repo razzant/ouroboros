@@ -1,4 +1,6 @@
-"""Registration persistence policy and the STARTED-row field tables.
+"""Decides whether a delegated run's folder is registered with the engine for good, for this run only or not at all.
+
+Registration persistence policy and the STARTED-row field tables.
 
 The leaf module the delegate custody core leans on: the #362 persistence
 decision and the STARTED-row shape tables live here.

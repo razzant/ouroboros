@@ -1,4 +1,6 @@
-"""Physical image floors and exact-source placeholders; no content judgment."""
+"""Replaces a request's oldest images by notes above 4 in Nano, 10 in Low or 25 in Max.
+
+Physical image floors and exact-source placeholders; no content judgment."""
 from __future__ import annotations
 
 import copy

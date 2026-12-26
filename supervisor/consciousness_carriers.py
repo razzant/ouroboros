@@ -1,4 +1,6 @@
-"""Own-clock custody and the wider autonomous census across turn carriers."""
+"""Tells the clock of background consciousness how a wake ended and lists the work the mind started on its own.
+
+Own-clock custody and the wider autonomous census across turn carriers."""
 
 import os
 

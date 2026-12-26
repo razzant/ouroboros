@@ -1,4 +1,4 @@
-"""The hosted-review slot poller's cancel-honesty helpers.
+"""Says whether a stopped delegated reviewer has ended, may still run or is unreadable.
 
 Extracted from ``ouroboros/review_execution.py`` at the module-size gate — the
 same split as ``delegate_interactions`` out of ``tools/delegate.py``, and one

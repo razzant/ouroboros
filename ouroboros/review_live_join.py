@@ -1,4 +1,6 @@
-"""Recorded collection's live join (#1547): a positive hint, never dispatch authority.
+"""Lets a repeated review call wait for reviewers that still run in this process.
+
+Recorded collection's live join (#1547): a positive hint, never dispatch authority.
 
 A recorded collection (a commit, preflight or ``review_change`` retry of the same
 candidate and intent) collects an original seat from its recorded assignment. When

@@ -1,4 +1,6 @@
-"""Host section views, exact source retention and required-book yields.
+"""Gives each section the host writes into a request a shorter form that names the saved exact text.
+
+Host section views, exact source retention and required-book yields.
 
 Captures use existing task source handles and their retention/promotion lifecycle,
 not a second context-view store or cleanup loop. Unknown producers stay whole.

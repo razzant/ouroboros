@@ -1,4 +1,6 @@
-"""The supervisor generation's single in-flight best-effort dialogue append.
+"""Writes progress rows of the chat one at a time beside the supervisor's loop.
+
+The supervisor generation's single in-flight best-effort dialogue append.
 
 Only the foreground consumer offers a row. Its audience is already selected.
 The daemon tries the write without waiting for a storage lock and projects a

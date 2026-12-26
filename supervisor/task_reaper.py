@@ -1,4 +1,7 @@
-"""Off-loop worker custody keeps supervisor ticks responsive (<100ms).
+"""Ends workers after a time limit or a crash and frees a slot only on proof of death. It never repeats a timed-out
+task and asks for no Stop.
+
+Off-loop worker custody keeps supervisor ticks responsive (<100ms).
 
 One background reaper owns kill/join (up to ~5s), service-log archive and respawn outside Q.
 The loop marks ``reaping`` to exclude assignment/crash detection and hands over a decided job. ``supervisor.queue`` re-exports ``_reap_queue``,

@@ -1,4 +1,6 @@
-"""Bind transport-neutral wire actions and parsed semantics to physical attempts."""
+"""Ties a repair of a refused request to the exact request it went out with and the reply it got.
+
+Bind transport-neutral wire actions and parsed semantics to physical attempts."""
 
 from __future__ import annotations
 
