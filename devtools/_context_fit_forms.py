@@ -58,7 +58,7 @@ def view_counts(snapshot, level):
         for task_lines in conversation_task_lines(group).values() for line in task_lines]
     told = Counter(legacy if e['kind'] == 'legacy' else e['kind'] + (' draft' if e.get('status') == 'draft' else '')
                    for e in snapshot.story if not e.get('told_by') and (e['room_id'] not in gone.get('F3', ()) if
-                   e['kind'] == 'legacy' else e['id'] not in gone.get('F5', set()) | gone.get('F5l', set())))
+                   e['kind'] == 'legacy' else e['id'] not in (gone.get('F5', set()) | gone.get('F5l', set())) - gone.get('F5w', set())))
     told.update('standing part member' if item.get('standing') else item.get('kind', legacy)
                 for item in [*room.get('legacy', ()), *room.get('under_parts', ())]
                 if item.get('standing') or item['id'] not in gone.get('F4', ()))

@@ -354,7 +354,7 @@ def test_my_humans_message_elsewhere_steps_to_its_first_words_and_only_then_to_a
     id and a size, and hundreds of them stood so in every start. Their first words now take turns with all the rest together,
     from the newest, so an address stands bare only for the oldest; a message half of which its first words would say stands
     whole. However many there are, they never take the room of the fresh talk."""
-    from ouroboros import memory_reading as reading
+    from types import SimpleNamespace
 
     talk = [syn.spoken(i, "ouroboros", 1_600) for i in range(30)]
     groups = [syn.conversation(20 + i, words=1, word_chars=300 if i % 3 == 0 else 3_000, owner=True) for i in range(240)]
@@ -376,7 +376,15 @@ def test_my_humans_message_elsewhere_steps_to_its_first_words_and_only_then_to_a
         credited = drawn_whole(snapshot, dict(level.addressed))
         assert {pos for spans in credited.values() for pos in spans} == {word["pos"] for word, form in zip(words, forms) if form == "whole"}
         seen |= set(forms)
-    assert seen == {"address", "first words", "whole"} and reading.whole_positions(snapshot.room, dict(level.addressed)) is not None
+    assert seen == {"address", "first words", "whole"}
+    # I may choose either form myself, with a note that keeps the message; it never leaves a view unnamed.
+    long, plan = words[1], SimpleNamespace(core=SimpleNamespace(memory_view=snapshot))
+    for form, short in (("F7:" + long["id"], owner_opening), ("F7:bare:" + long["id"], owner_pointer)):
+        with pytest.raises(ValueError, match="working_note"):
+            mf.level_with(snapshot, mv.FULL_VIEW, [form])
+        chosen = mf.level_with(snapshot, mv.FULL_VIEW, [form], owner_note=True)
+        assert short(long) in mv.render_room(snapshot, chosen) and long["line"] not in mv.render_room(snapshot, chosen)
+        assert mf.capsule_rows(plan, [form]) == {long["id"]: long["line"]}
 
 
 def tokens_of_line(line):
@@ -388,6 +396,7 @@ def test_my_story_reads_the_same_at_the_head_of_every_tight_start_and_what_fits_
     in one start and short in the next moves its first lines. Below my tellings the story therefore holds each record by its
     first sentence in every room, and what the room there is gives back stands whole beside the talk: my accounts, and my
     newest tellings from the newest, once each and read as whole."""
+    from ouroboros.context_view_facts import _resident_text
     from ouroboros.memory_reading import _drawn_records
 
     accounts, pages = ([dict(record, text=f"{record['text']} So ended {record['id']}.") for record in records] for records in (
@@ -410,6 +419,10 @@ def test_my_story_reads_the_same_at_the_head_of_every_tight_start_and_what_fits_
         assert told <= set(_drawn_records(snapshot, gone)) and not told & set(
             mf.view_facts(snapshot, level, window_tokens=0, mode="max", allowances={})["floor"]["pointer_records"])
         assert f"{len(told)} of those story records whole beside this conversation" in mf.floor_note(level, window_tokens=0, mode="max")
+        bare = mv.FloorLevel(tuple(pair for pair in level.addressed if pair[0] != "F5w"))  # what stands beside the talk is resident whole
+        held_whole, held_short = (int(_resident_text(snapshot, shown).partition("my selected accounts ")[2].split(" ")[0].replace(",", ""))
+                                  for shown in (level, bare))
+        assert held_whole >= held_short + sum(len(entry["text"]) for entry in accounts if entry["id"] in told) // 4 - 200
         assert level.by_budget == 0 and mf.kept_level(snapshot, mf.view_facts(
             snapshot, level, window_tokens=0, mode="max", allowances={})) == level  # a saved view draws the same
         # A view already shown that must narrow gives these up first, and nothing it never held is laid.

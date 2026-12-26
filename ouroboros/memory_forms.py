@@ -11,7 +11,7 @@ from ouroboros import memory_view as mv, memory_view_conversations as conversati
 from ouroboros.memory_view_work import works, work_line, task_gist_line, task_line, told_by_count
 from ouroboros.memory_form_facts import form_counts as form_counts
 
-BESIDE = "F5w"  # the one form that adds: a record my story holds by its first sentence stands whole beside the talk (``by_turns``)
+BESIDE = "F5w"  # the one form that adds: a record my story holds shorter stands whole beside the talk (``by_turns``)
 LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7", "F7a", "F8", "F8a", "F6a", BESIDE)
 # The owner's order A keeps work_final before remote_last.
 STAGES = ("remote_events", "remote_told", "remote_unread", "remote_gists", "task_facts", "work_progress",
@@ -521,9 +521,10 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     """How a view that had to step down gives back what the room still holds. The replies my human's words need come first
     and may spend the room kept for the work (``work_room``: the window's own bound). Then the first words of each message of
     theirs elsewhere, which else stands as a bare address, take turns with all the rest together: they weigh little, and
-    never more than one half of the room. The sides (``_sides``) share the rest by turns, each from its newest end and always the piece that leaves its side with the least, so each may have an equal
-    part and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an
-    equal part comes after all of its side: a huge paste holds up nothing. What stood by a telling of mine (whole replies of
+    never more than one half of the room. The sides (``_sides``) share the rest by turns, each from its newest end and always
+    the piece that leaves its side with the least, so each may have an equal part and what one does not need goes to the
+    others. A piece that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge
+    paste holds up nothing. What stood by a telling of mine (whole replies of
     a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is told nowhere began
     to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh talk stands beside
     old words. The other forms come back last (``restore``), but below my tellings none of my story while a side still
@@ -550,7 +551,7 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     fits, apart, missing, lifted = missing is None, missing not in (None, math.inf), math.inf if missing is None else missing, _Lifted(taken)
     queues = _sides(snapshot, table, taken, [e for e in added if e[0] in taken and e[0] not in needed], price, laid, apart)
     needs, first = [sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
-                    for queue in queues], {pair: cost for pair, cost in added if pair[0] == "F7" and pair[1].startswith("bare:")}
+                    for queue in queues], {pair: cost for pair, cost in added if pair in taken and pair[0] == "F7" and pair[1].startswith("bare:")}
     if first:  # no bound where both fit
         bound = min(target, current + _equal_part(target - current, [sum(first.values()), sum(needs)]))
         current = restore(snapshot, table, taken, added, bound, current, level, measure, price, first)
@@ -676,7 +677,7 @@ def list_elements(snapshot):
 
 
 def beside(snapshot):
-    """What may stand whole beside the talk while my story holds it by its first sentence, the longest untouched first."""
+    """What may stand whole beside the talk while my story holds it shorter, the longest untouched first."""
     return [(BESIDE, r["id"]) for r in sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", ())))
             if r.get("kind") in ("page", "part", "telling", "account") and not r.get("told_by") and r.get("text", "").strip()
             ] if snapshot.holds("story") and snapshot.holds("marks") else []  # ``_room_parts`` draws nothing without the marks
