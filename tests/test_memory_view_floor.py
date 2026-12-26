@@ -368,7 +368,7 @@ def test_my_humans_words_elsewhere_come_back_whole_from_the_newest_and_from_the_
         assert all(shorter >= longer - 1 for shorter, longer in zip(counts, counts[1:])), (bound, counts)
         fresh = next((n for n, form in enumerate(reversed(shown)) if form < 2), len(shown))
         seen |= {"bare"} if 0 in shown else set()
-        if 4 < fresh < counts[0]:  # the fresh ones at any length, and far more of the shortest than those
+        if 4 < fresh < counts[0] and counts[3] > 1 and counts[2] < 20:  # a fresh long one before an older and shorter one
             seen.add("fresh and short")
         # Narrowed while it runs, a view shows none of them longer than before, and the newest reply stays whole.
         later = mf.fit_memory_view(snapshot, frame(max(least, bound - 2_000)), kept=level)
@@ -444,12 +444,12 @@ def test_my_humans_message_elsewhere_steps_to_its_first_words_and_only_then_to_a
         assert {pos for spans in credited.values() for pos in spans} == {word["pos"] for word, form in zip(words, forms) if form == "whole"}
         seen |= set(forms)
     assert seen == {"address", "first words", "whole"}
-    # Messages that have no such form take part in the turns of their side too, past the half their words hold together.
+    # Messages that have no such form stand whole or by a bare address: from the newest, as many as all of the room holds.
     short = syn.snapshot(room_facts=syn.room(lane1=talk), conversations=groups[::3])
     least, theirs = tokens(short, mf.fit_memory_view(short, frame(0, 10**9), saving=10**9)), words[::3]
     bare = {ident[5:] for ident in dict(mf.fit_memory_view(short, frame(least + 4_000)).addressed)["F7"]}
     back = sum(tokens_of_line(word["line"]) - tokens_of_line(owner_pointer(word)) for word in theirs if word["id"] not in bare)
-    assert 2_000 < back < 3_000 and [word["id"] in bare for word in theirs] == sorted((word["id"] in bare for word in theirs), reverse=True)
+    assert 3_800 < back <= 4_000 and [word["id"] in bare for word in theirs] == sorted((word["id"] in bare for word in theirs), reverse=True)
 
 
 def test_a_form_i_choose_for_my_humans_message_elsewhere_is_drawn_noted_and_kept_as_i_chose_it():

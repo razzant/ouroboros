@@ -561,12 +561,15 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     held = [entry for entry in added if entry[0] in taken and entry[0] not in needed]
     if first := {pair: saving for pair, saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}:  # no bound where both fit
         half = _equal_part(target - current, [sum(first.values()), sum(saving for pair, saving in held if pair not in first)])
-        rest, whole, kept = dict(held), 0, 0  # a message that all this room would hold whole never stands as a bare address
-        for pair in reversed(first):
-            kept, whole = kept + first[pair], whole + first[pair] + rest.get(("F7", pair[1].removeprefix("bare:")), 0)
-            if whole > target - current:
+        rest, left, firm = dict(held), target - current, set()
+        for pair in reversed(first):  # what stood whole and all this room would hold whole never stands as a bare address
+            if (whole := ("F7", pair[1].removeprefix("bare:"))) not in taken.old:
+                firm.add(pair)
+                left -= first[pair] + rest.get(whole, 0)
+            if left < 0:
                 break
-        current = restore(snapshot, table, taken, added, min(target, current + max(half, kept)), current, level, measure, price, first)
+        current = restore(snapshot, table, taken, added, min(target, current + half), current, level, measure, price, first)
+        current = restore(snapshot, table, taken, added, target, current, level, measure, price, firm)
     queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, fits or apart, apart)
     def in_order(piece):  # a telling that comes back inside my story
         step, ident = piece[0][0]
