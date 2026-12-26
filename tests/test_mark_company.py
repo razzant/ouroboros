@@ -33,7 +33,7 @@ def _drawn(root):
 def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp_path):
     """My human's typed words, an option they pressed, a program's note and my own promise get four signatures, read
     from the row as it stands; what I quoted comes first under its speaker's name and my reading after it."""
-    typed = _row(1, "Ask me before a public reply.\nNot for drafts.", source="web")
+    typed = _row(1, "Ask me before you cut the roses.\nNot the herbs.", source="web")
     quiz = {"state": "answered", "options": ["Send it", "Wait"], "question": "Send?"}
     card = {"type": "quiz_answer", "source": "owner_quiz_answer", "task_id": "asker001"}
     pressed = _row(2, "", "system", **card, quiz={**quiz, "answered_index": 1})
@@ -41,27 +41,27 @@ def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp
     closed = _row(7, "", "system", type="quiz_closed", task_id="asker001", quiz={"state": "closed", "closed_actor": "owner", "question": "Send?"})
     why = {**closed["quiz"], "closed_reason": "Not now, ask on Monday"}
     refused = _row(8, "", "system", type="quiz_closed", task_id="asker001", quiz=why)
-    program = _row(3, "Please do not clone live databases.", agent_note_text="Please do not clone live databases.",
-                   declared_author=recorded_author("Claude Code"))
+    program = _row(3, "Please do not move the flower pots.", agent_note_text="Please do not move the flower pots.",
+                   declared_author=recorded_author("Garden Helper"))
     mine = _row(4, "I will rename the cookie", "out", task_id="root0001", root_task_id="root0001", delegation_role="root")
     chat(tmp_path, [typed, pressed, program, mine, beside, closed, refused])
     ctx = ctx_for(tmp_path)
-    _mark(ctx, address=addr(typed), text="quoted", quote="Ask me before a public reply.")
+    _mark(ctx, address=addr(typed), text="quoted", quote="Ask me before you cut the roses.")
     _mark(ctx, address=addr(typed), text="unquoted")
     _mark(ctx, address=addr(pressed), text="press")
     _mark(ctx, address=addr(beside), text="beside")
     _mark(ctx, address=addr(beside), text="comment", quote="but not today")
     _mark(ctx, address=addr(closed), text="closed")
     assert '"Not now, ask on Monday"' in _mark(ctx, address=addr(refused), text="refused", quote="ask on Monday")["my_human_said_there"]
-    _mark(ctx, address=addr(program), text="program", quote="do not clone live databases")
+    _mark(ctx, address=addr(program), text="program", quote="do not move the flower pots")
     _mark(ctx, address=addr(mine), text="promise")
     _mark(ctx, task_id="task0001", text="lesson")
     drawn = _drawn(tmp_path)
-    assert drawn["quoted"].startswith(f'- [room; Main] [My human [source=web]; {addr(typed)}]: "Ask me before a public reply." '
-                                      "(29 of 45 characters)\n  Mine: quoted — marked by ")
+    assert drawn["quoted"].startswith(f'- [room; Main] [My human [source=web]; {addr(typed)}]: "Ask me before you cut the roses." '
+                                      "(32 of 47 characters)\n  Mine: quoted — marked by ")
     # Nothing quoted: who spoke and where, never words of theirs that I did not choose to bring.
     assert drawn["unquoted"].startswith(f"- [room; Main] unquoted — on [My human [source=web]; {addr(typed)}]; marked by ")
-    assert "Not for drafts" not in "".join(drawn.values())
+    assert "Not the herbs" not in "".join(drawn.values())
     # A pressed option is the card's text and never stands as their words; what they typed beside it is not lost.
     assert f'[My human; {addr(pressed)}] pressed "Wait" (the option is the card\'s text)\n  Mine: press — ' in drawn["press"]
     assert 'pressed "Send it" (the option is the card\'s text) and wrote words beside it, not quoted\n' in drawn["beside"]
@@ -69,7 +69,7 @@ def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp
     assert f"closed — on [My human, closing a question; {addr(closed)}]; " in drawn["closed"]
     assert f'- [room; Main] [My human, closing a question; {addr(refused)}]: "ask on Monday" (13 of 22 characters)\n' in drawn["refused"]
     assert "my_human_said_there" not in _mark(ctx, address=addr(closed), text="closed again"), "the host's sentence is not theirs"
-    assert "Claude Code" in drawn["program"].split(']: "')[0] and "[My human" not in drawn["program"]
+    assert "Garden Helper" in drawn["program"].split(']: "')[0] and "[My human" not in drawn["program"]
     assert drawn["promise"].startswith("- [room; Main] promise — on [Ouroboros") and "Mine:" not in drawn["promise"]
     assert drawn["lesson"].startswith("- [room; Main] lesson — on task task0001; marked by ")
     assert "«" not in "".join(drawn.values()), "a finished work's summary is drawn so, and a copy counts as that work read"
@@ -113,7 +113,7 @@ def test_one_broken_target_costs_only_its_own_mark_its_speaker(tmp_path):
 def test_an_outside_person_is_named_without_the_ids_of_the_route(tmp_path):
     from tests.test_chronicle_tools import _github_row
 
-    row = _github_row("org/repo", "7", 1, "Please merge it", sender_label="Evgeny")
+    row = _github_row("org/repo", "7", 1, "Please merge it", sender_label="Robin")
     chat(tmp_path, [row])
     mark = {"id": "m1", "text": "asks", "ts": ts(2), "quote": "Please merge it", "target_ref": {"kind": "chat_row", **chat_chain.row_address(row)}}
     entry = mark_entry(mark, str, mark_sources(tmp_path, [mark]))
@@ -123,20 +123,20 @@ def test_an_outside_person_is_named_without_the_ids_of_the_route(tmp_path):
 def test_placing_a_mark_shows_the_message_whole_and_the_marks_beside_it(tmp_path):
     """A mark that quotes a part, or nothing, brings my human's message whole; the same row, the same act and a note
     both texts name bring the older mark, unchanged; a shared room or a shared number brings none."""
-    note = tmp_path / "memory" / "knowledge" / "quota"
+    note = tmp_path / "memory" / "knowledge" / "garden"
     note.mkdir(parents=True)
-    (note / "daily-watch.md").write_text("---\ntype: rule\nsummary: Who spends which quota\n---\nBody\n", encoding="utf-8")
-    first, later, other = _row(1, "Only with my consent, and only today."), _row(2, "You may reset it yourself now."), _row(3, "Hello")
+    (note / "watering.md").write_text("---\ntype: rule\nsummary: When the garden is watered\n---\nBody\n", encoding="utf-8")
+    first, later, other = _row(1, "Only in the evening, and only the roses."), _row(2, "You may water them at noon now."), _row(3, "Hello")
     chat(tmp_path, [first, later, other])
     ctx = ctx_for(tmp_path)
-    old = _mark(ctx, address=addr(first), text="Reset only with consent; see global/quota/daily-watch, #7.", quote="Only with my consent")
-    assert old["my_human_said_there"] == "Only with my consent, and only today."
+    old = _mark(ctx, address=addr(first), text="Water only in the evening; see global/garden/watering, #7.", quote="Only in the evening")
+    assert old["my_human_said_there"] == "Only in the evening, and only the roses."
     assert isinstance(old["also_standing"], str) and "not compared" in old["also_standing"]
-    new = _mark(ctx, address=addr(later), text="May reset (quota/daily-watch).", quote="You may reset it yourself now.")
+    new = _mark(ctx, address=addr(later), text="Noon is fine (garden/watering).", quote="You may water them at noon now.")
     assert "my_human_said_there" not in new, "quoted whole"
     [words, reading] = new["also_standing"]["marks"]
-    assert '"Only with my consent"' in words and old["mark_id"] in reading
-    assert _mark(ctx, address=addr(first), text="again")["also_standing"]["marks"][0].count("Only with my consent") == 1
+    assert '"Only in the evening"' in words and old["mark_id"] in reading
+    assert _mark(ctx, address=addr(first), text="again")["also_standing"]["marks"][0].count("Only in the evening") == 1
     assert isinstance(_mark(ctx, address=addr(other), text="About #7 in the same room")["also_standing"], str)
     tied = {"tool": "run_command", "text": "deploy"}
     act = _mark(ctx, task_id="t1", text="one", anchor=tied)
@@ -190,13 +190,13 @@ def test_a_projects_room_told_to_its_last_row_names_the_marks_of_that_room(tmp_p
 def test_a_mark_tied_to_an_act_brings_my_humans_words_to_that_act(tmp_path):
     from ouroboros.mark_anchors import anchored_note
 
-    row = _row(1, "Small paid probes need no question.")
+    row = _row(1, "A wilted plant needs no question.")
     chat(tmp_path, [row])
     ctx = ctx_for(tmp_path)
-    _mark(ctx, address=addr(row), text="No card for a small probe.", quote="Small paid probes need no question.",
+    _mark(ctx, address=addr(row), text="No card for a wilted plant.", quote="A wilted plant needs no question.",
           anchor={"tool": "escalate"})
     note = anchored_note(ctx, "escalate", {"question": "May I?"})
-    assert note.index(f'[My human; {addr(row)}]: "Small paid probes need no question."') < note.index("Mine: No card for a small probe.")
+    assert note.index(f'[My human; {addr(row)}]: "A wilted plant needs no question."') < note.index("Mine: No card for a wilted plant.")
 
 
 def test_a_telling_names_the_marks_on_a_note_it_takes_and_its_receipt_survives_a_failed_read(tmp_path, monkeypatch):
@@ -243,13 +243,13 @@ def test_a_mark_in_a_projects_room_finds_the_projects_own_note(tmp_path):
     from ouroboros.projects_registry import create_project
 
     room = str(create_project(tmp_path, "orchard", name="Orchard")["chat_id"])
-    shelf = tmp_path / "projects" / "orchard" / "knowledge" / "quota"
+    shelf = tmp_path / "projects" / "orchard" / "knowledge" / "garden"
     shelf.mkdir(parents=True)
-    (shelf / "daily-watch.md").write_text("---\ntype: rule\nsummary: Who spends which quota\n---\nBody\n", encoding="utf-8")
+    (shelf / "watering.md").write_text("---\ntype: rule\nsummary: When the garden is watered\n---\nBody\n", encoding="utf-8")
     ctx = ctx_for(tmp_path)
-    old = _mark(ctx, task_id="t1", text="Ask first, see quota/daily-watch.", room_id=room)
-    assert old["mark_id"] in str(_mark(ctx, task_id="t2", text="No need to ask (quota/daily-watch).", room_id=room)["also_standing"])
-    assert isinstance(_mark(ctx, task_id="t3", text="Main has no such note: quota/daily-watch.")["also_standing"], str)
+    old = _mark(ctx, task_id="t1", text="Ask first, see garden/watering.", room_id=room)
+    assert old["mark_id"] in str(_mark(ctx, task_id="t2", text="No need to ask (garden/watering).", room_id=room)["also_standing"])
+    assert isinstance(_mark(ctx, task_id="t3", text="Main has no such note: garden/watering.")["also_standing"], str)
 
 
 def test_a_mark_shown_with_its_words_reads_nothing_for_me(tmp_path):
