@@ -11,7 +11,8 @@ working view through the common context materializer while exact sources and
 observed reads remain in this operation's existing artifacts. Its full required
 source manifest is independent from any one window. There is no round cap;
 the provider window, owner deadline and paid ledger retain their own bounds.
-Every provider call is its own paid row; format repair reuses the final answer.
+Every provider call is its own paid row. A verdict told in other words than the asked form is asked for
+once more in the same conversation; what stays in words the Light model reads.
 Observed source coverage is diagnostic evidence beside that answer, never a
 quorum decision or a reason to buy another review.
 
@@ -52,7 +53,7 @@ from ouroboros.review_dispatch import bind_api_review_paid_stamp, invoke_late_re
 from ouroboros.review_verdict_extraction import canonicalize_session_verdict
 from ouroboros.review_native_images import NativeReviewImages, staged_image_registry
 from ouroboros.review_seat_outcome import contract_parts
-from ouroboros.triad_review import request_output_shape
+from ouroboros.triad_review import parse_seat_answer, request_output_shape
 from ouroboros.delegate_custody_usage import observe_failed_review_send
 from ouroboros.usage_accounting import (
     POSITIVE_PHYSICAL_ATTEMPT_STATES,
@@ -215,6 +216,14 @@ _FOCUS_GUIDANCE = ("Native review focus uses your own working_note; inspect is o
 _CONTINUE_READING = (". Continue reading the remainder in bounded chunks (read_file supports start_line/max_lines and "
                      "start_char for long lines).")
 
+# Asked once, of a verdict its author told in words. It must invite no approval of an unfinished review, and must not keep
+# a critical finding back because another part is unfinished.
+_SAME_IN_FORM = (
+    "Your host cannot count that answer: it is not, as a whole, the form the output contract asks for. Send the same review "
+    "once more as that form alone: every finding you reported, no words around it, no tool call. Leave out a part you did "
+    "not answer. A form with no critical finding counts as your approval, so if you did not finish the review and have no "
+    "critical finding, send no form but one sentence on what stopped you.")
+
 # Bounded retrieval pages keep exact full sources and continuation cursors.
 # This is a per-result projection, never a cumulative reading or send limit.
 _EPISODE_TOOL_RESULT_CHAR_CAP = 120_000
@@ -285,14 +294,14 @@ def native_paged_prompt(pointer: str, output_contract: str) -> str:
 def native_material(surface: str, output_contract: str) -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): a native episode's opening over
     a placeholder task, inline and paged, with and without a required-source manifest, its tool replies' evidence
-    guidance and its inspection tool set."""
+    guidance, the one request for the form and its inspection tool set."""
     from ouroboros.tools.review_brief_coupling import paged_review_text
     from ouroboros.tools.review_multi_model import TRIAD_ROLE_HINT
 
     pointer = paged_review_text("⟨text⟩", {"path": "⟨path⟩", "sha256": "⟨sha⟩"}, label="review brief", delegated=False)
     return [_NATIVE_REVIEW_INSTRUCTIONS, *(native_first_send_task(prompt, ref) for ref in (None, {"⟨ref⟩": 1}) for prompt in (
         native_episode_prompt(surface, TRIAD_ROLE_HINT, "⟨task⟩", output_contract, "⟨slot⟩"),
-        native_paged_prompt(pointer, output_contract))), _FOCUS_GUIDANCE, _CONTINUE_READING, *_INSPECTION_TOOL_NAMES]
+        native_paged_prompt(pointer, output_contract))), _FOCUS_GUIDANCE, _CONTINUE_READING, _SAME_IN_FORM, *_INSPECTION_TOOL_NAMES]
 
 
 def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[Any, Any, List[Dict[str, Any]]]:
@@ -378,7 +387,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
     until the reviewer answers or a provider, deadline or paid-ledger outcome
     ends the work; never a transcript-size or round-count policy. Every
     provider call is its own ledger row (the ambient usage scope attributes
-    them); the coordinator's second actor attempt repairs FORMAT locally over
+    them). A verdict told in words is asked for in its form once, inside the
+    episode; the coordinator's second actor attempt repairs FORMAT locally over
     the collected answer, exactly like the session executor — there is no
     automatic resume or a separate per-round paid ledger. Authored view changes
     preserve complete sources and reads in the existing task artifact store.
@@ -403,6 +413,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._episode_prompt: Optional[str] = None
         self._initial_source: dict = {}
         self._raw_transcript: Optional[str] = None
+        self._both_answers = ""  # a verdict it told in words, then its answer to ``_SAME_IN_FORM``
         self._episode_usage: Dict[str, Any] = {}
         self._tool_receipts: List[Dict[str, Any]] = []
         self._pending_staged_reads: list = []
@@ -769,6 +780,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         final_answer: Optional[str] = None
         last_content = ""  # the reviewer's latest prose — the product of an exhausted report episode
         answer_model = ""  # the model the reply that wrote ``last_content`` named; never another round's
+        told = ""  # a verdict in words, once its author was asked for the form
         end_reason = "not_started"  # the true reason is set by whichever end the episode takes
         round_idx = 0
         transcript_chars = last_send_chars = 0
@@ -787,13 +799,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 owner_spent = owner_deadline_exhausted(deadline_at=deadline_at, reserve_sec=get_finalization_grace_sec())
                 if owner_spent or (logical_deadline is not None and monotonic_now() >= float(logical_deadline)):
                     end_reason = "deadline_exhausted"
-                    if shape == "report" and last_content:
+                    if told or shape == "report" and last_content:
                         break  # a report keeps its draft (marked incomplete below)
                     raise _deadline_exhausted_error("owner deadline exhausted mid native review episode" if owner_spent
                                                     else "slot logical window exhausted mid native review episode")
                 round_idx += 1
                 self._retire_reasoning(messages, schemas, round_idx)
                 chat_kwargs = self._chat_kwargs(messages, schemas, max_tokens)
+                if told:
+                    chat_kwargs["wait_for_resources"] = False  # a told verdict waits for no account
                 transport = review_transport_timeout(
                     slot.model, getattr(slot, "transport_timeout_sec", None), deadline_at, bool(slot.use_local),
                 )
@@ -805,7 +819,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     remaining = float(logical_deadline) - monotonic_now()
                     if remaining <= 0:
                         end_reason = "deadline_exhausted"
-                        if shape == "report" and last_content:
+                        if told or shape == "report" and last_content:
                             break
                         raise _deadline_exhausted_error("slot logical window exhausted before the native review send")
                     transport = remaining if transport is None else min(float(transport), remaining)
@@ -844,6 +858,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                             continue  # Same episode, explicit gap; no estimate suppresses an image send.
                         if isinstance(exc, (BudgetExceeded, BillingAuthorityUnavailable, ControlAuthorityUnavailable)) and shape == "report" and last_content:
                             break  # nothing was sent; a report keeps its draft
+                        if told and isinstance(exc, Exception) and getattr(exc, "control_reason", "") in {"", "deadline", "execution_deadline"}:
+                            break  # a failed repeat takes no told verdict away; a Stop or a Pause ends the episode as in any round
                         raise
                 transcript_chars = _wire_size(self._images.sent_messages, schemas)
                 self._rounds_used, last_send_chars = round_idx, transcript_chars  # a returned send is the last physical send
@@ -896,13 +912,23 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 if usability in {"unusable", "unfinished"}:  # a provider-stated non-result: no verdict, no call, no draft
                     end_reason = f"{usability}_answer"
                     break
-                if not tool_calls and usability == "intermediate":
+                if not tool_calls and not told and usability == "intermediate":
                     continue  # healthy commentary: this episode continues within its own deadline and budget
-                if not tool_calls:
+                if told or not tool_calls:
                     # The reviewer's answer — or an empty round, which is the
                     # episode's honest end: the empty answer rides the ordinary
                     # empty-response rail upstream (a report keeps its draft).
+                    if content.strip() and not told and canonicalize_session_verdict(
+                            content, conformance_passed=False, allow_extraction=False, shape=shape,
+                            parts=tuple(contract_parts(request, slot)))[1] == "parse_unavailable":
+                        told = content
+                        messages.append({"role": "user", "content": _SAME_IN_FORM})
+                        self._round_messages.append(messages[-1])
+                        self._record_round_source()
+                        continue
                     final_answer = content
+                    if content and (tool_calls or usability == "intermediate"):
+                        final_answer += "\n\n(This was not a final reply.)"  # a repeat's words are read, its form is no vote
                     end_reason = "final_answer" if content else "empty_answer"
                     break
                 well_formed = [
@@ -921,6 +947,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                     break
                 transcript_chars = self._complete_tool_round(
                     registry, tool_calls, validation_by_id, messages, schemas, round_idx)
+            if told:
+                final_answer = self._read_after_repeat(told, final_answer or "")
             if shape == "report" and not final_answer and last_content:
                 # A report is a product, not a verdict: the collected draft is
                 # delivered marked INCOMPLETE rather than discarded (the budget
@@ -1016,6 +1044,19 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 "reason": f"native_{end_reason}_before_final_answer",
             })
         self._raw_transcript = final_answer
+
+    def _read_after_repeat(self, told: str, again: str) -> str:
+        """The text whose verdict counts once a reviewer told it in words and was asked for the form: the form, when the gate
+        counts it and nothing in it stays uncounted; else both texts, so that "I did not finish" is not read over; the told
+        words, when the form names no critical finding although one reads in them. The record keeps both."""
+        request = self.assignment.request
+        parts, policy = tuple(contract_parts(request, self.assignment.slot)), (request.policy or {}).get("severity_policy")
+        self._both_answers = "\n\nAsked once more for the form alone, it answered:\n\n".join(filter(None, (told, again)))
+        first, second = (parse_seat_answer({"text": text}, parts, severity_policy=policy) for text in (told, again))
+        if second.status != "responded" or any(row["status"] != "responded" and row.get("discarded") for row in second.answers.values()):
+            return self._both_answers
+        silent = not any(row["critical"] for row in second.answers.values())
+        return told if silent and any(row.get("discarded") for row in first.answers.values()) else again
 
     def _open_episode(self, root: str, drive_root: Any,
                       scratch: Any = "") -> tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], int]:
@@ -1512,6 +1553,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             parts=tuple(contract_parts(self.assignment.request, self.assignment.slot)),
             severity_policy=(self.assignment.request.policy or {}).get("severity_policy"),
         )
+        text = self._both_answers or text
         usage = dict(self._episode_usage)
         deltas: List[Dict[str, Any]] = list(self._episode_deltas)
         if method == "light_model_extraction":
