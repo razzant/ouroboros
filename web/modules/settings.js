@@ -32,6 +32,7 @@ import { extensionsPageOf, settingsPageFor } from './settings_pages.js';
 import { createSectionLevels, isVisible as visible } from './section_levels.js';
 import { HAND_WRITTEN, HOME_ROWS } from './settings_rows.js';
 import { resetSecretReveals } from './settings_secrets.js';
+import { noticesBelow } from './toast.js';
 // The page modules: each registers its family when it is imported (settings_pages.js).
 import './settings_ui.js';
 import './settings_accounts.js';
@@ -456,6 +457,8 @@ export function initSettings(ctx = {}) {
     }) : null;
     [shell, levelsEl, homeEl.querySelector('[data-settings-list]')].forEach((box) => box && resize?.observe(box));
     const disposeFade = bindScrollFade(homeEl);
+    // On a phone the search heads the list right under the bar: the page's notices stand below it.
+    const releaseNotices = searchField ? noticesBelow(searchField, { flow: true }) : null;
     shell.addEventListener('scroll', onScroll, { capture: true, passive: true });
     window.addEventListener('ouro:page-shown', onPageShown);
     document.addEventListener('visibilitychange', onVisible);
@@ -478,6 +481,7 @@ export function initSettings(ctx = {}) {
         resize?.disconnect();
         if (frame) cancelAnimationFrame(frame);
         disposeFade();
+        releaseNotices?.();
         disposeOverviewFade?.();
         offReconnect?.();
         sectionLevels.destroy();

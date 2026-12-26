@@ -18,8 +18,9 @@ from __future__ import annotations
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests.test_design_system_gate_browser import seed_page, settle, sidebar_metrics
-from tests.test_shell_interactions_browser import boot, chromium_ui, evidence, open_drawer, shell_ui
+from tests._shell_navigation import CROWD, NEED, open_drawer, settle
+from tests.test_design_system_gate_browser import seed_page, sidebar_metrics
+from tests.test_shell_interactions_browser import boot, chromium_ui, evidence, shell_ui
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -42,7 +43,6 @@ RAIL = """() => {
             settingsInView: inView('.nav-rail [data-nav-page="settings"]')};
 }"""
 SCROLL = "f => { const s = document.getElementById('primary-sidebar'); s.scrollTop = f * (s.scrollHeight - s.clientHeight); }"
-CROWD = "document.getElementById('primary-sidebar').hasAttribute('data-bars-crowd')"
 RAIL_IDS = ['circles', 'files', 'widgets', 'dashboard', 'settings']
 
 
@@ -190,13 +190,6 @@ def test_a_column_too_short_for_the_head_and_a_row_scrolls_both_with_the_list(sh
     assert facts['settings_opened'], facts
 
 
-# The crowd's own inputs (layout.js measurePinnedBars): the head's box, one Project row and the clearance at both edges.
-NEED = """() => {
-    const side = document.getElementById('primary-sidebar');
-    const h = (sel) => side.querySelector(sel).getBoundingClientRect().height;
-    const clearance = parseFloat(getComputedStyle(side).getPropertyValue('--space-4')) || 0;
-    return h('.sidebar-head') + h('#nav-projects-list .nav-project-row') + 2 * clearance;
-}"""
 # The attribute over a dozen frames, with the head's position in the last.
 HOLDS = """async () => {
     const side = document.getElementById('primary-sidebar'), seen = [];

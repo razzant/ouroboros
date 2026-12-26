@@ -137,6 +137,7 @@ class ClaudexorModelError(RuntimeError):
     """A model-operation fact with its exact role, route and recovery identity."""
 
     content_policy_denial = False  # Only finish may prove the received, settled denial.
+    engine_content_refusal = False  # Only finish may prove a settled request-scoped content refusal.
 
     def __init__(self, problem: dict, *, model_role: str = "", operation_id: str = "",
                  route: dict | None = None, unknown: bool = False, same_operation_recoverable: bool = False):
@@ -170,6 +171,8 @@ class ClaudexorModelError(RuntimeError):
         """Show typed provider details without changing exception classification text."""
         if self.content_policy_denial:
             return CODEX_CONTENT_POLICY_DISPLAY
+        if self.engine_content_refusal:
+            return CONTENT_REFUSAL_DISPLAY
         if self.code == "model_capability_refused":
             return sanitize_tool_result_for_log(capability_refusal_text(self.problem) or str(self))
         if self.code == "model_source_unavailable":  # the engine's words name its own settings, not where the owner acts
@@ -301,6 +304,18 @@ CODEX_CONTENT_POLICY_CODES = ("provider_failed", "provider_content_refused")
 CODEX_CONTENT_POLICY_DENIED = "codex_content_policy_denied"
 CODEX_CONTENT_POLICY_WORDS = "a Codex content-policy denial (the request was received and declined)"
 CODEX_CONTENT_POLICY_DISPLAY = "A model declined this request under the Codex content policy."
+CONTENT_REFUSAL_DISPLAY = "The provider's content filter stopped this request."
+CONTENT_REFUSAL_KINDS = frozenset({CODEX_CONTENT_POLICY_DENIED, "content_filter"})
+
+
+def is_content_refusal_kind(kind: Any) -> bool:
+    """True for every settled or provider content-refusal failure_code across all harnesses."""
+    return str(kind or "") in CONTENT_REFUSAL_KINDS
+
+
+def content_refusal_display(kind: Any) -> str:
+    """Neutral model-agnostic display sentence for a content refusal, keeping Codex wording for Codex cyber_policy."""
+    return CODEX_CONTENT_POLICY_DISPLAY if str(kind or "") == CODEX_CONTENT_POLICY_DENIED else CONTENT_REFUSAL_DISPLAY
 
 
 def _proved_codex_content_policy_denial(problem: Any, result: Any, detail: Any, capture: Any) -> bool:
@@ -316,9 +331,31 @@ def _proved_codex_content_policy_denial(problem: Any, result: Any, detail: Any, 
             and getattr(capture, "state", None) == "settled")
 
 
+def _proved_engine_content_refusal(problem: Any, result: Any, detail: Any, capture: Any) -> bool:
+    """Settled request-scoped content refusal from any Claudexor harness (Claude, Codex, AGY, etc.)."""
+    if _proved_codex_content_policy_denial(problem, result, detail, capture):
+        return True
+    if not (isinstance(problem, dict) and isinstance(result, dict) and isinstance(detail, dict)):
+        return False
+    context, dispatch = problem.get("context"), detail.get("dispatch")
+    failure = context.get("failure") if isinstance(context, dict) else None
+    return (problem.get("retryable") is False
+            and isinstance(failure, dict) and failure.get("cause") == "content_refusal"
+            and failure.get("scope") in (None, "request")
+            and result.get("outcome") == "failed"
+            and isinstance(dispatch, dict) and dispatch.get("state") == "response_received"
+            and getattr(capture, "state", None) == "settled")
+
+
 def codex_content_policy_denial(error: object) -> bool:
     """A settled typed Codex denial ends this model's request (no retry, no account penalty); the work walk goes on."""
     return isinstance(error, ClaudexorModelError) and error.content_policy_denial is True
+
+
+def engine_content_refusal(error: object) -> bool:
+    """A settled typed content refusal from any Claudexor engine ends this model's request with zero account penalty."""
+    return isinstance(error, ClaudexorModelError) and (
+        error.content_policy_denial is True or getattr(error, "engine_content_refusal", False) is True)
 
 
 def _typed_denial(invocation: _ModelInvocation, result: dict) -> bool:
@@ -327,9 +364,15 @@ def _typed_denial(invocation: _ModelInvocation, result: dict) -> bool:
         result.get("problem"), result, invocation.detail, invocation.capture)
 
 
+def _typed_engine_content_refusal(invocation: _ModelInvocation, result: dict) -> bool:
+    """Settled content-refusal proof across all Claudexor sources, preserving cancellation priority."""
+    return invocation.detail.get("state") != "cancelled" and _proved_engine_content_refusal(
+        result.get("problem"), result, invocation.detail, invocation.capture)
+
+
 def _ends_on_content_denial(error: ClaudexorModelError, capability: CapabilityRetry) -> bool:
     """Keep any earlier correlated attempt ids before ending this model call."""
-    if not codex_content_policy_denial(error):
+    if not engine_content_refusal(error):
         return False
     own = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", "")
     if capability.attempts:
@@ -1113,6 +1156,7 @@ class _ModelInvocation:
                 if problem.get("code") == "processing_unavailable":
                     error.processing_refusal_conflict = True
                 error.content_policy_denial = _typed_denial(self, result)
+                error.engine_content_refusal = _typed_engine_content_refusal(self, result)
             error.physical_attempt_capture = self.capture
             error.usage = usage
             error.provider_response_received = (self.detail.get("dispatch") or {}).get("state") == "response_received"
@@ -1383,7 +1427,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 if capability.original is not None:
                     substitution.redos = substitution.used  # the correlated operation is the last send
                 if not _processing_failure(result):
-                    if not _typed_denial(invocation, result) and (asks_again := substitution.admit(invocation, result)):
+                    if not _typed_engine_content_refusal(invocation, result) and (asks_again := substitution.admit(invocation, result)):
                         retry_preparation, parameters, payload = rotation.reask(parameters, payload)
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
