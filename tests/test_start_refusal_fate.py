@@ -7,17 +7,23 @@ start (``delegate_start``) and the admitted sweep's replay (``_recover_pending_i
 token, registration and execution snapshot, read its accepted work through the engine's declared noncreating
 lookup (``delegate_accepted.accepted_after_refusal``) and bind it once for the ordinary terminal owners. A miss
 (not found, no lookup route, another store, a refused read) binds, sends and removes nothing. A first start whose
-request never left (it never entered its POST, or the POST's connection was never made) is closed as unsent; the
-separately proved first direct continuation rejection has its own sent outcome, never an unsent start or a proof
-of no charge. A replay has no such exception.
+request is proven unsent (it never entered its POST, or our client could not connect or gave up still writing) is
+closed as unsent; the separately proved first direct continuation rejection has its own sent outcome, never an unsent
+start or a proof of no charge. A replay has no such exception.
 
-Engine doubles only: the production gateway over a scripted transport (``Engine``) or a stub. No live engine,
-provider or money.
+Engine doubles only: the production gateway over a scripted transport (``Engine``), a stub or a bare loopback
+listener. No live engine, provider or money.
 """
 from __future__ import annotations
 
 import functools
+import http.client
 import json
+import os
+import socket
+import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -743,26 +749,30 @@ def test_a_refused_start_whose_read_binds_nothing_keeps_its_token_and_never_crea
 class _Unread(httpx.SyncByteStream):
     """A body that fails while it is read: its answer has already come."""
 
+    def __init__(self, failure):
+        self.failure = failure
+
     def __iter__(self):
-        raise httpx.ConnectError("no connection")
+        raise self.failure("inside the answer")
         yield b""  # pragma: no cover -- makes this an iterator
 
 
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
 @pytest.mark.parametrize("case, marked", [
-    ("its own connection", True), ("a credit approval", True), ("a thread's turn", True), ("no invocation", False),
-    ("a staging gateway", False), ("an answer", False), ("a refusal", False), ("another leg's connection", False)])
-def test_only_a_first_creates_own_unmade_connection_marks_it_unsent(tmp_path, case, marked):
-    """The gateway knows only its own request: whatever may have left, or keeps another rule, stays unmarked."""
+    ("its own failure", True), ("a credit approval", True), ("a thread's turn", True), ("no invocation", False),
+    ("a staging gateway", False), ("an answer", False), ("a refusal", False), ("another leg's failure", False)])
+def test_only_the_direct_cause_of_a_first_creates_own_failure_marks_it_unsent(tmp_path, case, marked, failure):
+    """The gateway knows only its own request: whatever may have left whole, or keeps another rule, stays unmarked."""
     def answer(request):
         if (request.method, request.url.path) not in {("POST", "/v2/runs"), ("POST", "/v2/threads/th-1/turns")}:
             return engine(request)
         if case == "an answer":
-            return httpx.Response(200, stream=_Unread())
+            return httpx.Response(200, stream=_Unread(failure))
         if case == "a refusal":
-            return httpx.Response(503, json={"code": "daemon_unreachable", "message": "ConnectTimeout upstream"})
-        if case == "another leg's connection":
-            raise httpx.ReadTimeout("the second leg") from httpx.ConnectTimeout("the first leg")
-        raise httpx.ConnectTimeout("no connection")
+            return httpx.Response(503, json={"code": "daemon_unreachable", "message": f"{failure.__name__} upstream"})
+        if case == "another leg's failure":
+            raise httpx.ReadTimeout("the second leg") from failure("the first leg")
+        raise failure("its own failure")
 
     engine = Engine(tmp_path)
     gateway = engine.gateway()
@@ -774,16 +784,102 @@ def test_only_a_first_creates_own_unmade_connection_marks_it_unsent(tmp_path, ca
                idempotency_key="" if case == "no invocation" else "inv-1")
     gateway.close()
     assert (getattr(failed.value, "unsent", False), getattr(failed.value, "unsent_proof", None)) == (
-        marked, {"transport": "ConnectTimeout"} if marked else None)
+        marked, {"transport": failure.__name__} if marked else None)
+
+
+def _create_at(monkeypatch, create, listen, causes, **timeout):
+    """What the gateway's own create met at a real socket: its error, by one of ``causes``, the length its head declared,
+    and what ``listen(connection, stream, declared, done)`` read on that one connection after the head; ``done`` is set
+    once our client has given up and closed. Both ends' buffers are set, so far below the body that a listener
+    which does not read holds it up on any system. Only the wait named in ``timeout`` is short: no other can end a case
+    on a busy machine."""
+    buffer, dial, done, dialled = 64 << 10, socket.create_connection, threading.Event(), []
+
+    def dial_small(*args, **kwargs):
+        dialled.append(dial(*args, **kwargs))
+        dialled[-1].setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buffer)
+        return dialled[-1]
+
+    def take():
+        connection, _address = door.accept()
+        connection.settimeout(30)
+        with connection, connection.makefile("rb") as stream:
+            request, headers = stream.readline(), http.client.parse_headers(stream)
+            declared = int(headers["Content-Length"])
+            return request, declared, listen(connection, stream, declared, done)
+
+    monkeypatch.setattr(socket, "create_connection", dial_small)
+    with socket.create_server(("127.0.0.1", 0)) as door, ThreadPoolExecutor(1) as pool:
+        door.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buffer)  # its connections inherit it
+        door.settimeout(30)
+        taken = pool.submit(take)
+        gateway = _REAL_GATEWAY(cx.DaemonEndpoint("127.0.0.1", door.getsockname()[1], "fixture-token"))
+        gateway._client.timeout = httpx.Timeout(30, **timeout)
+        start = gateway.start_run if create == "a run" else functools.partial(gateway.start_thread_turn, "th-1")
+        try:
+            with pytest.raises(cx.ClaudexorUnavailable) as failed:
+                start({"prompt": "p" * (2 << 20)}, idempotency_key="inv-1")  # the engine itself takes 10 MiB
+        finally:
+            gateway.close()
+            done.set()
+        assert type(failed.value.__cause__).__name__ in causes, repr(failed.value.__cause__)
+        request, declared, came = taken.result(60)
+        door.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            door.accept()
+    assert len(dialled) == 1, "one connection"
+    assert request == b"POST /v2/%s HTTP/1.1\r\n" % (b"runs" if create == "a run" else b"threads/th-1/turns")
+    return failed.value, declared, came
+
+
+_POSIX = pytest.mark.skipif(os.name == "nt", reason="one send takes the whole body there: the same hang is a ReadTimeout")
+_CREATES = pytest.mark.parametrize("create", ["a run", "a thread's turn"])
+
+
+@_POSIX
+@_CREATES
+@pytest.mark.parametrize("listener, cause, timeout", [
+    ("stops after the head", "WriteTimeout", {"write": 0.3}), ("reads it all and is silent", "ReadTimeout", {"read": 0.3}),
+    ("refuses at the head and reads on", "NoneType", {})])  # its answer is no transport error
+def test_a_create_our_client_stopped_writing_never_arrives_whole_and_it_alone_is_marked(
+        monkeypatch, listener, cause, timeout, create):
+    """The premise about our own client: it reports ``WriteTimeout`` only while a part of the body is still here. A
+    listener that reads the connection to its end afterwards never gets the rest, nor a second request."""
+    cut = listener == "stops after the head"
+
+    def listen(connection, stream, declared, done):
+        if listener == "refuses at the head and reads on":
+            connection.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\n{}")
+        came = b"" if cut else stream.read(declared)
+        assert done.wait(30)
+        return came + stream.read()
+
+    error, declared, came = _create_at(monkeypatch, create, listen, [cause], **timeout)
+    assert b"HTTP/1.1" not in came, "one request"
+    assert (len(came) < declared) if cut else (len(came) == declared), (len(came), declared)
+    assert (getattr(error, "unsent", False), getattr(error, "unsent_proof", None)) == (
+        cut, {"transport": "WriteTimeout"} if cut else None)
+
+
+@_POSIX
+@_CREATES
+def test_a_connection_reset_inside_the_body_reaches_us_as_a_read_error_without_a_mark(monkeypatch, create):
+    """Which error we get, and no more: how much had come was this listener's own choice."""
+    def listen(connection, stream, declared, _done):
+        stream.read(declared // 2)
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # its close is a reset
+
+    error, _declared, _came = _create_at(monkeypatch, create, listen, ["ReadError", "RemoteProtocolError"])
+    assert (getattr(error, "unsent", False), getattr(error, "unsent_proof", None)) == (False, None)
 
 
 @pytest.mark.parametrize("failure, unsent", [
     (httpx.ConnectTimeout, True), (httpx.ConnectError, True), (httpx.PoolTimeout, True), (httpx.ProxyError, True),
-    (httpx.ReadTimeout, False), (httpx.WriteTimeout, False), (httpx.WriteError, False),
+    (httpx.WriteTimeout, True), (httpx.WriteError, False), (httpx.ReadTimeout, False), (httpx.ReadError, False),
     (httpx.RemoteProtocolError, False)])
-def test_a_start_is_closed_unsent_only_when_its_connection_was_never_made(tmp_path, monkeypatch, failure, unsent):
-    """No connection, no request: the start says it never ran, keeps the typed cause and leaves the next one free.
-    A connection that failed under the request leaves the start pending under its token."""
+def test_a_start_is_closed_unsent_only_by_our_clients_own_failure_to_send_it(tmp_path, monkeypatch, failure, unsent):
+    """Our client could not connect or gave up still writing: the start says it never ran, keeps the typed cause and
+    leaves the next one free. Any other failure, a broken write too, leaves the start pending under its token."""
     engine = Engine(tmp_path)
     registry = _delegating(tmp_path, monkeypatch, engine)
     engine.unreached = failure("the transport failed")
@@ -793,13 +889,20 @@ def test_a_start_is_closed_unsent_only_when_its_connection_was_never_made(tmp_pa
     assert (refused["status"], refused["reason"]) == ("refused", "daemon_unreachable"), refused
     assert (refused.get("definitely_unrun", False), refused.get("pending_invocation_id")) == (
         unsent, None if unsent else token), refused
-    for row in (*_rows(tmp_path, c.START_UNSENT, token), *_rows(tmp_path, c.START_FAILED, token)):
+    outcomes = [*_rows(tmp_path, c.START_UNSENT, token), *_rows(tmp_path, c.START_FAILED, token)]
+    assert outcomes
+    for row in outcomes:
         assert (row["definite"], row.get("unsent_proof")) == (unsent, proof if unsent else None), row
-    assert len(_rows(tmp_path, c.START_UNSENT, token)) == unsent and len(_rows(tmp_path, c.START_FAILED, token)) == 1
-    for rows in (None, c.custody_rows(tmp_path)):  # the indexed fate and the one its durable rows fold to
-        assert c.invocation_record(tmp_path, token, rows=rows)["state"] == ("failed_definite" if unsent else "pending")
+
+    def fate(rows=None):
+        return (c.invocation_record(tmp_path, token, rows=rows) or {}).get("state")
+
+    log = c.custody_rows(tmp_path)
+    assert fate() == fate(log) == ("failed_definite" if unsent else "pending"), "its index and its log agree"
+    for end in range(len(log) + 1):  # wherever the log stops, a release that knows no START_UNSENT reads the same fate
+        assert fate([row for row in log[:end] if row["type"] != c.START_UNSENT]) == fate(log[:end]), log[:end]
     assert [row["invocation_id"] for row in c.pending_invocations(tmp_path)] == ([] if unsent else [token])
-    assert engine.creates == [] == engine.lookups, "nothing is asked of an engine that was not reached"
+    assert engine.creates == [] == engine.lookups, "nothing is asked of an engine that has no whole command"
     if unsent:
         assert _start(registry)["status"] == "started"
         (key, _store, _sent), = engine.creates
@@ -823,13 +926,15 @@ def test_a_retrys_own_connect_failure_says_nothing_about_the_send_before_it(tmp_
     assert _start(registry, retry_of=token)["run_id"] == "run-1" and len(engine.commands) == 1
 
 
-def test_an_unsent_start_whose_closing_row_does_not_land_keeps_its_token(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
+def test_an_unsent_start_whose_closing_row_does_not_land_keeps_its_token(tmp_path, monkeypatch, failure):
     """Without the durable closure nothing else may read this start as unsent: it stays pending and is not claimed
     unrun, and no failure row carries a proof that custody does not hold."""
     engine = Engine(tmp_path)
     registry = _delegating(tmp_path, monkeypatch, engine)
-    engine.unreached, emit = httpx.ConnectTimeout("no connection"), c.emit
-    monkeypatch.setattr(c, "emit", lambda root, kind, *a, **k: kind != c.START_UNSENT and emit(root, kind, *a, **k))
+    engine.unreached, emit = failure("the transport failed"), c.emit
+    monkeypatch.setattr(c, "emit", lambda root, kind, row, **k: not (  # no closing row of either kind lands
+        kind in (c.START_UNSENT, c.START_FAILED) and row["definite"]) and emit(root, kind, row, **k))
     refused = _start(registry)
     token = _requested(tmp_path)[0]["invocation_id"]
     assert (refused["reason"], refused["pending_invocation_id"]) == ("daemon_unreachable", token), refused
@@ -846,13 +951,16 @@ ANSWERED = {
 }
 
 
-@pytest.mark.parametrize("answer", [*ANSWERED, "launch_fence", "never_connected"])
-def test_a_writable_start_keeps_its_execution_snapshot_unless_its_request_never_left(tmp_path, monkeypatch, answer):
+UNSENT = {"never_connected": never_connected, "cut": lambda: never_connected(httpx.WriteTimeout)}
+
+
+@pytest.mark.parametrize("answer", [*ANSWERED, "launch_fence", *UNSENT])
+def test_a_writable_start_keeps_its_execution_snapshot_unless_it_is_proven_unsent(tmp_path, monkeypatch, answer):
     """A mutating start provisions its private execution snapshot before the POST. Any answer to the entered POST
     keeps the snapshot in custody's keep-set beside the pending token (the engine stub declares no read, so
-    nothing is bound). Only a request that never left proves no run can use it (the launch fence refused before the
-    POST, or the POST's connection was never made): then, and only then, the snapshot is removed and the token
-    retired."""
+    nothing is bound). Only a request proven unsent shows that no run can use it (the launch fence refused before
+    the POST, or our client could not connect or gave up still writing): then, and only then, the snapshot is removed
+    and the token retired."""
     import ouroboros.tools.delegate as delegate
     from ouroboros.owner_pause import OwnerPauseRefused
 
@@ -863,7 +971,7 @@ def test_a_writable_start_keeps_its_execution_snapshot_unless_its_request_never_
     before = _snapshot_count()
     if answer == "launch_fence":
         monkeypatch.setattr(delegate, "run_operation", fenced)
-    failure = {**ANSWERED, "never_connected": never_connected}.get(answer)
+    failure = {**ANSWERED, **UNSENT}.get(answer)
     _request, payload, _ctx, calls = _stub_start(tmp_path, monkeypatch, acting=True, run_id="run-never",
                                                  start_error=failure() if failure else None)
     requested, = _requested(tmp_path)
@@ -873,7 +981,7 @@ def test_a_writable_start_keeps_its_execution_snapshot_unless_its_request_never_
     failed, = [row["definite"] for row in _rows(tmp_path, c.START_FAILED, token)]
     if answer not in ANSWERED:
         assert (len(calls), payload["definitely_unrun"], "pending_invocation_id" in payload) == (
-            answer == "never_connected", True, False)
+            answer in UNSENT, True, False)
         assert (fate, failed, _snapshot_count()) == ("failed_definite", True, before)
         assert snapshot not in c.open_snapshot_ids(tmp_path)
     else:

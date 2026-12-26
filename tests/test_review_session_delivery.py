@@ -10,6 +10,7 @@ import json
 import pathlib
 import threading
 
+import httpx
 import pytest
 
 from ouroboros import delegate_custody as custody
@@ -1797,10 +1798,9 @@ def test_retry_refuses_typed_when_the_stored_prompt_diverges(tmp_path, fake_rout
                               root="/tmp/other-repo")
 
 
-@pytest.mark.parametrize("stage", ["launch_fence", "never_connected", "answered_400"])
-def test_only_a_start_whose_request_never_left_retires_the_registration_it_orphaned(tmp_path, fake_route,
-                                                                                 monkeypatch, stage):
-    """A start the launch fence refused before its POST, or whose POST never got a connection, provably bound no
+@pytest.mark.parametrize("stage", ["launch_fence", "ConnectTimeout", "WriteTimeout", "answered_400"])
+def test_only_a_start_proven_unsent_retires_the_registration_it_orphaned(tmp_path, fake_route, monkeypatch, stage):
+    """A start the launch fence refused before its POST, or whose POST our client could not send, provably bound no
     run, so the project it created is retired and its token dies. An engine 400 answering an entered POST is no
     such proof (#3138: an accepted command can answer its own start with a 4xx): the registration and the token
     stay, the outcome unknown."""
@@ -1814,13 +1814,13 @@ def test_only_a_start_whose_request_never_left_retires_the_registration_it_orpha
 
     enable_start_registry(monkeypatch, fake_route)
     # This start registers the project itself (nothing pre-existing to reuse).
-    fake_route.project_unregistered = True
+    fake_route.project_unregistered, cut = True, stage in ("ConnectTimeout", "WriteTimeout")
     if stage == "launch_fence":
         def fenced(*_args, **_kwargs):
             raise OwnerPauseRefused("owner_pause_fenced")
         monkeypatch.setattr(review_execution, "run_operation", fenced)
     else:
-        fake_route.start_error = (never_connected() if stage == "never_connected" else
+        fake_route.start_error = (never_connected(getattr(httpx, stage)) if cut else
                                   ClaudexorUnavailable("bad_request", "nope", status_code=400))
     state: dict = {}
     with pytest.raises((ClaudexorUnavailable, ReviewRouteUnavailable)):
@@ -1833,18 +1833,20 @@ def test_only_a_start_whose_request_never_left_retires_the_registration_it_orpha
     failed = [r for r in custody.custody_rows(tmp_path) if r.get("type") == custody.START_FAILED]
     if stage != "answered_400":  # a definitely unsent invocation is retired, never replayed
         assert (gateway.removals, fate, "pending_invocation_id" in state) == (["proj-new"], "failed_definite", False)
-        assert len(gateway.start_requests) == (stage == "never_connected")
+        assert len(gateway.start_requests) == cut
         assert [(r["definite"], r.get("unsent_proof"), "start_sent" in r) for r in failed] == [
-            (True, {"transport": "ConnectTimeout"} if stage == "never_connected" else None, False)]
+            (True, {"transport": stage} if cut else None, False)]
     else:
         assert (gateway.removals, fate, state.get("pending_invocation_id")) == ([], "pending", token)
         assert [(r["definite"], r["project_retention_reason"]) for r in failed] == [
             (False, "start_outcome_unknown_run_may_exist")]
 
 
+@pytest.mark.parametrize("cause", [httpx.ConnectTimeout, httpx.WriteTimeout])
 @pytest.mark.parametrize("closed", [True, False], ids=["closure-recorded", "closure-lost"])
-def test_a_seat_whose_create_never_connected_reads_alike_live_and_recovered(tmp_path, fake_route, monkeypatch, closed):
-    """Nothing was sent, so there is no session to settle, whoever reads the seat. Without its durable closure the
+def test_a_seat_whose_create_is_proven_unsent_reads_alike_live_and_recovered(
+        tmp_path, fake_route, monkeypatch, closed, cause):
+    """No run began, so there is no session to settle, whoever reads the seat. Without its durable closure the
     start stays open under its token, for lookup only: neither a settled session nor another send."""
     from ouroboros import review_custody, review_operation
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
@@ -1855,7 +1857,7 @@ def test_a_seat_whose_create_never_connected_reads_alike_live_and_recovered(tmp_
         emit = custody.emit
         monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **kw: (
             kind != custody.START_FAILED and emit(root, kind, payload, **kw)))
-    fake_route.start_error = never_connected()
+    fake_route.start_error = never_connected(cause)
     request, slot = _agent_request(), _agent_slot()
     [live] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=FakeLLM()).actors
     [start] = [row for row in custody.custody_rows(tmp_path) if row["type"] == custody.START_REQUESTED]
@@ -1869,14 +1871,16 @@ def test_a_seat_whose_create_never_connected_reads_alike_live_and_recovered(tmp_
     assert recovered.operation_state == ("not_dispatched" if closed else "custody_lost")
 
 
+@pytest.mark.parametrize("cause", [httpx.ConnectTimeout, httpx.WriteTimeout])
 @pytest.mark.parametrize("first_lands", ["the reissue's request", "the first send's closure"])
-def test_a_first_send_and_its_reissue_never_both_decide_one_start(tmp_path, fake_route, monkeypatch, first_lands):
-    """A seat's caller can stop waiting while its sender is still connecting, and an engine that names no store takes
+def test_a_first_send_and_its_reissue_never_both_decide_one_start(tmp_path, fake_route, monkeypatch, first_lands, cause):
+    """A seat's caller can stop waiting while its sender is still at it, and an engine that names no store takes
     the same start again. The row that lands first decides: a reissue on record keeps the start and its registration
-    against the first send's own never-connected closure; a start that closure ended is not sent again, an isolated
-    checkout's too, which holds no registration lock to order the two."""
+    against the closure of the first send, which was not whole; a start that closure ended is not sent again, an
+    isolated checkout's too, which holds no registration lock to order the two."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
     from tests._delegated_transport_shared import never_connected
 
     overtaken = first_lands == "the reissue's request"
@@ -1905,7 +1909,7 @@ def test_a_first_send_and_its_reissue_never_both_decide_one_start(tmp_path, fake
             raise ClaudexorUnavailable("daemon_unreachable", "accepted, its reply lost", status_code=0)
         other.start()
         other.join(15) if overtaken else reading.wait(15)
-        raise never_connected()
+        raise never_connected(cause)
 
     def recorded(drive, **row):
         if row["invocation_id"] in sent and not overtaken:
@@ -1923,7 +1927,7 @@ def test_a_first_send_and_its_reissue_never_both_decide_one_start(tmp_path, fake
     fate = custody.invocation_record(tmp_path, token)["state"]
     if overtaken:
         assert (sent, fate, definite) == ([token, token], "pending", []), failures
-        assert "its outcome stays unknown" in str(failures["first send"])  # the reissue may have begun a run
+        assert failures["first send"].code == REVIEW_START_LOOKUP_ONLY  # the reissue may have begun a run
         assert first["pending_invocation_id"] == again["pending_invocation_id"] == token
         assert not [project for gateway in fake_route.instances for project in gateway.removals]
     else:

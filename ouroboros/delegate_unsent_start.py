@@ -144,9 +144,11 @@ def _shown(root: str, task_id: str, ref: str) -> Tuple[Any, Tuple[_Answer, ...]]
 def _original(txn: Any, key: str) -> Optional[Tuple[Dict[str, Any], int]]:
     """``(request event, its ordinal)`` of an ordinary local start still open as its first sender left it, else None.
 
-    Such a row names the store its handshake saw and no admitting store: the builds that record the first never send
-    that start again, by a retry or a sweep (``delegate_pending.replay_store_unproven``). A second request on record
-    (``delegate_invocation.REPLAYED``) ends that certainty: its run may be at work whatever the first create met."""
+    Such a row names the store its handshake saw and no admitting store. The builds that record the first, 7.11.0 and
+    later, never send that start again, by a retry or a sweep (``delegate_pending.replay_store_unproven``). An older
+    build, put back after that create, may send it again and leaves no mark that is read here. A second request on
+    record (``delegate_invocation.REPLAYED``) rules the start out: its run may be at work whatever the first create
+    met."""
     from ouroboros.delegate_continuation import open_pending_request
     from ouroboros.delegate_engine_claims import opted_in
     from ouroboros.delegate_invocation import REPLAYED
@@ -167,7 +169,7 @@ def _original(txn: Any, key: str) -> Optional[Tuple[Dict[str, Any], int]]:
 
 
 def unsent_admits(txn: Any, event: Dict[str, Any]) -> bool:
-    """Publication's own recheck, in its transaction, of a row that closes its start as never sent.
+    """Publication's own recheck, in its transaction, of a row that closes its start as unsent.
 
     A proof read from the ended sender's answer closes only the very open request it names. A sender speaks for its own
     create alone: once a replay of that start was requested (``delegate_invocation.REPLAYED``), its run may be at work
