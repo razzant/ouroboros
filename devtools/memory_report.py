@@ -378,12 +378,12 @@ def report(root: Path, since: str = "", until: str = "", room: str = "") -> dict
     for day in sorted({*starts, *cache_days, *(told or ()), *fold_days}):
         rows, day_cache = starts.get(day, []), cache_days.get(day, {})
         own = [v for v in rows if v["room"] == held]
-        since = [v["since"] for v in own if v["since"] is not None]
+        whole_since = [v["since"] for v in own if v["since"] is not None]
         words, unsized = (None, None) if told is None else told.get(day, (0, 0))
         days[day] = {"receipts": len(rows), "held_max": sum(v["held"] for v in rows), "room_receipts": len(own),
                      "room_memory_whole": _median(v["whole"] for v in own), "room_memory_told": _median(v["told"] for v in own),
                      "room_memory_sent": _median(v["sent"] for v in own),
-                     "room_talk_since": (median_low(since) or "none") if since else None,
+                     "room_talk_since": (median_low(whole_since) or "none") if whole_since else None,
                      "cached_share": day_cache.get("cached_share"), "first_cached_share": day_cache.get("first_cached_share"),
                      "told_tokens": words, "told_unsized": unsized, "fold_requests": fold_days.get(day, 0)}
     return {"period": {"since": since or None, "until": until or None, "room": "named" if room else "busiest"},

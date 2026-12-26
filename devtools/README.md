@@ -53,8 +53,8 @@ require separate evidence.
 
 `memory_report.py --data ROOT [--since DAY] [--until DAY] [--room ID] [--json]` reads the event and tool
 logs and the chronicle every install keeps, and prints one line a day: how much one room's memory weighs at
-a start and since when its conversation stands whole there, the share of input the provider served from its cache, how much was retold, how many folds were
-asked for. The sections under it hold the breakdowns by role, model and kind and say what these logs cannot
+a start and since when its conversation stands whole there, the share of input the provider served from its
+cache, how much was retold, how many folds were asked for. The sections under it hold the breakdowns by role, model and kind and say what these logs cannot
 show. Run it for the time before a change and after it, with the same `--room`. It is read-only and prints
 no text and no identities; `--help` explains the figures. A busy install's fortnight can be ten gigabytes of
 logs: run it at low priority or on a copy.

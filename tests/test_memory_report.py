@@ -170,8 +170,9 @@ def test_a_day_says_since_when_the_rooms_conversation_stands_whole(tmp_path: Pat
         start(0, "2026-12-06", talk_since=""), start(1, "2026-12-06", talk_since=""), start(2, "2026-12-06", talk_since=late),
         start(0, "2026-12-07", talk_since=None), start(0, "2026-12-08")])
 
-    result = memory_report.report(tmp_path)
+    result = memory_report.report(tmp_path, "2026-12-05", "2026-12-08")
 
+    assert result["period"] == {"since": "2026-12-05", "until": "2026-12-08", "room": "busiest"}
     assert [day["room_talk_since"] for day in result["days"].values()] == [late, "none", "all", None]
     assert f"room_talk_since {late}" in memory_report.render(result)
 
