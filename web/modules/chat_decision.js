@@ -22,6 +22,7 @@ import { isRoutingAck, routedAt, routingAckBubble } from './chat_history_replay.
 import { reconcilePortalNotes } from './work_portal.js';
 import { apiClient } from './api_client.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
+import { takesTyping } from './selection_lifecycle.js';
 
 // A question head's mark: its lifecycle's dot (question_presentation.questionMark), neutral while an answer is in
 // flight (Sending…, checking it, Not confirmed: the owner has moved). The one painter of it, whoever changed the card.
@@ -284,7 +285,7 @@ export function createChatDecision({
     // so going to a question summons no keyboard and invites no typing before it is read.
     async function revealQuestion(taskId, quizId, projectId, chatId, appendQuiz, isVisible, beginReveal = () => {},
         didReveal = () => {}, { focus = 'answer', atHead = false } = {}) {
-        const begun = epoch;
+        const begun = epoch, from = document.activeElement;
         const navigation = ++questionNavigation; // one naming no question still voids older reveals
         let ownsPosition = () => true;
         const current = () => !disposed && (!isMain || (connected && begun === epoch)) && isVisible() && navigation === questionNavigation && ownsPosition();
@@ -316,8 +317,12 @@ export function createChatDecision({
         const head = card.closest('.chat-bubble') || card;
         const under = bar && head.getClientRects?.().length ? readBand(feed, bar, null).top + 12 - head.getBoundingClientRect().top : 0;
         if (under > 0 || (atHead && under < 0)) feed.scrollTop -= under / feedScale(feed);
-        ((focus === 'question' ? null : card.querySelector('.chat-quiz-comment'))
-            || card.querySelector('.chat-quiz-question'))?.focus?.({ preventScroll: true });
+        // The focus comes along from where the jump began, from nowhere or from this room. One the person took outside it,
+        // or into another field, while the question was read stays there: what is typed must not turn into an answer.
+        const at = document.activeElement;
+        if (at === from || !at || at === document.body || roomRoot?.contains(at) && !takesTyping(at))
+            ((focus === 'question' ? null : card.querySelector('.chat-quiz-comment'))
+                || card.querySelector('.chat-quiz-question'))?.focus?.({ preventScroll: true });
         didReveal();
         return true;
     }
