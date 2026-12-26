@@ -452,15 +452,15 @@ def _cyrillic_beside_tools(counted):
 
 
 @pytest.mark.parametrize("mode", ["max", "low"])
-def test_a_max_or_low_start_on_128k_keeps_low_with_every_tool_as_the_development_branch_does(routes, monkeypatch,
-                                                                                            tmp_path, mode):
+def test_a_max_or_low_start_on_128k_stays_low_with_its_story_whether_or_not_a_count_could_open(routes, monkeypatch,
+                                                                                              tmp_path, mode):
     """Neon r35 (finding 3): a cold sample is counted on a dense uncut request (a gibberish chronicle up to what the
     start can send) and was applied as a multiplier to a folded view of another make-up (an English task and the tool
-    schemas). On a 128k window with a free slot the development branch keeps Low with 45 tools (82 009 Gemma tokens
-    under 96 000) where the count's 1.54 lowered the start to Nano with 13 and folded its memory; by the code an
-    inflated estimate could even raise ``MinimumViewUnfit`` with nothing sent. A Max or Low start takes no count
+    schemas). On a 128k window with a free slot the count's 1.54 lowered the start to Nano and folded its memory; by the
+    code an inflated estimate could even raise ``MinimumViewUnfit`` with nothing sent. A Max or Low start takes no count
     (r36b, four reviewers of four): with its slot free it plans exactly as with its slot busy, where no count could
-    ever open, which is the development branch's plan: Low, every tool, the cold estimate."""
+    ever open: Low at the cold estimate. This chronicle does not fit beside 49 definitions, so in a window this small they
+    step aside for it (``start_frames``): each note keeps its opening at least, and each tool its name."""
     from ouroboros import model_concurrency
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
@@ -486,7 +486,10 @@ def test_a_max_or_low_start_on_128k_keeps_low_with_every_tool_as_the_development
     plan = start()  # its slot free
     names = plan.start_schema_names(plan.initial_mode)
     assert not counted and plan.cold_sample is None and not _start_witnesses(tmp_path)
-    assert (plan.initial_mode, len(names)) == ("low", len(tools)) and len(tools) > 3 * len(nano)  # 51 and 13 today
+    assert (plan.initial_mode, plan.tool_frame, len(names)) == ("low", "names", len(nano)) and len(tools) > 3 * len(nano)
+    assert set(plan.projection("low").memory_facts["floor"]["steps"]) == {"F8"}  # the notes' openings, nothing below
+    prompt = _flat(plan.messages_for("low"))
+    assert all(schema["function"]["name"] in prompt for schema in tools if schema["function"]["name"] not in names)
     shown, as_there = plan.projection("low"), there.projection("low")
     assert names == there.start_schema_names("low") and shown.calibration_ratio == 1.0
     assert (shown.system_content_json, shown.user_content_json, shown.estimated_tokens) == (
