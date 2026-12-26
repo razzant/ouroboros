@@ -2210,13 +2210,14 @@ export function createChatInstance({
                         renderLiveCardMeta(record);
                     }
                 }
-                const lastRows = new Map();  // a task tree → its last saved row here
+                const lastRows = new Map();  // a task tree → its last saved row here; '' → the page's own last
                 for (const row of messages) {
                     let ids = historyRowIds(row);
                     const tree = row.root_task_id || row.task_id;
-                    // A helper's carrier has no address of its own: its card stands while its tree's last row here does.
-                    if (ids.length) lastRows.set(tree, ids[0]);
-                    else if (row.system_type === 'task_evidence' && knownChild(row.task_id)) ids = [lastRows.get(tree)].filter(Boolean);
+                    // A helper's carrier has no address of its own: its card stands while its tree's last row here does, or
+                    // this page's last where its task works on with no row left here.
+                    if (ids.length) lastRows.set(tree, ids[0]).set('', ids[0]);
+                    else if (row.system_type === 'task_evidence' && knownChild(row.task_id)) ids = [lastRows.get(tree) || lastRows.get('')].filter(Boolean);
                     const record = liveCardRecords.get(row.presentation_owner_task_id || row.task_id);
                     if (!record) continue;
                     const revision = row.current_outcome?.revision;
