@@ -1570,5 +1570,10 @@ def process_tool_results(
     # then preserves tool-result contiguity BY CONSTRUCTION instead of relying on
     # the transport's adjacency repair to fix an interleaving we created ourselves.
     messages.extend(image_messages)
+    # What a tool attached itself while the batch ran (``view_image``, a screenshot) already stands behind the call. The
+    # history takes the order every send has, so the call and its answers are one unit that a fold or a size pass can take.
+    from ouroboros.llm_messages import _MessageShapingMixin
+    call = max((at for at, row in enumerate(messages) if row.get("tool_calls")), default=0)
+    messages[call:] = _MessageShapingMixin._order_complete_tool_episodes(messages[call:])
 
     return error_count

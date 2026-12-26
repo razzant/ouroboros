@@ -175,7 +175,7 @@ def _summary_projection(value: Any) -> Any:
             ).strip()
             if not descriptor:
                 raise _UnsafeVisual("image/base64 content has no safe textual descriptor")
-            return {"type": "image_descriptor", "text": descriptor}
+            return {"type": "image_descriptor", "text": descriptor, **({"original": path} if (path := value.get("_source_path")) else {})}
         projected: Dict[str, Any] = {}
         for key, item in value.items():
             if str(key) == "_context_capsule" or custody_private_key(key):
@@ -395,11 +395,15 @@ def _plain_text(content: Any) -> Optional[str]:
 
 def _is_dialogue_prose_row(message: Any) -> bool:
     """A completed single prose row whose source text shows words (``_visible_row``; a lane's display projection stands
-    for its bytes): the assistant's own reply or a host prose row. Never a row with tool protocol, native or non-text
-    blocks, or host-typed keys. ``role=user`` is not authorship: callers exclude owner words by typed provenance."""
+    for its bytes): the assistant's own reply, a host prose row, or pictures a tool attached, which their captions tell.
+    Never a row with tool protocol, native or other non-text blocks, or host-typed keys. ``role=user`` is not authorship:
+    callers exclude owner words by typed provenance."""
+    from ouroboros.context_renewal import _image_attachment
     from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY as ECHO  # host-only, never shown; raw_sha keeps it
     if not isinstance(message, Mapping) or message.get(HOST_CONTEXT_KIND_KEY) == PROGRAM_HISTORY_KIND:
         return False
+    if _image_attachment({key: value for key, value in message.items() if key != "cache_control"}):
+        return True
     role = str(message.get("role") or "")
     allowed = {"assistant": _ASSISTANT_PROSE_KEYS | {DISPLAY_KEY, ECHO}, "user": _PLAIN_ROW_KEYS}.get(role, frozenset())
     if role == "user" and message.get(HOST_CONTEXT_KIND_KEY) == "ouroboros_context_facts":
@@ -586,14 +590,10 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]], *, canonical: bool = Fa
 
 
 def exposed_context_units(messages: list, physical_messages: list) -> Tuple[Dict[str, str], ...]:
-    """Exact canonical source identities whose complete contents reached the wire."""
-    return exposed_context_units_from_atoms(messages, _source_atoms(physical_messages))
-
-
-def exposed_context_units_from_atoms(messages: Sequence[Mapping[str, Any]], atoms: Mapping[str, int]) -> Tuple[Dict[str, str], ...]:
-    """Prove dialogue units by a send's unordered text, calls and results (``model_send_seal.prove_shown_units``)."""
+    """Exact canonical source identities whose complete contents reached the wire, proved by a send's unordered text,
+    calls and results (``model_send_seal.prove_shown_units``)."""
     from ouroboros.model_send_seal import prove_shown_units
-    return prove_shown_units(messages, atoms, {})
+    return prove_shown_units(messages, _source_atoms(physical_messages), {})
 
 
 def _part(source_id: str, text: str, start: int = 0) -> _Part:
