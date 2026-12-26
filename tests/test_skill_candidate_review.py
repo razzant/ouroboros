@@ -506,7 +506,7 @@ def test_late_candidate_collection_keeps_installed_review_untouched(setup, monke
     assert not setup_calls and (job.read_bytes(), projection.read_bytes()) == before and len(h.sent) == 2
 
 
-def test_packet_index_only_keeps_its_verdict_but_needs_a_responding_payload_seat_for_activation(setup, monkeypatch):
+def test_a_replacement_too_large_for_its_packet_reviewer_needs_one_who_reads_the_files(setup, monkeypatch):
     from ouroboros.tools import review_helpers, review_skill
 
     h = setup
@@ -516,15 +516,10 @@ def test_packet_index_only_keeps_its_verdict_but_needs_a_responding_payload_seat
     text = _call(h, candidate=h.selector, reviewers=["t1"], reason="small packet")
     ref = _receipt(text)
     record = review_ledger.load_record(h.drive, ref["record_id"])
-    assert record["verdict"]["aggregate"] == "PASS"
-    assert record["brief"]["skill"]["delivery"]["seats"]["t1"]["form"] == "not_delivered"
-    assert "The recorded verdict stands" in text
+    assert record["verdict"]["aggregate"] == "NOT_DISPATCHED" and not h.sent and "Settings › Agents" in text
     activation = _activate(h, ref)
-    assert activation.status == "error" and "candidate_review_payload_unavailable" in activation.text
+    assert activation.status == "error" and "candidate_review_unavailable" in activation.text
     assert (h.installed / "meaning.txt").read_bytes() == before
-    read = json.loads(_call(h, review_reference=ref).split("\n", 1)[1])
-    assert read["aggregate"] == "PASS" and read["quorum"] == record["verdict"]["quorum"]
-    assert read["candidate_review_evidence"]["code"] == "candidate_review_payload_unavailable"
 
     ref = _receipt(_call(h, candidate=h.selector, reviewers=["s1"], reason="native frozen folder"))
     record = review_ledger.load_record(h.drive, ref["record_id"])
@@ -532,7 +527,7 @@ def test_packet_index_only_keeps_its_verdict_but_needs_a_responding_payload_seat
     assert delivery["form"] == "sources" and h.sent[-1]["session_root"] == record["subject"]["checkout"]
     assert record["rows"][0]["coverage"] != "complete", "no reader receipts are needed"
     assert _activate(h, ref).status == "ok"
-    assert (h.installed / "meaning.txt").read_text() == "Payload 2.0" and len(h.sent) == 2
+    assert (h.installed / "meaning.txt").read_text() == "Payload 2.0" and len(h.sent) == 1
 
 
 def test_detached_cross_task_reuse_issues_one_roundtrippable_reference(setup, monkeypatch):

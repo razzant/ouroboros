@@ -284,8 +284,8 @@ def test_skill_preflight_reports_python_syntax_error(tmp_path, monkeypatch):
 
 def test_skill_preflight_file_limit_omission_is_degraded_not_blocked(tmp_path, monkeypatch):
     # A file count beyond the syntax-check headroom is a DEGRADED note, NOT a hard block:
-    # the skill review judges every file (a packet seat gets the whole payload when it fits,
-    # else its index; retrieving seats read the frozen copy), so preflight must not
+    # the skill review judges every file (a packet seat gets the whole payload or is not asked;
+    # retrieving seats read the frozen copy), so preflight must not
     # re-introduce an arbitrary file-count gate.
     ctx = _make_ctx(tmp_path)
     skills_root = tmp_path / "skills"
@@ -304,7 +304,7 @@ def test_skill_preflight_file_limit_omission_is_degraded_not_blocked(tmp_path, m
     assert result["omitted_count"] > 0
     assert result.get("degraded") is True
     note = result.get("degraded_note", "")
-    assert "the skill review still judges every file" in note and "NOT delivered" in note, note
+    assert "the skill review still judges every file" in note and "asked only when they all fit" in note, note
 
 
 def test_skill_preflight_missing_validator_runtime_is_tolerated(tmp_path, monkeypatch):

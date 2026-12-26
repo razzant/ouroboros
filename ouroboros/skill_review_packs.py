@@ -4,9 +4,9 @@ Owns the payload's binary policy (loadable native code is refused by its magic b
 its filename; other binaries become ``{path,size,mime_from_name,sha256}`` descriptors), the text
 read that refuses unreadable or non-UTF-8 runtime payloads, the per-file index of the frozen copy a
 seat reads (``frozen_payload_files``), the one pasted rendering of it (``payload_pack``: never split
-into chunks — a packet seat that cannot hold it receives the index and a plain "not delivered"
-statement, ``tools/review_skill``), and the retained read-only copy bound to the loader hash
-(``frozen_payload_source``) that every seat on either side of an edit reads.
+into chunks — a packet seat that cannot hold it is not asked, ``tools/review_skill``), and the
+retained read-only copy bound to the loader hash (``frozen_payload_source``) that every seat on
+either side of an edit reads.
 """
 
 from __future__ import annotations
@@ -189,7 +189,7 @@ def _file_entries(view: pathlib.Path, files: List[pathlib.Path]) -> List[Dict[st
 def payload_pack(entries: List[Dict[str, Any]]) -> str:
     """The one pasted rendering of the frozen payload: every text file in a fenced block, a binary file as
     its descriptor. Never truncated and never split: a seat that cannot hold it is told so and reads the files
-    (a retrieving seat) or judges the index (a packet seat)."""
+    (a retrieving seat) or is not asked (a packet seat)."""
     if not entries:
         return "(empty skill directory — no manifest, no payload)"
     blocks = []
