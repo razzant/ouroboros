@@ -412,6 +412,37 @@ test('"No limit" is its own choice beside the number', async (t) => {
     }
 });
 
+test('a limit lifted by its row\'s own words is an act: there while there is one to lift, never a pressed state', async (t) => {
+    const SUM = testRow('T_SUM', { kind: 'number', unit: '$', min: 0.01, noLimit: 'Lift it', empty: 'none' });
+    const { server, view } = await start(t, [SUM, ROUNDS], { values: { T_SUM: 'unlimited' }, ctx: { rows: [SUM] } });
+    const [lift, none] = view.container.querySelectorAll('[data-setting-no-limit]');
+    assert.deepEqual([lift.textContent, lift.hidden, lift.getAttribute('aria-pressed'), view.field(SUM).value], ['Lift it', true, null, '']);
+    assert.deepEqual([SUM, ROUNDS].map((row) => view.field(row).getAttribute('placeholder')), ['None', null], 'with no button to say it, the empty field does');
+    assert.deepEqual([none.textContent, none.hidden, none.getAttribute('aria-pressed')], ['No limit', false, 'true'], 'a state beside its number stays one');
+    // Dollars are typed on the decimal keypad whether or not their limit can be lifted; a count is whole.
+    assert.deepEqual([SUM, ROUNDS].map((row) => view.field(row).getAttribute('inputmode')), ['decimal', 'numeric']);
+    await view.type(SUM, '0');
+    assert.deepEqual([server.posts, view.line(SUM)], [[], 'Not saved. Enter a number, 0.01 or more.']);
+    await view.type(SUM, '12.50');
+    assert.deepEqual([server.posts, view.line(SUM), lift.hidden, lift.disabled], [[{ T_SUM: 12.5 }], 'Saved · applies to new tasks · was no limit · Undo', false, false]);
+    await view.press(lift);
+    assert.deepEqual([server.posts[1], view.field(SUM).value, view.line(SUM), lift.hidden], [{ T_SUM: 'unlimited' }, '', 'Saved · applies to new tasks · was 12.5 · Undo', true]);
+    await view.press(view.undo());
+    assert.deepEqual([server.posts[2], view.field(SUM).value, lift.hidden], [{ T_SUM: 12.5, if_unchanged: { T_SUM: 'T_SUM@2' } }, '12.5', false]);
+});
+
+test('a page may hold its own row for a moment: the row says why and takes nothing until the page lets it go', async (t) => {
+    const SUM = testRow('T_SUM', { kind: 'number', unit: '$', noLimit: 'Lift it' }, { locked: true, meta: 'Counting…' });
+    const { view } = await start(t, [SUM, TOTAL], { values: { T_SUM: 40 }, ctx: { rows: [SUM] } });
+    const lift = view.container.querySelector('[data-setting-no-limit]');
+    assert.deepEqual([view.meta(SUM), view.field(SUM).disabled, lift.disabled, view.field(TOTAL).disabled], ['Counting…', true, true, false]);
+    await readSettings();
+    assert.equal(view.field(SUM).disabled, true, 'a fresh read does not let it go');
+    Object.assign(SUM, { locked: false, meta: 'Forty of it.' });
+    view.bound.paint();
+    assert.deepEqual([view.meta(SUM), view.field(SUM).disabled, lift.disabled, view.field(SUM).value], ['Forty of it.', false, false, '40']);
+});
+
 test('an unknown outcome says "Not confirmed yet", reads again before anything else is sent, then says what happened', async (t) => {
     const { server, view } = await start(t, [ALLOWANCE]);
     server.answers.push(() => response({ error: 'The save did not answer in time.', saved: null }, 503));
