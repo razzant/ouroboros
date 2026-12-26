@@ -769,6 +769,7 @@ def _protected_numberless_retry(record, rows, place):
         assert (entry["kind"], entry["place"], sent[entry["n"]]["mode"]) == ("answered", place.name, mode), entry["n"]
         assert entry["digests"][:entry["start_elements"]] == retry["digests"][:retry["start_elements"]], (
             entry["n"], "a request that only adds sent another start")
+        assert entry["tokens"] + REPLY_ALLOWANCE <= place.limit, (entry["n"], "sent into the reply's room")
     following_row = sent[following["n"]]
     assert following["round"] > episode[0] and following["place"] == place.name
     assert any(event.get("checkpoint_kind") == "context_fit_refused" and event.get("cause") == "known_window_prediction"
