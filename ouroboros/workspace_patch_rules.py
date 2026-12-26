@@ -495,8 +495,8 @@ def left_out_line(result: dict) -> str:
 def head_moved(baseline: str, current: str) -> dict:
     """What a reader of a private copy's result is told when HEAD there left the baseline the patch is measured from."""
     return {"baseline": baseline, "current": current,
-            "note": "HEAD moved inside this private copy despite instructions (a commit, or a merge of other work); "
-                    "what was committed is still in the captured diff"}
+            "note": "HEAD moved inside this private copy despite instructions; the patch compares the final files with "
+                    "the starting commit and may include merged work"}
 
 
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:

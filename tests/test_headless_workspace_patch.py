@@ -894,10 +894,11 @@ def test_workspace_patch_uses_acting_base_sha_without_preflight_metadata(tmp_pat
     assert any(item["kind"] == "workspace_patch" for item in artifacts)
 
 
-@pytest.mark.parametrize("moved", ["committed", "behind", "sibling", "unborn"])
+@pytest.mark.parametrize("moved", ["committed", "merged", "behind", "sibling", "unborn"])
 def test_an_acting_copy_keeps_what_was_committed_on_its_base_and_fails_off_that_line(tmp_path, moved):
-    """The patch is measured from the recorded base, so a commit on top of it is in the patch and is disclosed. A HEAD
-    behind the base, on another line or unreadable proves no such history: the capture fails as it always did."""
+    """The patch is measured from the recorded base, so a commit on top of it is in the patch and is disclosed, and so is
+    a merge with what it brought. A HEAD behind the base, on another line or unreadable proves no such history: the capture
+    fails as it always did."""
     repo = tmp_path / "repo"
     _init_repo_with_file(repo)
 
@@ -910,10 +911,18 @@ def test_an_acting_copy_keeps_what_was_committed_on_its_base_and_fails_off_that_
     base_head = git("rev-parse", "HEAD")
     if moved == "sibling":
         git("reset", "--soft", first)
-    if moved in ("committed", "sibling"):
+    if moved == "merged":
+        git("checkout", "-q", "-b", "other")
+        (repo / "other.txt").write_text("other work\n", encoding="utf-8")
+        git("add", "other.txt")
+        git("commit", "-m", "other work")
+        git("checkout", "-q", "-")
+    if moved in ("committed", "merged", "sibling"):
         (repo / "tracked.txt").write_text("committed by child\n", encoding="utf-8")
         git("add", "tracked.txt")
         git("commit", "-m", "child commit")
+        if moved == "merged":
+            git("merge", "-q", "--no-edit", "other")
     elif moved == "behind":
         git("reset", "--soft", first)
     else:
@@ -931,11 +940,11 @@ def test_an_acting_copy_keeps_what_was_committed_on_its_base_and_fails_off_that_
     artifacts, manifest = write_workspace_patch_artifacts(repo, tmp_path / "artifacts", task=task)
 
     assert manifest["base_ref"] == base_head and manifest["current_head"] == moved_head
-    if moved == "committed":
+    if moved in ("committed", "merged"):
         assert manifest["status"] == ARTIFACT_STATUS_READY_WITH_CHANGES and manifest["errors"] == []
         assert (manifest["head_moved"]["baseline"], manifest["head_moved"]["current"]) == (base_head, moved_head)
         patch = (tmp_path / "artifacts" / "workspace.patch").read_text(encoding="utf-8")
-        assert "+committed by child" in patch and "+not committed" in patch
+        assert "+committed by child" in patch and "+not committed" in patch and ("+other work" in patch) is (moved == "merged")
         return
     assert manifest["status"] == ARTIFACT_STATUS_FAILED and "head_moved" not in manifest
     assert manifest["errors"][-1]["type"] == ("workspace_head_unverified" if moved == "unborn" else "workspace_head_changed")
