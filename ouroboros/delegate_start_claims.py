@@ -1,4 +1,6 @@
-"""Atomic custody and zero-run decisions before delegated transport."""
+"""Saves a delegated start before it is sent, sets its time limit and has the owner confirm a named computer.
+
+Atomic custody and zero-run decisions before delegated transport."""
 
 from __future__ import annotations
 

@@ -1,4 +1,7 @@
-"""The delegated-child dispatch seam of the agent (v7 L-C2 split).
+"""Settles once which model, effort and executor a started helper gets, checks its delegate tools and tells it where it
+got less.
+
+The delegated-child dispatch seam of the agent (v7 L-C2 split).
 
 Everything the agent runs between taking a task and entering the loop when the
 task is (or may be) a delegated child, plus the pre-loop owner surfaces beside

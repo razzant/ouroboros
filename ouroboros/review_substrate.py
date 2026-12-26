@@ -1,4 +1,4 @@
-"""Shared multi-review substrate.
+"""Runs the reviewers of one request side by side: sends, retries, reads the answers and counts the quorum.
 
 This module is the common cognitive primitive for migrated review surfaces and
 the contract target for remaining legacy immune-system reviews. Slot identity is

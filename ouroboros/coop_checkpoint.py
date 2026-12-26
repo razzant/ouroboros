@@ -1,4 +1,4 @@
-"""Coop/genesis checkpoint-commit (v6.58.0, 2.4B).
+"""Commits what helpers left uncommitted in a folder the host made, once the task tree is quiet.
 
 When the ROOT of a task tree finalizes, any DIRTY host-minted genesis/coop tree its
 children built in gets a local checkpoint commit, so cooperative work becomes durable

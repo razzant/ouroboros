@@ -1,4 +1,6 @@
-"""Explicit historical seal audit (owner CLI or rebuild job), never automatic at boot.
+"""Checks old model calls on request, never by itself at a start, and starts the server's background children.
+
+Explicit historical seal audit (owner CLI or rebuild job), never automatic at boot.
 
 The audit is diagnostic, O(history), and uses the unchanged monetary/archive
 owners in a separate interpreter. It cannot hold server readiness or the GIL.

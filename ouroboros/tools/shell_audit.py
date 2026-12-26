@@ -1,4 +1,5 @@
-"""Post-execution custody audit helpers for shell tools.
+"""After a command, names files it seems to have written without declaring them and an exit code 0 that may hide a
+failure.
 
 The audit is observational and syntactic: it reads literal write targets from the
 argv, with no replay, rollback, interpreter or attribution proof; computed targets

@@ -1,4 +1,6 @@
-"""Shared prefix identity, signed-reasoning retirement and send-boundary reporting.
+"""Counts changes of text already sent and their cache cost, and drops signed reasoning that no longer fits.
+
+Shared prefix identity, signed-reasoning retirement and send-boundary reporting.
 
 Pure digest/comparison helpers use only stdlib. Retirement delegates artifact
 custody; reporting imports loop_messages/context_budget only at call time,

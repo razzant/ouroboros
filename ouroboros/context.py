@@ -1,3 +1,5 @@
+"""Reads a task's sources once and builds its first request: system prompt, constitution, memory, skills and runtime
+facts."""
 from __future__ import annotations
 
 from ouroboros.config import runtime_setting

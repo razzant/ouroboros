@@ -1,4 +1,4 @@
-"""Directory work products use the engine's existing capture and delivery owner.
+"""Prepares a delegated run on a plain folder without Git and saves the files it changed.
 
 The host retains complete immutable artifact bytes and ordinary run custody. It
 does not make a second execution copy, invent a Git baseline, or apply files itself.

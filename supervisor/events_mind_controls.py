@@ -1,4 +1,6 @@
-"""Mind lifecycle requests use the same owners as the owner's buttons."""
+"""Carries out the mind's pause_task, resume_task and continue_task as the owner's buttons do.
+
+Mind lifecycle requests use the same owners as the owner's buttons."""
 
 import json
 

@@ -1,4 +1,6 @@
-"""Terminal maintenance reads open attempts and revisioned projection debt.
+"""Settles model calls that an ended task left open and adds late costs to its totals.
+
+Terminal maintenance reads open attempts and revisioned projection debt.
 
 Recovery custody is separate from money. Dirty owners are acknowledged only
 through the revision whose cost was projected; a later receipt retains debt.

@@ -1,4 +1,6 @@
-"""Restart-adjacent helpers the composition root calls at shutdown time.
+"""Carries out a restart: the mind's own restart waits for running tasks, the owner's stops them at once.
+
+Restart-adjacent helpers the composition root calls at shutdown time.
 
 Manual and planned restarts share the live-task census, honest teardown reasons,
 managed-update queue preservation, checkout serialization and event-bus shutdown.

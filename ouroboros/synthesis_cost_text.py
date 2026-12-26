@@ -1,4 +1,4 @@
-"""Project the pre-synthesis usage snapshot's cost.
+"""Copies the cost read before a root's late work into the ended root's `task_summary` row.
 
 Extracted from ``ouroboros/agent_task_pipeline.py`` at its module-size ceiling:
 one coherent concern — the flat cost fields of the task_summary row. The

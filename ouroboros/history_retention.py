@@ -1,4 +1,6 @@
-"""Separate result adoption from bulk retention using the existing custody ledger.
+"""Separates what of a helper's work is taken over at once from the history that follows later.
+
+Separate result adoption from bulk retention using the existing custody ledger.
 
 The answer, output files, raw QA and verification receipts are completion work.
 Historical call/source closure belongs to the off-loop child-ref retry owner. Its

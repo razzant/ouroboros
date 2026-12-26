@@ -1,4 +1,6 @@
-"""Materialize the permitted completion schema when finalization needs the front door.
+"""Gives the mind `finish_task` back when an ending needs it; old schedules get `presence_finish`, which sends nothing.
+
+Materialize the permitted completion schema when finalization needs the front door.
 
 An older schedule's runs keep the frozen Presence ceiling and speaker carrier their template copied by value:
 ``finish_task`` is outside that ceiling and new registries publish no ``presence_finish``, so a held report could

@@ -1,4 +1,4 @@
-"""Small, typed focus records shared by live-root projections.
+"""Shapes the one dated line the mind writes about what a work is doing, at most 280 characters.
 
 Focus is one authored line with its date and author, not a second transcript or an authority channel.
 """

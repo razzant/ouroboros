@@ -1,4 +1,7 @@
-"""Addressed result reads shared by ownership checks before queue mutation.
+"""Reads who still holds a task before the queue is changed. A changed or unreadable record gives no right to change
+the queue.
+
+Addressed result reads shared by ownership checks before queue mutation.
 
 A pass reads each body once, signed by the store in the same transaction. A reuse
 re-checks that signature — UNCHANGED, CHANGED or BUSY — without waiting under the

@@ -1,4 +1,6 @@
-"""Install and undo exact Resume carriers, and project installed grants."""
+"""Puts a granted return of paused work into the queue, or undoes it if it cannot be saved.
+
+Install and undo exact Resume carriers, and project installed grants."""
 from __future__ import annotations
 
 import logging

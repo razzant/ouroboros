@@ -1,4 +1,6 @@
-"""On-demand source evidence, never symbol binding or persisted cross-file joins.
+"""Finds the uses of a name in the current source, with line and grammar role, for `query_code`.
+
+On-demand source evidence, never symbol binding or persisted cross-file joins.
 
 The inventory supplies paths and bounded local import facts; current source bytes
 validate reuse and supply snippets. Token views parse only prefilter matches.
