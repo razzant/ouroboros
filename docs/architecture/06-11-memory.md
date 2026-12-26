@@ -160,10 +160,11 @@ The host compares addresses there and never meaning, so the same matter told in 
 
 Whoever takes rows of a task also takes that task's open notes in the same room, if that writer wrote or read them. Any other key inside `tellings_of`, or one record in both `over` and `cite`, is refused.
 
-**One rule for every author.** A text may stand only over what its author was shown whole or read (`memory_coverage.py::sort_rows`, `knows`), because retelling something unread would be invention. A row read in one room counts as read in every room where the same row appears. Two things count without a reading of their own:
+**One rule for every author.** A text may stand only over what its author was shown whole or read (`memory_coverage.py::sort_rows`, `knows`), because retelling something unread would be invention. A row read in one room counts as read in every room where the same row appears. Three things count without a reading of their own:
 
 - What the author's own task and the tasks under it wrote, with the facts of the host about them, and the message that opened that task. For a helper this is only its own part of the tree, and for a root the rows of its helpers too.
 - What a finished focus left up to its gist, the gist included, if the author was shown that gist whole: the reports of its helpers and the facts of the host. A reply of mine counts in this way only where the gist is proved to belong to that reply (`established`, see "What counts as read, and what waits for me"). These rows are recorded as told through the gist (`over.through_gist`), the telling's line in my story gives their number, and they never count as rows read.
+- Any other fact of the host about a focus that has ended, except the row that holds its gist. Nobody retells such a fact and no view shows it as a row of its own, so without this rule it stays open after everything else has been told, and its conversation keeps its line among my other conversations for good. It goes only beside something the text tells: a row, a note or a record. These rows are recorded apart (`over.through_gist.host_facts`), the receipt names each such task with how it ended, and the telling's line gives their number.
 
 Two limits apply. A person's words stored under the id of a task count in neither way. Rows of another attempt of a task do not count through the gist of that task where both attempts are recorded; in the author's own task the rows of an earlier attempt do count.
 
@@ -223,7 +224,7 @@ A helper that wants its rows taken now writes them as a telling of their own. An
 | Write | Unread rows or records |
 |---|---|
 | A note, a correction, a decision | Needs no reading, except for a decision that accepts an offer. |
-| A page | Seals what its author was shown whole or read, with the two exceptions of "One rule for every author", and leaves the rest open and named (`coverage_facts.left_open`, `covers.through_gist`). The reply gives the reason, the number of these rows and one exact reader for each room; it names notes by their ids. |
+| A page | Seals what its author was shown whole or read, with the exceptions of "One rule for every author", and leaves the rest open and named (`coverage_facts.left_open`, `covers.through_gist`). The reply gives the reason, the number of these rows and one exact reader for each room; it names notes by their ids. |
 | A part, an account, a selection that shows an account | Is refused as `not_read` with the reader, because leaving out one source would silently change what the text stands for. For a selection this means the records it replaces; the account that it shows need not be read again. |
 | Hiding an account, withdrawing a record | Needs no new reading. |
 

@@ -223,7 +223,7 @@ If a complete list no longer names a root, or a complete list of members no long
 
 ### Child cards and executor presentation
 
-Each helper has its own card, keyed by its task id, inside its parent's card; its answer stays on its own card. A review creates no helper card. A helper's card starts closed unless the saved preference `nested_subagents_expanded`, set only through `POST /api/ui/preferences`, opens it. One that my human opened or closed keeps that state as long as the page holds the card. The host's notice that a helper has ended can carry a copy of the helper's answer. The notice hides this copy only while the answer itself stands in the same card, matched by delivery id, task and stated attempt (`copiedAnswer`, CLIENT_CONTRACT §5).
+Each helper has its own card, keyed by its task id, inside its parent's card; its answer stays on its own card. A review creates no helper card. A helper's card starts closed unless the saved preference `nested_subagents_expanded`, set only through `POST /api/ui/preferences`, opens it. One that my human opened or closed keeps that state as long as the page holds the card. The host's notice of a helper's end can copy its answer; the copy is hidden only while the answer stands in the card, matched by delivery id, task and stated attempt (`copiedAnswer`, CLIENT_CONTRACT §5). The line of that end leaves with the card.
 
 `task_map.js` draws the map of a tree (DESIGN §5). The lines that the map draws from the root to its helpers are the **fork**. In one step with the reading position it writes three attributes:
 

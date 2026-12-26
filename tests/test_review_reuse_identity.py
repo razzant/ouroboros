@@ -134,10 +134,12 @@ def _tool_call(name: str, args: dict, call_id: str) -> dict:
 
 
 # A large tracked file of the subject, and a native seat's offline episode before its answer: compact_context asked for
-# nothing (the host's focus guidance replies), then that file read past one result's page (the way on is appended).
+# nothing (the host's focus guidance replies), then that file read past one result's page (the way on is appended), then
+# its verdict told in words (the host asks once for the form).
 BIG_FILE = "big.txt"
 _NATIVE_EPISODE = ({"tool_calls": [_tool_call("compact_context", {}, "c1")]},
-                   {"tool_calls": [_tool_call("read_file", {"path": BIG_FILE}, "c2")]})
+                   {"tool_calls": [_tool_call("read_file", {"path": BIG_FILE}, "c2")]},
+                   {"content": "I read it all and found nothing wrong."})
 
 
 def _commit_big_file(project: Path) -> None:
@@ -531,10 +533,12 @@ def test_the_session_answer_schema_is_the_contract_where_a_session_sits(foreign,
 @pytest.mark.parametrize(("owner", "surface"), [
     ("_FOCUS_GUIDANCE", "change"),
     ("_CONTINUE_READING", "preflight-session"),
+    ("_SAME_IN_FORM", "change"),
 ])
 def test_a_native_reply_directive_is_the_contract_where_a_native_seat_sits(foreign, monkeypatch, surface, owner):
     """Inside its episode a native seat is told how to handle its evidence: compact_context asked for nothing answers
-    with the focus guidance, a result cut at one page ends with the way on. A shipped edit of either is a new wave
+    with the focus guidance, a result cut at one page ends with the way on, a verdict told in words is asked for in
+    the form. A shipped edit of any is a new wave
     whose native seat reads the new words in a later request (its opening never carries them), and the same request
     then replays free; a session seat alone is told neither, so its panel keeps its settled record."""
     ctx, sends, briefs = foreign

@@ -102,17 +102,17 @@ def chosen_since(usage: dict, row: dict) -> bool:
 
 
 def model_identity(model: str, use_local: bool = False):
-    """Subscription route without its account, or the local/API destination including its connection."""
+    """Subscription route without its account, or locality-tagged local/API destination."""
     from ouroboros.failure_classification import retry_route
 
-    return route_identity(model, use_local) or retry_route(model, use_local)
+    return route_identity(model, use_local) or ("local" if use_local else "remote", retry_route(model, use_local))
 
 
 def round_scan(usage: dict, round_idx) -> tuple:
-    """``(met, denials)``: whether this round met a typed Codex denial in any of its rows, overruled or not, and each declined
+    """``(met, denials)``: whether this round met a content refusal in any of its rows, overruled or not, and each declined
     model's latest denial row. Read back once from the end of the appended history (``llm_call_refs``); an earlier round's rows
     or another execution's record end the read before their outcomes are looked at, so a run of answered calls is never walked."""
-    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+    from ouroboros.llm_claudexor import is_content_refusal_kind
 
     execution, denials, met = usage.get("execution_id"), {}, False
     for row in reversed(usage.get("llm_call_refs") or ()):
@@ -121,7 +121,7 @@ def round_scan(usage: dict, round_idx) -> tuple:
             if recorded[0] != execution or (recorded[2].isdigit() and f"{round_idx}".isdigit() and int(recorded[2]) < int(round_idx)):
                 break
             continue
-        if isinstance(row, dict) and row.get("failure_code") == CODEX_CONTENT_POLICY_DENIED:
+        if isinstance(row, dict) and is_content_refusal_kind(row.get("failure_code")):
             met = True
             denials.setdefault(model_identity(str(row.get("model") or ""), bool(row.get("use_local"))), row)
     return met, denials
@@ -203,25 +203,22 @@ def _declined(usage: dict, model: str, use_local: bool, role: str, waiter: Any, 
 
 
 def denial_terminal(tool_ctx: Any) -> bool:
-    """A typed Codex denial ends the work of a place (``presence_caller_binding``, its helpers included) then and
-    there; the owner's own work walks on to the configured routes."""
+    """Whether a caller belongs to a Presence place (retained for protected Safety Supervisor checks; Main/Presence task
+    walks no longer hard-stop on content refusals and instead use owner-configured fallbacks)."""
     from ouroboros.dialogue_provenance import presence_caller_binding
 
     return presence_caller_binding(tool_ctx) is not None
 
 
 def walk_fenced(tool_ctx: Any, usage: dict) -> bool:
-    """Stop the walk on a deadline, a host veto, an unresolved rejoin, or a typed denial with an unknown outcome
-    elsewhere in the round (no recovery wait). A typed denial alone ends a place's work."""
-    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+    """Stop the walk on a deadline, a host veto, an unresolved rejoin, or a content refusal with an unknown outcome
+    elsewhere in the round (no recovery wait). Content refusals alone walk configured fallbacks everywhere."""
     from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
     from ouroboros.loop_transport import new_generation_after_unknown
 
     kind = str(usage.get("_last_llm_error_kind") or "")
     if kind in ("deadline_exhausted", HOST_DISPATCH_WITHHELD) or unknown_after_denial(usage):
         return True
-    if kind == CODEX_CONTENT_POLICY_DENIED:
-        return denial_terminal(tool_ctx)
     if kind == "provider_outcome_unknown":
         return not new_generation_after_unknown(tool_ctx, usage)
     return False
@@ -230,10 +227,10 @@ def walk_fenced(tool_ctx: Any, usage: dict) -> bool:
 def refusal_intro(failure: dict) -> str:
     """A terminal's first sentence when the round's own refusal is all it has to name: a model's policy denial in
     plain words, else the provider's silence."""
-    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_DISPLAY
+    from ouroboros.llm_claudexor import content_refusal_display, is_content_refusal_kind
 
-    if failure.get("failure_code") == CODEX_CONTENT_POLICY_DENIED:
-        return f"⚠️ {CODEX_CONTENT_POLICY_DISPLAY}"
+    if is_content_refusal_kind(failure.get("failure_code")):
+        return f"⚠️ {content_refusal_display(failure.get('failure_code'))}"
     return "⚠️ The model provider returned no usable response."
 
 
@@ -255,7 +252,9 @@ def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:
     left, refused = recovery.holds(binding)
     identity = model_identity(*binding[:2])
     if (denial := recovery.denials.get(identity)) and not _overruled(recovery.usage, identity, denial):
-        return "policy", "that model declined this request under the Codex content policy"
+        from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+        label = "the Codex content policy" if denial.get("failure_code") == CODEX_CONTENT_POLICY_DENIED else "its content policy"
+        return "policy", f"that model declined this request under {label}"
     if left:
         return "retry_after", f"the provider asked to wait another {format_wait_duration(left)}"
     if refused:
@@ -367,15 +366,16 @@ def send_refused(usage: dict, model: str, use_local: bool, role: str, owner: Any
 
 
 def skipped_denial(usage: dict, failure: dict) -> dict:
-    """The failure a walk entered on, when its round's last send was skipped for a typed denial: the skipped send's marker
-    names that refusal's own dated row (``refusal_id``), whatever spelling it was sent under, and the next send clears the
-    marker. So the walk keeps that row's identity first, and never an older attempt's time."""
-    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+    """The failure a walk entered on, when its round's last send was skipped for a content refusal: the skipped send's
+    marker names that refusal's own dated row (``refusal_id``), whatever spelling it was sent under, and the next send
+    clears the marker. So the walk keeps that row's identity first, and never an older attempt's time."""
+    from ouroboros.llm_claudexor import is_content_refusal_kind
 
     marker = usage.get(UNSENT_DECLINE_KEY) or {}
-    if marker.get("failure_code") != CODEX_CONTENT_POLICY_DENIED:
+    code = str(marker.get("failure_code") or "")
+    if not is_content_refusal_kind(code):
         return failure
-    return {**{key: value for key, value in failure.items() if key != "ts"}, "failure_code": CODEX_CONTENT_POLICY_DENIED,
+    return {**{key: value for key, value in failure.items() if key != "ts"}, "failure_code": code,
             "refusal_id": marker.get("refusal_id")}
 
 
@@ -390,7 +390,7 @@ def no_dispatch_end(usage: dict) -> None:
 
 def denial_round_end(usage: dict, round_idx, episode: Any, *, drive_logs: Any, task_id: str, model: str,
                       held: bool = False) -> None:
-    """A round that met a typed Codex denial and got no answer ends here (owner, 15.12): it starts, restores or
+    """A round that met a content refusal and got no answer ends here: it starts, restores or
     resumes no automatic transport wait, probe or redial. A wait the round opened before the denial closes with its
     durable ``ended`` row. An attempt of the round whose outcome stays unknown is outstanding evidence again, so the
     run ends on ``provider_outcome_unknown_no_resend``; otherwise on the round's refusals. ``held``: a refusal the round
@@ -428,7 +428,8 @@ def declined_send(usage: dict, model: str, use_local: bool, role: str, waiter: A
     if not denial:
         return False
     _unsent(usage, list(_binding(model, use_local, role, waiter)), model, use_local, round_idx, denial)
-    usage.update(_last_llm_error_kind="codex_content_policy_denied", _last_llm_error="not sent: the model declined this request")
+    usage.update(_last_llm_error_kind=str(denial.get("failure_code") or "content_filter"),
+                 _last_llm_error="not sent: the model declined this request")
     return True
 
 

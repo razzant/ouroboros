@@ -30,6 +30,7 @@ import pytest
 
 import ouroboros.review_substrate as substrate
 from ouroboros import review_execution, review_ledger, review_native_episode
+from ouroboros.mutation_attribution import capture_root_baseline
 from ouroboros.tools import review_brief_coupling
 from ouroboros.tools.review_change import run_review_change
 from tests import _contributor_packet_shared as shared
@@ -459,6 +460,33 @@ def _marks_in_force(ctx, tag: str) -> tuple:
             *kept["text"].split("\n"))
 
 
+def _result_sends(ctx, monkeypatch, ask: dict, *, capture_baseline: bool = True) -> dict:
+    """Every request of one paid review of a task reply, per seat."""
+    if capture_baseline:
+        capture_root_baseline(ctx.drive_root, {"id": ctx.task_id}, system_repo=ctx.repo_dir,
+                              workspace=ctx.active_repo_dir(), conversation=False)
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "unlimited")
+    requests: dict = {}
+
+    def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
+        actor.raw_text = "[]"
+        requests[slot.slot_id] = _actual_sends(request, slot, "[]")
+        return actor
+
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam([], answer=answer))
+    assert run_review_change(ctx, **ask)["aggregate"] == "PASS"
+    return requests
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_a_result_seat_is_told_when_the_start_of_the_work_was_not_recorded(tmp_path, monkeypatch, recorded):
+    ctx, _project = _foreign_project(tmp_path, monkeypatch)
+    requests = _result_sends(ctx, monkeypatch, RESULT_ASK, capture_baseline=recorded)
+    told = {slot: any("baseline_missing" in _text(message.get("content")) for messages in sends for message in messages)
+            for slot, sends in requests.items()}
+    assert told == dict.fromkeys(("t1", "t2", "s1"), not recorded)
+
+
 def test_every_line_a_result_seat_is_handed_is_in_its_contract(tmp_path, monkeypatch):
     """A task reply reviewed by every delivery, twice over other replies, goals and scopes, with a reading and a late
     review in force (the result ask's own lines for them are the contract's too)."""
@@ -466,18 +494,9 @@ def test_every_line_a_result_seat_is_handed_is_in_its_contract(tmp_path, monkeyp
     for tag in ("alpha", "beta"):
         ctx, project = _foreign_project(tmp_path / tag, monkeypatch)
         marked = _marks_in_force(ctx, tag)
-        monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "unlimited")
-        requests: dict = {}
-
-        def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint, requests=requests):
-            actor.raw_text = "[]"
-            requests[slot.slot_id] = _actual_sends(request, slot, "[]")
-            return actor
-
-        monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam([], answer=answer))
         ask = {**RESULT_ASK, "answer": f"Bumped VALUE for {tag}.", "goal": f"Check the {tag} bump",
                "scope": f"the {tag} reply"}
-        assert run_review_change(ctx, **ask)["aggregate"] == "PASS"
+        requests = _result_sends(ctx, monkeypatch, ask)
         values = (ask["answer"], ask["goal"], ask["scope"], *_roots(tmp_path / tag), tag, *marked)
         assert any("Late review feedback (host)" in _text(message.get("content")) for sends in requests.values()
                    for messages in sends for message in messages)  # the lines this test counts were really sent

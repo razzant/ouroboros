@@ -115,8 +115,10 @@ def test_two_real_builds_credit_each_capture_once_and_a_write_on_the_next_uses_b
     assert told["ok"], told
     record = store.get(told["node_id"])
     taken = set(record["over"]["rooms"]["1"])
-    # It takes exactly the rows of Main the two builds drew whole, no more and no fewer; the rest it names unread.
-    assert taken == {sha for sha, at in rows_now.items() if any(lo <= at <= hi for lo, hi in credited)}
+    # It takes exactly the rows of Main the two builds drew whole, no more and no fewer, and beside them, never as rows read,
+    # the host's facts of works that ended; the rest it names unread.
+    drawn = {sha for sha, at in rows_now.items() if any(lo <= at <= hi for lo, hi in credited)}
+    assert drawn <= taken and len(taken - drawn) == record["over"]["through_gist"]["host_facts"]["count"]
     assert len(taken) < len(rows_now) and record["over"]["left"]["unread"]
     assert {first_sha, later_sha} <= taken  # a row of each build
     assert [ref["id"] for ref in record["over"]["tellings"]] == [page]

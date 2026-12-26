@@ -221,15 +221,11 @@ def collect_routes(
     from ouroboros.gateway.skill_publish import skill_publish_routes
     from ouroboros.gateway.task_reviews import task_review_routes
     from ouroboros.gateway.task_model import api_task_model
+    from ouroboros.gateway.window_preview import api_task_window_preview
     from ouroboros.gateway.tasks import (
-        api_task_artifact,
-        api_task_cancel,
-    api_task_hurry, owner_tree_control_routes,
-        api_task_resume,
-        api_task_events,
-        api_task_get,
-        api_tasks_create,
-        api_tasks_list,
+        api_task_artifact, api_task_cancel, api_task_hurry, api_task_resume,
+        api_task_events, api_task_get, api_tasks_create, api_tasks_list,
+        owner_tree_control_routes,
     )
     from ouroboros.gateway import desktop_autostart as desktop_host
     from ouroboros.gateway.onboarding_host import api_onboarding_bootstrap, onboarding_page
@@ -335,6 +331,7 @@ def collect_routes(
         Route("/api/tasks", endpoint=api_tasks_create, methods=["POST"]),
         Route("/api/tasks", endpoint=api_tasks_list, methods=["GET"]),
         Route("/api/tasks/{task_id}/artifacts/{name}", endpoint=api_task_artifact, methods=["GET"]),
+        Route("/api/tasks/{task_id}/window-preview", endpoint=api_task_window_preview, methods=["GET", "POST"]),
         Route("/api/tasks/{task_id}", endpoint=api_task_get, methods=["GET"]),
         Route("/api/tasks/{task_id}/events", endpoint=api_task_events, methods=["GET", "POST"]),
         Route("/api/tasks/{task_id}/cancel", endpoint=api_task_cancel, methods=["POST"]),

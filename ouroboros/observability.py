@@ -1367,6 +1367,11 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
             except (OSError, ValueError):
                 continue
             message = payload.get("message") if isinstance(payload, dict) else None
+            usage = payload.get("usage") if isinstance(payload, dict) else None
+            from ouroboros._usage_response import CONTENT_REFUSAL_FINISH_REASONS, response_finish_reason
+            if (str(response_finish_reason(usage, message)[1] or "").strip().lower() in CONTENT_REFUSAL_FINISH_REASONS
+                    or payload.get("status") == "failed" or isinstance((usage or {}).get("provider_error"), dict)):
+                continue  # never resurrect rejected refusal/error bytes as host_salvage
             from ouroboros.loop_completion_schema import answer_in_finish_call
             if (answer := answer_in_finish_call(message)) != "":
                 return answer or ""  # it chose to say nothing, and no older text speaks for it
@@ -1374,11 +1379,7 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
             text = str(content or "").strip()
             if not text or _is_delivery_control_payload(text):
                 continue
-            # Lockstep with the loop's trailing-object parse: a body of prose
-            # plus one TRAILING protocol object salvages the prose only — the
-            # machine directive must never reach the owner's terminal result.
-            # (A whole-body protocol object stays suppressed above; an object
-            # with prose AFTER it is quoted material and passes through.)
+            # Lockstep with the loop's trailing-object parse: salvage prose only, never a trailing protocol object.
             prose, parsed, duplicate_key = extract_trailing_json_object(
                 text, duplicate_flag_keys=("delivery_control", "full_answer"),
             )

@@ -32,7 +32,7 @@ from ouroboros.deadline_utils import owner_deadline_exhausted
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.loop_llm_call import (
-    CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_DISPLAY, HOST_DISPATCH_WITHHELD, TIMEOUT_REPEAT_KEY, forced_response_cut,
+    CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD, TIMEOUT_REPEAT_KEY, forced_response_cut,
     forced_response_is_incomplete,
     forced_response_parts, timeout_repeat_blocked,
 )
@@ -1466,7 +1466,7 @@ def _forced_final_answer(
                 llm_trace.get("_forced_direct_stop_now") or getattr(ctx, "_forced_direct_stop_now", False))) or not late or (
                 failure_kind == HOST_DISPATCH_WITHHELD and not unknown) or (
                 late == "carried" and (single_semantic_turn or attempt == 1 or unknown
-                                        or failure_kind == CODEX_CONTENT_POLICY_DENIED)):
+                                        or failure_kind in (CODEX_CONTENT_POLICY_DENIED, "content_filter"))):
             break
         if unknown:
             return _loop()._forced_fallback_result(
@@ -1587,7 +1587,8 @@ def _forced_final_answer(
             from ouroboros.swarm_receipt import retain_comparison
             retain_comparison(tools_ctx)
         return candidate.full_text if candidate is not None else extracted, ctx.accumulated_usage, llm_trace
-    notice = CODEX_CONTENT_POLICY_DISPLAY if failure_kind == CODEX_CONTENT_POLICY_DENIED else ""
+    from ouroboros.llm_claudexor import content_refusal_display, is_content_refusal_kind
+    notice = "" if provider_terminal else (content_refusal_display(failure_kind) if is_content_refusal_kind(failure_kind) else "")
     source = "host_fallback"
     if failure_kind == HOST_DISPATCH_WITHHELD:
         source, _ = _loop().provider_no_call_source(ctx.accumulated_usage, False)
