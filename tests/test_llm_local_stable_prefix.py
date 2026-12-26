@@ -55,11 +55,12 @@ def _offline(monkeypatch):
 def _plans(tmp_path, monkeypatch, *, mode="max", window=1_000_000, required=False):
     """Two real Main starts of one installation: what a turn changes (clock, task id, room, a counter) differs.
     ``required``: the task directly requires the handbook and the repo has a design bible, the head's one step."""
-    from ouroboros import context
+    from ouroboros import context, dialogue_store as ds
     from tests._memory_inventory_shared import append, msg
     from tests.test_cache_optimization import _make_env_and_memory
 
     env, memory = _make_env_and_memory(tmp_path)
+    ds.ensure(memory.drive_root)  # a store that lives: its rows have their numbers from the first one
     if required:
         (pathlib.Path(env.repo_dir) / "docs" / "DESIGN.md").write_text(DESIGN, encoding="utf-8")
     monkeypatch.setattr(context, "build_health_invariants", lambda *_a, **_kw: "")

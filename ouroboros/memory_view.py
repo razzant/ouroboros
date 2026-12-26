@@ -37,7 +37,7 @@ from contextlib import ExitStack
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from ouroboros import chat_chain, memory_inventory, memory_view_events, memory_view_telling as tellings
+from ouroboros import chat_chain, memory_inventory, memory_sealing, memory_view_events, memory_view_telling as tellings
 from ouroboros.chronicle_heads import HeadsUnproven, defer_membership
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, LEGACY_ROOM_LABEL, legacy_frontier, row_lineage
 from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES, ChronicleStore, ChronicleViewReader,
@@ -526,7 +526,7 @@ def capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[...
                             _STORIES.popitem(last=False)
                 remember() if defer is None else defer(remember)
     story, status, refusals = held[3]
-    return list(story), dict(status), list(refusals)
+    return memory_sealing.with_answered(root, story), dict(status), list(refusals)  # read anew: a busy store leaves no gap in the shared entries
 
 
 def _capture_story(store: ChronicleStore, sources: _StorySources, units: List[memory_inventory.LegacyUnit], *,
@@ -845,7 +845,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         facts["legacy"] = [_room_legacy(store, record, units) for record in retold
                            if not tellings.folded_here(record, units.get(record["id"]), spec.story)
                            and record["id"] not in whole and record["id"] not in told]
-        own = {} if spec.story else {e["id"]: {**e, "part": None} for e in _story_pages(store, label, units, room)
+        own = {} if spec.story else {e["id"]: {**e, "part": None} for e in memory_sealing.with_answered(root, _story_pages(store, label, units, room))
                                       if e["room_id"] == room and e["kind"] != "account"}
         facts["under_parts"] = [own.get(record["id"]) or {"id": record["id"], "kind": record["kind"], "part": record["folded_into"],
                                  "period": _period((p := memory_inventory.record_period(store, record, units)).span, p.note()),
@@ -938,7 +938,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         from ouroboros.memory_waiting import measure
 
         waiting = measure(marks, notes, None if "held" in lost else groups, store.waiting_drafts())
-    return room, groups, _capture_marks(store, spec, label, marks), waiting, marks, lost
+    return room, groups, _capture_marks(store, spec, label, marks, lineage), waiting, marks, lost
 
 
 def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec, *,

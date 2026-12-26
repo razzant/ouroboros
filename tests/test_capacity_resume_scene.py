@@ -32,7 +32,7 @@ def test_resumed_book_refusal_keeps_intermediate_bytes_and_projects_the_cause(ma
     from ouroboros.projects_registry import mirrored_answer
     from ouroboros.task_finalization import build_sealed_final_package, sealed_final_prompt_section, terminal_result_fields
     from supervisor.terminal_delivery import build_completed_result_event, delivery_id_for
-    from tests.test_child_terminal_incident_placement import LINEAGE, _worker_final
+    from tests._terminal_incident import LINEAGE, _worker_final
 
     draft = "I found two rows.\n\n  Проверяю вторую."
     scene = resumed_book_round(main_call, monkeypatch, intermediate=draft)
@@ -164,7 +164,7 @@ def test_answers_differing_only_in_line_endings_share_a_saved_copy_without_eithe
 
 def test_other_terminals_keep_their_own_words(tmp_path):
     from supervisor.terminal_delivery import delivery_id_for
-    from tests.test_child_terminal_incident_placement import _worker_final
+    from tests._terminal_incident import _worker_final
 
     task = {"id": "ordinary", "chat_id": 1}
     answer = "  The answer is 42.\n"

@@ -489,8 +489,11 @@ def test_a_helper_part_may_carry_its_members_verified_quotes_and_without_any_it_
     plain_input = mf.build_writer_input(tmp_path, store, mf.FallbackUnit(kind="part", room_id="1", key="k",
                                                                           member_ids=(pages[0],)), budget_tokens=None)
     assert "leave quotes empty" in plain_input.prompt and "quote (" not in plain_input.prompt
+    # What the words answered stands under the quote, so the address is still copied as it is printed.
+    monkeypatch.setattr("ouroboros.tools.plan_dialogue.answered", lambda *_rows, **_progress: "my question «Go on?»")
     draft, published = fold(pages, {"text": "The owner moved the work on.", "quotes": [quote]})
-    assert f"quote (human, {quote['address']}): next please" in draft.prompt and "leave quotes empty" not in draft.prompt
+    assert f"quote (human, {quote['address']}): next please\n(said to my question «Go on?»)" in draft.prompt
+    assert "leave quotes empty" not in draft.prompt
     assert published.ok and published.record["quotes"] == [quote]
 
 

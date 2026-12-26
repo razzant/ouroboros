@@ -137,6 +137,88 @@ def test_a_projects_list_of_earlier_words_names_the_question_too(tmp_path):
     assert typed["line"].endswith(f'[answer to {ASKED}] own answer: "no, neither"') and "] (words, 11 chars — read by" in typed["short"]
 
 
+def test_a_quote_on_a_record_says_what_it_answered(tmp_path):
+    """Under a record about something else "yes, and do it without asking me" read as a yes to that. The question of the
+    card, or of the message they replied to, stands beside their words, in my story and in a read of the record, each as the
+    chat showed it to them; what merely came next says nothing."""
+    import json
+
+    from ouroboros.chat_chain import source_row_id
+    from ouroboros.dialogue_provenance import recorded_author
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._chronicle_pages import read_everything
+
+    shared.projects(tmp_path)
+    out = {"direction": "out", "task_id": "asker001"}
+    mine = shared.msg(_ts(0), "Is it late? The list is ready.\n  I checked it twice.  Shall I send [it](https://a.example/list) to Lena?\n"
+                      "```\nx if y ? 1 : 2\n```", **out)
+    plain = shared.msg(_ts(1), "The clips are cut. Nothing else waits.", **out)
+    earlier = shared.msg(_ts(2), "buy milk", client_message_id="milk")
+    pressed = answered(3, "q0", answered_index=0)
+    program = shared.msg(_ts(4), "Service down. Restart?", direction="system", type="agent_note", declared_author=recorded_author("Monitor"))
+    asked = shared.msg(_ts(5), "", type="quiz", quiz=card("q7", state="open"), **out)
+    secret = shared.msg(_ts(6), "", type="quiz", quiz=card("q8", state="open", secret_request={"id": "s"}), **out)
+    sasha = shared.msg(_ts(7), "Who sends it?", client_message_id="sasha", presence_provenance={"place_id": "p1"},
+                       transport={"actor": {"kind": "human", "display_name": "Sasha"}})
+    done = shared.msg(_ts(8), "Project «Clips» finished", direction="system", type="project_completion_summary",
+                      completion_answer="The clips are ready. Publish them?")
+    expired = {**closed(9, "q9", "The task ended."), "quiz": card("q9", state="closed", closed_actor="host", closed_reason="The task ended.")}
+    note = shared.msg(_ts(10), "I am cutting the clips. Shall I keep the music?", is_progress=True, **out)
+    form = {"card_press": {"task_id": "asker001", "card_id": "card_1a2b3c4d5e6f7a8b", "request_id": "press-1", "submission": {
+        "title": "Tea for tonight", "label": "Send", "values": {"wish": "with ice"}, "entered": ["wish"], "form": True}}}
+    cases = [
+        (answered(11, "q1", comment="yes, and do it without asking me"), f"; to {ASKED}"),
+        (answered(12, "q2", answered_index=1, comment="but tests first"), f"; to {ASKED}, choosing (2) «Wait for 2.1»"),
+        (closed(13, "q3", "no, never"), f"; to {ASKED}, closing it"),
+        ({"text": "with ice", **form}, "; to my card «Tea for tonight Send»"),
+        ({"text": "agreed, go on", "reply_to": mine}, "; to my message «… I checked it twice. Shall I send [it] to Lena?»"),
+        ({"text": "fine", "reply_to": plain}, "; to my message «The clips are cut. …»"),
+        ({"text": "not twice", "reply_to": mine, "excerpt": "I checked it twice."}, "; to a passage they marked in my message «I checked it twice.»"),
+        ({"text": "and bread", "reply_to": earlier}, "; to their own words «buy milk»"),
+        ({"text": "no, the other", "reply_to": pressed}, f"; to their answer to {ASKED}, choosing (1) «Ship 2.0»"),
+        ({"text": "restart it", "reply_to": program}, "; to a program's message"),
+        ({"text": "I will", "reply_to": sasha}, "; to a message of Sasha «Who sends it?»"),
+        ({"text": "yes, all", "reply_to": done}, "; to my message «The clips are ready. Publish them?»"),
+        ({"text": "keep it", "reply_to": note}, "; to my message «I am cutting the clips. Shall I keep the music?»"),
+        ({"text": "the second", "reply_to": asked}, f"; to {ASKED}"),
+        ({"text": "too late then", "reply_to": expired}, f"; to the closed card of {ASKED}"),
+        ({"text": "I typed it there", "reply_to": secret}, ""),
+        ({"text": "stop that one", "reply_to": {"address": "task:asker001", "kind": "work_card", "snippet": "Cut the clips"}},
+         "; to the card of my work «Cut the clips»"),
+        ({"text": "take the second", "reply_to": {
+            "address": f"letter:question:{_addr(mine).rpartition('#')[0]}#{source_row_id(mine)}", "kind": "peer_letter",
+            "author_label": "Astra", "snippet": "Which one?", "target_home": "none"}},
+         "; to a letter of Astra «Which one?»"),
+        ({"text": "gone", "reply_to": {**mine, "ts": _ts(59)}}, ""),
+        ({"text": "go on"}, "")]
+    rows = []
+    for n, (case, _to) in enumerate(cases):
+        if "ts" not in case:
+            reply, excerpt = case.pop("reply_to", None), case.pop("excerpt", None)
+            if reply:  # a client's own names for the author are never read
+                reply = {"author_label": "You", "snippet": "shown", **(reply if "address" in reply else {"address": _addr(reply)}),
+                         **({"excerpt": {"text": excerpt, "start_utf16": 0}} if excerpt else {})}
+            case = shared.msg(_ts(14 + n), client_message_id=f"r{n}", **case, **({"reply_to": reply} if reply else {}))
+        rows.append(case)
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    ds.append(tmp_path, "progress", note)
+    for row in (mine, plain, earlier, pressed, program, asked, secret, sasha, done, expired, *rows):
+        ds.append(tmp_path, "chat", row)
+    (tmp_path / "repo").mkdir()
+    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path)
+    registry.set_context(read_everything(ctx_for(tmp_path, "reader01")))
+    said = [(_addr(row), row.get("quiz", {}).get("comment") or row.get("quiz", {}).get("closed_reason") or row["text"]) for row in rows]
+    told = registry.execute_result("chronicle_write", {"kind": "telling", "text": "We cut the clips.", "over": [
+        {"room_id": "1", "from": said[0][0], "to": said[-1][0]}], "quotes": [
+            {"address": address, "text": text, "speaker": "human"} for address, text in said]})
+    assert "node_id" in told.text, told.text
+    story = mv.render_story(mv.capture_memory_view(tmp_path, MAIN_TASK, mv.view_spec_for_task(MAIN_TASK, tmp_path)))
+    read = _memory_read(ctx_for(tmp_path, "reader02"), node_id=json.loads(told.text)["node_id"])
+    for (address, text), (_case, answers) in zip(said, cases):
+        line = f"quote (human, {address}{answers}): {text}"
+        assert f"- {line}" in story and line in read, line
+
+
 def test_the_hosts_sentence_for_a_card_closed_without_words_is_nobodys_quote(world):
     _root, rows, _chats = world
     assert quote_parts(rows["closed"]) == () and quote_parts(rows["closed with words"]) == ("I decided it myself.",)

@@ -328,6 +328,71 @@ def _question(quiz: Mapping[str, Any], *, whole: bool = False) -> str:
     return f"{whose} «{'… ' if start else ''}{text[start:end]}{' …' if end < len(text) else ''}»"
 
 
+def _closing_question(text: str) -> str:
+    """What a message asks last, with the line it stands in, or its first sentence where nothing is asked, at most as long
+    as a Reply's preview: a message closes with what it asks."""
+    from ouroboros.chat_references import _snippet
+    from ouroboros.text_sentences import first_whole_sentence
+
+    # A question mark inside a code fence asks nothing, and a link's address would take the whole preview.
+    text = re.sub(r"\]\([^)\s]*\)", "]", re.sub(r"```.*?(?:```|$)", " ", text, flags=re.S))
+    asks = [found.end() for found in re.finditer(r"[?？][^\w\s]*(?=\s|$)", text)]
+    if not asks:
+        opening = _snippet(first_whole_sentence(text))
+        return opening + (" …" if not opening.endswith("…") and len(opening) < len(" ".join(text.split())) else "")
+    before, _break, line = text[:asks[-1]].rpartition("\n")
+    line = " ".join(line.split())
+    return (("… " if before.strip() or len(line) > 160 else "") + line[-160:].lstrip()
+            + (" …" if text[asks[-1]:].strip() else ""))
+
+
+def _on_card(row: Any) -> str | None:
+    """The card ``row`` answers, fills in or closes: its question, or its title, with the option or button they pressed;
+    "" for a secret request, None for a row about no card."""
+    from ouroboros.answer_facts import living_card_input, pressed_index
+    from ouroboros.chat_references import _snippet
+    from ouroboros.quiz_input_facts import bound_late_answer
+
+    if form := living_card_input(row, embedded_only=True):
+        return f"my card «{_snippet(form['reply_to']['text'])}»" if form.get("reply_to") else ""
+    late = bound_late_answer(row) if row.get("late_answer") else None
+    quiz = late["answer_snapshot"]["quiz"] if late else row.get("quiz") if row.get("type") in ("quiz_answer", "quiz_closed") else None
+    if not isinstance(quiz, dict) or quiz.get("secret_request"):
+        return "" if isinstance(quiz, dict) else None
+    index, options, asked = pressed_index(quiz), quiz.get("options"), _question(quiz)
+    chose = isinstance(options, list) and index is not None and 0 <= index < len(options)
+    return asked + (f", choosing ({index + 1}) «{' '.join(str(options[index]).split())}»" if asked and chose else
+                    ", closing it" if asked and quiz.get("closed_actor") == "owner" else "")
+
+
+def answered(row: Any, replied: Any = None, *, progress: bool = False) -> str:
+    """What a row of my human's answered, where it records that: the question of a card, with the option they pressed beside
+    their words, or the message they replied to (``replied``: its stored row, ``progress`` one of my running notes), by the
+    passage they marked in it, as their client reports it, else by what it asks last or its opening. "" for any other row:
+    that it came next proves nothing of what it meant."""
+    from ouroboros.chat_references import _snippet, excerpt_source_text, reference_from_row
+
+    if (card := _on_card(row)) is not None:
+        return card
+    reply = row.get("reply_to") if isinstance(row.get("reply_to"), dict) else {}
+    if replied is None:  # a work's card and a letter are no rows of the chat: the Reply keeps what they showed
+        kept = {"work_card": "the card of my work", "peer_letter": f"a letter of {reply.get('author_label')}"}.get(reply.get("kind"))
+        return f"{kept} «{reply['snippet']}»" if kept and reply.get("snippet") else ""
+    if replied.get("type") in ("quiz", "quiz_closed") and isinstance(replied.get("quiz"), dict):
+        question = "" if replied["quiz"].get("secret_request") else _question(replied["quiz"])
+        return question and ("the closed card of " if replied["type"] == "quiz_closed" else "") + question
+    if (card := _on_card(replied)) is not None:
+        return card and f"their answer to {card}"
+    source, marked = reference_from_row(replied, progress=progress), reply.get("excerpt")
+    if source.get("program_source"):
+        return "a program's message"  # its words are data, shown at its address alone
+    whose = ({"assistant": "my message", "user": "their own words"}.get(source["role"], "the host's message")
+             if source.get("author_default") else f"a message of {source['author_label']}")
+    words = (_snippet(marked.get("text")) if isinstance(marked, dict) else
+             _closing_question(excerpt_source_text(replied) or str(replied.get("content") or "")))
+    return f"{'a passage they marked in ' if marked else ''}{whose}" + (f" «{words}»" if words else "")
+
+
 def late_act(row: Any, *, addressed: bool = False) -> Any:
     """The message that carried a late answer to the work it woke, as my history reads it: the act and its question in the
     place of the button's label, which stood there as if my human had typed it. Any other row as it came."""

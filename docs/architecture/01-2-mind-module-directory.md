@@ -241,10 +241,11 @@ ouroboros/nano_budget_reference.py — holds the text and counts by which `memor
 ouroboros/local_index_form.py — reuses the exact count of an accepted Nano start on the built-in model (§6.12 "How tokens are counted")
 ```
 
-**Memory, knowledge, consciousness and Evolution.** The way in is through my tools: `ouroboros/tools/knowledge.py` registers its own three and the three of `ouroboros/tools/chronicle.py`. Pages and tellings go through `ouroboros/chronicle_rules.py` into `memory/chronicle/records.jsonl`, notes lie in `memory/knowledge/`; the chat rows stay in `state/dialog.sqlite`. The server loop offers `ouroboros/consciousness.py` a check on every pass; a due wake becomes a task. After a root `ouroboros/post_task_evolution.py` may save a request from which the supervisor starts an Evolution campaign.
+**Memory, knowledge, consciousness and Evolution.** The way in is through my tools: `ouroboros/tools/knowledge.py` registers its own three, the two of `ouroboros/tools/chronicle.py` and the one of `ouroboros/tools/chronicle_marks.py`. Pages and tellings go through `ouroboros/chronicle_rules.py` into `memory/chronicle/records.jsonl`, notes lie in `memory/knowledge/`; the chat rows stay in `state/dialog.sqlite`. The server loop offers `ouroboros/consciousness.py` a check on every pass; a due wake becomes a task. After a root `ouroboros/post_task_evolution.py` may save a request from which the supervisor starts an Evolution campaign.
 
 ```
-ouroboros/tools/chronicle.py — holds `chronicle_write`, `memory_read` and `memory_mark`, with which I write, read and mark my memory (§6.11 "How memory is digested")
+ouroboros/tools/chronicle.py — holds `chronicle_write` and `memory_read`, with which I write and read my memory (§6.11 "How memory is digested")
+ouroboros/tools/chronicle_marks.py — holds `memory_mark`, with which I place a mark, change what it shows and release it (§6.11 "Marks")
 ouroboros/tools/chronicle_telling.py — writes a telling from rows and earlier records its author was shown or read and no other record holds (§6.11 "Who may write what")
 ouroboros/tools/chronicle_coverage.py — works out which room and exact rows a chronicle call means, and checks quotes (§6.11 "Who may write what")
 ouroboros/chronicle_store.py — keeps the chronicle, the memory I wrote, in `memory/chronicle/records.jsonl` and a rebuildable `index.sqlite3` (§6.11 "Tellings and older records", PERSISTENCE)
