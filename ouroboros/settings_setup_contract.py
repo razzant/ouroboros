@@ -6,9 +6,11 @@ import json
 import math
 import os
 import re
+import time
 from hashlib import sha256
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
+from ouroboros.budget_period import month_key
 from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES, retained_tier_fact, tier_edit_facts
 from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
@@ -29,82 +31,104 @@ from ouroboros.gateway.secret_rows import mask_connections, rehydrate_connection
 from ouroboros.settings_integrity import operator_variables, skill_environ
 
 
+# The monthly sum is the owner's choice. The save that sets it writes the other three beside it, and removing the month
+# removes all four. None of them is ever read from an environment.
+MONTHLY_BUDGET_KEY = "OUROBOROS_MONTHLY_BUDGET_USD"
+BUDGET_TIMEZONE_KEY = "OUROBOROS_BUDGET_TIMEZONE"
+MONTHLY_BUDGET_SINCE_KEY = "OUROBOROS_MONTHLY_BUDGET_SINCE"
+MONTHLY_BUDGET_RAISED_AT_KEY = "OUROBOROS_MONTHLY_BUDGET_RAISED_AT"
 
-_SAVED_TOTAL_BUDGET: Dict[str, Any] = {"stamp": None, "raw": ""}
+
+class MonthlyBudget(NamedTuple):
+    """The saved monthly sum and what its save wrote beside it."""
+
+    limit_usd: float
+    zone: str  # its months turn at this zone's midnight, whatever zone the server or a reader is in
+    since: str  # the instant of the first save, ISO-8601 UTC as written
+    raised_at: str  # the instant of the last save that raised the sum
 
 
-def _saved_total_budget() -> Optional[str]:
-    """The owner's CURRENT saved ``TOTAL_BUDGET``, "" when the verified document has none, None when no verified
-    document answers (a missing file, a refused pin, a failed read).
+class _SavedLimits(NamedTuple):
+    """The money limits of one verified settings document, with the stamp of the file they were read from."""
 
-    ``TOTAL_BUDGET`` is an immediate setting, but a worker process re-projects the
+    stamp: Tuple[Any, ...] = ()
+    total: str = ""
+    monthly: Optional[MonthlyBudget] = None
+
+
+_SAVED_LIMITS = _SavedLimits()
+
+
+def _monthly_of(document: Mapping[str, Any]) -> Optional[MonthlyBudget]:
+    """A finite sum above zero is a month; an absent key, ``unlimited`` or a damaged value is none."""
+    from ouroboros.client_surface import normalize_timezone_name
+
+    amount, zone, since, raised_at = (str(document.get(key) or "").strip() for key in (
+        MONTHLY_BUDGET_KEY, BUDGET_TIMEZONE_KEY, MONTHLY_BUDGET_SINCE_KEY, MONTHLY_BUDGET_RAISED_AT_KEY))
+    try:
+        limit = float(amount)
+    except ValueError:
+        return None
+    if not math.isfinite(limit) or limit <= 0:
+        return None
+    return MonthlyBudget(limit, normalize_timezone_name(zone) or "UTC", since, raised_at)
+
+
+def _saved_limits() -> Tuple[_SavedLimits, bool]:
+    """The money limits of the owner's CURRENT saved document, and whether that document answered this time.
+
+    They are immediate settings, but a worker process re-projects the
     settings document into its environment only when a task STARTS, so for the
     hours a task runs that environment answers with the budget of its first
     minute: an owner who topped the budget up mid-run watched the task stop at
     the old number. The document itself is the one channel every process already
     shares (``loop_tool_execution._get_tool_timeout`` reads it through the
-    loader on every tool call; the MCP reload stat-gates it), so the resolver asks
-    it first. The read is unlocked (saves are
+    loader on every tool call; the MCP reload stat-gates it), so it is asked
+    first, for all the limits at once. The read is unlocked (saves are
     atomic, and only writers need the settings lock) and re-parses only when the
-    file changed, so a reservation costs one ``stat``; any failure -- a missing
-    file, a refused integrity pin -- leaves the environment answering, because a
-    settings hiccup must never become a money-path exception."""
+    file changed, so a reservation costs one ``stat``.
+
+    A missing file, a refused integrity pin or a failed read is ``False`` and is
+    never remembered, because a settings hiccup must never become a money-path
+    exception nor a sticky answer. Beside it stand the values this process last
+    verified of this same file: the total leaves such a moment to the
+    environment (the last verified projection of the document), the month, which
+    no environment holds, goes on as last verified."""
+    global _SAVED_LIMITS
     from ouroboros import config
     from ouroboros.settings_integrity import read_settings_json_verified
 
-    path = config.SETTINGS_PATH
+    path, kept = config.SETTINGS_PATH, _SAVED_LIMITS
+    if kept.stamp[:1] != (str(path),):
+        kept = _SavedLimits()  # another document's values answer for nothing here
     try:
         found = path.stat()
     except OSError:
-        return None
+        return kept, False
     stamp = (str(path), found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size)
-    if _SAVED_TOTAL_BUDGET["stamp"] != stamp:
+    if kept.stamp != stamp:
         try:
             document = read_settings_json_verified(path)
         except Exception:
-            # Never remembered: a refused pin or a transient read error must not
-            # become a sticky answer; the environment (the last verified
-            # projection of this same document) answers until a read succeeds.
-            return None
+            return kept, False
         if not isinstance(document, dict):
             # Without a pin the verified reader answers None for an absent,
             # unreadable or undecodable file instead of raising: the same
-            # failure, the same rule -- the environment answers, nothing is kept.
-            return None
+            # failure, the same rule.
+            return kept, False
         saved = document.get("TOTAL_BUDGET")
-        _SAVED_TOTAL_BUDGET.update(stamp=stamp, raw="" if saved is None else str(saved).strip())
-    return str(_SAVED_TOTAL_BUDGET["raw"])
+        _SAVED_LIMITS = kept = _SavedLimits(stamp, "" if saved is None else str(saved).strip(), _monthly_of(document))
+    return kept, True
 
 
-def resolve_total_budget_usd() -> Optional[float]:
-    """The effective global money limit, or None when the owner set no limit.
-
-    Lives beside this setting's owner-facing declaration below, because the
-    question it answers is what the declared default MEANS at runtime. Every
-    reader used to invent its own fallback for an absent key and they disagreed
-    threefold on the same install ($1, no limit at all, $200): the same machine
-    could reject a task at round one on the loop's money axis while the ledger
-    fence still allowed $200 of work. An absent key is not an owner decision,
-    so absence (no saved value and no launch variable) resolves to the product
-    default here. A non-positive value IS an owner decision and keeps its
-    historical meaning of no finite global budget.
-
-    A run cap a launcher set BEFORE settings load (``review_run_isolation``; its one
-    producer is the isolated contributor review lane) is that process tree's whole
-    global limit and the saved document is not consulted: the isolated ledger
-    starts empty, so a saved lifetime budget would otherwise become a fresh
-    allowance there. An unreadable cap is a zero allowance, never "no limit".
-    """
-    run_cap = run_cap_from_env()
-    if run_cap is not None:
-        return run_cap
-    raw = _saved_total_budget()
+def _total_budget(saved: _SavedLimits, answered: bool) -> Optional[float]:
+    raw = saved.total if answered else ""
     if not raw:
         # A verified document without the key ("") leaves it to an operator's own launch variable, one a save
         # shadowed included, never to this process tree's projection of an earlier save
         # (``settings_integrity.skill_environ``, as the server reads it after an Undo); with no verified document
-        # (None) the environment answers as it is (a launch-only install, the last verified projection).
-        raw = str((os.environ if raw is None else skill_environ()).get("TOTAL_BUDGET", "") or "").strip()
+        # the environment answers as it is (a launch-only install, the last verified projection).
+        raw = str((skill_environ() if answered else os.environ).get("TOTAL_BUDGET", "") or "").strip()
     default = float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
     if not raw:
         return default
@@ -115,6 +139,67 @@ def resolve_total_budget_usd() -> Optional[float]:
     if not math.isfinite(value):
         return default
     return value if value > 0 else None
+
+
+def saved_total_budget_usd() -> Optional[float]:
+    """The total budget itself, whether or not a month rules: the limit that belongs beside all-time spending.
+    None when the owner set no limit.
+
+    Lives beside this setting's owner-facing declaration below, because the
+    question it answers is what the declared default MEANS at runtime. Every
+    reader used to invent its own fallback for an absent key and they disagreed
+    threefold on the same install ($1, no limit at all, $200): the same machine
+    could reject a task at round one on the loop's money axis while the ledger
+    fence still allowed $200 of work. An absent key is not an owner decision,
+    so absence (no saved value and no launch variable) resolves to the product
+    default here. A non-positive value IS an owner decision and keeps its
+    historical meaning of no finite global budget.
+    """
+    return _total_budget(*_saved_limits())
+
+
+def monthly_budget() -> Optional[MonthlyBudget]:
+    """The monthly sum that rules now; None while none is set and under an isolated run's own cap.
+
+    A failed read of the document keeps the month this process last verified. The total's answer to such a moment, the
+    environment, would measure all-time spending against a total nobody raises any more once a month is set, and
+    would stop paid work until the next month over one unlucky read (Windows: a file opened while a writer replaces it).
+    """
+    return None if run_cap_from_env() is not None else _saved_limits()[0].monthly
+
+
+def budget_month(now: Optional[float] = None) -> str:
+    """The month whose money the limit in force counts, ``"2026-12"`` in the zone the sum was set in; ``""`` while no
+    month rules and all-time spending counts. The clock names it at each question, so nothing runs on the first."""
+    monthly = monthly_budget()
+    return "" if monthly is None else month_key(time.time() if now is None else now, monthly.zone)
+
+
+def resolve_total_budget_usd() -> Optional[float]:
+    """The effective global money limit, or None when the owner set no limit.
+
+    While a monthly sum is set it takes the place of the total budget, and the limit
+    counts one month's money instead of all of it (``budget_month``). The usage store
+    measures its global spend the same way (``usage_days.DayReads.limit_bucket``), so
+    a reader that pairs the two needs to know nothing of months.
+
+    A run cap a launcher set BEFORE settings load (``review_run_isolation``; its one
+    producer is the isolated contributor review lane) is that process tree's whole
+    global limit and the saved document is not consulted: the isolated ledger
+    starts empty, so a saved budget would otherwise become a fresh
+    allowance there. An unreadable cap is a zero allowance, never "no limit".
+    """
+    run_cap = run_cap_from_env()
+    if run_cap is not None:
+        return run_cap
+    saved, answered = _saved_limits()
+    return saved.monthly.limit_usd if saved.monthly else _total_budget(saved, answered)
+
+
+def limit_identity() -> Tuple[Optional[float], str]:
+    """What an answer held about the limit has to match to be used again: the limit and the month it counts. The number
+    alone does not tell December's $200 from January's."""
+    return resolve_total_budget_usd(), budget_month()
 
 
 def _rows(keys: tuple[str, ...], specs: tuple[tuple[Any, ...], ...]) -> list[dict]:

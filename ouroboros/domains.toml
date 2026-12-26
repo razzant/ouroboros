@@ -1080,6 +1080,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/settings_launch_inputs.py" = "D12"
 "ouroboros/review_run_isolation.py" = "D12"
 "ouroboros/settings_setup_contract.py" = "D12"
+"ouroboros/budget_period.py" = "D12"  # the calendar of the monthly limit that settings_setup_contract resolves; a leaf
 "ouroboros/shell_parse.py" = "D13"
 "ouroboros/size_ratchet_manifest.py" = "D10"
 "ouroboros/skill_dependencies.py" = "D14"
