@@ -337,6 +337,77 @@ def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side():
     assert seen == {"both sides", "words older than the paste", "the whole talk of a silent room"}, seen
 
 
+def ordinary_install():
+    """Twenty finished works here by their gists, thirty tellings with a lead, one with a quote of my human's, and ten other
+    conversations with a message of theirs in each."""
+    lane = []
+    for n in range(20):
+        row = syn.spoken(n, "ouroboros", 2_400)
+        gist = {"summary": f"Work {n} is done and nothing waits.", "ts": row["ts"], "address": row["address"], "room_id": "1"}
+        lane.append({**row, "task_id": f"w{n}", "work_id": f"w{n}", "gist": gist})
+    story = syn.placed_pages(30, 1_500)
+    story[4]["quotes"] = [{"speaker": "human", "address": "row:1@q", "text": "Keep this decision of mine word for word."}]
+    return syn.snapshot(room_facts=syn.room(lane1=lane), story=story,
+                        conversations=[syn.conversation(n, notes=1, words=1, word_chars=900, owner=True) for n in range(10)])
+
+
+def test_just_past_my_shortest_tellings_my_story_and_the_works_of_the_room_still_stand_in_brief():
+    """A start one token too tight for my tellings lost them all at once: my story became one line of count and the finished
+    works of the room its range, while old replies came back whole. Each stands in brief while that takes no more than an
+    equal part of the room. My human's quotes on my records stand while anything else can give way, and the beginning of
+    a request changes only where my story goes from one of its forms to another, not from size to size."""
+    snapshot = ordinary_install()
+    lane, telling, texts = snapshot.room["lane1"], tokens(snapshot, mf.telling_level(snapshot)), []
+    for bound in range(telling - 1, telling * 2 // 5, -100):
+        level = mf.fit_memory_view(snapshot, frame(bound))
+        room, story = mv.render_room(snapshot, level), mv.render_story(snapshot, level)
+        assert tokens(snapshot, level) <= bound and "Keep this decision of mine word for word." in story
+        if bound > telling * 9 // 10:
+            assert lane[-1]["line"] in room, bound
+            assert all(row["line"] in room or row["gist"]["summary"] in room for row in lane), bound
+            assert all(f"Page {n}." in story for n in range(30)), bound
+        texts += [story] if story not in texts else []
+    assert len(texts) <= 3, len(texts)
+
+
+def test_a_last_reply_too_large_for_the_start_comes_back_for_the_window_without_the_ones_before_it():
+    """What the replies before it weigh is spent on nothing while the last one still stands by the gist of the work: they
+    would return with it, and then the window held neither."""
+    before, last = syn.spoken(1, "ouroboros", 20_000), dict(syn.spoken(2, "ouroboros", 80_000), protected_reply=True)
+    gist = {"summary": "The count is done.", "ts": last["ts"], "address": last["address"], "room_id": "1"}
+    lane = [{**row, "task_id": "w1", "work_id": "w1", "gist": gist} for row in (before, last)]
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=lane))
+    least = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0, 0)))
+    level = mf.fit_memory_view(snapshot, frame(least + 6_000, least + 21_000))
+    room = mv.render_room(snapshot, level)
+    assert last["line"] in room and before["line"] not in room and tokens(snapshot, level) <= least + 21_000
+
+
+def test_a_few_words_elsewhere_stand_where_the_line_on_reading_their_addresses_costs_more():
+    """Two short messages of my human's in another conversation: with both by their addresses the view needs a line on how
+    these read, and was larger than with the words. A start that fitted went on to its last forms."""
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=[syn.spoken(1, "ouroboros", 4_000)]), story=syn.placed_pages(6, 1_500),
+                            conversations=[syn.conversation(0, notes=1, words=2, word_chars=100, owner=True)])
+    words = [word["id"] for word in snapshot.conversations[0]["rooms"][0]["words"]]
+    least = mf.fit_memory_view(snapshot, frame(0, 0))
+    named = mf.level_with(snapshot, least, [f"F7:{ident}" for ident in words], owner_note=True)
+    assert not set(words) & set(dict(least.addressed).get("F7", ())) and tokens(snapshot, least) < tokens(snapshot, named)
+
+
+def test_a_chosen_low_that_the_window_itself_cuts_shares_the_room_by_turns_too():
+    """My human's Low takes nothing below my tellings. Where the window cannot hold even those, it is the same shortage as in
+    a Max it lowered, and the same rule: the fresh end of the talk stands whole beside the rest."""
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 4_000) for i in range(200)]),
+                            conversations=[syn.conversation(i, notes=1, words=1, word_chars=4_000, owner=True) for i in range(200)])
+    for owner_mode in ("low", "max"):
+        shown = mf.render_view_for_mode(snapshot, mode="low", owner_mode=owner_mode, window_tokens=400_000, known_window=True,
+                                        output_reserve=65_536, ratio=1, non_memory_tokens=170_000)
+        gone = {ident.removeprefix("bare:") for _step, ids in shown.level.addressed for ident in ids}
+        lane, theirs = snapshot.room["lane1"], [group["rooms"][0]["words"][0] for group in snapshot.conversations]
+        back = [sum(mf.view_tokens(row["line"]) for row in side if row.get("id", row["address"]) not in gone) for side in (lane, theirs)]
+        assert min(back) > 10_000 and abs(back[0] - back[1]) < 15_000 and lane[-1]["line"] in shown.room, (owner_mode, back)
+
+
 def test_floor_fact_records_index_runs_against_its_element_order():
     """One representation of the selected forms: index runs in each step's element order, of the forms the fact names,
     exact for a give-back hole and for the mind's selection (F5l to F5, F8 labels to F8a); a fact written before the

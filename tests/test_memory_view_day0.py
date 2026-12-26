@@ -27,7 +27,9 @@ One section moved once more that day, compared line by line: where Low cuts for 
 the room kept for the work instead of in a range line (``main.fit.low.max``). The 42 sections that hold a mark or a page
 moved last, compared line by line: a mark names its target in words before who placed it, the marks stand under a heading
 that says whose words they stand on, and a page's own fact names the marks it met (``coverage_facts.mark_ids``) where it
-counted them. Nothing else moved.
+counted them. Nothing else moved. Three moved after them, compared line by line: in a frame without any room one message of
+my human's from another room stands in words, since a line on how to read its address would cost more than it saves
+(``alpha.fit.low.max``, ``alpha.fit.low.low``, ``alpha.fit.nano.nano``).
 """
 from __future__ import annotations
 
@@ -72,8 +74,8 @@ DAY0 = {
     "alpha.at.remote_all": "c8f73d4cc500e72174d1", "alpha.at.remote_last": "83f3e580cab7a8df6249",
     "alpha.at.story_openings": "49babf98f3e52425adb6", "alpha.at.remote_count": "39a6cb3f3adb382728f1",
     "alpha.at.story_count": "f638cf4dc96cd93f9f41", "alpha.at.owner": "95fa5c50527df68eaf48",
-    "alpha.fit.max.max": "908c3a1f06243b6431a1", "alpha.fit.low.max": "00217e608bcd2c50d210",
-    "alpha.fit.low.low": "c283e23e760b521a2e54", "alpha.fit.nano.nano": "a459b42d332912506c45",
+    "alpha.fit.max.max": "908c3a1f06243b6431a1", "alpha.fit.low.max": "d657a5982801953aa2e0",
+    "alpha.fit.low.low": "2195a141df8b9cf3ece7", "alpha.fit.nano.nano": "ac010960fd5bbe72dc2e",
     "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "8191259cf7419b0d5d00",
     "child.at.story_openings": "84cbce369598c9310a35", "child.at.story_count": "b6ed5b542f738e2ec8b4",
     "child.fit.max.max": "e8729b219b71b65ea030", "child.fit.low.max": "1364bff2d6aa68a2541f",

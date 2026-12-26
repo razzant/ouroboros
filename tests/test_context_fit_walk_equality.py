@@ -381,11 +381,12 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account steps to its first
 # sentence as the pages beside it do (owner, 22.12.2026) and its heading no longer says "across rooms"; the note names no
 # ledger of its own; a mark names its target before who placed it, under a heading of whose words it is about, which costs two
-# more lines. Re-derived together, from the render without the memo.
-ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 228}, "by_budget": 425,
-                   "note": "8d55ee5f2bb4fe66dde368ba532b759311c07b6d2429c52fe48a64f5c38f770b",
-                   "facts": "3f0ee67b4a05bc5e99edad5d3d49e2f4c9b1e2f8d9477e1afb73396aa25f369e",
-                   "room": "5b726ca53362741ff9acb7d8c487ca1d9ca8d6f37ab6f3a346e3a072ca7cb025"}
+# more lines; the room is too tight for my tellings, so what it holds comes back by turns, and seven forms fewer stay.
+# Re-derived together, from the render without the memo.
+ONE_SHOT_RENDER = {"steps": {"F1": 163, "F6g": 220, "F5l": 35}, "by_budget": 418,
+                   "note": "320038f07add3bb927fae14b5e60ea472a85daa027dedd345cdf570a4b3a309f",
+                   "facts": "02a55626f7f790152e67b3c1e8b4bc740842aa9e107f9149776e1c7ce6e2e577",
+                   "room": "b4fe6fcb3b6e55202b7612a7461f39e9392ba7bdd6cf1324bbde3dbf6a2b541d"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():

@@ -605,8 +605,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     last = {(step, ident) for step, ident, *_ in uncovered}
     added = []
     counted_groups = {i for s, i in old if s == "F6a" and i != "unread"}
-    # Past my shortest tellings every form but a quote is taken, and what the room holds comes back by turns. Only the
-    # window goes there, never a target I hold above it, and a measure says so, never an estimate.
+    # Past my shortest tellings, where only the window or the target of a chosen Nano goes, every form but a quote is taken
+    # and what the room holds comes back by turns. A measure says when, never an estimate.
     limit, turns = target if floor is None else floor_bound, False
     for step, ident, whole, short in elements:
         pair, stage = (step, ident), table.stages[step, ident]
@@ -655,8 +655,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
         if step == "F6a" and ident != "unread":
             counted_groups.add(ident)
     current = measure(level(taken))
-    current = (by_turns(snapshot, table, taken, added, limit, current, level, measure, view_tokens) if turns else
-               restore(snapshot, table, taken, added, target, current, level, measure, view_tokens))
+    current = (by_turns if turns else restore)(snapshot, table, taken, added, limit if turns else target, current, level, measure, view_tokens)
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
