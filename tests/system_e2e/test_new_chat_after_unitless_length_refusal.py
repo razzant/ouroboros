@@ -62,7 +62,7 @@ keep ``CLEARANCE`` on both sides, and B1's form at that rung (133,927, or 8,732 
 so no fixed line can sit between those two forms for both rooms. What M witnessed is kept where sizes are exact,
 in the real in-process episode of
 ``tests/test_context_refusal_passes.py::test_first_contact_preference_reaches_the_next_real_chat_request[maps]``: the
-books rung is the first accepted request of the walk, and the next fresh chat starts in Low, temporarily, for the
+books rung is the first accepted request of the walk, and the next fresh chat starts in Low for this
 window, with the Map at its parts, every telling and the same tools. N's walk below shows the same ladder on the
 wire, refused at every rung.
 

@@ -991,7 +991,7 @@ def test_a_recorded_refusal_lowers_a_first_send_only_where_the_map_can_step(seam
 @pytest.mark.parametrize("early_key,late_key", [("a", None), ("b", "a"), ("a", "b")],
                          ids=["known-window-one-read", "unknown-window-adopts-hint", "unknown-window-drops-old-hint"])
 def test_start_hint_uses_only_the_final_horizon_binding(seam, tmp_path, monkeypatch, early_key, late_key):
-    """A start a recorded refusal lowered (the Body Map at its parts, every telling kept) is Low, temporarily, for the
+    """A start a recorded refusal lowered (the Body Map at its parts, every telling kept) is Low for this
     window, its cause that refusal, which stated no window. M2 still reads an unknown window again; a second usable
     route answer at the same size/cap nevertheless changes where the start hint must be read."""
     from ouroboros import context_fit as cf, context_view_facts as facts
@@ -1046,7 +1046,7 @@ def test_start_hint_uses_only_the_final_horizon_binding(seam, tmp_path, monkeypa
 
 
 def test_a_window_lowered_start_keeps_its_cause_beside_an_advisory_memory_fold(seam, tmp_path, monkeypatch):
-    """The known window cannot hold the Max frame even with no memory (cause route), so it runs in Low, temporarily,
+    """The known window cannot hold the Max frame even with no memory (cause route), so it runs in Low for this window,
     with the Body Map at its parts and addresses; the remembered refusal can only choose extra memory folds there.
     Stimulus: a Body Map larger than the window beside its short parts form and a reader for its full text (the
     resident books' successor of "the window takes the whole books")."""

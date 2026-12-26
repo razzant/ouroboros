@@ -255,7 +255,7 @@ def test_my_ask_decides_the_next_request_and_without_it_the_low_and_its_room_sta
     assert (start.model, start.mode, start.told) == ("primary", "max", "max") and LONG in start.text and SHORT in start.text
     assert (moved.model, moved.route, moved.mode, moved.profile, moved.account) == (
         "small", "small-route", "low", "task_local_low", "auto")
-    assert moved.told.startswith("low, temporarily") and moved.system != start.system
+    assert moved.told.startswith("low for this window") and moved.system != start.system
     assert LONG in moved.text and SHORT in moved.text and TOLD not in moved.text
     assert (folded.model, folded.account) == ("small", "auto") and NOTE in folded.text and LONG not in folded.text
     assert TOLD not in folded.text and work.refused == [] and len(work.sent) == 3
@@ -290,7 +290,7 @@ def test_unbound_claudexor_auto_sends_the_folded_low_when_max_is_asked(work, mon
     assert (moved.model, moved.mode, moved.profile, moved.account) == ("small", "low", "task_local_low", "auto")
     assert LONG in moved.text and SHORT in moved.text
     assert (folded.model, folded.mode, folded.profile, folded.account) == ("small", "low", "task_local_low", "auto")
-    assert folded.told.startswith("low, temporarily")
+    assert folded.told.startswith("low for this window")
     assert any((meta := _capsule_metadata(row)[1]) and meta.get("authorship") == "actor"
                and NOTE in row["content"][0]["text"] for row in folded.rows)
     assert LONG not in folded.text and SHORT not in folded.text
@@ -331,7 +331,7 @@ def test_the_send_seam_sends_the_low_fold_when_the_final_request_no_longer_leave
     _start, moved, sent = work.start().sends(_move("small"), _fold("fold", MAX_RETURN), DONE)
     assert [physical.rendered_mode for physical in work.refused] == ["max"] and len(added) == 1
     assert (sent.model, sent.route, sent.mode, sent.profile) == ("small", "small-route", "low", "task_local_low")
-    assert sent.told.startswith("low, temporarily") and sent.system == moved.system
+    assert sent.told.startswith("low for this window") and sent.system == moved.system
     assert GROWTH.strip() in sent.text and NOTE in sent.text and LONG not in sent.text
     assert TOLD in sent.text and "did not go on this attempt: as it went out it needed" in sent.text
     assert getattr(work.ctx, "_max_wish", None) is None and work.ctx.active_context_mode == "low"
@@ -355,7 +355,7 @@ def test_an_ask_goes_only_to_the_recipient_of_the_view_i_saw(work, change):
     assert moved.account == "api:small#rev-1"
     assert (sent.model, sent.account) == (("small", "api:small#rev-2") if change == "account" else ("other", ""))
     assert [physical.rendered_mode for physical in work.refused] == ["max"]
-    assert (sent.mode, sent.profile) == ("low", "task_local_low") and sent.told.startswith("low, temporarily")
+    assert (sent.mode, sent.profile) == ("low", "task_local_low") and sent.told.startswith("low for this window")
     assert NOTE in sent.text and LONG not in sent.text
     assert TOLD in sent.text and "did not go on this attempt: it was not bound for the connection and account I asked on" in sent.text
     assert getattr(work.ctx, "_max_wish", None) is None and work.ctx.active_context_mode == "low"
@@ -515,7 +515,7 @@ def test_a_cold_restore_brings_my_forms_and_my_ask_to_the_new_context(work, tmp_
         lambda _kwargs: call("compact_context", {"restore_unit_refs": [refs]}, "restore"), DONE])
     assert tuple(pages) in walks[before:]  # the restore's own fit walked with the forms it kept
     assert (first.model, first.route, first.mode, first.profile) == ("small", "small-route", mode, profile)
-    assert first.told == "max" if asked else first.told.startswith("low, temporarily")
+    assert first.told == "max" if asked else first.told.startswith("low for this window")
     assert _pointer(pages[0]) in json.dumps(first.system) and PAGE not in json.dumps(first.system)
     assert "continued from its saved owner wait" in first.text and NOTE in first.text
     assert f"{KEPT}{retired}." in first.text and first.text.count(KEPT) == 1 and TOLD not in first.text
@@ -594,7 +594,7 @@ def test_a_stepped_down_start_never_sends_a_max_labeled_low(work):
     assert LONG in moved.text and SHORT in moved.text and work.page not in low and detail not in low
     assert NOTE in decided.text and LONG not in decided.text and SHORT not in decided.text  # the ask's own fold applied
     assert (decided.model, decided.mode, decided.profile) == ("small", "low", "task_local_low")
-    assert decided.system == moved.system and decided.told.startswith("low, temporarily")
+    assert decided.system == moved.system and decided.told.startswith("low for this window")
     assert TOLD in decided.text and "is not taken on this request" in decided.text
     # The start's own reason: all but my memory fits there, the Map whole; with my shortest telling beside it, it does not.
     assert f"(cause: memory), and the window holds {WINDOWS['small']:,}" in decided.text
@@ -1921,7 +1921,7 @@ def test_the_round_limits_last_request_carries_the_max_i_asked_back_in_one_send(
     assert "[ROUND_LIMIT]" in final.text and "[ROUND_LIMIT]" not in folded.text
     assert (final.model, final.mode, final.profile, final.system) == ("small", "max", "owner_max", start.system)
     rows, earlier = _facts(final.rows), _facts(folded.rows)
-    assert rows[:-1] == earlier and folded.told.startswith("low, temporarily")
+    assert rows[:-1] == earlier and folded.told.startswith("low for this window")
     assert earlier[-1].startswith(f"[CONTEXT_FACTS] round 3 of 3 max | mode {folded.told} |")
     assert rows[-1].startswith("[CONTEXT_FACTS] round 4 | mode max |") and final.told == "max"
     assert retired[-1] == work.ctx.messages[0] != retired[-2] and rails == ["round_limit"]
@@ -2414,7 +2414,7 @@ def test_a_max_and_its_low_share_the_two_attempts_of_their_call(work, monkeypatc
         assert (went.mode, went.account, low.mode, low.account) == ("max", "api:small#rev-1", "low", "api:small#rev-2")
         assert [physical.rendered_mode for physical in work.refused] == ["max"] and len(work.sent) == 4 and ended == [1]
         assert TOLD in low.text and "did not go on this attempt: it was not bound for the connection and account I asked on" in low.text
-        assert low.told.startswith("low, temporarily") and work.handled == []
+        assert low.told.startswith("low for this window") and work.handled == []
         assert went.told == "max" and (_facts(went.rows)[-1] in _facts(low.rows)) is (case == "unavailable")
     else:
         *_sent, went = work.start().sends(_move("small"), fold_then_rotate, DONE)
