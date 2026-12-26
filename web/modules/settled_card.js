@@ -7,13 +7,15 @@
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { boundActivityPreview, cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
+import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
     TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { anchorCard, placedAttempt, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
 import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
+import { endWords, settleWords } from './helper_words.js';
+import { taskReasonPhrase } from './task_reason_words.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
@@ -244,6 +246,7 @@ export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) 
     const attempt = attemptOf(detail, true) ?? -1;
     if (!record?.isSubagent || detail?.task_id !== id || !isTerminalTaskDetail(detail)
             || attempt !== selectedChildAttempt(record)) return false;
+    if (record.shortEnding) return settleChildFrom(id, detail);  // a carrier told it in short: this is the whole of it
     const prior = record.childFailure?.attempt === attempt ? record.childFailure : null;
     const next = childLineCause({ ...detail, subagent_event: detail.status }).failure;
     const sameEnding = record.finished && record.phaseEl?.dataset.phase === taskTerminalPhase(detail);
@@ -282,7 +285,7 @@ function lendEarlierWords(record, { report, childFailure: failure, phase, activi
             || reportedBy(record, selected) || record.phaseEl?.dataset.phase !== phase) return false;
     if (report.result || report.trace) record.childReport = selected;
     if (failure?.priority) record.childFailure = { attempt: selected, priority: failure.priority, source: failure.source };
-    Object.assign(record, { collapsedActivity: boundActivityPreview(activityPreview || ''), collapsedActivityLead: activityLead || '' });
+    endWords(record, { activityPreview, activityLead, attempt });
     return true;
 }
 
@@ -315,7 +318,7 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         if (!SUBAGENT_LIFECYCLE_EVENTS.has(event)) {
             return routeSubagentProgressToCard(childId, evt);
         }
-        const rawTs = tsValue || new Date().toISOString();
+        const rawTs = tsValue || (isReplayActive() ? '' : new Date().toISOString());  // a carrier's ending is not dated
         const attempt = attemptOf(evt, true);
         const projected = evt.system_type === 'subagent_terminal_notice' && attempt !== attemptOf(evt);
         const facts = { task_attempt: attempt, ...(projected && projectedNoticeFacts(evt, true)) };
@@ -329,12 +332,14 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         if (!slot) { observeChildStart(record, evt); record.paintMeta?.(); return false; }
         const filled = slot.childCauseTs && write({ ...evt, enrichChildOutput: true }, rawTs);  // an older frame's words fill its line first
         if (slot.lentCause) summary = summarizeSubagentCardFrame(evt, childId, { ...facts, ...slot.lentCause }, rawTs);
-        Object.assign(summary, slot, slot.childCauseTs && { report: undefined, fullOutput: '', truncated: false });
+        Object.assign(summary, slot, { attempt }, slot.childCauseTs && { report: undefined, fullOutput: '', truncated: false });
+        // What a carrier leaves out is no finding: the run's receipt and a cause it does not name are in the result.
+        if (evt.told_in_short) Object.assign(summary, { executorChip: undefined, ...(namesNoCause(summary.childFailure) && { childFailure: undefined }) });
         if (slot.timelineOnly) {
             summary.lent = lendEarlierWords(record, summary, attempt);
             return Boolean(summary.report && queueTaskLiveUpdate(summary, childId, rawTs));
         }
-        if (summary.terminal) subagentTerminalChildren.add(childId);
+        if (summary.terminal) { subagentTerminalChildren.add(childId); record.shortEnding = evt.told_in_short === true; }
         if (evt.system_type === 'subagent_started' && !isReplayActive()) noteChildStartAttempt(record, evt.task_attempt);
         observeChildStart(record, evt);
         noteChildFailure(record, evt, summary);
@@ -342,6 +347,12 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         return Boolean(queueTaskLiveUpdate(summary, childId, summary.childCauseTs || rawTs) || filled || reviewsChanged);
     };
 }
+
+// The carrier of a helper that has no row on its page (`task_evidence` with no tool evidence, CLIENT_CONTRACT §5) tells its
+// ending in short: its status and the facts of its cause. Its report, its run's receipt and an error's own words stay in its
+// result, so a carrier whose facts name no cause does not prove that none was recorded.
+const toldInShort = (evt) => evt.system_type === 'task_evidence' && !evt.tool_evidence;
+const namesNoCause = (failure) => ['cause_unrecorded', 'reason_undescribed'].some((code) => failure?.source.value === taskReasonPhrase(code));
 
 // Present a child's own terminal source through the existing subagent lifecycle path. The frame carries the
 // cause facts the source actually stated and only the text it actually carries: a fact or a word the source did
@@ -362,6 +373,7 @@ export function terminalChildFrame(childId, info, evt, phase = taskTerminalPhase
         // Only the text this frame carries.
         ...Object.fromEntries(['result', 'trace_summary', 'error'].filter((key) => evt[key]).map((key) => [key, evt[key]])),
         ...cardMetaKeys(evt),
+        ...(toldInShort(evt) && { told_in_short: true }),
         task_attempt: attempt, enrichChildOutput: evt.enrichChildOutput,
         // The host projects the selection from the frozen snapshot, in history and in a missed frame's detail.
         requested_executor_route: selectedRoute(evt.requested_executor_route) || undefined,
@@ -561,8 +573,9 @@ export function selectCardAttempt(record, attempt, order) {
     bindStandardRetry(record, attempt);  // a repeat said before any attempt was known belongs to the first one selected
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
         toolCalls: record.portalActivity?.tool_calls ?? (observed ? journal.displayCount : null), toolErrors: journal?.errors ?? null,
-        toolCallsAtLeast: observed && journal.atLeast ? journal.calls : null,
-        quietEffective: false, spokeElsewhere: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
+        toolCallsAtLeast: observed && journal.atLeast ? journal.calls : null, standingCause: '',
+        quietEffective: false, spokeElsewhere: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '' });
+    settleWords(record);
 }
 
 /** A live card that missed its start (the page opened while its work ran) is told its attempt by the first live body that
@@ -579,6 +592,7 @@ export function adoptCardAttempt(record, attempt, order) {
     if (noteToolAttempt(record, attempt, { order }) || followsRun(record, attempt)) sayToolCount(record);
     record.cardAttempt = attempt;
     record.attemptMetrics = {};
+    settleWords(record);
     return true;
 }
 
@@ -975,7 +989,10 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         if (stamp.attempt != null && saysStandardRetry(detail.model_execution)) retried.add(`${id}\u0000${stamp.attempt}`);
         const card = cards.get(id);
         const known = endings.get(id)?.stamp || card?.replayedEnding;
-        if ((card?.cardAttempt != null && (stamp.attempt == null || stamp.attempt < card.cardAttempt)) || olderEnding(stamp, known)) {
+        // Told in short, the very ending a helper's card shows adds nothing, and must not stand over what the card knows of it.
+        const shown = toldInShort(row) && card?.isSubagent && card.finished && card.phaseEl?.dataset.phase === phase
+            && (stamp.attempt ?? -1) === selectedChildAttempt(card);
+        if (shown || (card?.cardAttempt != null && (stamp.attempt == null || stamp.attempt < card.cardAttempt)) || olderEnding(stamp, known)) {
             addEndingRetry(card, detail);  // the repeat is the attempt's, not the ending's
             if (!endings.has(id)) endings.set(id, null);  // the already displayed ending wins this page
         } else {

@@ -27,8 +27,9 @@
 // readable in the row without a second Expand; thinking sits behind one labelled
 // disclosure; technical events are one count line whose ordered detail and source
 // downloads open with the row's own Expand; problems and unread ranges stay
-// visible. The row is host progress: it never claims the card title or collapsed
-// line (promote/human false). Consecutive silent rows of one run read as one row.
+// visible. The row is host progress: it never claims a card's title, nor a root's collapsed
+// line (promote/human false); on a helper's card its newest message is the helper's last word
+// (`newestMessage`, helper_words.js). Consecutive silent rows of one run read as one row.
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, plainActivityText, renderMarkdown } from './utils.js';
 import { taskSourceDownloadUrl } from './api_client.js';
 import { fmt, tr, tx } from './i18n.js';
@@ -260,18 +261,21 @@ function speak(activity, part, shown, speech) {
         if (speech.owners.has(scope)) return null;
         speech.owners.add(scope);
         speech.spoke.add(voice);
-        const { part: complete, activity: from } = utterance.complete;
-        return { part: complete, text: complete.text, from, updated: complete.updated === true,
-            sources: [...utterance.pieces.map((piece) => piece.from), from] };
+        const { part: complete, activity: from } = utterance.complete, pieces = utterance.pieces;
+        // `told`: the record that brought its latest words. A complete text its draft had already told brings none.
+        const told = pieces.length && pieces.map((piece) => piece.text).join('') === complete.text ? pieces.at(-1).from : from;
+        return { part: complete, text: complete.text, from, told, updated: complete.updated === true,
+            sources: [...pieces.map((piece) => piece.from), from] };
     }
     const group = utterance?.groups.find((pieces) => pieces.some((piece) => piece.part === part));
     const view = group ? group[0].part === part && joinedPieces(group) : shown;
     // Only whitespace so far (the space between words, read alone): it joins the words around it, never a row.
     if (!view || (!view.beyondPreview && !view.text.trim())) return null;
     if (part.kind === 'message') speech.spoke.add(voice);
-    if (!utterance?.abandoned || speech.owners.has(scope)) return view;
+    if (!utterance?.abandoned) return view;
+    const first = !speech.owners.has(scope);
     speech.owners.add(scope);
-    return { ...view, abandoned: true };
+    return { ...view, dropped: true, ...(first && { abandoned: true }) };
 }
 
 function projectTechnical(activity, claimed) {
@@ -462,6 +466,23 @@ export function reconcileDelegatedItems(record, interaction) {
 export function delegatedLineView(item) {
     if (item.delegatedView?.activity === item.activity) return item.delegatedView;
     return project(item.activity, [], [], []);
+}
+
+/** The newest message on a card, as its rows show it: `{ text, at, attempt }`, the time and the attempt those of the record
+ *  that brought its latest words, or null. A complete text stands whole and a draft as far as it is written; a range read
+ *  again brings nothing, and an abandoned draft, a thought, a problem or a count is no message. */
+export function newestMessage(record) {
+    const items = (record?.items || []).filter((item) => item.activity);
+    if (items.some((item) => item.delegatedView?.activity !== item.activity)) reconcileDelegatedItems(record);
+    const brought = new Map();  // a record of the run → the last message it brought words of, whichever row shows it
+    const lastSeq = ({ part, pieces }) => pieceEnd(pieces?.at(-1) || { part }) ?? -1;
+    for (const item of items) for (const shown of item.delegatedView?.parts || []) {
+        if (shown.part.kind !== 'message' || shown.dropped || !shown.text.trim()) continue;
+        const from = shown.told || shown.pieces?.at(-1).from || shown.from || item.activity, known = brought.get(from);
+        if (!known || lastSeq(shown) >= lastSeq(known)) brought.set(from, shown);
+    }
+    const last = items.findLast((item) => brought.has(item.activity));
+    return last ? { text: brought.get(last.activity).text, at: last.sourceTs, attempt: last.attempt } : null;
 }
 
 // -- presentation --------------------------------------------------------------------------
@@ -736,7 +757,7 @@ export function appendDelegatedItem(record, summary, { ts, rawTs, syntheticKey, 
         body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
         fullRef: '', truncated: false, receipt: false, ts: ts || '', sourceTs: rawTs, count: 1,
         dedupeKey: syntheticKey, lineKey: `line-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-        activity: summary.activity,
+        activity: summary.activity, attempt: summary.attempt,
     };
     record.items.push(item);
     const others = reconcileDelegatedItems(record).filter((changed) => changed !== item);

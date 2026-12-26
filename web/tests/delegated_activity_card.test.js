@@ -1,7 +1,7 @@
 // The real Chat consumer for #1350: a delegated run's typed observation lands
 // as its own row in the owning card. A child's own narration row survives it,
-// the child's title and collapsed line stay the child's, a silent stretch is
-// one row, and a root card keeps its title placeholder.
+// the child's title stays the child's and its line says what the run said last,
+// a silent stretch is one row, and a root card keeps its line and its title placeholder.
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
@@ -56,7 +56,7 @@ const record = (task, after, through, parts, extra = {}) => ({ v: 1, task_id: ta
 const silent = (task, after, through) => record(task, after, through, [], {
     technical: { count: through - after, labels: [['Read', through - after]], seqs: [[after + 1, through]] } });
 
-test('a child keeps its own narration row, title and collapsed line beside the executor rows', () => {
+test('a child keeps its own narration row and title beside the executor rows; its line says the executor\'s newest message', () => {
     const f = fixture();
     try {
         f.emit({ role: 'assistant', task_id: ROOT, content: 'Child queued', subagent_event: 'scheduled', ...lineage });
@@ -81,8 +81,8 @@ test('a child keeps its own narration row, title and collapsed line beside the e
             delegated_activity: record(KID, 0, 15, said.parts, { technical: { count: 13, labels: [['Read', 13]],
                 seqs: [[1, 3], [6, 15]] } }), ...lineage }, 5);
         assert.equal(f.rows(KID).length, before + 2, 'a re-read range adds no visible row');
-        assert.equal(f.activity(KID), 'Watching the delegated run.', 'executor rows never take the collapsed line');
-        assert.equal(f.title(KID), title, 'nor the child title');
+        assert.equal(f.activity(KID), 'Tracing the Telegram consumer.', 'its thinking, its tools and a re-read say no newer word');
+        assert.equal(f.title(KID), title, 'the child\'s title is none of the executor\'s');
     } finally { f.close(); }
 });
 
@@ -91,13 +91,13 @@ test('a root card shows the executor row without letting a problem finish the ta
     try {
         f.census([{ activity_id: ROOT, chat_id: 1, kind: 'managed_task', phase: 'working' }]);
         f.emit({ task_id: ROOT, content: 'plain host note', narration: false });
-        const title = f.title(ROOT);
+        const title = f.title(ROOT), line = f.activity(ROOT);
         f.emit({ task_id: ROOT, content: '💬 🛰 delegated run run-9 @seq 3', narration: false,
             delegated_activity: record(ROOT, 0, 3, [{ kind: 'problem', actor: 'claude/a01', label: 'Bash', text: 'exit 1', seq: 3 }]) }, 1);
         f.emit({ task_id: ROOT, content: '💬 🛰 delegated run run-9 @seq 5', narration: false,
             delegated_activity: record(ROOT, 3, 5, [{ kind: 'message', actor: 'claude/a01', text: 'exit 1', seq: 5 }]) }, 2);
         assert.equal(f.rows(ROOT).length, 3, 'each observation keeps its own row even when words repeat');
         assert.notEqual(f.card(ROOT).dataset.finished, '1', 'a failed step is not a finished or failed task');
-        assert.equal(f.title(ROOT), title);
+        assert.deepEqual([f.title(ROOT), f.activity(ROOT)], [title, line], 'a root\'s own words stay its own');
     } finally { f.close(); }
 });
