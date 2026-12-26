@@ -28,6 +28,13 @@ def render_image_placeholders(rows, *, reader_available=True):
             if isinstance(row.get('content'), list) else row for row in rows]
 
 
+def attached_captions(row):
+    """The caption of each picture a tool attached in ``row``; none for any other row."""
+    from ouroboros.context_renewal import _image_attachment
+
+    return [block['_caption'] for block in row['content'] if block.get('_caption')] if _image_attachment(row) else []
+
+
 def image_positions(messages):
     return [(mi, bi) for mi, row in enumerate(messages) if isinstance(row.get('content'), list)
             for bi, block in enumerate(row['content'])

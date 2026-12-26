@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import copy
 import errno
+import logging
 import uuid
 
+log = logging.getLogger(__name__)
 POLICY = "immutable-named-evidence-v1"
 GENERATION = uuid.uuid4().hex
 
@@ -183,3 +185,18 @@ def record_fact_snapshot(root, entry, fact_snapshot):
     outcome = {**copy.deepcopy(attempt), "fact_snapshot": fact_snapshot}
     return custody.emit(root, custody.COLLECTION_ATTEMPTED,
                         {"run_id": entry.run_id, "task_id": entry.task_id, "outcome": outcome})
+
+
+def refresh_after_absence(root, entry) -> None:
+    """A run closed as absent is never collected, so its closure brings up to date the capture that an ended helper owes
+    for the folder the run wrote in place. Best effort, outside the closure's decision lock: the capture takes its own
+    task custody, and what it cannot do now the parent's apply still does."""
+    from ouroboros.delegate_directory import is_in_place_run
+    from ouroboros.headless import refresh_in_place_native_capture
+
+    if not is_in_place_run(entry):
+        return
+    try:
+        refresh_in_place_native_capture(root, entry)
+    except Exception:
+        log.warning("The capture owed after absent run %s was not refreshed", entry.run_id, exc_info=True)

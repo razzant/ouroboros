@@ -2,9 +2,15 @@
 import { apiClient } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, fmtInto } from './i18n.js';
+import { SOURCE_GUIDE_HTML } from './settings_policy.js';
 import { setResult } from './ui_primitives.js';
 
 export const GITHUB_CODE_PATH = 'accounts/github-code';
+
+const CHECKOUT_LEAD = 'Keep your changes to Ouroboros on this computer or in a GitHub repository you choose.';
+// An installed package has no Git to connect: its page says where a code copy works, and which one is saved.
+const PACKAGE_LEAD = 'This installation runs from a Python package. To keep changes to Ouroboros’s code in GitHub, '
+    + `run Ouroboros from a separate source checkout. ${SOURCE_GUIDE_HTML}`;
 
 // What went wrong: the server's sentence or the browser's words (marked), the page's own as its words.
 const failureOf = (error, otherwise) => ({ text: error?.body?.error || error?.message || otherwise,
@@ -18,7 +24,7 @@ function isWholeStatus(state) {
 }
 
 export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = {}) {
-    root.innerHTML = `<p class="settings-page-lead">Keep your changes to Ouroboros on this computer or in a GitHub repository you choose.</p>
+    root.innerHTML = `<p class="settings-page-lead">${CHECKOUT_LEAD}</p>
         <section class="ui-card settings-card">
             <p class="settings-card-lead" data-github-copy-current role="status"></p>
             <div class="settings-toolbar"><button type="button" class="btn btn-default" data-github-copy-local disabled>Keep only on this computer</button>
@@ -41,6 +47,7 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
             <p class="settings-card-note">Ask Ouroboros to prepare a specific change as a contribution. A public branch or pull request is a separate action and does not need to be your code copy.</p>
             <a class="consciousness-inline-link ui-hit-area" href="https://github.com/razzant/ouroboros/blob/ouroboros/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contribution guide</a>
         </section>`;
+    const lead = root.querySelector('.settings-page-lead');
     const current = root.querySelector('[data-github-copy-current]');
     const result = root.querySelector('[data-github-copy-result]');
     const form = root.querySelector('[data-github-copy-form]');
@@ -98,6 +105,15 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
         revokeApproval();
         return false;
     }
+    /** A restart can put a package behind this page or a checkout back. A read that finds the same kind leaves the
+     *  words and a focused link as they are; a typed draft waits in the hidden form. */
+    function paintKind(packaged) {
+        if (form.hidden === packaged) return;
+        lead.innerHTML = packaged ? PACKAGE_LEAD : CHECKOUT_LEAD;
+        form.hidden = local.parentElement.hidden = packaged;
+        showResult();
+        setResult(localResult);
+    }
     async function read(afterSave = false) {
         const number = ++readNumber;
         if (afterSave) {
@@ -108,24 +124,29 @@ export function mountGitHubOrigin(root, { ask = openConfirmDialog, onScreen } = 
             const state = await apiClient.githubOrigin();
             if (gone || number !== readNumber) return;
             if (!isWholeStatus(state)) throw new Error('Incomplete GitHubOriginStatus');
+            const packaged = Boolean(state.packaged_installation);
+            paintKind(packaged);
             reconcileAcknowledgements(state);
-            savedRepo = state.saved_repo;
-            activeRepo = state.local_only ? '' : state.current;
-            currentWords = state.local_only ? (state.current
+            savedRepo = packaged ? '' : state.saved_repo;
+            activeRepo = packaged || state.local_only ? '' : state.current;
+            current.parentElement.hidden = packaged && !state.saved_repo;
+            currentWords = packaged ? ['Saved code copy: {repo}. It is kept for a source checkout that uses this data.', { repo: state.saved_repo }]
+                : state.local_only ? (state.current
                 ? ['Only on this computer. Ouroboros does not push to {repo}; the repository and your Git setup stay.', { repo: state.current }]
                 : ['Code changes stay on this computer.'])
                 : state.current ? ['Current code copy: {repo}', { repo: state.current }]
                 : state.saved_repo ? ['Saved code copy: {repo} (Git is not connected)', { repo: state.saved_repo }]
                     : ['No code copy connected.'];
             paintCurrent();
-            tokenSaved = state.token_saved;
-            tokenHint.hidden = tokenSaved;
+            tokenSaved = !packaged && state.token_saved;
+            tokenHint.hidden = state.token_saved;
         } catch {
             if (!gone && number === readNumber) {
                 reconcileAcknowledgements();
                 tokenSaved = false;
                 activeRepo = savedRepo = '';
                 tokenHint.hidden = true;
+                current.parentElement.hidden = false;
                 currentWords = ['Could not read the current Git remote.'];
                 paintCurrent();
             }

@@ -40,7 +40,7 @@ The words used here are explained in §10 "Words used here". This chapter is abo
 
 **A count waits like a call.** As long as the built-in server takes one call at a time, a count made for a send waits in the same line, or it would spend its short time behind a running call (`model_concurrency.measurement_slot`). A count that only advises tries once and otherwise leaves the estimate.
 
-**Whose count it is.** The host knows the built-in server by its process id. On Windows it therefore starts the real interpreter and not a virtual environment's launcher, or the counts would seem to come from another server.
+**Whose count it is.** The host knows the built-in server by its process id. On Windows it therefore starts the real interpreter and not a virtual environment's launcher, or the counts would seem to come from another server. `local_model_launch.RUN_OWN_MODULE` runs the module of this installation, because `python -m` could pick up another checkout in the current folder.
 
 ### What Kimi, Z.ai and Hopscotch need
 

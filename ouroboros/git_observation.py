@@ -66,6 +66,26 @@ def git_directory_scan_warning(stderr: str) -> str:
     ))), "")
 
 
+def git_rules_unread(stderr: str) -> tuple[str, list[str]]:
+    """The rule files Git could not read in a C-locale listing that exits zero: ``(the line about the first of the
+    repository's own, the paths of the others)``. Own are ``.gitignore``, ``.gitattributes`` and ``info/exclude``. Git
+    names those of the work tree from its top, whatever folder it ran in, so one outside it is a personal or system
+    file, unless it is the ``info`` file of a Git directory that lies elsewhere, as a linked worktree's does. A link in
+    the place of an own file counts with the others: Git never follows one there and says so every time."""
+    own, others = "", []
+    for line in stderr.splitlines():
+        if not line.startswith(("warning: unable to access ", "warning: unable to read ")):
+            continue
+        path, closed, why = line.partition("'")[2].rpartition("': ")
+        outside = (path.startswith(("/", "../")) or os.path.isabs(path)) and not path.endswith(
+            ("/info/exclude", "/info/attributes"))
+        if closed and (outside or why == "Too many levels of symbolic links"):
+            others.append(path)
+        else:
+            own = own or line
+    return own, list(dict.fromkeys(others))
+
+
 def git_status_args(*, expand_untracked: bool = False) -> tuple[str, ...]:
     """Override display settings that can hide untracked files; normal keeps collapsed directory rows."""
     return "status", "--porcelain", "--untracked-files=all" if expand_untracked else "--untracked-files=normal"

@@ -1,9 +1,11 @@
 """The physical sender retains capacity after its logical receiver leaves."""
 import threading
+import time
 
 import pytest
 
 from ouroboros import model_concurrency as mc, owner_pause
+from ouroboros.net_transport import note_send_fact
 from tests.test_model_concurrency import ROUTE, _records, _until
 from tests.test_pause_model_receiver import _call, scope as scope
 from tests._usage_store_testing import attempt_rows_in_start_order
@@ -21,6 +23,7 @@ def test_abandoned_receiver_does_not_release_physical_slot(tmp_path, monkeypatch
     def send():
         sent.set()
         assert release.wait(60)
+        note_send_fact("response_started", True)  # what this sender's transport sees once its receiver has left
         return {"choices": [{"message": {"content": "late answer"}}]}
 
     thread, _owner = _call(tmp_path, scope, mc.limit_physical_send(ROUTE, send), outcome)
@@ -40,6 +43,8 @@ def test_abandoned_receiver_does_not_release_physical_slot(tmp_path, monkeypatch
         assert not thread.is_alive()
     _until(lambda: not _records(tmp_path, "slot"))
     _until(lambda: attempt_rows_in_start_order(tmp_path)[0]["state"] == "settled")
+    [late] = attempt_rows_in_start_order(tmp_path)
+    assert late["response_started"] is True and late["queue_ms"] >= 0
     with mc.model_call_slot("", route=ROUTE):
         assert len(_records(tmp_path, "slot")) == 1
     assert not _records(tmp_path, "slot")
@@ -61,7 +66,34 @@ def test_capacity_timeout_records_no_dispatch_then_a_free_slot_sends(tmp_path, m
             assert sends == []
         assert ua.execute_physical_attempt(_request(), wrapped, extractor=_extract) == {"answer": "ok"}
     assert sends == [True]
-    assert [row["state"] for row in attempt_rows_in_start_order(tmp_path)] == ["released", "settled"]
+    refused, sent = attempt_rows_in_start_order(tmp_path)
+    assert (refused["state"], sent["state"]) == ("released", "settled")
+    assert refused["queue_ms"] >= 0 and sent["queue_ms"] >= 0  # a refused wait too
+
+
+def test_a_wait_in_line_is_the_attempts_own_and_not_its_sends_time(tmp_path, monkeypatch, scope):
+    """The row tells the line from the exchange: ``queue_ms`` holds the wait for the slot, ``duration_ms`` the send."""
+    from ouroboros._usage_response import stamp_physical_timing
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+
+    outcome, took = {}, []
+
+    def send():
+        began, reply = time.monotonic(), {"answer": "ok"}
+        stamp_physical_timing(reply, began)
+        took.append(round((time.monotonic() - began) * 1000))
+        return reply
+
+    with mc.model_call_slot("", route=ROUTE):
+        thread, _owner = _call(tmp_path, scope, mc.limit_physical_send(ROUTE, send), outcome, abandonable=False)
+        _until(lambda: bool(_records(tmp_path, "ticket")))
+        time.sleep(0.6)
+    thread.join(30)
+    assert outcome["result"]["answer"] == "ok"
+    [row] = attempt_rows_in_start_order(tmp_path)
+    assert row["state"] == "settled" and row["queue_ms"] >= 600
+    assert row["duration_ms"] <= took[0]  # the send's own time, however slow this computer: no wait is in it
 
 
 @pytest.mark.parametrize("ending, word", [("pause", "owner_pause"), ("unreadable", "owner_pause_authority_unreadable")])

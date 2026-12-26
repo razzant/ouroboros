@@ -311,9 +311,11 @@ def test_user_send_copy_block_shapes_survive_boundary_moves_without_changing_cal
     assert unsealed["messages"][-1]["content"] == "host facts"
 
 
-def _without_marks(rows):
-    return [{**m, "content": [{k: v for k, v in b.items() if k != "cache_control"} for b in m["content"]]}
-            if isinstance(m.get("content"), list) else m for m in rows]
+def _without_marks(value):
+    """What a request, or a part of one, says: every cache marker gone, wherever it stands."""
+    if isinstance(value, dict):
+        return {key: _without_marks(item) for key, item in value.items() if key != "cache_control"}
+    return [_without_marks(item) for item in value] if isinstance(value, list) else value
 
 
 @pytest.mark.parametrize("lane", ["openrouter-anthropic", "openai-compatible"])
@@ -366,13 +368,8 @@ def test_system_context_endpoint_respects_declared_budget_and_uncached_inputs(mo
         baseline.setattr(LLMClient, "_cache_declared_system_context", lambda *_a: {})
         before = _payload(lane, messages, monkeypatch)
 
-    def strip_marks(value):
-        if isinstance(value, dict):
-            return {k: strip_marks(v) for k, v in value.items() if k != "cache_control"}
-        return [strip_marks(v) for v in value] if isinstance(value, list) else value
-
     def as_input(payload):  # the request less its cache metadata; the system's text as one run of bytes
-        payload = strip_marks(payload)
+        payload = _without_marks(payload)
         blocks = payload.get("system", payload["messages"][0].get("content"))
         blocks[:] = ["".join(block["text"] for block in blocks)]
         return payload
@@ -390,7 +387,7 @@ def test_system_context_endpoint_respects_declared_budget_and_uncached_inputs(mo
         assert len(LLMClient._payload_cache_breakpoints(actual)) == len(LLMClient._payload_cache_breakpoints(before)) + (
             0 if "cache_control" in before["tools"][-1] else expected)  # C takes the slot the tool list would
     else:
-        assert strip_marks(actual) == strip_marks(before), "and every block boundary stays where it was"
+        assert _without_marks(actual) == _without_marks(before), "and every block boundary stays where it was"
     tail = next((b for b in system if b.get("text") == "runtime facts"), {})
     assert ("cache_control" in tail) == expected
     assert len(LLMClient._payload_cache_breakpoints(actual)) <= LLMClient._MAX_CACHE_BREAKPOINTS
@@ -467,30 +464,82 @@ def test_the_routes_own_record_tells_a_first_request_from_a_later_one(monkeypatc
 
 
 @pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
-@pytest.mark.parametrize("handbook", [False, True], ids=["the_end_of_the_system_part", "a_separate_handbook"])
-def test_a_retry_that_buys_no_entry_keeps_only_the_marks_other_works_read(monkeypatch, lane, handbook):
+@pytest.mark.parametrize("shape,ttl,ordinary,retried", [
+    ("later", "1h", (0, 2, 4), (0, 2, 3)), ("first", "5m", (0, 1, 4), (0, 1, 3)),
+    ("no-opening", "default", (0, 1, 3), (0, 1, 2)), ("whole-story", "1h", (0, 2, 3), (0, 2)),
+    ("no-shared-head", "1h", (0, 1, 2), (0, 1)), ("handbook", "1h", (0, 1, 2), (0, 1, 2)),
+    ("a-rows-own-mark", "1h", (0, 2, 4), (0, 2)),
+])
+def test_a_retry_without_room_ends_its_story_with_a_spare_mark(monkeypatch, lane, shape, ttl, ordinary, retried):
     """C goes beside the rolling row. A size-refused retry with no room for another round marks no row
-    (``loop_messages.seal_refused_retry``), so it carries neither: it buys no entry and reads none by a mark of its own.
-    The shared breakpoints stay. A separate handbook keeps its spare breakpoint: no C there either."""
+    (``loop_messages.seal_refused_retry``, ``bare_retry``), so it carries neither. The marks other works read stay, and
+    one the tool list leaves free ends its narrowed story, which the next request usually repeats. No other mark gives
+    way to it: a whole story ends at the shared one already, and a separate handbook or a row's own mark takes the free
+    one. All else in the retry is the ordinary request, byte for byte, and each mark has the lifetime the setting names."""
+    from ouroboros.llm_attempt import _sent_start
     from ouroboros.usage_accounting import bind_physical_attempt_context
     from tests.test_prefix_attempt_fact import _physical
 
-    def send(messages, prefix):
-        original = copy.deepcopy(messages)
-        with bind_physical_attempt_context(_physical(prefix=prefix)):
-            payload = _payload(lane, messages, monkeypatch)
-        assert messages == original and len(LLMClient._payload_cache_breakpoints(payload)) <= LLMClient._MAX_CACHE_BREAKPOINTS
-        system = payload.get("system", payload["messages"][0].get("content"))
-        assert all("cache_control" in block for block in system[:-1]), "the parts other works read keep their marks"
-        return {part for part, at in (("system", "cache_control" in system[-1]), ("messages", _marked_texts(payload))) if at}
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", ttl)
+    messages = [_system(shape == "handbook", None if shape == "no-shared-head" else shape == "whole-story",
+                        "" if shape == "no-opening" else "runtime "),
+                {"role": "user", "content": "task"}, {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "next"}]
+    if shape == "a-rows-own-mark":
+        messages[1]["content"] = [{"type": "text", "text": "task", "cache_control": {"type": "ephemeral"}}]
+    sealed = copy.deepcopy(messages)
+    seal_task_transcript(sealed)
 
-    messages = [_system(handbook), {"role": "user", "content": "task"},
-                {"role": "assistant", "content": "answer"}, {"role": "user", "content": "next"}]
-    seal_task_transcript(messages)
-    assert send(messages, {"departs": "append"}) == ({"messages"} if handbook else {"system", "messages"})
-    for row in messages:
-        row.pop("cache_control", None)
-    assert send(messages, {"departs": "append", "bare_retry": True}) == set()
+    def send(rows, **fact):
+        original, departs = copy.deepcopy(rows), "route" if shape == "first" else "append"
+        with bind_physical_attempt_context(_physical(prefix={"departs": departs, **fact})):
+            payload = _payload(lane, rows, monkeypatch)
+        assert rows == original, "canonical messages and their declarations stay intact"
+        places = _sent_start(payload, None)["marks"]
+        return payload, (tuple(int(place.partition(".")[2]) for place in places if place.startswith("system.")),
+                         "tools.0" in places, _marked_texts(payload))
+
+    usual, marks = send(sealed)
+    assert marks == (ordinary, False, ["next"])
+    retry, marks = send(messages, bare_retry=True)
+    assert marks == (retried, True, ["task"] if shape == "a-rows-own-mark" else [])
+    assert _without_marks(retry) == _without_marks(usual), "nothing but the marks differs"
+    lifetime = {} if ttl == "default" else {"ttl": ttl}
+    assert all(holder["cache_control"] == {"type": "ephemeral", **lifetime}
+               for holder in LLMClient._payload_cache_breakpoints(retry))
+
+
+@pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
+@pytest.mark.parametrize("fact,story,read", [
+    ({"bare_retry": True}, "story", [0, 5, 5]), ({"bare_retry": True}, "shorter story", [0, 4, 5]),
+    ({}, "story", [0, 4, 4]),
+], ids=["the_story_stands", "the_story_is_cut_again", "without_that_mark"])
+def test_the_requests_after_a_retry_without_room_read_its_story(monkeypatch, lane, fact, story, read):
+    """What that mark is for, by the cache rule of ``tests/_work_life.py``: a request reads the longest prefix a mark of
+    an earlier one ended, looked for a bounded number of blocks before each of its own marks. The next retry and the
+    ordinary request after it, whose facts and rows are new, read five parts: the tool list, governance, the shared head,
+    the opening and the story. Without the mark they read four. A story cut again makes the first retry's entry a loss
+    and is read from the second's."""
+    from ouroboros.usage_accounting import bind_physical_attempt_context
+    from tests._work_life import MARKED_LOOKBACK, Place, Provider
+    from tests.test_prefix_attempt_fact import _physical
+
+    place = Place("claude", lane, rule=MARKED_LOOKBACK)
+    provider = Provider({place.name: place}, [])
+
+    def parts_read(story, fact, sealed=False):
+        number = len(provider.log)
+        messages = [_system(False, whole_story=False, common="runtime "), {"role": "user", "content": f"rows {number}"}]
+        messages[0]["content"][-2]["text"] = "identity and " + story
+        messages[0]["content"][-1]["text"] += f" of request {number}"
+        if sealed:
+            seal_task_transcript(messages)
+        with bind_physical_attempt_context(_physical(prefix={"departs": "system", **fact})):
+            payload = _payload(lane, messages, monkeypatch)
+        system = [{"role": "system", "content": payload["system"]}] if "system" in payload else []
+        return provider.answer(place, payload["tools"], [*system, *payload["messages"]], 512)["common"]
+
+    assert [parts_read("story", fact), parts_read(story, fact), parts_read(story, {}, sealed=True)] == read
 
 
 @pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic", "openai-compatible"])

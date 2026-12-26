@@ -1372,7 +1372,8 @@ def record_native_capture_effect(root, entry, outcome):
 def _native_capture_blockers(root, row):
     from ouroboros.delegate_custody import invocation_record
     from ouroboros.delegate_custody_current import run
-    from ouroboros.workspace_copies import removal_began
+    from ouroboros.delegate_directory import direct_writer_ended
+    from ouroboros.workspace_copies import removal_began, same_directory
     blockers = [why] if (why := removal_began(_workspace_root_from_task(row), root)) else []
     for rid, source in (row.get("native_capture_pending") or {}).items():
         entry = run(root, rid) if source.get("run_id") else None
@@ -1388,10 +1389,9 @@ def _native_capture_blockers(root, row):
               or not native_capture_owner(root, entry.task_id, entry.target_root)):
             blockers.append(f"{rid}: native owner target mismatch")
         elif source.get("effect") == "in_place":
-            from ouroboros.workspace_copies import same_directory
             if not same_directory(entry.execution_root, entry.target_root):
                 blockers.append(f"{rid}: in-place execution target mismatch")
-            elif not entry.terminal_source or not entry.terminal_state:
+            elif not direct_writer_ended(entry):
                 blockers.append(f"{rid}: in-place writer live or unknown")
         elif entry.patch_apply_pending or entry.patch_apply_key != source.get("apply_idempotency_key", ""):
             blockers.append(f"{rid}: apply outcome unknown")
@@ -1404,8 +1404,7 @@ def _native_capture_blockers(root, row):
 
 def _in_place_capture_inputs(root, task):
     from ouroboros.delegate_directory import in_place_writers
-    pending = in_place_writers(root, task)
-    if pending != (task.get("native_capture_pending") or {}):
+    if (pending := in_place_writers(root, task)) != (task.get("native_capture_pending") or {}):
         _native_capture_gap(root, str(task.get("id") or task.get("task_id") or ""), pending,
                             "Native capture awaits the recorded in-place writers' terminal observations.")
 
@@ -1453,15 +1452,16 @@ def refresh_in_place_native_capture(root, entry):
                 path = current_workspace_manifest(root, entry.task_id, owner)
                 previous = json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
-                if refusal:
-                    return refusal  # the cancelled owner has no current manifest to invalidate
                 previous = {}
+            ready = previous.get("status") in {ARTIFACT_STATUS_READY_NO_CHANGES, ARTIFACT_STATUS_READY_WITH_CHANGES}
+            if refusal and not ready:
+                return refusal  # a cancelled owner has no capture to invalidate, and no debt is written back for it
             source = {"run_id": entry.run_id, "invocation_id": entry.invocation_id,
                       "target_root": entry.target_root, "effect": "in_place", "terminal_source": entry.terminal_source}
             covered = previous.get("native_capture_sources", {}).get(entry.run_id, {})
+            from ouroboros.delegate_directory import direct_writer_ended
             from ouroboros.workspace_copies import same_directory
-            if (previous.get("status") in {ARTIFACT_STATUS_READY_NO_CHANGES, ARTIFACT_STATUS_READY_WITH_CHANGES}
-                    and entry.terminal_source and entry.terminal_state and covered.get("terminal_source")
+            if (ready and direct_writer_ended(entry) and (covered.get("terminal_source") or not entry.terminal_source)
                     and same_directory(entry.execution_root, entry.target_root)
                     and all(covered.get(key) == source[key] for key in ("run_id", "invocation_id", "target_root", "effect"))):
                 return refusal

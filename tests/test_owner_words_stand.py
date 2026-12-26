@@ -667,7 +667,8 @@ def test_a_whole_quote_is_kept_wherever_its_message_still_looks_open(tmp_path, w
         assert sha(his) not in open_in(tmp_path, alpha)
     read(ctx, call_id="lower", node_id=lower)
     top = tell(ctx, text="All of it.", over=[lower], **taking)["node_id"]
-    assert f"- kept quote (human, {_addr(his)}): {words}" in block(story_of(tmp_path)[1], top)
+    asked = "; to my question «Publish it?»" if where == "moved to a project" else ""  # an answer on a card says to what
+    assert f"- kept quote (human, {_addr(his)}{asked}): {words}" in block(story_of(tmp_path)[1], top)
 
 
 @pytest.mark.parametrize("stands", [True, False])

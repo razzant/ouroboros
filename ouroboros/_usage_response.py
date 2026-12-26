@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
-from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
+from ouroboros.credit_admission_evidence import drop_host_facts
 from ouroboros.manual_pricing import StreamTiers, stream_tier, tier_reports
 from ouroboros.provider_models import aimlapi_reply_meta
 
@@ -833,7 +833,8 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     # provider's token-usage block: the reply's own outer label is set below (``reply_upstream``), physical timings
     # reach the ledger at settlement (``physical_timing_fields``), native session receipts enter through
     # ``model_operation_usage`` and only ``stream_tier`` observes a send's disagreeing tiers.
-    for host_fact in (*HOST_USAGE_FIELDS, "effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
+    drop_host_facts(normalized)
+    for host_fact in ("effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
                       "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid", "_failure_price_disputed", "interrupted_batch_end_attempt_id"):
         normalized.pop(host_fact, None)
     if invalid_write:

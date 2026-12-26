@@ -381,14 +381,13 @@ def _stored_evidence_stale(existing: Mapping[str, Any], live: Mapping[str, Any])
     has_top = any(key in existing for key in _EVIDENCE_COUNTER_KEYS)
     if not has_top and not isinstance(stored_ev, Mapping):
         return False
-    if live.get("evidence_read_failed"):
-        # Unreadable custody proves nothing; never rewrite over it.
+    if live.get("evidence_read_failed") or live.get("subscription_cost_unread"):
+        # Unreadable custody or an unread ledger proves nothing; never rewrite over it.
         return False
 
     def _as_int(value: Any) -> int:
-        # A garbage stored counter (str/None) must not raise out into the
-        # caller's blanket except and disable healing forever — treat it as a
-        # mismatch so the row is REWRITTEN to the clean live value.
+        # A garbage stored counter (str/None) must not raise into the caller's blanket except and
+        # disable healing forever: it is a mismatch, so the row is REWRITTEN to the clean live value.
         try:
             return int(value or 0)
         except (TypeError, ValueError):
@@ -478,7 +477,8 @@ def refresh_terminal_reconciliation(
         # The sweep's current snapshot already answered. A redundant fail-soft probe would mask its own StoreError.
         _audit_task_custody(drive_root, mine, result, snapshot=snapshot, emit_evidence=False,
                             check_store=not (report_store_failure and snapshot.get("current") is True))
-        acknowledge = result.get("audit_status") == "ok" and not live.get("evidence_read_failed")
+        unread = live.get("evidence_read_failed") or live.get("subscription_cost_unread")
+        acknowledge = result.get("audit_status") == "ok" and not unread
         if replaced and (not acknowledge or not any(row.get("staged_output") for row in result["terminal_runs"])):
             return False
         # Historical receipts are merged for comparison only; the recorder merges with CURRENT under the write.
@@ -953,11 +953,10 @@ def _ack_current_receipts(root, tid, snapshot):
 
 
 def _refresh_custody_cost(root, tid, *, report_store_failure=False):
-    """Pay only the observed revision, through the existing monetary projector.
+    """Pay only the observed revision, through the existing monetary projector. No ledger write.
 
-    Failed writes, missing/live results and a concurrent custody change retain
-    the same obligation for the next ordinary terminal sweep. No ledger write.
-    """
+    Failed writes, missing/live results, an unread ledger and a concurrent custody change retain it for the next sweep."""
+    from ouroboros.session_cost_correction import restate_stored_session_costs
     from supervisor.events_task_done import _refresh_terminal_task_cost
     from supervisor.queue import task_has_live_ownership
     from supervisor.task_ownership import TaskOwnershipRead, without_stack
@@ -975,7 +974,8 @@ def _refresh_custody_cost(root, tid, *, report_store_failure=False):
             return
         failures = [] if report_store_failure else None
         try:
-            available = _refresh_terminal_task_cost(root, tid, store_failures=failures)
+            available = (_refresh_terminal_task_cost(root, tid, store_failures=failures)
+                         and restate_stored_session_costs(root, tid))
         except Exception as exc:
             if not failures:
                 raise

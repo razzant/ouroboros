@@ -579,6 +579,56 @@ def test_two_protected_replies_yield_after_room_emergencies_before_counts():
     assert rows[0]["line"] in text and rows[2]["line"] in text and rows[1]["line"] not in text
 
 
+def test_my_last_reply_uses_the_works_room_while_the_window_holds_it():
+    """"Send this" means nothing without the reply it points to. Where my human's open words alone exceed the start's
+    room, every older form is taken and that bound is still missed: my last reply then stands whole beside those words,
+    in the room kept for the work, and yields before them only to the window itself, a refusal's deficit or Nano's number."""
+    from ouroboros.memory_forms import mark_reply_protection
+
+    rows = [syn.said(i, "ouroboros" if i % 2 else "human", syn.prose(2_000), owner_side=not i % 2) for i in range(9)]
+    mark_reply_protection(rows, {})
+    people, mine, last = [r for r in rows if r["kind"] == "human"], [r for r in rows[1:6:2]], rows[7]
+    assert last["protected_reply"] and rows[8]["immune"] and not any(r["protected_reply"] for r in mine)
+    snap = syn.snapshot(room_facts=syn.room(lane1=rows), story=syn.pages(2, 3_000), conversations=[syn.conversation(1, words=2)])
+
+    def shown(physical, saving=0, budget=None):
+        level = mf.fit_memory_view(snap, {"margin": 100, "physical": physical, "budget": budget}, saving=saving)
+        text = mv.render_room(snap, level)
+        assert not any(r["line"] in text for r in mine) and "F6a" in dict(level.addressed)  # what is older gave its place
+        return level, last["line"] in text, all(r["line"] in text for r in people)
+
+    level, reply, words = shown(10**9)
+    assert reply and words and size(snap, level) > 100
+    whole = size(snap, level)
+    assert shown(whole)[1:] == (True, True)
+    assert shown(whole - 1)[1:] == (False, True)  # the window: my reply before my human's words
+    assert shown(10**9, budget=100)[1:] == (False, True)
+    assert shown(10**9, saving=10**9)[1:] == (False, True)
+
+
+def test_a_row_no_longer_than_its_address_keeps_its_words_unless_a_range_holds_it():
+    """A short row has no opening form (that line would be longer), and its bare address is longer than the row too: such
+    an address told less in more characters, and after a refusal my short last reply went back to it, so the request grew
+    and was counted again. It goes back where no range came, for my rows and other people's alike. A range costs a row
+    nothing and still holds the short ones; a longer row goes by its address as before."""
+    def rows(lane, saving=0, kept=mv.FULL_VIEW):
+        snap = syn.snapshot(room_facts=syn.room(lane1=lane))
+        level = mf.fit_memory_view(snap, {"margin": 0, "physical": 0, "budget": None}, saving=saving, kept=kept)
+        text = mv.render_room(snap, level)
+        assert size(snap, level) <= size(snap, kept)  # no walk makes the view longer
+        return level, dict(level.addressed), [row["line"] in text for row in lane]
+
+    short = [syn.said(i, ("ouroboros", "program")[i % 2], "Done.", owner_side=False) for i in range(40)]
+    long = syn.said(40, "ouroboros", syn.prose(900), owner_side=False)
+    level, taken, whole = rows([short[1], long])
+    assert whole == [True, False] and taken == {"F2": ("bare:" + long["address"],)}
+    assert rows([short[1], long], saving=10**6, kept=level)[0] == level  # a refusal finds nothing more to take
+    for few in (1, 2, 3):  # one range line is longer than these rows, though not than their addresses
+        assert rows(short[:few])[1:] == ({}, [True] * few)
+    _level, taken, whole = rows(short)
+    assert not any(whole) and taken["F7a"] == ("1",) and len(taken["F2"]) == len(taken["F7p"]) == 20
+
+
 def test_ladder_override_rebuilds_table_with_only_requested_steps(monkeypatch):
     snap = syn.snapshot(story=syn.pages(2, 3000), room_facts=syn.room(lane1=[syn.spoken(1, "ouroboros", 1000)]))
     all_elements = mf.floor_elements(snap)
@@ -745,8 +795,8 @@ def test_a_relay_quoting_my_humans_words_keeps_them_whole_at_every_ordinary_stag
         # rev_opus REV3D: past the ordinary stages the relay's opening and address yield with my human's words, last.
         assert {forms.stage_of(snap, "F2", ident) for ident in (row["address"], "bare:" + row["address"])} == {"owner"}
         whole = mf.tokens_of(mv.story_chars(snap)) + mf.tokens_of(mv.room_chars(snap))
-        def fit(short):
-            fitted = mf.fit_memory_view(snap, {"margin": whole - short, "physical": 10**9, "budget": None})
+        def fit(short, physical=None):  # the window itself presses, unless a wider ``physical`` leaves it the work's room
+            fitted = mf.fit_memory_view(snap, {"margin": whole - short, "physical": physical or whole - short, "budget": None})
             return dict(fitted.addressed), mv.render_story(snap, fitted) + "\n" + mv.render_room(snap, fitted)
         # A short gap is paid by forms of earlier stages: my last reply here, the other rooms' lines.
         taken, shown = fit(150)
@@ -756,6 +806,9 @@ def test_a_relay_quoting_my_humans_words_keeps_them_whole_at_every_ordinary_stag
         taken, shown = fit(1200)
         assert "bare:" + row["address"] in taken.get("F2", ()) and OWNER_LIMIT not in shown, taken
         assert len(taken.get("F6a", ())) == 3 and any(i != "bare:" + row["address"] for i in taken["F2"]), taken
+        # The work's room alone takes neither: what counts as my human's words comes back first, then my last reply.
+        taken, shown = fit(1200, physical=10**9)
+        assert OWNER_LIMIT in shown and "F2" not in taken and len(taken["F6a"]) == 3, taken
     else:
         assert mf.form_counts(snap, ordinary)["retold"]["works"]["sources"] == 1 and row["line"] not in text
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 import sys
 from types import SimpleNamespace
 
@@ -13,6 +14,8 @@ def test_server_subcommand_sanitizes_argv(monkeypatch):
     seen = {}
 
     class FakeServer:
+        __file__ = str(pathlib.Path(cli.__file__).parents[1] / "server.py")  # the command runs this checkout's alone
+
         @staticmethod
         def executable_main():
             seen["argv"] = list(sys.argv)

@@ -23,7 +23,7 @@ BREADTH = 40  # live rooms the breadth step adds at k=1, with a quarter as many 
 MORE_ROWS = 650  # open rows the rows step adds over the same rooms (B9's 650 -> 1,300, in the real turn)
 ARCHIVED = 40  # archived knowledge notes and old rescue snapshots the archive step adds at k=1
 RESCUE_AGE_SEC = 3 * 86_400.0  # an old restart's rescue snapshot: older than the health block's two hours
-CATALOGUE_WINDOW = 100_000  # tokens: tight for both root sizes, so a turn's start walks Max -> Low as a live install's does.
+CATALOGUE_WINDOW = 95_000  # tokens: tight for both root sizes, so a turn's start walks Max -> Low as a live install's does.
 WIDE_WINDOW = 1_000_000  # tokens: more than any view measured here fills, so a fit keeps Max (the stand's horizon)
 #                             Picked by hand: the tool schemas, the start's host sections and this fixture's history set the
 #                             band, and growth past it fails the Max -> Low precondition in test_cost_contract._build_work.
@@ -33,6 +33,9 @@ WIDE_WINDOW = 1_000_000  # tokens: more than any view measured here fills, so a 
 #                             Re-picked 04.12.2026 after #4818 cut the standing Low/Max schemas (~28K tokens): 126,000 then
 #                             kept Max at both sizes; Max still held at 109,000 and 112,000, 90,000 ran Nano, and both sizes
 #                             walked Max -> Low at 95,000, 100,000 and 106,000, so the middle of that band.
+#                             Re-picked 26.12.2026, before it failed: shorter tool texts had left Max's gate 567 tokens above
+#                             100,000 at both sizes. Max held at 101,500, 88,000 ran Nano, and both sizes walked Max -> Low at
+#                             every step from 89,000 to 100,500, so the middle of that band.
 
 
 def _author(task_id: str) -> Dict[str, Any]:
@@ -304,8 +307,7 @@ def grow_breadth(root: pathlib.Path, n: int) -> Dict[str, Any]:
 
 def grow_rows(root: pathlib.Path, n: int) -> Dict[str, Any]:
     """n more open rows over the rooms already live. Main's next turn must carry, at every form, my human's newest words
-    among them there and the newest reply of mine: under a window this tight my replies stand as one range of addresses,
-    which that one ends."""
+    among them there and the newest reply of mine, which its head or the range of my replies names by its address."""
     from ouroboros import chat_chain
 
     rooms = [1] + [3000 + i for i in range(BREADTH)]

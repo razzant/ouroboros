@@ -554,22 +554,27 @@ def restored_row_class(drive_root: Any, row: dict, fences: dict) -> str:
     """What a restored queue row needs, read as the work projection reads it (``queue_control``): ``paused`` (an
     owner, money or authority pause stands), ``resume`` (another stop or a refusal holds it until a Resume),
     ``continues`` (only admission or a wait stands before it), ``not_starting`` (its Project hold promises no start:
-    ``project_admission.HOLD_LABELS``, or its host is retrying the write of its outcome), ``expired``
+    ``project_admission.HOLD_LABELS``, its host is retrying the write of its outcome, or it is an Evolution cycle that a
+    Python package preserves but cannot resume; it needs the source checkout), ``expired``
     (stopped past its hard deadline: Resume refuses, Close or the deadline reaper ends it) or ``unknown`` (a fact it
     needs is unreadable)."""
     from ouroboros.project_admission import HOLD_LABELS, project_hold_fact
+    from supervisor.evolution_lifecycle import waits_for_checkout
 
     control = queue_control(drive_root, row, fences)
     if control["phase"] == "unknown":
         return "unknown"
     if control["phase"] == "queued" or control["view"].get("waiting"):
-        if isinstance(row.get("_terminalization_retry"), dict):  # only the result write is retried
+        # Only the result write is retried, or no worker here takes it.
+        if isinstance(row.get("_terminalization_retry"), dict) or waits_for_checkout(row):
             return "not_starting"
         return "not_starting" if project_hold_fact(row).get("reason") in HOLD_LABELS else "continues"
     cause = (control["view"].get("stop") or {}).get("cause")
     if (deadline := task_deadline(row)) is not None and deadline <= datetime.now(timezone.utc):
         return "expired"
-    return "paused" if cause in {"pause", "money", "authority"} else "resume"
+    if cause in {"pause", "money", "authority"}:
+        return "paused"
+    return "not_starting" if waits_for_checkout(row) else "resume"
 
 
 def restored_rows_text(drive_root: Any, pending: Any, fences: dict) -> str:
@@ -1063,6 +1068,8 @@ _RESUME_CONTROL_WORDS = {
     "resume_already_granted": "it already has a Resume. Check its current state.",
     "task_not_budget_paused": "it has no pause that Resume can lift now. Check its current state.",
     "update_in_progress": "An update is in progress; press Resume after the restart.",
+    "evolution_packaged_body": "This installation runs from a Python package, where Evolution cannot run. This cycle "
+                               "stays saved. Start Ouroboros from its source checkout and press Resume there.",
     "root_still_paused": STOP_TEXT["awaiting_selection"] + ". If the main task is paused, use Resume on it first; "
                          "if it is already starting, try again once it works.",
     "root_resume_grant_missing": "The helper is still paused.",

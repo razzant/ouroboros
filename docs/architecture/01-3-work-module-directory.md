@@ -92,7 +92,7 @@ ouroboros/tools/review_admission.py — fits the change into the window of revie
 ouroboros/tools/review_multi_model.py — asks all reviewers of a round, each with its own model, effort and access
 ouroboros/tools/review_subject.py — freezes what is reviewed: a change with its base commit or, of an official update, only what my merge added (§6.4 "Subject operation")
 ouroboros/tools/review_checkout.py — makes the separate copy that reviewers read (`state/review_checkouts/`), removes it when its writer has provably ended
-ouroboros/review_body_fact.py — decides from Git and the install manifest, never from a name, whether a repository is my own body
+ouroboros/review_body_fact.py — decides by Git, install manifest or PEP 610 source, never a name, whether a repository is my body
 ouroboros/tools/review_checklist.py — cuts the sections a review needs out of `docs/CHECKLISTS.md` and hashes them (`checklist_fingerprint`)
 ouroboros/tools/governance_context.py — decides which rule books a reviewer gets whole, in part or as a map (§6.10 "Governance delivery")
 ouroboros/tools/book_matches.py — finds the sections of ARCHITECTURE and DEVELOPMENT that speak about given files (§6.10 "Governance delivery")

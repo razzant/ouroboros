@@ -50,6 +50,9 @@ _AHEAD = 4  # windows read at once: outside memory a lone reader waits for one d
 _WINDOW_PAGE = 2000  # the most rows of a window decoded at once: short lines fill one with hundreds of thousands
 _STAMPS = ("SELECT json_group_array(json_array(seq, ts)) FROM dialogue WHERE stream=? AND seq IN "
            "(SELECT value FROM json_each(?))")
+_AT_SLOTS = ("SELECT json_group_array(json_array(asked.key, d.seq)) FROM json_each(?) AS asked CROSS JOIN dialogue AS d "
+             "INDEXED BY dialogue_room_ts ON d.stream=? AND d.chat_id IS json_extract(asked.value, '$[0]') "
+             "AND d.ts=json_extract(asked.value, '$[1]')")
 _ORDERED_STAMPS = ("SELECT json_group_array(json_array(seq, ts, chat_id)) FROM (SELECT seq, ts, chat_id FROM dialogue "
                    "WHERE stream=? AND seq>=? AND seq<? ORDER BY seq LIMIT ?)")
 _PAGE_END = "SELECT seq FROM dialogue WHERE stream='chat' AND seq>=? AND seq<? ORDER BY seq LIMIT 1 OFFSET ?"
@@ -275,6 +278,10 @@ def _hint_answers(row: Dict[str, Any], wanted: Dict[str, Any]) -> bool:
     return _same_row(row, wanted) and source_row_id(row).startswith(wanted["row_sha256"])
 
 
+def _slot_rooms(wanted: Dict[str, Any]) -> tuple:
+    return (1, None) if wanted["chat_id"] == 1 else (wanted["chat_id"],)  # ``row_slot``: no usable chat id reads as 1
+
+
 def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Resolve a content identity, checking hints and then indexed chat/time candidates.
 
@@ -292,8 +299,7 @@ def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optio
     for entry in hinted:
         if _hint_answers(entry.row, wanted):
             return entry.row, _resolved(root, entry)
-    chat, stamp = wanted["chat_id"], wanted["ts"]
-    candidates = sorted((entry for room in ((chat, None) if chat == 1 else (chat,)) for key in indexed_stamps(stamp)
+    candidates = sorted((entry for room in _slot_rooms(wanted) for key in indexed_stamps(wanted["ts"])
                          for entry in ds.rows_by_identity(root, room, key, stream=stream)
                          if _same_row(entry.row, wanted)), key=lambda entry: entry.seq)
     matches = [entry for entry in candidates if source_row_id(entry.row).startswith(wanted["row_sha256"])]
@@ -365,23 +371,30 @@ def rows_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat"
 
 def read_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat") -> Iterator[Tuple[str, Dict[str, Any]]]:
     """``resolve_row``'s row for each address, with its ``row_sha256`` (as given, or as normalized from the text form);
-    the hinted ones are read together (by SQL coordinate, then by legacy ``(gen, line)``) and accepted on the same
-    identity check, an address its hint does not answer is resolved alone, as ``resolve_row`` goes on to do, and the
-    first address of a key that resolves answers for it.
+    they are read together (by SQL coordinate, which the chat and time of one without a hint find first, then by legacy
+    ``(gen, line)``) and accepted on the same identity check, an address no such row answers is resolved alone, as
+    ``resolve_row`` goes on to do, and the first address of a key that resolves answers for it.
 
     The rows at coordinates are read before this returns, in one transaction, and parsed as their pairs are asked for:
     a caller that prints a row and lets it go never holds the bodies of its selection together."""
     wanted: Dict[str, list] = {}
     at: Dict[int, list] = {}  # a coordinate and the addresses its row may answer
+    slots: list = []  # ``row_slot`` keys the store may hold an address without a hint under, and that address
     for address in addresses:
         norm = _normalized(address)
         key = str(address["row_sha256"]) if isinstance(address, dict) and "row_sha256" in address else norm["row_sha256"]
         wanted.setdefault(key, []).append(norm)
         if type(norm["hint"].get("seq")) is int:
             at.setdefault(norm["hint"]["seq"], []).append((key, norm))
+        elif not _legacy_hint(norm):
+            slots += [((room, stamp), key, norm) for room in _slot_rooms(norm) for stamp in indexed_stamps(norm["ts"])]
     pages: list = []
-    if at:
+    if at or slots:
         with ds.transaction(root, write=False) as conn:
+            if slots:
+                found = conn.execute(_AT_SLOTS, (json.dumps([slot for slot, *_named in slots]), stream)).fetchone()[0]
+                for index, seq in json.loads(found):
+                    at.setdefault(seq, []).append(slots[index][1:])
             pages = ds._pages_at(conn, stream, sorted(at))
     return _answers(root, stream, wanted, at, pages)
 
@@ -394,6 +407,8 @@ def _answers(root: Any, stream: str, wanted: Dict[str, list], at: Dict[int, list
     for record in ds._records(pages):
         entry = ds._row(record)
         for key, norm in at.pop(entry.seq):
+            if key not in wanted:
+                continue  # an equal row filed at the same chat and time answered it
             if len(wanted[key]) > 1:
                 kept[entry.seq] = entry
             elif _hint_answers(entry.row, norm):

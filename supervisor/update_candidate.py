@@ -24,8 +24,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.git_observation import local_git_objects
 from supervisor import git_ops as _g
 from supervisor.update_recovery import (
-    StashRestoreResult, carrier_projection_inventory, inert_boot_stash, recorded_stash_note, stash_recovery_note,
-    stash_recovery_command as stash_recovery_command,
+    StashRestoreResult, carrier_projection_inventory, inert_boot_stash, partial_apply_refusal, present_stash_files,
+    recorded_stash_note, stash_recovery_note, stash_recovery_command as stash_recovery_command,
 )
 
 _MERGE_NEUTRAL_FLAGS = ("-c", "rerere.enabled=false")
@@ -129,17 +129,25 @@ def quarantine_corrupt_update_tx_marker() -> Dict[str, Any]:
             "quarantine": str(quarantine)}
 
 
-def worktree_snapshot_tree(base_ref: str, *, cwd: Optional[str] = None) -> Tuple[str, str]:
+def worktree_snapshot_tree(base_ref: str, *, cwd: Optional[str] = None, within: Optional[float] = None) -> Tuple[str, str]:
     """Serialize tracked edits, deletions and nonignored untracked files, with
     conflict markers as plain content, as ``(tree_sha, error)``. A private index
-    seeded by base_ref leaves the worktree and real (possibly unmerged) index alone."""
+    seeded by base_ref leaves the worktree and real (possibly unmerged) index alone.
+    It holds no stat data, so Git reads every file: only that tells what Git would store under today's
+    attributes and filters. ``within`` bounds all of it in seconds, else each Git call has its own bound."""
     import tempfile
 
     fd, tmp_index_path = tempfile.mkstemp(prefix="ouro-snapshot-index-")
     os.close(fd)
     # `git read-tree` wants a NON-existent index path.
     os.unlink(tmp_index_path)
-    git = partial(_git_run, cwd=cwd, extra_env={"GIT_INDEX_FILE": tmp_index_path, "GIT_LITERAL_PATHSPECS": "0"})
+    until = None if within is None else time.monotonic() + within
+
+    def git(cmd: List[str], **kwargs: Any) -> Tuple[int, Any, str]:
+        limit = _GIT_RUN_TIMEOUT_SEC if until is None else max(0.1, until - time.monotonic())
+        return _git_run(cmd, cwd=cwd, timeout=limit, extra_env={
+            "GIT_INDEX_FILE": tmp_index_path, "GIT_LITERAL_PATHSPECS": "0"}, **kwargs)
+
     try:
         for args in (["read-tree", base_ref], ["add", "-A"]):
             rc, _, error = git(["git", *args])
@@ -575,6 +583,8 @@ def restore_update_stash(
     if refusal := check_ignored():
         return StashRestoreResult("preserved", f"Automatic restore stopped: {refusal}\n{recovery}.",
                                   {"ignored_transition_refusal": refusal})
+    stash_files = partial(present_stash_files, _git_run, _g.current_repo_dir(), stash_sha)
+    before = stash_files()
     rc, stdout, stderr = _g.git_capture(["git", "stash", "apply", stash_sha])
     evidence = {"apply_returncode": rc, "stdout": stdout, "stderr": stderr}
     if rc == 0:
@@ -607,7 +617,12 @@ def restore_update_stash(
         return StashRestoreResult("incomplete", f"{note}\nPartial-apply cleanup was not verified: {status_error or dirty}", evidence)
     if refusal := check_ignored():
         evidence["ignored_transition_refusal"] = refusal
-        return StashRestoreResult("preserved", f"{note}\nManual restore not offered: {refusal}", evidence)
+    partial_refusal, leftovers = partial_apply_refusal(before, stash_files())
+    if partial_refusal:
+        evidence.update(partial_apply_refusal=partial_refusal, leftover_stash_paths_hex=leftovers)
+    if refusal or partial_refusal:
+        why = "\n".join(filter(None, (refusal, partial_refusal)))
+        return StashRestoreResult("preserved", f"{note}\nManual restore not offered: {why}", evidence)
     note = note.replace(recovery, stash_recovery_note(stash_sha, offer_apply=True), 1)
     return StashRestoreResult("preserved", note, evidence, manual_apply_safe=True)
 

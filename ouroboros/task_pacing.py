@@ -1389,8 +1389,7 @@ def build_wallet_budget_note(
 
 # v6.74.4: one commit-neutral delivery fact shared by every axis that can end a
 # workspace task (time, cost) — commit-neutral because it reaches acting
-# self_worktree subagents, where git commits are blocked and a moved HEAD fails
-# patch capture closed.
+# self_worktree subagents, where git commits are blocked.
 _WORKSPACE_DELIVERY_FACT = " Workspace delivery: the working tree is delivered as it stands when the task ends."
 
 

@@ -49,10 +49,14 @@ PROJECTION_TASK_INDEX = "attempts_projection_task"
 PROJECTION_ROOT_INDEX = "attempts_projection_root"
 # Projection debt also uses imported aggregates, and a wave alone is not review custody.
 _PROJECTION_ROWS = f"COALESCE(kind, 'attempt') IN ('attempt', 'usage_baseline_group') AND {_NOT_REVIEW}"
+_CORRECTED_SESSION = "kind='subscription_session' AND revision>1"
 _PROJECTION_KEYS = (
     (PROJECTION_TASK_INDEX, "task_id", _PROJECTION_ROWS),
     # A same-ID attempt is already found by task. A NULL task can still owe its root.
     (PROJECTION_ROOT_INDEX, "root_task_id", f"{_PROJECTION_ROWS} AND root_task_id IS NOT task_id"),
+    # Custody owes an ordinary session's refresh; only a corrected one has a second revision.
+    ("attempts_corrected_task", "task_id", _CORRECTED_SESSION),
+    ("attempts_corrected_root", "root_task_id", _CORRECTED_SESSION),
 )
 INDEXES = {name: f"CREATE INDEX IF NOT EXISTS {name} ON attempts({keys}) WHERE {predicate}"
            for name, keys, predicate in (

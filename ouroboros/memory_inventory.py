@@ -115,11 +115,11 @@ _TRANSPORT_NESTED = {
                      "chat_type", "channel_type", "is_im", "is_mpim", "is_private", "visibility",  # who reads it
                      "workspace_name"),
 }
-# Bumped when ``row_meta``'s facts change: a prefix of another version is another source, read live until the
-# maintenance job ``memory_tail`` refills it. 13: an agent's note keeps its size and comparison facts on its literal
-# body (``agent_note_text``), never the neutral receipt fact, and is no owner source (``declared_author``).
-# 15: a gist row's ``finish_attempt`` and ``wake_summary_own`` (``memory_view_work.gists``); a reply's author never.
-# 17: the API door a row came through and the first row a later version names, both said in its heading.
+# The version of what is stored of a row: raise it with any change of what ``row_meta`` or ``terminal_status`` answers for a
+# row an earlier body may have stored. A prefix of another version is another source, read live by every start until the job
+# ``memory_tail`` refills it: ten minutes of first answers on a long-lived install, so a fact joins only if something must
+# know it before the row is read (author, room, lane, repeat, terminal). What a shown row alone says comes from the row itself.
+# A missing key reads as "no", never as "unknown": no reader takes another version's facts (#6340; the stored-facts golden).
 _META_VERSION = 17
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]

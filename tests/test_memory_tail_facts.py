@@ -12,6 +12,7 @@ import copy
 import dataclasses
 import json
 import os
+import pathlib
 import re
 import shutil
 import sqlite3
@@ -49,6 +50,29 @@ def _stored(root):
     """The stored state and rows, read straight from the index file."""
     with sqlite3.connect(ChronicleStore(root).index_path) as db:
         return ChronicleStore(root).tail_state(), db.execute("SELECT * FROM tail_rows ORDER BY pos").fetchall()
+
+
+GOLDEN = pathlib.Path(__file__).with_name("fixtures") / "tail_facts_golden.json"
+
+
+def _facts_of(row):
+    return {"meta": json.loads(json.dumps(mi.row_meta(row))), "terminal": mi.terminal_status(row)}
+
+
+def test_what_is_stored_of_a_row_changes_only_with_its_version():
+    """A changed answer under the old number leaves every install its old facts for good: on 25 December the terminal rule
+    changed three hours after version 17, and nothing noticed (#6340). ``OURO_TAIL_FACTS_GOLDEN=write`` records new
+    answers and new kinds of row; a recorded row's answer it takes only with a raised ``_META_VERSION``."""
+    kept = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    now = {"version": mi._META_VERSION, "rows": [{**item, **_facts_of(item["row"])} for item in kept["rows"]]}
+    changed = [item["name"] for item, was in zip(now["rows"], kept["rows"]) if "meta" in was and item != was]
+    assert not changed or now["version"] != kept["version"], f"raise memory_inventory._META_VERSION: {changed}"
+    if os.environ.get("OURO_TAIL_FACTS_GOLDEN") == "write":
+        GOLDEN.write_text(json.dumps(now, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        return
+    assert now == kept, "record the new version: OURO_TAIL_FACTS_GOLDEN=write"
+    stored = {key for item in kept["rows"] for key in item["meta"]}
+    assert set(mi._META_FIELDS) <= stored, "a new field needs a row that has it"
 
 
 def test_rows_are_projected_once_and_a_reader_projects_only_the_rows_appended_since(tmp_path, monkeypatch):

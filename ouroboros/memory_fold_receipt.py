@@ -25,8 +25,9 @@ UNCONFIRMED = ("Later integrating starts hold my story with the effect of the ac
 
 
 UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
-            "the lead instruction (in the tool's schema, or in its entry of my connections map), so its opening can "
-            "stand for it only as an emergency form")
+            "the lead instruction (in the tool's schema, or in its entry of my connections map), so this record stays "
+            "whole where a marked one would stand as its first sentence, and its opening can stand for it only as an "
+            "emergency form")
 
 
 def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
@@ -236,12 +237,58 @@ def telling_lines(record: Mapping[str, Any]) -> List[str]:
     lines += _left_lines(record["id"], over.get("left") or {})
     if facts:
         waiting = facts.get("last_human") or ()
-        lines.append(f"marks whose target is under it: {facts.get('marks', 0)} (they stay in view)"
-                     + (f"; rooms whose last taken row is my human's with no reply of mine after it: {', '.join(waiting)}"
-                        if waiting else ""))
+        if waiting:
+            lines.append(f"rooms whose last taken row is my human's with no reply of mine after it: {', '.join(waiting)}")
         unsized = facts.get("unsized", 0)
         lines.append(_own_size(record) + f"; the words it stands over: {facts.get('over_tokens', 0):,} tokens"
                      + (f", {unsized} size not read" if unsized else ""))
+    return lines
+
+
+def standing_marks(store: Any, record: Mapping[str, Any], reader: Mapping[str, Any]) -> List[str]:
+    """The marks that stood on what a page or a telling took, or in a Project's room it told out, by its own fact
+    (``coverage_facts.mark_ids``), as far as they stand still. The matter was just told, so this is when I can see
+    whether a mark on it still holds; the line says only that they stand. ``reader``: the author this answer goes to; a
+    helper is named those of its own room and the global ones."""
+    from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
+    from ouroboros.memory_view_marks import named_marks
+
+    facts = (record.get("metadata") or {}).get("coverage_facts") or {}
+    if "mark_ids" not in facts:  # a record from before its marks were named kept their number alone
+        return [f"marks that stood on what this took when it was written: {facts['marks']}"] if facts.get("marks") else []
+    focus = reader.get("focus") if isinstance(reader.get("focus"), Mapping) else {}
+    helper = focus.get("role") in DELEGATED_FOCUS_ROLES
+    try:
+        ids = set(facts["mark_ids"])
+        marks = [mark for mark in store.active_marks(focus.get("room_id") if helper else None) if str(mark["id"]) in ids] if ids else []
+        return ["marks that stand on what this took, or in a project's room it told to its last row (unchanged; each stays until "
+                "I release it):", *named_marks(store.data_root, marks, "chronicle_write")] if marks else []
+    except Exception as exc:  # the write is saved and the rest of its receipt stands
+        return [f"the marks that stand on what this took could not be read here ({type(exc).__name__})"
+                + ("" if helper else f": {', '.join(facts['mark_ids'])}")]
+
+
+def left_with_a_room(root: Any, room: str) -> List[str]:
+    """What still stands in my view about a room I have just closed: the marks placed for it, and my notes that claim it
+    with how many other names each claims. Nothing is released or archived here; none when there is nothing."""
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+    from ouroboros.knowledge import active_claims
+    from ouroboros.memory_view_marks import named_marks
+
+    lines: List[str] = []
+    try:
+        store = ChronicleStore(root)
+        marks = [mark for mark in (store.active_marks(room, include_global=False) if store.log_path.exists() else ())
+                 if mark.get("scope") != "global" and not is_late_review_mark(mark)]
+        if marks:
+            lines += ["Marks of this room still in my view (each stays until I release it):", *named_marks(root, marks, "close_project")]
+        claims = active_claims(root)
+        names = Counter(note.topic for notes in claims.values() for note in notes)
+        if notes := claims.get(f"room:{room}"):
+            lines.append("Active notes that claim this room (knowledge_write with mode=archive takes one out of the index, its file stays): "
+                         + "; ".join(note.topic + f" (it claims {names[note.topic] - 1} more)" * (names[note.topic] > 1) for note in notes))
+    except Exception as exc:  # the closure stands whatever could not be read here
+        lines.append(f"The marks and notes about this room could not all be read here ({type(exc).__name__}).")
     return lines
 
 
@@ -314,7 +361,7 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
     kind, ident, by = target["kind"], target["id"], draft_signer(target.get("author"))
     head = f"the {kind} {ident} by {by} (it was {prior})"
     if decision.get("accepted"):
-        return [f"accepted: {head} is accepted"]
+        return [f"accepted: {head} is accepted", *standing_marks(store, target, decision.get("author") or {})]
     covers = target.get("covers") if isinstance(target.get("covers"), dict) else {}
     over = target.get("over") if kind == "telling" and isinstance(target.get("over"), dict) else {}
     # A telling keeps what it stands over in ``over`` (rows and notes by ref a room, records by id); a page in ``covers``.

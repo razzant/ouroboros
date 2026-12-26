@@ -35,6 +35,25 @@ test('custom-key masks, explicit clear and remove retain their different meaning
         { NEW_KEY: 'literal...inside' });
 });
 
+test('a text the server would take for its own mask is no new value; its rule differs for tokens and passwords', () => {
+    const taken = (key, value) => {
+        const { values, errors } = collectCustomSecretDraft([draft({ key, value })]);
+        if (!errors.length) { assert.deepEqual(values, { [key]: value }); return true; }
+        assert.deepEqual([values, errors.map(({ index, field }) => [index, field])], [{}, [[0, 'value']]]);
+        assert.match(errors[0].message, /mask/, 'and says why');
+        return false;
+    };
+    // Eight characters and three dots, blanks around them aside: Python counts characters, and strips U+0085 and U+001F too.
+    const cut = ['***', 'abcdefgh...', ' abcdefgh... ', '\u0085abcdefgh...\u001f', '\u{1f511}bcdefgh...', 'ab cdefg...', '...........'];
+    for (const text of cut) assert.equal(taken('NEW_KEY', text), false, JSON.stringify(text));
+    for (const text of ['****', '*** ***', 'abcdefg...', 'abcdefghi...', 'abcdefgh..', 'abcdefgh\u2026', '\u{1f511}bcdefg...', '***SET***']) {
+        assert.equal(taken('NEW_KEY', text), true, JSON.stringify(text));
+    }
+    // Settings shows a password as one word, so nothing else typed for one is its mask.
+    for (const text of cut) assert.equal(taken('GIGACHAT_PASSWORD', text), true, JSON.stringify(text));
+    for (const key of ['NEW_KEY', 'GIGACHAT_PASSWORD']) assert.equal(taken(key, ' ***set*** '), false, key);
+});
+
 test('renaming a saved key cannot pretend its masked value was copied', () => {
     const renamed = draft({ key: 'NEW_KEY', originalKey: 'SAVED_KEY', value: 'abcdefgh...', appliedValue: 'abcdefgh...' });
     const invalid = collectCustomSecretDraft([renamed]);

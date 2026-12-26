@@ -12,7 +12,7 @@ import uuid
 from functools import partial
 # Before any import resolves a path: the executing checkout is the implicit repository and the data root is
 # settled; an explicit value wins, and APP_ROOT alone never silently leaves historical memory (#1239).
-from ouroboros.launch_roots import enter_direct  # noqa: E402 — standard library only
+from ouroboros.launch_roots import enter_direct, packaged_body  # noqa: E402 — standard library only
 os.environ.update(enter_direct(os.path.dirname(os.path.abspath(__file__))))
 # Protect Python import diagnostics too. Only the forkserver's preload stays thread-free (it forks
 # every pool child); a spawned child, the event-bus manager's included, relays from here.
@@ -506,6 +506,8 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
         branch_dev=branch_dev,
         branch_stable=branch_stable,
     )
+    if packaged_body(REPO_DIR):  # its installer owns the files and packages: no Git, remote, reset or dependency sync
+        return git_ops_module.safe_restart(reason="bootstrap")
     if refusal := git_ops_module.ensure_repo_present():
         return False, refusal  # no dependent remote setup, checkout or boot receipt
     from supervisor import git_ops_updates
@@ -929,7 +931,7 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
     """Finalize a pending update, restart after rollback, then refresh its feed."""
     try:
         from supervisor import git_ops, git_ops_updates as checkout
-        from supervisor.update_merge import active_update_tx, finalize_managed_update_on_boot
+        from supervisor.update_merge import finalize_managed_update_on_boot
 
         colab = checkout.colab_checkout_kind(REPO_DIR)
         stopping = lambda: (body_stop is not None and body_stop.is_set()) or _boot_stopping()  # noqa: E731
@@ -944,10 +946,10 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
         # adoption refuses the update lock before that check and is judged by its own loaded-tree attestation.
         if result.get("reason") not in {"colab_boot_source_mismatch", "foreign_colab_checkout"}:
             body_adoption.settle_on_boot(DATA_DIR, REPO_DIR, supervisor_ready=adoption_ready)
-        server_boot.publish_boot_stash_notice(result, stopping=stopping)
+        restarts = server_boot.publish_boot_stash_notice(result, stopping=stopping)  # its one marker reading decides
         if stopping():
             return False
-        if result.get("rolled_back") is True and active_update_tx():
+        if restarts:
             # Completed restore custody survives re-exec; the restored generation
             # clears it without another checkout or restart.
             from supervisor.workers import close_repo_writer_admission

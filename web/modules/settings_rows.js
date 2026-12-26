@@ -278,28 +278,28 @@ export const ROWS = [
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
     // Dashboard › Evolution: whether a cycle may follow your tasks (one choice over two keys, said in its own words on
-    // the tab), its floor, and its standing direction (a card of its own).
+    // the tab), its floor, and its standing direction (a card of its own). An installed package leaves all three out.
     { id: 'OUROBOROS_POST_TASK_EVOLUTION', keys: ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE'],
         page: 'evolution', fold: false,
         name: 'After finishing your tasks', meta: '', more: '',
         control: { kind: 'custom', options: [{ value: 'off', label: 'Never' }, { value: 'llm', label: 'After each task' },
             { value: 'every_n', label: 'Every N tasks' }] },
         aliases: ['Post-Task Self-Evolution', 'Every N Tasks', 'evolution cadence'],
-        writer: 'evolutionWhen', codec: 'evolutionWhen', confirm: '', hiddenWhen: '' },
+        writer: 'evolutionWhen', codec: 'evolutionWhen', confirm: '', hiddenWhen: 'installedPackage' },
     { id: 'OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD', keys: ['OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD'], page: 'evolution', fold: false,
         name: 'Start only above', meta: 'Budget that must be left before a cycle starts. 0 sets no floor.', more: '',
         control: { kind: 'number', unit: '$', min: 0 },
         aliases: ['Post-task Start Floor (USD)', 'start floor'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: 'installedPackage' },
     { id: 'OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE', keys: ['OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'], page: 'evolution', fold: false,
         name: 'What to work on', meta: 'A standing direction added to every cycle. Empty leaves the choice to Ouroboros.', more: '',
         control: { kind: 'text' },
         aliases: ['Standing Objective (optional)', 'standing objective'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: 'installedPackage' },
 
     // Dashboard › Updates: which official branch Update follows, each choice with its sentence. Its line of its own
-    // is where "Reading…" and "Could not be read" stand, so the choices under it never move when a read lands. A
-    // deployment that updates the installation itself leaves the row out.
+    // is where "Reading…" and "Could not be read" stand, so the choices under it never move when a read lands. An
+    // install that something else updates, its organization or a package installer, leaves the row out.
     { id: 'OUROBOROS_UPDATE_CHANNEL', keys: ['OUROBOROS_UPDATE_CHANNEL'], page: 'updates', fold: false,
         name: 'Which updates', meta: 'What Update installs.', more: '',
         control: { kind: 'custom', options: [
