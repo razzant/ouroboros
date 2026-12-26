@@ -182,6 +182,12 @@ def _pool():
 
 
 _WORKER_LIFECYCLE_LOCK = threading.RLock()
+# Stopped slots whose end no update has proven yet, out of the pool; the held Process keeps a Windows number theirs.
+_UNENDED_SLOTS: List[Any] = []
+# POSIX, by the worker's number: whom of its tree nobody has seen end since its stop, with the birth last read. Its own
+# number there: the process table could not be read, so others may be missing (``kill_measured_tree``, ``_left_running``).
+_LEFT_RUNNING: Dict[int, Dict[int, str]] = {}
+_LEFT_SETTLE_SEC = 2.0  # how long an update looks for the end of whom it asked, as ``windows_end_tree`` does
 
 
 class SpawnRefusedInMarkerWindow(RuntimeError):
@@ -743,7 +749,8 @@ def _release_booting_slot(
     })
 
 
-def kill_worker_tree(pid: int, *, keep_services: bool = False, kept: Any = None):
+def kill_worker_tree(pid: int, *, proc: Any = None, keep_services: bool = False, kept: Any = None,
+                     force: Optional[bool] = None) -> Optional[bool]:
     """The ONE worker process-tree kill, for every teardown and backstop but Panic, which asks each child it holds.
 
     A worker's tree is not the worker's property: the installation's daemon roots (``daemon``-scope
@@ -753,14 +760,48 @@ def kill_worker_tree(pid: int, *, keep_services: bool = False, kept: Any = None)
     is cancelled or timed out, or an idle worker retires (``kept``: the leaders its caller already
     read); a generation change ends those services with the generation, so the pool paths leave it
     off. The platform helper applies the same retained-subtree contract on every OS.
+
+    False: something of the tree is not seen to end; it stays on record here for the next update. On POSIX it may only
+    need a moment: nobody but an update waits. ``force`` ends the worker whatever is in doubt; without it, a managed
+    update's default, a worker with anything in doubt keeps running and is named a survivor, since unseen children would
+    run beside the new files.
+
+    Windows ends each process there through the handle that proved it (``windows_end_tree``), the worker through its
+    ``proc``'s own: a number alone ends nobody. True: the tree ended whole.
+
+    POSIX signals only while ``proc`` lives, and each process of its tree by that process's own birth
+    (``kill_measured_tree``): a child can exit and its number pass on while the tree is being asked. Where the worker's
+    birth cannot be read, or its signal was refused, its ``proc`` alone is ended. An ended worker's number may be a
+    stranger's by now: nobody is asked, and whom an earlier stop left is looked at again. An ``is_alive`` that raises
+    goes to the caller with nobody signalled. None: nobody is known to be left, and the caller reads the exit.
     """
-    from ouroboros.platform_layer import kill_pid_tree
+    from ouroboros import platform_layer
     from supervisor import queue as _q
 
     spared = _q._retained_daemon_pids()
     if keep_services:
         spared |= _q._kept_service_pids() if kept is None else set(kept)
-    kill_pid_tree(pid, exclude_pids=spared)
+    if force is None:
+        force = _pool()._WORKER_POOL_DISABLED_REASON != "managed_update"
+    if not platform_layer.IS_WINDOWS:
+        birth = "" if proc is None else platform_layer.process_start_time(pid)  # read first: alive after it, it is its own
+        if proc is not None and proc.is_alive() and pid not in spared:
+            left = _LEFT_RUNNING.get(pid, {})
+            try:
+                sent = platform_layer.kill_pid_tree(pid, exclude_pids=spared, birth=birth, left=left, force=force)
+            finally:
+                if left:
+                    _LEFT_RUNNING.setdefault(pid, left).update(left)
+            if sent is False and not force and _left_running(pid, spared):
+                log.warning("Worker process %s runs on, the last proof of what it started: %s", pid, sorted(left))
+                return False
+            if sent is False:
+                try:
+                    proc.kill()
+                except OSError:
+                    log.warning("Worker process %s took no signal", pid, exc_info=True)
+        return False if _left_running(pid, spared) else None
+    return platform_layer.windows_end_tree(pid, "", spared, force=force, own=proc)
 
 
 def _booting_slot_current(wid: int, slot: Any) -> bool:
@@ -798,7 +839,7 @@ def _replace_unready_slot(wid: int, slot: Any, owner_chat_id: int, started: floa
     })
     try:
         if pid:
-            kill_worker_tree(pid)
+            kill_worker_tree(pid, proc=slot.proc)
         slot.proc.join(timeout=2)
     except Exception:
         log.warning("Teardown of unready worker %d is unconfirmed", wid, exc_info=True)
@@ -848,7 +889,7 @@ def finish_unready_teardown(job: dict) -> None:
     if not _unready_teardown_current(job, slot):
         return
     if slot.proc.is_alive() and _slot_pid(slot):
-        kill_worker_tree(_slot_pid(slot))
+        kill_worker_tree(_slot_pid(slot), proc=slot.proc)
         slot.proc.join(timeout=2 if job.pop("first_stop", False) else 0)  # the first stop sees an ordinary exit now
     if slot.proc.is_alive():
         raise TerminalFileRecoveryPending("unready worker stop is not yet confirmed")
@@ -924,17 +965,53 @@ def _record_worker_processes(slots: Optional[Dict[int, Any]] = None) -> None:
         log.warning("Failed to ledger worker pids; readiness falls back to the child's birth or pid", exc_info=True)
 
 
+def remember_launch_groups(doomed: Any, *, startup: bool = False) -> str:
+    """Before a stop ends DOOMED: what their services started goes into custody (``remember_launch_members``), and
+    what could not be named is told while those workers still prove it. Not for the boot's sweep, whose old workers are
+    gone, and never once Panic owns the process: it waits for no table. Answers what failed: an ordinary update then
+    ends no worker, any other stop goes on."""
+    from ouroboros.server_control import panic_termination_requested
+
+    if startup or not doomed or panic_termination_requested():
+        return ""
+    try:
+        from ouroboros.held_launches import remember_launch_members
+
+        failed, unproven = remember_launch_members(_pool().DRIVE_ROOT)
+    except Exception as exc:
+        log.warning("The processes of the workers' services could not be named before their end", exc_info=True)
+        failed, unproven = type(exc).__name__, ""
+    if unnamed := "; ".join(filter(None, [failed, unproven and f"nothing proves the group of {unproven}"])):
+        log.warning("Before %d worker(s) end, their services' processes stay unproven: %s", len(doomed), unnamed)
+        try:
+            _supervisor_row({"type": "service_groups_unnamed", "reason": unnamed})
+        except Exception:
+            log.debug("That fact could not be written", exc_info=True)  # the stop goes on
+    return failed
+
+
 @_serialized_worker_lifecycle
 def kill_workers_for_update(
     *, result_reason: str, terminal_status: str = "interrupted",
-    preserve_running_task_ids: Optional[set[str]] = None,
+    preserve_running_task_ids: Optional[set[str]] = None, goes_on: bool = False,
 ) -> List[str]:
-    """Stop the current pool and return anything whose death could not be proven."""
+    """Stop the current pool and return anything whose death could not be proven.
+
+    The stopped pool forgets its slots, so what an earlier call named is held here, tried and named again by each
+    next one until it ends, and so is what an ordinary stop of a worker left owed. Nobody who runs is asked to
+    end while what the services started cannot be named (one table read, the last step before the first signal): the
+    workers are its last proof. A first line ``services: …`` then says no work was touched; what an earlier stop left is
+    named after it. ``goes_on``: this door only discloses the names and returns the files beside them, so what doubt spared
+    above is ended by force first."""
     with _queue_lock:
         fenced = list(_pool().WORKERS.values())
+    left = [slot for slot in _UNENDED_SLOTS if all(slot is not pooled for pooled in fenced)]
+    unnamed = remember_launch_groups([*fenced, *left])
+    refused = bool(unnamed) and not goes_on
+    fenced = left if refused else [*fenced, *left]
     teardown_error = ""
     try:
-        kill_ok = _pool().kill_workers(
+        kill_ok = refused or _pool().kill_workers(
             result_reason=result_reason,
             terminal_status=terminal_status,
             disable_reason="managed_update",
@@ -942,31 +1019,92 @@ def kill_workers_for_update(
             preserve_running_task_ids=set(preserve_running_task_ids or ()),
             retain_saved_work=True,  # the update's restart returns what was saved (#1563)
             reconcile_review_custody=False,  # Final death proof below owns this batch.
+            launches_named=True,
         )
         if kill_ok is False:
             teardown_error = "teardown:queue_snapshot_persist_failed"
     except Exception as exc:
         teardown_error = f"teardown:{type(exc).__name__}: {exc}"
-    survivors: List[str] = []
+    survivors: List[str] = [f"services: {unnamed}"] if refused else []
+    unended: List[Any] = []
     dead_review_pids: set[int] = set()
     for worker in fenced:
+        named = ""
         try:
-            if worker.proc.is_alive() and worker.proc.pid:
-                kill_worker_tree(worker.proc.pid)
+            if refused and worker.proc.is_alive():
+                pass  # it too may be the last proof: only named
+            elif worker.proc.pid and (worker.proc.is_alive() or getattr(worker, "tree_unproven", False)):
+                whole = kill_worker_tree(worker.proc.pid, proc=worker.proc)
+                if whole is False and goes_on:
+                    whole = kill_worker_tree(worker.proc.pid, proc=worker.proc, force=True)
+                worker.tree_unproven = whole is False
                 worker.proc.join(timeout=3)
+                if whole is False and worker.proc.pid in _LEFT_RUNNING and not worker.proc.is_alive():
+                    worker.tree_unproven = _left_running(worker.proc.pid, until=time.monotonic() + _LEFT_SETTLE_SEC)
             elif worker.proc.is_alive():  # an inline executor's thread: cooperative, at its next control boundary
                 worker.proc.terminate()
                 worker.proc.join(timeout=3)
             if worker.proc.is_alive():
-                survivors.append(f"worker:{worker.proc.pid or worker.wid}")
+                named = f"worker:{worker.proc.pid or worker.wid}"
             else:
                 dead_review_pids.add(int(getattr(worker.proc, "pid", 0) or 0))
+                if getattr(worker, "tree_unproven", False):
+                    named = f"worker:{worker.proc.pid}: ended, but what it started is not proven ended"
         except Exception as exc:
-            survivors.append(f"worker:{worker.wid}:{type(exc).__name__}")
+            named = f"worker:{worker.wid}:{type(exc).__name__}"
+        if named:
+            survivors.append(named)
+            unended.append(worker)
+    _UNENDED_SLOTS[:] = unended
+    survivors += _owed_trees({worker.proc.pid for worker in unended}, force=goes_on)
     reconcile_confirmed_dead_review_owners(_pool().DRIVE_ROOT, dead_review_pids)
+    if goes_on:
+        from supervisor.worker_process import close_worker_stop_channel
+
+        for worker in unended:
+            close_worker_stop_channel(worker.proc)
     if teardown_error:
         survivors.append(teardown_error)
     return survivors
+
+
+def _owed_trees(named: set, *, force: bool) -> List[str]:
+    """What earlier stops (a cancel, a timeout, an idle retirement) could not prove ended: tried once more on Windows,
+    whose handles still prove it, looked at again on POSIX."""
+    from ouroboros import platform_layer
+    from supervisor import queue as _q
+
+    if platform_layer.IS_WINDOWS:
+        owed = platform_layer.windows_end_owed(_q._retained_daemon_pids(), force=force)
+    else:
+        until = time.monotonic() + _LEFT_SETTLE_SEC
+        owed = [pid for pid in list(_LEFT_RUNNING) if pid not in named and _left_running(pid, until=until)]
+    return [f"process:{pid}: what it started is not proven ended" for pid in owed if pid not in named]
+
+
+def _left_running(root: int, spared: Any = None, *, until: float = 0.0) -> bool:
+    """Whether somebody whom the stops of this POSIX worker left may still run, outside the branches of the ``spared``
+    roots (by default the daemons'); ``until`` then it looks again. Once the worker is gone nothing proves them its own,
+    so nobody is asked: each is forgotten when seen to end, and so is a worker of any earlier stop with nobody left. Its
+    own number there is no process to wait for: the table was not read, and only a whole look at its tree clears that."""
+    from ouroboros import platform_layer
+    from supervisor import queue as _q
+
+    if spared is None:
+        spared = _q._retained_daemon_pids()
+    while True:
+        for owner, people in list(_LEFT_RUNNING.items()):
+            for pid, birth in list(people.items()):
+                if pid != owner and platform_layer.seen_ended(pid, birth):
+                    people.pop(pid, None)
+            if not people:
+                _LEFT_RUNNING.pop(owner, None)
+        left = set(_LEFT_RUNNING.get(root, ()))
+        if left:
+            left -= {*spared, *(pid for kept in spared for pid in platform_layer.collect_descendant_pids(kept))}
+        if not left or root in left or time.monotonic() >= until:
+            return bool(left)
+        time.sleep(0.05)
 
 
 def _kill_survivors(slots: Any = None) -> None:
@@ -976,7 +1114,7 @@ def _kill_survivors(slots: Any = None) -> None:
         if pid is None:
             continue
         if w.proc.is_alive():
-            kill_worker_tree(pid)
+            kill_worker_tree(pid, proc=w.proc)
             w.proc.join(timeout=2)
 
 
@@ -1183,7 +1321,8 @@ def reap_idle_worker(job: dict) -> None:
                 _return_idle_worker(job, slot, kept.blind)
                 return
             job["kept"] = kept.pids
-        kill_worker_tree(_slot_pid(slot), keep_services=True, kept=job["kept"])
+            remember_launch_groups([slot])  # a kept service whose leader has exited: this worker is its last witness
+        kill_worker_tree(_slot_pid(slot), proc=slot.proc, keep_services=True, kept=job["kept"])
         # Each health-tick re-drive repeats one bounded tree kill, then joins without waiting.
         slot.proc.join(timeout=2 if job.pop("first_stop", False) else 0)
     if slot.proc.is_alive():
@@ -1297,7 +1436,7 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
     if not installed:
         try:
             if proc.pid:
-                kill_worker_tree(proc.pid)
+                kill_worker_tree(proc.pid, proc=proc)
             elif proc.is_alive():
                 proc.terminate()
             proc.join(timeout=2)

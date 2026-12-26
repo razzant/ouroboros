@@ -149,7 +149,7 @@ def test_the_reaper_reads_its_candidates_before_it_reads_liveness(tmp_path, monk
     admitted in that window. Candidates first, liveness second: a candidate exists
     => its owner was registered earlier, so absence from the LATER snapshot is real.
     """
-    from ouroboros import platform_layer, process_custody as pc
+    from ouroboros import process_custody as pc
 
     live: set[str] = set()
     entry = {"pid": 424242, "pgid": 0, "scope": "task", "owner_task": "late-task",
@@ -163,8 +163,7 @@ def test_the_reaper_reads_its_candidates_before_it_reads_liveness(tmp_path, monk
     monkeypatch.setattr(pc, "_fingerprint_matches", lambda row, **_: not killed)
     monkeypatch.setattr(pc, "_service_group_survives_leader", lambda row: False)
     monkeypatch.setattr(pc, "_rewrite_ledger", lambda *a, **kwargs: None)
-    monkeypatch.setattr(platform_layer, "kill_pid_tree",
-                        lambda pid, **kwargs: killed.append(pid))
+    monkeypatch.setattr(pc, "signal_recorded", lambda row, *_a, **_kw: killed.append(row["pid"]) or True)
     monkeypatch.setattr(pc, "_read_ledger_records", reading_the_ledger)
 
     assert pc.reap_orphaned_processes(tmp_path, running_task_ids=lambda: set(live)) == []

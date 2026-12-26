@@ -1394,9 +1394,10 @@ def test_a_lane_reading_job_facts_when_the_door_closes_starts_no_child_and_is_no
 
 def test_a_launch_admitted_before_the_door_closed_is_named_until_it_publishes_then_ends_its_own_child(data, monkeypatch):
     """A launch that passed its check before the closure is in flight: the handoff names its lane, and the child it
-    publishes meanwhile is ended by its own lane in the publication hook and recorded as yielded, not unknown."""
+    publishes meanwhile is ended by its own lane once its custody is written, and recorded as yielded, not unknown."""
     import threading
 
+    from ouroboros import platform_layer
     from tests.test_evidence_packs import REPO, _FakeChild
 
     (data / "logs").mkdir(exist_ok=True)
@@ -1406,8 +1407,11 @@ def test_a_launch_admitted_before_the_door_closed_is_named_until_it_publishes_th
         spawning.set()
         assert publish.wait(10)
         kw["on_spawn"](child)  # what spawn_supervised does right after Popen, before any custody I/O
+        assert not child.killed.is_set(), "nothing of it is on record yet"
         return child
 
+    monkeypatch.setattr(platform_layer, "kill_process_tree", lambda process: process.kill())  # no signal to a made-up pid
+    monkeypatch.setattr(platform_layer, "windows_end_held", lambda process, **_kw: process.kill())
     _checkpoint_due(monkeypatch)
     monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
     unit = maintenance.MaintenanceChildren()
@@ -1467,6 +1471,7 @@ def test_the_handoff_asks_every_lane_before_waiting_and_names_the_child_that_doe
         process.asked = True
 
     monkeypatch.setattr(platform_layer, "kill_process_tree", ask)
+    monkeypatch.setattr(platform_layer, "windows_end_held", lambda process, **_kw: ask(process))
     unit = maintenance.MaintenanceChildren()
     quick, stubborn = Child(True), Child(False)
     unit.ordinary._process, unit.promotion._process = quick, stubborn
@@ -1506,6 +1511,7 @@ def _door_ends_the_child(monkeypatch, unit, children, held, *, reopens=True):
     from ouroboros import platform_layer
 
     monkeypatch.setattr(platform_layer, "kill_process_tree", lambda process: process.kill())  # no signal to a made-up pid
+    monkeypatch.setattr(platform_layer, "windows_end_held", lambda process, **_kw: process.kill())
     spawned = []
 
     def spawn(root, repo, purpose, **kw):

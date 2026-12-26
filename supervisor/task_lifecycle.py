@@ -1164,7 +1164,7 @@ def _finish_captured_running(
     helper after confirmed death, before owed delivery, settlement and cleanup.
     """
     q = _queue_module()
-    from supervisor.worker_pool_lifecycle import kill_worker_tree
+    from supervisor.worker_pool_lifecycle import kill_worker_tree, remember_launch_groups
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
 
     task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
@@ -1177,12 +1177,13 @@ def _finish_captured_running(
     try:
         if worker.proc.is_alive():
             if worker.proc.pid:
-                kill_worker_tree(worker.proc.pid, keep_services=True)
+                remember_launch_groups([worker])  # only a live worker still proves the group of a leader that exited
+                kill_worker_tree(worker.proc.pid, proc=worker.proc, keep_services=True)
             else:
                 worker.proc.terminate()
         worker.proc.join(timeout=5)
         if worker.proc.is_alive() and worker.proc.pid:
-            kill_worker_tree(worker.proc.pid, keep_services=True)
+            kill_worker_tree(worker.proc.pid, proc=worker.proc, keep_services=True)
             worker.proc.join(timeout=2)
     except Exception:
         log.error("Worker teardown for %s raised; cancellation refused", task_id, exc_info=True)

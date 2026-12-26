@@ -56,12 +56,17 @@ class _Child:
         (answers, stdin), (stdout, questions) = os.pipe(), os.pipe()
         self.stdin, self.stdout = os.fdopen(stdin, "wb"), os.fdopen(stdout, "rb")
         self.answers, self.questions = os.fdopen(answers, "rb"), os.fdopen(questions, "wb")
-        self.signalled, self.gone = threading.Event(), threading.Event()
+        self.signalled, self.killed, self.gone = threading.Event(), threading.Event(), threading.Event()
+        self.let_go = []  # as each wait for its exit began: whether this side of its pipes was closed
 
     def poll(self):
         return 0 if self.gone.is_set() else None
 
+    def kill(self):
+        self.killed.set()  # a request: the test says when it is gone
+
     def wait(self):
+        self.let_go.append(self.stdin.closed and self.stdout.closed)
         assert self.gone.wait(30), "the test never let its child exit"
         return 0
 
@@ -213,6 +218,7 @@ def test_the_lock_comes_back_only_once_the_child_is_gone(root, monkeypatch, end)
         server._ask("enter")
         if end == "it keeps the lock":
             assert child.signalled.wait(30), "a child past its bound is ended"
+            assert child.killed.wait(30), "by its handle too, where its lane had to leave it running: everybody waits for the lock"
         child.questions.close()  # its pipes close before its exit is seen
         assert not queue._queue_lock.acquire(timeout=0.3), "given back while the child may still be running"
         child.gone.set()
@@ -220,6 +226,7 @@ def test_the_lock_comes_back_only_once_the_child_is_gone(root, monkeypatch, end)
         queue._queue_lock.release()
         child.lane.join(30)
         assert child.ended == [(b"", 0)], "no report came"
+        assert child.killed.is_set() is (end == "it keeps the lock") and child.let_go == [True]
     assert maintenance_jobs.job(root, "drive_settlement")["last_error"]["class"] == "DrivePassInterrupted"
 
 
@@ -253,6 +260,7 @@ def test_a_line_that_is_no_question_ends_the_child(root, monkeypatch, line):
         child.gone.set()
         child.lane.join(30)
         assert child.ended == [(b"", 0)]
+        assert child.let_go == [True] and not child.killed.is_set(), "left running, it ends at its next line: nobody reads it"
     assert maintenance_jobs.job(root, "drive_settlement")["last_error"]["class"] == "DrivePassInterrupted"
     drive_pass.run_pass(root)
     assert "last_error" not in maintenance_jobs.job(root, "drive_settlement"), "until a pass is over again"
@@ -271,7 +279,7 @@ def test_a_generation_that_closes_between_two_answers_ends_its_child(root):
     with _lane(root, closing=lambda: bool(stopping)) as (child, server):
         assert server("helper") is False and not child.signalled.wait(1.5)
         stopping.append(True)  # the child copies, or checks under the lock: it asks nothing now
-        assert child.signalled.wait(30)
+        assert child.signalled.wait(30) and not child.killed.is_set(), "nobody waits for a lock of it: its lane's end alone"
 
 
 def test_a_pass_ends_when_the_owner_changes_how_long_works_are_kept(root, monkeypatch):
@@ -306,6 +314,18 @@ def test_the_child_is_given_the_days_its_server_watches(root, monkeypatch):
     assert lane.tick(root, Path.cwd(), owed_only=True)
     lane._thread.join(60)
     assert given["extra_env"] == {"OUROBOROS_GC_RETENTION_DAYS": str(given["days"])} == {"OUROBOROS_GC_RETENTION_DAYS": "7"}
+    lane._yield = True  # the update door ends this child itself, by a pass over what still runs
+    assert not given["closing"]() and given["interrupted"](), "told to close, it would leave before that pass"
+    lane.stop()
+    assert given["closing"]()
+
+
+def test_a_child_the_update_door_interrupts_is_answered_to_its_end_and_is_no_failed_pass(root):
+    drive = _finished(root, "helper")
+    with _lane(root, interrupted=lambda: True) as (child, server):
+        assert _settle(root, "helper", drive, server)["status"] == "removed" and not server.over()
+        child.gone.set()  # ended by the door's pass: no report
+    assert "last_error" not in (maintenance_jobs.job(root, "drive_settlement") or {})
 
 
 def test_a_question_too_long_for_the_channel_holds_its_own_drive_alone(root, monkeypatch):

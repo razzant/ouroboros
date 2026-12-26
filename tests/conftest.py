@@ -1775,10 +1775,12 @@ def _isolate_repo_writer_gate():
     the production contract that a restart clears it — but the pytest process
     never restarts, so the latch leaks into whatever test xdist schedules next
     (e.g. the emergency-cleanup shutdown test then sees ``preserve_pending``).
-    The readiness proof's marker-window hold names that latch's reason and goes with it.
+    The readiness proof's marker-window hold names that latch's reason and goes with it, and so do the slots
+    a refused update stop still holds and the Windows trees a stop still owes.
     Snapshot → run → restore, same pattern as the service-registry isolation."""
     try:
-        from supervisor import worker_chat_lane, workers
+        from ouroboros import platform_process_target
+        from supervisor import worker_chat_lane, worker_pool_lifecycle, workers
     except Exception:
         yield
         return
@@ -1789,6 +1791,9 @@ def _isolate_repo_writer_gate():
     finally:
         with workers._repo_writer_gate_lock:
             workers._repo_writer_gate_reason, workers._repo_writer_return_id, worker_chat_lane._PROOF_HOLD[0] = saved
+        worker_pool_lifecycle._UNENDED_SLOTS.clear()
+        worker_pool_lifecycle._LEFT_RUNNING.clear()
+        platform_process_target._OWED_TREES.clear()
 
 
 @pytest.hookimpl(hookwrapper=True)

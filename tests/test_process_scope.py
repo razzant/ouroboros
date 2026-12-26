@@ -221,21 +221,32 @@ def test_a_reused_or_emptied_group_is_never_signalled():
         _end(bystander)
 
 
-def test_a_recycled_group_with_an_exited_replacement_leader_is_the_disclosed_residual(monkeypatch):
-    """A recorded group that emptied and whose number came back as a new group, whose leader also exited, passes the
-    reuse rule when its live member is younger than the recorded leader: it is signalled. The disclosed residual
-    (ARCHITECTURE §9 Limits), kept so Stop and Panic still reach a reaped leader's orphans."""
+@pytest.mark.parametrize("proof", ["", "recorded", "held", "marker"])
+def test_a_group_whose_leader_is_gone_is_signalled_only_when_a_member_is_known(monkeypatch, proof):
+    """#6007: a recorded group that emptied and whose number came back as another program's group, whose leader also
+    exited, looks younger than the recorded leader. Its number alone sends no signal and stays owed; a recorded
+    identity (never a ``held`` one) or the scope's marker on one member still reaches the whole group."""
     old, new = "Mon Jan  1 00:00:00 2001", "Mon Jan  1 00:00:00 2024"
-    group = {"pgid": 765400, "leader_birth": old}
-    row = ps._Row(765401, 1, 765400, new, ps.birth_epoch(new))
-    monkeypatch.setattr(ps, "census", lambda markers=(): {row.pid: row})
+    group, marker = {"pgid": 765400, "leader_birth": old}, ps.mint_marker(ps.TASK_SCOPE_PREFIX)
+    rows = {pid: ps._Row(pid, 1, 765400, new, ps.birth_epoch(new)) for pid in (765401, 765402)}
+    if proof == "marker":
+        rows[765401].markers = {marker}
+    known = [{"pid": 765401, "birth": new, **({"held": True} if proof == "held" else {})}]
+    monkeypatch.setattr(ps, "census", lambda markers=(): dict(rows))
     monkeypatch.setattr(ps, "read_identities", lambda pids: {
-        pid: ps._Identity(ps.IDENTITY_ALIVE, new, 765400) if pid == row.pid else ps._Identity(ps.IDENTITY_ABSENT)
+        pid: ps._Identity(ps.IDENTITY_ALIVE, new, 765400) if pid in rows else ps._Identity(ps.IDENTITY_ABSENT)
         for pid in pids})
     signals = []
-    monkeypatch.setattr(_pl, "deliver_signal", lambda *a, **kw: signals.append((a, kw)))
-    ps.end_scope(groups=[group], grace_sec=0, rescans=0)
-    assert [call[0][0] for call in signals] == [row.pid], "the member younger than the recorded leader is the group's"
+    monkeypatch.setattr(_pl, "deliver_signal", lambda pid, *, graceful: signals.append(pid) or _pl.SIGNAL_SENT)
+    monkeypatch.setattr(ps, "_KILL_CONFIRM_SEC", 0.0)
+    outcome = ps.end_scope(groups=[group], marker=marker, captured=known if proof in ("recorded", "held") else (),
+                           grace_sec=0, rescans=0, term_first=False)
+    owed = {"pid": 765400, "birth": "", "reason": ps.UNVERIFIED_GROUP}
+    if proof in ("recorded", "marker"):
+        assert sorted(signals) == [765401, 765402] and owed not in outcome["unverified"]
+    else:
+        assert 765402 not in signals and owed in outcome["unverified"] and outcome["settled"] is False
+        assert proof or signals == []
 
 
 def test_a_member_whose_identity_changed_is_not_signalled(monkeypatch):
@@ -318,7 +329,8 @@ def test_a_leader_that_already_exited_still_gets_its_group_recorded_and_its_chil
     """Directive 1 / Fable finding 1: the seam records AFTER Popen, and a shell such as
     ``sh -c "nohup X & echo $!"`` exits in milliseconds; a zombie refuses ``getpgid`` on
     macOS. The group is recorded from the zombie-visible table (or structurally, pgid ==
-    pid, for a leader already reaped), and the task end still reaches the ``&`` child."""
+    pid, for a leader already reaped). The corpse proves the group, so the task end reaches the ``&`` child; a reaped
+    leader's number proves nothing by itself (#6007), so there the child is reached by its own recorded birth."""
     launches = []
     for _ in range(2):
         shell = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 120 >/dev/null 2>&1 & echo $!"], stdout=subprocess.PIPE,
@@ -338,6 +350,11 @@ def test_a_leader_that_already_exited_still_gets_its_group_recorded_and_its_chil
             "a reaped leader's group is structural (it led the group that bears its pid)"
         for group, child in ((zombie, zombie_child), (reaped, reaped_child)):
             outcome = ps.end_scope(groups=[group], exclude={os.getpid(), 1}, grace_sec=0.5)
+            if group is reaped:
+                assert outcome["ended"] == [] and outcome["settled"] is False, outcome
+                assert outcome["unverified"] == [{"pid": reaped_shell.pid, "birth": "", "reason": ps.UNVERIFIED_GROUP}]
+                outcome = ps.end_scope(groups=[group], captured=[{"pid": child, "birth": launches[1][2]}],
+                                       exclude={os.getpid(), 1}, grace_sec=0.5)
             assert outcome["ended"] == [child] and outcome["settled"] is True, outcome
             assert _gone(child)
     finally:

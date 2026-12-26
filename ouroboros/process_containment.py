@@ -153,7 +153,12 @@ def pid_is_zombie(pid: int) -> bool:
 
 
 def process_group_has_live_members(pgid: int) -> bool:
-    """Whether a recorded service group can still execute; unknown stays alive.
+    """Whether a recorded service group can still execute; unknown stays alive."""
+    return process_group_liveness(pgid) is not False
+
+
+def process_group_liveness(pgid: int) -> Optional[bool]:
+    """Whether a process group has a member that still runs; None when that could not be read.
 
     Signal-zero sees a zombie-only group as present. Inspect ALL group members,
     because an exited leader can still have a live child. This is a fresh read,
@@ -162,21 +167,23 @@ def process_group_has_live_members(pgid: int) -> bool:
     if not _pl.process_group_is_alive(pgid):
         return False
     if not _pl.IS_WINDOWS and os.path.isdir("/proc"):
-        return (process_groups_have_live_members({pgid}) or {}).get(pgid) is not False
+        return (process_groups_have_live_members({pgid}) or {}).get(pgid)
     try:
         rows = subprocess.run(["ps", "-A", "-o", "pgid=,state="],
                               capture_output=True, text=True, timeout=5)
         if rows.returncode != 0:
-            return True
+            return None
         states = [fields[1] if len(fields) == 2 else "unknown"
                   for line in rows.stdout.splitlines()
                   if (fields := line.split()) and fields[0] == str(pgid)]
+        if any(state != "unknown" and not state.startswith("Z") for state in states):
+            return True
         if states:
-            return any(not state.startswith("Z") for state in states)
+            return None if "unknown" in states else False
     except (OSError, subprocess.TimeoutExpired):
-        return True
+        return None
     # No visible member is not proof that a still-existing group is empty.
-    return _pl.process_group_is_alive(pgid)
+    return None if _pl.process_group_is_alive(pgid) else False
 
 
 _PGID_GONE = object()
@@ -414,7 +421,7 @@ def pids_with_env_marker(marker: str, pgid: int = 0, since_ticks: int = 0) -> "O
         return found
     try:
         out = subprocess.run(["ps", "-E", "-ww", "-Ao", "pid=,pgid=,command="],
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, errors="replace", timeout=20)  # one odd byte voids no table
     except Exception:
         return None
     if out.returncode != 0:

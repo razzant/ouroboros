@@ -242,7 +242,7 @@ def test_a_leader_gone_before_the_stop_leaves_its_group_and_its_marked_orphan_to
 
 def _legacy(registry, name: str):
     """The in-memory record of a launch without its identity (an older record's shape): no launch marker
-    and no measured leader birth; once its runner is reaped, that birth can no longer be read either."""
+    and no measured leader birth; the handle that still holds its exited runner keeps that birth readable."""
     from ouroboros.tools import services
 
     record = services._SERVICES[services._service_key(registry._ctx, name)]
@@ -284,7 +284,7 @@ def test_a_legacy_record_whose_leader_exited_stops_by_its_group_and_discloses_wh
         cleanup = stopped["process_cleanup"]
         assert "stop_failed" not in stopped and cleanup["exit_confirmed"] is True
         assert "cannot be ruled out" in cleanup["residual"]
-        assert cleanup["reach"] == ["group", "descendants", *(["owed"] if group == "kept-member" else [])]  # no marker
+        assert cleanup["reach"] == ["group", "descendants", "owed"]  # no marker; the held leader's birth is owed too
         assert stopped["log_finalization"]["deleted_live_log"] is True
         if group == "kept-member":
             assert pid in cleanup["ended"] and not _answers(port) and not _same_process_alive(pid, birth)
