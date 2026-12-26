@@ -426,6 +426,40 @@ def test_a_browser_starts_with_the_code_and_a_refused_one_says_why_with_both_way
     _assert_way_forward(_facts(page))
 
 
+def test_accounts_that_could_not_be_read_are_said_once_with_try_again(wizard, tmp_path):
+    """A failed read says so in the note above the rows, with Try again in reach on a phone too; a first launch, whose engine
+    nobody has started, reports no failed check. Fictitious values."""
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "unread-accounts", publish=True)
+    page, status = wizard["page"], wizard["fixture"]["status"]
+    answered = dict(status["reads"])
+    status["reads"] = dict.fromkeys(answered, "not_read")
+    status["daemon"] = {"state": "not_provisioned", "runtime": {"state": "missing"}}
+    page = _open(wizard, SETUP_WINDOW)
+    note, again = page.locator("#agents-status-note"), page.locator("#agents-retry")
+    expect(note).to_contain_text("were not read for this view")
+    expect(again).to_be_hidden()
+    assert "could not be" not in page.locator("#agents-accounts").inner_text()
+    page.screenshot(path=str(evidence / "first-launch.png"), animations="disabled")
+    status["daemon"] = {"state": "running", "engine_version": "fixture", "runtime": {"state": "ready"}}
+    status["reads"] = {**answered, "accounts": "failed"}
+    status["facets"] = {"accounts": {"observed_at": None, "stale": False, "error": "daemon_unreachable"}}
+    page.reload()
+    expect(note).to_contain_text("could not be read (daemon_unreachable)")
+    expect(again).to_be_visible()
+    for size in (SETUP_WINDOW, PHONE):
+        page.set_viewport_size(dict(zip(("width", "height"), size)))
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_function(CLEAR, arg=["#agents-retry"])
+        assert page.locator("#agents-accounts").inner_text().count("could not be") == 1
+        page.screenshot(path=str(evidence / f"unread-{size[0]}.png"), animations="disabled")
+    status["reads"] = answered
+    status.pop("facets")
+    again.click()
+    expect(page.locator('[data-agent-family="codex"] .agent-family-status')).to_have_text("No account connected")
+    expect(page.locator("#agents-status-row")).to_be_hidden()
+
+
 def test_login_steps_copy_codes_without_reporting_private_i18n_keys(wizard, tmp_path):
     from playwright.sync_api import expect
 

@@ -463,7 +463,8 @@ test('an unread account facet claims nothing — a gap is not a zero', () => {
     const rows = familyListHtml(snapshotWith(['claude']), { accountsKnown: false });
     assert.ok(rows.includes('Not checked'));
     assert.doesNotMatch(rows, /No account connected|Signed in/);
-    assert.match(agentsOutcomeText([], { accountsKnown: false }), /could not be checked/i);
+    // Why they were not read is the note's one sentence above the rows, never said a second way under them.
+    assert.equal(agentsOutcomeText([], { accountsKnown: false }), '');
     // A recovering engine's accounts are read by themselves later: no failed check and no Refresh is named.
     assert.equal(agentsOutcomeText([], { accountsKnown: false, recovering: true }), 'Your draft is kept.');
     // Beside Continue: until an access is confirmed, waiting is one of the ways, whatever was read of the accounts.
@@ -761,11 +762,12 @@ function fakeDom() {
                     : []
             ),
             buttons: [],
+            addEventListener: (type, fn) => { node[`on${type}`] = fn; },
         };
         return node;
     };
     for (const id of [
-        'agents-family-list', 'agents-status-note', 'agents-outcome',
+        'agents-family-list', 'agents-status-row', 'agents-status-note', 'agents-retry', 'agents-outcome',
         'agents-login-host', 'onboarding-available-subagents',
     ]) {
         nodes.set(id, make(id));
@@ -825,6 +827,48 @@ test('the step reads the shared store — it never fetches the status endpoint i
     assert.equal(dom.documentListeners.length, 0, 'pagehide must never bind to Document');
     assert.equal(dom.windowListeners.length, 0, 'the step must leave no Window listener behind');
     store.dispose();
+});
+
+test('accounts that could not be read are said once, with Try again that reads them; a gap nobody tried to read offers none', async (t) => {
+    const unread = (daemon, accounts, error = null) => ({ ...snapshotWith([]), daemon, profiles: {},
+        reads: { catalog: accounts, accounts, quota: accounts }, facets: { accounts: { observed_at: null, stale: false, error } } });
+    let settle, reads = 0;
+    const store = createClaudexorStatusStore({
+        fetchImpl: () => { reads += 1; return new Promise((resolve) => { settle = resolve; }); },
+        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
+        pollMs: 5000,
+    });
+    const dom = fakeDom();
+    const step = createAgentsStep({ doc: dom.doc, store, previewTransport: async () => { throw new Error('not asked here'); } });
+    t.after(() => { step.detach(); store.dispose(); });
+    const [row, note, retry, outcome] = ['agents-status-row', 'agents-status-note', 'agents-retry', 'agents-outcome'].map((id) => dom.nodes.get(id));
+    const read = async (status, body) => { const settled = store.refresh(); settle(json(status, body)); await settled; await flush(); };
+
+    step.mount();
+    assert.deepEqual([retry.hidden, note.textContent, outcome.textContent], [true, 'Reading your agent accounts…', ''], 'the first read is out');
+    settle(json(200, unread({ state: 'not_provisioned', runtime: { state: 'missing' } }, 'not_read')));
+    await flush();
+    assert.match(note.textContent, /were not read for this view/);
+    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'a first launch: no engine yet, so no check failed');
+    await read(200, unread({ state: 'stale', self_started: true, runtime: { state: 'ready' } }, 'not_read'));
+    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'the engine the first Connect is starting: not asked yet');
+
+    await read(200, unread({ state: 'running' }, 'failed', 'daemon_unreachable'));
+    assert.match(note.textContent, /could not be read \(daemon_unreachable\)/);
+    assert.deepEqual([row.hidden, retry.hidden, outcome.textContent], [false, false, ''], 'one sentence, with its way on');
+
+    const before = reads;
+    const pressed = retry.onclick({ currentTarget: retry });
+    assert.deepEqual([reads - before, retry.disabled], [1, true], 'the press reads at once');
+    settle(json(200, snapshotWith(['codex'])));
+    await pressed;
+    assert.deepEqual([row.hidden, retry.hidden, retry.disabled], [true, true, false], 'read: the row takes no room');
+    assert.match(outcome.textContent, /Signed in to Codex/);
+
+    await read(503, { error: 'no answer' });
+    assert.equal(retry.hidden, false, 'a server that did not answer can be asked again');
+    await read(200, unread({ state: 'running', servingMode: 'recovery_only' }, 'failed', 'daemon_recovery_only'));
+    assert.deepEqual([retry.hidden, outcome.textContent], [true, 'Your draft is kept.'], 'a recovering engine is read by itself');
 });
 
 test('the generated onboarding draft shows a credentialed one-harness API scout and stays editable', async () => {

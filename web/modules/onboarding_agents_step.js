@@ -3,7 +3,7 @@
 // draft compilation is read-only and completion is one atomic transaction.
 
 import { apiClient } from './api_client.js';
-import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnanswered, familyLabel } from './claudexor_status_store.js';
+import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, enginePhase, engineUnanswered, familyLabel } from './claudexor_status_store.js';
 import { LOGIN_CARD_FULL, SIGN_IN_SCOPE_NOTE, createLoginCardController } from './harness_login_cards.js';
 import { BOOTSTRAP_HARNESSES, familyStatus } from './harness_accounts.js';
 import { harnessIdentityMarkup, saidMetaParts } from './harness_presentation.js';
@@ -401,10 +401,8 @@ export function agentsOutcomeText(connected = [], {
     }
     // The note above says that the engine recovers, the reason beside Continue what to do meanwhile.
     if (!accountsKnown && recovering) return 'Your draft is kept.';
-    if (!accountsKnown) {
-        return 'Accounts could not be checked. Your draft is kept; refresh the connection '
-            + 'or configure API access to continue.';
-    }
+    // Any other gap has its one sentence in that note.
+    if (!accountsKnown) return '';
     // Nothing connected: the rows and the reason beside Continue already say what to do.
     if (!connected.length) return '';
     const labels = joinLabels(familyLabels(connected, snapshot, { catalogKnown }));
@@ -554,7 +552,10 @@ export function agentsStepHtml() {
     return `
         <div class="panel-card" id="agents-accounts">
             <h3>Subscriptions</h3>
-            <div id="agents-status-note" class="agent-service-note" hidden></div>
+            <div id="agents-status-row" class="wizard-access-row" hidden>
+                <div id="agents-status-note" class="wizard-inline-note agent-service-note"></div>
+                <button id="agents-retry" class="btn btn-default" type="button" hidden>Try again</button>
+            </div>
             <div id="agents-family-list" class="agent-family-list"></div>
             <div class="wizard-inline-note agent-limits-note">Subscription limits still apply. This connection does not enable paid credits or change your provider's spending limits.</div>
             <div id="agents-login-host"></div>
@@ -627,6 +628,10 @@ export function createAgentsStep({
 
     // One decision with the note above the list, which names the recovery once for the whole step.
     const recovering = () => Boolean(store.unavailableNote('accounts')?.recovering);
+    // A read that failed can be asked again; an engine nobody has started or one still starting, or a first read still
+    // out, failed none.
+    const readFailed = () => !accountsKnown() && !store.accountsUnsupported && !recovering()
+        && Boolean(store.error || (store.snapshot && !['stopped', 'silent'].includes(enginePhase(store.snapshot))));
 
     // FULL, not compact (phase 2 disclosed the gap): compact omits the paste-code entry and the
     // collapsed terminal fallback, so a Claude login whose localhost callback cannot complete —
@@ -807,13 +812,16 @@ export function createAgentsStep({
                 rebuildList(list, html);
             }
         }
+        const unavailable = store.unavailableNote('accounts');
+        const noted = el('agents-status-row');
+        if (noted) noted.hidden = !unavailable;
         const note = el('agents-status-note');
         if (note) {
-            const unavailable = store.unavailableNote('accounts');
-            note.hidden = !unavailable;
             note.textContent = unavailable ? unavailable.text : '';
             if (unavailable) note.dataset.tone = unavailable.tone;
         }
+        const retry = el('agents-retry');
+        if (retry) retry.hidden = !readFailed();
         const outcome = el('agents-outcome');
         if (outcome) {
             outcome.textContent = agentsOutcomeText(state.connected, {
@@ -897,6 +905,11 @@ export function createAgentsStep({
         }
         // A remount rebuilds the DOM the wizard just replaced.
         state.listHtml = null;
+        el('agents-retry')?.addEventListener('click', async ({ currentTarget: press }) => {
+            press.disabled = true;
+            await store.refresh();
+            press.disabled = false;
+        });
         programs.observe({ remount: true });
         paint();
         subagents.mount();

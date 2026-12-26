@@ -3470,7 +3470,8 @@ The seven wizard steps are Accounts, Models, Choose access, Consciousness, Skill
 Consciousness and Skills only where setup offers them. Codex is the
 recommended start without an API key; other connections name their capability.
 Signed in reports authentication, not execution, independently of model-source and suggestion reads. Accounts names pending, failed or partial reads and offers a
-contextual Retry that keeps the fields. Connected accounts the engine names as agents only read
+contextual Retry that keeps the fields. Accounts that could not be read are said once, above the rows, with Try again beside it;
+an engine nobody has started, or one still starting, failed no read and offers none. Connected accounts the engine names as agents only read
 what they can run and what Ouroboros itself still needs beside Continue, and a healthy read then has
 no Retry. A known model source allows
 Continue and manual model entry even when its inventory or automatic suggestions
