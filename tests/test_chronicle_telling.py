@@ -30,7 +30,14 @@ def ctx_for(root, task="root0001", room=1, meta=None):
 
 
 def tell(ctx, **args):
-    return json.loads(_chronicle_write(ctx, kind="telling", **args))
+    """A telling's answer, with the lists its record keeps (``over.left``, ``over.through_gist``): the answer of a saved
+    one says them in words, once; a refusal carries its own."""
+    told = json.loads(_chronicle_write(ctx, kind="telling", **args))
+    if not told["ok"]:
+        return told
+    assert not {"left", "through_gist"} & set(told), told
+    over = ChronicleStore(ctx.drive_root).get(told["node_id"])["over"]
+    return {**told, **{name: over[name] for name in ("left", "through_gist") if over.get(name)}}
 
 
 def say(root, minute, text, room=1, **extra):
@@ -223,6 +230,45 @@ def test_a_telling_records_the_conversations_it_stands_over_and_what_lies_across
     read(ctx, call_id="t2", node_id=plain.record["id"])
     over_plain = tell(ctx, text="Over the old one.", room_id=alpha, over=[plain.record["id"]])
     assert scope_of(over_plain) == {"conversations": [], "across": [plain.record["id"]]}
+
+
+def test_a_receipt_says_what_others_hold_in_one_line_a_room_and_the_telling_keeps_every_run(tmp_path):
+    """A selector over rows that many tellings hold answered with a line and a JSON entry for each run, up to 90
+    thousand characters, and what its author could still act on lay among them. Now each room is one line that names
+    every holder; the telling's own reader keeps each run's addresses; a refusal, which saves nothing to read back,
+    returns its lists whole."""
+    _install(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(9)]
+    first, ctx = ctx_for(tmp_path, "first001"), ctx_for(tmp_path, "close001")
+    read_rows(first, 1, rows[0], rows[7])
+    read_rows(ctx, 1, rows[0], rows[7])
+    span = {n: {"from": _addr(rows[n]), "to": _addr(rows[n])} for n in range(0, 8, 2)}
+    holders = sorted(tell(first, text=f"Word {n}.", over=[each], told=tag(rows[n]))["node_id"] for n, each in span.items())
+    told = json.loads(_chronicle_write(ctx, kind="telling", text="Every other word.", told=tag(*rows),
+                                       over=[{"from": _addr(rows[0]), "to": _addr(rows[8])}]))
+    assert told["ok"] and told["rows"] == 4 and not {"left", "through_gist"} & set(told)
+    unread = f"memory_read(room_id='1', rows=true, from='{_addr(rows[8])}', to='{_addr(rows[8])}')"
+    assert [line for line in told["effect"].split("\n") if line.startswith("left where it stood")] == [
+        f"left where it stood (not shown to me whole nor read): 1 row of room 1; reader: {unread}",
+        f"left where it stood (held by another acting record): 4 rows of room 1 under 4 records: {', '.join(holders)}; "
+        f"every run of them: memory_read(node_id='{told['node_id']}')"]
+    document = _memory_read(ctx, node_id=told["node_id"])
+    assert all(f'"from": "{each["from"]}"' in document for each in span.values())
+    refused = tell(ctx, text="Word 0 again.", over=[span[0]])
+    assert (refused["reason"], refused["left"]["held"][0]["from"]) == ("already_held", _addr(rows[0]))
+    # Everything else keeps a line of its own: what is running, what does not act, what named nothing, a record or a
+    # note another record holds.
+    from ouroboros.memory_fold_receipt import _left_lines
+
+    assert _left_lines("t1", {"held": [{"id": "p1", "kind": "page", "holder": "h1"}, {"id": "n1", "kind": "note", "holder": "h2"}],
+                              "running": [{"room": "7", "count": 2, "from": "a", "to": "b", "reader": "read(a, b)"}],
+                              "not_acting": [{"id": "p2", "kind": "page", "why": "withdrawn"}],
+                              "empty": [{"selector": "{}", "why": "no open row"}]}) == [
+        "left where it stood (running work): 2 rows of room 7; reader: read(a, b)",
+        "left where it stood (not acting): page p2; why: withdrawn",
+        "left where it stood (named nothing): selector {}; why: no open row",
+        "left where it stood (held by another acting record): page p1; holder: h1",
+        "left where it stood (held by another acting record): note n1; holder: h2"]
 
 
 def test_the_same_call_again_after_reading_what_it_left_says_which_telling_it_wrote_and_how_to_take_more(tmp_path):

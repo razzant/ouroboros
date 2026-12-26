@@ -964,7 +964,8 @@ def test_task_telling_left_reader_opens_both_rows_after_resumed_import(resumed_t
     if reason == "unread":
         memory_reading.note_view(ctx, None, [{"role": "tool", "tool_call_id": "telling-left-read", "content": result}])
         written = json.loads(_chronicle_write(ctx, **args))
-        assert written["ok"] and "left" not in written, written
+        assert written["ok"], written
         over = chronicle.get(written["node_id"])["over"]
+        assert "left" not in over
         assert over["rooms"] == {alpha: [chat_chain.source_row_id(row) for row in (live, imported)]}
         assert set(over["scope"]["rooms"][alpha].values()) == {left["from"], left["to"]}
