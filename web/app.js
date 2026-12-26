@@ -26,6 +26,7 @@ import { createNotificationActivation, getNotifier } from './modules/notificatio
 import { showToast } from './modules/toast.js';
 import { captureObserverMode, createSharedSeenReader, noteReadAhead, onReadAheadChange, ownerReads, readAheadFor, readInitialPreferences, unreadCount } from './modules/read_ahead.js';
 import { openNewProjectDialog, openProjectRowMenu, repositionProjectRowMenu } from './modules/project_create.js';
+import { createProjectPin } from './modules/project_pin.js';
 
 import { initLogs } from './modules/logs.js';
 import { initEvolution } from './modules/evolution.js';
@@ -166,6 +167,10 @@ navProjectsList?.classList.add('scroll-fade-y');
 if (navProjectsList) bindScrollFade(navProjectsList);
 // A Project row holds messages past the shared cursor, less those read in another room (DESIGN "Unread").
 const projectUnread = (row) => unreadCount(row.visible_revision, state.projectSeenRevision?.[row.id], readAheadFor(row.chat_id)) > 0;
+// Pin and Unpin of a Project (project_pin.js), made before the list that offers them.
+const projectPin = createProjectPin({ sidebar: primarySidebar, nav: () => projectsNav, rows: () => lastProjectRows,
+    snapshots: () => stateSnapshots, paint: paintProjectsNav, refresh: refreshProjectsNav,
+    repaint: () => { knownProjectsJson = ''; renderProjectsNav(lastProjectRows, Array.from(state.projectChatIds)); } });
 // The Projects list (projects_nav.js): the feed's rows as renderProjectsNav decides them (with their state read's
 // generation and the state's complete set of Project rooms), and, when the owner asks, every older Project by its
 // name or by Show more; a row opens through openProjectPanel. Its own list reads and confirmed changes take their
@@ -182,7 +187,7 @@ const projectsNav = createProjectsNav({ header: navProjectsHeader, list: navProj
     onListRead: () => { mergeProjectSeenRevisions(); if (projectsNav.unreadRows().length) refreshSharedProjectSeen(); },
     onShown: () => { patchProjectActivityMarkers(); },
     open: (project, { pointer }) => openProjectPanel(project, { openOnly: true, pointer, map: true }), openMenu: openProjectMenu,
-    pin: setProjectPin, isPinPending: (id) => pendingProjectPins.has(id) });
+    pin: projectPin.save, isPinPending: projectPin.saving });
 const projectInstances = new Map();
 const projectPaintRequests = new Map();
 // The question reveal the current showing is still making (revealProjectQuestion):
@@ -191,7 +196,6 @@ const projectReveals = new Map();
 let knownProjectsJson = '';
 let lastProjectRows = [];
 let projectsFeedOrder = 0;  // the generation of the state read that carried `projects`, set with those rows
-const pendingProjectPins = new Set();
 let projectRooms = new Map();
 // The facts the rooms were last read from (`{}` while unconfirmed), read again for a new interface language (below): not
 // the sequencer's latest(), which a confirmed pin's retire() clears while the rooms stand.
@@ -1315,8 +1319,8 @@ function openProjectMenu(item, { anchor = null, point = null } = {}) {
         apiClient, anchorEl: anchor || item.querySelector('.nav-project-row'), point,
         menuButton: anchor === kebab ? kebab : null, fallbackFocus: projectsNav.keyboardHome(),
         ...said(project), follow: () => { const row = projectsNav.row(id); return row && said(row); },
-        isPinPending: () => pendingProjectPins.has(project.id),
-        onPin: (pinned) => setProjectPin(project, pinned),
+        isPinPending: () => projectPin.saving(project.id),
+        onPin: (pinned) => projectPin.save(project, pinned),
         onChanged: (change = {}) => {
             if (change.optimistic && change.projectId) {
                 const row = lastProjectRows.find(p => p.id === change.projectId);
@@ -1340,44 +1344,6 @@ const disposeProjectRowGesture = navProjectsList ? bindRowMenuGesture({
     },
     open: openProjectMenu,
 }) : () => {};
-
-// Pin or Unpin, in the row's menu or its own glyph, asks for the state its label named, so
-// one shown before another window changed the pin never flips it back. The row moves only once saved.
-async function setProjectPin(project, pinned) {
-    if (pendingProjectPins.has(project.id)) return;
-    pendingProjectPins.add(project.id);
-    const focused = document.activeElement;
-    try {
-        paintProjectsNav();  // menu and glyph read the same in-flight save; neither predicts its result
-        const { project: saved } = await apiClient.projectUpdate(project.id, { pinned });
-        if (saved?.id !== project.id || saved.pinned !== pinned) throw new Error('Pin state was not confirmed');
-        // Pre-response reads cannot overwrite this confirmation. The next forced
-        // read shares the existing sequencer; only pinned is merged into the summary.
-        stateSnapshots.retire();
-        const row = lastProjectRows.find(p => p.id === project.id);
-        if (row) row.pinned = saved.pinned;
-        projectsNav.noteChange(project.id, { pinned: saved.pinned });  // a row beyond the feed too, newest now
-        knownProjectsJson = '';
-        renderProjectsNav(lastProjectRows, Array.from(state.projectChatIds));
-        let keyboard = false;
-        try { keyboard = focused?.matches(':focus-visible') === true; } catch { /* older selector support */ }
-        if (keyboard && focused === document.activeElement && focused?.isConnected
-                && focused.closest('.nav-project-item')?.dataset.navProjectId === project.id) {
-            focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-            const head = primarySidebar.querySelector('.sidebar-head');
-            if (head && getComputedStyle(head).position === 'sticky') {
-                const overlap = head.getBoundingClientRect().bottom - focused.getBoundingClientRect().top;
-                if (overlap > 0) primarySidebar.scrollTop -= overlap;
-            }
-        }
-    } catch (err) {
-        showToast(fmt('Could not save project pin: {error}', { error: err?.body?.error || err.message }), 'error');
-    } finally {
-        pendingProjectPins.delete(project.id);
-        paintProjectsNav();
-        refreshProjectsNav();
-    }
-}
 
 document.getElementById('nav-projects-add')?.addEventListener('click', async (event) => {
     event.stopPropagation();

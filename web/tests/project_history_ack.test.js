@@ -826,7 +826,7 @@ function sidebarHarness({ page = pageProfile(true), saved = savedProfiles() } = 
         projectActivityIndex: { byChat: new Map() }, buildProjectActivityIndex: () => ({ byChat: new Map() }),
         applyTaskBindings() {}, hydrateOpenChatsFromState() {}, observeMainRevision() {}, markProjectActivityUnknown() {},
         evolution: null, projectHeader: null, settingsControls: null, knownProjectsJson: '', projectsFeedOrder: 0,
-        lastProjectRows: [], rooms: { forget() {} }, IDLE_SUMMARY: {}, pendingProjectPins: new Set(), apiClient: {},
+        lastProjectRows: [], rooms: { forget() {} }, IDLE_SUMMARY: {}, projectPin: { saving: () => false }, apiClient: {},
         markView: () => ({}), markWords: () => '', whenWords: () => '',
         openProjectRowMenu: (_project, options) => menus.push(options) > 0,
         projectsNav: { unreadRows: () => [], row: id => context.lastProjectRows.find(row => row.id === id) || null,
