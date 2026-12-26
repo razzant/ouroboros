@@ -278,13 +278,16 @@ def _written(tmp_path, rule):
                                   "claudexor"])
 def test_the_entry_an_integrating_focus_reads_in_block_b_proves_delivery_on_every_route(tmp_path, monkeypatch, lane):
     """Low and Max carry chronicle_write on demand: its schema is not in tools[], its description stands in the
-    connections map. Sealed on each route's own request, the fact is recorded exactly where the layout locates the
+    connections map, also in the one a small window reduces to names (``start_frames``). Sealed on each route's own request, the fact is recorded exactly where the layout locates the
     block that holds the map, and the records written from that request keep the mark; their receipts carry no
     unmarked line."""
-    for mode in ("low", "max"):
-        rows, witnesses, tools = _focus(tmp_path / mode, mode=mode)
+    from ouroboros.tool_connections import connection_views
+
+    named = lambda registry: (connection_views(registry, helper=False, light=True)[1],) * 2  # noqa: E731
+    for name, mode, views in (("low", "low", None), ("max", "max", None), ("small", "max", named)):
+        rows, witnesses, tools = _focus(tmp_path / name, mode=mode, views=views)
         assert "chronicle_write" not in {schema["function"]["name"] for schema in tools}
-        rule, layout = _seal(tmp_path / mode, monkeypatch, rows, witnesses, lane=lane, tools=tools)
+        rule, layout = _seal(tmp_path / name, monkeypatch, rows, witnesses, lane=lane, tools=tools)
         located = [any(g["family"] == "connections" for g in block["groups"]) for block in layout
                    if block["status"] == "located"]
         assert rule == (lead.LEAD_RULE_VERSION if any(located) else None), (lane, mode, layout)

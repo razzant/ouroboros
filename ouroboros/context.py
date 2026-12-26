@@ -1511,6 +1511,7 @@ def _record_memory_view(env: Any, memory: Memory, task: Dict[str, Any], ctx: Any
     job = vars(view).get("_job") if view is not None else None  # its job's measures, or why it was captured here
     if not append_jsonl(root / "logs/events.jsonl", {"ts": utc_now_iso(), "type": "context_memory_view", "code": _running_code(),
                                                      "task_id": str(task.get("id") or ""), **facts,
+                                                     **({"tool_frame": frame} if (frame := getattr(plan, "tool_frame", "")) else {}),
                                                      **(evidence if kind else {}), **section_spans(),
                                                      **({"view_job": job} if job else {})}):
         log.warning("Context memory view receipt could not be written")
@@ -1562,7 +1563,6 @@ def build_llm_messages(
         "core_sha256": plan.core_sha256,
         "preferred_mode": plan.preferred_mode,
         "initial_mode": plan.initial_mode,
-        "tool_frame": plan.tool_frame,
         "route_fp": plan.route_fp,
         "evidence_status": plan.status,
         "evidence_stale": plan.stale,

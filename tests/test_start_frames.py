@@ -80,7 +80,8 @@ def test_a_window_just_above_nanos_keeps_my_tellings_as_nanos_does(registry, mon
     assert below.initial_mode == "nano" and below.tool_frame == "" and frames.tellings_stand(below)
     assert above.initial_mode in ("low", "max") and above.tool_frame and frames.tellings_stand(above)
     assert told_pages(above) == 40 and not frames.tellings_stand(ordinary) and told_pages(ordinary) < 40
-    assert above.output_reserve_tokens == ordinary.output_reserve_tokens  # the room for my reply is not what pays
+    sent = [s for s in initial_tool_schemas(registry, context_mode="max") if s["function"]["name"] in sent_names(above)]
+    assert above.projected_tokens_with_tools(above.initial_mode, sent) + 65_536 <= hi  # my reply's room does not pay
     names = {schema["function"]["name"] for schema in registry.schemas()}
     assert {"call_tool", "enable_tools", "list_available_tools"} <= sent_names(above) < sent_names(ordinary)
     assert all(name in above.core.connections[0] for name in names - sent_names(above))
@@ -100,7 +101,9 @@ def test_the_schemas_leave_first_and_every_description_stays(registry, monkeypat
     assert left and {builtin_entry(name, described[name]).split("\n")[0] for name in left} <= shown
     assert all(json.dumps(builtin_entry(name, described[name]), ensure_ascii=False)[1:-1] in view(plan) for name in left)
     registry._ctx.context_fit_plan = plan
-    assert {s["function"]["name"] for s in initial_tool_schemas(registry, context_mode=plan.initial_mode)} == sent_names(plan)
+    for mode in (plan.initial_mode, "nano", "low", "max"):  # a task that falls to Nano and leaves it gets the same list back
+        chosen = {s["function"]["name"] for s in initial_tool_schemas(registry, context_mode=mode)}
+        assert chosen == sent_names(plan) if mode != "nano" else chosen <= sent_names(plan)
 
 
 @pytest.mark.parametrize("window,snap", [
@@ -110,7 +113,7 @@ def test_the_schemas_leave_first_and_every_description_stays(registry, monkeypat
 def test_every_other_start_is_the_ordinary_one_byte_for_byte(registry, monkeypatch, window, snap):
     """My human's choice for a wide window holds also where it is crowded: one tool set, whole descriptions."""
     ordinary = start(registry, monkeypatch, window, month(**snap), rule=False)
-    monkeypatch.setattr(frames, "framed", lambda *_a: pytest.fail("no lighter frame is tried here"))
+    monkeypatch.setattr(cf, "framed", lambda *_a: pytest.fail("no lighter frame is tried here"))
     plan = start(registry, monkeypatch, window, month(**snap))
     assert plan.tool_frame == "" and plan.initial_mode == ordinary.initial_mode and view(plan) == view(ordinary)
     assert sent_names(plan) == sent_names(ordinary)
@@ -136,6 +139,23 @@ def test_a_month_no_frame_can_hold_takes_the_lightest_and_never_the_manuals_back
         plan = start(registry, monkeypatch, window, month(rows=300))
         shown.append(-1 if plan.initial_mode == "nano" else len(frames.TOOL_FRAMES) - ("", *frames.TOOL_FRAMES).index(plan.tool_frame))
     assert shown == sorted(shown) and {0, 1, 2} <= set(shown)
+    shown = []
+    for rows in range(40, 641, 60):  # and one window, the more of what I have not told: the same way
+        plan = start(registry, monkeypatch, 220_000, month(rows=rows))
+        shown.append(("", *frames.TOOL_FRAMES).index(plan.tool_frame))
+    assert shown == sorted(shown) and shown[0] < shown[-1] == 2
+
+
+def test_the_lightest_start_keeps_the_rule_that_lets_my_telling_stand_by_its_first_sentence(registry, monkeypatch):
+    """What I tell where only names stand must be shown by its first sentence later (``chronicle_lead``), or the month
+    never counts as told and the texts of the tools never come back."""
+    from ouroboros.chronicle_lead import LEAD_RULE
+
+    plan = start(registry, monkeypatch, 190_000, month(told=False))
+    entries = builtin_entries(plan.core.connections[0])
+    assert plan.tool_frame == "names" and len(entries) == 1 and entries[0].startswith(builtin_entry("chronicle_write", LEAD_RULE))
+    assert "chronicle_write" not in sent_names(plan) and "This window is small" in plan.core.connections[0]
+    assert not builtin_entries(plan.core.connections[1]) and "This window is small" not in plan.core.connections[1]
 
 
 def test_a_trial_that_the_window_refuses_or_takes_to_nano_never_replaces_a_start_that_fits(registry, monkeypatch):
@@ -153,7 +173,7 @@ def test_a_trial_that_the_window_refuses_or_takes_to_nano_never_replaces_a_start
 @pytest.mark.parametrize("who", ["helper", "a call", "no call_tool", "nano chosen"])
 def test_who_has_no_tool_texts_to_give_up_keeps_its_start(registry, monkeypatch, who):
     """A helper has the map by names, a call loads its own schemas, and without ``call_tool`` a schema is the only door."""
-    monkeypatch.setattr(frames, "framed", lambda *_a: pytest.fail("no lighter frame is tried here"))
+    monkeypatch.setattr(cf, "framed", lambda *_a: pytest.fail("no lighter frame is tried here"))
     tools = initial_tool_schemas(registry, context_mode="max")
     kw = {"a call": dict(nano_base=("finish_task",)), "nano chosen": dict(mode="nano"),
           "no call_tool": dict(tools=[s for s in tools if s["function"]["name"] != "call_tool"])}.get(who, {})

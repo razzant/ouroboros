@@ -2,8 +2,9 @@
 
 ``context_fit.build_context_fit_plan`` builds the ordinary start. Two questions are asked of the finished one:
 
-- ``lighter_start``: in a small window, do the texts of my tools have to step aside for my memory (BIBLE P1: syntax a
-  loader can bring back goes before my own telling does)?
+- ``lighter_start``: in a small window, do the texts of my tools have to step aside for my memory? BIBLE P1 lets syntax
+  that a loader can bring back go before my own telling does; that there the descriptions go before it too is my human's
+  choice.
 - ``_prefer_first_contact``: did this connection refuse a first send of this size before, without naming a window?
 """
 
@@ -58,7 +59,8 @@ def framed(core: Any, schemas: Any, frame: str, registry: Any, task: Any) -> tup
 
 def lighter_start(plan: Any, schemas: Any, registry: Any, levels: int, rebuild: Callable[[str], Any]) -> Any:
     """The start to send: ``plan``, or the first lighter one in which my tellings stand; where none holds them (a month I
-    have not told yet), the lightest. So one message more never brings the manuals back and takes my story away.
+    have not told yet, or a life whose shortest tellings outgrow the window), the lightest. So one message more never
+    brings the manuals back and takes my story away. A restored work is not judged again: it has the frame it was saved with.
 
     ``rebuild(frame)`` builds the whole start again on the route answer already read. A trial that the window refuses or
     takes to Nano is dropped: a short list can weigh more where a route's limit on definitions had left out heavy pinned

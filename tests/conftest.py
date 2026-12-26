@@ -97,7 +97,7 @@ pytest_plugins = ["tests.browser_lane", "tests.ci_evidence", "tests.default_lane
 from tests._shared import (  # noqa: E402
     _PROVIDER_CATALOG_PRISTINE, _provider_catalog_snapshot, _restore_provider_catalog, offline_provider_catalog,
 )
-from tests import _test_folders  # noqa: E402
+from tests import _own_signals, _test_folders  # noqa: E402
 
 
 def _provider_catalog_class():
@@ -412,9 +412,9 @@ def _install_pytest_child_isolation() -> None:
             kwargs["env"] = _isolated_child_env(os.environ if kwargs.get("env") is None else kwargs["env"])
             env = kwargs["env"]
         if positional:
-            positional[0] = bounded_test_command(positional[0], env)
+            positional[0] = bounded_test_command(_own_signals.command(positional[0]), env)
         elif "args" in kwargs:
-            kwargs["args"] = bounded_test_command(kwargs["args"], env)
+            kwargs["args"] = bounded_test_command(_own_signals.command(kwargs["args"]), env)
         _ORIGINAL_POPEN_INIT(self, *positional, **kwargs)
         _test_folders.note_child(self, positional, kwargs)
 
@@ -676,7 +676,8 @@ def _pin_lane_groups(items, config) -> None:
 
     A `serial("<resource>")` test joins its resource's group (`serial:<resource>`): the resource's tests take
     turns on one worker while the other resources and every parallel-safe test run beside them. Every other
-    test keeps the scope `--dist loadscope` would give it (file, or class when there is one). The group rides
+    test keeps the scope `--dist loadscope` would give it (file, or class when there is one); in a file marked
+    `spread` each test is a group of its own, numbered in the one order every worker collects. The group rides
     the item's id only in the collection report (`_GroupsInTheCollectionReport`). Groups are handed
     out longest-first by their files' recorded seconds (the run's durations table as the controller read it,
     `pytest_configure_node`), resource groups first among equals, so no long group starts after the queue drains.
@@ -685,9 +686,11 @@ def _pin_lane_groups(items, config) -> None:
         return
     recorded = getattr(config, "workerinput", {}).get(_LANE_GROUP_SECONDS, {})
     groups, files = {}, {}
-    for item in items:
+    for number, item in enumerate(items):
         resource = serial_resource(item)
         group = f"serial:{resource}" if resource else item.parent.nodeid
+        if not resource and item.get_closest_marker("spread"):
+            group = f"{group.partition('::')[0]}:{number}"
         item.stash[_LANE_GROUP] = group
         groups[item.nodeid] = group
         files.setdefault(group, set()).add(item.nodeid.split("::", 1)[0])
@@ -716,6 +719,8 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "scale: storage operation-count acceptance measurements")
     config.addinivalue_line("markers", "exclusive: derived here from `serial(\"exclusive\")`, never written by hand: "
                                        "the tests that run alone in the one-process pass after the xdist pass")
+    config.addinivalue_line("markers", "spread: a file of long tests that share nothing: the xdist pass hands them "
+                                       "out one by one, not as one group on one worker")
     config.addinivalue_line("markers", "starter_skills: the test runs the real starter-skill installer "
                                        "(conftest `_starter_skills_stay_off`); its skill sources are local fixtures")
     config.addinivalue_line("markers", "program_observations: explicitly exercise and join vendor-program observation work")
@@ -822,6 +827,7 @@ def pytest_sessionstart(session):  # noqa: ARG001
     os.environ[NESTED_WORKERS_ENV] = "1"
     _bind_pytest_runtime_roots()
     _install_pytest_child_isolation()
+    _own_signals.install()
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     session.config._ouroboros_initial_mock_pollution = _mock_pollution_files(repo_root)
 
@@ -874,6 +880,7 @@ def pytest_unconfigure(config):  # noqa: ARG001
     # Keep child isolation active through every session-finish hook; some tests
     # exercise that hook directly before the real pytest session has ended.
     _restore_pytest_child_isolation()
+    _own_signals.remove()
 
 
 _PHASE_EVENT_LOOPS = pytest.StashKey()

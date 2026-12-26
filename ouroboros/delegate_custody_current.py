@@ -105,6 +105,11 @@ def _decode_all(rows: Dict[str, Dict[str, Any]]):
     return {rid: _decode(facts) for rid, facts in rows.items()}
 
 
+def _decode_texts(rows: Dict[str, str]):
+    """Rows as the store holds them. Every text is parsed before any row is decoded: torn JSON is the first failure."""
+    return _decode_all({rid: _parsed(text) for rid, text in rows.items()})
+
+
 # Keep this superset in sync with delegate_custody.settled_output_unread/undisposed_patches,
 # _held here, and tools.delegate_integration._payload_delegation_busy; Python decides eligibility.
 # ``machine_json`` writes NaN/Infinity, which Python reads but ``json_valid`` rejects (and newer
@@ -147,7 +152,7 @@ def runs(root, where: str = "", params: tuple = (), *, transaction=None):
         where = PROJECT_WHERE
     with (nullcontext(transaction) if transaction is not None else store.open_store(root, write=False)) as txn:
         raw = txn.custody_raw_rows(where, params)
-    return _decode_all({rid: json_loads(text) for rid, text in raw.items()})
+    return _decode_texts(raw)
 
 
 def has_runs(root) -> bool:
@@ -257,7 +262,7 @@ def _capture_held(txn, root, also, params=()):
 
 def _read_held(root, listing, raw):
     if listing is None:
-        return _decode_all({rid: json_loads(text) for rid, text in raw.items()})
+        return _decode_texts(raw)
     return _decode_all(_held_facts(root, listing))
 
 
@@ -346,7 +351,7 @@ def _health_rows(root, task_id: str = "") -> Dict[str, str]:
 
 def health_runs(root, task_id: str = ""):
     """Eager reference for selection and parity checks. Context builds use ``visit_health_runs``."""
-    return _decode_all({rid: json_loads(text) for rid, text in _health_rows(root, task_id).items()})
+    return _decode_texts(_health_rows(root, task_id))
 
 
 def visit_health_runs(root, task_id: str, visit) -> int:
@@ -514,7 +519,7 @@ def task_snapshot(root, task_id: str = "", *, root_task_id: str = "", wait_sec=s
             requests = [json_loads(row["facts"]) for row in txn.conn.execute(
                 "SELECT facts FROM obligations WHERE set_name='custody_open' "
                 "AND CAST(json_extract(facts, '$.request.task_id') AS TEXT)=?" + wave + " ORDER BY rowid", args)]
-    runs_by_id = {rid: json_loads(text) for rid, text in raw.items()}
+    runs_by_id = {rid: _parsed(text) for rid, text in raw.items()}
     if root_task_id and mine:
         runs_by_id = {rid: facts for rid, facts in runs_by_id.items() if facts.get("task_id") == mine}
         requests = [facts for facts in requests if facts["request"].get("task_id") == mine]
@@ -551,9 +556,9 @@ def tree_closure(root, root_task_id: str, task_id: str = "", *, wait_sec=store.S
         maybe = txn.custody_raw_rows(f"({where}) AND ({_MAYBE_UNFINISHED})",
                                      (*params, json_dumps(sorted(TERMINAL_STATES))))
         requests = [facts for _, _, facts in tree_requests(txn, root_task_id)]
-    runs = _decode_all({rid: json_loads(text) for rid, text in own.items()})
+    runs = _decode_texts(own)
     return {"runs": {rid: entry for rid, entry in runs.items() if entry.task_id == mine},
-            "unfinished": _decode_all({rid: json_loads(text) for rid, text in maybe.items()}),
+            "unfinished": _decode_texts(maybe),
             "pending": current_rows(root, requests)}
 
 
@@ -657,7 +662,7 @@ def registration_observation(root, project_id, engine):
             bodies = capture(txn.conn, "SELECT run_id,facts FROM custody_runs WHERE run_id IN "
                              "(SELECT value FROM json_each(?))", (json_dumps(ids[offset:offset + 64]),),
                              ("run_id", "facts"))
-        named.update((rid, _decode(json_loads(facts))) for rid, facts in bodies.tuples())
+        named.update((rid, _decode(_parsed(facts))) for rid, facts in bodies.tuples())
     stamp = stamps, pending, owed
     if not registration_unchanged(root, project_id, engine, stamp):
         raise store.StoreError("the registration's custody changed during observation")
@@ -777,8 +782,7 @@ def payload_snapshot(root):
     with store.open_store(root, write=False) as txn:
         raw = txn.custody_raw_rows(*_selected(txn, "payload_held=1", _MAY_HOLD_PAYLOAD))
         requests = [facts for key, facts in txn.set_rows("custody_open").items() if key.startswith("invocation:")]
-    held = {rid: json_loads(text) for rid, text in raw.items()}
-    return {"runs": _decode_all(held), "pending": current_rows(root, requests)}
+    return {"runs": _decode_texts(raw), "pending": current_rows(root, requests)}
 
 
 def invocation(root, invocation_id: str, request_facts: Callable) -> Optional[Dict[str, Any]]:
