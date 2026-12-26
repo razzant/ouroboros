@@ -416,7 +416,9 @@ def in_place_binding_instruction(root: str, service: Any = None, *, own_copy: bo
             "check out or commit. ")
     if own_copy:
         return (lead + "private copy. Every change lands there as you make it. Nothing is captured for this run alone: the "
-                "whole folder is captured as your host task's result. " + care + LINKED_COPY_INSTRUCTION
+                "whole folder is captured as your host task's result. New files with an environment, cache or temporary "
+                "name (.env, .cache/, *.tmp, *.pid) are left out unless staged, and so, staged or not, is a lockfile "
+                "changed without its manifest. " + care + LINKED_COPY_INSTRUCTION
                 + disposable_state_instruction(os.path.join(folder, EVIDENCE_DIRNAME), service=service, ancestry=ancestry))
     place = scratch_place(service) + (f"{ancestry}, {DISPOSABLE_SCRATCH}" if scratch else "")
     return (lead + "folder. Every change lands there as you make it and nothing is captured for a separate apply. " + care

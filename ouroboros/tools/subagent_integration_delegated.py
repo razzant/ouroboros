@@ -229,7 +229,7 @@ def _delegated_disposition_refusal(status: str, entry: Any, rid: str,
         return (
             f"⚠️ INTEGRATE_DELEGATED_NOT_ISOLATED: run {rid} worked directly in {entry.target_root} "
             "(workspace='in_place'); its edits are already there. There is nothing to apply "
-            "or reject: inspect them with vcs_read diff and undo through git."
+            "or reject: inspect them with vcs_read diff; to undo, put the old text back from Git (`git show HEAD:<path>`)."
         )
     if not entry.execution_root and not is_directory_run(entry):
         return (

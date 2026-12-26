@@ -86,7 +86,7 @@ def live_direct_writers(root, task_id, target, *, anyone=False) -> list:
         runs, starts = read if anyone else (read["runs"], read["pending"])
     except Exception as exc:  # a store that cannot answer leaves every such writer unknown
         return [f"its delegated custody is unreadable ({type(exc).__name__})"]
-    return [*(f"run {rid}" for rid, entry in runs.items() if writes_target(entry) and not direct_writer_ended(entry)),
+    return [*(f"run {rid}" for rid, entry in runs.items() if not direct_writer_ended(entry) and writes_target(entry)),
             *(f"start {request.get('invocation_id') or 'unknown'}" for request in starts if writes_target(request))]
 
 
@@ -216,8 +216,8 @@ def in_place_block(entry):
     return {"status": IN_PLACE, "capture_kind": IN_PLACE, "disposition": IN_PLACE, "execution_root": target,
             "authority_target_root": target, "patch_artifact": None, "manifest_artifact": None,
             "note": (f"This run worked directly in {target} (workspace='in_place'): its edits "
-                     "are already there. There is nothing to apply or reject; inspect them with vcs_read diff and undo "
-                     "through git, which also reverts any uncommitted edit of your own there.")}
+                     "are already there. There is nothing to apply or reject; inspect them with vcs_read diff. To undo, put "
+                     "the old text back from Git (`git show HEAD:<path>`), which also drops any uncommitted edit of your own there.")}
 
 
 def worked_in_place_block(drive, entry, gateway=None):
@@ -253,9 +253,9 @@ def started_receipt(payload, resource_ref, target_root, *, durable, investigatio
                  "where its edits land as it makes them" if asked else f"This run works DIRECTLY in your write root "
                  f"{target_root} (workspace='in_place'): its edits land there as it makes them")
         payload["note"] = (lead + where + ". Nothing is captured for apply or reject (integrate_delegated_patch refuses); "
-                           "undo through git. Do not edit the same files meanwhile and do not start a second in-place "
-                           "writer in this folder: their edits would mix. The protected paths of the Ouroboros "
-                           "body are not checked for this writer (the commit gate still checks them)."
+                           "to undo, put the old text back from Git (`git show HEAD:<path>`). Do not edit the same files "
+                           "meanwhile and do not start a second in-place writer in this folder: their edits would mix. The "
+                           "protected paths of the Ouroboros body are not checked for this writer (the commit gate still checks them)."
                            + ("" if asked else " Use delegate_wait for its result.") + "\n" + receipt)
         return
     direct = resource_ref.get("strategy") == "direct"

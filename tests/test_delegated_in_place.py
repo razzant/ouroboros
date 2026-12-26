@@ -226,7 +226,7 @@ def test_an_in_place_start_works_in_the_write_root_and_records_the_choice(tmp_pa
     assert "PROJECT ENVIRONMENT" not in request["instructions"]  # this folder is nobody's private copy
     assert payload["workspace"] == "in_place" and "baseline_id" not in payload
     assert pathlib.Path(payload["execution_root"]).resolve() == pathlib.Path(payload["authority_target_root"]).resolve() == target
-    assert "DIRECTLY in your write root" in payload["note"] and "undo through git" in payload["note"]
+    assert "DIRECTLY in your write root" in payload["note"] and "git show HEAD:<path>" in payload["note"]
     assert _records(tmp_path) == [] and not (tmp_path / "snap_root").exists()  # no copy was made
     assert entry.snapshot_id == "" and entry.resource_ref == IN_PLACE
     assert pathlib.Path(entry.execution_root).resolve() == pathlib.Path(entry.target_root).resolve() == target
@@ -259,6 +259,7 @@ def _hears_a_private_copy(text, root):
     from ouroboros.delegate_start_instructions import LINKED_COPY_INSTRUCTION
 
     assert "your host task's own private copy" in text and "the whole folder is captured as your host task's result" in text
+    assert "(.env, .cache/, *.tmp, *.pid) are left out unless staged" in text
     assert LINKED_COPY_INSTRUCTION in text and f"under {root / '.review-evidence'}" in text
     assert "in new files Git ignores here" in text and "inside this copy as new files Git ignores" in text
     assert "environments and caches outside every Git working tree" not in text
@@ -728,7 +729,7 @@ def test_integrate_refuses_an_in_place_run_and_changes_nothing(tmp_path, monkeyp
     ctx, entry = _finished_in_place(tmp_path, monkeypatch)
     out = _integrate_delegated_patch(ctx, entry.run_id, decision, "")
     assert out.startswith("⚠️ INTEGRATE_DELEGATED_NOT_ISOLATED") and "workspace='in_place'" in out, out
-    assert "undo through git" in out and "nothing to apply or reject" in out
+    assert "git show HEAD:<path>" in out and "nothing to apply or reject" in out
     assert custody.replay(tmp_path)[entry.run_id].patch_disposed == ""
     assert (_target(ctx) / "README.md").read_text(encoding="utf-8") == "the child's edit, made in place\n"
 
@@ -801,6 +802,7 @@ def test_a_scheduled_helper_session_makes_one_copy_and_its_parent_gets_the_whole
     from ouroboros.tools.subagent_integration import _integrate_subagent_patch
     from tests import _isolated_copy_shared as copies
     from tests._delegated_transport_shared import _transport_snapshot
+    from tests._workspace_git import git
     from tests.test_continuation_fresh_snapshot_binding import _Engine
     from tests.test_delegate_body_collection import terminal
 
@@ -823,6 +825,9 @@ def test_a_scheduled_helper_session_makes_one_copy_and_its_parent_gets_the_whole
     assert (root == own) is (placed == "in_place")
     (folder / "own.txt").write_text("the helper's edit\n", encoding="utf-8")
     (root / "run.txt").write_text("the run's edit\n", encoding="utf-8")
+    for name in ("loose.tmp", "staged.tmp", "package-lock.json"):
+        (root / name).write_text("{}\n", encoding="utf-8")
+    git(root, "add", "staged.tmp", "package-lock.json")
     (root / ".review-evidence").mkdir(exist_ok=True)
     (root / ".review-evidence" / "report.txt").write_text("what the run checked\n", encoding="utf-8")
     collect_terminal(case[2], "run-helper", detail=terminal("run-helper"))
@@ -835,6 +840,9 @@ def test_a_scheduled_helper_session_makes_one_copy_and_its_parent_gets_the_whole
     out = _integrate_subagent_patch(copies.parent_context(case), task_id="helper")
     assert "✅ Integrated" in out and (case[1] / "own.txt").is_file(), out
     assert (case[1] / "run.txt").is_file() is (placed == "in_place") and not (case[1] / ".review-evidence").exists()
+    # What the run is told its host's capture leaves out: a temporary name unless staged, a lockfile without its manifest.
+    assert [(case[1] / name).is_file() for name in ("loose.tmp", "staged.tmp", "package-lock.json")] == [
+        False, placed == "in_place", False]
     kept = [pathlib.Path(item["evidence_dir"]) for item in row["artifacts"] if item["kind"] == "named_evidence_manifest"]
     assert [path.name for place in kept for path in place.rglob("report.txt")] == ["report.txt"] * (placed == "in_place")
 
