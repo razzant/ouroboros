@@ -220,7 +220,7 @@ def test_non_owner_presence_cannot_reuse_an_owner_chat_reference(skill_actor, ac
 
 @pytest.mark.parametrize("code, expected", [
     ("missing_credential", "API key or sign in"), ("connection_unavailable", "reviewer’s connection"),
-    ("remote", "Claudexor engines"), ("unknown", "no verdict"),
+    ("remote", "Claudexor engines"), ("payload_too_large", "Settings › Agents"), ("unknown", "no verdict"),
 ])
 def test_switch_reports_current_review_connection_refusal(skill_actor, monkeypatch, code, expected):
     ctx, _skill, revision = skill_actor

@@ -614,28 +614,52 @@ def test_the_change_section_says_diff_unavailable_without_the_retained_copy_and_
     assert state.record_id == third.record_id and state.status == "clean"
 
 
-def test_an_oversized_payload_is_not_delivered_to_a_packet_seat_and_is_said_so(briefing):
-    """J: no chunking. A packet seat that cannot hold the payload receives the file index and a plain
-    "NOT delivered" statement; a retrieving seat still reads the frozen copy."""
+def test_a_skill_too_large_for_one_request_is_not_judged_by_a_reviewer_who_cannot_open_its_files(briefing):
+    """A packet seat has no tools: the files it cannot be given are nothing it could judge, so it is not asked, not paid
+    and not counted, and what is said tells the way out. Reviewers who read the files themselves decide as before."""
+    from ouroboros.skill_review_runner import skill_review_ui_projection
+    from ouroboros.tools import skill_exec
+    from tests.test_skill_review_runner import _reset_queue
+
     h = briefing
     (h.skill_dir / "big.txt").write_bytes(b"x" * 20_000 + b"\n")
     h.monkeypatch.setattr("ouroboros.tools.review_helpers.REVIEW_PROMPT_TOKEN_BUDGET", 2_000)
-    outcome = _review(h, reviewers=["t1"], reason="small payload")
-    assert outcome.status == "clean", outcome.error
-    packet = h.briefs["t1"]
-    assert "## Skill payload — NOT delivered" in packet and "exceeds this seat's packet budget" in packet
-    assert "- big.txt: 20,001 bytes" in packet and "x" * 200 not in packet
+    h.monkeypatch.setattr(skill_exec, "_skill_tool_preflight", lambda *args: "")
+    h.ctx._active_builtin_tool_result = None
+    _reset_queue()
+    try:
+        text = skill_exec._handle_review_skill(h.ctx, skill="weather", reviewers=["t1"], reason="one reviewer")
+    finally:
+        _reset_queue()
+    told = h.ctx._active_builtin_tool_result
+    assert not h.sends and (told.status, told.code) == ("unavailable", "LEGACY_UNAVAILABLE"), text
+    assert "over the 2,000 that one request may hold" in text and "were not sent to t1. Name only ticked reviewers" in text
     state = _state(h)
-    [seat] = [row for row in state.seats if row["seat_id"] == "t1"]
-    assert (seat["delivery"], seat["payload_form"]) == ("packet", "not_delivered")
+    assert state.status == "pending" and state.gate_for(state.content_hash)["executable_review"] is False
+    job = skill_review_ui_projection(h.drive, "weather")["current"]  # what the card reads
+    assert (job["dispatch_refusal_code"], job["dispatch_refusal_settings"]) == ("payload_too_large", "agents")
+
+    beside_one = _review(h, reviewers=["t1", "t2"], reason="two reviewers")  # both of two must answer: the reader alone is no quorum
+    assert beside_one.status == "pending" and not h.sends and "were not sent to t1. Name only" in beside_one.error
+    alone = _review(h, reviewers=["t2"], reason="only the one that reads")  # the way out that is told
+    assert alone.status == "clean" and [send["slot_id"] for send in h.sends] == ["t2"], alone.error
+    h.sends.clear()
+
+    whole_pool = _review(h)
+    assert whole_pool.status == "clean" and sorted(send["slot_id"] for send in h.sends) == ["s1", "t2"], whole_pool.error
+    record = review_ledger.load_record(h.drive, whole_pool.record_id)
+    assert (record["verdict"]["quorum"]["assigned"], record["verdict"]["quorum"]["responded"]) == (3, 2)
+    withheld = {row["seat_id"]: row for row in record["rows"]}["t1"]
+    assert (withheld["operation_state"], withheld["failure_code"], withheld["usd"]) == ("not_dispatched", "payload_too_large", 0)
+    assert "A Packet reviewer cannot open files itself, so they were not sent to t1." in withheld["reported_cause"]
 
     h.monkeypatch.setattr("ouroboros.tools.review_helpers.REVIEW_PROMPT_TOKEN_BUDGET", 920_000)
     (h.skill_dir / "big.txt").write_text("small now\n", encoding="utf-8")
     h.briefs.clear()
-    again = _review(h, reviewers=["t1"], reason="small payload")
-    assert again.status == "clean" and "## Skill payload — exact frozen copy" in h.briefs["t1"] and "small now" in h.briefs["t1"]
+    fits = _review(h, reviewers=["t1"], reason="small payload")
+    assert fits.status == "clean" and fits.paid and "small now" in h.briefs["t1"], fits.error
     [seat] = [row for row in _state(h).seats if row["seat_id"] == "t1"]
-    assert seat["payload_form"] == "inline"
+    assert (seat["delivery"], seat["payload_form"]) == ("packet", "inline")
 
 
 def test_a_deterministic_preflight_failure_stays_pending_and_dispatches_no_seat(harness):

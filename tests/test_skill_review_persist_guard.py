@@ -56,12 +56,12 @@ def _clean_wave(monkeypatch, sends=None) -> list:
 
     real_admission = review_admission.skill_credential_admission
 
-    def admit_with_fixture_key(plan):
+    def admit_with_fixture_key(*args):
         # The golden pool's api seats find a configured key only while the real admission checks their
         # connections; no other reader (Safety's own LLM check of an edit included) ever sees a provider key.
         with monkeypatch.context() as scoped:
             scoped.setenv("OPENROUTER_API_KEY", "fixture-review-key")
-            return real_admission(plan)
+            return real_admission(*args)
 
     sends = [] if sends is None else sends
     monkeypatch.setattr(review_admission, "skill_credential_admission", admit_with_fixture_key)
