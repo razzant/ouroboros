@@ -147,7 +147,7 @@ Corrections and rejections of its sources are shown whole beside it until a new 
 
 The older kinds (page, part, account with its selection) can still be written, under the rules of "Who may write what", and the records already written read as before. The index of the chronicle holds all these claims at a version of its own (`SCHEMA_VERSION`). An index of another version is built again from the journal and never trusted. PERSISTENCE describes how an older body reads a journal with tellings.
 
-**The first sentence.** A telling, a page, a part or a note may be shown by its first sentence, as my shortest telling of it, only if its `metadata.lead_rule` says that its writer had seen the instruction to write such a lead (`ouroboros/chronicle_lead.py`). The writer has seen it in the definition of the tool that was sent, in its entry in block B, or in the host's own answer with the schema, recorded whole on the row of that result (PERSISTENCE). The tool map of a helper, and every tool map in Nano, holds only the name of the tool. A record written there carries the mark only if the definition was sent or its writer opened the schema first, and otherwise it is shown whole until an emergency. The drafts of the Light model never carry it. An opening shown without the mark is an emergency form, and the receipt of `chronicle_write` says so. The first sentence of an account is one with the mark too: it does not tell the months the account stands for.
+**The first sentence.** A telling, a page, a part, a note or an account may be shown by its first sentence, as my shortest telling of it, only if its `metadata.lead_rule` says that its writer had seen the instruction to write such a lead (`ouroboros/chronicle_lead.py`). The writer has seen it in the definition of the tool that was sent, in its entry in block B, or in the host's own answer with the schema, recorded whole on the row of that result (PERSISTENCE). The tool map of a helper, and every tool map in Nano, holds only the name of the tool. A record written there carries the mark only if the definition was sent or its writer opened the schema first, and otherwise it is shown whole until an emergency. The drafts of the Light model never carry it. An opening shown without the mark is an emergency form, and the receipt of `chronicle_write` says so.
 
 ### Who may write what
 
@@ -281,10 +281,9 @@ The receipt then says what later starts will hold: each telling in place of what
 | 3 | `remote_all` | Next, all untold rows and notes there | Their number, beside the openings of the gists and my human's words. |
 | 3 | `work_final` * | All replies of a finished focus in this room, if none of them is protected | The gist, if this is shorter. |
 | 3 | `remote_last` | The gists there | At most the first sentence of the last one. Numbers and my human's words stay. |
-| 4 | `story_ordinary` * | The records of my story that have a lead, except accounts | Their first sentences. |
-| after 4 | `story_openings` | Unmarked records of my story, except accounts | Their openings. |
+| 4 | `story_ordinary` * | The records of my story that have a lead | Their first sentences. |
+| after 4 | `story_openings` | Unmarked records of my story | Their openings. |
 | then | `story_openings`, its second step | The pages, parts and tellings of my story, marked ones too, except tellings across conversations | Their bare addresses. |
-| then | `accounts` | The accounts I selected | Their first sentences. |
 | then | `room_emergency` | The old retellings of each room | One line for each room. |
 | then | `room_emergency` to `protected_replies` | Ordinary rows in this room, then task lines that alone still hold a gist, then the protected replies: my last one and those my human answered | Openings of the rows, the number of the tasks, and for a protected reply the gist of its focus or, without a shorter one, its opening. |
 | after that | `remote_count` to `room_ranges` | My other conversations, the list of my story, and the rows again | Numbers, bare addresses and ranges. |
@@ -295,8 +294,6 @@ The steps after 4 reach my tellings and the lines of conversations too. Only a w
 **The short pass.** If the forms that keep a telling of mine or a fact of the host are enough on their own, only these are used (`ORDINARY_STAGES`, the rows marked * above). This pass stops as soon as the view fits, so my story may be reduced to first sentences while untold words elsewhere stay whole.
 
 **Within a stage** one kind of thing yields after another, for example all replies of mine in this room before the words of other people here. Among things of one kind the one untouched for longest yields first, and a record of the story counts by its newest row. Notes of this room that no page holds yield with the story and after it. A note in another conversation shrinks with the line of that conversation.
-
-**The accounts I selected yield last of my story.** A few of them tell the long past of all my rooms. An account is the telling I selected to stand for those months, the top level of my story, and one sentence of it does not tell them. So Max holds only where it stands whole beside the Body Map and the work, the Map steps down before it does, and the target of a chosen Low does not reach it. But an old story is no reason to shorten a living talk or to lose sight of another room. So an account yields before the rows of this room, before my other conversations come down to numbers and before my human's words, and what room is left goes to all of these first. A helper that runs on a model itself starts with the accounts as its parent held them.
 
 **My human's words come last.** Inside this last group the order is:
 

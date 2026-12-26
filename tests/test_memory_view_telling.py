@@ -786,30 +786,23 @@ def test_a_selected_account_goes_to_its_first_sentence_with_what_stands_beside_i
         ctx = _ctx(snapshot, addressed)
         reading.note_view(ctx)
         assert (account in reading.record_of(ctx)["nodes"]) is credited
-    assert table.stages["F5l", account] == "accounts" and memory_forms.STAGES.index("accounts") == 1 + (
-        memory_forms.STAGES.index("story_openings"))
+    assert table.stages["F5l", account] == "story_openings"  # written without the lead instruction: an emergency's opening
 
 
-def test_an_account_written_with_the_lead_instruction_gives_way_where_one_without_it_does(tmp_path):
+def test_an_account_written_with_the_lead_instruction_steps_down_where_a_marked_page_does(tmp_path):
     from ouroboros import memory_floor as mf
 
     account, _pages = _chosen_account(tmp_path, marked=True)
     snapshot, _story, _room = story_of(tmp_path)
     assert entry_of(snapshot, account)["lead_rule"] == 1
-    assert mf._elements(snapshot).stages["F5l", account] == "accounts"
-    level = mv.FloorLevel((("F5l", (account,)),))
-    assert "(record opening, no lead)" not in mv.render_story(snapshot, level)
-    counts = mf.form_counts(snapshot, level)  # the floor note counts it where one without the instruction is counted
-    assert counts["emergency"]["story openings"]["sources"] == 1 and "story leads" not in counts["retold"]
+    assert mf._elements(snapshot).stages["F5l", account] == "story_ordinary"
+    assert "(record opening, no lead)" not in mv.render_story(snapshot, mv.FloorLevel((("F5l", (account,)),)))
 
 
-def test_an_account_i_selected_gives_way_after_my_other_texts_and_never_takes_room_from_my_humans_words():
-    """Owner, 25.12.2026: the story of half a year stood by first sentences, among the oldest pages of mine. An
-    account I selected now outlasts the rest of my story, written with the lead instruction or not, the longest
-    untouched first. My human's words still yield last (15.11.2026): at no size of the window does a message of theirs,
-    or a quote of theirs on a record, stand shorter than it would if no account ever came back whole. Where all of
-    theirs stands whole and there is room, each account stands whole with the corrections of what it cites. At the gate
-    of Max an account weighs whole, for it is the telling I selected to stand for months."""
+def test_an_account_i_selected_never_takes_room_from_my_humans_words():
+    """My human's words yield last (15.11.2026): at no size of the window does a message of theirs, or a quote of theirs on
+    a record, stand shorter than it would if no account of mine ever came back whole. Where all of theirs stands whole and
+    there is room, each account stands whole with the corrections of what it cites."""
     from ouroboros import memory_floor as mf
     from tests import _memory_view_synthetic as syn
 
@@ -835,31 +828,29 @@ def test_an_account_i_selected_gives_way_after_my_other_texts_and_never_takes_ro
         frame = {"margin": bound, "physical": bound, "budget": None}
         level, bare, last = (mf.fit_memory_view(snapshot, frame, **more) for more in ({}, {"kept": never}, {"final": 0}))
         gone, without, counted = ({ident for _step, ids in each.addressed for ident in ids} for each in (level, bare, last))
-        short = [ident for ident in names if ident in gone]
         assert theirs & gone == theirs & without
-        assert short == names[:len(short)] and (not short or "telling-9" in gone)
         assert "owner" not in counted or set(names) <= counted  # their words by a count, the last form of all
-        seen |= {(len(theirs & gone), len(short)), "owner" in counted}
-        if not theirs & gone and not short and "telling-9" in gone:
+        short = sum(ident in gone for ident in names)
+        seen |= {(bool(theirs & gone), short), "owner" in counted}
+        if not theirs & gone and not short:
             story = mv.render_story(snapshot, level)
             assert all(mv._indented(entry["text"]) in story for entry in accounts) and "Eleven crates, not twelve." in story
-            seen.add("whole beside a short telling")
-    assert {(0, 0), (0, 1), (0, 2), (0, 3), (2, 0), (2, 3), (3, 3), (5, 3), True, "whole beside a short telling"} <= seen, seen
-    assert dict(mf.telling_level(snapshot).addressed)["F5l"] == dict(mf.ordinary_level(snapshot).addressed)["F5l"] == ("telling-9",)
+    assert {(False, 0), (False, 3), (True, 3), True} <= seen, seen
 
 
+@pytest.mark.parametrize("lead", [True, False], ids=["with a lead", "without"])
 @pytest.mark.parametrize("role", ["integrator", "presence"])
-def test_an_account_i_selected_goes_to_its_first_sentence_before_the_talk_of_the_room_or_another_room_gets_shorter(role):
-    """An old story is no reason to shorten a living talk or to lose sight of another room. My last reply is what a person
-    answers now, and what other people say in the room is the talk itself, in an outside chat all of it. An account I
-    selected goes to its first sentence before any of them is shortened and before another conversation comes down to a
-    number, and at no size of the window does one of them stand shorter than it would if the account never came back whole."""
+def test_an_account_i_selected_goes_to_its_first_sentence_before_the_talk_of_the_room_gets_shorter(role, lead):
+    """An old story is no reason to shorten a living talk. My last reply is what a person answers now, and what other people
+    say in the room is the talk itself, in an outside chat all of it. An account I selected, with a lead or without one,
+    goes to its first sentence before any of these is shortened and before another conversation comes down to a number,
+    and at no size of the window does one of them stand shorter than it would if the account never came back whole."""
     from ouroboros import memory_floor as mf
     from tests import _memory_view_synthetic as syn
 
     account = {"kind": "account", "id": "account-1", "room_id": "1", "label": "My account", "scope": "conversation", "period": "half a year",
                "text": "Half a year in one sentence. " + syn.prose(9_000), "status": "", "stamp": "", "fixes": [], "quotes": [],
-               "selection": "choice-1", "sources": [], "holds": {}, "floor_order": [1, 1], "lead_rule": 1}
+               "selection": "choice-1", "sources": [], "holds": {}, "floor_order": [1, 1], **({"lead_rule": 1} if lead else {})}
     older, ann, bea, last = (dict(syn.spoken(n, kind, 3_000, room="7"), **more) for n, (kind, more) in enumerate((
         ("ouroboros", {}), ("human", {"owner_side": False}), ("human", {"owner_side": False}), ("ouroboros", {"protected_reply": True}))))
     snapshot = syn.snapshot(role=role, story=[account], room_facts=syn.room("7", label="Garden", lane1=[older, ann, bea, last]),

@@ -16,10 +16,9 @@ cited one's are inside the version cited or reported as later changes. Reporting
 the account with its cited versions for omissions; a later correction may still name an old omission,
 and leaving out what a cited version says is my own choice. Mere correction or re-selection of an old
 account does not update its frozen edges. The host reports these facts, draft decisions, folds and
-gaps; it never rewrites meaning. An account is the last of my story to give way (``memory_forms.STAGES``): on a
-window too tight even for that it stands by its first sentence, with my human's quotes, the changes of what it tells
-and of its own sources, a count of those further below, what it tells in count and its address, and goes no lower
-(``memory_view_telling.keeps_lead``).
+gaps; it never rewrites meaning. On a window too tight for the whole view an account stands by its first
+sentence, with my human's quotes, the changes of what it tells and of its own sources, a count of those further
+below, what it tells in count and its address, and goes no lower (``memory_view_telling.keeps_lead``).
 
 Only facts of the records, never a reason to read them. Nothing here reads a file.
 """

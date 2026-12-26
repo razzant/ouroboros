@@ -4,7 +4,7 @@ A replacement is my telling of that source in the same block beside its address,
 a host fact, or a recorded window/mode emergency. ``memory_forms.STAGES`` starts
 with remote ordinary forms, then this room's task facts and intermediate replies,
 remote untold words, this room's final replies, remote last-gist counts and story/notes;
-then the accounts I selected; physical forms follow, with owner words last. The clean-start guard excludes emergencies
+physical forms follow, with owner words last. The clean-start guard excludes emergencies
 when ordinary forms fit the same complete frame with the work room.
 After the start, automatic fitting narrows selected forms only for a physical deficit.
 This room's uncovered owner words, and my replies they answer, may spend the work room.
@@ -54,9 +54,6 @@ _SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists
 _SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"))
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
-# The stage of the accounts did not: ``element_order`` already tells the elements that moved, and a child's carried floor
-# (``story_floor_of``) still finds my pages and tellings at their places, an account or a quote of my human's standing
-# whole there for that one start, while a raise would drop it whole.
 FORMS_VERSION = 5
 PREPARATION_LIMIT = "preparation limit (this route states no window)"  # what frames a start while no window is known
 
