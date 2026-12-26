@@ -1927,7 +1927,8 @@ def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved
 
 
 @pytest.mark.parametrize("left", ["changed", "changed_in_a_keyword", "added", "removed", "all_removed", "ignored_output",
-                                  "own_repository", "own_repository_on_top", "refused_name", "unlistable"])
+                                  "own_repository", "own_repository_on_top", "refused_name", "unlistable",
+                                  "link_among_the_inputs"])
 def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path, monkeypatch, left):
     """What a reviewer left in such a copy cannot be told from the frozen files any more, so it stays with its typed reason,
     whatever its age. Reading it whole again would give the same answer, so the process does that once, and not at all
@@ -1952,6 +1953,12 @@ def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path
         (area / "inner").mkdir()
         _git(area / "inner", "init", "-q")
         (area / "inner" / "work.txt").write_bytes(b"work\n")
+    elif left == "link_among_the_inputs":
+        (area / ".review-drive").mkdir()
+        try:
+            (area / ".review-drive" / "failing").symlink_to("run-b.txt")
+        except OSError:  # Windows without the privilege
+            pytest.skip("this user makes no links")
     elif left == "own_repository_on_top":
         (area / ".git").unlink()
         _git(area, "init", "-q")

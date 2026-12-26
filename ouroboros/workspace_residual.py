@@ -909,7 +909,7 @@ def _seat_commit_base(
     return "__root__" if source.get("kind") == "git_tree" else None
 
 
-_NOT_FROZEN: set = set()  # copies this process could not prove unchanged (``_frozen_work``)
+_COMPARED: set = set()  # the copies this process compared with their frozen tree (``_frozen_work``)
 
 
 def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any]:
@@ -919,15 +919,15 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
     repository. They are read as Git reads them, by the tree's own attributes, for a checkout may write other line endings
     than the tree holds; the attributes that would hide words (``$Id$``, another encoding) are switched off. Git only
     warns about what it leaves out (a folder it cannot open, a repository inside, a name it refuses), so any word of its
-    listing or its reading leaves the copy unproven. That reads the whole copy, so a process that could not prove it does
-    not ask again: neither the copy nor the tree moves any more."""
+    listing or its reading leaves the copy unproven. That reads the whole copy, so a process does it once, however it
+    ends: neither the copy nor the tree moves any more, and a save that fails after it waits for the next start."""
     from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME
     from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS
     from ouroboros.subagent_worktrees import payload_capture_git_env
 
-    if str(area) in _NOT_FROZEN:
+    if str(area) in _COMPARED:
         return {}
-    _NOT_FROZEN.add(str(area))  # until proven below: a read that fails or runs out of time is not repeated every pass either
+    _COMPARED.add(str(area))
     apart = [f"--exclude=/{name}/" for name in (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)]
     with payload_capture_git_env(area) as env:
         rules = pathlib.Path(env["GIT_DIR"], "info", "attributes")  # over the tree's own
@@ -942,7 +942,6 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
     if (listed.stderr or read.stderr or tree != (marker.get("source") or {}).get("tree")
             or not stat.S_ISREG(os.lstat(area / ".git").st_mode)):  # a reviewer made the copy a repository of its own
         return {}
-    _NOT_FROZEN.discard(str(area))
     return {"tracked": [], "untracked": [], "ignored": [], "tip": tree}
 
 
@@ -1009,6 +1008,8 @@ def prepare_review_seat_release(
             generation = evidence
             named = [row for folder in (EVIDENCE_DIRNAME, *(_IGNORED_EVIDENCE_DIRS if gone else ()))
                      for row in retain_named_evidence(area, evidence / "files", gaps, folder=folder)]
+            if gone and any(row["path"].split("/", 1)[0] in _IGNORED_EVIDENCE_DIRS for row in gaps):
+                return {"ok": False, "reason": CAPTURE_UNPROVEN}  # beside the frozen inputs lies what this cannot save
             ignored = [rel for rel in ignored if rel.split("/", 1)[0] != EVIDENCE_DIRNAME]
             prefix, slot = "sole-", f"{home.name}:{area}:{marker.get('created_at')}"
         else:
