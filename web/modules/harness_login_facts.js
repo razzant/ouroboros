@@ -42,11 +42,13 @@ const DISCLOSED_WAY = { chatgpt: LOGIN_BY_PAGE, chatgptDeviceCode: LOGIN_BY_CODE
  *  known (a browser, Docker, a phone). */
 export const startingLoginFlow = (harness, inApp) => (harness === 'codex' && inApp ? LOGIN_BY_PAGE : LOGIN_BY_CODE);
 
+const disclosedWay = (active) => DISCLOSED_WAY[deviceCodeDisclosure(active.envelope)?.flow];
+
 /** The way this sign-in goes: as the engine disclosed it (a create may answer with a job already open the other way), else as it
  *  was asked for. '' where there is no choice: another family, the owner's own terminal, a sign-in the card only follows. */
 export function loginWay(active) {
     if (active?.harness !== 'codex' || active.transport === 'client_pty' || active.observed) return '';
-    return DISCLOSED_WAY[deviceCodeDisclosure(active.envelope)?.flow] || active.loginFlow || '';
+    return disclosedWay(active) || active.loginFlow || '';
 }
 export const loginByCode = (active) => loginWay(active) === LOGIN_BY_CODE;
 export const otherLoginFlow = (active) => (loginByCode(active) ? LOGIN_BY_PAGE : LOGIN_BY_CODE);
@@ -54,13 +56,13 @@ export const otherLoginFlow = (active) => (loginByCode(active) ? LOGIN_BY_PAGE :
 /** Whether the disclosed link ends on the computer where Ouroboros runs, so a browser elsewhere cannot finish it. */
 export const linkComesBack = (disclosure) => DISCLOSED_WAY[disclosure?.flow] === LOGIN_BY_PAGE;
 
-/** The other way is one press away while the job waits for the person (not once the engine checks the sign-in) and beside its
- *  failure, where the retry stands with it. */
+/** The other way is one press away while the job waits for the person, once the engine has said which way it goes (a create may
+ *  answer with a job already open the other way) and until it checks the sign-in, and beside its failure with the retry. */
 export function otherWayOffered(active, retry) {
     if (!loginWay(active)) return false;
     if (active.verdict) return retry && active.verdict.kind === 'failure';
     const { terminal, phase } = jobStateSummary(active.envelope);
-    return Boolean(active.jobId) && !active.error && !active.confirming && !terminal && phase !== 'verifying';
+    return Boolean(disclosedWay(active)) && !active.error && !active.confirming && !active.switching && !terminal && phase !== 'verifying';
 }
 
 // Which face the login card shows, in priority order. STRUCTURED WINS: when

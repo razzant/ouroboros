@@ -340,9 +340,9 @@ OTHER_WAY, LOGIN_HOST = "[data-login-other-way]", "#agents-login-host"
 
 
 def serve_ways(page, refused=False):
-    """The sign-in requests as (method, way or job); `refused`: the first sign-in ends, at its first poll, as one whose code
-    ChatGPT did not accept."""
-    asked, ways = [], {}
+    """The sign-in requests as (method, way or job); `refused`: the first sign-in ends, at its second poll, as one whose code
+    ChatGPT did not accept. As at the gateway, the create answers with the bare job, and a poll brings the link or the code."""
+    asked, ways, shown = [], {}, set()
 
     def answer(route):
         request = route.request
@@ -357,11 +357,13 @@ def serve_ways(page, refused=False):
         body = {"jobId": job, "harness": "codex", "action": "login", "transport": "daemon", "profileId": None}
         if request.method == "DELETE":
             answered = {"job": {**body, "state": "cancelled", "outcome": {"reason": "cancelled_by_user"}}}
-        elif refused and request.method == "GET" and job == "setup-fixture-1":
+        elif refused and job in shown and job == "setup-fixture-1":
             answered = {"job": {**body, "state": "failed", "phase": "completed", "outcome": {"reason": "command_failed"}, "message": REFUSED}}
         else:
-            answered = {"job": {**body, "state": "waiting_for_input", "phase": "awaiting_user"}, "sequence": 1, "cursor": "fixture",
-                        "deviceCode": LOGIN["codex"] if ways[job] == "device_auth" else ORDINARY_PAGE}
+            answered = {"job": {**body, "state": "waiting_for_input", "phase": "awaiting_user"}, "sequence": 1, "cursor": "fixture"}
+            if request.method == "GET":
+                shown.add(job)
+                answered["deviceCode"] = LOGIN["codex"] if ways[job] == "device_auth" else ORDINARY_PAGE
         route.fulfill(json={"job_id": job, **answered})
     page.route("**/api/claudexor/login**", answer)
     return asked
@@ -377,7 +379,7 @@ def test_the_app_opens_chatgpts_page_without_a_code_and_the_code_is_one_press_aw
     page = _open(wizard, SETUP_WINDOW, theme)
     page.click('[data-agent-connect="codex"]')
     card = page.locator(f"{LOGIN_HOST} [data-login-card]")
-    expect(card.locator("[data-open-signin]")).to_be_visible()
+    expect(card.locator("[data-open-signin]")).to_be_visible(timeout=20_000)
     expect(card.locator("[data-device-code]")).to_have_count(0)
     expect(card.locator("[data-login-elsewhere]")).to_have_count(0)
     expect(card.locator(OTHER_WAY)).to_have_text("Sign in with a code")
@@ -387,8 +389,9 @@ def test_the_app_opens_chatgpts_page_without_a_code_and_the_code_is_one_press_aw
     assert page.evaluate("() => window.openedLinks") == [ORDINARY_PAGE["verificationUrl"]], "the computer's own browser"
     assert len(page.context.pages) == 1
     card.locator(OTHER_WAY).click()
-    expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"])
+    expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"], timeout=20_000)
     expect(card.locator(OTHER_WAY)).to_have_text("Sign in without a code")
+    expect(card.locator("[data-login-other-way-where]")).to_have_count(0)
     assert asked == [("POST", "browser_callback"), ("DELETE", "setup-fixture-1"), ("POST", "device_auth")]
     card.locator(OTHER_WAY).scroll_into_view_if_needed()
     page.wait_for_function(CLEAR, arg=[f"{LOGIN_HOST} {OTHER_WAY}"])
@@ -404,7 +407,9 @@ def test_a_browser_starts_with_the_code_and_a_refused_one_says_why_with_both_way
     page = _open(wizard, size)
     page.click('[data-agent-connect="codex"]')
     card = page.locator(f"{LOGIN_HOST} [data-login-card]")
-    expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"])
+    expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"], timeout=20_000)
+    expect(card.locator("[data-login-other-way-where]")).to_contain_text("only in a browser on the computer where Ouroboros runs")
+    page.screenshot(path=str(evidence / f"browser-code-{size[0]}.png"), animations="disabled")
     expect(card.locator("[data-login-verdict]")).to_have_text(
         "Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on in ChatGPT → Settings → Security.",
         timeout=20_000)
@@ -415,10 +420,10 @@ def test_a_browser_starts_with_the_code_and_a_refused_one_says_why_with_both_way
     card.locator("[data-login-engine-toggle]").click()
     expect(card.get_by_text(REFUSED)).to_be_visible()
     card.locator("[data-login-retry]").click()
-    expect(card.locator(OTHER_WAY)).to_have_text("Sign in without a code")
+    expect(card.locator("[data-device-code]")).to_be_visible(timeout=20_000)
     card.locator(OTHER_WAY).click()
     note = card.locator("[data-login-elsewhere]")
-    expect(note).to_have_text("Open the link on the computer where Ouroboros runs; in Docker this way does not work.")
+    expect(note).to_have_text("Open the link on the computer where Ouroboros runs; in Docker this way does not work.", timeout=20_000)
     note.scroll_into_view_if_needed()
     page.screenshot(path=str(evidence / f"browser-page-{size[0]}.png"), animations="disabled")
     assert asked == [("POST", "device_auth"), ("POST", "device_auth"), ("DELETE", "setup-fixture-2"), ("POST", "browser_callback")], (

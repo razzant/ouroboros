@@ -361,8 +361,8 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // Beside a verdict the card no longer follows its job (it settled, polling lost contact or stopped, or the job is
     // gone): the job's sign-in instructions are its last snapshot's, and with that refusal no next step: no link or
     // code, no code to paste, no terminal command. The card's own refused verdict says so before any later read can.
-    // A cancel-failure note keeps them while the job may still be live.
-    const lapsed = (refused && Boolean(active.verdict)) || active.verdict?.kind === 'refused';
+    // A cancel-failure note keeps them while the job may still be live; a start that is cancelling this job withdraws them.
+    const lapsed = active.switching || (refused && Boolean(active.verdict)) || active.verdict?.kind === 'refused';
     // NOT .panel-card: that class lives in onboarding.css, which the settings
     // pages never load — the card rendered with no frame at all (finding #4).
     const bits = [`<div class="harness-login-card" data-login-card data-login-mode="${escapeHtml(compact ? LOGIN_CARD_COMPACT : LOGIN_CARD_FULL)}">`,
@@ -395,7 +395,9 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // card, a snapshot that still reads pending — a poll response captured
     // before the job settled — must not print "Waiting for the sign-in link…"
     // underneath "Signed in.".
-    if (face !== 'error' && face !== 'name' && !active.verdict && !active.confirming
+    if (active.switching && face !== 'error') {
+        bits.push('<div class="settings-inline-status" data-tone="muted" data-login-switching>Switching…</div>');
+    } else if (face !== 'error' && face !== 'name' && !active.verdict && !active.confirming
         && !(active.observed && active.custodyStatus === LOGIN_CUSTODY_UNKNOWN)) {
         const line = active.preparingRuntime
             ? claudexorPreparationLine(statusPayload, active, fmt)
@@ -409,9 +411,8 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // is unconditional while the job awaits the user, with the hint carrying
     // both the "if" and the optionality (no code is needed when the callback
     // completes on its own).
-    if (!compact && loginCodeAvailable(active, refused)) {
-        const busy = active.inputBusy || active.inputSent;
-        bits.push(codeEntryHtml(active, busy));
+    if (!compact && !lapsed && loginCodeAvailable(active, refused)) {
+        bits.push(codeEntryHtml(active, active.inputBusy || active.inputSent));
     }
     // The verdict: success, a REAL failure with its typed reason, or the
     // in-between "confirming" state while live account status is re-checked.
@@ -461,7 +462,7 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // verdict, or a later read) leaves nothing to retry (#793).
     // ChatGPT's sign-in has a second way, and beside its failure both stand here in either mode.
     if (otherWayOffered(active, retry)) {
-        bits.push(loginWaysHtml(active));
+        bits.push(loginWaysHtml(active, inApp));
     } else if (compact && unproven && retry) {
         bits.push('<button type="button" class="btn btn-primary" data-login-retry>Try again</button>');
     }
@@ -513,12 +514,10 @@ export function loginCardHtml(active, nowMs = Date.now(), {
         bits.push(`<div class="settings-inline-note" data-tone="warn" data-login-refusal-reason data-i18n-fmt>${escapeHtml(requestedRefusal?.text || fmt(LOCATION_UNAVAILABLE_SIGNIN_NOTE))}</div>`);
     }
     if (directExternal && !lapsed) {
-        const commandLabel = attachShellLabel(active.attachShell);
-        bits.push(externalCommandHtml(active.attachCommand, commandLabel));
+        bits.push(externalCommandHtml(active.attachCommand, attachShellLabel(active.attachShell)));
     }
     if (advanced && !lapsed) {
-        const commandLabel = attachShellLabel(active.attachShell);
-        bits.push(attachFallbackHtml(active, commandLabel));
+        bits.push(attachFallbackHtml(active, attachShellLabel(active.attachShell)));
     }
     bits.push(observedActionsHtml(active));
     if (!compact) {

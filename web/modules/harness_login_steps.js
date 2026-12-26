@@ -55,15 +55,16 @@ export function signInLinkHtml(disclosure, code, inApp = false) {
 
 /**
  * ChatGPT's two ways stand one press apart: the one this sign-in does not go and, beside its failure, the same one once more.
- * The press is answered at once, while the sign-in it replaces is still being cancelled.
+ * The press ends the sign-in on the card, so where the page may not come back the press itself says where it works.
  */
-export function loginWaysHtml(active) {
-    const other = loginByCode(active) ? 'Sign in without a code' : 'Sign in with a code';
+export function loginWaysHtml(active, inApp = false) {
+    const byCode = loginByCode(active);
     return `
         <div class="harness-signin-actions">
             ${active.verdict ? '<button type="button" class="btn btn-primary" data-login-retry>Try again</button>' : ''}
-            <button type="button" class="btn btn-default" data-login-other-way${active.switching ? ' disabled' : ''}>${active.switching ? 'Switching…' : other}</button>
-        </div>`;
+            <button type="button" class="btn btn-default" data-login-other-way>${byCode ? 'Sign in without a code' : 'Sign in with a code'}</button>
+        </div>${byCode && !inApp ? `
+        <div class="settings-inline-note" data-login-other-way-where>Without a code, signing in works only in a browser on the computer where Ouroboros runs, not in Docker.</div>` : ''}`;
 }
 
 /** The paste-code entry: optional by design, so its label carries both the "if" and the "otherwise". */

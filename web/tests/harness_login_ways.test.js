@@ -124,10 +124,14 @@ test('each way is one press from the other, for the same account; the running si
     }) });
     await ctl.addAccount('codex', 'work');
     await poll();
+    // The press cancels a code that works, so where the page works is said before it.
+    assert.match(host.innerHTML, /data-login-other-way-where>Without a code, signing in works only in a browser on the computer where Ouroboros runs, not in Docker\.</);
     const switched = host.press(OTHER);
     await flush();
-    // The press is answered while the cancel is out, and nothing new starts beside a sign-in that may still run.
-    assert.match(host.innerHTML, /data-login-other-way disabled>Switching…</);
+    // The press is answered while the cancel is out: no step of the sign-in being cancelled is left to follow, Close is, and
+    // nothing new starts beside a sign-in that may still run.
+    assert.match(host.innerHTML, /data-login-switching>Switching…<[\s\S]*data-login-dismiss>Close</);
+    assert.doesNotMatch(host.innerHTML, /data-open-signin|data-device-code|data-login-state|data-login-other-way/);
     assert.deepEqual(calls.slice(1), ['cancel job-1']);
     release();
     await switched;
@@ -135,7 +139,7 @@ test('each way is one press from the other, for the same account; the running si
     assert.deepEqual(calls.slice(2), [{ harness: 'codex', login_flow: 'browser_callback', profile_id: 'work' }]);
     // Outside the app the page's own condition stands beside its link.
     assert.match(host.innerHTML, /data-login-elsewhere>Open the link on the computer where Ouroboros runs; in Docker this way does not work\.</);
-    assert.doesNotMatch(host.innerHTML, /data-device-code/);
+    assert.doesNotMatch(host.innerHTML, /data-device-code|data-login-other-way-where/);
     const back = host.press(OTHER);
     await flush();
     release();
@@ -143,6 +147,22 @@ test('each way is one press from the other, for the same account; the running si
     await poll();
     assert.deepEqual(calls.slice(3), ['cancel job-2', { harness: 'codex', login_flow: 'device_auth', profile_id: 'work' }]);
     assert.match(host.innerHTML, /data-device-code data-i18n-skip>WDJB-MJHT</);
+});
+
+test('another program\'s sign-in that a new one replaces leaves no step to follow either', async (t) => {
+    let release;
+    const { ctl, host, poll } = signIn(t, {
+        snapshot: () => ({ job: WAITS, deviceCode: { flow: 'oauth_url_input', verificationUrl: 'https://signin.example/claude', userCode: '' } }),
+        cancel: () => new Promise((resolve) => { release = () => resolve(json(200, ended('cancelled', 'cancelled_by_user'))); }) });
+    await ctl.start('claude', '');
+    await poll();
+    assert.match(host.innerHTML, /data-open-signin[\s\S]*data-login-code-input/);
+    const next = ctl.start('claude', '');
+    await flush();
+    assert.match(host.innerHTML, /data-login-switching/);
+    assert.doesNotMatch(host.innerHTML, /data-open-signin|data-login-code-input/);
+    release();
+    await next;
 });
 
 test('a poll that sees the replaced sign-in cancelled is no failure of it', async (t) => {
@@ -327,6 +347,8 @@ test('the way the engine disclosed wins over the one asked for, and outlives the
         snapshot: () => (over ? ended('timed_out', 'timed_out') : { job: WAITS, deviceCode: CODE }) });
     await ctl.start('codex', '');
     assert.equal(calls[0].login_flow, 'browser_callback');
+    // Until the first poll nothing says which way that job goes: the press offered would cancel the very code it asks for.
+    assert.doesNotMatch(host.innerHTML, /data-login-other-way/);
     await poll();
     assert.match(host.innerHTML, /WDJB-MJHT[\s\S]*data-login-other-way>Sign in without a code</);
     over = true;
