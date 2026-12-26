@@ -321,7 +321,8 @@ def _place_lines(root: Path, query: dw.WordQuery, found: Found, dated: bool = Fa
     labels.warm(chats.values())
 
     def line(room: str, hits: List[Hit]) -> str:
-        name = labels.label({"chat_id": chats[room]}) if room in chats else "imported retellings of no room"
+        name = labels.label({"chat_id": chats[room]}) if room in chats else (
+            "imported retellings of no room" if room == "legacy" else "no chat of this address")
         every = f"; {'at any date' if dated else 'all'}: memory_read(words={list(query.items)!r}, room_id='{room}')" if len(hits) > 1 else ""
         return f"- {name}, room:{room}, {_n(len(hits), 'record')}: {_record_line(query, hits[0])}{every}"
 

@@ -917,7 +917,7 @@ def words_history(memory: Any, query: WordQuery, *, ctx: Any = None, room: Optio
 
         try:
             said, mine = beside_messages(ctx, root, query, room=room, voice=voice, order=order, count=count, filters=filters)
-        except (OSError, sqlite3.Error, ValueError) as exc:  # the messages found stand without it
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:  # the messages found stand without it
             said = f"My own records and notes: not read ({type(exc).__name__}), unknown here and not none"
         header += f" {said}."
     if hits:

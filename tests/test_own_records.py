@@ -205,17 +205,22 @@ def test_a_long_publication_is_a_gap_beside_messages_not_a_wait(tmp_path):
         assert time.monotonic() - begun < 4 and "my records were not read" in found.gaps[0] and len(found.notes) == 2
 
 
-def test_a_failure_of_the_section_never_takes_the_messages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [ValueError, RuntimeError])  # a stored value that does not read; a link to itself
+def test_a_failure_of_the_section_never_takes_the_messages(tmp_path, monkeypatch, failure):
     ctx, _ids = install(tmp_path)
-    monkeypatch.setattr("ouroboros.own_records._place_lines", lambda *_a, **_k: int("--1"))
+
+    def fails(*_args, **_kw):
+        raise failure("unreadable")
+
+    monkeypatch.setattr("ouroboros.own_records._place_lines", fails)
     text = str(_chat_history(ctx, words=["lantern"]))
-    assert "The lantern order is on its way." in text and "not read (ValueError), unknown here and not none" in text
+    assert "The lantern order is on its way." in text and f"not read ({failure.__name__}), unknown here and not none" in text
 
 
 def test_a_record_filed_under_no_address_is_still_listed(tmp_path):
     ctx, _ids = install(tmp_path)
     write(ctx, kind="note", room_id="--1", text="The marmalade note.")
-    assert "room:--1, 1 record: note" in said(tmp_path, ctx, ["marmalade"])[1][0]
+    assert "no chat of this address, room:--1, 1 record: note" in said(tmp_path, ctx, ["marmalade"])[1][0]
 
 
 def test_a_lost_stretch_of_the_journal_is_named_and_a_correction_of_it_is_found(tmp_path):
