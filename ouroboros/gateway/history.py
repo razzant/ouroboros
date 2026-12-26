@@ -36,7 +36,7 @@ from ouroboros.gateway.history_paging import (
     HistoryCursorError, RegistryUnavailable, deferred_before, delivered_history_gaps, history_page_coverage, history_page_tokens, progress_quota_predicate,
     replay_evidence_rows, room_lens, room_view_fingerprint, select_history_page,
     latest_arrival, notes_stamp, parse_around, QUESTION_EVIDENCE_KINDS, QUESTION_HISTORY_KINDS, show_rows,
-    chat_quota_predicate, IMPORTING, PROJECTION_FAILED, _PROBE_ROWS, _RECENT_WINDOW_BYTES, _RECENT_WINDOW_ROWS,
+    chat_quota_predicate, window_metadata, IMPORTING, PROJECTION_FAILED, _PROBE_ROWS, _RECENT_WINDOW_BYTES, _RECENT_WINDOW_ROWS,
 )
 from ouroboros.gateway.history_deliveries import delivery_fields
 from ouroboros.gateway.history_live import LIVE
@@ -1352,38 +1352,6 @@ def _apply_window_quotas(
     )
 
 
-def _window_metadata(
-    stream_limits: tuple[tuple[int, int, bool], ...],
-    rows_dropped: bool,
-    lineage_truncated: bool,
-    stream_gaps: Optional[Dict[str, set[str]]] = None,
-    importing: tuple = (),
-) -> Dict[str, Any]:
-    """Additive window metadata (perf2 P3; frozen contract extended explicitly).
-
-    The reader learns WHETHER this window is the complete reachable history
-    and WHAT bounded it. Excess matching rows mean quota slicing. A requested
-    stream can also stop short of its start at its quota or read ceiling ("quota").
-    A zero quota requests no rows. Other bounds are the lineage cap ("lineage_cap"),
-    a stream gap (``<stream>_<gap>``) or the archive import's frontier
-    (``<stream>_importing``: older rows exist and are not readable yet). The client
-    gates its "Load older" affordance on this instead of guessing; no existing
-    field changes meaning."""
-    stream_limited = any(
-        rows > quota or (quota != 0 and not reached_start)
-        for rows, quota, reached_start in stream_limits
-    )
-    truncated_by = ["quota"] if rows_dropped or stream_limited else []
-    if lineage_truncated:
-        truncated_by.append("lineage_cap")
-    for stream in ("chat", "progress"):
-        for gap in (*sorted((stream_gaps or {}).get(stream, set())), *([IMPORTING] if stream in importing else [])):
-            cause = f"{stream}_{gap}"
-            if cause not in truncated_by:
-                truncated_by.append(cause)
-    return {"complete": not truncated_by, "truncated_by": truncated_by}
-
-
 def _assemble_history_response(
     data_dir: pathlib.Path,
     thread_id: int,
@@ -1566,7 +1534,7 @@ def _render_history_response(
             gaps.add(PROJECTION_FAILED)
     if partial:  # a read that failed part-way is read whole again, never continued: no settlement is answered either
         tokens.pop("after_cursor", None)
-    window = _window_metadata(
+    window = window_metadata(
             (
                 (chat_quota_rows, n_human, selections["chat"][1] == 0),
                 (progress_quota_rows, n_progress, selections["progress"][1] == 0),
