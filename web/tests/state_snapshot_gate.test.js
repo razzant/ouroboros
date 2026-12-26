@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createStateSnapshotSequencer } from '../modules/chat_activity.js';
-import { heldProjectChatIds, readStateSnapshot } from '../modules/state_snapshots.js';
+import { heldProjectChatIds, readStateSnapshot, whileWorking } from '../modules/state_snapshots.js';
 import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
 
 // Drive the real reader as chat.js and app.js do; the test controls when transport settles.
@@ -374,4 +374,26 @@ test('a state body that cannot name the Project rooms keeps the complete set the
     assert.deepEqual(heldProjectChatIds({ projects: rows }, page), [5, 9], 'an absent field keeps it too');
     assert.deepEqual(heldProjectChatIds({ projects: rows, project_chat_ids: [] }, page), [], '[] is no Projects: it replaces');
     assert.deepEqual(heldProjectChatIds({ project_chat_ids: [7] }, page), [7]);
+});
+
+test('an open page looks at every state while something works, and once more after a body that can tell says it stopped', () => {
+    const snapshots = createStateSnapshotSequencer(() => {});
+    let looks = 0;
+    const stop = whileWorking(snapshots, () => { looks += 1; });
+    const hear = (body) => {
+        const before = looks, request = snapshots.begin();
+        if (body) snapshots.apply(request, body); else snapshots.fail(request);
+        return looks - before;
+    };
+    const work = { works: [{ work_id: 'report' }] }, none = { works: [], active_chat_activities: [], running_count: 0, pending_count: 0 };
+    assert.deepEqual([none, none].map(hear), [0, 0], 'nothing works');
+    for (const one of [work, { active_chat_activities: [{ activity_id: 'report' }] }, { running_count: 1 }, { pending_count: 1 }]) {
+        assert.deepEqual([one, one, null, none, none].map(hear), [1, 1, 0, 1, 0], JSON.stringify(one));
+    }
+    // A host still starting, or one whose list was cut short, does not say that the work stopped.
+    for (const gap of ['supervisor_ready', 'works_complete', 'active_chat_activities_complete']) {
+        assert.deepEqual([{ ...none, [gap]: false }, work, { ...none, [gap]: false }, none, none].map(hear), [0, 1, 1, 1, 0], gap);
+    }
+    stop();
+    assert.equal(hear(work), 0);
 });
