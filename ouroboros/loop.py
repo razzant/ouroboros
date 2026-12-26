@@ -750,10 +750,10 @@ def _record_answered_request(tools, messages, round_idx, accumulated_usage, even
 
 
 def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=None, trial_money=None):
-    """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch (``next_send``:
-    its round) ``send_tail`` prices, when asked, the rows that round's next send adds after ``messages``; not on
-    GigaChat, whose adapter re-encodes each result's text (``llm_gigachat._gigachat_function_result``) where this
-    canonical count does not follow it."""
+    """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch or a woken wait's
+    result (``next_send``: the round before that send) ``send_tail`` prices, when asked, the rows the send adds after
+    ``messages``; not on GigaChat, whose adapter re-encodes each result's text
+    (``llm_gigachat._gigachat_function_result``) where this canonical count does not follow it."""
     plan = getattr(ctx, "context_fit_plan", None)
     fit = _measure_main_context_view(
         plan, messages, schemas, getattr(ctx, "active_context_mode", "max"),
@@ -766,14 +766,17 @@ def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=No
 def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, trial_money=None,
                     pending_calls: int = 0) -> Optional[tuple[int, float]]:
     """Tokens the next round's send adds after ``messages`` (``measured`` here): their seal and that round's facts row
-    from its one producer, measured as that round measures (``loop_round_limits._measure_trial_candidate``), and the
-    clock line the send stamps. An anchor already includes that line in its accepted input; without one the send
-    prices the entire stamped candidate at its density. None when these rows cannot be priced: unknown is not zero.
+    from its one producer, measured as that round measures (``loop_round_limits._measure_trial_candidate``), the row of
+    running works that changed meanwhile, and the clock line the send stamps. An anchor already includes that line in
+    its accepted input; without one the send prices the entire stamped candidate at its density. None when these rows
+    cannot be priced: unknown is not zero.
     Return the increment and the density used to price the batch beside it. The final send check still decides."""
+    import copy
     import math
     from types import SimpleNamespace
 
     from ouroboros.loop_round_limits import _measure_trial_candidate
+    from ouroboros.peer_roster import maybe_append_roster_note
     from ouroboros.send_clock import pending_clock_row_tokens
 
     try:
@@ -786,7 +789,13 @@ def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, tr
                                    "round_idx": limit.round_idx + 1, "refused_density": None,
                                    "fallback_trial": None, "unsent_max": None, "_pending_trace_calls": pending_calls,
                                    "_batch_money_usage": trial_money if trial_money is not None else {}})
-        sent = _measure_trial_candidate(trial, messages)
+        memo = trial._batch_money_usage  # this batch's own: one look at the running works prices all its candidates
+        if "_works_row" not in memo:
+            rows = list(messages)
+            if not isinstance(getattr(slot, "_pending_compaction", None), dict):  # a fold holds that row back one round
+                maybe_append_roster_note(copy.copy(slot), rows, limit.drive_root)  # a copy: priced is not told
+            memo["_works_row"] = rows[len(messages):]
+        sent = _measure_trial_candidate(trial, [*messages, *memo["_works_row"]])
         if sent is None:
             return None
         cost = sent.measurement
@@ -795,7 +804,7 @@ def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, tr
         else:
             clock = pending_clock_row_tokens(getattr(slot, "task_metadata", None), task_type=limit.task_type)
             added = math.ceil((cost.raw_input_tokens + clock) * cost.measurement_density) - measured
-    except Exception:  # an unpriced send grows no page; the batch is delivered all the same
+    except Exception:  # an unpriced send grows no page and is left no room; the batch is delivered all the same
         log.debug("the next send's rows are not priced for this batch", exc_info=True)
         return None
     return added, cost.measurement_density

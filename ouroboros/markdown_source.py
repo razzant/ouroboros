@@ -248,6 +248,13 @@ def parse_markdown_navigation(raw: bytes, source_path: str) -> tuple[Mapping[str
         raise MarkdownSourceError(f"{source_path}: {type(exc).__name__}: {exc}") from exc
 
 
+def markdown_heading_starts(raw: bytes, source_path: str) -> list[int]:
+    """The byte at which each heading begins, by the block grammar alone (no links and no physical ranges)."""
+    body_start = _frontmatter(raw)[1]
+    root = _markdown_parser("markdown", source_path).parse(raw[body_start:]).root_node
+    return [body_start + node.start_byte for node in _nodes(root) if node.type in ("atx_heading", "setext_heading")]
+
+
 def parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
     """Parse supplied bytes, including exact Git/index bytes, without any I/O."""
     try:

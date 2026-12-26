@@ -144,7 +144,7 @@ When you fold several cases into one test, keep every case and every real proces
 
 CI, the commit gate and the local battery of `scripts/run_tests.py` run the default suite in two passes, that is, two runs of pytest. All three take the commands from the same constants in `ouroboros/preflight_runner.py`, so that a test meets the same rules everywhere.
 
-**The two passes.** The first runs everything except tests marked `serial("exclusive")` on several worker processes (pytest-xdist). Tests whose `serial` mark names the same resource form one group, and a group runs on one worker, one test after another. The tests of one file or class also stay together. The groups with the longest recorded time start first. The second pass runs the `serial("exclusive")` tests alone in one process.
+**The two passes.** The first runs everything except tests marked `serial("exclusive")` on several worker processes (pytest-xdist). Tests whose `serial` mark names the same resource form one group, and a group runs on one worker, one test after another. The tests of one file or class also stay together, except in a file marked `spread`, whose tests are handed out one by one. Give this mark only to a file of long tests that share nothing. The groups with the longest recorded time start first. The second pass runs the `serial("exclusive")` tests alone in one process.
 
 In both passes a test may run for 300 seconds unless it sets a limit of its own. On Linux and macOS only that test fails. On Windows the process that runs it ends, which is one worker in the first pass and the whole pass in the second. A pass that holds none of the chosen tests is green (`DEFAULT_PASS_EMPTY`). If no pass holds any, the run is red.
 
@@ -168,6 +168,8 @@ Start a real process only when the claim is about processes. Such a claim concer
 Do not lay out the same starting folder again in every test, because that work is slow and says nothing about the claim. A Git checkout, a copy of the source or a small installation is built once per run and never changed after that, and each test works in a private copy (`world` and `clone` in `tests/_worlds.py`). In a bare `pytest` run the processes share no folder, so each builds its own.
 
 End every process you start. The folder of a passed test is removed as soon as its processes have ended, and the folder of a failed one waits for the end of the run (`tests/_test_folders.py`).
+
+An imitated process has a made-up number, and a real program can have the same one. So while pytest runs, `os.kill`, `os.killpg` and `taskkill` answer for any process older than the test process as if nobody had its number. What a test starts is younger, and the real signal ends it (`tests/_own_signals.py`, which also names what it cannot hold back). Replace the stop itself all the same, under every name by which the product calls it.
 
 **Hermetic preflight isolation.** A test must never reach the owner's real data. Setting `OUROBOROS_DATA_DIR` alone is not isolation, because a module that is already imported keeps the path it has read. `tests/conftest.py` points the main modules at a disposable folder before each test; a test with a folder of its own rebinds every path it uses. While pytest runs, the shared writers of whole files and JSONL rows refuse the real data folder unless `OUROBOROS_ALLOW_LIVE_DATA_TESTS=1` allows it, but a direct write elsewhere can pass unnoticed (`assert_test_data_path` in `ouroboros/utils.py`, `tests/test_hermetic_data_root.py`).
 

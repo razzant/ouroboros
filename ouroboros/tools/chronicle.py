@@ -982,8 +982,8 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
         root = _root(ctx)
         # A retained source is verified on read, and my human's words are read where they are, without the chronicle.
         store = None if source_ref or owner_words or members or words is not None else _activated(root)
-        if members or words is not None:  # what stands under a room or a record (memory_members): passive, never activating
-            text = memory_members.members_text(root, members, words, start, limit, room_id=room_id, node_id=node_id, others={
+        if members or words is not None:  # what stands under a room or a record, or what I wrote with words: never activating
+            text = memory_members.members_text(ctx, root, members, words, start, limit, room_id=room_id, node_id=node_id, others={
                 "rows": rows, "story": story, "owner_words": owner_words, "source_ref": source_ref, "after_seq": after_seq,
                 "revision": revision, "task_id": task_id, "period": period, **bounds})
         elif source_ref:
@@ -1063,7 +1063,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "cite": {"type": "array", "items": {"anyOf": [string, {"type": "object"}]},
                  "description": "telling: records I read that inform it and keep their place: ids or {id, revision}."},
         "accept": {"type": "array", "items": string, "description": "telling: helpers' offers taken with it in the same write, with reason."},
-        "told": {"type": "array", "items": string, "description": "telling, page: my human's messages it tells, one by one, by their row addresses: rows over or covers reaches; in a telling without over any, closing each wherever it stands. The text says what became of them. One I neither name nor quote whole stays open in their own words, as it should. A card's choice closes only by name. A helper's draft names none."},
+        "told": {"type": "array", "items": string, "description": "telling, page: my human's messages whose every ask the text calls done, or dropped and why, by their row addresses: rows over or covers reaches; in a telling without over any, closing each wherever it stands. Unnamed here or in finish_task and not quoted whole, one stays open, as it should. A card's choice closes only by name. A helper's draft names none."},
         "member_ids": {"type": "array", "items": string, "description": "part: adjacent unfolded records of one kind in one room; default room is theirs."},
         "quotes": quotes,
         "task_id": {"type": "string", "description": "note: the task it belongs to (default: this task)."},
@@ -1081,7 +1081,7 @@ def chronicle_tools() -> List[ToolEntry]:
     }
     read = {
         "members": {"type": "boolean"},
-        "words": {"type": "array", "items": string, "description": "Only with members=true; matches any item (word prefixes, any order; quotes exact)."},
+        "words": {"type": "array", "items": string, "description": "Matches any item (word prefixes, any order; quotes exact)."},
         "story": {"type": "boolean", "description": "true: each current telling, page, part and selected account by id and reader."},
         "owner_words": {"type": "boolean", "description": "true: my human's words for this work, verbatim and dated (rows that marks in force target among them); an unreadable store is named as a gap, else the host's marker when none are recorded. No objective, plan, brief or schedule text."},
         "fingerprint": {"type": "string", "description": "rows=true, start>0: the fingerprint after start= on the previous long-row page. Source versions: the read header's fingerprint."},
@@ -1112,7 +1112,7 @@ def chronicle_tools() -> List[ToolEntry]:
             write, ["kind"]), _chronicle_write),
         ToolEntry("memory_read", schema(
             "memory_read",
-            "Read memory by address, as text: a room's records and the marks placed in it (first line: room, head and how many global marks are in force — they are in my view, not repeated), one record: what identifies it, its text, then its corrections, quotes and stamp (node_id; an account also names each source's version, what changed in it since, and the accounts a record informs), a room's chat rows verbatim (rows=true), a retained source (source_ref), or my human's words section for this work which its reviewers and plan council render (owner_words=true; their packets append the run's schedule text). members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its opening and readers. With members=true, words keeps the records whose own text or one correction matches; runs of rows are not filtered, and chat_history finds words in messages. A memory text's versions (source=identity, world, workpad or workpad:<project id>; version=<revision> reads one exactly, the current one too; without it, the list newest first, each line naming the version its write replaced) need no chronicle. Every page fits one tool result and its second line names the continuation (next_after_seq, next: from=…, or next_start): records older to newer. I choose the depth myself.",
+            "Read memory by address, as text: a room's records and the marks placed in it (first line: room, head and how many global marks are in force — they are in my view, not repeated), one record: what identifies it, its text, then its corrections, quotes and stamp (node_id; an account also names each source's version, what changed in it since, and the accounts a record informs), a room's chat rows verbatim (rows=true), a retained source (source_ref), or my human's words section for this work which its reviewers and plan council render (owner_words=true; their packets append the run's schedule text). members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its opening and readers. words alone searches my own records and notes, in all rooms or one (room_id); with members it keeps matching records, never filtering rows; chat_history(words) reads messages too. A memory text's versions (source=identity, world, workpad or workpad:<project id>; version=<revision> reads one exactly, the current one too; without it, the list newest first, each line naming the version its write replaced) need no chronicle. Every page fits one tool result and its second line names the continuation (next_after_seq, next: from=…, or next_start): records older to newer. I choose the depth myself.",
             read, []), _memory_read),
         mark_tool(room, address, source),
     ]

@@ -827,6 +827,10 @@ mcp_servers: [{"id": "chrome_browser", "title": "Chrome (shared tab)", "entry": 
 
 Both lists use the same fields. Unknown keys or an ID repeated anywhere reject the manifest.
 
+What a server sends as `instructions` stands in a request only up to the first blank line after
+a finished sentence, unless the person has the server's schemas ready from the start. The rest
+reaches the mind with the schemas or the first answer, so begin with the rule that changes a call.
+
 - `id` (required) names every tool as `mcp_<id>__<tool>`. Use up to 24 lowercase
   letters and digits joined by single underscores.
 - `entry` (required) is a relative file path within the reviewed, hashed payload.
