@@ -355,38 +355,31 @@ def test_the_pass_parses_and_decodes_each_row_once_beside_a_stable_health_runs(t
     assert copies and facts["resource_ref"] == {"workspace_kind": "directory"}
 
 
-FRESH_READS = {
-    "runs": lambda root: current.runs(root),
-    "health": lambda root: current.health_runs(root, "own"),
-    "task": lambda root: current.task_snapshot(root, "own")["runs"],
-    "tree": lambda root: current.task_snapshot(root, root_task_id="own")["runs"],
-    "closure-own": lambda root: current.tree_closure(root, "own", "own")["runs"],
-    "closure-open": lambda root: current.tree_closure(root, "own")["unfinished"],
-    "payload": lambda root: current.payload_snapshot(root)["runs"],
-    "registration": lambda root: current.registration_observation(root, "p", None)[0],
-    "held": lambda root: current._read_held(root, None, _raw(root)),  # a store below the stamped schema
-    "held-cached": lambda root: current.held_runs(root),
-}
-
-
-def _raw(root):
-    with store.open_store(root, write=False) as txn:
-        return txn.custody_raw_rows()
-
-
-@pytest.mark.parametrize("read", FRESH_READS)
-def test_a_reader_of_its_own_fresh_text_copies_no_row_and_hands_out_its_own_objects(tmp_path, monkeypatch, read):
-    """The run a caller gets is its own: a change to it reaches neither the store's next reader nor, where the
-    process keeps parsed rows (``held_runs``), the kept record. Only that kept record is copied for it."""
+def test_a_reader_of_its_own_fresh_text_copies_no_row_and_hands_out_its_own_objects(tmp_path, monkeypatch):
+    """A run a caller gets is its own: a change to it reaches no other answer and, where the process keeps parsed
+    rows (``held_runs``), not the kept record. Only that kept record is copied, on its first read and on every hit."""
     _put_many(tmp_path, [("run-1", {"task_id": "own", "root_task_id": "own", "project_id": "p",
                                     "authority_source": "skill_payload", "resource_ref": {"nested": ["as stored"]}})])
+    with store.open_store(tmp_path, write=False) as txn:
+        raw = txn.custody_raw_rows()
+    reads = {
+        "runs": lambda: [current.runs(tmp_path)],
+        "health": lambda: [current.health_runs(tmp_path, "own")],
+        "task": lambda: [current.task_snapshot(tmp_path, "own", root_task_id="own")["runs"]],
+        "closure": lambda: [current.tree_closure(tmp_path, "own", "own")[half] for half in ("runs", "unfinished")],
+        "payload": lambda: [current.payload_snapshot(tmp_path)["runs"]],
+        "registration": lambda: [current.registration_observation(tmp_path, "p", None)[0]],
+        "held, unstamped": lambda: [current._read_held(tmp_path, None, raw)],  # below the stamped schema
+        "held, kept": lambda: [current.held_runs(tmp_path)],
+    }
     copies, real = [], current.deepcopy
     monkeypatch.setattr(current, "deepcopy", lambda value, *a: copies.append(1) or real(value, *a))
-    first = FRESH_READS[read](tmp_path)["run-1"]
-    assert copies == ([1] if read == "held-cached" else [])
-    before = repr(first)
-    first.resource_ref["nested"].append("changed by its reader")
-    assert repr(FRESH_READS[read](tmp_path)["run-1"]) == before != repr(first)
+    for name, read in reads.items():
+        copies.clear()
+        first, *others = [rows["run-1"].resource_ref["nested"] for rows in (*read(), *read())]
+        assert copies == ([1, 1] if name == "held, kept" else []), name
+        first.append("changed by its reader")
+        assert others and all(other == ["as stored"] for other in others), name
 
 
 @pytest.mark.parametrize("torn", [True, False])
