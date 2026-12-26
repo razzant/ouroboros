@@ -221,8 +221,9 @@ jobs:
           retention-days: 30
   context:
     runs-on: ubuntu-latest
-    # The old 12-minute job stopped during the first pass, before the retry and verdict. On 26.12.2026 two workers
-    # met this limit too, in 9 of 45 runs; the hosted machine has four cores, so the suite uses them.
+    # The old 12-minute job stopped during the first pass, before the retry and verdict. On 26.12.2026 the limit cut
+    # 9 of 45 runs too: one file held one of two workers for 17 minutes. Its tests are spread now (`pytest.mark.spread`),
+    # and the suite uses the machine's four cores.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
