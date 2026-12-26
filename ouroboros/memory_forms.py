@@ -431,11 +431,11 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
 
 
 def _takers(snapshot, table, taken, added, price):
-    """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
-    conversation, my human's words elsewhere, my story, a line for each of my other conversations. This conversation
-    begins with what tells all of it in brief, its finished works by their gists and every row by its address, and my story
-    with its first sentences, each in one piece; then come single replies and rows, and the accounts I selected. A piece is
-    the forms to lift together and what then stands in words; a finished work is two, its last reply and those before it."""
+    """``(sides, briefs)`` of ``by_turns``. The sides that share the room, each queue's next piece last, as they yield:
+    this conversation, my human's words elsewhere, the accounts I selected, a line for each of my other conversations. A
+    piece is the forms to lift together and what then stands in words; a finished work is two, its last reply and those
+    before it. The briefs are one piece each: this conversation with its finished works by their gists and every row by its
+    address, and my story by its first sentences."""
     form, line = snapshot.__dict__["_form_catalogue"], {}
     unread = _unread_return_prices(snapshot, price) if ("F6a", "unread") in taken else {}
     for step, ident, whole, short in table.priced:  # what a conversation's shortest line, listed last, adds to its count
@@ -464,18 +464,28 @@ def _takers(snapshot, table, taken, added, price):
         elif step in ("F1", "F7a", "F8a", "F5", "F5a") and table.stages[pair] not in TELLING_STAGES:
             (leads if step in ("F5", "F5a") else room).append((pair, saving))
     talk = [(pairs, sum(price(r["line"]) for r in rows)) for rows, pairs in sorted(talk.values(), key=lambda piece: piece[0][-1]["pos"])]
-    for queue, brief in ((talk, room), (story, leads)):
-        queue += [([pair for pair, _saving in brief], sum(saving for _pair, saving in brief))] if brief else []
-    return [queue for queue in (talk, theirs, story, others) if queue]
+    return [queue for queue in (talk, theirs, story, others) if queue], [
+        ([pair for pair, _saving in brief], sum(saving for _pair, saving in brief)) for brief in (room, leads) if brief]
+
+
+def _equal_part(room, queues):
+    """The most each side may have of ``room`` when what one does not need goes to the others; no bound where all fit."""
+    needs = sorted(sum(cost for _pairs, cost in queue) for queue in queues)
+    for n, need in enumerate(needs):
+        if need * (len(needs) - n) > room:
+            return room / (len(needs) - n)
+        room -= need
+    return math.inf
 
 
 def by_turns(snapshot, table, taken, added, target, current, level, measure, price):
     """How a window that cannot hold even my shortest tellings gives back what it took: first the replies my human's words
-    need, then by turns, each side from its newest end and always the piece that leaves its side with the least. So every
-    side may have an equal part of the room, and what one does not need goes to the others. A piece that does not fit is
-    passed over, and one larger than that part comes after all of its side: a huge paste holds up nothing. The rest comes
-    back last (``restore``), but for my story while a side still waits: its crumbs would change the beginning of every
-    request. No day, no count and no share anyone set: the part follows from the room and from what there is."""
+    need, then what tells all of this conversation and all of my story in brief, each if it is within an equal part of the
+    room. The sides share the rest by turns, each from its newest end and always the piece that leaves its side with the
+    least, so what one side does not need goes to the others. A piece that does not fit is passed over, and one larger than
+    an equal part comes after all of its side: a huge paste holds up nothing. The other forms come back last
+    (``restore``), but for my story while a side still waits: its crumbs would change the beginning of every request. No
+    day, no count and no share anyone set: a part follows from the room and from what there is."""
     if current > target:  # a few words of my human's elsewhere can weigh less than the line on how to read their addresses
         theirs = [pair for pair, _saving in added if pair[0] == "F7"]
         for pair in theirs:
@@ -491,13 +501,17 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
         return measure(level(taken))
     needed = work_room_replies(snapshot, table)
     current = restore(snapshot, table, taken, added, target, current, level, measure, price, needed)
-    queues = _takers(snapshot, table, taken, [entry for entry in added if entry[0] in taken and entry[0] not in needed], price)
-    room, part, spent = target - current, math.inf, [0] * len(queues)
-    for n, need in enumerate(sorted(sum(cost for _pairs, cost in queue) for queue in queues)):
-        if need * (len(queues) - n) > room:
-            part = room / (len(queues) - n)
-            break
-        room -= need
+    queues, briefs = _takers(snapshot, table, taken, [e for e in added if e[0] in taken and e[0] not in needed], price)
+    for pairs, cost in briefs:
+        if cost <= _equal_part(target - current, queues):
+            for pair in pairs:
+                taken.discard(pair)
+            if (actual := measure(level(taken))) <= target:
+                current = actual
+                continue
+            for pair in pairs:
+                taken.add(pair)
+    part, spent = _equal_part(target - current, queues), [0] * len(queues)
     queues = [sorted(queue, key=lambda piece: piece[1] <= part) for queue in queues]
     while True:
         batch, left, passed = [], target - current, [[] for _side in queues]
