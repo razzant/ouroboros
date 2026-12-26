@@ -139,8 +139,10 @@ def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> List[Dict[s
 
 
 def quote_line(quote: Mapping[str, Any]) -> str:
-    """A verified quote under a page's, part's or account's words, or kept from a record below: who spoke, where, the words."""
-    return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}"
+    """A verified quote under a page's, part's or account's words, or kept from a record below: who spoke, where and, for my
+    human, what it answered (``memory_sealing.with_answered``), then the words."""
+    to = f"; to {quote['answered']}" if quote.get("answered") else ""
+    return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}{to}): {quote.get('text')}"
 
 
 def page_quotes(entry, gone=(), *, short=False):

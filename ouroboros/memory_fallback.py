@@ -42,7 +42,7 @@ from math import ceil, inf
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
 
-from ouroboros import chat_chain, memory_inventory
+from ouroboros import chat_chain, memory_inventory, memory_sealing
 from ouroboros.chronicle_import import row_lineage
 from ouroboros.chronicle_quotes import SPEAKERS
 from ouroboros.chronicle_rules import refuse
@@ -673,7 +673,8 @@ def _part_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     members = [records.get(ident) for ident in unit.member_ids]
     if not members or any(member is None for member in members):
         return None
-    quoted = {member["id"]: [*(member.get("quotes") or ()), *kept_quotes(store, member)] for member in members}
+    quoted = {member["id"]: member["quotes"] for member in memory_sealing.with_answered(root, [
+        {"id": member["id"], "quotes": [*(member.get("quotes") or ()), *kept_quotes(store, member)]} for member in members])}
     head = _head(root, _PART, _MEMBER_QUOTES if any(quoted.values()) else _NO_QUOTES,
                  answer=_ANSWER + _KEEP_ORIGINAL)
     if units is None:
@@ -702,6 +703,7 @@ def _part_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
                          " — prior helper account, retain its attributed meaning" if author.get("kind") == "legacy_helper" else "")
                       + "\n" + _indented(member.get("current_text"))
                       + "".join(f"\nquote ({q.get('speaker')}, {q.get('address')}): {q.get('text')}"
+                                + (f"\n(said to {q['answered']})" if q.get("answered") else "")
                                 for q in quoted[member["id"]]))
         rendered[member["id"]] = blocks[-1]
 

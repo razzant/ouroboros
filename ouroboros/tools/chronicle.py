@@ -63,6 +63,7 @@ from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
 from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, bound, foldable, owner_words, untold
 from ouroboros.memory_reading import note_listed, note_node, note_read, record_of, row_window_fingerprint
+from ouroboros.memory_sealing import with_answered
 from ouroboros.memory_view_account import kept_quotes, quote_line, selection_facts, source_change_lines, told_by
 from ouroboros.store import StoreError
 from ouroboros.tool_capabilities import result_window, tool_result_limit
@@ -795,7 +796,8 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
             else "") + str(other.get("reason") or "")
         sections.append(f"{other['kind']} {other['id']} by {memory_inventory.author_byline(other.get('author'))} (seq {other['sequence']}):\n"
                         f"{body}")
-    sections += [quote_line(quote).removeprefix("- ") for quote in (*(record.get("quotes") or ()), *kept_quotes(store, record))]
+    [said] = with_answered(store.data_root, [{"quotes": [*(record.get("quotes") or ()), *kept_quotes(store, record)]}], whole=True)
+    sections += [quote_line(quote).removeprefix("- ") for quote in said["quotes"]]
     sections += receipts.owner_lines((), record)
     if stamped:  # the host's facts about each covered task, once, after the words; the header counted them
         sections.append(f"host stamp, one line per task ({len(stamped)}):")
