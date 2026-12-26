@@ -1820,21 +1820,26 @@ def _broken_off(tmp_path, monkeypatch, kind):
 
 
 @pytest.mark.parametrize("live", [{TASK}, set()], ids=["live_task", "ended_task"])
-@pytest.mark.parametrize("kind, ended_run", [("git_tree", False), ("git_tree", True), ("directory", False)])
-def test_a_copy_whose_making_broke_off_goes_at_once_and_can_be_made_again(tmp_path, monkeypatch, kind, ended_run, live):
+@pytest.mark.parametrize("kind, before", [("git_tree", ""), ("git_tree", "ended_run"), ("git_tree", "failed_capture"),
+                                          ("directory", "")])
+def test_a_copy_whose_making_broke_off_goes_at_once_and_can_be_made_again(tmp_path, monkeypatch, kind, before, live):
     """Nobody was ever given the path of a copy still marked as being made, so nothing in it is a reviewer's: the first pass
     that finds its lock free removes it, saves nothing and claims nothing, whatever its task does: a capture would take the
-    files that were never written for a reviewer's removals, even beside a run of an earlier copy of the operation. Git
-    forgets the copy too, and the same operation can still be prepared, whole."""
+    files that were never written for a reviewer's removals, even beside a run of an earlier copy of the operation or the
+    failed capture an older pass made of it. Git forgets the copy too, and the same operation can still be prepared, whole."""
     from ouroboros import task_source_store as tss
 
     root, source, area = _broken_off(tmp_path, monkeypatch, kind)
     if not live:
         seed_result(root, TASK, {"status": "completed"})
-    _custody(monkeypatch, settled=[area] if ended_run else [])
+    _custody(monkeypatch, settled=[area] if before else [])
+    if before == "failed_capture":
+        rc._capture_locked(root, TASK, "op-1", release=False)
+    receipt, evidence = rc._receipt(root, TASK, "op-1"), sorted(area.parent.glob("evidence*"))
+    assert receipt.get("status") == ("capture_failed" if before == "failed_capture" else None)
     report = rp.prune_review_checkouts(root, live)
     assert (report["released"], report["errors"], report["holds"]) == (1, [], []) and not area.exists()
-    assert rc._receipt(root, TASK, "op-1") == {} and not list(area.parent.glob("evidence*"))
+    assert rc._receipt(root, TASK, "op-1") == receipt and sorted(area.parent.glob("evidence*")) == evidence
     assert not tss.container_path_for_task(root, TASK).exists()
     if kind == "git_tree":
         assert _git(tmp_path / "author", "worktree", "list", "--porcelain").count("worktree ") == 1

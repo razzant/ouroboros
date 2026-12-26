@@ -849,7 +849,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         receipt, why = _save_unreceipted(data_root, home, area, marker, operation)
                         if why:
                             return stays(why)
-                    elif local_git and receipt:  # what its own receipt's patch rules left out: it goes whatever this saves
+                    elif local_git and not unmade:  # what its receipt's patch rules left out: it goes whatever this saves
                         from ouroboros.workspace_residual import prepare_review_seat_release
 
                         prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker, receipt=receipt)
