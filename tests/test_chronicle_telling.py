@@ -94,9 +94,11 @@ def test_a_close_continues_a_told_matter_and_leaves_what_its_author_did_not_read
     read(ctx, call_id="n1", node_id=earlier)
     read_rows(ctx, 1, rows[2], rows[3])
     told = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[3])}], told=tag(rows[2]))
-    assert told["ok"] and told["kind"] == "telling" and told["records"] == 1 and told["rows"] == 2
+    facts = told["through_gist"]["host_facts"]["count"]  # the room's older works had ended: their host facts go beside the words
+    assert told["ok"] and told["kind"] == "telling" and told["records"] == 1 and told["rows"] == 2 + facts
     record = store.get(told["node_id"])
-    assert record["over"]["rooms"] == {"1": [sha(rows[2]), sha(rows[3])]}
+    assert list(record["over"]["rooms"]) == ["1"] and [ref for ref in record["over"]["rooms"]["1"] if ref in map(sha, rows)] == [
+        sha(rows[2]), sha(rows[3])]
     assert [ref["id"] for ref in record["over"]["tellings"]] == [earlier] and store.holder_of(earlier) == told["node_id"]
     # The open rows it was not shown stay open and are counted with their reader; the story's top count is unchanged.
     unread = [item for item in record["over"]["left"]["unread"] if item.get("room") == "1"]
@@ -659,44 +661,54 @@ def test_a_reply_drawn_as_its_works_line_is_taken_through_the_gist_and_left_when
 
 
 @pytest.mark.parametrize("kind", ["telling", "page"])
-def test_a_work_that_left_no_gist_goes_with_its_end_and_its_conversation_leaves_my_other_conversations(tmp_path, kind):
-    """No view draws the host's facts of a work as rows, so where a work left no gist no telling could take them, nor its
-    helpers' reports: after all of a conversation had been told, its line stood among my other conversations for good (a third
-    of them on a large install). They go with the telling, named with how the work ended. A report no final reply
-    followed stays open with its reader, and so does a work that left a gist its writer was not shown."""
+def test_the_hosts_facts_of_a_finished_work_go_with_its_end_and_a_told_conversation_leaves_my_other_conversations(tmp_path, kind):
+    """No view draws the host's facts of a work as rows, so no writer was ever shown one: where the work left no gist they stayed
+    open after all of a conversation had been told, and its line stood among my other conversations for good (a sixth of them on
+    a large install). They go beside what the record tells, each work named with how it ended. What somebody said stays open with
+    its reader until I read it: a helper's report, and the row that holds a gist I was not shown."""
     from ouroboros.projects_registry import create_project
-    rooms, _ = _install(tmp_path)
-    store, chats = ChronicleStore(tmp_path), {}
-    for n, name in enumerate(("told", "silent", "gist")):
-        chat = chats[name] = int(create_project(tmp_path, name, name=name)["chat_id"])
-        work, at = f"{name:0<8}", 30 + 10 * n
-        asked = say(tmp_path, at, f"Count the crates, {name}.", room=chat)
-        report = shared.msg(_ts(at + 1), "Hall 2 holds forty crates.", chat_id=chat, direction="out", task_id=f"kid{n:05d}", parent_task_id=work,
-                            root_task_id=work, subagent_task_id=f"kid{n:05d}", delegation_role="subagent")
-        _append(tmp_path, report)
-        reply = [] if name == "silent" else [say(tmp_path, at + 2, "All forty crates are counted.", room=chat, direction="out",
-                                                 task_id=work, root_task_id=work, task_terminal_status="completed")]
-        end = {**_finish(at + 3, chat, work, **({"wake_summary": "Forty crates."} if name == "gist" else {})),
-               "status": "failed" if name == "silent" else "completed"}
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    for n, name in enumerate(("told", "silent", "report", "gist")):
+        chat = int(create_project(tmp_path, name, name=name)["chat_id"])
+        work, at, how = f"{name:0<8}", 30 + 10 * n, "failed" if name == "silent" else "completed"
+        asked, said, unread = say(tmp_path, at, f"Count the crates, {name}.", room=chat), [], []
+        if name == "report":
+            unread = [shared.msg(_ts(at + 1), "Hall 2 holds forty crates.", chat_id=chat, direction="out", task_id="kid00001",
+                                 parent_task_id=work, root_task_id=work, subagent_task_id="kid00001", delegation_role="subagent")]
+            _append(tmp_path, *unread)
+        if name != "silent":
+            said = [say(tmp_path, at + 2, "All forty crates are counted.", room=chat, direction="out", task_id=work,
+                        root_task_id=work, task_terminal_status="completed")]
+        end = {**_finish(at + 3, chat, work, **({"wake_summary": "Forty crates."} if name == "gist" else {})), "status": how}
         _append(tmp_path, end)
+        unread += [end] if name == "gist" else []
         task = {"id": f"tell{n:04d}", "type": "task", "chat_id": chat}
+
+        def write(ctx, start):
+            upto = {"from": _addr(start), "to": _addr(end)}
+            return (tell(ctx, text="The crates were counted.", room_id=str(chat), over=[upto], told=tag(asked)) if kind == "telling"
+                    else old(ctx, "page", text="The crates were counted.", room_id=str(chat), covers=upto, told=tag(asked)))
+        if name == "report":  # never past something unread alone: who read nothing of it takes nothing
+            alone = write(ctx_for(tmp_path, "blind001", room=chat), unread[0])
+            assert (alone["ok"], alone["reason"]) == (False, "not_read") and sha(end) not in store.sealed_row_refs(str(chat))
         snapshot = mv.capture_memory_view(tmp_path, task, mv.ViewSpec("integrator", room_id=str(chat)))
         ctx = ctx_for(tmp_path, task["id"], room=chat)
         ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
         reading.note_view(ctx, None, [{"role": "system", "content": mv.render_room(snapshot).replace("Forty crates.", "Forty")}])
-        upto = {"from": _addr(asked), "to": _addr(end)}
-        told = (tell(ctx, text="The crates were counted.", room_id=str(chat), over=[upto], told=tag(asked)) if kind == "telling" else
-                old(ctx, "page", text="The crates were counted.", room_id=str(chat), covers=upto, told=tag(asked)))
+        told = write(ctx, asked)
         assert told["ok"], told
         record, sealed = store.get(told["node_id"]), store.sealed_row_refs(str(chat))
+        assert {sha(row) for row in (asked, *said, *([] if name == "gist" else [end]))} <= sealed
+        assert not {sha(row) for row in unread} & sealed
+        main, _text = _view(tmp_path, MAIN_TASK)
+        assert (f"project:{chat}" in {group["key"] for group in main.conversations}) is bool(unread), name
         through = record["over" if kind == "telling" else "covers"].get("through_gist") or {}
-        standing = {group["key"] for group in _view(tmp_path, MAIN_TASK)[0].conversations}
-        assert {sha(row) for row in (asked, *reply)} <= sealed
-        assert (sha(end) in sealed, sha(report) in sealed, f"project:{chat}" in standing) == {
-            "told": (True, True, False), "silent": (True, False, True), "gist": (False, False, True)}[name], name
-        assert through.get("without_gist", {}).get("tasks") == {
-            "told": {work: "completed"}, "silent": {work: "failed"}, "gist": None}[name], (name, through)
-        assert name == "gist" or f"task {work} ({'failed' if name == 'silent' else 'completed'})" in told["effect"]
+        assert through.get("host_facts") == (None if name == "gist" else {"count": 1, "works": {work: how}}), (name, through)
+        assert name == "gist" or f"1 row of them the host's facts of finished work, taken with its end, not as rows read: task {work} ({how})" in (
+            told["effect"])
+        assert (f"1 of the rows the host's facts of finished work; each with its reader, one read below: memory_read(members=true, "
+                f"node_id='{told['node_id']}')" in mv.render_story(main)) is (kind == "telling" and name != "gist"), name
 
 
 @pytest.mark.parametrize("kind", ["telling", "page"])
@@ -730,8 +742,9 @@ def test_an_act_that_digests_a_room_never_makes_the_replies_it_left_stand_whole_
     reading.note_view(ctx, None, [{"role": "system", "content": shown}])
     text, upto, told = "Three halls were asked for and counted.", {"to": _addr(finishes[-1])}, tag(*asked)
     done = tell(ctx, text=text, over=[upto], told=told) if kind == "telling" else old(ctx, "page", text=text, covers=upto, told=told)
-    assert done["ok"] and store.get(done["node_id"])["over" if kind == "telling" else "covers"]["through_gist"] == {
-        "count": 3, "task_ids": ["hall0000", "hall0001", "hall0002"]}
+    through = store.get(done["node_id"])["over" if kind == "telling" else "covers"]["through_gist"]
+    assert done["ok"] and (through["count"], through["task_ids"]) == (3, ["hall0000", "hall0001", "hall0002"])
+    assert through["host_facts"]["works"] == {"root1": "completed", "root6": "cancelled"}  # not of root2, which has not ended
     sealed = store.sealed_row_refs("1")
     assert {sha(row) for row in (*asked, *finishes)} <= sealed and not {sha(row) for row in replies} & sealed
     assert gate()[3] < need - 200  # the words of my human alone are more than that
@@ -765,8 +778,9 @@ def test_a_reply_left_open_is_taken_later_through_the_gist_another_record_holds(
 
 @pytest.mark.parametrize("newest", [2, 1], ids=["the retry's finish", "the first attempt's late copy"])
 def test_a_retried_works_gist_takes_only_the_rows_of_the_attempt_that_finished_with_it(tmp_path, newest):
-    """A Retry keeps the work's id, so one work holds two attempts' rows and its newest gist tells one of them. The
-    other attempt's host rows stay open with their reader; a row that records no attempt is taken as before."""
+    """A Retry keeps the work's id, so one work holds two attempts' rows and its newest gist tells one of them. The row
+    that holds the other attempt's gist stays open with its reader; a row that records no attempt is taken as before, and
+    the host's other fact of that attempt with the work's end."""
     _install(tmp_path)
     gist = {1: "Stopped at the third shelf.", 2: "All five shelves are counted."}
 
@@ -790,10 +804,12 @@ def test_a_retried_works_gist_takes_only_the_rows_of_the_attempt_that_finished_w
     reading.note_view(ctx, None, [{"role": "system", "content": text}])
     told = tell(ctx, text="What the count found.", over=[{"task_ids": ["retr0001"]}], room_id="1")
     taken = ChronicleStore(tmp_path).sealed_row_refs("1")
-    assert told["ok"] and {sha(row) for row in rows[newest] + rows[None]} == {ref for ref in taken if ref in {
+    ends = [row for row in rows[3 - newest] if row.get("wake_summary")]
+    beside = [row for row in rows[3 - newest] if row not in ends]
+    assert told["ok"] and {sha(row) for row in rows[newest] + rows[None] + beside} == {ref for ref in taken if ref in {
         sha(row) for group in rows.values() for row in group}}
-    [left] = told["left"]["unread"]
-    assert (left["count"], left["from"]) == (len(rows[3 - newest]), _addr(rows[3 - newest][0]))
+    assert told["through_gist"].get("host_facts") == {"count": 1, "works": {"retr0001": "completed"}}
+    assert [(left["count"], left["from"]) for left in told.get("left", {}).get("unread", ())] == [(1, _addr(row)) for row in ends]
 
 
 def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_mind_takes(tmp_path):

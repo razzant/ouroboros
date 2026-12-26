@@ -143,15 +143,13 @@ def _row_words(row: Mapping[str, Any], *, root: Any = None) -> Optional[int]:
 
 
 def _through_lines(through: Mapping[str, Any], readers: str = "") -> List[str]:
-    """The rows a record took with their finished work and not as rows read (``memory_coverage.told_through``): by its
-    gist, and apart from those what a work without one left, each task with how it ended."""
-    alone = through.get("without_gist") or {}
+    """The rows a record took with their finished work and not as rows read (``memory_coverage.told_through``): through its
+    gist, and the host's facts of it with its end."""
+    facts = through.get("host_facts") or {}
     return [*([f"{_n(through['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
                + ", ".join(f"task {task}" for task in through.get("task_ids") or ()) + readers] if through.get("count") else []),
-            *([f"{_n(alone['count'], 'row')} of them taken with work that ended without a gist, not as rows read (the host's facts of "
-               "it, and helpers' reports before its final reply): "
-               + ", ".join(f"task {task} ({how or 'end not recorded'})" for task, how in sorted(alone["tasks"].items())) + readers]
-              if alone.get("count") else [])]
+            *([f"{_n(facts['count'], 'row')} of them the host's facts of finished work, taken with its end, not as rows read: "
+               + ", ".join(f"task {task} ({how})" for task, how in facts["works"].items()) + readers] if facts else [])]
 
 
 def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> List[str]:
