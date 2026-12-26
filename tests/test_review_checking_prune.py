@@ -1896,8 +1896,8 @@ def _orphaned(tmp_path, first=lambda copy: None):
 @pytest.mark.parametrize("evidence", [False, True], ids=["untouched", "with_evidence"])
 def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved(tmp_path, monkeypatch, proof, evidence):
     """Git cannot compare a copy with a repository that no longer exists. The copy's own files still name the frozen tree when
-    nobody changed them: nothing else was there to save, and its receipt says so, the reviewer's evidence folder saved in
-    it. A removal that stops half way goes on that receipt."""
+    nobody changed them: nothing of theirs is left to save. Its receipt keeps the reviewer's evidence folder and names what
+    went with the repository, the reviewer's own commits. A removal that stops half way goes on that receipt."""
     root, area = _orphaned(tmp_path)
     if evidence:
         (area / rc.EVIDENCE_DIRNAME).mkdir()
@@ -1912,7 +1912,8 @@ def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved
         report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
         assert _held(report) == ["removal_failed"] and area.is_dir()
     receipt = rc._receipt(root, TASK, "op-1")
-    assert (receipt["status"], receipt["gaps"]) == ("retained", []) and "residual_capture" not in receipt
+    assert (receipt["status"], receipt["gaps"]) == ("partial", [{"path": ".git", "reason": "repository_gone"}])
+    assert "residual_capture" not in receipt
     assert [(Path(receipt["evidence_dir"]) / "files" / row["path"]).read_bytes()
             for row in receipt["named_evidence"]] == [FINDING] * evidence
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()

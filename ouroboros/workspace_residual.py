@@ -953,8 +953,8 @@ def prepare_review_seat_release(
     the reviewer's evidence folder, as the seat's own capture does (``retain_named_evidence``: what it cannot take and
     installation settings are gaps the receipt names). The whole container save is read back (``saved_capture``) before
     its receipt is written in HOME: a generation of its own beside whatever an earlier attempt left there, which the
-    marker names last. Where the copy's repository is gone, only a copy nobody changed passes (``_frozen_work``).
-    An attempt that ends without a receipt leaves none, only rows its next try reuses: this save has
+    marker names last. Where the copy's repository is gone, only a copy nobody changed passes (``_frozen_work``), its
+    commits a named gap. An attempt that ends without a receipt leaves none, only rows its next try reuses: this save has
     one address per copy made, never that of a second capture (an older body, after a Restore, would capture a remnant
     there). A copy its removal left half way goes on that receipt. Run by terminal release and pruning, never by a live
     thread's next turn, which replaces its predecessor's copy directly."""
@@ -990,6 +990,8 @@ def prepare_review_seat_release(
             return {"ok": False, "reason": "nested_repository"}
         ignored = list(work["ignored"])
         gaps = [] if receipt is None else receipt.get("gaps") or ()
+        if gone:  # what a reviewer committed was there, not in the copy
+            gaps.append({"path": ".git", "reason": "repository_gone"})
         if receipt is None:
             evidence = _capture_directory(home, marker)
             if evidence.exists():  # an earlier attempt's files and summary stay as they are
