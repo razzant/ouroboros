@@ -1,4 +1,5 @@
-"""Which frame a fresh start takes when its ordinary one costs too much.
+"""Makes a first request lighter when its ordinary form costs too much: the texts of my tools step aside in a small
+window, and a size this connection refused before is not sent again.
 
 ``context_fit.build_context_fit_plan`` builds the ordinary start. Two questions are asked of the finished one:
 

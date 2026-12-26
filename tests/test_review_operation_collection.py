@@ -103,15 +103,16 @@ def _session_run(slot_id="s", operation_id="op-session", controller=None):
                     "usage": {"review_controller": controller or {"pid": _dead_pid(), "session": "gone"}}}]}))
 
 
-def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None, requested_access="", **facts):
+def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_schema=None, requested_access="", source="", **facts):
+    accounting = {"source": source, "route": "codex"} if source else {}
     custody.emit(root, custody.START_REQUESTED, {
         "invocation_id": f"inv-{operation_id}", "task_id": TASK, "operation_id": operation_id, "slot_id": slot_id,
-        "surface": SURFACE, "root_task_id": TASK, "request": {"prompt": "review", "harnesses": ["codex"],
+        "surface": SURFACE, "root_task_id": TASK, **accounting, "request": {"prompt": "review", "harnesses": ["codex"],
             **({"access": requested_access} if requested_access else {}),
             **({"outputSchema": wire_schema} if wire_schema is not None else {})}})
     if run_id:
         custody.emit(root, custody.STARTED, {"run_id": run_id, "invocation_id": f"inv-{operation_id}",
-                                             "task_id": TASK, "surface": SURFACE, **facts})
+                                             "task_id": TASK, "surface": SURFACE, **accounting, **facts})
 
 
 def _observe(monkeypatch, detail, bounds=None):
@@ -709,8 +710,8 @@ def test_cold_b_only_blocker_still_fails_a_settled_wave(tmp_path, forbid_effects
 @pytest.mark.parametrize("live_producer", [False, True])
 def test_an_earlier_answer_that_cannot_be_read_now_defers_cold_collection_until_it_can(
         tmp_path, forbid_effects, monkeypatch, failure, live_producer):
-    """A paid verdict is not given up to a blip: the pass that cannot read the earlier answer defers and keeps nothing,
-    and the next pass takes that one read, beside the final, before the seat settles (without inferring a verdict)."""
+    """A failed earlier lookup defers judgment but keeps the whole final. The next pass retries the earlier lookup
+    before the seat settles, without inferring a verdict."""
     from ouroboros.observability import read_call_payload
     from tests._terminal_answer_pair import transient
 
@@ -840,6 +841,7 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
     from ouroboros.review_dispatch import review_operation_binding
     from ouroboros.review_seat_outcome import SESSION_ANSWER_CHECKPOINT, delivered_answer, read_session_answer_checkpoint
     from tests._terminal_answer_pair import A_PATH, B_PATH, meta, permanent, transient
+    from tests._usage_store_testing import ledger_rows
 
     early = "The latch is missing (critical)."
     final = "Tests: 14 passed. The fixture keeps auth_token = compute_digest(payload) for later.\n" + "No other notes.\n" * 20
@@ -849,7 +851,7 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
     gateway = _FinalArtifactGateway(detail, calls, [transient("the final's artifact"), transient("the final's artifact"),
                                                     final.encode() if heal == "served" else permanent("the final's artifact")])
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
-    _started(tmp_path, run_id="run-live")
+    _started(tmp_path, run_id="run-live", source=f"review_substrate:{SURFACE}")
     run = _session_run()
     request = ReviewRequest(**copy.deepcopy(run["request"]))
     roster = run["slot_roster"][0]
@@ -880,6 +882,7 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
 
     _actor, fact, opened_checkpoint, reads = collect()
     assert (fact, opened_checkpoint, reads) == ("deferred", 1, ["get_run", "artifact", "close"])
+    [booked] = [row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"]
     assert wait["final_owed"] == [digest, "run-live", "inv-op-session"] and "earlier_owed" not in wait
     _actor, fact, opened_checkpoint, reads = collect()
     assert (fact, opened_checkpoint, reads) == ("deferred", 0, ["get_run", "artifact", "close"])
@@ -892,6 +895,7 @@ def test_an_earlier_only_checkpoint_retries_only_its_final_then_settles_without_
         assert kept["final"] == {"text": final.replace("compute_digest(payload)", "***REDACTED***")}
     else:
         assert set(kept["final"]) == {"gap"} and kept["final"]["gap"].startswith("http_404")
+    assert [row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"] == [booked]
     assert "paired_output" not in read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]["usage"]
 
 
@@ -1095,6 +1099,26 @@ def test_a_silent_engine_gives_way_to_the_whole_final_this_host_kept(tmp_path, e
     assert (fact, again["raw_text"], again["usage"]["cost"]) == ("collected", KEPT, 0.25)
     assert len(asked) == seen and effects.booked == [RUN]
     assert len(custody.custody_rows(tmp_path)) == len(before) + len(added)
+
+
+def test_a_kept_plan_final_distinguishes_a_completed_earlier_lookup_from_no_transport(tmp_path, effects, monkeypatch):
+    run, entry, kept = _kept_run(tmp_path)
+    _checkpoint(tmp_path, run, entry, kept, {})
+    asked = _engine(monkeypatch)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert (fact, actor["raw_text"]) == ("collected", KEPT) and asked == [("handshake",)]
+    assert _outcome(tmp_path)["earlier_assistant_output"] == {} and effects.booked == [RUN]
+
+
+def test_a_kept_plan_final_does_not_take_an_earlier_answer_from_another_revision(tmp_path, effects, monkeypatch):
+    run, entry, kept = _kept_run(tmp_path)
+    _checkpoint(tmp_path, run, entry, {**kept, "lastSeq": kept["lastSeq"] + 1}, {"text": EARLY})
+    asked = _engine(monkeypatch)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert fact == "deferred" and actor["late_result_pending"] and not actor["raw_text"]
+    with pytest.raises(FileNotFoundError):
+        _outcome(tmp_path)
+    assert asked == [("handshake",)] and effects.booked == [RUN]
 
 
 @pytest.mark.parametrize("owed", ["earlier", "final"])

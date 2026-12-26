@@ -1,4 +1,7 @@
-"""Tool API v2 access policy and historical facade surface (ARCHITECTURE §6)."""
+"""Decides whether a kind of task may do an operation in a root and whether a helper's profile meets its
+`required_capabilities`.
+
+Tool API v2 access policy and historical facade surface (ARCHITECTURE §6)."""
 
 from __future__ import annotations
 

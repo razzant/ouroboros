@@ -1,4 +1,4 @@
-"""Task-wide mutation baselines and attributed Git candidates.
+"""Records which files were clean when a root began and which changed while it ran.
 
 This module answers one pure evidence question: which paths were clean when
 the host captured a task's baseline and changed during the task's observed

@@ -1,4 +1,6 @@
-"""Small owner-visible invalidations for canonical task review state writes."""
+"""Tells open pages that a task's plan review changed.
+
+Small owner-visible invalidations for canonical task review state writes."""
 
 from __future__ import annotations
 

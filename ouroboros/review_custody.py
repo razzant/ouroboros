@@ -1,4 +1,4 @@
-"""Small process-local custody seam for review workers.
+"""Runs the threads that ask reviewers; a repeated review call joins the same thread instead of asking again.
 
 The review substrate owns parsing and quorum semantics.  This module owns only
 the physical-worker lifecycle: a logical slot deadline may return a typed

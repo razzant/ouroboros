@@ -1,4 +1,6 @@
-"""Channel transport and letters-door custody for linked Ouroboroses.
+"""Names, checks and opens the local sockets through which two linked computers talk.
+
+Channel transport and letters-door custody for linked Ouroboroses.
 
 On POSIX a cross-machine link speaks only to its own derived Unix-domain socket inside an owner-only (0700)
 door directory (``door.sock``, ``l-<link16>.sock``, ``r-<link16>-<session12>.sock``). Of a v2 link a
