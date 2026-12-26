@@ -1,7 +1,9 @@
 """Incremental card display facts of a task (the narration line, the tool count) in the task's own
 card row (``store_task_cards``), never in the body and never activity authority.
 
-The delivery seam records visible model narration; the loop publishes its existing tool-result
+The delivery seam records visible model narration and, for a helper, the newest message of the
+delegated run it watches (its executor's words, still no narration of the helper's own: a root's
+line and the meaning of ``narration`` stay as they are); the loop publishes its existing tool-result
 counter. Each is one row-only merge (count never down, newest line wins) that reads and writes no
 body and moves no document signature; it waits at most the acquisition slice, so a worker loop or
 the supervisor's delivery consumer never queues behind a long store hold for a display fact, and
@@ -34,7 +36,7 @@ MAX_TASKS = 4096  # tasks whose newest line key is kept; evicting one drops its 
 _LATE = -2  # the rank of a late-saved row: below an unsequenced line (-1) and every seq (>= 0)
 _lock = threading.Lock()  # the maps and the arrival counter
 _writing = threading.RLock()  # one line write at a time: a write takes the owed lines it finds
-_newest: OrderedDict = OrderedDict()  # (root, task_id) -> (stamp, rank, arrival) of its newest line
+_newest: OrderedDict = OrderedDict()  # (root, task_id) -> (stamp, rank, arrival, utterance) of its newest line
 _owed: OrderedDict = OrderedDict()  # (root, task_id) -> (write root, line, stamp, rank): its newest, unwritten
 _late: dict = {}  # (root, task_id) -> (line, stamp) of the late line this process installed and still sees held
 _arrivals = 0
@@ -57,20 +59,29 @@ def _record(root, task_id, facts):
 
 
 def _owe(root, row, rank):
-    """Owe ``row``'s line when it is a narration line newer than its task's newest: its owner, else None."""
+    """Owe the line ``row`` gives its task's card when it is newer than the task's newest: its owner, else None. A
+    narration row gives its words; a helper's row that tells what its delegated run said gives that run's newest message."""
     global _arrivals
-    if row.get("narration") is not True or row.get("reasoning") is True or not root or not row.get("task_id"):
+    told = row.get("narration") is True and row.get("reasoning") is not True
+    activity = row.get("delegated_activity") if row.get("delegation_role") == "subagent" else None
+    if not root or not row.get("task_id") or not (told or isinstance(activity, dict)):
         return None
-    text = str(row.get("content", row.get("text", "")) or "")
+    owner, stamp = (dialogue_root(root), str(row["task_id"])), str(row.get("ts") or "")
+    text, utterance = str(row.get("content", row.get("text", "")) or ""), ""
+    if not told:
+        from ouroboros.delegate_activity import newest_message
+        from ouroboros.subagent_messages import last_words
+
+        text, utterance = newest_message(activity, _newest.get(owner, ("",))[-1])
+        text = last_words({"last_line": text}).get("last_line", "")
     # The worker's presentation prefix is removed by the room card as well.
-    if text.startswith("💬"):
+    elif text.startswith("💬"):
         text = text[1:].lstrip()
     if not text.strip():
         return None
-    owner, stamp = (dialogue_root(root), str(row["task_id"])), str(row.get("ts") or "")
     with _lock:
         _arrivals += 1
-        key = (stamp, rank, _arrivals)
+        key = (stamp, rank, _arrivals, utterance)
         if owner in _newest and key < _newest[owner]:
             return None
         _newest[owner] = key
@@ -85,10 +96,11 @@ def _owe(root, row, rank):
 
 
 def record_narration(root, row, *, seq=None, defer: bool = False):
-    """Only an appended, explicitly model-authored progress row of visible speech supplies this line;
-    the model's display reasoning (``reasoning``) stays in the card's details. ``seq`` is the row's
-    dialogue position (its receipt's), which orders two lines of one stamp. A drain sets ``defer`` to
-    owe the line at that position and write the batch with ``write_owed``."""
+    """Only an appended, explicitly model-authored progress row of visible speech supplies this line, or a
+    helper's row with its delegated run's words (``_owe``); the model's display reasoning (``reasoning``)
+    stays in the card's details. ``seq`` is the row's dialogue position (its receipt's), which orders two
+    lines of one stamp. A drain sets ``defer`` to owe the line at that position and write the batch with
+    ``write_owed``."""
     owner = _owe(root, row, seq if type(seq) is int and seq >= 0 else -1)
     if owner is not None and not defer:
         from ouroboros._usage_wait import ACQUISITION_SLICE_SEC

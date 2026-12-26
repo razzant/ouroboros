@@ -726,9 +726,11 @@ def test_a_terminal_replay_after_a_lost_bus_shows_exactly_the_seqs_no_frame_carr
     last range) and the task's stored progress rows, one packed, leave exactly the lost frames' noncontiguous seqs:
     each is replayed once, in order, from its own retained range only, through the Agent's binder and task endpoint."""
     from ouroboros import artifacts, dialogue_store
+    from ouroboros.store_import import ensure_current_store
     from tests.test_dialogue_packed_progress import _pack, _stored
     from tests.test_event_observation import _fresh_bus
 
+    ensure_current_store(tmp_path)  # a serving install has its store: the helper's card line then opens no import
     workers, _spawn, bus = _fresh_bus(tmp_path, monkeypatch)
     daemon = Daemon([[_harness(seq, "message", text=f"Step {seq}.") for seq in (first, first + 1)]
                      for first in range(1, 12, 2)])

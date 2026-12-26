@@ -177,6 +177,35 @@ def test_a_split_poll_completes_the_draft_the_previous_record_showed(tmp_path, c
         {"key": K1, "op": "complete"}, complete, 5, updated), "the whole draft is compared across records"
 
 
+def test_a_helpers_line_takes_an_utterance_from_its_beginning_and_once(tmp_path):
+    """A long message reaches the card in several records, one a beat. The line under a helper's name shows where it
+    begins, then its whole text; it never becomes a piece from the middle, and nothing said before comes back as new."""
+    pieces = _pieces(PARAGRAPH, 6)
+    steps = [([_tool(1), *_stream(2, pieces[:2], K1, complete=False)], "".join(pieces[:2])),
+             ([_said(4, pieces[2], K1, "fragment")], ""),
+             (_stream(5, pieces[3:], K1, complete=PARAGRAPH), PARAGRAPH),
+             ([_tool(9), _harness(10, "thinking", text="Maybe the feed itself.")], ""),
+             ([_harness(11, "tool_result", tool={"name": "Bash", "status": "error"}, error="exit 1")], ""),
+             ([_said(12, "Ran the import tests.", K2, "fragment")], "Ran the import tests."),
+             ([_said(13, "Ran the import tests.", K2, "complete")], "Ran the import tests."),
+             ([_said(14, "Now I will", K3, "fragment"), _abandoned(15, K3)], ""),
+             ([_final(16, "Both duplicates are gone.")], "Both duplicates are gone.")]
+    daemon = Daemon([events for events, _line in steps])
+    gateway, ctx, after, standing, records = _gateway(daemon), _ctx(tmp_path, []), 0, "", []
+    for step, (events, line) in enumerate(steps, 1):
+        record, = _read(ctx, daemon, gateway, step, events[-1]["seq"], after=after)
+        after = events[-1]["seq"]
+        records.append(record)
+        text, utterance = delegate_activity.newest_message(record, standing)
+        assert text == line, step
+        standing = utterance if text else standing
+    assert "latest_message" in records[3], "the record tells the earlier message again; the line does not"
+    # Once the helper itself has spoken, a complete text whose every word its pieces had shown is not news; one that
+    # brings its last words is.
+    assert delegate_activity.newest_message(records[6], "") == ("", "")
+    assert delegate_activity.newest_message(records[2], "")[0] == PARAGRAPH
+
+
 @pytest.mark.parametrize("lose", ["restart", "eviction"])
 def test_a_draft_begun_before_this_process_never_reads_as_updated(tmp_path, lose):
     pieces = _pieces(PARAGRAPH, 4)
