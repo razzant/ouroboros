@@ -28,9 +28,9 @@ EVENTS = {"method": "GET", "path": "/v2/runs/:id/events"}
 TOKEN = "t" * 43
 
 
-def _speech(run_id, seq, text):
+def _speech(run_id, seq, text, **facts):
     return seq, {"type": "harness.event", "seq": seq, "run_id": run_id,
-                 "payload": {"type": "message", "text": text, "harness_id": "codex", "attempt_id": "a1"}}
+                 "payload": {"type": "message", "text": text, "harness_id": "codex", "attempt_id": "a1", **facts}}
 
 
 def _frames(events, *, end=False):
@@ -1016,6 +1016,66 @@ def test_what_a_failed_frame_left_is_offered_again_from_memory_once_and_in_order
         assert journal.opens == [("run-w", 0)]
     assert [part["seq"] for activity in _activities(world) for part in activity["parts"]] == list(range(2, 201, 2)), \
         "every served seq shown once, in order"
+
+
+# One cited message as the Claude adapter journals it: its blocks stream as drafts no key completes,
+# one text then names the drafts it joins, and the typed answer repeats that text.
+KEYS, WHOLE = ["claude:ses-1:1:0", "claude:ses-1:1:1"], "Part one. Part two."
+CITED = [_speech("run-s", seq, text, harness_id="claude", attempt_id="a01", **facts) for seq, text, facts in (
+    (1, "Part one.", {"speech": {"key": KEYS[0], "op": "fragment"}, "payload": {"delta": True}}),
+    (2, " Part two.", {"speech": {"key": KEYS[1], "op": "fragment"}, "payload": {"delta": True}}),
+    (3, WHOLE, {"payload": {"joined_speech_keys": KEYS}}),
+    (4, WHOLE, {"final": True, "payload": {"final_source": "result"}}))]
+
+
+@pytest.mark.parametrize(("beats", "spans", "shown", "said"), [
+    pytest.param([(4, "")], [(0, 4)], "", [": Part one. Part two."], id="one-beat"),
+    pytest.param([(1, ""), (2, ""), (3, ""), (4, "")], [(0, 1), (1, 2), (2, 3), (3, 4)], WHOLE,
+                 [": Part one.", ":  Part two.", " (complete as streamed above)"], id="a-beat-each"),
+    pytest.param([(1, ""), (2, "bus"), (3, "bus"), (4, "")], [(0, 1), (1, 4)], "Part one.",
+                 [": Part one.", " (continued, complete):  Part two."], id="bus-away"),
+    pytest.param([(1, ""), (2, "stream"), (4, "")], [(0, 1), (1, 2), (2, 4)], WHOLE,
+                 [": Part one.", ":  Part two.", " (complete as streamed above)"], id="stream-broken"),
+])
+def test_a_text_joining_two_drafts_is_said_once_however_beats_bus_and_stream_cut_it(
+        world, monkeypatch, beats, spans, shown, said):
+    """Each beat finds the journal written through one seq, and may find the bus away or the stream broken. The text
+    takes the place of drafts read with it and adds only what no earlier frame showed. A refused beat showed nothing:
+    its words are offered again from memory, neither lost nor doubled. A stream opened again goes on from the drafts
+    already heard."""
+    started(world.root, "run-s", "task-s")
+    _asleep(world, "task-s")
+    journal, put, fails, heard = Journal(), world.bus.put, "", 0
+
+    def take(event):
+        if fails == "bus":
+            raise BrokenPipeError("the bus went away")
+        put(event)
+
+    monkeypatch.setattr(world.bus, "put", take)
+    factory = _engine(journal)
+    with _body(world, factory) as (runtime, tick):
+        _knows_the_journal(runtime, factory)
+        _beat(runtime, tick)
+        for through, fails in beats:
+            assert journal.taken("run-s"), "a stream is open, after a break too"
+            journal.say("run-s", *CITED[heard:through])
+            assert journal.taken("run-s")
+            heard = through
+            if fails == "stream":
+                journal.drop("run-s")
+                assert _until(lambda: runtime.feed.tails["run-s"].closed)
+            _beat(runtime, tick)
+    assert journal.opens == [("run-s", 0), *(("run-s", seq) for seq, broke in beats if broke == "stream")]
+    activities = _activities(world)
+    assert [(activity["after_seq"], activity["through_seq"]) for activity in activities] == spans
+    *drafts, joined, answer = [part for activity in activities for part in activity["parts"]]
+    assert (joined["text"], joined.get("speech")) == (WHOLE, {"key": KEYS[0], "op": "complete", "joined": KEYS})
+    assert ("".join(part["text"] for part in drafts), joined.get("carried", 0)) == (shown, len(shown))
+    assert (answer["text"], answer.get("final")) == (WHOLE, True)
+    lines = [line for frame in world.bus.frames() for line in frame["text"].splitlines()]
+    assert [line.removeprefix("claude · a01") for line in lines if line.startswith("claude")] == [
+        *said, f" (answer): {WHOLE}"], "each word once, then the typed answer"
 
 
 def test_the_body_records_an_async_questions_whole_set_fact_for_its_parent(world):

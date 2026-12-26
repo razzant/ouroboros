@@ -684,9 +684,9 @@ def test_the_required_handbook_never_takes_the_body_map_to_its_parts():
 
 def test_a_maps_rung_keeps_the_folded_tellings_and_says_why():
     """Where my human's Max at its folded tellings still stands above a refused Max size a Body-Map-at-its-parts send
-    followed, the start is Low, temporarily, for the window, at the same tellings, the Map at its parts and addresses:
+    followed, the start is Low for this window, at the same tellings, the Map at its parts and addresses:
     the folded tellings (not every story body again), its own data row, and a note that says why."""
-    from ouroboros.memory_floor import TEMPORARY_LOW
+    from ouroboros.memory_floor import WINDOW_LOW
     from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD
 
     held = {"cause": "held", "cuts": ["F2"], "window": 1}
@@ -703,7 +703,7 @@ def test_a_maps_rung_keeps_the_folded_tellings_and_says_why():
     assert facts["first_contact_preference"] == "maps" and facts["max_room"]["cause"] == "first_contact"
     assert chosen[0]["low"][2] == folded_data and chosen[0]["low"][2].startswith(PROGRAM_HISTORY_HEAD)
     note = chosen[0]["low"][0][-1]["text"].split("### First-send composition")[1]
-    assert f"{TEMPORARY_LOW}, the body map at its parts and addresses" in note and "chapter maps" not in note
+    assert f"{WINDOW_LOW}, the body map at its parts and addresses" in note and "chapter maps" not in note
     assert "The refusal stated no window." in note
     folded, _ = _prefer(normal, (90_000, 0, 90_000), story_after=200_000)
     assert folded[1] == "max" and _story(folded) == 200_000  # still above F1, yet smaller than the whole: kept
@@ -827,7 +827,7 @@ def _hinted_start(seam, tmp_path, monkeypatch, *, maps_rung=False, registry=Fals
     the plan the planner chose (the smaller view with its note, the ordinary one kept beside it) and the plan it would
     have sent without the hint. With ``maps_rung`` the refused Max stood just above my human's Max at its shortest
     tellings and a Body-Map-at-its-parts retry followed and was answered (``before maps``): no fold gets under it, the
-    Map's step does, so the start is Low, temporarily, for the window, the Map at its parts, the same tellings (``told``:
+    Map's step does, so the start is Low for this window, the Map at its parts, the same tellings (``told``:
     that Max at its tellings). ``map_form`` takes that step away from the capture (``"no-parts"``: no parts form;
     ``"no-reader"``: no store to retain its full text in and no reader of its own source): then the start stays Max
     with my tellings folded. Fixture
@@ -978,7 +978,7 @@ def test_a_recorded_refusal_lowers_a_first_send_only_where_the_map_can_step(seam
 
         floor = plan.projection("low").memory_facts["floor"]
         assert floor["mode"] == "low" and floor["mode_switch"] == {"from": "max", "to": "low"}
-        why = ("Low, temporarily, for the window; my human's mode is Max. An earlier, larger request was refused on "
+        why = ("Low for this window; my human's mode is Max. An earlier, larger request was refused on "
                "this connection and the refusal stated no window")
         assert why in shown and "did not fit the window" not in shown and "Max cuts" not in shown
         # A later selection in that view (the mind's own fold or restore) still says why it is Low, the Map as it stood.
@@ -991,7 +991,7 @@ def test_a_recorded_refusal_lowers_a_first_send_only_where_the_map_can_step(seam
 @pytest.mark.parametrize("early_key,late_key", [("a", None), ("b", "a"), ("a", "b")],
                          ids=["known-window-one-read", "unknown-window-adopts-hint", "unknown-window-drops-old-hint"])
 def test_start_hint_uses_only_the_final_horizon_binding(seam, tmp_path, monkeypatch, early_key, late_key):
-    """A start a recorded refusal lowered (the Body Map at its parts, every telling kept) is Low, temporarily, for the
+    """A start a recorded refusal lowered (the Body Map at its parts, every telling kept) is Low for this
     window, its cause that refusal, which stated no window. M2 still reads an unknown window again; a second usable
     route answer at the same size/cap nevertheless changes where the start hint must be read."""
     from ouroboros import context_fit as cf, context_view_facts as facts
@@ -1029,7 +1029,7 @@ def test_start_hint_uses_only_the_final_horizon_binding(seam, tmp_path, monkeypa
         assert plan.initial_mode == "low" and plan.projection("low").memory_facts["first_contact_preference"] == "maps"
         normal = plan.ordinary_first_contact()
         assert normal.start == ("max", "" if late_key is None else "unmeasured")
-        assert facts.mode_words(plan, "low") == ("low, temporarily, for the window (my human's mode: max); cause a larger "
+        assert facts.mode_words(plan, "low") == ("low for this window (my human's mode: max); cause a larger "
                                                   "request was refused on this connection before, and the refusal "
                                                   "stated no window")
         line = facts.memory_facts(plan, "low")
@@ -1046,7 +1046,7 @@ def test_start_hint_uses_only_the_final_horizon_binding(seam, tmp_path, monkeypa
 
 
 def test_a_window_lowered_start_keeps_its_cause_beside_an_advisory_memory_fold(seam, tmp_path, monkeypatch):
-    """The known window cannot hold the Max frame even with no memory (cause route), so it runs in Low, temporarily,
+    """The known window cannot hold the Max frame even with no memory (cause route), so it runs in Low for this window,
     with the Body Map at its parts and addresses; the remembered refusal can only choose extra memory folds there.
     Stimulus: a Body Map larger than the window beside its short parts form and a reader for its full text (the
     resident books' successor of "the window takes the whole books")."""
@@ -1066,7 +1066,7 @@ def test_a_window_lowered_start_keeps_its_cause_beside_an_advisory_memory_fold(s
     assert plan.ordinary_first_contact().start == plan.start
     assert mode_cause(plan, "low") == "route" and "cause route" in facts.mode_words(plan, "low")
     line = facts.memory_facts(plan, "low")
-    assert "Low, temporarily, for the window, cause route" in line and "first send chose a smaller memory view" in line
+    assert "Low for this window, cause route" in line and "first send chose a smaller memory view" in line
     assert "folding my memory cannot change that" in facts.low_start_line(plan, "low", seed.task["id"])
 
 

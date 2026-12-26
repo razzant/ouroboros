@@ -142,7 +142,7 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
 
     assert all(_range(title) for title in (*core_sections, *planning_sections, *context_sections))
     for parent_title, children in (
-        ("The three context modes", ("Temporary Low", "The two kinds of Nano")),
+        ("The three context modes", ("Window Low", "The two kinds of Nano")),
         ("MCP and browser-facing external tools", ("MCP servers", "My own browser")),
     ):
         parent_start, parent_end = _range(parent_title)

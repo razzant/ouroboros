@@ -467,8 +467,9 @@ def triad_not_dispatched_records(
     return records
 
 
-def skill_credential_admission(plan: dict) -> tuple:
-    """Keep the assigned denominator. Only usable connections reach a physical send."""
+def skill_credential_admission(plan: dict, too_large: str = "") -> tuple:
+    """Keep the assigned denominator. Only usable connections reach a physical send. ``too_large`` says why the payload
+    cannot be given to a packet seat, which has no tools to read it: such a seat is not asked either."""
     from ouroboros.credential_refusal import CredentialMissing
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.llm_attempt import ConnectionUnavailable
@@ -477,11 +478,15 @@ def skill_credential_admission(plan: dict) -> tuple:
     from ouroboros.remote_engines import engine_connection
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_model_routes import adaptive_quorum
+    from ouroboros.reviewer_slot_config import row_plan_retrieves
 
     refusals = {}
     engines = plan.get("engines") or []
     for i, model in enumerate(plan["models"]):
         seat = plan["slot_ids"][i]
+        if too_large and not row_plan_retrieves(plan, i):
+            refusals[i] = {"kind": "payload_too_large", "seat_id": seat, "message": too_large}
+            continue
         try:
             if plan["routes"][i] == ReviewRouteKind.AGENT_SESSION:
                 if i < len(engines) and engines[i]:
@@ -511,7 +516,7 @@ def skill_credential_admission(plan: dict) -> tuple:
     if not quorum_possible:
         # The full refusal names the counted blockers. A usable adviser cannot replace their votes.
         blockers = [refusals[i] for i in counted if i in refusals] or list(refusals.values())
-        refusal = {**blockers[0], "message": " ".join(reason["message"] for reason in blockers)}
+        refusal = {**blockers[0], "message": " ".join(dict.fromkeys(reason["message"] for reason in blockers))}
         keep = []
     rows = []
     for i, row in enumerate(triad_not_dispatched_records(plan, "The selected reviewers cannot meet quorum.")):

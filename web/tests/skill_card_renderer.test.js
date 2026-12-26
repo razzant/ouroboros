@@ -800,8 +800,26 @@ test('an unavailable reviewer connection points to its settings only for the sam
     assert.doesNotMatch(traysOf(renderInstalledSkillCard(s)), />Open Accounts and keys</);
 });
 
+test('a skill too large for a reviewer without tools says why it stays off and offers both ways out', () => {
+    const s = skill({ content_hash: 'v2', review_status: 'pending', executable_review: false,
+        review_gate: { executable_review: false }, skill_review: { current: {
+            lifecycle_status: 'failed', content_hash: 'v2', dispatch_refusal_code: 'payload_too_large', dispatch_refusal_settings: 'agents',
+        } } });
+    const html = renderInstalledSkillCard(s);
+    assert.deepEqual(chipOf(html).slice(1), ['warn', 'Too large for the reviewer']);
+    assert.match(traysOf(html), /don’t fit in one request, and a reviewer set to “Packet” can’t open them itself/);
+    assert.match(traysOf(html), /Use only reviewers that read the work themselves/, 'one more reader beside a Packet one is no quorum');
+    for (const [action, label] of [['open_reviewers', 'Open Agents'], ['review', 'Try again'], ['attest_review', '.*Skip review']]) {
+        assert.match(traysOf(html), new RegExp(`data-skill-action="${action}"[^>]*>${label}<`));
+    }
+    assert.match(html, /class="skills-toggle"[^>]* disabled/);
+    s.skill_review.current.content_hash = 'v1';
+    assert.doesNotMatch(traysOf(renderInstalledSkillCard(s)), /Packet|Open Agents/, 'other files may fit');
+});
+
 test('an owner action in flight keeps its moving chip over a reviewer refusal for the same files', () => {
-    for (const [code, idle] of [['missing_credential', 'Reviewer needs access'], ['connection_unavailable', 'Reviewer connection unavailable']]) {
+    for (const [code, idle] of [['missing_credential', 'Reviewer needs access'], ['connection_unavailable', 'Reviewer connection unavailable'],
+        ['payload_too_large', 'Too large for the reviewer']]) {
         const s = skill({ content_hash: 'v2', review_status: 'pending', executable_review: false,
             review_gate: { executable_review: false }, skill_review: { current: {
                 lifecycle_status: 'failed', content_hash: 'v2', dispatch_refusal_code: code } } });
