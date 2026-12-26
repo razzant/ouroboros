@@ -20,8 +20,9 @@ import time
 
 import pytest
 
+from tests._telegram_bridge import _bridge
 from tests.test_telegram_outbox import _LONG, _closed_base, _not_delivered, _Origin, _run, _until
-from tests.test_telegram_outbox_copies import _RECIPE, _REPO, _blob, _bridge, _copies_route, _handle, _Producer, _retrieve_kept_copy
+from tests.test_telegram_outbox_copies import _RECIPE, _REPO, _blob, _copies_route, _handle, _Producer, _retrieve_kept_copy
 
 _ONLY = {"chat_id": 1, "transport": {}}  # no history row holds it: its saved event is its only copy
 

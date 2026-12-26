@@ -21,8 +21,8 @@ one typed ``notice`` beside it in the row's ``progress_meta`` (``fields``):
 The canonical dialogue keeps one-line notices; a Stop's separate receipt and pending send keep its lines so a prior
 host replays the same canonical row. History and live delivery project the lines, not a localized identity. The window
 can repaint it when translations arrive; Copy reads the displayed line. Older rows without a notice keep the prefix
-table in ``web/modules/host_notice_text.js``. Telegram takes ``notice_line`` and, since it has no Details, shows
-the ``instruction`` below that line and never the raw details (``with_instruction``). The mind
+table in ``web/modules/host_notice_text.js``. Telegram shows the ``instruction`` below ``notice_line`` without raw
+details; a rollback's command goes only to the paired private full mirror (``telegram_outbox._notice_text``). The mind
 reads the step and details beside the phrase (``mind_text``). This module owns shared steps, closed legacy outcomes
 and synthetic history templates, seeded by the existing language-event catalog. A producer can offer
 its explicit template or constant UI keys in the install's data root; a read never writes or wakes the generator.
@@ -69,7 +69,8 @@ STEPS: Dict[str, str] = {
                             "Otherwise, choose a model with a larger window."),
     "required_book": ("Start a new task without this requirement: it reads only the chapters it needs. Or choose a "
                       "route with a larger window, or change the Context mode."),
-    "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
+    "restore_kept_changes": ("Check that you still need the saved changes and resolve any clashes with your current files "
+                             "before running the Git command that comes with this message."),
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
     "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
@@ -580,6 +581,14 @@ def with_instruction(row: Mapping[str, Any], line: str) -> str:
     Details in the window)."""
     instruction = "" if _authored(row) else str(notice_of(row).get("instruction") or "").strip()
     return f"{line}\n\n{instruction}" if line and instruction else line
+
+
+def phrase_only(row: dict) -> dict:
+    """A delivery view without the typed notice (including its step, details and instruction)."""
+    if not (notice := notice_of(row)):
+        return row
+    return {**{key: value for key, value in row.items() if key != "notice"},
+            "text": str(notice.get("phrase") or row.get("text") or "")}
 
 
 def view(row: Mapping[str, Any], *, drive_root: Optional[pathlib.Path] = None, record_misses: bool = False,

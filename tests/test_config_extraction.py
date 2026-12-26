@@ -290,6 +290,8 @@ _ADDED_OWNERS = {
     "MCP_STDIO_STDERR_NOTE_BYTES": runtime_limits,
     "MCP_OAUTH_HTTP_TIMEOUT_SEC": runtime_limits,
     "MCP_OAUTH_LOCK_WAIT_SEC": runtime_limits,
+    "RESTART_NOTICE_SAVE_WAIT_SEC": runtime_limits,
+    "RESTART_NOTICE_SAVE_POLL_SEC": runtime_limits,
 }
 
 _MOVED_OWNERS = {
