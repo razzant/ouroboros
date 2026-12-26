@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import pathlib
 import stat
@@ -300,24 +301,29 @@ def test_an_unread_file_is_not_reported_as_a_changed_one_and_every_name_is_said(
     changed = attribution.load_mutation_evidence_projection(data, "chat")["blockers"]
     assert {"preexisting_dirty_changed", "unread_files"} <= set(changed)
 
-    names = {f"photo-{number:02}.raw" for number in range(30)}
-    attribution._save_unread(data, "chat", project.root, {name: {"unread": "no answer in time"} for name in names})
-    for name in names:
+    reasons = {f"photo-{number:02}.raw": "no answer in time" for number in range(1, 30)}
+    reasons['photo, "draft"\n(second).raw'] = reading._RULES_UNREAD
+    attribution._save_unread(data, "chat", project.root, {name: {"unread": why} for name, why in reasons.items()})
+    for name in reasons:
         (project.root / name).write_text("somebody's\n", encoding="utf-8")
-    _, _, error = attribution.resolve_attributed_git_paths(data, "chat", project.root, None)
-    assert all(name in error for name in names)
+    selected, found, error = attribution.resolve_attributed_git_paths(data, "chat", project.root, None)
+    assert not selected and "GIT_ATTRIBUTION_BLOCKED" in error
+    reported, _ = json.JSONDecoder().raw_decode(error, error.index("{"))
+    unread = found["unread"]
+    assert reported == unread == {RECORDING: "no answer in time", **reasons}
 
     # The result's own line names the first ones, counts the others and says which call names every one.
     from ouroboros.tools.control_task_results import _get_task_result
     from ouroboros.tools.registry import ToolContext
 
-    unread = attribution.attributed_git_candidates(data, "chat", project.root)["unread"]
     line = attribution.unread_names({"unread": unread}, "chat")
     assert len(unread) == 31 and " and 11 more" in line and "photo-29.raw" not in line
     assert "get_task_result(task_id='chat', authority_fields=['mutation_evidence'])" in line
     told = _get_task_result(ToolContext(repo_dir=project.root, drive_root=data, task_id="reader"), "chat",
                             authority_fields=["mutation_evidence"])
-    assert not [name for name in unread if name not in str(told)]
+    saved = json.loads(told)["authority"]["mutation_evidence"]
+    start = saved["baseline"]["surfaces"][0]["git"]
+    assert set(attribution._unread_rows(saved, project.root, start)) == set(unread)
     assert "more" not in attribution.unread_names({"unread": {SECOND: "no answer in time"}}, "chat")
 
 
@@ -1075,13 +1081,23 @@ def test_an_evicted_file_is_never_opened(tmp_path, monkeypatch):
 
 
 def test_a_command_says_when_the_changed_files_are_unknown(tmp_path, monkeypatch):
+    from ouroboros import safety
     from ouroboros.tools import shell_effects
+    from ouroboros.tools.registry import ToolRegistry
 
     project = _Project(tmp_path)
     monkeypatch.setattr(shell_effects, "_COMMAND_LOOK_SEC", 0.0)
     assert shell_effects._get_changed_files(project.root) is None, "no list is not an empty list"
     assert shell_effects._tree_may_have_changed(None, None) and shell_effects._tree_may_have_changed([], None)
     assert not shell_effects._user_files_run_had_effect(None, [], None, project.root), "nor a claim that it changed one"
+
+    ctx = _host(tmp_path / "host", monkeypatch, project.root)
+    monkeypatch.setattr(safety, "check_safety", lambda *a, **k: (True, ""))
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    result = registry.execute_result("run_command", {"cmd": [sys.executable, "-c", "print('done')"]})
+    assert (result.status, result.code, result.meta["exit_code"]) == ("ok", "OK", 0), result
+    assert "done" in result.text and shell_effects.UNLISTED_NOTE in result.text
 
 
 def test_the_look_lists_what_git_status_lists(tmp_path):
