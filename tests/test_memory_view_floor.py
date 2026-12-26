@@ -320,9 +320,10 @@ def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side(past
         gone = {ident.removeprefix("bare:") for step, ids in level.addressed if step != "F5w" for ident in ids} - beside_talk(snapshot, level)
         return {side: [ident for ident in ids if ident in gone] for side, ids in sides.items()}
 
-    whole, seen, weight = tokens(snapshot), set(), {}  # weight: what each of them adds to its address
-    for _step, ident, line, shorter in mf._elements(snapshot).priced:
-        weight[ident.removeprefix("bare:")] = weight.get(ident.removeprefix("bare:"), 0) + line - shorter
+    whole, seen, weight = tokens(snapshot), set(), {}  # weight: what each of them takes in its side's turns
+    for step, ident, line, shorter in mf._elements(snapshot).priced:
+        if (step, ident[:5]) != ("F7", "bare:"):  # the first words of their messages come back before the turns
+            weight[ident.removeprefix("bare:")] = weight.get(ident.removeprefix("bare:"), 0) + line - shorter
     for bound in range(whole // 3, whole, 1_000):
         level = mf.fit_memory_view(snapshot, frame(bound))
         short = left(level)

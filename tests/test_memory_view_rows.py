@@ -210,9 +210,9 @@ def test_every_row_a_view_names_opens_by_the_id_it_prints(world):
 def test_every_shorter_form_puts_a_rooms_messages_under_one_line_that_names_it():
     """The full address said which chat a row was written in; now one line above a room's messages does, once for them all.
     The rooms stand by their newest message, the freshest last, however their messages came between each other."""
-    group = syn.conversation(1, words=2, owner=True)
+    group = syn.conversation(1, words=2, word_chars=900, owner=True)
     [room] = group["rooms"]
-    other = json.loads(json.dumps(syn.conversation(2, words=1, owner=True)["rooms"][0]))
+    other = json.loads(json.dumps(syn.conversation(2, words=1, word_chars=900, owner=True)["rooms"][0]))
     group["rooms"].append(other)
     [first, last], [between] = room["words"], other["words"]
     for number, word in enumerate((first, between, last)):  # room, the other, room again
@@ -220,12 +220,14 @@ def test_every_shorter_form_puts_a_rooms_messages_under_one_line_that_names_it()
         head = f"[{mark.replace('; ', '; Owner; ')}]"
         word.update(seq=number, pos=number, mark=mark, line=word["line"].replace(word["head"], head), head=head)
     assert " in chat " not in forms.render_group(group, set(), set(), 0)
-    for gone, drawn in ((set(), lambda word: word["line"]), ({word["id"] for word in (first, between, last)}, forms.owner_pointer)):
+    named = [word["id"] for word in (first, between, last)]
+    for gone, drawn in ((set(), lambda word: word["line"]), (set(named), forms.owner_opening), ({"bare:" + ident for ident in named}, forms.owner_pointer)):
         want = "\n".join([f"#### {other['label']}", drawn(between), f"#### {room['label']}", drawn(first), drawn(last)])
         assert want.count(f"[chat_id={other['room_id']}]") == want.count(f"[chat_id={room['room_id']}]") == 1
         assert all(forms.render_group(group, set(), gone, form).endswith("\n" + want) for form in (1, 2, 3))
         assert forms._counted_text([group], gone, True).endswith("\n" + want)
     assert forms.owner_pointer(last) == f"[{last['mark']}] ({last['chars']} chars)"
+    assert forms.owner_opening(last) == f"{forms.owner_pointer(last)} {last['line'].removeprefix(last['head']).strip()[:160]}…"
 
 
 def test_a_message_no_longer_than_its_address_never_stands_as_one():
@@ -237,7 +239,7 @@ def test_a_message_no_longer_than_its_address_never_stands_as_one():
             word.update(mark="10-27 12:01; r12#0a0a", head="[10-27 12:01; Owner; r12#0a0a]", chars=len(said), text=said)
             # What the host says beside it, here the message it answers, is no reason to drop it.
             word["line"] = f"{word['head']} [Reply to a long message of mine: «{'m' * 90}»] {said}"
-        assert [ident for ident, _whole, _short in forms.floor_steps([group])["F7"]] == [*yields, long["id"]]
+        assert [ident for ident, _whole, _short in forms.floor_steps([group])["F7"]] == ["bare:" + ident for ident in (*yields, long["id"])]
     assert forms.owner_pointer(short) == pointer
 
 
