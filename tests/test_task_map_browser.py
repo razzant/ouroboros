@@ -4958,3 +4958,68 @@ def test_a_rows_line_keeps_its_height_without_words_and_its_model_leaves_it_firs
             said.textContent = '';
             return [was, line.getBoundingClientRect().height]; }""")
         assert height[0] == height[1] > 10, height
+
+
+def _carrier(kid, role, words, **extra):
+    """What a newest page tells of a helper none of its rows does (docs/CLIENT_CONTRACT.md §5): a row with no time and no
+    place of its own."""
+    return {"chat_id": 1, "task_id": kid, "ts": "", "role": "system", "system_type": "task_evidence", "text": "", "is_progress": False,
+            "narration": False, "delegation_role": "subagent", "subagent_task_id": kid, "parent_task_id": "p-root", "root_task_id": "p-root",
+            "subagent_role": role, "model": "glm-5.3", "task_attempt": 1, "last_line": words, "last_line_at": _at("22:41:30"), **extra}
+
+
+def test_a_reload_names_the_same_helpers_in_the_same_order_and_the_rest_is_as_many():
+    """Seven readers, two of one name. The page read again holds rows of two of them only, the later one first; the other
+    five come as carriers in no order of the team's, two of them ended. The fork names the same three in the same places
+    with the same words and names, the rest are as many and in the same states, and the list names all seven in the
+    team's own order: the server's list of it (`window.teams`) says the order, the rows' order says nothing."""
+    playwright = _skip_without_smoke()
+    crew = [*READERS[:4], ("p-e1111111", "Harbour clerk"), *READERS[5:7]]
+    crew[1] = ("p-b1111111", "Harbour clerk")
+    ids, words = [kid for kid, _ in crew], [f"Page {i + 1} of its shore read." for i in range(7)]
+    done = {ids[2], ids[5]}
+    state = _ferry_state(*(kid for kid in ids if kid not in done), root="p-root")
+    frames = [*_readers(0)[0], *(_kid(kid, "p-root", "p-root", role, "running", words[i], _at("22:41:30"), model="glm-5.3")
+                                 for i, (kid, role) in enumerate(crew))]
+    frames += [frame for i, (kid, role) in enumerate(crew) if kid in done for frame in (
+        _kid(kid, "p-root", "p-root", role, "completed", words[i], _at("22:42"), model="glm-5.3", status="completed", result=words[i]),
+        _done(kid, _at("22:42")))]
+
+    def page_again(route):
+        ended = {"task_terminal_status": "completed", "outcome_phase": "done", "outcome_final": True}
+        rows = [{**row, "history_id": f"progress:{i}"} for i, row in enumerate(_history([frames[0], frames[7], frames[2]]))]
+        rows += [_carrier(kid, role, words[i], **(ended if kid in done else {"task_phase": "unfinished"}))
+                 for i, (kid, role) in reversed(list(enumerate(crew))) if kid not in (ids[6], ids[1])]
+        route.fulfill(content_type="application/json", body=json.dumps({
+            "messages": rows, "progress": [], "has_more": False, "page_cursor": "again", "next_cursor": None,
+            "window": {"complete": True, "teams": {"p-root": ids}}, "coverage": {
+                "v": 1, "view": "again", "upper": {"chat": 0, "progress": 3},
+                "spans": {"chat": None, "progress": {"from": 0, "to": 3, "chain": "again", "gaps": []}}}}))
+
+    with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
+        page = room["page"]
+        page.evaluate(AT_ONCE, frames)
+        page.evaluate("giveState", with_work_fields(state))
+        page.wait_for_function("() => (" + MAP + ")('p-root')?.door === 'Team, 7 subagents'")
+        said = lambda facts: {key: [node["name"], node["said"], node["model"], node["label"]]  # noqa: E731
+                              for key, node in facts["nodes"].items() if not node.get("centre")}
+
+        def listed():
+            _door(page, "p-root").click()
+            page.wait_for_function("() => (" + MAP + ")('p-root').list")
+            names = _at_rest(page, "p-root")["listed"]
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => (" + MAP + ")('p-root').open")
+            return names
+
+        before = _at_rest(page, "p-root")
+        assert before["drawn"] == ["p-root", ids[0], ids[1], ids[3], "more"] and listed() == ids, before
+        assert before["nodes"]["more"]["said"] == "2 working · 2 done", before["nodes"]["more"]
+        page.route("**/api/chat/history*", page_again)
+        room["load"]()
+        page.wait_for_function("() => (" + MAP + ")('p-root')?.door === 'Team, 7 subagents'")
+        after = _at_rest(page, "p-root")
+        assert after["drawn"] == before["drawn"] and said(after) == said(before), (said(before), said(after))
+        assert listed() == ids
+        if shot := _evidence("task-map/chromium-1100-reloaded.png"):
+            page.locator('#chat-messages > .chat-live-card[data-task-id="p-root"]').screenshot(path=shot)
