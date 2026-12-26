@@ -662,6 +662,10 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/gateway/owner_effort.py" = "D11"
 "ouroboros/gateway/owner_settings.py" = "D11"
 "ouroboros/gateway/desktop_autostart.py" = "D11"
+"ouroboros/gateway/window_preview.py" = "D11"  # Window: local desktop and current task admission
+"ouroboros/window_preview.py" = "D11"  # read the already admitted capture for the task
+"ouroboros/preview_ticket.py" = "D11"  # desktop grant bound to a single capture
+
 "ouroboros/gateway/win_hosting.py" = "D11"  # /api/windows-hosting: readiness, enable, setup, undo, key, commands, preview
 "ouroboros/gateway/win_hosting_passkeys.py" = "D11"  # /api/windows-hosting/passkeys: add, list, remove, approve
 "ouroboros/gateway/projects.py" = "D11"

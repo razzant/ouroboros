@@ -32,6 +32,9 @@ mid-production makes the next probe differ: one more production, never a stale b
              consciousness state line reads (a linked Ouroboros that may start work names the switch's Off);
              ``checkout`` the runtime checkout's identity and, when another tree, that of the checkout the builtin
              interface's ``web/`` resolves into, observed once per refresh for the key and the body alike;
+``window_preview`` the identity of the folder with the window previews' sockets (``window_preview.directory``): a
+             session's socket appearing or going moves this folder and no store, and the cards' ``window_previews``
+             are read from it (``window_preview.attach_offers``);
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
              the one seam for their source), the post-task owners still running, the resolved budget limit
              (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
@@ -369,6 +372,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     from ouroboros.cancel_intents import _intents_path_read
     from ouroboros.extension_routing import model_routing_catalog
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.window_preview import directory
     from supervisor.consciousness_carriers import observed_allowance, observed_stop_here
 
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
@@ -378,6 +382,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("dialogue", _dialogue_revision(str(drive_root))),
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
+        ("window_preview", _file_stamps([directory(drive_root)])),
         ("consciousness_stop_here", observed_stop_here(drive_root)),
         ("consciousness_allowance", observed_allowance(drive_root) if spend is None else spend),
         ("places", _file_stamps(_place_files(str(drive_root)))),

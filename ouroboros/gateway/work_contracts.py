@@ -507,6 +507,27 @@ class TaskCancelRequest(TypedDict, total=False):
     close_expired: str  # only with stop_policy="close_expired", no cascade or Stop action id
 
 
+class WindowPreviewGuideRequest(TypedDict):
+    op: Literal["guide"]
+    seq: int
+
+
+class WindowPreviewLocateRequest(TypedDict):
+    op: Literal["locate"]
+    seq: int
+    x: int
+    y: int
+
+
+class WindowPreviewTakeOrClearRequest(TypedDict):
+    op: Literal["take", "clear"]
+
+
+class WindowPreviewVerifyOrGiveRequest(TypedDict):
+    op: Literal["verify", "give"]
+    hold_generation: int
+
+
 class WorkControl(TypedDict):
     """An action the named door accepts now, on its exact target."""
 
@@ -537,6 +558,7 @@ class WorkMemberState(TypedDict):
     mark: str  # the member's own mark, independent of its tails
     queue_attempt: NotRequired[int]  # observed queue ordinal of this member's state, not an executor ordinal
     task_attempt: NotRequired[int]  # its physical attempt, as ``WorkProcessing.task_attempt`` names a root's
+    window_previews: NotRequired[Optional[List[str]]]  # local window offers, no right to look; None: the host could not look
     standard_retry: NotRequired[Literal[True]]  # that attempt's provider answered the host's Standard resend
     last_resume: NotRequired[LastResume]
     close_expired: NotRequired[WorkControl]

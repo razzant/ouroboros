@@ -23,7 +23,7 @@ import pytest
 from tests._unix_window_fakes import SKILL, _load, png_bytes
 
 SERVER_ID = "mac_window_session"
-TOOLS = ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute"]
+TOOLS = ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute", "annotate"]
 
 
 @pytest.fixture(scope="module")
@@ -47,7 +47,7 @@ def test_the_tools_are_named_once_and_each_acting_one_requires_its_session(serve
     assert schemas["begin"]["properties"]["window"]["type"] == ["integer", "string"]
     for name, known in (("frame", {"session_id", "after_seq", "wait_ms"}), ("release", {"session_id"})):
         assert set(schemas[name]["properties"]) == known and "required" not in schemas[name]
-    for name in ("act", "click", "window_tree", "computer_execute"):
+    for name in ("act", "click", "window_tree", "computer_execute", "annotate"):
         assert "session_id" in schemas[name]["required"]
 
 
@@ -257,7 +257,8 @@ _RAISING_STREAM = textwrap.dedent("""
 def test_a_shutdown_that_raises_still_exits_without_interpreter_teardown(tmp_path, error):
     """The server's own exit is chosen whatever its end raised: a framework callback must not meet a finalizing
     interpreter. The real server file runs beside a stand-in ``macos_stream.py`` whose shutdown raises."""
-    for name in ("window_session_server.py", "window_program.py", "window_stop.py", "ax_semantics.py"):  # what it loads itself
+    for name in ("window_session_server.py", "window_program.py", "window_preview.py", "window_stop.py",
+                 "ax_semantics.py"):  # what it loads itself
         (tmp_path / name).write_bytes((SKILL / name).read_bytes())
     (tmp_path / "macos_stream.py").write_text(_RAISING_STREAM.format(error=error), encoding="utf-8")
     done = subprocess.run([sys.executable, "-I", "-B", str(tmp_path / "window_session_server.py")], input="",

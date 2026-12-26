@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Optional
 import uvicorn
 
 from ouroboros.launch_roots import data_dir as _configured_data_dir
+from ouroboros.preview_ticket import receive as _receive_preview_ticket
 from ouroboros.peer_link_store import update_owner_only_json
 from ouroboros.utils import read_json_dict, utc_now_iso
 
@@ -472,6 +473,8 @@ def _consume_launcher_pipe(private: Any, on_panic_start: Callable[[str], Any], o
                     continue
                 if line == b"quit\n":
                     return "launcher_quit"
+                if line.startswith(b"window_preview "):
+                    _receive_preview_ticket(line.removeprefix(b"window_preview ")[:-1])
                 if line.startswith(b"panic_start "):
                     parts = line.decode("ascii", "ignore").split()
                     if len(parts) == 2:

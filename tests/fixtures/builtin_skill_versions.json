@@ -52,8 +52,8 @@
   "version": "0.1.2"
  },
  "unix_computer_use": {
-  "content_hash": "50f3915a4d0be71ff4009098c9af7a9faf58841cca92725f8f0831d65bbd54b0",
-  "version": "0.10.0"
+  "content_hash": "8c9ed69b4a4854fa5bcecc05720a7f12c18245e1d633eeb45b6b121cbe6dd2d2",
+  "version": "0.11.0"
  },
  "windows_computer_use": {
   "content_hash": "466993c905fd8d40f2984f2df16c07ea22961746c32b5de7c168a3a02cd16fd0",

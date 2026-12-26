@@ -29,6 +29,7 @@ mac_input = _sibling("mac_input.py")
 semantics = _sibling("ax_semantics.py")
 observations = _sibling("window_frame_evidence.py")
 lifetime = _sibling("window_lifetime.py")
+pixel_rect = observations.pixel_rect
 
 APPROACH_BUDGET_S = 2.0  # the pointer may use at most half of it before a click
 AX_BUDGET_S = 1.5  # one point resolution: the whole descent, its reads and the identity re-read
@@ -76,27 +77,6 @@ def _grant_reason(ax):
 
 def _stop_error(reason: str) -> str:
     return stops.ERRORS.get(reason, "The host's Stop check refused this click, so nothing was sent.")
-
-
-def pixel_rect(frame, bounds):
-    """The SCK image content in encoded pixels, or None for an ambiguous mapping."""
-    reported = frame["reported"]
-    rect = reported.get("content_rect")
-    factor = reported.get("scale_factor")
-    scale = reported.get("content_scale")
-    if rect is None or factor is None or scale is None or not all(
-        math.isfinite(n) for n in (*rect, factor, scale)
-    ) or not (factor > 0 and scale > 0):
-        return None
-    x, y, w, h = (v * factor for v in rect)
-    # Attachment sizes can round at the output edge. Allow a pixel of rounding,
-    # but never extend the admitted pixel domain outside the PNG.
-    if not (x >= 0 and y >= 0 and w > 0 and h > 0
-            and x + w <= frame["width"] + 1 and y + h <= frame["height"] + 1
-            and abs(w - bounds[2] * factor * scale) <= 1
-            and abs(h - bounds[3] * factor * scale) <= 1):
-        return None
-    return x, y, w, h
 
 
 def _finite(value):
@@ -196,7 +176,7 @@ class Unresolved(Exception):
 
 
 def resolve_point(ax, window, point, *, deadline, cancelled, now, require_action=PRESS_ACTION,
-                  max_nodes=AX_MAX_NODES, max_depth=AX_MAX_DEPTH, issued=None, modal_tracking=None):
+                  max_nodes=AX_MAX_NODES, max_depth=AX_MAX_DEPTH, issued=None, prefer_press=False, modal_tracking=None):
     """The one element under ``point`` inside the held ``window`` -> a hit (its reference RETAINED for the caller).
 
     Public attributes only, and only inside this window: each level asks the current element for its own children
@@ -309,7 +289,7 @@ def resolve_point(ax, window, point, *, deadline, cancelled, now, require_action
                     break
         path = [f["role"] for _ref, _owned, f in chain]
         if require_action is None:
-            index = len(chain) - 1
+            index = press_at if prefer_press and press_at is not None else len(chain) - 1
         else:
             if press_at is None:
                 raise Unresolved("no_press_action", "The element the image shows at that pixel does not offer a "
@@ -332,15 +312,19 @@ def resolve_point(ax, window, point, *, deadline, cancelled, now, require_action
                 raise Unresolved("element_unread", "The link's destination could not be read; nothing was pressed.",
                                  path=path, element=_element_facts(facts), unread={"AXURL": facts["unread"]["AXURL"]})
         facts = chain[index][2]
-        context = None
-        if issued is not None:
-            def check():
-                budget("row_context")
+        def check():
+            budget("row_context")
 
-            def context_at(n):
-                return observations.landmarks(nodes[n], children, issued.tree.bounds, n + 1, check)
-            problem, context, incomplete = issued.tree.compare(ax, chain, index, point, context_at, signature,
-                                                               contains, PRESS_ACTION, check=check)
+        row_levels = observations.item_levels(nodes, index) if issued is not None or prefer_press else []
+        bounds = issued.tree.bounds if issued is not None else root.facts['frame']
+        row_contexts = {n: observations.landmarks(nodes[n], children, bounds, n + 1, check) for n in row_levels}
+        if prefer_press and any(ctx is None for ctx in row_contexts.values()):
+            raise Unresolved("ax_frame_unproven", "The containing item's record could not be read at this point.")
+        context = observations.context_frame(nodes, row_levels)
+        if issued is not None:
+            problem, context, incomplete = issued.tree.compare(
+                ax, chain, index, point, row_contexts.get, signature, contains, PRESS_ACTION,
+                check=check, point_read=prefer_press)
             if problem:
                 raise Unresolved(problem, "The element or its containing item could not be matched to this image's "
                                  "accessibility observation. Request a fresh frame or use window_tree and act.",
@@ -351,10 +335,13 @@ def resolve_point(ax, window, point, *, deadline, cancelled, now, require_action
         if refusal := semantics.menu_refusal(menu, modal_tracking):
             raise Unresolved(**refusal, path=path, element=_element_facts(facts))
         ref = ax.CFRetain(chain[index][0])
+        # ``levels`` are the facts of every element of the chain, the window first (index = depth): a question about a
+        # point can name the element that presses as well as the one it described, without another read.
         return {"ref": ref, "facts": facts, "signature": signature(facts), "path": path, "depth": index,
                 "levels": [f for _ref, _owned, f in chain], "context_frame": context,
                 "actions": actions.get(index, []), "actions_omitted": max(0, counts.get(index, 0) - 12),
-                "press_depth": press_at, "nodes_read": read, "unplaced": unplaced, "menu_tracking": menu}
+                "press_depth": press_at, "nodes_read": read, "unplaced": unplaced, "menu_tracking": menu,
+                **({'row_context': tuple((n, row_contexts[n]) for n in row_levels)} if prefer_press else {})}
     finally:
         for ref in owned:
             ax.CFRelease(ref)
@@ -477,7 +464,7 @@ class WindowInput:
                 break
             if not wait(settled, observations.STILL_AFTER_S) and self.still is not None and not cancelled():
                 observations.confirm_still(self.store, self.still, self.bridge.crop_rgb, self.bridge.host_now,
-                                           lambda held: pixel_rect(held, self.bounds), self.evidence.pending,
+                                           self.bounds, self.evidence.pending,
                                            wait, settled, cancelled)
             wait(settled, observations.PAIR_S - observations.STILL_AFTER_S)
             frame = observations.held(self.store)
@@ -563,9 +550,9 @@ class WindowInput:
         width, height = image[3]
         if not (0 <= px < width and 0 <= py < height and sx <= px < sx + sw and sy <= py < sy + sh):
             return None, ("point_outside_image", "Choose a point within the window content in the served PNG.")
-        ox, oy, w, h = self.bounds
-        local = (px - sx) * w / sw, (py - sy) * h / sh
-        return (image, sample, (ox + local[0], oy + local[1]), (px, py), local), None
+        point = observations.pixel_point((px, py), image[2], self.bounds)
+        local = point[0] - self.bounds[0], point[1] - self.bounds[1]
+        return (image, sample, point, (px, py), local), None
 
     def _accessibility(self, deadline, cancelled):
         """(ax, the borrowed window element) from the session's accessor, or a refusal tuple.
@@ -601,7 +588,7 @@ class WindowInput:
         ok, anchor = False, {"box": list(box), "anchor": "no_live_frame"}
         for _attempt in range(max(1, tries)):
             ok, anchor = observations.live_pixels(self.store, self.bridge.crop_rgb, image, box, served, sample,
-                                                  context, lambda frame: pixel_rect(frame, self.bounds))
+                                                  context, self.bounds)
             if ok or anchor.get("anchor") != "unsettled":
                 break
         anchor["anchor_scope"] = scope

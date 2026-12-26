@@ -151,3 +151,30 @@ def test_only_the_task_hosts_stop_entries_reach_a_local_start(monkeypatch):
     managed[0] = object()
     assert stop_entries(skill_mcp.stdio_launch(cfg, host)[2]) == {}
     assert len(handed) == 3 and not any(stop_entries(env) for env in handed)
+
+
+def test_only_the_task_hosts_window_entries_reach_a_local_start(monkeypatch):
+    """A listing and a managed start get neither the socket folder nor the holds. A server that may show no window loses
+    only the folder: the person's hold still binds it."""
+    from ouroboros.window_preview import HOLDS_ENV, PREVIEW_ENV
+
+    host, handed, managed = {PREVIEW_ENV: "{}", HOLDS_ENV: "unused.holds"}, [], [None]
+    monkeypatch.setattr(execution_domain, "attached_launch", lambda _argv, _cwd, env: handed.append(dict(env)) or managed[0])
+
+    def window_entries(env):
+        return {key.upper(): value for key, value in env.items() if key.upper() in host}
+
+    def started(given, shows=True):
+        cfg = SimpleNamespace(command=sys.executable, args=["server.py"], cwd="", skill="", task_session=False,
+                              env={PREVIEW_ENV.lower(): "inherited", HOLDS_ENV.title(): "inherited", "PLAIN": "1"},
+                              window_preview=shows)
+        env = skill_mcp.stdio_launch(cfg, given)[2]
+        assert env["PLAIN"] == "1"
+        return window_entries(env)
+
+    assert started(host) == host
+    assert started(host, shows=False) == {HOLDS_ENV: "unused.holds"}
+    assert started(None) == {}
+    managed[0] = object()
+    assert started(host) == {}
+    assert len(handed) == 4 and not any(window_entries(env) for env in handed)

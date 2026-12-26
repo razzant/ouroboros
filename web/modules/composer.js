@@ -712,6 +712,9 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         refuseNewWork(id) { ownerControls.model?.newWork.refused(id); },
         /** The owner gave up that message's unconfirmed copy: the choice it named waits for a message again. */
         releaseNewWork(id) { ownerControls.model?.newWork.released(id); },
+        /** Stage files as Attach file does: shown as the draft's badges, uploaded on Send (a window's crop,
+         *  window_preview.js). */
+        stageFiles: (files) => attachments.stage(Array.from(files || [])),
         // Unsendable client-side state: staged File objects or an upload in flight.
         hasPendingWork: () => attachments.count > 0 || attachments.busy,
         destroy() {
