@@ -70,7 +70,7 @@ def test_a_turn_that_looked_at_a_picture_folds_with_it_and_the_source_names_the_
     _append_or_merge_user_content(messages, theirs, kind=OWNER_WORDS_KIND)
     units = context_units(messages, scope="dialogue")
     assert [(unit_kind(messages, unit), unit.start, unit.end) for unit in units] == [("tool", 2, 4), ("user", 5, 5)]
-    assert path in units[1].source_text and pixels not in units[1].source_text
+    assert json.dumps(path)[1:-1] in units[1].source_text and pixels not in units[1].source_text  # JSON doubles a backslash
     caption = messages[5]["content"][0]["text"]
     assert _body_source(messages, units[1]) == f"user {caption}"
     view = {"messages": messages, "tool_schemas": [], "revision": "seen", "memory_facts": {}}
