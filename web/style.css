@@ -4522,7 +4522,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .task-map-tail { flex: none; white-space: pre; }
 /* Under a row's name, one line (task_map_rows.js): what the member said last, cut where the line ends, and its model at
    that end. It is one line high whatever it says, words or none, so no row moves while its member talks, stands or ends.
-   The words keep half of it; a model that does not fit whole beside them goes to a second line, which is never seen. */
+   The words have 12.5em of it before the model has any, or at the window's usual size a row would say two words of what
+   its member does; a model that does not fit whole beside them goes to a second line, which is never seen. */
 .task-map-line {
     display: flex;
     flex-flow: row wrap;
@@ -4537,7 +4538,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
-.task-map-said { flex: 1 1 50%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.task-map-said { flex: 1 1 12.5em; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .task-map-model { flex: none; }
 .task-map-model:empty { display: none; }
 /* In the list under it its state, executor and model, each part whole on a line while it fits. */

@@ -607,9 +607,9 @@ def test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_
         _settle(page)
         facts = _map(page, "r-root")
         assert facts["plate"] == "r-a" and facts["plateExpanded"] and facts["drawn"] == drawn, facts
-        # Its row says its report, as its card does, the model whole at the line's end or, on a narrow card, not at all.
+        # Its row says its report, as its card does; the model has no room beside it here, and the row's name says it.
         node = facts["nodes"]["r-a"]
-        assert node["said"] == "All ten blocks match the ledger." and node["shown"] == ("" if coarse else "kimi-k3.1"), node
+        assert node["said"] == "All ten blocks match the ledger." and node["shown"] == "" and "kimi-k3.1" in node["label"], node
         assert_reader()
         ended_fork = facts["fork"]["h"]
 
@@ -4945,9 +4945,11 @@ def test_long_namesakes_keep_the_end_that_tells_them_apart(engine, width, height
 
 
 def test_a_rows_line_keeps_its_height_without_words_and_its_model_leaves_it_first():
-    """On a card 561px wide a row's line ends with its member's model, whole; on one of 560px the line is all words. A
-    model too long to stand whole beside half a line of words is not drawn there at all, never cut. A row with nothing to
-    say yet keeps the line's height, and the state's word is what it says."""
+    """On a card 740px wide a row's line ends with its member's model, whole. The words have their 12.5em of the line before
+    the model has any, so where the two do not fit, on a card of 561px as at the app window's own size, the line is all
+    words, and so it is on one of 560px, whatever room its longer line has. A model too long to stand whole beside those
+    words is not drawn there at all, never cut. A row with nothing to say yet keeps the line's height, and the state's word
+    is what it says."""
     playwright = _skip_without_smoke()
     long_model = "openrouter::deepseek/deepseek-v4.1-flash-experimental-1017"
     state = _ferry_state("p-a", "p-b", "p-c", root="p-root")
@@ -4958,20 +4960,23 @@ def test_a_rows_line_keeps_its_height_without_words_and_its_model_leaves_it_firs
                       _kid("p-c", "p-root", "p-root", "Timetable checker", "running", "Reading the timetable.", _at("22:41:20"), model=long_model)])
         page.evaluate("giveState", with_work_fields(state))
         page.wait_for_function("() => (" + MAP + ")('p-root')?.drawn.length === 4")
-        seen = {}
-        for width in (561, 560):   # inside the card's hairline, where the stylesheet measures it
+        seen, room_for_words = {}, {}
+        for width in (740, 561, 560):   # inside the card's hairline, where the stylesheet measures it
             assert abs(card_b._size_card(page, "p-root", width + 2) - width - 2) < 0.51, page.viewport_size
             facts = _at_rest(page, "p-root")
             _whole(facts)
             nodes = facts["nodes"]
             seen[width] = [nodes[kid]["shown"] for kid in ("p-a", "p-b", "p-c")]
+            room_for_words[width] = page.evaluate("""() => { const said = document.querySelector('.task-map-row[data-member="p-a"] .task-map-said');
+                return [said.getBoundingClientRect().width / parseFloat(getComputedStyle(said).fontSize), said.scrollWidth > said.clientWidth + 1]; }""")
             assert nodes["p-b"]["said"] == "Working" and nodes["p-c"]["model"] == "deepseek-v4.1-flash-experimental-1017", nodes
             boxes = page.evaluate("""() => [...document.querySelectorAll('.task-map-row')].map((b) => b.getBoundingClientRect().height)""")
             assert len(set(boxes)) == 1, boxes
             # Nothing brings the model that has no room there to light: not the browser's own search either, which scrolls to it.
             assert page.evaluate("""() => { const line = document.querySelector('.task-map-row[data-member="p-c"] .task-map-line');
                 line.scrollTop = 99; return line.scrollTop; }""") == 0
-        assert seen == {561: ["glm-5.3", "glm-5.3", ""], 560: ["", "", ""]}, seen
+        assert seen == {740: ["glm-5.3", "glm-5.3", ""], 561: ["", "", ""], 560: ["", "", ""]}, seen
+        assert all(ems >= 12.5 and not cut for ems, cut in room_for_words.values()), room_for_words
         # With no words at all the line still holds its place.
         height = page.evaluate("""() => { const said = document.querySelector('.task-map-row[data-member="p-b"] .task-map-said');
             const line = said.parentElement, was = line.getBoundingClientRect().height;
