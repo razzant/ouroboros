@@ -108,7 +108,8 @@ def units_since_note(messages: Sequence[Dict[str, Any]], observation: Any, *, us
     positional, hash-bound address as a unit. The facts are ``context_source_view._unit_facts`` without error texts
     (the physical floor stays lean; each reader keeps them one read away); exposure is the usable-send evidence
     (``_exposed_units``); unknown exposure reads as never shown. Behind them each picture whose pixels leave with the
-    view, by the line that stands for a removed picture (``image_placeholder``), so its original opens again.
+    view, one before that note too, by the line that stands for a removed picture (``image_placeholder``), so its
+    original opens again.
     """
     from ouroboros.context_images import image_placeholder
     from ouroboros.context_source_view import _exposed_units, _unit_facts, chosen_read_rows
@@ -118,7 +119,7 @@ def units_since_note(messages: Sequence[Dict[str, Any]], observation: Any, *, us
     kept = chosen_read_rows(messages, _whole_exchanges(messages), usable_input=usable_input, density=density)
     units = [_exchange_unit(messages, start, end) for start, end in spans.items() if start not in kept]
     shown = _exposed_units(list(messages), units, observation if isinstance(observation, dict) else {})
-    pictures = [image_placeholder(block)["text"] for i, row in enumerate(messages) if i > newest and i not in kept
+    pictures = [image_placeholder(block)["text"] for i, row in enumerate(messages) if i not in kept
                 and _image_attachment(row) for block in row["content"] if block["type"] in ("image_url", "image")]
     return "\n".join([*(f"{_unit_facts(messages, unit, error_text=False)}\n  {'shown to me' if unit.unit_id in shown else 'never shown to me'}"
                         for unit in units), *pictures])

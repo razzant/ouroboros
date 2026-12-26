@@ -678,17 +678,18 @@ def test_a_picture_whose_turn_became_an_address_leaves_before_an_older_owner_ins
     fresh view then lets it go, and a cut spends it as the tool traffic it is, before any words of my human."""
     from ouroboros.context_renewal import _cut_tier, _cut_units, renewal_seed, units_since_note
     from ouroboros.context_source_view import emergency_address_view
-    from tests._context_reclaim_fixtures import _request
     from tests._context_source_fixtures import _observation
+    from tests._working_notes import _note, _request
     rows, image = _viewing_batch('Compare only the first table.', (('c', 'run_command', {'cmd': ['report']}),))
     rows += [_recorded('c', 'Ordinary report rows. ' * 400), _recorded('v', 'Image attached.'), image,
              {'role': 'assistant', 'content': 'I looked.'}, bound_host_row('owner_words', 'Now check the caption.')]
-    view, receipt = emergency_address_view(rows, _request(rows, 1), rung='bodies', observation=_observation(rows),
+    view, receipt = emergency_address_view(rows, _request(rows, goal=1), rung='bodies', observation=_observation(rows),
                                            drive_root=tmp_path, task_id='looked')
     assert receipt.status == 'applied' and image in view and not any(row['role'] == 'tool' for row in view)
     seed, left = renewal_seed(view)
     assert image not in seed and left['tool_rows'] == 1 and rows[2] in seed
-    assert units_since_note(view, None).endswith('view_image path=/original/shot.png]')
+    named = '[image evicted: [image: shot.png]; re-view: view_image path=/original/shot.png]'
+    assert units_since_note(view, None) == units_since_note([*view, _note(tmp_path, 'I compared it.')], None) == named
     picture, words, order = view.index(image), view.index(rows[2]), _cut_units(view)[0]
     assert order.index((picture,)) < order.index((words,)) and words < picture
     assert (_cut_tier(view, (picture,), ()), _cut_tier(view, (words,), ())) == (2, 5)
