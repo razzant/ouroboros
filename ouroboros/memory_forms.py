@@ -441,10 +441,10 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
 
 
 def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside=False):
-    """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
-    conversation's own rows; a line for each of its finished works, beside my notes here; my human's words elsewhere; my
-    story, the accounts I selected and then my newest tellings; a line for each of my other conversations, then its earlier
-    results. A piece is ``(the forms to lift together, what then stands in words, whether it stood by my telling)``; a finished
+    """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: my human's
+    words elsewhere; and four sides of mine: this conversation's own rows; a line for each of its finished works, beside my
+    notes here; my story, the accounts I selected and then my newest tellings; a line for each of my other conversations, then
+    its earlier results. A piece is ``(the forms to lift together, what then stands in words, whether it stood by my telling)``; a finished
     work's replies are two, the last one and those before it. ``tellings``: they take their turn, not my accounts alone, and
     ``beside`` the talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those the view had there."""
     form, line, text = _catalogued(snapshot), {}, {}
@@ -493,7 +493,7 @@ def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside
     accounts, pages = [], []  # one without a lead yields later
     for ident in sorted(records, key=lambda ident: tuple(form["records"][ident].get("floor_order", ()))):
         (accounts if form["records"][ident].get("kind") == "account" else pages).append(records[ident])
-    return [queue for queue in (talk, results, theirs, pages + accounts, earlier + others) if queue]
+    return theirs, [queue for queue in (talk, results, pages + accounts, earlier + others) if queue]
 
 
 class _Lifted:
@@ -522,17 +522,18 @@ def _equal_part(room, needs):
 
 def by_turns(snapshot, table, taken, added, target, current, level, measure, price, late=(), work_room=None, missing=None, laid=()):
     """How a view that had to step down gives back what the room still holds. The replies my human's words need come first
-    and may spend the room kept for the work (``work_room``: the window's own bound). Then the first words of each message of
-    theirs elsewhere, which else stands as a bare address, take turns with all the rest together: they weigh little, and
-    never more than one half of the room. The sides (``_sides``) share the rest by turns, each from its newest end and always
-    the piece that leaves its side with the least, so each may have an equal part and what one does not need goes to the
-    others. A piece that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge
-    paste holds up nothing. Inside my story alone no older telling goes before a newer one. What stood by a telling of mine (whole replies of
-    a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is told nowhere began
-    to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh talk stands beside
-    old words. The other forms come back last (``restore``), but below my tellings none of my story while a side still
-    waits: its crumbs would change the beginning of every request (``missing`` is None where my tellings fit). No day, no
-    count and no share anyone set: a part follows from the room and from what there is. ``late``: my human's words here and on my records, which yield last of
+    and may spend the room kept for the work (``work_room``: the window's own bound). Then the room goes by halves to my
+    human and to me, and mine by equal parts to my four sides (``_sides``). Theirs is the first words of each message of
+    theirs elsewhere, which else stands as a bare address, and then whole messages. All take turns, each from its newest
+    end and always the piece that leaves its side with the least for its part, and what one does not need goes to the
+    others. A piece that does not fit is passed over, and one larger than its side's part comes after all of its side: a
+    huge paste holds up nothing. Inside my story alone no older telling goes before a newer one. What stood by a telling
+    of mine (whole replies of a finished work, accounts, earlier results elsewhere) takes no more than was ``missing``
+    when what is told nowhere began to go: at the edge of a window almost nothing changes, and the tighter it is, the
+    more of the fresh talk stands beside old words. The other forms come back last (``restore``), but below my tellings
+    none of my story while a side still waits: its crumbs would change the beginning of every request (``missing`` is None
+    where my tellings fit). No day, no count and no share anyone set: equal parts between the two of us and between my
+    sides, from the room and from what there is. ``late``: my human's words here and on my records, which yield last of
     all, and only as many as it takes."""
     for step in ("F7", "F6a"):  # a few of a kind can weigh less than what their shorter form needs beside them
         group = [pair for pair, _saving in added if pair[0] == step]
@@ -553,17 +554,19 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
         return current
     fits, apart, missing, lifted = missing is None, missing not in (None, math.inf), math.inf if missing is None else missing, _Lifted(taken)
     held = [entry for entry in added if entry[0] in taken and entry[0] not in needed]
-    if first := {pair: saving for pair, saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}:  # no bound where both fit
-        half = _equal_part(target - current, [sum(first.values()), sum(saving for pair, saving in held if pair not in first)])
-        current = restore(snapshot, table, taken, added, min(target, current + half), current, level, measure, price, first)
-    queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, fits or apart, apart)
+    words, mine = (sum(saving for pair, saving in held if (pair[0] == "F7") is theirs) for theirs in (True, False))
+    begun, half = current, _equal_part(target - current, [words, mine])  # no bound where both fit
+    if first := {pair for pair, _saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}:
+        current = restore(snapshot, table, taken, added, min(target, begun + half), current, level, measure, price, first)
+    theirs, queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, fits or apart, apart)
     def in_order(piece):  # a telling that comes back inside my story
         step, ident = piece[0][0]
         return step == "F5l" and _catalogued(snapshot)["records"][ident].get("kind") != "account"
-    part, spent = _equal_part(target - current, [
+    part = _equal_part(target - begun - min(half, words), [
         sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
-        for queue in queues]), [0] * len(queues)
-    queues = [sorted(queue, key=lambda piece: 0 if in_order(piece) else 1 + (piece[1] <= part)) for queue in queues]
+        for queue in queues])
+    parts, spent = [*[part] * len(queues), half - (current - begun)], [*[0] * len(queues), current - begun]  # the first words are theirs
+    queues = [sorted(queue, key=lambda piece: 0 if in_order(piece) else 1 + (piece[1] <= part)) for queue, part in zip([*queues, theirs], parts)]
     def waiting(pairs, cost, told):  # too large now, or replies before a last one that stays short, which would not show
         return cost > (min(left, missing) if told else left) or swallowed(snapshot, *pairs[-1], taken)
     while True:
@@ -579,7 +582,9 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
             ready = [n for n, queue in enumerate(queues) if queue]
             if not ready:
                 break
-            n = min(ready, key=lambda n: spent[n] + queues[n][-1][1])
+            n = min((n for n in ready if queues[n] is not queues[-1]), key=lambda n: spent[n] + queues[n][-1][1], default=ready[-1])
+            if queues[-1] and spent[-1] + queues[-1][-1][1] <= sum(spent[:-1]) + queues[n][-1][1]:  # their half against all of mine
+                n = len(queues) - 1
             pairs, cost, told = queues[n].pop()
             batch.append(([pair for pair in pairs if pair in lifted], cost))
             spent[n], left, missing = spent[n] + cost, left - cost, missing - cost * told
@@ -587,7 +592,7 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
                 lifted.discard(pair)
         queues = [side[::-1] for side in passed]
         waits = any(cost <= part and not (told and cost > missing) and not swallowed(snapshot, *pairs[-1], taken)
-                    for queue in queues for pairs, cost, told in queue)
+                    for queue, part in zip(queues, parts) for pairs, cost, told in queue)
         if batch and (actual := measure(level(taken))) <= target:
             current = actual  # what a piece weighs is an estimate: the room it left goes round again
             continue
