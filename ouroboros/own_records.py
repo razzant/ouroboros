@@ -10,7 +10,7 @@ own; a note is read by section, from one heading to the next, because a long not
   mind or a helper placed (never the host's own), withdrawn, offered, released and archived ones too, each named as
   what it is. Knowledge notes of the global shelf and of every Project's, as they read now, not their versions.
   Beside the chronicle: every row a mind wrote into a Project's journal (not the host's milestones), its workpad as it
-  reads now, and each note of my scratchpad, those folded since too.
+  reads now, and each note and fold of my scratchpad, those folded since too.
 - **How it is told.** One line a room, by its newest match: how many records there hold the words, that match with its
   reader, and the call that lists them all. A note is a line of its own. Nothing is ranked. A room named in the call
   gives its records, a line each, and those recorded elsewhere over its rows. A Project's journal and workpad stand in
@@ -48,7 +48,8 @@ _WAIT = 0.25  # seconds a read beside messages gives a publisher's commit; a lon
 _EXCERPT = 240  # as a message's excerpt (``dialogue_recall.EXCERPT_CHARS``)
 _ORDER = "newest first"
 _SCRATCHPAD = "scratchpad"  # the address of its notes, as ``project:<id>`` is of a Project's files without a room
-_HOST_ROWS = ("Task finished (", "work lives at ", "[swarm mirror gap] ")  # a journal's milestones the host wrote itself
+_HOST_ROW = re.compile(r"Task finished \([a-z_]*\)|\[swarm mirror gap\] \(")  # a journal's milestones the host wrote itself
+_KEPT = "records, journals, workpads and scratchpad"  # what the list of ``memory_read`` holds besides notes
 _STATUS = {"draft": "a helper's draft, not yet accepted", "candidate": "offered, not accepted", "rejected": "withdrawn"}
 _SQL = ("SELECT sequence, id, kind, room, target, json_extract(body,'$.ts'), json_extract(body,'$.text'), "
         "json_extract(body,'$.author.kind'), json_extract(body,'$.metadata.candidate'), json_extract(body,'$.accepted'), "
@@ -298,7 +299,7 @@ def _journal_hits(path: Path, pid: str, room: str, holds: Callable[[str], bool])
     said = [(at, row, str(row.get("text") or "")) for at, row in enumerate(reversed(rows))]
     return [Hit(0, str(row.get("kind") or "note"), "journal row", room, str(row.get("ts") or ""), text, reader=(
         f"journal_read(project_id='{pid}', limit=1, offset={at}, snapshot='{snapshot}')"))
-        for at, row, text in said if holds(text) and not text.startswith(_HOST_ROWS)], unreadable
+        for at, row, text in said if holds(text) and not (row.get("type") == "work_location" or _HOST_ROW.match(text))], unreadable
 
 
 def _workpad_hits(path: Path, pid: str, room: str, holds: Callable[[str], bool]) -> Tuple[List[Hit], int]:
@@ -311,26 +312,29 @@ def _workpad_hits(path: Path, pid: str, room: str, holds: Callable[[str], bool])
 
 
 def _scratchpad_hits(path: Path, shown: str, holds: Callable[[str], bool]) -> Tuple[List[Hit], int]:
-    """The scratchpad's journal keeps every note as it was added; a fold retells notes that stand here themselves."""
+    """The scratchpad's journal keeps every note as it was added and every fold with the notes it replaced."""
     hits, unread = [], 0
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):  # ``read_file`` counts lines so
-        if '"block_appended"' not in line:
+        if '"block_appended"' not in line and '"fold_sources_preserved"' not in line:
             continue
         try:
             row = json.loads(line)
-            text = str(row["block"].get("content") or "") if row.get("type") == "block_appended" else ""
+            block = {"block_appended": "block", "fold_sources_preserved": "fold_block"}.get(row.get("type"), "")
+            text = str(row[block].get("content") or "") if block else ""
         except (AttributeError, KeyError, TypeError, ValueError):
             unread += 1
             continue
         if holds(text):
-            hits.append(Hit(0, f"on line {number}", "scratchpad note", _SCRATCHPAD, str(row.get("ts") or ""), text, reader=(
-                f"read_file(root='runtime_data', path={shown!r}, start_line={number}, max_lines=1)")))
+            at = max(0, line.find(f'"{block}":'))  # a fold stands after the notes it replaced
+            hits.append(Hit(0, f"on line {number}", "scratchpad note", _SCRATCHPAD, str(row.get("ts") or ""), text,
+                            "a fold of earlier ones" if block == "fold_block" else "", reader=(
+                f"read_file(root='runtime_data', path={shown!r}, start_line={number}, start_char={at}, max_lines=1)")))
     return hits, unread
 
 
 def _open_to(ctx: Any, projects: List[str], journal: bool) -> List[str]:
-    """The Projects whose journal (or workpad) this actor's own reader opens. One rule holds for every Project but its own,
-    and an argument fixed for a Presence fits one Project at most: two of the others answer for them all."""
+    """The Projects whose journal (or workpad) this actor's own reader opens. That is decided by the actor, the same for
+    every Project but its own, so one of the others answers for them all."""
     from ouroboros.tools.project_journal import _resolve_project_id
 
     def opens(pid: str) -> bool:
@@ -341,7 +345,7 @@ def _open_to(ctx: Any, projects: List[str], journal: bool) -> List[str]:
     own = _resolve_project_id(ctx, "", journal=journal)[0]
     others = [pid for pid in projects if pid != own]
     return [pid for pid in projects if pid == own and opens(pid)] + (
-        others if others and opens(others[0]) and opens(others[-1]) else [])
+        others if others and opens(others[0]) else [])
 
 
 def _file_hits(ctx: Any, root: Path, query: dw.WordQuery, room: str, bound: Optional[Bound], gaps: List[str]) -> Tuple[List[Hit], int]:
@@ -352,10 +356,12 @@ def _file_hits(ctx: Any, root: Path, query: dw.WordQuery, room: str, bound: Opti
 
     maybe, found, closed, unread = _maybe(query), [], [], 0  # type: ignore[var-annotated]
     holds = lambda text: _holds(query, maybe, text)  # noqa: E731
-    chats = {str(row.get("id")): str(row.get("chat_id") or "") for row in list_reserved_projects(root)}
-    at = {pid: chats.get(pid) or f"project:{pid}" for pid in _project_dirs(root)[0]}
-    projects = [pid for pid, where in at.items() if room in ("", where)]
-    passes = []
+    names, passes = _project_dirs(root)[0], []  # type: ignore[var-annotated]
+    chats = {str(row.get("id")): str(row.get("chat_id") or "") for row in list_reserved_projects(root, require_readable=bool(names))}
+    projects = [pid for pid in names if room in ("", chats.get(pid), f"project:{pid}")]
+    at = {pid: room or chats.get(pid) or f"project:{pid}" for pid in projects}
+    if room.startswith("project:") and not projects:
+        gaps.append("no Project of this id keeps files here")
     for leaf, read, name in (("journal.jsonl", _journal_hits, "journals"), ("workpad.md", _workpad_hits, "workpads")):
         mine = _open_to(ctx, projects, read is _journal_hits)
         passes += [(root / "projects" / pid / leaf, read, (pid, at[pid])) for pid in mine]
@@ -365,7 +371,7 @@ def _file_hits(ctx: Any, root: Path, query: dw.WordQuery, room: str, bound: Opti
     if room in ("", _SCRATCHPAD) and pad.exists():
         shown = canonical_runtime_path(ctx, root, "memory/scratchpad_journal.jsonl")
         if scoped_read_actor(ctx) == "root" and readable(ctx, "read_file", {
-                "root": "runtime_data", "path": shown, "start_line": 1, "max_lines": 1}):
+                "root": "runtime_data", "path": shown, "start_line": 1, "start_char": 0, "max_lines": 1}):
             passes.append((pad, _scratchpad_hits, (shown,)))
         else:
             closed.append("my scratchpad")
@@ -381,7 +387,7 @@ def _file_hits(ctx: Any, root: Path, query: dw.WordQuery, room: str, bound: Opti
     if closed:
         gaps.append(f"not open to this work: {', '.join(closed)}")
     if unread:
-        gaps.append(f"{unread} of my journals and workpads {'was' if unread == 1 else 'were'} not read whole")
+        gaps.append(f"{unread} of my journals, workpads and scratchpad {'was' if unread == 1 else 'were'} not read whole")
     since = bound_of({"date_from": bound.first}) if bound is not None and bound.first else None
     inside = [hit for hit in found if bound is None or (
         since is None or since.has(hit.ts) if hit.kind == "workpad" else bound.has(hit.ts))]
@@ -493,7 +499,7 @@ def beside_messages(ctx: Any, root: Path, query: dw.WordQuery, *, room: Optional
     bound = bound_of(filters)
     found = find(root, query, ctx=ctx, room="" if room is None else str(room), bound=bound, records=records, notes=notes)
     if room is None and not (records and notes):
-        found.gaps.append(f"my {'knowledge notes' if records else 'records'} were not read here, this work has no reader of them")
+        found.gaps.append(f"my {'knowledge notes' if records else _KEPT} were not read here, this work has no reader of them")
     lines = _room_lines(query, found, str(room)) if room is not None else _place_lines(root, query, found, bound is not None)
     if order == "oldest":
         lines.reverse()
@@ -513,7 +519,7 @@ def listing(ctx: Any, root: Path, words: Any, start: int, limit: int, *, room_id
     notes = readable(ctx, "knowledge_read", {"topic": "index", "scope": "global"})
     found = find(root, query, ctx=ctx, room=room, records=records, notes=notes, catch_up=True)
     found.gaps.extend(f"my {half} were not read here, this work has no reader of them" for half, read in (
-        ("records", records), ("knowledge notes", notes or bool(room))) if not read)
+        (_KEPT, records), ("knowledge notes", notes or bool(room))) if not read)
     lines = _room_lines(query, found, room) if room else _place_lines(root, query, found)
     head = (f"what I wrote with {json.dumps(list(query.items), ensure_ascii=False)} in " + (f"room:{room}" if room else "every room")
             + f": {_counted(found, None)}; chat_history(words=…) finds the messages")

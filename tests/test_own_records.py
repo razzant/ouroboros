@@ -141,7 +141,7 @@ def test_the_door_for_outside_programs_answers_byte_for_byte_as_before(tmp_path)
     assert json.dumps(recall.answer(tmp_path, [("words", "build")])) == before
 
 
-NO_RECORDS = "my records were not read here, this work has no reader of them"
+NO_RECORDS = "my records, journals, workpads and scratchpad were not read here, this work has no reader of them"
 NO_NOTES = "my knowledge notes were not read here, this work has no reader of them"
 
 
@@ -390,7 +390,8 @@ def files(tmp_path, monkeypatch):
     memory = Memory(drive_root=tmp_path)
     first = memory.append_scratchpad_block("Ask about the juniper oil.")
     memory.append_scratchpad_block("Buy bread.")
-    memory.fold_scratchpad_blocks("Oil is settled.", [scratchpad_block_sha256(first)])
+    memory.fold_scratchpad_blocks("Oil is settled, the resin waits.", [scratchpad_block_sha256(first)])
+    memory.fold_scratchpad_blocks("All settled.", [scratchpad_block_sha256(memory.load_scratchpad_blocks()[0])])
     write(ctx_for(tmp_path), kind="note", text="A juniper note of Main.")
     return tmp_path, room
 
@@ -413,16 +414,36 @@ def test_journals_workpads_and_the_scratchpad_are_found_under_their_place_and_op
     note = next(line for line in mine if "my scratchpad, room:scratchpad, 1 scratchpad note" in line)
     assert "Ask about the juniper oil." in open_line(ctx, note)  # folded since, still found
     assert listed(ctx, ["juniper"], room_id="scratchpad")[1] == ["- " + note.split("1 scratchpad note: ")[1]]
+    memory_line = listed(ctx, ["resin"])[1][0]  # a fold's own words, folded again since
+    assert ", a fold of earlier ones: «" in memory_line and "Oil is settled, the resin waits." in open_line(ctx, memory_line)
+    assert "Ask about the juniper oil." not in open_line(ctx, memory_line)  # it opens at the fold, not at what it replaced
+    assert [line.split(";")[0] for line in listed(ctx, ["juniper"], room_id="project:atlas")[1]] == [
+        line.split(";")[0] for line in listed(ctx, ["juniper"], room_id=room)[1]]  # by the Project's id as by its room
+    assert "no Project of this id keeps files here" in listed(ctx, ["juniper"], room_id="project:elsewhere")[0]
     assert said(root, ctx, ["juniper"], room_id="1")[1] and "journal" not in "".join(listed(ctx, ["juniper"], room_id="1")[1])
 
 
-def test_a_printed_journal_row_opens_after_more_rows_were_written(files):
+def test_what_a_line_names_opens_after_more_was_written(files):
+    from ouroboros.memory import Memory
+    from ouroboros.tools.project_journal import _journal_write, _workpad_write
+
+    root, room = files
+    row, pad, note = (listed(actor(root), [words], room_id=where)[1][0] for words, where in (
+        ("crate opened", room), ("smells", room), ("juniper oil", "scratchpad")))
+    _journal_write(actor(root, project="atlas"), "note", "A later row.")
+    _workpad_write(actor(root, project="atlas"), "# Anew\n", mode="overwrite", expected_revision=re.search(r"version='(\w+)'", pad)[1])
+    Memory(drive_root=root).append_scratchpad_block("A later note.")
+    for line, words in ((row, "crate of atlas was opened."), (pad, "The juniper smells."), (note, "Ask about the juniper oil.")):
+        assert words in open_line(actor(root), line)
+
+
+def test_a_row_of_mine_that_opens_like_the_hosts_is_mine(files):
     from ouroboros.tools.project_journal import _journal_write
 
     root, room = files
-    line = listed(actor(root), ["crate opened"], room_id=room)[1][0]
-    _journal_write(actor(root, project="atlas"), "note", "A later row.")
-    assert "crate of atlas was opened." in open_line(actor(root), line)
+    for text in ("Task finished (my own words): the quince.", "work lives at the quince shed."):
+        _journal_write(actor(root, project="atlas"), "note", text)
+    assert len(listed(actor(root), ["quince"], room_id=room)[1]) == 2
 
 
 @pytest.mark.parametrize("role, project, contract, sees, closed", [
@@ -437,6 +458,8 @@ def test_each_file_is_read_only_by_who_may_open_it(files, role, project, contrac
     root, _room = files
     ctx = actor(root, role, project)
     ctx.task_contract = contract
+    pads = ("workpad atlas," in (both := "".join(listed(ctx, ["smells"])[1])), "workpad loose," in both)
+    assert pads == ("Projects' workpads" not in closed or "atlas" in sees, "workpads" not in closed), both
     text = str(_chat_history(ctx, words=["juniper crate", "juniper oil"]))
     for name, words in (("atlas", "crate of atlas"), ("loose", "crate of loose"), ("oil", "juniper oil.")):
         assert (words in text) == (name in sees.split()), (name, text)
@@ -455,5 +478,7 @@ def test_dates_and_damage_in_the_files(files):
         stream.write(b'{"broken\n')
     pad.write_bytes(b"juniper \xff")
     header, _mine = said(root, ctx, ["juniper"])
-    assert "4 journal rows" in header and "; 2 of my journals and workpads were not read whole" in header, header
+    assert "4 journal rows" in header and "; 2 of my journals, workpads and scratchpad were not read whole" in header, header
     assert "none in the part that was read; 1 of my" in listed(ctx, ["zebra"], room_id=room)[0]
+    (root / "state" / "projects.json").write_text("{broken", encoding="utf-8")  # no Project's room is known: said, not guessed
+    assert "my journals, workpads and scratchpad were not read (" in said(root, ctx, ["juniper"])[0]
