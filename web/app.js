@@ -742,10 +742,19 @@ function cancelProjectPaint(pid, inst) {
 // A Project room that is left keeps its content while it leaves and while it is away (room_retire.js); app.js says when.
 const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint, restorePlaces, latestSnapshot: stateSnapshots.latestSnapshot });
 
-// Main is away while nothing of it shows (behind another page, covered by a Project); back, it returns. A hidden window
-// changes neither: Main shown in it stays live (chat.js draws what it kept once shown), Main away waits to be shown.
+// Two questions about a room on screen. Does something cover it: an open place, or over Main a Project that takes its
+// whole column, the phone's card or a finger's (`covered`)? May it go on living there, drawing and reading (`mayLive`)?
+function covered(room) {
+    return state.activePage !== 'chat' || (room === mainChat && Boolean(navState.activeProjectId) && roomCoversMain());
+}
+function mayLive(room) {
+    return !covered(room);
+}
+
+// Main is away while nothing of it shows; back, it returns. A hidden window changes neither: Main shown in it stays live
+// (chat.js draws what it kept once shown), Main away waits to be shown.
 function syncMainLifetime(how = 'return', showEvent) {
-    if (state.activePage !== 'chat' || (navState.activeProjectId && roomCoversMain())) rooms.suspend(mainChat);
+    if (!mayLive(mainChat)) rooms.suspend(mainChat);
     else if (!document.hidden && mainChat.ws.paused) {
         rooms.restore(mainChat, showEvent);
         enterMain(how);
@@ -754,8 +763,10 @@ function syncMainLifetime(how = 'return', showEvent) {
 document.addEventListener('visibilitychange', (event) => {
     syncMainLifetime('window', event);
     if (document.hidden) return;
-    // The Project shown stayed live; its inner boxes take back a place an engine dropped while hidden.
-    rooms.restore(projectInstances.get(navState.activeProjectId));
+    // The Project shown stayed live; its inner boxes take back a place an engine dropped while hidden. One that rests
+    // under an open place waits for it to close.
+    const project = projectInstances.get(navState.activeProjectId);
+    if (mayLive(project)) rooms.restore(project);
     // Back on screen the live selection is the rooms' own; a copy kept for a room away would undo its later end. A room
     // under the drawer holds none: its copy waits for the drawer to close.
     rooms.forgetShownSelections([mainChat], { keepCovered: true });

@@ -549,7 +549,7 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
         },
         mainUnreadCount: () => unread,
     });
-    vm.runInContext(`${['showPage', 'commitPage', 'mainOnScreen', 'enterMain', 'syncMainLifetime'].map(lift).join('\n')}
+    vm.runInContext(`${['showPage', 'commitPage', 'mainOnScreen', 'enterMain', 'covered', 'mayLive', 'syncMainLifetime'].map(lift).join('\n')}
         Object.assign(globalThis, { show: showPage, syncMainLifetime, enterMain });`, context);
     return { context, claims };
 }
@@ -659,6 +659,23 @@ test('a hidden window leaves Main live, and only a Main already away returns whe
         assert.equal(stateReads, 1, 'shown again, the page reads its state once');
         assert.equal(h.context.forgottenSelections, 1, 'shown again, the live selection is the rooms\' own');
         assert.equal(h.context.forgetOptions?.keepCovered, true, 'a room a layer still covers keeps its copy');
+    }
+});
+
+test('a window shown again brings the open Project back, over Main or beside it, but not under an open place', () => {
+    for (const [page, covers, back, mainAway] of [['chat', false, ['nova'], false], ['chat', true, ['nova'], true],
+        ['settings', false, [], true]]) {
+        const h = pageHarness({ page, project: 'nova' }), restored = [];
+        h.context.projectInstances.set('nova', { id: 'nova' });
+        h.context.roomCoversMain = () => covers;
+        h.context.mainChat.ws.paused = false;
+        h.context.rooms.restore = (room) => { if (room) restored.push(room.id); };
+        vm.runInContext(liftBlock("document.addEventListener('visibilitychange'"), Object.assign(h.context, {
+            document: Object.assign(h.context.document, { addEventListener: (type, listener) => { h.context.shown = listener; } }),
+            refreshProjectsNav() {},
+        }));
+        for (const hidden of [true, false]) { h.context.document.hidden = hidden; h.context.shown(); }
+        assert.deepEqual([restored, h.context.mainChat.ws.paused], [back, mainAway], `${page}, ${covers ? 'covering' : 'beside'} Main`);
     }
 });
 
