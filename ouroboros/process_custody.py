@@ -218,7 +218,6 @@ def spawn_supervised(
     ``_ouroboros_scope_marker`` names its launch before that row exists.
     ``contain`` (``contained_popen``): on POSIX the exited leader keeps its number, and so proves its group, until the
     owner lets go. Windows starts it as ever.
-    A ``task`` process without ``owner_task_id`` is kept like a ``session`` one: the sweep cannot tell whose it was.
     """
     from ouroboros.install_identity import require_owned_root
 
