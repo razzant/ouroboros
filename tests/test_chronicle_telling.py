@@ -1172,7 +1172,7 @@ def test_the_texts_about_an_offer_a_withdrawal_and_a_pages_coverage_say_only_wha
     texts = {name: field["description"] for name, field in schema["parameters"]["properties"].items()}
     assert "stands again" not in texts["accepted"] and "what it held is released" in texts["accepted"]
     assert "only rows and notes" not in texts["covers"] and "the same read and work credits as over" in texts["covers"]
-    assert "my own work's rows; a finished work's rows through its gist" in texts["over"]
+    assert "my own work's rows; a finished work's rows through its gist when I was shown it whole, and the host's facts of it" in texts["over"]
     assert len(json.dumps(schema, ensure_ascii=False)) <= 9061
     # And the refusal of a page over rows its author has no credit for names those credits.
     refused = json.loads(_chronicle_write(ctx_for(tmp_path, "root0002"), kind="page", text="x", covers={"to": _addr(rows[2])}))
