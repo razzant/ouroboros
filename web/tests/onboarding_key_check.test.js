@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
+import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { createKeyChecks, providerFieldHtml } from '../modules/onboarding_key_check.js';
 import { installCardDom } from './helpers/card_dom.js';
 import { overlaid } from './helpers/overlay_page.js';
@@ -17,7 +18,8 @@ const no = (error) => ({ ok: false, error });
 const settle = async () => { for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
 /** The form of the Accounts step over the contract's fields. `saved`: what the install holds, by settings key; `answer`: what
- *  the provider test answers (a function of the request; one that returns a promise is held by the test); `elsewhere`: the kinds whose key goes to an address of the install's own. */
+ *  the provider test answers (a function of the request; one that returns a promise is held by the test; null leaves the
+ *  page's own client); `elsewhere`: the kinds whose key goes to an address of the install's own. */
 function form(t, { saved = {}, answer = () => ({ ok: true }), elsewhere } = {}) {
     const dom = installCardDom();
     t.after(() => dom.restore());
@@ -26,7 +28,7 @@ function form(t, { saved = {}, answer = () => ({ ok: true }), elsewhere } = {}) 
     const draft = { ...Object.fromEntries(FIELDS.map(({ settingKey }) => [settingKey, ''])), ...saved };
     const sent = [], pressed = [];
     const checks = createKeyChecks({ root, providerFields: FIELDS, saved, draft: () => ({ ...draft }), changed: () => checks.paint(), elsewhere,
-        test: async (body) => { sent.push(body); return answer(body); } });
+        ...(answer && { test: async (body) => { sent.push(body); return answer(body); } }) });
     const draw = () => { root.innerHTML = FIELDS.map((field) => providerFieldHtml(field, { value: draft[field.settingKey] })).join(''); checks.paint(); };
     const input = (id) => root.querySelector(`[id="${id}"]`);
     // As the wizard's own listener does on each edit: the draft takes the value and a press that waits is let go.
@@ -202,6 +204,27 @@ test('a switched-off key is neither asked about nor able to hold Continue, and i
     assert.equal(page.press(), true);
     await settle();
     assert.deepEqual([page.sent.length, page.pressed], [1, ['OpenRouter rejected this key. Copy it again or clear it.']]);
+});
+
+test('an answer that never arrives, or stops halfway, lets the press go on when the request\'s lifetime ends', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const before = globalThis.fetch, signals = [];
+    t.after(() => { globalThis.fetch = before; });
+    const never = () => new Promise(() => {});
+    for (const reply of [never, async () => ({ ok: true, status: 200, json: never })]) {
+        globalThis.fetch = (_url, { signal }) => { signals.push(signal); return reply(); };
+        const page = form(t, { answer: null });
+        page.type('openrouter-key', KEY);
+        assert.equal(page.press(), true);
+        await settle();
+        t.mock.timers.tick(STATE_READ_LIFETIME_MS - 1);
+        await settle();
+        assert.deepEqual(page.pressed, []);
+        t.mock.timers.tick(1);
+        await settle();
+        assert.deepEqual([page.pressed, page.said('openrouter-key'), page.checks.refusal()], [['went on'], ["Couldn't reach Ouroboros.", 'warn', true], '']);
+    }
+    assert.deepEqual(signals.map((signal) => signal.aborted), [true, true], 'one request each, and it is ended');
 });
 
 test('OpenAI\'s API chosen under the key asks again through it', async (t) => {

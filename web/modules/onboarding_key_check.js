@@ -4,7 +4,7 @@
 // (`POST /api/providers/test`), once for each draft of the key. A key the install already holds is never asked about.
 // Only the provider's own word that the key is wrong holds Continue. No network, no answer, a limit, no credits or a
 // provider that is down holds nobody: the line under the field says which, and the person goes on (docs/DESIGN.md §7).
-import { apiClient } from './api_client.js';
+import { apiClient, withinRequestLifetime } from './api_client.js';
 import { providerTestStatusText } from './connection_server_check.js';
 import { fmt } from './i18n.js';
 import { apiConnections } from './route_editor_primitives.js';
@@ -64,7 +64,7 @@ export function providerFieldHtml({ id, label, placeholder, note, inputType }, {
  * `changed()` runs when a question goes out and when its answer is in.
  */
 export function createKeyChecks({ root, providerFields, saved, draft, elsewhere = [], changed = () => {},
-    test = (body) => apiClient.providerTest(body) }) {
+    test = (body) => withinRequestLifetime((signal) => apiClient.providerTest(body, { signal })) }) {
     const rows = PROVIDER_CARDS.filter(({ kind }) => kind !== 'openai-compatible').map((card) => ({
         kind: card.kind, provider: card.title,
         regional: card.fields.some(({ rowField }) => rowField === 'region'), planned: card.fields.some(({ rowField }) => rowField === 'plan'),
@@ -99,7 +99,8 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
         const mine = { asked: now.asked, state: 'asking', tone: 'muted', text: 'Checking…', again };
         answers.set(row.kind, mine);
         mine.done = test({ provider_id: row.kind, overrides: now.overrides }).then((answer) => verdict(answer, row),
-            (error) => ({ ...errorWords(error, { authored: 'server' }), state: 'unknown', tone: 'warn' })).then((said) => {
+            (error) => ({ ...errorWords(error, { authored: 'server' }), state: 'unknown', tone: 'warn',
+                ...(error?.name === 'StateReadEnded' && { text: "Couldn't reach Ouroboros." }) })).then((said) => {
             if (answers.get(row.kind) !== mine) return;  // about a key replaced since
             answers.set(row.kind, { ...mine, ...said });
             changed();
