@@ -153,9 +153,11 @@ def test_recovery_sql_steps_stay_flat_with_system_history(tmp_path, monkeypatch)
             ("task-control", 10, 10, "claudexor", "system-provider-test", "tree", "provider_test", 76, "{}"),
             ("legacy-control", 11, 11, "openrouter", None, "tree", "provider_test", 77, '{"task_id":17}'),
             ("bound-system", 12, 12, "openrouter", "system:provider_test", "system:provider_test", "provider_test", 78, "{}"),
+            ("empty-task-control", 13, 13, "claudexor", "", "", "private_place", 79, '{"non_task_operation":true}'),
+            ("bound-empty-task", 14, 14, "openrouter", "", "", "private_place", 80, '{"non_task_operation":true}'),
         ])
         conn.execute("UPDATE attempts SET state='settled', settle_reason='abandoned', task_attempt=2, "
-                     "local_answer_consumer_id='explicit' WHERE attempt_id='bound-system'")
+                     "local_answer_consumer_id='explicit' WHERE attempt_id IN ('bound-system', 'bound-empty-task')")
         txn = usage_store.Txn(conn, tmp_path, write=False)
 
         def keys():
@@ -179,7 +181,7 @@ def test_recovery_sql_steps_stay_flat_with_system_history(tmp_path, monkeypatch)
                 conn.set_progress_handler(None, 0)
                 conn.set_trace_callback(None)
             assert probes == [("bound", 73), ("bound", 73), ("bound", 74), ("bound", "73"),
-                              ("unbound", 76), ("unbound", 77), ("bound", 78)]
+                              ("unbound", 76), ("unbound", 77), ("bound", 78), ("bound", 80)]
             select, = (sql for sql in statements if sql.startswith("SELECT json_group_array("))
             plan = [row[-1] for row in conn.execute(f"EXPLAIN QUERY PLAN {select}")]
             assert any(receiver_index in step for step in plan) is indexed, plan
@@ -200,6 +202,8 @@ def test_recovery_sql_steps_stay_flat_with_system_history(tmp_path, monkeypatch)
         for offset, provider, task_id, category in (
             (100, "openrouter", "system:ui_translation", "ui_translation"),
             (1000, "claudexor", "system:provider_test", "provider_test"),
+            (2000, "openrouter", "", "private_place"),
+            (3000, "claudexor", "", "private_place"),
         ):
             conn.executemany(insert, ((f"system-{i}", i, i, provider, task_id, task_id, category, 2000 + i, "{}")
                                       for i in range(offset, offset + 600)))
@@ -208,8 +212,9 @@ def test_recovery_sql_steps_stay_flat_with_system_history(tmp_path, monkeypatch)
             assert found == expected and grown <= work + 1
 
         assert _measured(conn, stop, ())[0] == _measured(conn, unindexed_stop, ())[0] == {
-            "live", "system-control", "task-control", "unknown-remote", "ended-remote", "torn-extra",
+            "live", "system-control", "empty-task-control", "task-control", "unknown-remote", "ended-remote", "torn-extra",
             *(f"system-{i}" for i in range(1000, 1600)),
+            *(f"system-{i}" for i in range(3000, 3600)),
         }
         assert {open_sets.task_key(*row) for row in open_sets.linked_tasks(conn, "system:provider_test").tuples()} == {
             "system:provider_test",
@@ -219,6 +224,7 @@ def test_recovery_sql_steps_stay_flat_with_system_history(tmp_path, monkeypatch)
         conn.execute(f"DROP INDEX {receiver_index}")
         assert boot_receivers(False) > grown_receiver_work + 10
         assert usage_ledger.late_receipt_eligible(txn.attempt("system-control"))
+        assert usage_ledger.late_receipt_eligible(txn.attempt("empty-task-control"))
         conn.execute(f"DROP INDEX {open_sets.WORKING_INDEX}")
         assert keys() == expected  # The legacy read keeps parity after system history grows.
 
