@@ -960,11 +960,12 @@ def prepare_review_seat_release(
     the reviewer's evidence folder, as the seat's own capture does (``retain_named_evidence``: what it cannot take and
     installation settings are gaps the receipt names). The whole container save is read back (``saved_capture``) before
     its receipt is written in HOME: a generation of its own beside whatever an earlier attempt left there, which the
-    marker names last. Where the copy's repository is gone, only a copy nobody changed passes (``_frozen_work``), its
-    commits a named gap. An attempt that ends without a receipt leaves none, only rows its next try reuses: this save has
-    one address per copy made, never that of a second capture (an older body, after a Restore, would capture a remnant
-    there). A copy its removal left half way goes on that receipt. Run by terminal release and pruning, never by a live
-    thread's next turn, which replaces its predecessor's copy directly."""
+    marker names last. Where the copy's repository is gone, only a copy nobody changed passes (``_frozen_work``): its folder
+    of frozen inputs is kept beside the evidence, its commits are a named gap. An attempt that ends without a receipt
+    leaves none, only rows its next try reuses: this save has one address per copy made, never that of a second capture
+    (an older body, after a Restore, would capture a remnant there). A copy its removal left half way goes on that
+    receipt. Run by terminal release and pruning, never by a live thread's next turn, which replaces its predecessor's
+    copy directly."""
     from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME, INSTALLATION_SETTINGS_GAP, retain_named_evidence
     from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS, CheckingAreaUnavailable, _capture_directory
     from ouroboros.subagent_worktrees import _force_rmtree
