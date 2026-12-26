@@ -223,7 +223,7 @@ def test_a_work_leaves_a_windows_nano_in_a_real_low_view_on_the_first_route_that
     fact = wide.projection("low").memory_facts["floor"]
     assert (mode, wide.initial_mode, wide.low_start, fact["mode"]) == ("low", "low", True, "low")
     assert "Nano" not in json.dumps(rows[0]) and STORY * 3 in json.dumps(rows) and not fact["steps"]
-    assert ("Low, temporarily, for the window; my human's mode is Max." in json.dumps(rows[0])) is (preferred == "max")
+    assert ("Low for this window; my human's mode is Max." in json.dumps(rows[0])) is (preferred == "max")
     chosen = replace(narrow, preferred_mode="nano")
     assert _on_window(tmp_path, monkeypatch, chosen, rows, 1_000_000, "nano", "chosen")[1] == "nano"
 
@@ -340,7 +340,7 @@ def test_a_work_only_its_length_took_to_nano_comes_back_when_that_length_fits(tm
     assert (mode, kept.low_start) == ("low", True)
     floor = kept.projection("low").memory_facts["floor"]  # a real Low, told as one, not my human's Max under its name
     assert (kept.initial_mode, floor["mode"], floor["mode_switch"]["to"]) == ("low", "low", "low")
-    assert "Low, temporarily, for the window; my human's mode is Max." in json.dumps(long[0])
+    assert "Low for this window; my human's mode is Max." in json.dumps(long[0])
     registry = ToolRegistry(repo_dir=tmp_path / "last", drive_root=tmp_path / "last")
 
     def again(plan, transcript, mode, **kwargs):  # the same route once more

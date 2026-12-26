@@ -26,7 +26,7 @@ from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
                                     take_last_forms, work_room_replies, by_turns, BESIDE, beside_held)
-from ouroboros.memory_form_facts import addressed_text, forms_text
+from ouroboros.memory_form_facts import addressed_text, forms_text, talk_since
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
@@ -300,7 +300,7 @@ def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, governan
 def max_room_lost(fact: Mapping[str, Any]) -> bool:
     """Max does not hold here (BIBLE P1): the Body Map, my memory even in its shortest telling of the whole horizon
     (``telling_level``) and the work's room do not fit the window (``telling_need``; ``need`` before it existed).
-    That work runs in Low, temporarily, for the window (``TEMPORARY_LOW``)."""
+    That work runs in Low for this window (``WINDOW_LOW``)."""
     return fact.get("telling_need", fact["need"]) > fact["window"]
 
 
@@ -333,13 +333,13 @@ def crowded_by_memory(fact: Optional[Mapping[str, Any]]) -> bool:
 
 
 REQUIRED_BOOK_WHOLE = " (this task's directly required handbook stays whole)"
-# An owner's Max that cannot hold the Body Map, my shortest tellings and the work's room runs in Low, temporarily, for
-# the window, and is named Low wherever its mode is shown, while my human's choice stays Max (owner 21.11.2026; the
-# books left that gate on 25.11.2026 and nothing else did). There the Map is whole while that frame holds my tellings
+# An owner's Max that cannot hold the Body Map, my shortest tellings and the work's room runs in Low for this window,
+# and is named Low wherever its mode is shown, while my human's choice stays Max (owner 21.11.2026; the books left that
+# gate on 25.11.2026 and nothing else did). It lasts while its cause does, so no text of mine calls it temporary. There the Map is whole while that frame holds my tellings
 # beside it and takes its parts and addresses before any of my memory goes below a telling, and only the window cuts
 # my memory. Its rendered key is ``low`` and its profile ``task_local_low``; the owner's own Low has
 # ``preferred_mode`` low.
-TEMPORARY_LOW = "Low, temporarily, for the window"
+WINDOW_LOW = "Low for this window"
 # What the owner's Low target may take (``render_view_for_mode``, owner 15.11.2026, 3A): other conversations and my
 # story down to my telling; this room and my human's words not at all. The rest only the window's own start bound takes.
 TARGET_FLOOR, TARGET_KEEPS = TELLING_STAGES, ROOM_STEPS
@@ -493,7 +493,7 @@ def lowered_line(mode: str, lowered_from: str, fact: Optional[Mapping[str, Any]]
     if mode != "low":
         return (f"The {bound} cannot hold {lowered_from.capitalize()} with even the shortest view of my memory; "
                 f"this task runs in {mode.capitalize()}.")
-    head = f"{TEMPORARY_LOW}; my human's mode is {lowered_from.capitalize()}."
+    head = f"{WINDOW_LOW}; my human's mode is {lowered_from.capitalize()}."
     if fact and fact.get("cause") == FIRST_CONTACT_ROOM["cause"]:
         return (f"{head} An earlier, larger request was refused on this connection and the refusal stated no window: "
                 "this first send carries the body map at its parts and addresses and my memory as that mode holds it.")
@@ -1090,7 +1090,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
 
     ``runs`` are each step's addressed elements as index runs in its element order, which ``element_order``
     fingerprints, of the forms ``forms_version`` names (``kept_level``); ``newest_addressed_row`` is the newest row of
-    this room that F1, F2 or F7 shows only by address; ``pointer_records`` the records F4 and F5 show by a pointer.
+    this room that F1, F2 or F7 shows only by address; ``talk_since`` says since when its talk stands whole; ``pointer_records`` the records F4 and F5 show by a pointer.
     ``forms`` counts the visible lines and sources; a child's ``note_forms`` is ``floor_forms``. No list of rows.
     """
     gone = {step: set(ids) for step, ids in level.addressed}
@@ -1113,7 +1113,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
                       "by_budget": level.by_budget, "mode_switch": {"from": lowered_from, "to": mode} if lowered_from else None,
                       "forms": form_counts(snapshot, level),
                       **({"note_forms": noted} if "sent" in noted else {}),  # a child's, as its floor note counts
-                      "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
+                      "newest_addressed_row": parse_address(max(rows)[1]) if rows else None, "talk_since": talk_since(room, gone),
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),
                       "pointer_records": [i for step, ids in level.addressed if step in ("F4", "F5l", "F5") for i in ids if i not in gone.get(BESIDE, ())]},
             "story_status": {"folded": status.get("folded", 0), "total": status.get("total", 0)}}

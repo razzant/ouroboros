@@ -197,7 +197,7 @@ def test_the_start_room_notice_names_owner_words_only_when_they_keep_the_view_ab
 
 
 def test_low_under_my_humans_max_has_no_target_of_its_own_and_the_owners_low_keeps_it():
-    """Owner 21.11.2026: a start the window took from my human's Max runs in Low, temporarily, for the window, and only
+    """Owner 21.11.2026: a start the window took from my human's Max runs in Low for this window, and only
     the window cuts my memory there: Low's own target binds nothing (no ``by_budget``, no mode budget in its note),
     while the owner's own Low keeps that target. Its cuts are Low's, never named Max's."""
     snapshot = syn.snapshot(conversations=[syn.conversation(i, notes=1, words=3, word_chars=2_000) for i in range(40)])
@@ -206,7 +206,7 @@ def test_low_under_my_humans_max_has_no_target_of_its_own_and_the_owners_low_kee
                                         lowered_from="max", **frame)
     owners = mf.render_view_for_mode(snapshot, mode="low", owner_mode="low", window_tokens=400_000, **frame)
     assert temporary.level.by_budget == 0 and temporary.facts["floor"]["target_tokens"] is None
-    assert "mode budget" not in temporary.note and "Low, temporarily, for the window" in temporary.note
+    assert "mode budget" not in temporary.note and "Low for this window" in temporary.note
     assert owners.level.by_budget > 0 and "the Low mode budget (250000 tokens)" in owners.note
     tight = mf.render_view_for_mode(snapshot, mode="low", owner_mode="max", window_tokens=260_000, lowered_from="max",
                                     **frame)

@@ -87,7 +87,7 @@ def test_the_primary_own_low_stays_low_after_a_return(tmp_path, monkeypatch, rou
     monkeypatch.setitem(WINDOWS, "primary", 200_000)
     registry = _registry(tmp_path)
     messages = plan.messages_for(plan.initial_mode)
-    assert plan.initial_mode == "low"  # Low, temporarily, for the window: my human's mode stays Max
+    assert plan.initial_mode == "low"  # Low for this window: my human's mode stays Max
     assert plan.projection("low").memory_facts["floor"]["mode_switch"] == {"from": "max", "to": "low"}
     away, away_mode = _leave(plan, registry, messages, "reserve", plan.initial_mode)
     _back, back_mode = _switch(away, registry, messages, "primary", away_mode)

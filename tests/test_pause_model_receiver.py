@@ -664,7 +664,7 @@ def test_a_late_proof_of_no_start_retracts_the_paused_send_in_the_public_census(
         assert closed.wait(10)
         assert getattr(outcome.get("error"), "receiver_abandoned", False)
         held = census()
-        # A task-local Low send is Low, temporarily, for the window, beside the owner's Max (21.11): named Low.
+        # A task-local Low send is Low for this window, beside the owner's Max (21.11): named Low.
         assert (held["ledger_state"], held["applied"], held["books"], held["llm_call_id"]) == ("dispatched", "low", "body_map", "call-x")
         if neighbour == "after-genuine-send":
             assert (held["previous"]["attempt_id"], held["previous"]["applied"]) == ("attempt-p", "max")

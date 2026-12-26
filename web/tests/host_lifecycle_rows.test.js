@@ -213,7 +213,7 @@ test('where Low is chosen, a room whose last owner-Low start missed the target s
 });
 
 test('a start the window took from Max is Low for now beside the owner\'s Max, on the capsule and the task card', () => {
-    // Owner 21.11.2026: the work runs in Low, temporarily, for the window, and is named Low; the owner's choice stays
+    // Owner 21.11.2026: the work runs in Low for this window, and is named Low; the owner's choice stays
     // Max. Rows of 17-22 Nov named the same state Max with chapter maps (effective Max, books maps): they read as Low.
     const row = (extra) => ({ checkpoint_kind: 'context_fit_physical_mode', preferred_mode: 'max', effective_mode: 'low',
         books: 'maps', round: 1, ...extra });
