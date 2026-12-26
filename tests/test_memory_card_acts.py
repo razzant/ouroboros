@@ -1,5 +1,5 @@
 """What my human did with a card, as my memory shows it: the question it answered beside the choice or the words they
-typed, the card's words never as theirs. An act that reached the chat twice names its question once."""
+typed, the card's words never as theirs."""
 from __future__ import annotations
 
 import pytest
@@ -10,6 +10,7 @@ from ouroboros.dialogue_provenance import quote_parts, render_row_text
 from ouroboros.dialogue_words import fields_of
 from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON, late_answer_message_id
 from ouroboros.tools.chronicle import _memory_read
+from ouroboros.tools.plan_dialogue import late_act
 from tests import _memory_inventory_shared as shared
 from tests.test_chronicle_telling import ctx_for
 from tests.test_memory_view_room import MAIN_TASK, _addr, _ts, _view
@@ -71,11 +72,18 @@ def test_an_answer_stands_with_the_question_it_was_given_to(world):
     read = _memory_read(ctx_for(root, "reader01"), room_id="1", rows=True)
     for name, said in ACTS.items():
         head = f"[{'User' if name.startswith('copy') else 'Owner'}; {_addr(rows[name])}] "
-        assert f"\n{head}{said}".replace("\n  ", "\n") in read, name
-        if name == "copy":  # beside the answer's own row the question is not said again
-            said = "[the same answer, for the work it woke] chose (1) Ship 2.0"
         assert f"\n{head}{said}\n" in here[1] and f"\n{head}{said}\n" in there[1], name
+        assert f"\n{head}{said}".replace("\n  ", "\n") in read, name
     assert "the host's frame" not in here[1] + there[1] + read
+
+
+@pytest.mark.parametrize("late_answer", [None, {"task_id": "asker001", "quiz_id": "q1"}], ids=["old frame", "no snapshot"])
+def test_a_late_answer_without_its_card_is_never_their_words(tmp_path, late_answer):
+    """An older delivery kept the host's frame or the button's label as the text of their message."""
+    row = shared.msg(_ts(1), "[Owner quiz answer] quiz q1 -- the card's question", late_answer=late_answer,
+                     client_message_id=late_answer_message_id("asker001", "q1"))
+    assert late_act(row)["text"].startswith("[an answer to a card; its question is not proved from this row] [Owner quiz")
+    assert not any(quote_parts(row, tmp_path))
 
 
 @pytest.mark.parametrize("question, shown", [
@@ -95,8 +103,7 @@ def test_an_act_gives_its_place_to_an_address_that_does_not_call_it_no_character
     here, there = _view(root, MAIN_TASK)[0], _view(root, {"id": "ra1", "chat_id": chats["alpha"]})[0]
     for snapshot, idents, said in ((here, [_addr(row) for row in rows.values()], "[Owner; {}] ({} — read by address)"),
                                    (there, list(forms.owner_items(there.conversations)), "[{}] ({})")):
-        yields = [ident for step, ident, *_ in mf.floor_elements(snapshot) if step == "F7"]
-        assert yields == [ident for ident in idents if ident in yields] and len(yields) >= 6
+        assert idents == [ident for step, ident, *_ in mf.floor_elements(snapshot) if step == "F7"]
         drawn = mv.render_room(snapshot, mv.FloorLevel((("F7", tuple(idents)),)))
         assert said.format(_addr(rows["press"]), "a card, no words") in drawn
         assert said.format(_addr(rows["comment"]), "words, 27 chars" if snapshot is here else "27 chars") in drawn

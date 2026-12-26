@@ -306,8 +306,8 @@ def _addressed_choice(row: Mapping[str, Any]) -> str:
     if (index is None or quiz.get("state") != "answered" or quiz.get("secret_outcome")
             or not isinstance(options := quiz.get("options"), list) or not 0 <= index < len(options)):
         return ""
-    return f"[answer {str(quiz.get('quiz_id') or '')}] " + option_answer(
-        quiz, index, quiz.get("comment"), asker=asker, model_input=True)
+    said = f"[answer {str(quiz.get('quiz_id') or '')}] " + option_answer(quiz, index, quiz.get("comment"), asker=asker, model_input=True)
+    return "\n".join(filter(None, (said, _question(quiz, whole=True))))
 
 
 def _question(quiz: Mapping[str, Any], *, whole: bool = False) -> str:
@@ -328,17 +328,25 @@ def _question(quiz: Mapping[str, Any], *, whole: bool = False) -> str:
     return f"{whose} «{' '.join(filter(None, (lead, said.lstrip('*_# '), rest)))}»"
 
 
-def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: bool = False) -> str:
-    from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON, bound_late_answer
+def late_act(row: Any, *, addressed: bool = False) -> Any:
+    """The message that carried a late answer to the work it woke, as my history reads it: the act and its question in the
+    place of the button's label, which stood there as if my human had typed it. Any other row as it came."""
+    from ouroboros.quiz_input_facts import bound_late_answer, is_late_answer_row
 
-    choice = _addressed_choice(row) if addressed else ""
-    if row.get("type") not in {"quiz", "quiz_answer", "quiz_closed"}:  # the message that carried a late answer to a work
-        if (late := bound_late_answer(row)) is None:
-            return ""  # its card is not proved: the ordinary rendering
-        row = {"type": "quiz_answer", "quiz": late["answer_snapshot"]["quiz"], "task_id": late["task_id"]}
+    if not is_late_answer_row(row) or row.get("text_placeholder"):
+        return row
+    if (late := bound_late_answer(row)) is None:  # its text may be a label or an old host's frame
+        return {**row, "text": f"[an answer to a card; its question is not proved from this row] {row.get('text') or ''}"}
+    answer = {"type": "quiz_answer", "quiz": late["answer_snapshot"]["quiz"], "task_id": late["task_id"]}
+    return {**row, "text": addressed and _addressed_choice(row) or _quiz_text(answer, addressed=addressed)}
+
+
+def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: bool = False) -> str:
+    from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON
+
+    if addressed and (choice := _addressed_choice(row)):
+        return choice
     quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
-    if choice:
-        return "\n".join(filter(None, (choice, _question(quiz, whole=True))))
     asked = "" if provenance else _question(quiz)  # the council's snapshot holds the question's own row
     options = [str(o) for o in quiz.get("options") or []] if isinstance(quiz.get("options"), list) else []
     qid = str(quiz.get("quiz_id") or "")

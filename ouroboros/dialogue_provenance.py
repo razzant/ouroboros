@@ -1238,13 +1238,11 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
     kind, quiz = row.get("type"), row.get("quiz")
     if kind == "presence_delivery" and (message := _mapping(_mapping(row.get("transport")).get("message"))):
         return _with_reaction(row, str(row.get("text", ""))) + f"\n[Delivery details: {_detail_words(message, '; ')}]"
-    if (kind in {"quiz", "quiz_answer", "quiz_closed"} and isinstance(quiz, dict)) or row.get("late_answer"):
+    if kind in {"quiz", "quiz_answer", "quiz_closed"} and isinstance(quiz, dict):
         from ouroboros.tools.plan_dialogue import _quiz_text  # D15->D06 is allowed only as a lazy import
 
         if text := _quiz_text(row, addressed=addressed):
-            if not row.get("late_answer"):
-                return text + private_contact_text(row)
-            row = {**row, "text": text}  # what stands beside any message, its files' delivery too, follows the act
+            return text + private_contact_text(row)
     if kind == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
         return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply, root=root)
     return dialogue_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
@@ -1261,7 +1259,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
     when host-written or unattributed. A Reply, a relay, an inbound Place row or a reaction: its own ``text``, not what it
     references or relays. Otherwise ``render_row_text``, whose facts and details around words are host labels."""
     from ouroboros.answer_facts import carried_form_reading, living_card_input, question_parts, word_spans
-    from ouroboros.quiz_input_facts import closing_words
+    from ouroboros.quiz_input_facts import closing_words, is_late_answer_row
 
     if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
@@ -1271,7 +1269,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
         return word_spans(str(row.get("text") or ""), _mapping(carried.get("reply_to")))
     if living := living_card_input(row, row.get("_owner_source_root") or root):
         return word_spans(living["content"], living["reply_to"]) if living["source"] == "owner_mailbox" else ()
-    if row.get("type") == "quiz_answer" or row.get("late_answer"):
+    if row.get("type") == "quiz_answer" or is_late_answer_row(row):  # an old one's text is the host's frame, card and all
         from ouroboros.owner_words import answered_card_source
 
         quiz = _mapping(answered_card_source(row, row.get("_owner_source_root") or root)[0])

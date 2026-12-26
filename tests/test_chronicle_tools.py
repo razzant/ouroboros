@@ -675,7 +675,7 @@ def test_addressed_read_late_answer_does_not_guess_terms(tmp_path, case):
 
     address = addr(row)
     exact = _memory_read(ctx_for(tmp_path), rows=True, **{"from": address, "to": address})
-    assert exact.endswith(f"{address}] Physical words.")
+    assert exact.endswith(f"{address}] [an answer to a card; its question is not proved from this row] Physical words.")
     assert all(hidden not in exact for hidden in ("Recorded label", "Unproved selected terms", "Unrelated answer.",
                                                   "synthetic-secret", "secret_filled"))
 

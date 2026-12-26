@@ -7,8 +7,6 @@ A relay that quotes my human's words belongs to no work: no gist stands for them
 """
 from __future__ import annotations
 
-import re
-
 from ouroboros.memory_view_rows import bound_numbers, printed, row_facts, row_mark, row_time, run_mark
 from ouroboros.text_sentences import first_sentence as first_sentence
 
@@ -150,16 +148,6 @@ def spoken_chars(row, meta, facts):
         return len(facts["program_words"])
     typed = typed_on_card(row) if row is not None else None
     return meta.get("text_chars", 0) if typed is None else len(typed)
-
-
-def told_once(words):
-    """``words``, where the message that carried a late answer to the work it woke leaves the question to the answer's own
-    row, if that one stands among them: the choice and what was typed stay in both, each closed by its own name."""
-    answers = {word["ref"].replace(" / quiz_answer:", " / quiz_late_answer:") for word in words if " / quiz_answer:" in word["ref"]}
-    for word in words:
-        if word["ref"] in answers:
-            word["line"] = re.sub(r"\[answer to .*?»\]", "[the same answer, for the work it woke]", word["line"], count=1)
-    return words
 
 
 def sized(word, what=""):
