@@ -430,8 +430,9 @@ def collected_run_usage(root: Any, producer: Any, reading: dict, booked: Any, in
     ``replayed``: the text ``read`` is that producer's saved final. Read beside an answer checkpoint instead, it must be
     the very answer this producer judged (``_judged_receipt``), looked up once nothing of the pair is owed any more. Any
     other text keeps this ``reading``, and so does a receipt that is gone or damaged: it never holds the vote back. One
-    that is busy now is read by the next pass. Beside a checkpoint the pass still tries a failed capture of the seat's
-    checking copy again, so that failure is not carried over; an older host's typed ``capture_gap`` is."""
+    that does not read now (busy, an I/O error) is read by the next pass. Beside a checkpoint the pass still tries a failed
+    capture of the seat's checking copy again, so that failure is not carried over; an older host's typed ``capture_gap`` is."""
+    from ouroboros.delegate_pending import _retryable_io
     from ouroboros.evidence_packs import evidence_read_contended
 
     if not replayed:
@@ -440,7 +441,8 @@ def collected_run_usage(root: Any, producer: Any, reading: dict, booked: Any, in
         try:
             producer = _judged_receipt(root, producer, invocation, detail, read[0], wait)
         except Exception as exc:
-            if evidence_read_contended(exc):
+            gone = getattr(exc.__cause__, "call_manifest_present", False)  # its manifest reads, but its body is no more
+            if evidence_read_contended(exc) or (_retryable_io(exc) and not gone):
                 raise
             log.warning("Producer facts of review run %s did not read; its vote keeps this reading", invocation["run_id"], exc_info=True)
             return reading

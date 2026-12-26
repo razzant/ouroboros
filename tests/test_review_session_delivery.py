@@ -668,6 +668,53 @@ def test_a_vote_beside_a_checkpoint_still_tries_a_failed_capture_again(tmp_path,
     assert recovered.usage["checking_evidence"] == (saved if carried else now)
 
 
+@pytest.mark.parametrize("fault", ["temporary", "gone"])
+def test_a_vote_beside_a_checkpoint_waits_for_a_producer_receipt_that_does_not_read_now(
+        tmp_path, registered_review, monkeypatch, fault):
+    """Nothing booked the run: its paid producer saved $0.25 and its settlement, and the engine says $0.90 since. A disk
+    error on that receipt's body leaves the vote to the next pass, which states the producer's facts. A body that is gone
+    for good holds nothing back: the vote comes at once, with this reading."""
+    import errno
+
+    from ouroboros import observability, usage_accounting
+    from ouroboros.review_operation import _collect_pending_row
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    def refuse(*args, **kwargs):
+        raise OSError("synthetic ledger that is out of reach")
+
+    engine, read_blob, wait, failing = registered_review, observability.read_blob_ref, {}, []
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    engine.detail["summary"]["spendUsd"] = 0.25
+    engine.errors["earlier"] = transient()
+    monkeypatch.setattr(usage_accounting, "record_subscription_session", refuse)
+    request, slot, actor = _review_once(tmp_path, surface="multi_model_review")
+    receipt, _ = observability.read_call_manifest(tmp_path, task_id=request.task_id, call_id=f"{actor['operation_id']}_response")
+
+    def blob(drive_root, ref, **kwargs):
+        if failing and ref["sha256"] == receipt["full_payload_ref"]["sha256"]:
+            raise failing[0]
+        return read_blob(drive_root, ref, **kwargs)
+
+    def collect():
+        custody._CUSTODY.clear()
+        return _collect_pending_row(tmp_path, request, slot, actor, None, {}, wait=wait)
+
+    monkeypatch.setattr(observability, "read_blob_ref", blob)
+    assert collect()[1] == "deferred"  # the earlier look is owed; from here on the wait holds that receipt without its body
+    engine.errors.clear()
+    engine.detail["summary"]["spendUsd"] = 0.9
+    failing.append(OSError(errno.EIO, "the receipt does not read now") if fault == "temporary" else FileNotFoundError("gone"))
+    if fault == "temporary":
+        assert collect()[1] == "deferred"
+        failing.clear()
+    recovered, fact = collect()
+    assert fact == "collected" and recovered.quorum_contribution and recovered.raw_text == engine.final
+    assert (recovered.usage["cost_disclosed_usd"], "settlement" in recovered.usage) == (
+        (0.25, True) if fault == "temporary" else (0.9, False))
+    assert not ledger_rows(tmp_path) and len(engine.start_requests) == 1
+
+
 @pytest.mark.parametrize("interrupted", ["never", "late-pass", "explicit-collection"])
 def test_a_final_refused_for_good_still_lets_the_earlier_report_in(tmp_path, registered_review, interrupted):
     """The final is over the cap (413). Keep an earlier report read on a later pass even without a wait.
