@@ -136,6 +136,18 @@ def test_a_day_line_follows_one_room_and_sections_name_what_is_unknown(tmp_path:
     assert [(m["model"], m["calls"], m["cached_share"], m["first_requests"]) for m in cache["by_model"]] == [("acme::m1", 3, 0.095, 2)]
 
 
+def test_only_the_days_asked_for_get_a_line(tmp_path: Path) -> None:
+    """An offer accepted on another day tells nothing here: that day has no line, not a line of zeros."""
+    assert set(memory_report.report(make_root(tmp_path), "2026-12-06", "2026-12-06")["days"]) == {"2026-12-06"}
+
+
+def test_a_view_of_an_unknown_window_does_not_say_what_holds_the_room(tmp_path: Path) -> None:
+    result = memory_report.report(make_root(tmp_path), DAY, DAY, room="9")
+
+    assert result["days"][DAY]["room_receipts"] == 3
+    assert [row["receipts"] for row in result["starts"]["holding"]] == [2]  # nothing of the third was weighed or cut
+
+
 def test_the_whole_and_the_told_memory_are_two_series(tmp_path: Path) -> None:
     """Memory that outgrows the window starts a second figure; the first goes on, so growth never reads as a fall."""
     put(tmp_path / "logs" / "events.jsonl", [view("a", "integrator", 1, 0), view("b", "integrator", 1, 1, telling=90, day="2026-12-06")])
@@ -184,6 +196,15 @@ def test_folds_are_requests_with_the_outcomes_these_logs_hold(tmp_path: Path) ->
     assert folds["next_uncached_by_model"] == [{"model": "acme::m1", "requests": 1, "median": 500}]
     assert folds["next_call_missing"] == 1  # what follows the one that did not apply is no consequence of a fold
     assert folds["asked_again"]["after"]["calls"] == 0  # too early in their works to look equally far back
+
+
+def test_an_outcome_after_the_next_model_call_is_another_folds(tmp_path: Path) -> None:
+    """A fold is applied before the call that sees it: a checkpoint after that call says nothing of this one."""
+    put(tmp_path / "logs" / "tools.jsonl", [call("w", 1, "compact_context", {"keep_last_n": 0, "working_note": "n"})])
+    for minute, outcomes in ((2, {"applied": 1}), (4, {"not_in_these_logs": 1})):
+        (tmp_path / "logs" / "events.jsonl").unlink(missing_ok=True)
+        put(tmp_path / "logs" / "events.jsonl", [model_call("w", 3, 600, 100), outcome("w", minute, "applied", 300)])
+        assert memory_report.report(tmp_path)["folds"]["outcomes"] == outcomes
 
 
 def test_steady_reading_shows_no_difference_around_a_fold(tmp_path: Path) -> None:

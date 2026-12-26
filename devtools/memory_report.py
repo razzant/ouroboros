@@ -259,7 +259,8 @@ def _long_term(root: Path, inside, receipts: dict, broken: Counter) -> tuple[dic
             elif kind == "decision" and target in offers and target not in accepted:  # an offer precedes its decision
                 accepted.add(target)
                 decided["offers"] += inside(ts)
-                told[ts[:10]] += offers[target] if inside(ts) else 0
+                if inside(ts):  # a day outside the period gets no line, not even an empty one
+                    told[ts[:10]] += offers[target]
             if offer:
                 offers[record.get("id")] = words or 0
             if not inside(ts):
