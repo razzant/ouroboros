@@ -198,7 +198,7 @@ def test_memory_or_schemas_that_take_the_max_room_are_measured_without_advice(tm
     gate = fact["telling_need"]  # the gate's need, printed beside the ordinary one (owner 21.11.2026)
     assert fact["zero_need"] <= fact["window"] < gate <= fact["need"] and 0 < fact["telling"] <= fact["story"] + fact["room"]
     shown = plan.low_projection.system_content_json
-    assert (f"Low, temporarily, for the window; my human's mode is Max. The body map, my memory at the gate's level and the "
+    assert (f"Low for this window; my human's mode is Max. The body map, my memory at the gate's level and the "
             f"work's room need {gate:,}; the window holds {fact['window']:,}; short by {gate - fact['window']:,}. Only the "
             "window cuts my memory here; Low's own target does not bind. The host's measure of this start: window "
             f"{fact['window']:,}; the gate's need {gate:,}, short by ") in shown and "b" * 40_000 not in shown
@@ -211,9 +211,9 @@ def test_memory_or_schemas_that_take_the_max_room_are_measured_without_advice(tm
     assert f"(pages no part or account holds yet {fact['unfolded']:,})" in shown
     assert not any(words in shown for words in ("failure", "crowds the books out", "cannot make room", "did not fit beside", "Low with"))
     line = memory_facts(plan, "low")
-    assert f"beside a Max room of {fact['allowance']:,}; Low, temporarily, for the window, cause memory; " in line
+    assert f"beside a Max room of {fact['allowance']:,}; Low for this window, cause memory; " in line
     from ouroboros.context_view_facts import mode_words
-    assert mode_words(plan, "low") == ("low, temporarily, for the window (my human's mode: max); cause memory; "
+    assert mode_words(plan, "low") == ("low for this window (my human's mode: max); cause memory; "
                                        f"short {gate - fact['window']:,}")
     assert not any(words in line for words in ("may bring", "Folding", "failure"))
     # The fact rides in the receipt the task trace keeps, and a selection keeps the start's frame.
@@ -225,17 +225,17 @@ def test_memory_or_schemas_that_take_the_max_room_are_measured_without_advice(tm
 
 def test_a_max_start_the_window_took_to_nano_is_named_nano_in_its_facts(tmp_path, monkeypatch):
     """Review round 1 (Astra 4): the owner's shape at 92K leaves even the Low frame no room, so its Max start runs in
-    Nano; its captured facts name Nano, temporarily, for the window, never the Low words, while a start the window took
+    Nano; its captured facts name Nano for this window, never the Low words, while a start the window took
     to Low keeps them."""
     from tests import _memory_scale_fixture as scale
 
     nano = scale.build(tmp_path, monkeypatch)
     assert nano.initial_mode == "nano" and _fact(nano)["cause"] in ("crowded", "route")
     line = memory_facts(nano, "nano")
-    assert f"; Nano, temporarily, for the window, cause {mf.lowered_cause(_fact(nano))}" in line and "Low, temp" not in line
+    assert f"; Nano for this window, cause {mf.lowered_cause(_fact(nano))}" in line and "Low for" not in line
     core = _core()
     low = _start(core, _crowded_window(_fact(_start(core, 2_000_000, monkeypatch))), monkeypatch)
-    assert low.initial_mode == "low" and "; Low, temporarily, for the window, cause memory; " in memory_facts(low, "low")
+    assert low.initial_mode == "low" and "; Low for this window, cause memory; " in memory_facts(low, "low")
     # Review round 2 (Astra 4): a Low start a smaller route later takes to Nano names its captured build's mode.
     crowded = next(plan for plan in (scale.build(tmp_path, monkeypatch, window=window) for window in (
         300_000, 200_000, 150_000, 120_000, 100_000)) if plan.initial_mode == "low"
@@ -246,7 +246,7 @@ def test_a_max_start_the_window_took_to_nano_is_named_nano_in_its_facts(tmp_path
         tool_schemas=scale.tools(), start_mode="low", current_messages=crowded.messages_for("low"))
     assert taken.initial_mode == "nano" and taken.start == crowded.start == ("low", "memory")
     line = memory_facts(taken, "nano")
-    assert "; Low, temporarily, for the window, cause memory; " in line and "Nano, temp" not in line
+    assert "; Low for this window, cause memory; " in line and "Nano for" not in line
 
 
 def test_reprojected_restore_names_its_captured_build_not_an_unknown_original_start(monkeypatch):
@@ -271,16 +271,16 @@ def test_a_route_whose_window_cannot_hold_the_max_floor_is_a_disclosed_fact(tmp_
     assert fact["parts"][0][0] == "body map"  # largest first
     assert fact["telling_need"] >= fact["zero_need"] >= fact["floor_need"]  # the gate's need is printed for every cause
     shown = plan.low_projection.system_content_json
-    assert ("Low, temporarily, for the window; my human's mode is Max. With no memory and no tool schemas, the body map beside "
+    assert ("Low for this window; my human's mode is Max. With no memory and no tool schemas, the body map beside "
             f"the rest of this start (my core, the host's sections and the assignment) and the work's room need "
             f"{fact['floor_need']:,}; the window holds 200,000; short by "
             f"{fact['floor_need'] - 200_000:,}, a disclosed fact of this route: folding my memory or dropping tool schemas "
             "cannot make room here.") in shown and "may bring" not in shown
     line = memory_facts(plan, "low")
-    assert ("; Low, temporarily, for the window, cause route, a disclosed fact of this route: folding memory or dropping "
+    assert ("; Low for this window, cause route, a disclosed fact of this route: folding memory or dropping "
             "tool schemas cannot make room here") in line
     from ouroboros.context_view_facts import mode_words
-    assert mode_words(plan, "low").startswith("low, temporarily, for the window (my human's mode: max); cause route; short ")
+    assert mode_words(plan, "low").startswith("low for this window (my human's mode: max); cause route; short ")
 
 
 def test_a_directly_required_book_at_the_max_boundary_never_lowers_the_start(monkeypatch):
@@ -427,7 +427,7 @@ def test_three_causes_name_what_took_the_max_room(tmp_path, monkeypatch):
         # Review round 1 (Astra 5, Carbon 2): the facts row's shortfall names its basis, and only beside its own cause:
         # a cold restore's capture that lost its Max for another cause than the recorded one names none.
         basis = {"memory": "", "request": " with no memory", "route": " with no memory and no tool schemas"}[cause]
-        said = f"low, temporarily, for the window (my human's mode: max); cause {cause}"
+        said = f"low for this window (my human's mode: max); cause {cause}"
         assert mode_words(plan, "low") == f"{said}; short {mf.lowered_need(fact)[1] - fact['window']:,}{basis}"
         other = "memory" if cause == "route" else "route"
         assert mode_words(dataclasses.replace(plan, start=("low", other)), "low") == said.replace(cause, other)
@@ -893,3 +893,24 @@ def test_the_heaviest_record_opens_by_the_reader_the_ledger_prints(tmp_path):
     assert f"memory_read(node_id='{record['id']}')" in heaviest_rooms(kind_chars(snapshot)[2])
     assert "Old Main talk." in registry.execute("memory_read", {"node_id": record["id"]})
     assert "Old Main talk." in registry.execute(record["read"]["tool"], record["read"]["arguments"])
+
+
+def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls_itself_temporary():
+    """My human, 25 Dec 2026: the line named a Low of many weeks temporary and said nothing of what it left standing. It
+    now gives the time after which every row of this conversation is whole, in any mode, and only where one is not."""
+    from ouroboros.context_view_facts import mode_words
+    lane = [syn.spoken(n, "ouroboros", 900) for n in range(6)]
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=lane))
+
+    def said(*short, preferred="max", mode="low"):
+        level = mf.level_with(snapshot, mv.FULL_VIEW, [f"F2:{lane[n]['address']}" for n in short])
+        facts = mf.view_facts(snapshot, level, window_tokens=200_000, mode=mode, allowances={})
+        return mode_words(SimpleNamespace(preferred_mode=preferred, projection=lambda _mode: SimpleNamespace(memory_facts=facts)), mode)
+    after = "; this conversation stands whole since 2026-09-08 00:0{}Z"
+    assert said().startswith("low for this window (my human's mode: max)") and "whole" not in said()
+    assert said(0, 2) == said() + after.format(3)
+    assert said(1, preferred="low") == "low" + after.format(2) and said(preferred="low") == "low"
+    assert said(5) == said() + "; the newest row of this conversation does not stand whole"
+    # A saved start from before the fact was kept says nothing of it.
+    old = SimpleNamespace(preferred_mode="low", projection=lambda _mode: SimpleNamespace(memory_facts={"floor": {}}))
+    assert mode_words(old, "low") == "low"

@@ -405,6 +405,17 @@ def forms_text(forms, kinds=("sent", "retold", "host", "emergency")):
         kind, {}).items()) or "none") for kind in kinds if kind != "sent" or forms.get(kind))
 
 
+def talk_since(room, short):
+    """Since when every row of this conversation stands whole: the time of the first row after the newest one in ``short``
+    (addresses), "" when that is the last row of all, None when the whole conversation stands."""
+    lane, whole = room.get("lane1") or (), []
+    for row in reversed(lane):
+        if row["address"] in short and not row.get("immune"):
+            return mv._minute(whole[-1].get("ts") or "?") if whole else ""
+        whole.append(row)
+    return None
+
+
 def _conversation_sources(snapshot):
     sources = snapshot.__dict__.get("_conversation_sources")
     if sources is None:

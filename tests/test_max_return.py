@@ -1980,7 +1980,7 @@ def test_my_ask_beside_a_fold_in_my_last_tool_turn_is_answered_on_the_one_last_r
     assert "[ROUND_LIMIT]" in final.text and (final.mode, final.system) == ("low", moved.system)
     assert LONG in final.text and SHORT in final.text  # the fold did not apply
     assert (f"{TOLD} with compact_context mode:max, is not taken: the round limit ends the work before the tool boundary "
-            "that would apply the fold it came with. It stays Low, temporarily, for the window.") in final.text
+            "that would apply the fold it came with. It stays Low for this window.") in final.text
     assert _facts(final.rows) == _facts(moved.rows) and final.told == moved.told and rails == ["round_limit"]
     assert work.refused == [] and len(work.sent) == 3 and getattr(work.ctx, "_max_wish", None) is None
     assert "max_return" not in (getattr(work.ctx, "_pending_compaction", None) or {})
@@ -2176,7 +2176,7 @@ def test_the_round_limits_auto_max_goes_where_its_row_binds_or_its_low_is_the_ra
         assert all(any(message is kept for message in ctx.messages) for kept in (answer, signed))
         return
     line = (f"{TOLD} with compact_context mode:max, did not go on this attempt: the engine refused it before any "
-            "dispatch: it did not accept a continuation it carried. It stays Low, temporarily, for the window.")
+            "dispatch: it did not accept a continuation it carried. It stays Low for this window.")
     assert line in told and told.count(TOLD) == 1 and tool_ctx._max_wish is None
     if case == "timeout_repeat":
         assert result == (None, None) and later == []

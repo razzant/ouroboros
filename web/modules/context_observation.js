@@ -20,7 +20,7 @@ const at = (fact) => {
     return (Date.parse(stamp) || 0) + Number(fraction.slice(3, 6).padEnd(3, '0')) / 1000;
 };
 const identity = (fact) => `${fact.work}:${fact.task_attempt}:${fact.attempt_id}`;
-// A work the window took from the owner's Max runs in Low, temporarily, for the window, and is named Low; the owner's
+// A work the window took from the owner's Max runs in Low for this window, and is named Low; the owner's
 // choice stays Max beside it (`preferred_at_send`, owner 21.11.2026). Rows of 17-22 Nov 2026 named that state Max with
 // chapter maps (`applied` max, `books` maps): they read as Low. A row written since the books left every request
 // says `books` body_map; `whole`, `maps` and unmarked rows are from before, read in the words of their time (`causeOf`).

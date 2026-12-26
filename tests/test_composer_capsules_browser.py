@@ -1237,7 +1237,7 @@ def test_a_project_rooms_context_reads_only_its_own_root_works(direct_server_wit
             browser.close()
 
 
-# What the capsule says for a work the window took from the owner's Max (Low, temporarily, for the window, owner
+# What the capsule says for a work the window took from the owner's Max (Low for this window, owner
 # 21.11.2026; the row is one of 17-22 Nov that named it Max with chapter maps), and for Low's missed target where Low
 # is chosen (owner 15.11.2026, 3A), at the owner's two desk widths of the transcript and on a phone.
 WORDS = """() => {
