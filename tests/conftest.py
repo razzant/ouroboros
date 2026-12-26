@@ -97,7 +97,7 @@ pytest_plugins = ["tests.browser_lane", "tests.ci_evidence", "tests.default_lane
 from tests._shared import (  # noqa: E402
     _PROVIDER_CATALOG_PRISTINE, _provider_catalog_snapshot, _restore_provider_catalog, offline_provider_catalog,
 )
-from tests import _test_folders  # noqa: E402
+from tests import _own_signals, _test_folders  # noqa: E402
 
 
 def _provider_catalog_class():
@@ -412,9 +412,9 @@ def _install_pytest_child_isolation() -> None:
             kwargs["env"] = _isolated_child_env(os.environ if kwargs.get("env") is None else kwargs["env"])
             env = kwargs["env"]
         if positional:
-            positional[0] = bounded_test_command(positional[0], env)
+            positional[0] = bounded_test_command(_own_signals.command(positional[0]), env)
         elif "args" in kwargs:
-            kwargs["args"] = bounded_test_command(kwargs["args"], env)
+            kwargs["args"] = bounded_test_command(_own_signals.command(kwargs["args"]), env)
         _ORIGINAL_POPEN_INIT(self, *positional, **kwargs)
         _test_folders.note_child(self, positional, kwargs)
 
@@ -822,6 +822,7 @@ def pytest_sessionstart(session):  # noqa: ARG001
     os.environ[NESTED_WORKERS_ENV] = "1"
     _bind_pytest_runtime_roots()
     _install_pytest_child_isolation()
+    _own_signals.install()
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     session.config._ouroboros_initial_mock_pollution = _mock_pollution_files(repo_root)
 
@@ -874,6 +875,7 @@ def pytest_unconfigure(config):  # noqa: ARG001
     # Keep child isolation active through every session-finish hook; some tests
     # exercise that hook directly before the real pytest session has ended.
     _restore_pytest_child_isolation()
+    _own_signals.remove()
 
 
 _PHASE_EVENT_LOOPS = pytest.StashKey()
