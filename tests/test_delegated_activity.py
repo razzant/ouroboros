@@ -828,11 +828,13 @@ def _shown(rows):
 
 
 def _server_bus(monkeypatch):
+    from ouroboros import server_liveness
     from supervisor import workers
     from supervisor.event_observation import ObservedEventQueue
 
     bus = ObservedEventQueue()
     monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: bus)  # the server's bus, for every handler
+    monkeypatch.setattr(server_liveness, "SUPERVISOR_EVENT_BATCH_MAX_SEC", 10)  # a slow machine ends no pass of ``_drain``
     return bus
 
 

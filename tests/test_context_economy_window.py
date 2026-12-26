@@ -1559,7 +1559,7 @@ def test_a_presend_low_fold_publishes_only_the_necessary_concessions(main_call, 
     # parts, the same head and story, rooms notice, ...]: the notice is the first item after the leading system ones.
     assert len(json.dumps(low[0])) < len(json.dumps(first[0]))
     note = next(row["content"] for row in low if row["role"] != "system")
-    assert f"Low cuts for the window ({window} tokens)." in note  # Low, temporarily, for the window (owner 21.11)
+    assert f"Low cuts for the window ({window} tokens)." in note  # Low for this window (owner 21.11)
     assert "does not hold all of my memory" not in note and "cannot hold" not in note
     # The task's trace keeps the fact of the Low view sent, not the whole Max view of its start: a writer reads
     # what the request actually showed only by address.

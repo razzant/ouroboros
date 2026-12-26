@@ -16,8 +16,8 @@ naming one checklist item, a severity and a reason; ``[]`` + NO_FINDINGS is a cl
 that said nothing about an item still counts for what it said. Which items block is the checklist's
 rule, not the reviewer's word: the severity policy (``skill_review_status.skill_severity_policy``) is
 applied while the answers are parsed, before the verdict is read. A retrieving seat reads the frozen
-copy in place (pasted whole when its first send holds it); a packet seat receives the payload inline
-when it fits its budget, else the file index and a plain "not delivered" statement — never a chunk.
+copy in place (pasted whole when its first send holds it); a packet seat receives the payload inline,
+never a chunk or a mere list of files: when it does not fit one request, that seat is not asked at all.
 """
 
 from __future__ import annotations
@@ -115,8 +115,7 @@ def skill_contract_words() -> Tuple[list, list, list]:
            *governance.SKILL_REQUIRED_CHAPTERS, governance.SKILL_PLUGIN_API_PATH, *governance.SKILL_PLUGIN_API_FACTS,
            governance.SKILL_UI_VALIDATION_PATH, *governance.SKILL_UI_FACTS]
     packet = [SKILL_USER_TURN, triad_stable_head(SKILL_LAYER, ""), _packet_prompt("⟨stable⟩", "⟨body⟩", "⟨dynamic⟩"),
-              _PAYLOAD_INLINE.format(content_hash="⟨hash⟩", address="the frozen copy"),
-              _PACKET_NOT_DELIVERED.format(content_hash="⟨hash⟩", count=1, chars=1), payload_index((("⟨path⟩", "⟨sha⟩", 1),), "⟨hash⟩")]
+              _PAYLOAD_INLINE.format(content_hash="⟨hash⟩", address="the frozen copy")]
     addresses = [address.format(view="⟨view⟩") for address in _ADDRESS.values()]
     retrieving = [_PAYLOAD_POLICY, *(_PAYLOAD_INLINE.format(content_hash="⟨hash⟩", address=address) for address in addresses),
                   *(_PAYLOAD_SOURCES.format(content_hash="⟨hash⟩", address=address, reason=reason) for address in addresses
@@ -614,11 +613,10 @@ _ADDRESS = {"native": ('your workspace root (`root="active_workspace"`, the defa
             "session": "the absolute folder {view}"}
 _UNCHANGED_NOTE = "Unchanged since the previous verdict (one read away, not owed): "
 _PAYLOAD_POLICY = "skill_frozen_payload_v2"
-_PACKET_NOT_DELIVERED = (
-    "## Skill payload — NOT delivered\n\n"
-    "The payload bound to content hash {content_hash} ({count} files, {chars:,} chars) exceeds this seat's packet "
-    "budget and was NOT delivered; this seat has no tools to read it. The index below names every file. Judge only "
-    "what the manifest and the index show, say plainly what you could not read, and mark nothing you did not see.\n\n")
+_TOO_LARGE_FOR_PACKET = (
+    "With the review rules this skill's files are about {tokens:,} tokens, over the {limit:,} that one request may hold. "
+    "A Packet reviewer cannot open files itself, so they were not sent to {seats}. Name only ticked reviewers that read "
+    "the work themselves, or change who reviews in Settings › Agents.")
 
 
 # Why a retrieving seat is sent the index instead of the pasted payload.
@@ -717,7 +715,7 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
                          review_rebuttal: str = "") -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
     """The skill wave assembled for ``review._dispatch_unified_review`` WITHOUT dispatching anything, in
     ``review._prepare_unified_review``'s return shape: every seat of the composed panel answers the one skill
-    question; a packet seat receives the payload inline when it fits (else the index, disclosed), a retrieving
+    question; a packet seat receives the payload inline and is withheld when it does not fit, a retrieving
     seat its own brief over the frozen copy with the required-source manifest."""
     from ouroboros.review_checking import SUBJECT_WORKTREE, wave_checking_source, writable_seat
     from ouroboros.review_execution import ReviewRouteKind
@@ -741,7 +739,20 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
         return None, f"⚠️ REVIEW_BLOCKED: the Skill Review Checklist section could not be loaded — {exc}", True
     row_plan["parts"] = [(PART_SKILL,)] * len(row_plan["models"])
     assigned_plan = row_plan
-    row_plan, withheld, refusal = skill_credential_admission(assigned_plan)
+    data_root = review_drive_root(ctx)
+    governance_root = pathlib.Path(subject.spec.governance_root)
+    skill = subject.loaded
+    change = change_since(ledger_root(ctx), skill, subject) if skill is not None and not subject.candidate else None
+    too_large, toolless = "", [str(seat) for index, seat in enumerate(row_plan["slot_ids"]) if not row_plan_retrieves(row_plan, index)]
+    if toolless:
+        governance = governance_context(governance_root, surface=SKILL_SURFACE, delivery="packet",
+                                        checklist_section_text=rubric, layer=SKILL_LAYER, manifest_facts=subject.manifest_facts)
+        stable, dynamic = _brief(rubric, governance, subject, drive_root=data_root, change=change, goal=goal, scope=scope,
+                                 review_rebuttal=review_rebuttal)
+        body = f"{_PAYLOAD_INLINE.format(content_hash=subject.tree_sha, address='the frozen copy')}{subject.payload_text}"
+        if (tokens := estimate_tokens(stable + dynamic + body)) > REVIEW_PROMPT_TOKEN_BUDGET:
+            too_large = _TOO_LARGE_FOR_PACKET.format(tokens=tokens, limit=REVIEW_PROMPT_TOKEN_BUDGET, seats=", ".join(toolless))
+    row_plan, withheld, refusal = skill_credential_admission(assigned_plan, too_large)
     ctx._triad_withheld_seat_records = withheld
     if refusal:
         ctx._last_triad_raw_results = withheld
@@ -749,10 +760,6 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
         return {"row_plan": row_plan, "assigned_plan": assigned_plan, "dispatch_refusal": refusal}, refusal["message"], True
     count = len(row_plan["models"])
     row_plan["severity_policy"] = dict(subject.severity_policy)
-    data_root = review_drive_root(ctx)
-    governance_root = pathlib.Path(subject.spec.governance_root)
-    skill = subject.loaded
-    change = change_since(ledger_root(ctx), skill, subject) if skill is not None and not subject.candidate else None
     routes = list(row_plan.get("routes") or [])
     accesses = list(row_plan.get("session_accesses") or []) + [""] * count
     seats = [SimpleNamespace(route=route, session_access=access) for route, access in zip(routes, accesses)]
@@ -762,22 +769,12 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
     delivery: Dict[str, Any] = {"seats": {}, "governance": {}}
     prompt, stable_prefix_len, governance_manifest = "", 0, []
     if packet:
-        governance = governance_context(governance_root, surface=SKILL_SURFACE, delivery="packet",
-                                        checklist_section_text=rubric, layer=SKILL_LAYER, manifest_facts=subject.manifest_facts)
-        stable, dynamic = _brief(rubric, governance, subject, drive_root=data_root, change=change, goal=goal, scope=scope,
-                                 review_rebuttal=review_rebuttal)
-        inline = f"{_PAYLOAD_INLINE.format(content_hash=subject.tree_sha, address='the frozen copy')}{subject.payload_text}"
-        fits = estimate_tokens(stable + dynamic + inline) <= REVIEW_PROMPT_TOKEN_BUDGET
-        body = inline if fits else (_PACKET_NOT_DELIVERED.format(
-            content_hash=subject.tree_sha, count=len(subject.files), chars=len(subject.payload_text))
-            + payload_index(subject.files, subject.tree_sha))
         prompt = _packet_prompt(stable, body, dynamic)
         stable_prefix_len = len(stable)
         governance_manifest = list(governance.manifest)
         delivery["governance"]["packet"] = _governance_summary(governance.manifest)
         for index in packet:
-            delivery["seats"][str(slot_ids[index])] = {"delivery": "packet", "form": "inline" if fits else "not_delivered",
-                                                       "brief_chars": len(prompt)}
+            delivery["seats"][str(slot_ids[index])] = {"delivery": "packet", "form": "inline", "brief_chars": len(prompt)}
     tasks, policies, roots, shas = [""] * count, [None] * count, [""] * count, [""] * count
     texts: Dict[str, str] = {}
     manifests: List[Dict[str, Any]] = []
@@ -879,6 +876,8 @@ def reviewer_access_refusal(result: Dict[str, Any]) -> Tuple[str, str, str]:
     if result.get("state") == "pending" or result.get("aggregate") in {"PASS", "FAIL"}:
         return "", "", ""
     refusal = result.get("dispatch_refusal") or {}
+    if refusal.get("kind") == "payload_too_large":  # a seat withheld for its size beside others that failed is not why
+        return "payload_too_large", str(refusal.get("message") or ""), "agents"
     reasons = [(refusal.get("kind"), refusal.get("message"))]
     reasons.extend((row.get("failure_code"), row.get("reported_cause")) for row in result.get("rows") or []
                    if not row.get("additional"))

@@ -215,11 +215,13 @@ def _in_doubt(root: Any, rules: Iterable[str], names: Sequence[str], new: set[st
     if not names:
         return set()
     raw, _ = bounded_git(root, "var", "GIT_CONFIG_GLOBAL", deadline=deadline, ok=(0, 1, 129))  # 1: none, 129: unknown
-    include = [part for file in raw.decode("utf-8", "surrogateescape").splitlines() if file
-               for part in ("-c", f"include.path={file}")]
+    files = [file for file in raw.decode("utf-8", "surrogateescape").splitlines() if file]
+    # Git includes no relative file from here: one alone, as Windows' null device (``nul``), is read by ``--global``.
+    alone = len(files) == 1 and not (files[0].startswith("/") or os.path.isabs(files[0]))
+    include = [] if alone else [part for file in files for part in ("-c", f"include.path={file}")]
     _, errors = bounded_git(root, *include, "config", *(() if include else ("--global",)), "--get", "core.excludesFile",
                             deadline=deadline, ok=(0, 1, 128))  # 128: a closed one, or there is no HOME
-    if include and "fatal: " in errors:
+    if files and ("fatal: " in errors or alone and "warning: unable to " in errors):
         return set(names)
     rules = {*rules, *_rules_unread(errors)}
     links = {rule for rule in rules if not (rule.startswith("../") or os.path.isabs(rule))} - set(names)

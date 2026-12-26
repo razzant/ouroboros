@@ -391,7 +391,7 @@ export function initSettings(ctx = {}) {
                 if (landedBy) levels.slice(0, at + 1).forEach((level) => { level.jump = landedBy; });
                 try {
                     if (!target || at >= 0) closeLevels(target ? at + 1 : 0, { row });
-                    else go(target, { row, fresh: true });
+                    else go(target, { row, fresh: true, view: options.view });
                 } finally { landedBy = null; }
             } });
         } finally { opening = false; }

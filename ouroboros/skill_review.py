@@ -576,7 +576,7 @@ def continue_skill_review(ctx: Any, skill_name: str, *, reference: Any, continue
 def publish_skill_review_refusal(ctx: Any, code: str, text: str) -> str:
     from ouroboros.tools.tool_result import TOOL_CODE_SPECS, ToolResult, _publish_tool_result
 
-    code = {"missing_credential": "SKILL_REVIEW_AUTH_REQUIRED",
+    code = {"missing_credential": "SKILL_REVIEW_AUTH_REQUIRED", "payload_too_large": "LEGACY_UNAVAILABLE",
             "connection_unavailable": "SKILL_REVIEW_CONNECTION_UNAVAILABLE"}.get(code, code)
     return _publish_tool_result(ctx, ToolResult(status=TOOL_CODE_SPECS[code].status, code=code, text=text))
 

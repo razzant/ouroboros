@@ -938,8 +938,8 @@ def _handle_skill_preflight(
     # .txt/.md, or all validators skipped) is tolerated; the skill review stays
     # authoritative. A real syntax error (rc > 0) on any non-skipped file blocks.
     # A file count beyond the syntax-check headroom is a DEGRADED note, NOT a block: the
-    # skill review judges every file (a packet seat gets the whole payload when it fits, else its
-    # index and a NOT-delivered statement; retrieving seats read the frozen copy), so a preflight file-count cap must not
+    # skill review judges every file (a packet seat gets the whole payload or is not asked;
+    # retrieving seats read the frozen copy), so a preflight file-count cap must not
     # re-introduce the hard gate the token budget replaced. omitted files are surfaced below.
     overall_ok = (
         all(f.get("ok") for f in manifest_findings)
@@ -982,9 +982,9 @@ def _handle_skill_preflight(
     if omitted_count:
         notes.append(
             f"{omitted_count} file(s) beyond the {_PREFLIGHT_HARD_FILE_LIMIT}-file syntax-check headroom "
-            "were not individually syntax-checked; the skill review still judges every file (a payload "
-            "too large for a packet seat is named NOT delivered beside its index; retrieving seats read "
-            "the frozen copy) and remains authoritative."
+            "were not individually syntax-checked; the skill review still judges every file (a Packet "
+            "reviewer is asked only when they all fit in its one request; reviewers with tools read the "
+            "frozen copy) and remains authoritative."
         )
     if notes:
         # Surface the degradation explicitly (no silent skip): the skill review
