@@ -1983,8 +1983,9 @@ def test_a_copy_without_a_repository_goes_on_the_receipt_it_has_unread(tmp_path,
     root, area = _orphaned(tmp_path, first=lambda copy: ((copy / "candidate.txt").write_bytes(b"edited\n"),
                                                          rc._capture_locked(tmp_path / "data", TASK, "op-1", release=False)))
     _custody(monkeypatch)
-    monkeypatch.setattr("ouroboros.workspace_residual._frozen_work", _boom)
-    assert rp.prune_review_checkouts(root, {TASK})["released"] == 1 and not area.exists()
+    asked = []
+    monkeypatch.setattr("ouroboros.workspace_residual._frozen_work", lambda *copy: asked.append(copy) or {})
+    assert rp.prune_review_checkouts(root, {TASK})["released"] == 1 and not area.exists() and not asked
     assert "M\tcandidate.txt" in rc._receipt(root, TASK, "op-1")["changed"]
 
 
