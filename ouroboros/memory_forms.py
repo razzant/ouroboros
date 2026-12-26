@@ -568,8 +568,9 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
                 left -= first[pair] + rest.get(whole, 0)
             if left < 0:
                 break
-        current = restore(snapshot, table, taken, added, min(target, current + half), current, level, measure, price, first)
+        half += current
         current = restore(snapshot, table, taken, added, target, current, level, measure, price, firm)
+        current = restore(snapshot, table, taken, added, min(target, half), current, level, measure, price, first)
     queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, fits or apart, apart)
     def in_order(piece):  # a telling that comes back inside my story
         step, ident = piece[0][0]

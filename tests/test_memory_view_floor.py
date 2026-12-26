@@ -399,6 +399,23 @@ def test_a_message_of_my_humans_that_the_whole_room_would_hold_never_stands_by_a
     assert replies > 3
 
 
+def test_a_view_that_narrows_keeps_what_stood_whole_before_the_first_words_of_newer_messages():
+    """A running work shows eight old short messages whole and two newer long ones by their first words. When it narrows to
+    what holds the eight and no more, the two go to their addresses: first words came back first, and three of the eight,
+    which have no form between, stood by bare addresses."""
+    groups = [syn.conversation(20 + i, words=1, word_chars=111 if i < 8 else 3_000, owner=True) for i in range(10)]
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 1_600) for i in range(12)]), conversations=groups)
+    words = [group["rooms"][0]["words"][0] for group in groups]
+    level = mf.level_with(snapshot, mv.FULL_VIEW, [f"F7:{word['id']}" for word in words[8:]], owner_note=True)
+    least = mf.fit_memory_view(snapshot, frame(0), kept=level)
+    assert all("bare:" + word["id"] in dict(least.addressed)["F7"] for word in words)
+    need = sum(tokens_of_line(word["line"]) - tokens_of_line(owner_pointer(word)) for word in words[:8])
+    for spare in (10, 40, 70):
+        narrowed = mf.fit_memory_view(snapshot, frame(tokens(snapshot, least) + math.ceil(need) + spare), kept=level)
+        gone = dict(narrowed.addressed).get("F7", ())
+        assert not {word["id"] for word in words[:8] if "bare:" + word["id"] in gone}, (spare, gone)
+
+
 def test_the_two_turns_of_my_humans_words_count_their_need_once():
     """Both turns hold the same messages. Counted twice, what they need made every other part look smaller, and the newest
     reply, larger than that part, had to wait behind two older and shorter ones, which took its room."""
