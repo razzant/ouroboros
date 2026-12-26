@@ -2759,6 +2759,10 @@ voice… lists Automatic (a voice on this device) and every voice, "On
 this device" only when the browser marks it local, otherwise "Online voice".
 
 Live Conversation keeps the glass wave, phone controls and collapsed transcript.
+The call's status line says "Speaking" from an answer's first sound to its end,
+pauses included; after about a second of silence inside it, a person who talks
+is shown instead. An interruption shows in the next frame. The clock and the
+start of the wave keep their place as the speaker changes.
 Talk occupies empty Send only when Calls (beta) is enabled and the server confirms
 the selected engine is loaded and its credential grants are current. Until a page's
 first read answers, the answer this device last got stands from the first frame; a

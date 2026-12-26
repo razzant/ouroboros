@@ -25,7 +25,7 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
-                                    take_last_forms, work_room_replies, by_turns)
+                                    take_last_forms, work_room_replies, by_turns, idle_addresses)
 from ouroboros.memory_form_facts import addressed_text, forms_text
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
@@ -690,6 +690,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                         forced.discard(form)
     if final is not None and physical is not None:
         take_last_forms(table.last, taken, min(physical, measure(kept) - final), level, measure, forced)
+    for pair in idle_addresses(snapshot, taken, old) if form not in taken else ():  # no range came: the row itself is shorter
+        taken.discard(pair)
     return level(taken)
 
 
