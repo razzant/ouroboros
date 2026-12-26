@@ -964,6 +964,26 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
                    if isinstance(row.get("content"), list) and isinstance(row["content"][0], dict))
 
 
+def test_a_turn_saved_with_its_picture_before_its_answer_folds_whole(main_loop):
+    """A work saved before a batch's answers came first resumes with the picture between the call and its answer. The
+    next request puts the answer first, as the send did already (``context_renewal.notes_as_input``), so one fold takes
+    the turn and its picture. Without it the picture folded alone, and the note in its place kept the call and its answer
+    apart for the rest of the work."""
+    f, caption = main_loop, "[image: shot.png; original: /kept/shot.png]"
+    picture = {"role": "user", "content": [{"type": "text", "text": caption}, {
+        "type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}, "_caption": caption,
+        "_source_path": "/kept/shot.png"}]}
+    saved = [call("view_image", {"path": "shot.png"}, "look"), picture,
+             {"role": "tool", "tool_call_id": "look", "content": "Attached."}]
+    f.messages = [*f.messages, *deepcopy(saved)]
+    f.run([call("compact_context", {"inspect": True}, "inspect"), call("compact_context", {
+        "working_note": "The shot shows a login form.", "keep_last_n": 0}, "fold"), {"content": "done"}])
+    shown = [[row.get("tool_call_id") or (row.get("tool_calls") or [{}])[0].get("id") or (
+        "picture" if caption in json.dumps(row.get("content")) else None) for row in kwargs["messages"]] for kwargs in f.inputs]
+    assert [place for place in shown[0] if place] == ["look", "look", "picture"]
+    assert f.ctx._context_view_receipt["status"] == "applied" and not {"look", "picture"} & set(shown[-1])
+
+
 def _plain(rows):
     """A request's rows as a provider's cache compares them: the host's cache marks and text-block wrapping aside."""
     def row(message):
