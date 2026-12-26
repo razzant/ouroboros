@@ -7,12 +7,14 @@
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { boundActivityPreview, cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
+import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFact, readCandidateRemainder, renderLiveCardMeta,
     TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
-import { anchorCard, placedAttempt, referencesTaskOnly } from './chat_row_placement.js';
+import { anchorCard, answeredBy, attemptOf, childEndingSlot, compatibleAttempt, lendEarlierWords, noteChildFailure,
+    referencesTaskOnly, sameTelling, selectedChildAttempt } from './chat_row_placement.js';
+export { attemptOf, childFailureLine } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
 import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
-import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
+import { childCauseFacts, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
@@ -22,7 +24,7 @@ import { measure } from './layout_batch.js';
 import { noteRouting } from './model_routing.js';
 import { captureLiveCardPhaseState, observeChildStart, restoreLiveCardPhaseState, retireUnstartedAttempt, setLiveCardPhase, updateLiveCardCount } from './task_phase_chip.js';
 import { apiFetch, fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
-import { CHILD_REPORT_PARTS, childEndingSlot } from './chat_history_replay.js';
+import { CHILD_REPORT_PARTS } from './chat_history_replay.js';
 import { tr } from './i18n.js';
 
 function handoverAttempt(detail) {
@@ -195,13 +197,14 @@ export async function readLineFull(item, summarize) {
     return true;
 }
 
-/** A saved detail can fill each cut separately, for its own attempt and, where stated, the final that this line copies. */
+/** A saved detail can fill each cut separately, for its own attempt and, where stated, the final that this line copies. Where either side
+ *  names no attempt, only the line's own words prove it. */
 function savedChildReport(item, basis, data, summarize) {
     const { report: held, fullRef } = item;
     const attempt = attemptOf(data, true);
-    if (!held || !data || String(data.task_id || fullRef) !== fullRef || attempt !== held.attempt) return false;
+    if (!held || !data || String(data.task_id || fullRef) !== fullRef || !compatibleAttempt(attempt, held.attempt)) return false;
     const { report: saved, childCause } = summarize({ ...data, task_attempt: attempt, subagent_event: data.status, task_id: fullRef }, fullRef) || {};
-    if (held.copied && held.copied !== saved?.copied) return false;
+    if (held.copied && held.copied !== saved?.copied || (attempt == null || held.attempt == null) && !sameTelling(saved, held)) return false;
     const parts = CHILD_REPORT_PARTS.filter(part => saved?.[part] && !saved[`${part}Cut`]);
     item.fetchedParts = { ...item.fetchedParts, ...Object.fromEntries(parts.map(part => [part, saved[part]])) };
     item.fetchedCause = { ...basis, ...childCause };
@@ -238,8 +241,6 @@ export function hydrateRevealedChildren(record, records, hydrate) {
 }
 
 // A read can name a failure beside a published report, add words a closed card lacks or, dated, revise its ending by that date. Another attempt's cannot.
-const selectedChildAttempt = record => Math.max(record.cardAttempt ?? -1, record.childAttempt ?? -1,
-    attemptOf(record.answerRow) ?? -1);
 export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) {
     const attempt = attemptOf(detail, true) ?? -1;
     if (!record?.isSubagent || detail?.task_id !== id || !isTerminalTaskDetail(detail)
@@ -255,48 +256,12 @@ export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) 
         ts: detail.terminal_time?.occurred_at || detail.updated_at || detail.ts }, false, () => record)));
 }
 
-function noteChildFailure(record, evt, summary) {
-    const selected = selectedChildAttempt(record), failure = summary.childFailure;
-    // An unnumbered end names no attempt's failure; words that name no cause (priority 0) it may say of the card's own.
-    const attempt = attemptOf(evt) ?? (failure?.priority === 0 ? selected : -1);
-    if (!summary.terminal || attempt < selected) return;
-    if (failure === undefined || record.childFailure?.attempt !== attempt) record.childFailure = null;
-    if (evt.result || evt.trace_summary) record.childReport = attempt;
-    if (failure && failure.priority >= (record.childFailure?.priority || 0)) {
-        record.childFailure = { attempt, priority: failure.priority, source: failure.source };
-    }
-}
-
-/** Whether the child's own answer on its card stands for this attempt: one that names no other, nor was placed under it. */
-const answeredBy = (record, attempt) => {
-    const answer = record.answerRow, placed = placedAttempt(answer);
-    return Boolean(answer) && ((placed == null ? attemptOf(answer) : attemptOf(answer, true) ?? placed) ?? attempt) === attempt;
-};
-const reportedBy = (record, attempt) => record.childReport === attempt || answeredBy(record, attempt);
-
-/** The ending that stands says no more than that no cause was recorded: an older frame or a read of the same attempt lends
- *  the card's line the report or the error it brings. Answers whether the line now says it. */
-function lendEarlierWords(record, { report, childFailure: failure, phase, activityPreview, activityLead }, attempt) {
-    const selected = selectedChildAttempt(record), held = record.childFailure;
-    if (!report || (attempt ?? -1) !== selected || held?.attempt !== selected || held.priority !== 0
-            || reportedBy(record, selected) || record.phaseEl?.dataset.phase !== phase) return false;
-    if (report.result || report.trace) record.childReport = selected;
-    if (failure?.priority) record.childFailure = { attempt: selected, priority: failure.priority, source: failure.source };
-    Object.assign(record, { collapsedActivity: boundActivityPreview(activityPreview || ''), collapsedActivityLead: activityLead || '' });
-    return true;
-}
-
-export function childFailureLine(record) {
-    const failure = record.childFailure, attempt = selectedChildAttempt(record);
-    // Words that name no cause are said last: the attempt's own report, a row or a result, stands before them.
-    const reported = reportedBy(record, attempt);
-    return record.isSubagent && record.finished && record.phaseEl?.dataset.phase !== 'done'
-        && failure?.attempt === attempt && (failure.priority || !reported) ? childFailureText(failure.source) : null;
-}
-
 export const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);
 
-// On an unnumbered notice, the host projects these facts with the current attempt's clock, beside the older words.
+// On an unnumbered notice, the host projects these facts with the current attempt's clock, beside the older words. They are
+// the notice's own ending unless that clock is later than the notice.
+const showsLaterEnding = row => row.system_type === 'subagent_terminal_notice' && attemptOf(row, true) == null
+    && isoMicros(row.terminal_time?.occurred_at) > isoMicros(row.ts);
 const projectedNoticeFacts = (row, strip = false) => Object.fromEntries([
     'task_terminal_status', 'outcome_phase', 'outcome_final', 'outcome_axes', 'reason_code', 'cancel_origin',
     'completion_notice', 'finalization_recovery', 'terminal_delivery', 'delegated_runs_unreconciled',
@@ -317,15 +282,13 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         }
         const rawTs = tsValue || new Date().toISOString();
         const attempt = attemptOf(evt, true);
-        const projected = evt.system_type === 'subagent_terminal_notice' && attempt !== attemptOf(evt);
-        const facts = { task_attempt: attempt, ...(projected && projectedNoticeFacts(evt, true)) };
+        const facts = { task_attempt: attempt, ...(showsLaterEnding(evt) && projectedNoticeFacts(evt, true)) };
         let summary = summarizeSubagentCardFrame(evt, childId, facts, rawTs);
         if (!summary) return false;
         const record = getSubagentCardRecord(childId, parentId, role, rawTs);
         anchorCard(record, rawTs);
-        const current = !evt.enrichChildOutput && (attempt == null && (!summary.terminal || !summary.report && !record.finished)
-            || (attempt ?? -1) >= selectedChildAttempt(record));
-        const slot = childEndingSlot(record, attempt, rawTs, current, summary, answeredBy(record, attempt));
+        const current = !evt.enrichChildOutput && (attempt ?? Infinity) >= selectedChildAttempt(record);
+        const slot = childEndingSlot(record, attempt, rawTs, current, summary, answeredBy(record, attempt), evt.concludesTask);
         if (!slot) { observeChildStart(record, evt); record.paintMeta?.(); return false; }
         const filled = slot.childCauseTs && write({ ...evt, enrichChildOutput: true }, rawTs);  // an older frame's words fill its line first
         if (slot.lentCause) summary = summarizeSubagentCardFrame(evt, childId, { ...facts, ...slot.lentCause }, rawTs);
@@ -363,6 +326,8 @@ export function terminalChildFrame(childId, info, evt, phase = taskTerminalPhase
         ...Object.fromEntries(['result', 'trace_summary', 'error'].filter((key) => evt[key]).map((key) => [key, evt[key]])),
         ...cardMetaKeys(evt),
         task_attempt: attempt, enrichChildOutput: evt.enrichChildOutput,
+        // Never one attempt's notice: the task's own end, which a page may tell on an older row.
+        concludesTask: true,
         // The host projects the selection from the frozen snapshot, in history and in a missed frame's detail.
         requested_executor_route: selectedRoute(evt.requested_executor_route) || undefined,
         execution_evidence: evt.execution_evidence || evt.subagent_envelope?.execution_evidence,
@@ -461,18 +426,6 @@ export function historicalTerminalFacts(row) {
         ...(sameAttempt && Object.fromEntries(ENDING_WORDS.filter(key => row[key] != null).map(key => [key, row[key]]))) };
     if (sameAttempt && row.suggested_name != null) takeOwnTimeTitle(facts, row);
     return facts;
-}
-
-export function attemptOf(row, sourceOnly = false) {
-    const witness = row?.terminal_time?.attempt;
-    // The normal supervisor task_done frame names its physical owner instead of flattening its ordinal.
-    const owner = row?.execution_owner;
-    const ownerAttempt = row?.task_id && owner?.task_id === row.task_id ? owner.task_attempt : undefined;
-    // A child's words saved without an end name the attempt whose ending their page shows on them (CLIENT_CONTRACT §5).
-    // A projected clock (or outcome_attempt on legacy words) names today's ending, never the older report.
-    return [row?.task_attempt, row?._attempt, !sourceOnly && witness?.task_attempt, !sourceOnly && witness?._attempt,
-        ownerAttempt, !sourceOnly && row?.outcome_attempt]
-        .find(attempt => Number.isSafeInteger(attempt) && attempt >= 0);
 }
 
 // The known minimum's mark changed: the folded row and the count the card's line reads say it at once, alike. A row
@@ -927,14 +880,14 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
     for (const row of rows) {
         const id = row.task_id;
         const own = row.historical_terminal;
-        const notice = row.system_type === 'subagent_terminal_notice';
+        const notice = row.system_type === 'subagent_terminal_notice', later = showsLaterEnding(row);
         const projected = attemptOf(notice ? { ...row, outcome_attempt: undefined } : row);
-        const rowAttempt = (notice ? attemptOf(row, true) : projected) ?? attemptOf(row.task_outcome);
+        const rowAttempt = (later ? undefined : projected) ?? attemptOf(row.task_outcome);
         const current = attemptOf(row.current_outcome) < rowAttempt ? null : row.current_outcome;
         const outcome = current || row.task_outcome;
         const outcomeAttempt = attemptOf(outcome);
         // A numbered publication and an unnumbered current result are different too; only two legacy unknowns share.
-        const fromOtherAttempt = current ? rowAttempt !== outcomeAttempt : notice && rowAttempt !== projected;
+        const fromOtherAttempt = current ? rowAttempt !== outcomeAttempt : later;
         if (['finalizing', 'unfinished'].includes(row.task_phase) ||
             (row.outcome_final === false && !(fromOtherAttempt && row.current_outcome))) continue;
         const stated = outcome?.task_terminal_status || outcome?.status || outcome?.outcome_axes?.lifecycle?.status
