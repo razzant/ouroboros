@@ -267,7 +267,7 @@ def test_a_conversation_waits_while_words_where_i_spoke_are_open_and_never_for_a
     snapshot = view(tmp_path)
     facts, shown = snapshot.waiting["conversations"], line(snapshot)
     assert facts["count"] == len(owed(snapshot.conversations)) and "conversations whose words no page holds" in shown
-    # How much stays untold in all, which the three largest do not add up to; a view saved without it prints none.
+    # The size of all their open rows, which the three largest do not add up to; a view saved without it prints none.
     assert facts["chars"] == sum(item["chars"] for item in owed(snapshot.conversations)) > 0
     assert f"conversations whose words no page holds {facts['count']}, ~{facts['chars']} chars in all, oldest " in shown
     assert "chars in all" not in text({"conversations": {key: value for key, value in facts.items() if key != "chars"}})

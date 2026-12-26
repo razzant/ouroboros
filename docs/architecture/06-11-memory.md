@@ -87,7 +87,7 @@ Words of my other conversations that my view showed whole may be taken into a te
 
 In the view of a focus in another room, a finish with `fold_read` and a summary stands for the rows of its own room that its focus was shown whole or read. It never stands for words of my human, for a relay that may quote them or for a notice of the host. A row that several such finishes read belongs to the earliest of them, and each finish keeps its own sentence for the rows that belong to it. They are drawn as the newest one and one line with the number of the earlier ones and their reader (`memory_view_conversation_forms.py::_fold_lines`). Among finishes from before the records, only the newest folds.
 
-**What waits.** The host lists a thing as waiting for me only if some act of mine can end the waiting, in a known focus and on a known occasion; what no act of mine could end is never listed. `ouroboros/memory_waiting.py` gives the number, the oldest date and the exact reader for each of four kinds; for conversations it adds the size of their open words in all:
+**What waits.** The host lists a thing as waiting for me only if some act of mine can end the waiting, in a known focus and on a known occasion; what no act of mine could end is never listed. `ouroboros/memory_waiting.py` gives the number, the oldest date and the exact reader for each of four kinds; for conversations it adds the size of all their open rows:
 
 - late reviews;
 - my own notes that no page or telling holds;

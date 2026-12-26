@@ -82,7 +82,7 @@ def text(waiting):
                            *(f"{label} ~{chars} chars" for label, chars in facts.get("largest", ()))])
         held = facts.get("in_rooms")  # absent in a view captured before the count existed
         where = f" in {held} room{'' if held == 1 else 's'}" if held else ""
-        if total := facts.get("chars"):  # how much I read or said stays untold in all: no other line gives it
+        if total := facts.get("chars"):  # every open row of theirs, as the three largest are measured
             where += f", ~{total} chars in all"
         if without := facts.get("without_room"):
             where += f", {without} without a room"
