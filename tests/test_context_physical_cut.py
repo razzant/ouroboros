@@ -497,10 +497,10 @@ def test_a_row_its_producer_cannot_vouch_for_goes_with_the_dialogue(tmp_path):
         assert receipt['positions'] == spent, f'bound={bound}'
 
 
-def test_a_chosen_read_keeps_its_whole_batch_with_an_image_before_its_result_at_the_cut_and_in_the_seed(tmp_path):
-    """A viewing call appends its image while its batch runs, so the image row sits between the calls and their
-    results (``tools/vision.py``). A range the mind asked for keeps its whole batch at the cut and in the renewal seed;
-    a plain read, and a range whose call never started, leave with their batch."""
+def test_a_chosen_read_keeps_its_whole_batch_with_its_image_at_the_cut_and_in_the_seed(tmp_path):
+    """A picture a tool attached stands right behind its batch's answers, in a history saved before that between the
+    calls and their results. A range the mind asked for keeps its whole batch at the cut and in the renewal seed, the
+    picture too; a plain read, and a range whose call never started, leave with their batch."""
     from ouroboros.context_renewal import renewal_seed
     from ouroboros.loop_messages import _append_or_merge_user_content
     from ouroboros.tool_result_record import (TOOL_RESULT_RECORD_KEY, make_not_started_tool_result_record,
@@ -523,15 +523,18 @@ def test_a_chosen_read_keeps_its_whole_batch_with_an_image_before_its_result_at_
             'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgo='},
             '_caption': '[image: shot.png]', '_source_path': '/original/shot.png'}])
         result = {'role': 'tool', 'tool_call_id': 'r', 'content': body, TOOL_RESULT_RECORD_KEY: record}
-        rows += [result, {'role': 'tool', 'tool_call_id': 'v', 'content': 'Attached.'},
-                 {'role': 'assistant', 'content': 'Working on the next check.'}]
-        kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='chosen', measure=price,
-                                           usable=price(rows) - 50)
-        if chosen:
-            assert receipt is None and kept == rows, 'the chosen range keeps its batch'
-        else:
-            assert receipt['positions'] == [3, 4, 5, 6], arguments
-        assert (result in renewal_seed(rows)[0]) is chosen
+        image = rows.pop()
+        answers = [result, {'role': 'tool', 'tool_call_id': 'v', 'content': 'Attached.'}]
+        for batch in ([*answers, image], [image, *answers]):
+            view = [*rows, *batch, {'role': 'assistant', 'content': 'Working on the next check.'}]
+            kept, receipt = physical_window_cut(view, drive_root=tmp_path, task_id='chosen', measure=price,
+                                               usable=price(view) - 50)
+            if chosen:
+                assert receipt is None and kept == view, 'the chosen range keeps its batch'
+            else:
+                assert receipt['positions'] == [3, 4, 5, 6], arguments
+            seed, _left = renewal_seed(view)
+            assert [row in seed for row in batch] == [chosen] * 3, arguments
 
 
 
