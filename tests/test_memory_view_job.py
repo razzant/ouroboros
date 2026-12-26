@@ -87,7 +87,7 @@ def test_the_index_is_read_ahead_whole_and_stays_open_and_a_failure_is_only_name
 def test_a_job_reads_the_index_ahead_after_its_command_and_before_a_capture_of_all_rooms(tmp_path, monkeypatch):
     """Only on a Mac, never for a helper's own room, and under the owner's Pause not at all. A read that fails half way
     leaves the view what it was."""
-    from ouroboros import owner_pause
+    from ouroboros import context_timing, owner_pause
     from ouroboros.task_results import write_task_result
 
     env, _memory, _rooms = world(tmp_path)
@@ -97,7 +97,7 @@ def test_a_job_reads_the_index_ahead_after_its_command_and_before_a_capture_of_a
     monkeypatch.setattr(job, "LAST_JOB", {})
     monkeypatch.setattr(job, "_ENTRY", ("-c", f"""
 import os
-from ouroboros import memory_view_job as j, platform_layer
+from ouroboros import memory_view_job as j
 real, capture = getattr(os, "readv", None), j._captured
 def said(word):
     with open({str(trace)!r}, "a", encoding="utf-8") as out: out.write(word + " ")
@@ -110,7 +110,9 @@ def captured(*args):
     return capture(*args)
 os.readv, j._captured = readv, captured
 j.main()"""))
-    assert mv.snapshot_json(job.held_view(root, dict(_TASK), _spec(root))) == mv.snapshot_json(local)
+    with context_timing.measured_sections():
+        assert mv.snapshot_json(job.held_view(root, dict(_TASK), _spec(root))) == mv.snapshot_json(local)
+        assert ("memory_view.index_ahead" in context_timing.section_spans()["sections_ms"]) == (sys.platform == "darwin")
     assert 0 < job.LAST_JOB["cpu_seconds"]
     ahead = "ahead " if sys.platform == "darwin" else ""
     assert trace.read_text(encoding="utf-8") == ahead + "capture "
