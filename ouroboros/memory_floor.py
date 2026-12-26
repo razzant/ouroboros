@@ -154,7 +154,7 @@ class _Elements:
             priced.append((step, ident, whole_price, view_tokens(short)))
         self.priced = tuple(priced)
         self.listed, self.ids, self.last = tuple((step, ident) for step, ident, *_ in listed), {}, last
-        laid = {(BESIDE, ident): "story_ordinary" for step, ident in self.listed if beside and step == "F5l"}  # whole beside the talk
+        laid = {(BESIDE, ident): "story_ordinary" for step, ident in self.listed if beside and step in ("F5l", "F5")}  # whole beside the talk
         self.stages = {**{pair: "window_count" for group in last for pair in group}, **laid, **stages}
         for step, ident in dict.fromkeys((*self.listed, *(pair for group in last for pair in group), *laid)):
             self.ids.setdefault(step, []).append(ident)

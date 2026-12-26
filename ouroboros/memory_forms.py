@@ -454,8 +454,8 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=False):
             line[ident.split(":", 1)[1] if ident.startswith(("events:", "all:", "last:")) else ident] = short
         elif step == "F6a" and ident != "unread":
             line[ident] = line.get(ident, whole) - short + unread.get(ident, 0)
-        elif step == "F5l":
-            text[ident] = whole
+        elif step in ("F5l", "F5"):
+            text.setdefault(ident, whole)
     talk, results, notes, theirs, records, others, earlier = {}, [], [], {}, {}, [], []
     for pair, saving in added:
         step, ident = pair
@@ -475,7 +475,8 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=False):
             notes.append((pair, saving))
         elif step == "F7":
             theirs.setdefault(ident.removeprefix("bare:"), []).append((pair, saving))
-        elif step == "F5l" and (beside or form["records"][ident].get("kind") == "account"):
+        elif (step == "F5l" or step == "F5" and ident not in table.positions.get("F5l", ())) and (  # one sentence: only an address
+                beside or form["records"][ident].get("kind") == "account"):
             apart = beside and ident in table.positions.get(BESIDE, ())
             records[ident] = [(BESIDE, ident)] if apart else [pair], text[ident] if apart else saving, True
         elif step == "F6a" and ident != "unread":
@@ -680,7 +681,7 @@ def beside_held(table, old, floor):
     still fits: all of it, or, where the walk stops at my tellings (``floor``), what my story also holds by one: of any other
     record that whole text is the only one in view."""
     return [(step, i) for step, i in old if step == BESIDE and (
-        floor is None or ("F5", i) not in old and table.stages["F5l", i] in floor)]
+        floor is None or ("F5", i) not in old and table.stages.get(("F5l", i)) in floor)]
 
 
 def last_forms(snapshot):

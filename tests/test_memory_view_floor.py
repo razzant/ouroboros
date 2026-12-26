@@ -420,6 +420,7 @@ def test_my_story_reads_the_same_at_the_head_of_every_tight_start_and_what_fits_
 
     accounts, pages = ([dict(record, text=f"{record['text']} So ended {record['id']}.") for record in records] for records in (
         [account(n, 5_000 + 9_000 * (n == 0)) for n in range(4)], ordinary_install().story))
+    pages[-1]["text"] = f"So ended {pages[-1]['id']}."  # one sentence is all I wrote: the story holds it only by its address
     heads, laid = set(), {}
     for name, replies, share in (("a long talk", 60, 2), ("a silent room", 6, 2), ("a small window", 60, 5)):
         lane = [syn.spoken(n, "ouroboros", 2_400) for n in range(replies)]
