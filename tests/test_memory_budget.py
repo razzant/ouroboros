@@ -540,11 +540,16 @@ def _wire_memory_facts(header, memory):
     assert marker, "unexplained shared wire bytes: missing memory frame"
     lead, waiting_marker, waiting = body.partition("; waiting for me at the start: ")
     assert waiting_marker and re.search(r"; marks in view \d+$", lead), "unexplained shared wire bytes: memory census"
-    story_size, room_size, shown, held = memory
+    story_size, room_size, told, shown, held = memory
     sizes = re.fullmatch(r"([\d,]+) (\(.+?\) \+ rooms )([\d,]+)(.*)", lead)
     assert sizes and (sizes[1], sizes[3]) == (f"{story_size:,}", f"{room_size:,}"), (
         "unexplained shared wire bytes: memory block sizes", lead, memory)
-    lead = f"<size> {sizes[2]}<size>{sizes[4]}"
+    # A view that went below my shortest tellings names them by kind: a physical start may have, the reference stands at them.
+    told = f"; my shortest tellings by kind: {told}" if told else ""
+    rest = sizes[4].removeprefix(told)
+    assert sizes[4].startswith(told) and "my shortest tellings by kind" not in rest, (
+        "unexplained shared wire bytes: my tellings by kind", sizes[4], told)
+    lead = f"<size> {sizes[2]}<size>{rest}"
     lead = re.sub(r"(; resident here, measured )\d{4}-\d\d-\d\d \d\d:\d\d UTC", r"\1<sample>", lead)
     lead = re.sub(r", this room's block [\d,]+(?=;|$)", "", lead)  # an admitted task has a room, the reference does not
     forms = re.findall(r"; reduced forms: [^;]+|; held note heads: [\d,]+ tokens stand whole", lead)
@@ -640,7 +645,7 @@ def _compare_shared_wire(ci, sent, physical, meter, capture, spans, *, old_frame
     """Account for deliberate framing differences, then compare *all* the remaining physical bytes in order."""
     from ouroboros import memory_floor as floor
     from ouroboros.context_fit import _governance_blocks
-    from ouroboros.context_view_facts import held_heads_fact
+    from ouroboros.context_view_facts import held_heads_fact, start_facts
     from ouroboros.memory_view import _page_lines, _page_short
     from ouroboros.section_floor import predicted_section
     from ouroboros.subagent_runtime import COST_UNKNOWN_HINT, LOCAL_ROUTE_COST_HINT
@@ -651,6 +656,7 @@ def _compare_shared_wire(ci, sent, physical, meter, capture, spans, *, old_frame
     receipt = plan.projection("nano").memory_facts
     blocks = receipt["blocks"]
     actual = _wire_frame(ci, physical, "local-model", (blocks["story_tokens"], blocks["room_tokens"],
+        start_facts(plan.core, plan.core.memory_view, receipt),
         floor.addressed_text(receipt["floor"]["steps"]), held_heads_fact(plan.core, receipt)))
     snapshot = captured["memory_view"]
     level = floor.telling_level(snapshot)
@@ -661,7 +667,7 @@ def _compare_shared_wire(ci, sent, physical, meter, capture, spans, *, old_frame
     assert heads > 0
     expected = _wire_frame(ci, meter, meter_model, (floor.view_tokens(spans["story"]),
         floor.view_tokens("\n\n".join(spans[key] for key in ("late_reviews", "marks", "floor_note"))),
-        "1 story records by first sentence", f"; held note heads: {heads:,} tokens stand whole"), reference=True)
+        "", "1 story records by first sentence", f"; held note heads: {heads:,} tokens stand whole"), reference=True)
     (page,) = [entry for entry in snapshot.story if entry["id"] == lead_id]
     lead = "\n" + _page_short(page, lead=True)
     (selected,) = [step for step in ("F5", "F5l") if lead_id in receipt["floor"].get("pointer_records", ())
