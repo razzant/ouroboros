@@ -217,7 +217,7 @@ PROGRESS_SITES = {
     "ouroboros/tools/plan_ask.py": (1, "plan ask progress line"),
     "ouroboros/tools/review_admission.py": (1, "review admission probe lines"),
     "ouroboros/tools/review_collection.py": (1, "review collection progress line"),
-    "ouroboros/tools/search.py": (2, "the OpenAI stream's own search-started line and _search_progress, which carries every attempt, fallback and outcome line"),
+    "ouroboros/tools/search.py": (1, "_search_progress, which carries every start, attempt, fallback and outcome line"),
     "ouroboros/tools/services.py": (1, "service advice progress line"),
     "ouroboros/tools/shell_outputs.py": (1, "output baseline warning line"),
     "ouroboros/tools/skill_publish.py": (2, "skill publish progress lines"),
