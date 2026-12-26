@@ -24,7 +24,7 @@ mid-production makes the next probe differ: one more production, never a stale b
              each RUNNING row's live model activity, which the documents do not carry;
 ``stores``   ``meta.commit_seq`` of the data root's current store and of the last production's
              owned auxiliary stores (a task's ``budget_drive_root``); ``usage`` the usage ledger's
-             ``publication_marker`` of the same roots;
+             ``publication_marker`` of the same roots, its count of local days and the local day now;
 ``dialogue`` one aggregate over the dialogue store's rooms (unread/activity facts, Main's revision);
 ``bindings`` ``projects_registry.bindings_revision`` (the bindings' store revision and the registry file: the census names Projects too);
 ``files``    the identities of ``state.json`` (and its last-good copy), ``settings.json`` and the
@@ -33,8 +33,8 @@ mid-production makes the next probe differ: one more production, never a stale b
              ``checkout`` the runtime checkout's identity and, when another tree, that of the checkout the builtin
              interface's ``web/`` resolves into, observed once per refresh for the key and the body alike;
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
-             the one seam for their source), the post-task owners still running, the resolved budget limit
-             (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
+             the one seam for their source), the post-task owners still running, the money limit in force with the
+             month it counts (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
 ``model_routing_catalog`` the live extension model routers and tools, using one detached catalog for the key and
              body rather than reloading extensions or rereading routing settings on a warm poll;
 ``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``, observed once per
@@ -182,14 +182,19 @@ def _store_revision(root: str) -> Any:
 
 
 def _usage_revision(root: str) -> Any:
+    """The ledger's marker and what moves the month's facts without a write of a call: a landed count of the days, and
+    the local day itself (at midnight a day is complete, on the first the month is another one)."""
     from ouroboros import store, usage_store
+    from ouroboros.budget_period import day_key
     from ouroboros.store_access import published_usage_reads
+    from ouroboros.usage_days import zone_in_force
 
     try:
         if published_usage_reads() and store.file_identity(pathlib.Path(root) / usage_store.STORE_REL) is None:
             return ()  # An absent ledger is not a failed marker read; publication changes the key.
         with usage_store.read(root, allow_stale=True) as txn:
-            return tuple(txn.marker())
+            days = txn.days_meta()
+            return (*txn.marker(), (days or {}).get("counted"), day_key(time.time(), zone_in_force(days)))
     except Exception:
         return None
 
@@ -368,7 +373,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     ``observed_allowance``), read here if absent."""
     from ouroboros.cancel_intents import _intents_path_read
     from ouroboros.extension_routing import model_routing_catalog
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.settings_setup_contract import limit_identity
     from supervisor.consciousness_carriers import observed_allowance, observed_stop_here
 
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
@@ -383,7 +388,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
-         resolve_total_budget_usd()),
+         limit_identity()),
         ("model_routing_catalog", model_routing_catalog() if model_catalog is None else model_catalog),
         ("presence", _presence_authors(str(drive_root), authors), _file_stamps([_intents_path_read(drive_root)])),
     )
@@ -636,6 +641,7 @@ def _accounting_block(accounting: Dict[str, Any], available: bool, limit: float)
         "limit_usd": limit,
         "remaining_known_usd": (float(accounting.get("remaining_known_usd") or 0.0)
                                 if available and limit > 0 else None),
+        "month": accounting.get("month"),  # ``usage_days.month_facts``, said with and without a monthly limit
         **({"error_code": "ledger_unavailable"} if not available else {}),
     }
 
