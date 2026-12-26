@@ -66,7 +66,8 @@ test('the rows\' answers say both kinds by their own names, and the owner\'s mov
     const failed = { id: 'slack', name: 'Slack', enabled: true, tool_count: 11, last_error: 'HTTP 502', latest_attempt: { ok: false, error: 'HTTP 502' } };
     const silent = { id: 'docs', name: 'Docs', enabled: true, tool_count: 2, latest_call: { ok: false, code: 'MCP_TIMEOUT', at: '2026-12-20T10:00:00Z' } };
     const signedOut = { enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required', reason: 'signed_out' } };
-    assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [failed, signedOut] }), { text: 'Slack stopped · 2 of 2 on', owner: true });
+    assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [failed, signedOut] }), { text: 'Stopped: Slack · 2 of 2 on', owner: true });
+    assert.equal(homeAnswers({ tools: { enabled: true, servers: [failed] } })['page:skills'].text, 'Slack stopped · 1 of 1 MCP server on', 'the wider row of Settings');
     assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [failed, silent, signedOut] }), { text: '2 servers stopped · 3 of 3 on', owner: true });
     // Signing out on purpose is no need, and a note on a list that did arrive is a fact no press mends.
     const noted = { enabled: true, tool_count: 3, last_error: 'MCP_SCHEMA_OPTIONAL_DROPPED: search', latest_attempt: { ok: true, error: '' } };

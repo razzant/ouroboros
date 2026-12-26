@@ -132,15 +132,16 @@ test('a server that does not work is said in one fact, with its cause in plain w
         [{ transport: 'stdio', skill: 'slack_skill', skill_error: 'MCP_SKILL_UNAVAILABLE: disabled', ...unlisted }, 'its skill can’t run it now', 'open', 'Open'],
     ];
     for (const [row, why, act, button] of cases) {
-        assert.deepEqual(slack(row), { said: 'Slack stopped', fact: 'Stopped', why, act, button, stopped: true }, JSON.stringify(row));
+        assert.deepEqual(slack(row), { said: 'Slack stopped', brief: 'Stopped: Slack', fact: 'Stopped', why, act, button, label: `${button}: Slack`, stopped: true }, JSON.stringify(row));
         const words = Object.values(slack(row)).join(' ');
         assert.doesNotMatch(words, /tools? off|\d+ tools?\b|since|ago/, 'a failed list keeps the last tools, and times stand among the facts of its page');
         assert.doesNotMatch(words, /MCP_|TaskGroup/, 'codes and library text stay behind Details');
     }
     assert.equal(mcpMove(on({ id: 'files', name: '', ...unlisted })).said, 'files stopped', 'a server without a name by its ID');
+    assert.equal(mcpMove(on({ id: '', code: 'MCP_CONFIG_ERROR', tool_count: 0 })).said, 'An MCP server stopped', 'a rejected entry can have neither');
     // Waiting for a first sign-in or for more access, it has not stopped, and a first sign-in is no "again".
     const { why: _none, ...first } = slack(ended('not_signed_in'));
-    assert.deepEqual(first, { said: 'MCP server Slack needs sign-in', fact: 'Sign-in needed: not signed in yet', act: 'sign_in', button: 'Sign in' });
+    assert.deepEqual(first, { said: 'MCP server Slack needs sign-in', fact: 'Sign-in needed: not signed in yet', act: 'sign_in', button: 'Sign in', label: 'Sign in: Slack' });
     assert.deepEqual([slack(ended('')).fact, slack(ended('some_new_reason')).button], ['Sign-in needed', 'Sign in']);
     const more = slack({ sign_in_supported: true, sign_in: { state: 'signed_in', reason: 'insufficient_scope' } });
     assert.deepEqual([more.said, more.fact, more.act, more.button, more.stopped], ['Slack needs more access', 'Signed in; a call needs more access', 'sign_in', 'Sign in again', undefined]);
@@ -413,7 +414,7 @@ test('a status row says its state in one typed line with its tone, and its facts
     const failing = statusWords(on({ listed_at: 'T1', latest_attempt: { ok: false, at: 'T2', error: 'HTTP 502' },
         latest_call: { ok: false, code: 'MCP_TIMEOUT', since: 'T3' } }), times);
     assert.deepEqual([failing.label, failing.tone], ['2 tools · listed @T1 · listing failed @T2 · calls not answered since [T3]', 'danger']);
-    assert.deepEqual(failing.facts, [['Listed', '[T1]'], ['Last attempt', '[T2] · failed'], ['Calls', 'not answered since [T3] · no answer in time'],
+    assert.deepEqual(failing.facts, [['Listed', '[T1] · 2 tools'], ['Last attempt', '[T2] · failed'], ['Calls', 'not answered since [T3] · no answer in time'],
         ['Unanswered call', 'MCP_TIMEOUT', true], ['Error', 'HTTP 502', true]]);
     const refused = statusWords(on({ latest_call: { ok: false, code: 'MCP_ERROR', since: 'T3' } }), times).facts;
     assert.ok(refused.some(([, value]) => value === 'not answered since [T3] · the server could not be reached or refused the call'), 'both are met');

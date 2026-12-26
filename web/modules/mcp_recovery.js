@@ -276,15 +276,18 @@ const UNANSWERED = { MCP_TIMEOUT: 'no answer in time', MCP_ERROR: 'the server co
 
 /** What a server that is on waits for from the owner, or null. One fact, its cause and one act, the same on Ouroboros's card
  *  (settings_home.js), on the server's page and on its line of the list (mcp_settings.js): `said` names the server; `fact` says
- *  it where the name already stands; `why` is the cause ('' where the fact is the whole of it); `button` is the act's word and
+ *  it where the name already stands, `brief` in one narrow line, the state first; `why` is the cause ('' where the fact is the
+ *  whole of it); `button` is the act's word, `label` the same with the server's name, for a list of such buttons, and
  *  `act` what a press does: 'reconnect' asks the server for its tool list again, 'sign_in' begins a sign-in, 'open' leads to
  *  what has to be corrected. `stopped`: it does not work now; without it, it waits for its first sign-in or for more access.
  *  Null where it works, is off, cannot run here or was signed out on purpose, and where it answers but its list came with a
  *  note, in part or could not be stored (`serverFacts` counts those): no press of the owner's mends that. */
 export function mcpMove(row, { envelope = null, enabled = row?.enabled === true } = {}) {
     if (!row || !enabled || row.enabled === false || envelope?.enabled === false || envelope?.sdk_available === false) return null;
-    const name = String(row.name || row.id || '');
-    const stopped = (why, act = 'open', button = 'Open') => ({ said: fmt('{name} stopped', { name }), fact: 'Stopped', why, act, button, stopped: true });
+    const name = row.name || row.id || { own: 'An MCP server' };  // a rejected entry can have neither
+    const pressed = (act, button) => ({ act, button, label: fmt('{action}: {server}', { action: { own: button }, server: name }) });
+    const stopped = (why, act = 'open', button = 'Open') => ({ said: fmt('{name} stopped', { name }), brief: fmt('Stopped: {name}', { name }),
+        fact: 'Stopped', why, ...pressed(act, button), stopped: true });
     if (row.code === 'MCP_ID_AMBIGUOUS') {
         return stopped(row.configured_count > 1 ? fmt('{n} saved servers use this ID, so none of them runs', { n: row.configured_count })
             : 'more than one saved server uses this ID, so none of them runs');
@@ -294,7 +297,7 @@ export function mcpMove(row, { envelope = null, enabled = row?.enabled === true 
     const signIn = signInView(row, { envelope, enabled });
     if (signIn?.state === 'signed_out') return null;
     if (waitsForSignIn(signIn)) {
-        const step = { why: '', act: 'sign_in', button: signInWords(signIn) };
+        const step = { why: '', ...pressed('sign_in', signInWords(signIn)) };
         if (signIn.state === 'more_access') return { said: fmt('{name} needs more access', { name }), fact: 'Signed in; a call needs more access', ...step };
         return signedInBefore(signIn) ? stopped(signIn.reason, step.act, step.button)
             : { said: fmt('MCP server {name} needs sign-in', { name }), fact: signIn.reason ? `Sign-in needed: ${signIn.reason}` : 'Sign-in needed', ...step };
@@ -305,15 +308,15 @@ export function mcpMove(row, { envelope = null, enabled = row?.enabled === true 
 
 /** What the summaries say of these servers beside how many are on, and whether one waits for the owner (`owner`). `stopped` is
  *  said first, since it is what the row is looked at for: the one server that does not work by its name, several by their
- *  number. `rest`: how many wait for a first sign-in or for more access, and how many are on with something wrong in their
- *  list, which is a fact and no move of the owner's. */
-export function serverFacts(rows) {
-    const moves = rows.map((row) => mcpMove(row)).filter(Boolean);
+ *  number (`words`: mcpMove's `said`, or its `brief`). `rest`: how many wait for a first sign-in or for more access, and how
+ *  many are on with something wrong in their list, which is a fact and no move of the owner's. */
+export function serverFacts(rows, words = 'said') {
+    const all = rows.map((row) => mcpMove(row)), moves = all.filter(Boolean);
     const stopped = moves.filter((move) => move.stopped), signIn = moves.length - stopped.length;
-    const failing = rows.filter((row) => mcpServerOn(row) && !mcpMove(row)
+    const failing = rows.filter((row, at) => mcpServerOn(row) && !all[at]
         && (row.last_error || row.publication_error || row.latest_attempt?.partial || row.latest_attempt?.ok === false)).length;
     return { owner: moves.length > 0,
-        stopped: stopped.length > 1 ? fmt('{n} servers stopped', { n: stopped.length }) : stopped[0]?.said || '',
+        stopped: stopped.length > 1 ? fmt('{n} servers stopped', { n: stopped.length }) : stopped[0]?.[words] || '',
         rest: [signIn ? fmt(signIn === 1 ? '{n} needs sign-in' : '{n} need sign-in', { n: signIn }) : '',
             failing ? fmt('{n} failing', { n: failing }) : ''].filter(Boolean) };
 }
@@ -329,7 +332,7 @@ export function statusWords(row, { age, when }) {
     const attempt = status.latest_attempt;
     // Transport outcome only; `at` dates the change, not the latest call.
     const call = status.latest_call && typeof status.latest_call === 'object' ? status.latest_call : null;
-    const unanswered = call?.ok === false;
+    const unanswered = callUnanswered(status);
     const parts = [listedAt ? `${toolCountLabel(toolCount)} · listed ${age(listedAt)}` : ''];
     if (status.code === 'MCP_ID_AMBIGUOUS') parts.push('duplicate server ID');
     else if (status.code === 'MCP_CONFIG_ERROR') parts.push('invalid settings');
@@ -344,7 +347,7 @@ export function statusWords(row, { age, when }) {
     const tone = lastError || status.publication_error || attempt?.ok === false || unanswered ? 'danger'
         : toolCount > 0 && !attempt?.partial ? 'ok' : listedAt ? 'warn' : 'muted';
     const facts = [
-        ['Listed', listedAt ? when(listedAt) : ''],
+        ['Listed', listedAt ? `${when(listedAt)} · ${toolCountLabel(toolCount)}` : ''],
         ['Last attempt', attempt?.at ? `${when(attempt.at)}${attempt.ok === false ? ' · failed' : attempt.partial ? ' · partial' : ''}` : ''],
         ['Calls', unanswered ? `not answered${call.since ? ` since ${when(call.since)}` : ''} · ${UNANSWERED[call.code] || 'no answer'}`
             : call?.ok === true && call.at ? `answered since ${when(call.at)}` : ''],

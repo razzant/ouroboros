@@ -56,7 +56,7 @@ export function mcpServersAnswer(tools) {
     const servers = Array.isArray(tools.servers) ? tools.servers : [];
     if (!servers.length) return { text: fmt('None yet'), owner: false };
     const words = fmt('{on} of {n} on', { on: servers.filter(mcpServerOn).length, n: configuredServerCount(servers) });
-    const { owner, stopped, rest } = serverFacts(servers);
+    const { owner, stopped, rest } = serverFacts(servers, 'brief');  // two short lines: a long name must not push the state off
     return { text: [stopped, words, ...rest].filter(Boolean).join(' · '), owner };
 }
 
