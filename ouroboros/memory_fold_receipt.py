@@ -25,9 +25,8 @@ UNCONFIRMED = ("Later integrating starts hold my story with the effect of the ac
 
 
 UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
-            "the lead instruction (in the tool's schema, or in its entry of my connections map), so this record stays "
-            "whole where a marked one would stand as its first sentence, and its opening can stand for it only as an "
-            "emergency form")
+            "the lead instruction (in the tool's schema, or in its entry of my connections map), so its opening can "
+            "stand for it only as an emergency form")
 
 
 def unmarked_fact(record: Mapping[str, Any]) -> List[str]:

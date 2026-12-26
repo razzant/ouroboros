@@ -273,7 +273,7 @@ def max_room_units(store: ChronicleStore) -> Iterator[FallbackUnit]:
     """After a root's start that memory crowded (``crowded_start``): a room's runs of unfolded pages no shown
     account tells (the view's ``told_map``) and no telling holds, oldest first, whoever wrote them, the room holding most such text
     first; one page is a run too, Light judges whether folding it helps, and a run it kept as it is leaves the
-    next one in turn (``select_unit``). Never an account across rooms: that is the mind's."""
+    next one in turn (``select_unit``). Never an account: that is the mind's."""
     from ouroboros.memory_view_account import told_map
 
     told = set(told_map([{"id": r["id"], "replaces": r["selection"].get("replaces") or (),

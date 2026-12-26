@@ -840,13 +840,16 @@ def _below_a_telling(plan, mode):
                 for ident in idents if memory_forms.stage_of(snapshot, step, ident) not in memory_forms.TELLING_STAGES})
 
 
-def _mature_memory(pages=300, replies=2_400, conversations=100, role="integrator"):
-    """A mature probe memory: 300 authored story pages, 2,400 replies, 100 other conversations (or as many as asked)."""
+def _mature_memory(pages=300, replies=2_400, conversations=100, role="integrator", account=0):
+    """A mature probe memory: 300 authored story pages, 2,400 replies, 100 other conversations (or as many as asked), and
+    an account I selected over many rooms, of ``account`` characters, where one is asked for."""
     from ouroboros.chronicle_lead import LEAD_RULE_VERSION
 
     story = [dict(page, lead_rule=LEAD_RULE_VERSION,
                   text=(f"Room {i} " + "recorded understanding " * 38 + f"settled point {i}. ") + syn.prose(2_400))
              for i, page in enumerate(syn.pages(pages, 2_400))]
+    story += [dict(syn.pages(1, account)[0], kind="account", id="account-0", selection="chosen", sources=[], quotes=[],
+                   lead_rule=LEAD_RULE_VERSION, floor_order=[0, 0])] if account else []
     return syn.snapshot(role=role, story=story,
                         room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 400) for i in range(replies)], lane2=2),
                         conversations=[syn.conversation(i, engaged=False) for i in range(conversations)])
@@ -893,8 +896,9 @@ def test_one_order_for_the_body_map_in_every_owner_mode_at_one_window(tmp_path, 
     the window holds my tellings and the work's room beside the whole Map, it is whole. One step narrower the Map
     takes its parts first, and that keeps every memory item at a telling; the same start with a Map that cannot step
     puts items below one. And a start whose memory has nothing a window could take below a telling keeps the Map
-    whole even where the work's room is short: nothing needs its room (the owner's "keep both maps whole")."""
-    core = booked(_core(tmp_path / "told", snapshot=_mature_memory(40, 60, 6)), tmp_path / "told", body="Its mechanism. " * 12)
+    whole even where the work's room is short: nothing needs its room (the owner's "keep both maps whole"). An account
+    I selected is such an item as it stands, whole: the Map steps before it, and before what the account outlasts."""
+    core = booked(_core(tmp_path / "told", snapshot=_mature_memory(40, 60, 6, account=12_000)), tmp_path / "told", body="Its mechanism. " * 12)
     unstepping, saving = dataclasses.replace(core, body_map_parts=""), map_saving(core)
     assert saving > 2_000
 
@@ -905,13 +909,15 @@ def test_one_order_for_the_body_map_in_every_owner_mode_at_one_window(tmp_path, 
             return False
         return _below_a_telling(plan, plan.initial_mode) == 0
 
-    short, holds = 12_000, 80_000  # under the owner's Nano target, so the window is what presses in all three modes
+    short, holds = 12_000, 60_000  # under the owner's Nano target, so the window is what presses in all three modes
     assert not told(short) and told(holds)
     while holds - short > 1:
         middle = (short + holds) // 2
         short, holds = (short, middle) if told(middle) else (middle, holds)
     whole, stepped = _plan(core, holds, preferred), _plan(core, holds - saving // 2, preferred)
     assert _map_form(whole) == "whole" and _below_a_telling(whole, whole.initial_mode) == 0
+    edge = _plan(core, holds - 500, preferred)  # the account's first sentence alone would keep the Map whole here
+    assert _map_form(edge) == "parts" and _below_a_telling(edge, edge.initial_mode) == 0
     assert _map_form(stepped) == "parts" and _below_a_telling(stepped, stepped.initial_mode) == 0
     [row] = [row for row in _host_facts(stepped) if row["section_id"] == "body_map"]
     assert "start_room" not in row  # the window's step: the work's room is the window's own bound
