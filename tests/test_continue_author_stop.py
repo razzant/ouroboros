@@ -401,9 +401,9 @@ def test_the_finish_task_schema_names_the_stop_continue_boundary(tmp_path):
                   if (row.get("function") or row).get("name") == "finish_task")
     text = (schema.get("function") or schema)["description"]
     # What ``owner_continue.continuation_eligibility`` admits: a stop, never past the work's own deadline or money limit.
-    assert "Only a root's stop can be continued (Continue, continue_task)" in text
-    assert "not once its deadline or money limit is reached" in text
-    assert "a finish or a plain reply cannot, even if its text calls it partial" in text
+    assert "A root's stop can be continued (Continue, continue_task)" in text
+    assert "but not once its deadline or money limit is reached" in text
+    assert "an ordinary finish or a plain reply cannot, even if its text calls it partial" in text
     # Finish first; a stop for a step still open names the rails that can end a turn, and a full window is not one
     # of them while the host can renew this work's view (``context_renewal``).
     for fact in ("finish: nothing of this work is left for me", "a deadline, the budget or the round limit ends my turn",

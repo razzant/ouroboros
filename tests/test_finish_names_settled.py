@@ -15,6 +15,7 @@ from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.delivery_facts import SETTLED, settled
 from tests import test_finish_silent_wake as quiet
 from tests.test_chronicle_telling import CHILD, ctx_for, read_rows, say, sha, tag, tell
+from tests.test_forced_completion_request import at_limit, native  # noqa: F401 -- "at_limit" is a fixture
 from tests.test_memory_fallback import _Light, _consciousness, _run, light_route
 from tests.test_memory_reading_follows_delivery import _append, _finish, read
 from tests.test_memory_view_room import MAIN_TASK, _install
@@ -63,6 +64,14 @@ def test_only_the_exact_code_or_address_of_a_held_message_names_it(name, counts)
     assert settled(None, None) == []
 
 
+def test_a_finish_forced_by_a_limit_names_nothing(at_limit):  # noqa: F811
+    """Its answer and gist go out, but my human may continue it: what it calls done can still come back."""
+    at_limit.ctx.is_direct_chat, at_limit.ctx._held_owner_messages = False, held(1)
+    text, usage, _trace, _bus = at_limit.run([quiet.call("chat_history", {}), native({
+        "action": "finish", "answer": "Full answer.", "summary": "Shipped it.", "told": ["#" + "1" * 12]})])
+    assert text.startswith("Full answer.") and usage["wake_summary"] == "Shipped it." and SETTLED not in usage
+
+
 def test_a_forced_ending_drops_the_names_of_an_earlier_selection(tmp_path):
     from ouroboros import loop_forced_finalization as forced
     from tests.test_delivery_forced_finalization import _forced_test_context
@@ -73,7 +82,7 @@ def test_a_forced_ending_drops_the_names_of_an_earlier_selection(tmp_path):
     assert SETTLED not in ctx.accumulated_usage
 
 
-@pytest.mark.parametrize("fixed", [{"told"}, {"summary"}, set()], ids=["the name", "the gist", "nothing"])
+@pytest.mark.parametrize("fixed", [{"told"}, {"summary"}, {"action"}, set()], ids=["the name", "the gist", "the finish", "nothing"])
 def test_a_name_the_ceiling_fixed_is_not_mine(wake, monkeypatch, fixed):
     monkeypatch.setattr("ouroboros.loop_completion_schema.fixed_arguments", lambda ctx, source="", names=(): sorted(fixed & set(names)))
     stored = finished(wake, summary="Shipped it.", told=["#" + "1" * 12])
@@ -91,9 +100,10 @@ def test_two_spellings_of_one_name_are_one_finish(wake):
 
 # --- the records that reach a named message ---------------------------------------------------------------------------
 
-def _ended(root, task, minute, *, told=()):
+def _ended(root, task, minute, *, told=(), status="completed"):
     row = _finish(minute, 1, task, {**reading.NOTHING, **({"told": tag(*told)} if told else {})},
                   wake_summary="Two things were asked; the first is done.", wake_summary_own=True)
+    row["status"] = status
     _append(root, row)
     return row
 
@@ -123,15 +133,16 @@ def test_a_named_message_not_shown_to_the_writer_stays_open(tmp_path):
 def test_of_a_work_that_ended_twice_the_last_ending_counts_and_another_works_silence_changes_nothing(tmp_path):
     """A Retry may leave what the first attempt called done; a work that says nothing of a message says nothing about it."""
     _install(tmp_path)
-    again, done = say(tmp_path, 30, "ship it"), say(tmp_path, 31, "and paint it blue")
+    again, done, cut = (say(tmp_path, 30 + n, text) for n, text in enumerate(("ship it", "and paint it blue", "and call him")))
     _ended(tmp_path, "twice001", 40, told=[again])
     _ended(tmp_path, "done0001", 41, told=[done])
     _ended(tmp_path, "twice001", 45)
+    _ended(tmp_path, "failed01", 46, told=[cut], status="failed")  # its forced finish named it, then the provider was lost
     last = _ended(tmp_path, "else0001", 50)
     ctx = ctx_for(tmp_path, "tell0001")
     read_rows(ctx, 1, again, last)
     assert tell(ctx, text="The day.", over=[span(again, last)])["ok"]
-    assert sha(again) in open_in(tmp_path) and sha(done) not in open_in(tmp_path)
+    assert {sha(again), sha(cut)} <= set(open_in(tmp_path)) and sha(done) not in open_in(tmp_path)
 
 
 def test_accepting_a_helpers_offer_keeps_what_my_finish_named_closed(tmp_path):

@@ -1230,7 +1230,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "cite": {"type": "array", "items": {"anyOf": [string, {"type": "object"}]},
                  "description": "telling: records I read that inform it and keep their place: ids or {id, revision}."},
         "accept": {"type": "array", "items": string, "description": "telling: helpers' offers taken with it in the same write, with reason."},
-        "told": {"type": "array", "items": string, "description": "telling, page: my human's messages whose every ask the text calls done, or dropped and why, by their row addresses: rows over or covers reaches; in a telling without over any, closing each wherever it stands. One I neither name nor quote whole stays open in their own words, as it should. A card's choice closes only by name. A helper's draft names none."},
+        "told": {"type": "array", "items": string, "description": "telling, page: my human's messages whose every ask the text calls done, or dropped and why, by their row addresses: rows over or covers reaches; in a telling without over any, closing each wherever it stands. Unnamed here or in finish_task and not quoted whole, one stays open in their own words. A card's choice closes only by name. A helper's draft names none."},
         "member_ids": {"type": "array", "items": string, "description": "part: adjacent unfolded records of one kind in one room; default room is theirs."},
         "quotes": quotes,
         "task_id": {"type": "string", "description": "note: the task it belongs to (default: this task)."},

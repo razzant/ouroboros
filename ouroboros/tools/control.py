@@ -288,8 +288,8 @@ def _finish_lead(root: bool) -> str:
         "finish: nothing of this work is left for me. stop: a step is still open and a deadline, the budget or the round "
         "limit ends my turn; the work then stands as unfinished. A full window is not such a limit: "
         "older steps fold, and after a real size refusal the host tries to renew this work's view."
-        + (" Only a root's stop can be continued (Continue, continue_task), and not once its deadline or "
-           "money limit is reached; a finish or a plain reply cannot, even if its text calls it partial." if root else ""),
+        + (" A root's stop can be continued (Continue, continue_task), but not once its deadline or "
+           "money limit is reached; an ordinary finish or a plain reply cannot, even if its text calls it partial." if root else ""),
         "Ending closes the browser, task-session connections and unkept services. "
         + ("If this work needs my human's answer to go on, a live root waits for it with "
            "escalate(wait_for_answer=true) instead of ending. " if root else "")
@@ -325,7 +325,7 @@ def _finish_task_entry() -> ToolEntry:
                 "owes an answer.")},
             "summary": {"type": "string", "default": "", "description": "The gist, as said above."},
             "told": {"type": "array", "items": {"type": "string"}, "description": (
-                "With finish: my human's messages (owner_quote_handles, by row address) that the gist settles: all asked "
+                "With finish: my human's messages (owner_quote_handles) that the gist settles: all asked "
                 "done, or dropped and why. Unnamed, one stays open: partly left, unknown, passed on, a standing rule.")},
             "about_work": {"type": "string", "description": (
                 "In my human's own turn: the exact id of the task it started or told that this final is about, so that a "

@@ -254,13 +254,13 @@ def message_code(address: Any) -> str:
 
 def settled(root: Any, messages: Iterable[Tuple[Any, Any, int]]) -> set:
     """Of my human's ``messages``, the ``message_code`` of those that a finish of mine named (``finish_task(told=…)``), read
-    from the endings after the earliest message. Only that name closes: a stop, a failure or an ending that says nothing
-    leaves them open, and of a work that ended more than once (a Retry) the last ending counts."""
+    from the endings after the earliest message. Only that name closes: a stop, a forced or failed ending, or one that
+    says nothing leaves them open, and of a work that ended more than once (a Retry) the last ending counts."""
     from ouroboros.memory_inventory import terminal_rows
 
     wanted = {message_code(address): pos for address, _row, pos in messages}
-    named = {meta.get("task_id"): meta["read_spans"].get("told") or () for _address, meta, _pos, _status in terminal_rows(
-        root, after_pos=min(wanted.values()) - 1) if isinstance(meta.get("read_spans"), Mapping)} if wanted else {}
+    named = {meta.get("task_id"): status == "completed" and meta["read_spans"].get("told") or () for _address, meta, _pos, status
+             in terminal_rows(root, after_pos=min(wanted.values()) - 1) if isinstance(meta.get("read_spans"), Mapping)} if wanted else {}
     return wanted.keys() & {code for codes in named.values() for code in codes}
 
 

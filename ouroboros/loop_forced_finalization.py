@@ -1583,6 +1583,7 @@ def _forced_final_answer(
             if request.get("action") == "stop" and candidate is not None:
                 record_stopped_completion(llm_trace, {**request, "source": "forced_completion"}, candidate)
             accepted_completion(tools_ctx, ctx.accumulated_usage)
+            ctx.accumulated_usage.pop("settled_messages", None)  # my human can continue such an ending: it names none, as a stop
             from ouroboros.swarm_receipt import retain_comparison
             retain_comparison(tools_ctx)
         return candidate.full_text if candidate is not None else extracted, ctx.accumulated_usage, llm_trace

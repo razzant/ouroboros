@@ -232,7 +232,8 @@ def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             usage[key] = value
     usage.pop(SETTLED, None)
-    if selected.get("told") and not fixed_arguments(tool_ctx, str(selected.get("source") or "finish_task"), {"summary", "told"}):
+    fixed = fixed_arguments(tool_ctx, str(selected.get("source") or "finish_task"), {"action", "summary", "told"})
+    if selected.get("told") and not fixed:
         usage[SETTLED] = selected["told"]  # the mind's own names, never the ceiling's
     if selected.get("wake_summary"):
         usage.pop("wake_summary_own", None)
