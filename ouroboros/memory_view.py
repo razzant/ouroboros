@@ -938,7 +938,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         from ouroboros.memory_waiting import measure
 
         waiting = measure(marks, notes, None if "held" in lost else groups, store.waiting_drafts())
-    return room, groups, _capture_marks(store, spec, label, marks), waiting, marks, lost
+    return room, groups, _capture_marks(store, spec, label, marks, lineage), waiting, marks, lost
 
 
 def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec, *,

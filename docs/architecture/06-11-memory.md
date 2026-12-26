@@ -149,7 +149,21 @@ Corrections and rejections of its sources are shown whole beside it until a new 
 
 The older kinds (page, part, account with its selection) can still be written, under the rules of "Who may write what", and the records already written read as before. The index of the chronicle holds all these claims at a version of its own (`SCHEMA_VERSION`). An index of another version is built again from the journal and never trusted. PERSISTENCE describes how an older body reads a journal with tellings.
 
-**The first sentence.** A telling, a page, a part or a note may be shown by its first sentence, as my shortest telling of it, only if its `metadata.lead_rule` says that its writer had seen the instruction to write such a lead (`ouroboros/chronicle_lead.py`). The writer has seen it in the definition of the tool that was sent, in its entry in block B, or in the host's own answer with the schema, recorded whole on the row of that result (PERSISTENCE). The tool map of a helper, and every tool map in Nano, holds only the name of the tool. A record written there carries the mark only if the definition was sent or its writer opened the schema first, and otherwise it is shown whole until an emergency. The drafts of the Light model never carry it. An opening shown without the mark is an emergency form, and the receipt of `chronicle_write` says so. The first sentence of an account is one with the mark too: it does not tell the months the account stands for.
+**The first sentence.** A telling, a page, a part, a note or an account may be shown by its first sentence, as my shortest telling of it, only if its `metadata.lead_rule` says that its writer had seen the instruction to write such a lead (`ouroboros/chronicle_lead.py`). The writer has seen it in the definition of the tool that was sent, in its entry in block B, or in the host's own answer with the schema, recorded whole on the row of that result (PERSISTENCE). The tool map of a helper, and every tool map in Nano, holds only the name of the tool. A record written there carries the mark only if the definition was sent or its writer opened the schema first, and otherwise it is shown whole until an emergency. The drafts of the Light model never carry it. An opening shown without the mark is an emergency form, and the receipt of `chronicle_write` says so.
+
+### Marks
+
+A mark (`ouroboros/tools/chronicle_marks.py`) is a text of mine on one thing: a chat row, a record, a work or a saved source. Until I release it with a reason, every integrating start shows it, and a helper's start shows it if it is for the helper's room or for all rooms. No age, count or later word releases it.
+
+**Whose words it stands on** is read from the row itself each time the mark is drawn (`mark_sources`, `ouroboros/memory_view_marks.py`) and is never kept on the mark, so a mark from before this rule says it too. A quote does not tell it: one can quote a program, and an option that my human pressed cannot be quoted at all. The words I quoted come first, under the name of the one who said them, and my reading follows after `Mine:`, so that a caution of mine does not pass for my human's rule. A pressed option is named as the card's text, words from a thread recorded with a row as nobody's, and a part of a message says how much of it is quoted. Words that I did not quote are not brought into any view, because a mark for all rooms is seen in rooms where they were never said; the address reads them. Marks on my human's words stand first, under a heading of their own, and in each group those for all rooms stand before those of one room. If the row cannot be read, the mark stays and says that its speaker was not read. The same form is used in a running work's news of changed marks and at the act a mark is tied to. `memory_read` prints a mark as the record it is, with its target, its quote and no speaker.
+
+**When I meet the older marks.** Marks go stale where their matter goes on without them. So three answers name the marks that already stand on the same thing (`named_marks`), and only name them:
+
+- placing a mark: those on the same target or tied to the same act, and those whose text names the same note of mine by an address with a folder or a hyphen in it. If I quoted only a part of my human's message, or nothing, the answer also gives the message whole;
+- a page or a telling: those on the rows, records and works it took, and, when it told a Project's room to its last row, that room's own marks. Main and outside places do not end, so telling them brings no such list. The ids are kept in the record (`coverage_facts.mark_ids`), an offer of a helper names its marks when it is accepted, a draft of the Light model keeps no such ids and names none, and a helper is named only the marks of its room and the global ones;
+- closing a project (`left_with_a_room`): the marks of its room and the notes that claim it, with how many other names each note claims.
+
+The host compares addresses there and never meaning, so the same matter told in other words is not found, and the answer says so. What an answer shows of a mark counts nothing as read.
 
 ### Who may write what
 
@@ -283,13 +297,12 @@ The receipt then says what later starts will hold: each telling in place of what
 | 3 | `remote_all` | Next, all untold rows and notes there | Their number, beside the openings of the gists and my human's words. |
 | 3 | `work_final` * | All replies of a finished focus in this room, if none of them is protected | The gist, if this is shorter. |
 | 3 | `remote_last` | The gists there | At most the first sentence of the last one. Numbers and my human's words stay. |
-| 4 | `story_ordinary` * | The records of my story that have a lead, except accounts | Their first sentences. |
-| after 4 | `story_openings` | Unmarked records of my story, except accounts | Their openings. |
+| 4 | `story_ordinary` * | The records of my story that have a lead | Their first sentences. |
+| after 4 | `story_openings` | Unmarked records of my story | Their openings. |
 | then | `story_openings`, its second step | The pages, parts and tellings of my story, marked ones too, except tellings across conversations | Their bare addresses. |
 | then | `room_emergency` | The old retellings of each room | One line for each room. |
 | then | `room_emergency` to `protected_replies` | Ordinary rows in this room, then task lines that alone still hold a gist, then the protected replies: my last one and those my human answered | Openings of the rows, the number of the tasks, and for a protected reply the gist of its focus or, without a shorter one, its opening. |
 | after that | `remote_count` to `room_ranges` | My other conversations, the list of my story, and the rows again | Numbers, bare addresses and ranges. |
-| after those | `accounts` | The accounts I selected | Their first sentences. |
 | last | `owner` | My human's words | See "My human's words come last". |
 
 The steps after 4 reach my tellings and the lines of conversations too. Only a window that is too small or the target of a chosen Nano goes that far.
@@ -297,8 +310,6 @@ The steps after 4 reach my tellings and the lines of conversations too. Only a w
 **The short pass.** If the forms that keep a telling of mine or a fact of the host are enough on their own, only these are used (`ORDINARY_STAGES`, the rows marked * above). This pass stops as soon as the view fits, so my story may be reduced to first sentences while untold words elsewhere stay whole.
 
 **Within a stage** one kind of thing yields after another, for example all replies of mine in this room before the words of other people here. Among things of one kind the one untouched for longest yields first, and a record of the story counts by its newest row. Notes of this room that no page holds yield with the story and after it. A note in another conversation shrinks with the line of that conversation.
-
-**The accounts I selected are the last of my own texts to yield**, apart from the replies that my human's words need (above). A few of them tell the long past of all my rooms. An account is the telling I selected to stand for those months, the top level of my story, and one sentence of it does not tell them. So Max holds only where it stands whole beside the Body Map and the work, the Map steps down before it does, and the target of a chosen Low does not reach it. It never takes the place of my human's words: what room is left goes to them first, in their own order of return, and only what that leaves brings an account back whole. A helper that runs on a model itself starts with the accounts as its parent held them.
 
 **My human's words come last.** Inside this last group the order is:
 

@@ -378,14 +378,14 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # Nano view of the list test's snapshot whose tool names come as a one-shot iterator or generator: the first level's
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
-# UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account stands
-# whole, so one more page steps to its first sentence (owner, 25.12.2026); the note names no ledger of its own; an account's
-# heading no longer says "across rooms", and in the room it left one more line of another conversation stays whole.
-# Re-derived together, from the render without the memo.
-ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 218}, "by_budget": 416,
-                   "note": "807eb0bdefd7b90ec99b63e3d6712d00310ee83395fb1463c0c17562e0dff40d",
-                   "facts": "318f77247141544f68629a1b47da032f9ce056fcd523abadd62f16b9b225b5dc",
-                   "room": "32edb69ffb543a85e8cf64661da6df693409dc7331b2a4bc1608100290801298"}
+# UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account steps to its first
+# sentence as the pages beside it do (owner, 22.12.2026) and its heading no longer says "across rooms"; the note names no
+# ledger of its own; a mark names its target before who placed it, under a heading of whose words it is about, which costs two
+# more lines. Re-derived together, from the render without the memo.
+ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 228}, "by_budget": 425,
+                   "note": "8d55ee5f2bb4fe66dde368ba532b759311c07b6d2429c52fe48a64f5c38f770b",
+                   "facts": "3f0ee67b4a05bc5e99edad5d3d49e2f4c9b1e2f8d9477e1afb73396aa25f369e",
+                   "room": "5b726ca53362741ff9acb7d8c487ca1d9ca8d6f37ab6f3a346e3a072ca7cb025"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():
@@ -412,8 +412,8 @@ def test_one_shot_tool_names_are_read_where_each_note_read_them():
 
 def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(tmp_path):
     """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036), the
-    story list naming every current id (#5102) and my account at its first sentence, both paths refuse at 82,253 by one
-    token and fit with a runtime source at 82,254 and 120,000. Skipping the Low walk would meet it in Nano and refuse the
+    story list naming every current id (#5102) and my account at its first sentence, both paths refuse at 82,244 by one
+    token and fit with a runtime source at 82,245 and 120,000. Skipping the Low walk would meet it in Nano and refuse the
     fitted start (K14REV1 Astra 1)."""
     from ouroboros import artifacts, task_source_store as tss
 
@@ -454,13 +454,13 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
         assert len(failed) == 1
         return result
 
-    for window in (82_253, 82_254, 120_000):
+    for window in (82_244, 82_245, 120_000):
         fit = fit_on(_env(core), core, window=window, mode="low")
         now = faulted(lambda: outcome(fit))
         with cold():
             then = faulted(lambda: outcome(fit))
         assert now == then, window
-        if window == 82_253:
+        if window == 82_244:
             assert now[0] == 'refused' and now[4] == 1, window
             continue
         assert now[0] == "plan" and now[1].initial_mode == "nano", window
@@ -800,6 +800,7 @@ def _room_digests(snap, level):
 # before the change, and says so in its commit.
 # UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together. ``room-0`` alone names a
 # record homed elsewhere: its bytes moved with that one line, compared line by line.
+# ``room-1`` alone holds marks: its bytes moved with how a mark is drawn; drawn as before, all five cases keep theirs.
 PINNED_ROOMS = {
     'room-0': [
         ["4a024a205e319fe7", "afa9e13c5144b7c5", "a8962d74f576d549"],
@@ -810,12 +811,12 @@ PINNED_ROOMS = {
         ["1703f06bb70e3683", "36f6a412e7f2dc7d", "ee10ec2e50bd31f8"],
     ],
     'room-1': [
-        ["192d9db288a776bc", "c83da0b878bebc35", "a8962d74f576d549"],
-        ["136fa1b3821d84e3", "44d32badc71aa4bc", "1188db0b0bf900c6"],
-        ["0e79c456768966f4", "028b1afbce10f75e", "d2e973ea64b7010d"],
-        ["3cdbbc753ac377fb", "4ac17c0eb7d68de7", "1c18ed9329800745"],
-        ["e673adac4acce4bd", "808b068b399295ff", "498d7d94589f6d0c"],
-        ["233e45d54b95490e", "d4e129892264d4b9", "ca5ca8509152151c"],
+        ["4c9d1a7c420af34a", "26d86b41564361ce", "a8962d74f576d549"],
+        ["d3d2eefb913b044c", "06a0bd53b07b0de5", "1188db0b0bf900c6"],
+        ["bc265c621d2dc780", "2a8d6a017403a6ac", "d2e973ea64b7010d"],
+        ["edf8838ac3a57432", "c4f09d975d8084f1", "1c18ed9329800745"],
+        ["4e41ca0ce3f886c0", "12873bcbacf10735", "498d7d94589f6d0c"],
+        ["c4d34a01515b5298", "88733cfe8a952037", "ca5ca8509152151c"],
     ],
     'room-3': [
         ["248fee2d45f8d67e", "81a8290b6b7c868a", "a8962d74f576d549"],

@@ -455,7 +455,7 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     assert (f"- [mark {theirs.record['id']} by child, task t9, marked {str(theirs.record['ts'])[:10]}; global; target task x] "
             "For everyone\n  ## and every room") in readings  # indented: never a heading of the ask
     assert (f"- [mark {august.record['id']} by child, task t9, marked 2026-11-11; global; target "
-            f"row:1@2026-08-14T09:30:00+00:00#{'ab' * 6}] His August rule\n  ## pinned later") in readings  # said in August
+            f"[speaker not read; row:1@2026-08-14T09:30:00+00:00#{'ab' * 6}]] His August rule\n  ## pinned later") in readings  # said in August
     assert (f"- [mark {incomplete.record['id']} by child, task t9, marked {str(incomplete.record['ts'])[:10]}; global; "
             "target ?] A row whose address lacks its chat") in readings  # an incomplete target hides no other reading
     assert "; target ?] A row whose address lacks its digest" in readings  # never a broken "row:1@…#"

@@ -33,7 +33,11 @@ snapshot. Git uses a linked worktree at a commit of the target files (`subagent_
 for investigations and task copies): shallow/partial clones work, and concurrent target edits do not affect it.
 A result commit awaits explicit integration; release retains named evidence, with native disposition leaving
 cleanup to custody GC. `workspace: in_place` (Git writers only) uses the starter's write root: edits land
-immediately, writers mix, undo uses Git, and no capture is owed. The receipt and `resource_ref` record it.
+immediately, writers mix, undo uses Git, and no capture is owed. An omitted `workspace` means it only where
+that root already is the starter's own private copy (a `self_worktree` helper's, whose whole result its parent
+decides on), the engine runs on this computer, no other direct writer may be live there, the continued run had no copy,
+and it is no copy of the body whose starter may not write protected paths; everywhere else it means the snapshot, and it refuses nothing
+(`delegate_directory.placed_workspace`). The receipt and `resource_ref` record it.
 Ordinary folder writers default to `direct` (`live`), identical to explicit `direct` without a scope.
 `copy` uses `envelope` and needs nonempty scope (`.` for all).
 

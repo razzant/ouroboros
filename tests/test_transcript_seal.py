@@ -529,10 +529,9 @@ def _retry_on_base(tmp_path, *, marked, processed=False):
 @pytest.mark.parametrize(("marked", "processed"), [([5], False), ([3], False), ([], False), ([], True)],
                          ids=["its_newest_row", "an_earlier_row", "no_row", "an_unaccepted_reply_to_a_retry"])
 def test_a_tight_retry_marks_no_row_whatever_its_base_marked(tmp_path, marked, processed):
-    """A tight retry buys no entry and reads none by a mark of its own: it marks no row whatever its route's last
-    request marked, and its attempt says so (``bare_retry``), so its sender keeps the rows in the form marked requests
-    gave them. A request read without a usable reply moves the base as an accepted one does, and its change is counted
-    once."""
+    """A tight retry marks no row, whatever its route's last request marked, and its attempt says so (``bare_retry``):
+    its sender keeps the rows in the form marked requests gave them. A request read without a usable reply moves the
+    base as an accepted one does, and its change is counted once."""
     marks, usage, fact = _retry_on_base(tmp_path, marked=marked, processed=processed)
     assert (marks, fact.get("bare_retry")) == ([], True)
     if processed:

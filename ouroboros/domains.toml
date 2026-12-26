@@ -1218,6 +1218,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/tools/browser_session.py" = "D05"
 "ouroboros/tools/chronicle.py" = "D15"
 "ouroboros/tools/chronicle_coverage.py" = "D15"
+"ouroboros/tools/chronicle_marks.py" = "D15"  # memory_mark: place, change and release marks
 "ouroboros/tools/chronicle_telling.py" = "D15"
 "ouroboros/tools/preflight_review.py" = "D06"
 "ouroboros/tools/commit_gate.py" = "D10"

@@ -1502,21 +1502,20 @@ def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: st
 
 
 def session_host(ctx: Any, gateway: Any, inputs: Any, *, target_root: str, source_root: str, snapshot: Any = None,
-                 reference: Any = None, payload_skill: str = "", service: Any = None,
+                 own_copy: bool = False, reference: Any = None, payload_skill: str = "", service: Any = None,
                  start_owner_rows: dict | None = None, named_notes: str = "",
                  prompt_heads: list | None = None, selection: Any = _CURRENT_SESSION) -> tuple[str, dict]:
-    """A new start's host references (``session_host_references``, with a continuation's ``prompt_heads`` and the
-    start's one final memory ``selection``) and their typed manifest for an engine on another
-    host (``session_host_sources``), from one reading of its facts: a private copy (``snapshot``) gets its environment
-    facts, and a run whose ``reference`` records this start's own prepared folder (``inputs.scope_root``) as its engine
-    copy's source (``delegate_directory.prepare_directory_execution``) is that evidence copy whose files come home as
-    its results. Only a read-only run or an investigation prepares inputs, and only an investigation's engine copies
-    that folder."""
+    """A new start's host references (``session_host_references``, with a continuation's ``prompt_heads`` and the start's
+    one final memory ``selection``) and their typed manifest for an engine on another host (``session_host_sources``),
+    from one reading of its facts: a private copy (``snapshot``, or the task's ``own_copy``) gets its environment facts, and a run
+    whose ``reference`` records this start's own prepared folder (``inputs.scope_root``) as its engine copy's source
+    (``delegate_directory.prepare_directory_execution``) is that evidence copy whose files come home as its results. Only
+    a read-only run or an investigation prepares inputs, and only an investigation's engine copies that folder."""
     staged = str(getattr(inputs, "scope_root", "") or "")
-    text = session_host_references(ctx, target_root=target_root, source_root=source_root, private_copy=snapshot is not None,
-                                   payload_skill=payload_skill, service=service, start_owner_rows=start_owner_rows,
-                                   named_notes=named_notes, prompt_heads=prompt_heads, selection=selection,
-                                   gateway=gateway)
+    text = session_host_references(ctx, target_root=target_root, source_root=source_root, payload_skill=payload_skill,
+                                   private_copy=snapshot is not None or own_copy,
+                                   service=service, start_owner_rows=start_owner_rows, named_notes=named_notes,
+                                   prompt_heads=prompt_heads, selection=selection, gateway=gateway)
     return text, session_host_sources(ctx, gateway, inputs, target_root=target_root, source_root=source_root,
                                       payload_skill=payload_skill, snapshot=snapshot, service=service,
                                       evidence_copy=bool(staged) and (reference or {}).get("source_root") == staged)
