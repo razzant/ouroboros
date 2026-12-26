@@ -1,4 +1,4 @@
-"""Memory forms and their distance order, independent of a request's budget and fit.
+"""Lists the shorter forms of the mind's memory in the order they yield, and shares by turns what a tight window gives back.
 
 Each element keeps an existing rung and source identity. Stages order those
 elements; the clean-start guard walks only ordinary forms, event counts first.
