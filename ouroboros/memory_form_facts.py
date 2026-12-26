@@ -401,7 +401,8 @@ _SHOWN = (("F2", "{} of my replies"), ("F7", "{} owner rows"), ("F7p", "{} other
           ("F5l", "{} story records by first sentence"), ("F5", "{} pages or parts of my story"), ("F3", "{} retold rooms"),
           ("F1", "{} task fact lines"))
 _SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists"))
-_SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"))
+_SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"),
+           ("F5w", "{} of those story records whole beside this conversation"))
 
 
 def addressed_text(steps):
@@ -490,7 +491,7 @@ def _count_forms(snapshot, level):
                 continue
             if step == "F5" and entry["id"] in gone.get(step, ()):
                 add("emergency", label + " pointers", 1, 1)
-            elif entry["id"] in gone.get("F5l" if step == "F5" else step, ()):
+            elif entry["id"] in gone.get("F5l" if step == "F5" else step, ()) and not (step == "F5" and entry["id"] in gone.get("F5w", ())):
                 lead = "lead_rule" in entry and bool(entry.get("text", "").strip())
                 lines = _kept(snapshot, ("label lines", step, id(entry)), lambda: len(
                     (mv._page_label(entry) if step == "F5" else mv._note_pointer(entry)).splitlines()))
@@ -583,8 +584,9 @@ def _group_counts(group, data, sources, state, aggregate_unread, aggregate_owned
         for fold in folds(remote) if not count else ():
             add("retold", "read and folded", 1, fold["count"])
         for word in owner:
-            if word["id"] in owners and not aggregate_owned:
-                add("emergency", "other owner addresses", 1, 1)
+            bare = "bare:" + word["id"] in owners
+            if (bare or word["id"] in owners) and not aggregate_owned:
+                add("emergency", "other owner addresses" if bare else "other owner openings", 1, 1)
         if not form:
             for word in rest:
                 raw, bare = word["id"] in words, "bare:" + word["id"] in words

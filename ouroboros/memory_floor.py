@@ -25,7 +25,7 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
-                                    take_last_forms, work_room_replies, by_turns)
+                                    take_last_forms, work_room_replies, by_turns, BESIDE, beside)
 from ouroboros.memory_form_facts import addressed_text, forms_text
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
@@ -140,7 +140,7 @@ class _Elements:
     addresses and every element's token prices, so a level is one pass over its own steps. The texts priced here are
     not kept (the snapshot holds what they are drawn from): ``floor_elements`` draws them again."""
 
-    def __init__(self, listed: List[Tuple[str, str, str, str]], stages, last=()):
+    def __init__(self, listed: List[Tuple[str, str, str, str]], stages, last=(), laid=()):
         priced, whole_prices = [], {}
         for step, ident, whole, short in listed:
             if step in ("F5l", "F5", "F6g", "F6a"):
@@ -154,8 +154,8 @@ class _Elements:
             priced.append((step, ident, whole_price, view_tokens(short)))
         self.priced = tuple(priced)
         self.listed, self.ids, self.last = tuple((step, ident) for step, ident, *_ in listed), {}, last
-        self.stages = {**{pair: "window_count" for group in last for pair in group}, **stages}
-        for step, ident in dict.fromkeys((*self.listed, *(pair for group in last for pair in group))):
+        self.stages = {**{pair: "window_count" for group in last for pair in group}, **{pair: "story_ordinary" for pair in laid}, **stages}
+        for step, ident in dict.fromkeys((*self.listed, *(pair for group in last for pair in group), *laid)):
             self.ids.setdefault(step, []).append(ident)
         self.ids = {s: tuple(ids) for s, ids in self.ids.items()}
 
@@ -207,7 +207,7 @@ def _elements(snapshot: mv.MemoryViewSnapshot) -> _Elements:
     ladder, table = snapshot.__dict__.get("_floor_elements") or ((), None)
     if ladder != LADDER:
         listed = [element for element in _list_elements(snapshot) if element[0] in LADDER]
-        table = _Elements(listed, snapshot.__dict__.get("_form_stages", {}), last_forms(snapshot))
+        table = _Elements(listed, snapshot.__dict__.get("_form_stages", {}), last_forms(snapshot), beside(snapshot))
         object.__setattr__(snapshot, "_floor_elements", (LADDER, table))
     return table
 
@@ -571,13 +571,15 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     work_prices = WorkPrices(snapshot.room or {}, elements, view_tokens)
     previous = {(step, ident): short for step, ident, _whole, short in elements if step in ('F5l', 'F6g')}
     old = {(step, ident) for step, ids in kept.addressed for ident in ids}
-    taken = Selection(table, old, old=old, aggregates=_LIST_FORMS)
     measure = measure or (lambda level: tokens_of(mv.story_chars(snapshot, level)) + tokens_of(mv.room_chars(snapshot, level)))
     measure = cache(measure)  # One immutable frame; later frames have their own prices.
     current = measure(kept)
     bound = min((b for b in (allowances.get(name) for name in ("margin", "budget", "physical")) if b is not None), default=None)
     target = min(bound if bound is not None else current, current - saving) if saving else bound
     budget = allowances.get("budget") is not None and allowances.get("budget") == bound
+    # What a view held whole beside the talk (``BESIDE``) goes first, and comes back by turns as far as it fits.
+    laid = [pair for pair in old if pair[0] == BESIDE] if target is not None and current > target else []
+    taken = Selection(table, old.difference(laid), old=old, aggregates=_LIST_FORMS)
 
     forced = set()  # what only the window's bound took past the floor
 
@@ -595,6 +597,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     # My tellings go at one stroke, my story's openings one by one after them, then all the rest. What has gone comes back by
     # turns, my human's words here and on my records (``late``) going last of all. ``missing``: what the last stroke began short of.
     limit, entered, late, missing = target if floor is None else floor_bound, None, [], None
+    current = measure(level(taken)) if laid else current
     spared = {"F7a": [], "F8a": []}  # what its own shorter form would not shorten, a row or a note: only its list takes it in
     ranged = any(step == "F7a" for step, _ident in old)  # a range kept from before takes a row in at once, at no cost
     for step, ident, whole, short in elements if target is not None and current > target else ():
@@ -636,7 +639,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                 continue
             if step == "F5" and ("F5l", ident) in taken:
                 whole = previous['F5l', ident]
-            address = ident.startswith("bare:") and step != "F6w"  # of a row or a finished work of this room
+            address = ident.startswith("bare:") and step in ("F2", "F7p")  # of a row or a finished work of this room
             delta = work_prices.saving(ident, taken) if step == "F2" and ident in work_prices.replies else whole - short
             delta += short if address and ranged else 0
             if delta <= 0:
@@ -656,7 +659,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
         added = [entry for entry in added if entry[0] in forced]
     if target is not None:
         current = by_turns(snapshot, table, taken, added, limit if entered else target, current, level, measure, view_tokens, late,
-                           None if saving or budget and floor is None else physical, missing)
+                           None if saving or budget and floor is None else physical, missing, laid)
     # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
     # Sealed project words render separately; a range newly selected by the window may still grow.
     room = snapshot.room or {}
@@ -795,7 +798,7 @@ def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
         runs: List[List[List[Any]]] = []
         last = None  # the position of the run's last form in this step's order; a run never spans two stages
         for n, ident in enumerate(table.ids.get(step, ())):
-            if ident in chosen.get(step, ()) and (step, ident) in places:
+            if ident in chosen.get(step, ()) and ident not in chosen.get(BESIDE, ()) and (step, ident) in places:  # whole beside my talk: whole there
                 if last == n - 1 and places[step, ident][0] == runs[-1][1][0]:
                     runs[-1][1] = places[step, ident]
                 else:
@@ -897,11 +900,11 @@ def level_with(snapshot: mv.MemoryViewSnapshot, kept: mv.FloorLevel, addresses: 
         lists.update([(step, ident)] if refused is not None and step in _LIST_FORMS else ())
         if not owner_note and (step == 'F7a' and any(
                 ('F7', row['address']) in taken and not row.get('carried') for row in snapshot.room['lane1'])
-                or step == 'F7' and not owner_rows(snapshot)[ident].get('carried')):
+                or step == 'F7' and not owner_rows(snapshot)[ident.removeprefix('bare:')].get('carried')):
             raise ValueError("Uncovered owner commitments require an authored working_note before changing their form")
         taken.add((step, ident))
         if step in ('F5l', 'F5'):
-            taken.discard(('F5' if step == 'F5l' else 'F5l', ident))
+            taken -= {('F5' if step == 'F5l' else 'F5l', ident), (BESIDE, ident)}
         if step == 'F8':
             taken.difference_update(note_lists)  # an explicit label selection unfolds the note list
     taken.difference_update([pair for pair in lists if not any(s in _LIST_FORMS[pair[0]] for s, _ in taken)])
@@ -971,7 +974,7 @@ def capsule_rows(plan, addresses, mode="max") -> Dict[str, str]:
     """My human's uncovered rows a note of mine keeps with the forms ``addresses`` select on ``plan``'s view in ``mode``
     (``owner_note_capsule``), by id with their lines: the rows I name (``F7``) and, beside a range of rows (``F7a``),
     the open rows the selected range actually groups, the window's cut included. Sealed words stand outside the range."""
-    wanted = {address[3:] for address in addresses if address.startswith("F7:")}
+    wanted = {address[3:].removeprefix("bare:") for address in addresses if address.startswith("F7:")}
     ranged = any(address.startswith("F7a:") for address in addresses)
     snap = getattr(getattr(plan, "core", None), "memory_view", None)
     if snap is None or not (wanted or ranged):
@@ -1112,7 +1115,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
                       **({"note_forms": noted} if "sent" in noted else {}),  # a child's, as its floor note counts
                       "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),
-                      "pointer_records": [ident for step, ids in level.addressed if step in ("F4", "F5l", "F5") for ident in ids]},
+                      "pointer_records": [i for step, ids in level.addressed if step in ("F4", "F5l", "F5") for i in ids if i not in gone.get(BESIDE, ())]},
             "story_status": {"folded": status.get("folded", 0), "total": status.get("total", 0)}}
 
 

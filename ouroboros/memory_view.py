@@ -52,7 +52,7 @@ from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _in
 from ouroboros.memory_view_marks import (_capture_marks, _late_reviews_text, _marks_text, _portable_ref, journal_alone,
                                          source_reader, unread)
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
-from ouroboros.memory_view_parts import standing_story, story_block_chars, story_record_form, story_record_lines
+from ouroboros.memory_view_parts import beside_text, standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_rows import bound_numbers, printed, room_name, row_facts, row_name, row_time, rows_legend, rows_upto, run_ids
 from ouroboros.memory_view_work import entry_reader_rank, sized, stored_row_extents as stored_row_extents, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
@@ -1492,7 +1492,7 @@ def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, 
 def room_chars(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "") -> int:
     """``json_chars(render_room(snapshot, level, floor_note=...))`` from the snapshot's pieces and the blank lines joining them."""
     sizes = snapshot.__dict__.setdefault("_room_sizes", {})
-    key = tuple((step, ids) for step, ids in level.addressed if step in (*_ROOM_STEPS, 'F6w', 'F6g', 'F6a'))
+    key = tuple((step, ids) for step, ids in level.addressed if step in (*_ROOM_STEPS, 'F5w', 'F6w', 'F6g', 'F6a'))
     if key not in sizes:
         gone = dict(level.addressed)
 
@@ -1532,6 +1532,7 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
         parts.append(piece(("late_reviews",), lambda: _late_reviews_text(late, snapshot.spec.role, part=part)))
     if ordinary:
         parts.append(piece(("marks",), lambda: _marks_text(ordinary, part=part)))
+    parts += [piece(("beside", told), lambda: beside_text(snapshot, told, _page_lines, part))] if (told := gone.get("F5w")) else []
     if room and snapshot.holds("room"):
         parts.append(piece(("room", tuple((step, gone.get(step, ())) for step in _ROOM_STEPS)),
                            lambda: _room_text(room, gone, part=part, pages=pages)))

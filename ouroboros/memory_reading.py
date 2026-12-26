@@ -388,7 +388,7 @@ def _room_whole(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[Mappin
 
 def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str]:
     """Record ids the view drew whole: unsealed notes, retold sections and pages of the room, story records."""
-    shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())}, set(gone.get("F3", ()))
+    shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())} - {*gone.get("F5w", ())}, set(gone.get("F3", ()))
     # A start that draws its older pages as one count (F5a) still draws whole every entry it did not shorten: each
     # account, telling, page and part outside F5 and F5l (``memory_view``'s story renderer).
     # A retold record is whole only where the story's renderer prints its words (``memory_view_legacy.retold_record``):

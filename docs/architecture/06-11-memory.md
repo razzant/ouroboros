@@ -284,15 +284,17 @@ A protected reply is my last one or one my human answered. Only a window that is
 
 **A range** stands for rows of this room in one line: their number by kind, their time and a reader. It takes in the rows and finished works that stand by their address, and rows shorter than theirs would be. A work that still stands by its gist stays beside it.
 
-**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then five sides take turns, each from its newest end:
+**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then come the first words of each message of theirs elsewhere, which would else stand as a bare address, the newest first. They take turns with all the rest together, so where room is short they hold no more than half of it. Then five sides take turns, each from its newest end:
 
 1. the rows of this conversation, whole;
 2. a line with the gist for each of its finished works, beside my notes here;
-3. my human's words elsewhere;
-4. the accounts I selected;
+3. my human's words elsewhere, whole;
+4. my story: the accounts I selected, then my newest tellings, each whole beside this conversation;
 5. a line for each of my other conversations, then its earlier results.
 
-The next piece goes to the side that has got the least so far. So each may have an equal part of the room, and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an equal part waits behind its side: a huge paste holds up nothing. The other forms return last and take what no side can use. Past step 4 nothing of my story returns while a side still waits, because its crumbs would change the beginning of every request.
+The next piece goes to the side that has got the least so far. So each may have an equal part of the room, and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an equal part waits behind its side: a huge paste holds up nothing. The other forms return last and take what no side can use.
+
+**My story reads the same at the head of every such start.** It opens each request before this conversation, and a provider can read that beginning from its cache only while nothing in it differs. Past step 4 the story therefore holds each record in its shortest form in every room, by its first sentence or in one line with their number. What comes back of it whole stands in a section of its own before this conversation, "My tellings that stand whole here" (`F5w`), once and without my human's words, which stay in the story. Such a record counts as read whole, and a helper that starts with my story gets it whole there.
 
 Where my tellings fit, the room beside them therefore goes to fresh replies, to earlier results elsewhere and to accounts before old pages. Where they do not fit, little changes at first: what stood by a telling of mine, such as whole replies of a finished work and accounts, takes back no more than was missing when words told nowhere began to go. The tighter the window, the more equal the parts. So a room silent for weeks still shows its own talk, a room loses the results of its works one by one, the oldest first, and neither old words from elsewhere nor a busy chat pushes out the rest. What the target of a chosen Low took stays short where the window cuts further. A running work narrows by the same rule, and what it showed shorter does not grow back.
 
@@ -303,7 +305,7 @@ Where my tellings fit, the room beside them therefore goes to fresh replies, to 
 **My human's words come last.** Inside this last group the order is:
 
 1. A message of mine in this room that passes their words on verbatim. It counts as theirs and yields first in this group. In another room such a message may yield with my own untold words. Nowhere does a gist stand for it.
-2. Their open words in other rooms. They become one line each with its time, id and size and come back by turns, the newest first. Where these lines would weigh more than the words, the words stay.
+2. Their open words in other rooms. Each message becomes one line with its time, id, size and first words, and comes back whole by turns, the newest first. Only where even the first words do not fit does the line stand without them, for the oldest first. A message half of which its first words would already say stands whole, and so do all where these lines would weigh more than the words.
 3. Their quotes on my records, the earliest first and only as many as it takes when all else is taken. A quote leaves no line, because the record that carried it still opens it. A quote counts by the time of its own row, not by the page that carries it, and until this stage quotes stay beside the pointers of my story. What a record only keeps from records below it (`told.kept`) yields here as well, on an account and on a telling across conversations.
 4. Their open words in this room and the sealed ones of a Project. They yield only when the window itself cannot hold them.
 

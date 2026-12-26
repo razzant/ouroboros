@@ -11,7 +11,8 @@ from ouroboros import memory_view as mv, memory_view_conversations as conversati
 from ouroboros.memory_view_work import works, work_line, task_gist_line, task_line, told_by_count
 from ouroboros.memory_form_facts import form_counts as form_counts
 
-LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7", "F7a", "F8", "F8a", "F6a")
+BESIDE = "F5w"  # the one form that adds: a record my story holds by its first sentence stands whole beside the talk (``by_turns``)
+LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7", "F7a", "F8", "F8a", "F6a", BESIDE)
 # The owner's order A keeps work_final before remote_last.
 STAGES = ("remote_events", "remote_told", "remote_unread", "remote_gists", "task_facts", "work_progress",
           "remote_mine", "remote_people", "remote_all", "work_final", "remote_last", "story_ordinary",
@@ -108,7 +109,7 @@ def ordinary_pairs(snapshot, elements=None, stages_of=ORDINARY_STAGES):
 
 
 def supersedes(step, ident):
-    if step in ("F2", "F6w", "F7p") and ident.startswith("bare:"):
+    if step in ("F2", "F6w", "F7p", "F7") and ident.startswith("bare:"):
         return ((step, ident[5:]), *(supersedes(step, ident[5:]) if ident.startswith("bare:work:") else ()))
     if step == "F5":
         return (("F5l", ident),)
@@ -294,9 +295,10 @@ class Selection:
             ids = self.by_step.get(step)
             if not ids:
                 continue
-            if step in self.aggregates and not any(self.by_step.get(s) for s in self.aggregates[step]):
+            if step == BESIDE or step in self.aggregates and not any(self.by_step.get(s) for s in self.aggregates[step]):
                 new -= sum((step, i) not in self.old for i in ids)
-                continue
+                if step != BESIDE:
+                    continue
             if step not in self.ordered:
                 whole = self.table.ids[step]
                 self.ordered[step] = whole if len(ids) == len(whole) else tuple(sorted(ids, key=self.table.positions[step].__getitem__))
@@ -438,20 +440,23 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
     return current
 
 
-def _sides(snapshot, table, taken, added, price):
+def _sides(snapshot, table, taken, added, price, laid=(), beside=False):
     """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
-    conversation's own rows; a line for each of its finished works, beside my notes here; my human's words elsewhere; the
-    accounts I selected; a line for each of my other conversations, then its earlier results. A piece is ``(the forms to
-    lift together, what then stands in words, whether it stood by my telling)``; a finished work's replies are two, the last
-    one and those before it."""
-    form, line = _catalogued(snapshot), {}
+    conversation's own rows; a line for each of its finished works, beside my notes here; my human's words elsewhere; my
+    story, the accounts I selected and then my newest tellings; a line for each of my other conversations, then its earlier
+    results. A piece is ``(the forms to lift together, what then stands in words, whether it stood by my telling)``; a finished
+    work's replies are two, the last one and those before it. ``beside``: a record of my story comes back whole beside the
+    talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those the view had there."""
+    form, line, text = _catalogued(snapshot), {}, {}
     unread = _unread_return_prices(snapshot, price) if ("F6a", "unread") in taken else {}
     for step, ident, whole, short in table.priced:  # what a conversation's shortest line, listed last, adds to its count
         if step == "F6g":
             line[ident.split(":", 1)[1] if ident.startswith(("events:", "all:", "last:")) else ident] = short
         elif step == "F6a" and ident != "unread":
             line[ident] = line.get(ident, whole) - short + unread.get(ident, 0)
-    talk, results, notes, theirs, accounts, others, earlier = {}, [], [], [], [], [], []
+        elif step == "F5l":
+            text[ident] = whole
+    talk, results, notes, theirs, records, others, earlier = {}, [], [], [], {}, [], []
     for pair, saving in added:
         step, ident = pair
         if step in ("F2", "F7p"):
@@ -468,10 +473,11 @@ def _sides(snapshot, table, taken, added, price):
             results.append((form["tasks"][ident]["last_pos"], ([pair], price(form["tasks"][ident]["line"]), False)))
         elif step == "F8a" or step == "F8" and not saving:  # labels that weigh more than their notes go back with the list
             notes.append((pair, saving))
-        elif step == "F7":
-            theirs.append(([pair], saving, False))
-        elif step == "F5l" and form["records"][ident].get("kind") == "account":
-            accounts.append(([pair], saving, True))
+        elif step == "F7" and not ident.startswith("bare:"):
+            theirs.append(([pair, (step, "bare:" + ident)], saving, False))
+        elif step == "F5l" and (beside or form["records"][ident].get("kind") == "account"):
+            apart = beside and ident in table.positions.get(BESIDE, ())
+            records[ident] = [(BESIDE, ident)] if apart else [pair], text[ident] if apart else saving, True
         elif step == "F6a" and ident != "unread":
             others.append(([pair], line[ident], False))
         elif step == "F6g" and ident.startswith("last:"):
@@ -480,8 +486,26 @@ def _sides(snapshot, table, taken, added, price):
             for rows, pairs, told in sorted(talk.values(), key=lambda piece: piece[0][-1]["pos"])]
     results = [piece for _pos, piece in sorted(results, key=lambda entry: entry[0])] + (
         [([pair for pair, _saving in notes], sum(saving for _pair, saving in notes), False)] if notes else [])
-    accounts.sort(key=lambda piece: tuple(form["records"][piece[0][0][1]].get("floor_order", ())))  # one without a lead yields later
-    return [queue for queue in (talk, results, theirs, accounts, earlier + others) if queue]
+    records.update({ident: ([(BESIDE, ident)], text[ident], True) for _step, ident in laid if ident in text})
+    accounts, tellings = [], []  # one without a lead yields later
+    for ident in sorted(records, key=lambda ident: tuple(form["records"][ident].get("floor_order", ()))):
+        (accounts if form["records"][ident].get("kind") == "account" else tellings).append(records[ident])
+    return [queue for queue in (talk, results, theirs, tellings + accounts, earlier + others) if queue]
+
+
+class _Lifted:
+    """The selection as a return sees it: a form is lifted from its source, and what stands beside the talk is laid there."""
+    def __init__(self, taken):
+        self.taken = taken
+
+    def __contains__(self, pair):
+        return (pair in self.taken) != (pair[0] == BESIDE)
+
+    def discard(self, pair):
+        (self.taken.add if pair[0] == BESIDE else self.taken.discard)(pair)
+
+    def add(self, pair):
+        (self.taken.discard if pair[0] == BESIDE else self.taken.add)(pair)
 
 
 def _equal_part(room, needs):
@@ -493,10 +517,11 @@ def _equal_part(room, needs):
     return math.inf
 
 
-def by_turns(snapshot, table, taken, added, target, current, level, measure, price, late=(), work_room=None, missing=None):
+def by_turns(snapshot, table, taken, added, target, current, level, measure, price, late=(), work_room=None, missing=None, laid=()):
     """How a view that had to step down gives back what the room still holds. The replies my human's words need come first
-    and may spend the room kept for the work (``work_room``: the window's own bound). The sides (``_sides``) share the rest
-    by turns, each from its newest end and always the piece that leaves its side with the least, so each may have an equal
+    and may spend the room kept for the work (``work_room``: the window's own bound). Then the first words of each message of
+    theirs elsewhere, which else stands as a bare address, take turns with all the rest together: they weigh little, and
+    never more than one half of the room. The sides (``_sides``) share the rest by turns, each from its newest end and always the piece that leaves its side with the least, so each may have an equal
     part and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an
     equal part comes after all of its side: a huge paste holds up nothing. What stood by a telling of mine (whole replies of
     a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is told nowhere began
@@ -522,11 +547,14 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
                       measure, price, needed)
     if current > target:
         return current
-    fits, missing = missing is None, math.inf if missing is None else missing
-    queues = _sides(snapshot, table, taken, [e for e in added if e[0] in taken and e[0] not in needed], price)
-    part, spent = _equal_part(target - current, [
-        sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
-        for queue in queues]), [0] * len(queues)
+    fits, apart, missing, lifted = missing is None, missing not in (None, math.inf), math.inf if missing is None else missing, _Lifted(taken)
+    queues = _sides(snapshot, table, taken, [e for e in added if e[0] in taken and e[0] not in needed], price, laid, apart)
+    needs, first = [sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
+                    for queue in queues], {pair: cost for pair, cost in added if pair[0] == "F7" and pair[1].startswith("bare:")}
+    if first:  # no bound where both fit
+        bound = min(target, current + _equal_part(target - current, [sum(first.values()), sum(needs)]))
+        current = restore(snapshot, table, taken, added, bound, current, level, measure, price, first)
+    part, spent = _equal_part(target - current, needs), [0] * len(queues)
     queues = [sorted(queue, key=lambda piece: piece[1] <= part) for queue in queues]
     def waiting(pairs, cost, told):  # too large now, or replies before a last one that stays short, which would not show
         return cost > (min(left, missing) if told else left) or swallowed(snapshot, *pairs[-1], taken)
@@ -534,7 +562,7 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
         batch, left, passed = [], target - current, [[] for _side in queues]
         while True:
             for queue, side in zip(queues, passed):
-                while queue and ((back := not any(pair in taken for pair in queue[-1][0])) or waiting(*queue[-1])):
+                while queue and ((back := not any(pair in lifted for pair in queue[-1][0])) or waiting(*queue[-1])):
                     piece = queue.pop()
                     side.extend([] if back else [piece])  # ``back``: it came back inside another piece
             ready = [n for n, queue in enumerate(queues) if queue]
@@ -542,10 +570,10 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
                 break
             n = min(ready, key=lambda n: spent[n] + queues[n][-1][1])
             pairs, cost, told = queues[n].pop()
-            batch.append(([pair for pair in pairs if pair in taken], cost))
+            batch.append(([pair for pair in pairs if pair in lifted], cost))
             spent[n], left, missing = spent[n] + cost, left - cost, missing - cost * told
             for pair in batch[-1][0]:
-                taken.discard(pair)
+                lifted.discard(pair)
         queues = [side[::-1] for side in passed]
         waits = any(cost <= part and not (told and cost > missing) and not swallowed(snapshot, *pairs[-1], taken)
                     for queue in queues for pairs, cost, told in queue)
@@ -555,10 +583,14 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
         if batch:
             for pairs, _cost in batch:
                 for pair in pairs:
-                    taken.add(pair)
-            current, waits = _return_counted_prefix(batch, taken, current, target, actual, level, measure), True
+                    lifted.add(pair)
+            current, waits = _return_counted_prefix(batch, lifted, current, target, actual, lambda held: level(held.taken), measure), True
         rest = [entry for entry in added if entry[0][0] not in ("F3", "F5l", "F5", "F5a")] if waits and not fits else added
-        return restore(snapshot, table, taken, rest, target, current, level, measure, price)
+        current = restore(snapshot, table, taken, rest, target, current, level, measure, price)
+        for ident in [i for step, i in taken.pairs if step == BESIDE and not {("F5l", i), ("F5", i)} & taken.pairs]:
+            taken.discard((BESIDE, ident))  # whole in my story again
+            current = None
+        return measure(level(taken)) if current is None else current
 
 
 def work_room_replies(snapshot, table):
@@ -634,13 +666,20 @@ def list_elements(snapshot):
         "F8": [(n['id'], '\n'.join(mv._note_lines([n])), mv._note_pointer(n)) for n in room.get('notes', ())],
         "F8a": [(str(room['room_id']), '', '')] if room.get('notes') else [],
     }
-    listed = [(step, ident, whole, short) for step in LADDER for ident, whole, short in steps[step]
+    listed = [(step, ident, whole, short) for step in LADDER for ident, whole, short in steps.get(step, ())
               if step in ("F1", "F5a", "F7a", "F8", "F8a", "F6a") or step in ("F2", "F7p") and ident.startswith("bare:")
               or len(short) < len(whole)]
     stages = {(step, ident): stage_of(snapshot, step, ident) for step, ident, *_ in listed}
     object.__setattr__(snapshot, "_form_stages", stages)
     order = {stage: n for n, stage in enumerate(STAGES)}
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
+
+
+def beside(snapshot):
+    """What may stand whole beside the talk while my story holds it by its first sentence, the longest untouched first."""
+    return [(BESIDE, r["id"]) for r in sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", ())))
+            if r.get("kind") in ("page", "part", "telling", "account") and not r.get("told_by") and r.get("text", "").strip()
+            ] if snapshot.holds("story") and snapshot.holds("marks") else []  # ``_room_parts`` draws nothing without the marks
 
 
 def last_forms(snapshot):
