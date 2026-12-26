@@ -165,6 +165,13 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # per-subsystem keys are migrated to this on settings load.
     "OUROBOROS_GC_RETENTION_DAYS": 7,
     "TOTAL_BUDGET": 200.0,
+    # A sum for each month, "unlimited" while no month rules; while one does it takes the place of TOTAL_BUDGET. The
+    # save that sets it writes the three beside it (``settings_setup_contract.MonthlyBudget``): the zone its months turn
+    # in, since when it rules and when it was last raised.
+    "OUROBOROS_MONTHLY_BUDGET_USD": "unlimited",
+    "OUROBOROS_BUDGET_TIMEZONE": "",
+    "OUROBOROS_MONTHLY_BUDGET_SINCE": "",
+    "OUROBOROS_MONTHLY_BUDGET_RAISED_AT": "",
     "OUROBOROS_PER_TASK_COST_USD": 50.0,
     # cloud.ru catalog prices are RUB per 1M while the budget is USD. No implicit
     # exchange rate: the owner must explicitly configure the divisor.
@@ -592,20 +599,23 @@ _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUT
                           "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES",
                           "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_SAFETY_RECHECK",
                           "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT", "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING",
-                          "OUROBOROS_DESKTOP_KEEP_RUNNING")
+                          "OUROBOROS_DESKTOP_KEEP_RUNNING", "OUROBOROS_MONTHLY_BUDGET_USD")
 
 # ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes, and the Main chat's own
 # model and tier (composer), plus the routing profile (model-routing) and the skill search recipients the owner
 # confirmed as they saved the Source (search_sources). The ratchets above are
 # disk-authored yet DO project once the file carries them; these never leave disk in EITHER direction — an env timestamp alone closed the onboarding window on a fresh install, and an env marker was then persisted by a save.
-# Each trusted engine's silent period is one too: its own endpoint alone writes it (remote_session_policy).
+# Each trusted engine's silent period is one too: its own endpoint alone writes it (remote_session_policy). So are the
+# three facts of a monthly sum: the save of the sum writes them (owner_settings.settle_month), a posted value is ignored.
 ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
                                         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
                                         "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_SURFACE",
                                         "OUROBOROS_ONBOARDING_RESET_STARTERS",
                                         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
                                         "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING",
-                                        "OUROBOROS_WEBSEARCH_APPROVAL", "OUROBOROS_ENGINE_SILENT_PERIODS"})
+                                        "OUROBOROS_WEBSEARCH_APPROVAL", "OUROBOROS_ENGINE_SILENT_PERIODS",
+                                        "OUROBOROS_BUDGET_TIMEZONE", "OUROBOROS_MONTHLY_BUDGET_SINCE",
+                                        "OUROBOROS_MONTHLY_BUDGET_RAISED_AT"})
 # ENDPOINT-WRITTEN, PROJECTED: one endpoint owns the write (the generic save skips the key and names the writer in
 # `ignored_keys`, so a language change always creates the memory header, fires the hooks and broadcasts), yet the value
 # projects to the environment like any setting: a restart, the worker and the Telegram bridge read it (the disk-only set above lost it).
@@ -643,6 +653,9 @@ SETTINGS_KEYS_NOT_EXPORTED_TO_ENV = frozenset({
     # copied: the desktop launcher keeps its environment across Restart, so clearing a saved directory or
     # `none` would come back from that stale copy. The environment stays an operator's input for an ABSENT key.
     "OUROBOROS_UI_DIR",
+    # No money gate reads a month from an environment (``settings_setup_contract._saved_limits``), and an installation of
+    # its own started from here would show a limit that none of its gates knows.
+    "OUROBOROS_MONTHLY_BUDGET_USD",
 }) | ENDPOINT_AUTHORED_SETTINGS  # disk-only in BOTH directions (never read from env, never exported to it)
 
 GITHUB_LOCAL_REVISION = "_github_local_revision"  # a new decision even when automatic pushes are already off

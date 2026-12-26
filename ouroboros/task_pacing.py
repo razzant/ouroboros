@@ -36,6 +36,7 @@ from ouroboros.config import get_finalization_grace_sec
 from ouroboros.contracts.task_contract import normalize_budget_profile
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 from ouroboros.host_notice import STEPS
+from ouroboros.settings_setup_contract import budget_month
 from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
 
@@ -700,6 +701,11 @@ def restore_cost_ceiling(ctx: Any, saved: Any, *, producer_resume=None) -> Optio
     return restored
 
 
+def _shared_limit() -> str:
+    """The limit all tasks share, by its name: the month's while one rules, else the total."""
+    return "monthly limit" if budget_month() else "Total budget"
+
+
 def cost_ceiling_disclosure(ceiling: CostCeiling) -> Dict[str, Any]:
     """The start-of-task shape of the ceiling the loop decides on; a known disabled stop says what still stops it."""
     shown = {"state": ceiling.state, "ceiling_usd": ceiling.ceiling_usd, "root_cap_usd": ceiling.root_cap_usd,
@@ -708,14 +714,14 @@ def cost_ceiling_disclosure(ceiling: CostCeiling) -> Dict[str, Any]:
     if ceiling.state == COST_CEILING_DISABLED and not str(ceiling.basis or "").startswith(COST_BASIS_POLICY_UNVERIFIED):
         return {**shown, "rule": ("No early in-task cost stop for this task: monetary caps stop new model calls only "
             "when known spend (confirmed and estimated, subagents included) reaches a configured hard tree cap or "
-            "whole-work group cap, and new paid calls at the shared Total budget. At any of these a task with an exact "
+            f"whole-work group cap, and new paid calls at the shared {_shared_limit()}. At any of these a task with an exact "
             "continuation pauses with its work saved; an actor without one ends budget_exhausted instead. Nothing here reserves money.")}
     return {
         **shown,
         "rule": (
             "The early in-task cost stop of THIS task's whole tree, if any. Ordinary tasks have none: new model calls "
             "are refused only when known spend (confirmed and estimated, subagents included) reaches the hard tree "
-            "cap or the whole-work group cap, and new paid calls when it reaches the shared Total budget. An active stop is an explicit "
+            f"cap or the whole-work group cap, and new paid calls when it reaches the shared {_shared_limit()}. An active stop is an explicit "
             "cost_hard_stop_pct profile's point (resolved once at task start, retained by descendants; spend over it "
             "stops) or a producer's allowance such as a wake's daily remainder (known spend reaching it stops). At "
             "any of these a task with an exact continuation pauses with its work saved; an actor without one ends "
@@ -795,12 +801,12 @@ def _wrapup_stop_facts(
     if global_remaining_usd is not None and (room is None or float(global_remaining_usd) <= room):
         cleared = ", so the task cap is not what stopped it" if room is not None else ""
         return (
-            f"The shared Total budget is nearly used up: ${global_remaining_usd:.2f} left across all "
+            f"The shared {_shared_limit()} is nearly used up: ${global_remaining_usd:.2f} left across all "
             f"tasks. {spent}{cleared}.",
-            f" {STEPS['raise_total_budget']}",
+            f" {STEPS['raise_monthly_limit' if budget_month() else 'raise_total_budget']}",
         )
     wallet = (
-        f"; the shared Total budget still has ${global_remaining_usd:.2f}"
+        f"; the shared {_shared_limit()} still has ${global_remaining_usd:.2f}"
         if global_remaining_usd is not None else ""
     )
     return f"{spent}{wallet}.", ""

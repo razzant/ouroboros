@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
-import { authorWord, costsMove, deadlineWords, heldWake, heldWakeState, splitWakes, totalBudgetNow } from '../modules/consciousness_words.js';
+import { authorWord, costsMove, deadlineWords, heldWake, heldWakeState, splitWakes, totalBudgetNow, wakeResumeRoomWords } from '../modules/consciousness_words.js';
 import { createHeldWake, heldWakeView } from '../modules/consciousness_held_wake.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { initActivity } from '../modules/activity.js';
@@ -140,6 +140,27 @@ test('whether the total budget has room now comes from the same body\'s accounti
         { available: true, remaining_known_usd: null }]) {
         assert.deepEqual(totalBudgetNow(accounting), { room: null, words: '' }, JSON.stringify(accounting));
     }
+});
+
+test('while a monthly sum is the limit, the held wake names that money and its Costs door opens that number', () => {
+    const month = { limit_usd: 40000 };
+    assert.deepEqual(totalBudgetNow({ limit_usd: 40000, remaining_known_usd: 0, month }),
+        { room: false, words: 'The monthly limit has nothing left now: raise it in Costs, then Resume.' });
+    assert.equal(totalBudgetNow({ limit_usd: 40000, remaining_known_usd: 79.24, month }).words,
+        'The monthly limit has $79 left now: Resume continues it.');
+    const wake = (hold) => normalizeConsciousness({ enabled: true, status: 'wake_paused', live_wake_task_id: 'quill-7f3a',
+        live_wake_held: true, live_wake_hold: hold });
+    const row = (accounting) => heldWakeView(wake({ cause: 'total_budget' }), { accounting }).costsRow;
+    assert.equal(row({ limit_usd: 40000, remaining_known_usd: 0, month }), 'OUROBOROS_MONTHLY_BUDGET_USD');
+    for (const accounting of [undefined, { limit_usd: 200, remaining_known_usd: 0 }, { month: null }, { month: { limit_usd: null } }]) {
+        assert.equal(row(accounting), 'TOTAL_BUDGET', `no monthly sum: ${JSON.stringify(accounting)}`);
+    }
+    const allowance = (accounting) => heldWakeView(wake({ cause: 'allowance', resume_additional_usd: 5, resume_available_usd: 2 }),
+        { accounting }).sayAdvice({ closest: () => null });
+    assert.match(allowance({ month }), /\$2\.00 available now because the monthly limit has less left/);
+    assert.match(allowance({}), /\$2\.00 available now because the total budget has less left/);
+    assert.equal(wakeResumeRoomWords({ holdAdditionalUsd: null, holdAvailableUsd: 0 }, { month: true }),
+        'Estimated room on Resume: none now, the monthly limit has nothing left');
 });
 
 test('a held wake\'s sentence is asked for as the sentence it is, its amount a slot, and words saved while it was a code still answer', (t) => {

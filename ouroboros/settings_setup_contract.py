@@ -14,6 +14,7 @@ from ouroboros.budget_period import month_key
 from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES, retained_tier_fact, tier_edit_facts
 from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
+from ouroboros.settings_scales import UNLIMITED, UNLIMITED_ALIASES, monthly_sum
 from ouroboros.provider_models import (
     CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS, OPENAI_RESPONSES_DIRECT_DEFAULTS, PROVIDER_KINDS, choice_error,
 )
@@ -37,6 +38,7 @@ MONTHLY_BUDGET_KEY = "OUROBOROS_MONTHLY_BUDGET_USD"
 BUDGET_TIMEZONE_KEY = "OUROBOROS_BUDGET_TIMEZONE"
 MONTHLY_BUDGET_SINCE_KEY = "OUROBOROS_MONTHLY_BUDGET_SINCE"
 MONTHLY_BUDGET_RAISED_AT_KEY = "OUROBOROS_MONTHLY_BUDGET_RAISED_AT"
+MONTHLY_BUDGET_FACTS = (BUDGET_TIMEZONE_KEY, MONTHLY_BUDGET_SINCE_KEY, MONTHLY_BUDGET_RAISED_AT_KEY)
 
 
 class MonthlyBudget(NamedTuple):
@@ -63,14 +65,9 @@ def _monthly_of(document: Mapping[str, Any]) -> Optional[MonthlyBudget]:
     """A finite sum above zero is a month; an absent key, ``unlimited`` or a damaged value is none."""
     from ouroboros.client_surface import normalize_timezone_name
 
-    amount, zone, since, raised_at = (str(document.get(key) or "").strip() for key in (
-        MONTHLY_BUDGET_KEY, BUDGET_TIMEZONE_KEY, MONTHLY_BUDGET_SINCE_KEY, MONTHLY_BUDGET_RAISED_AT_KEY))
-    try:
-        limit = float(amount)
-    except ValueError:
+    if (limit := monthly_sum(document.get(MONTHLY_BUDGET_KEY))) is None:
         return None
-    if not math.isfinite(limit) or limit <= 0:
-        return None
+    zone, since, raised_at = (str(document.get(key) or "").strip() for key in MONTHLY_BUDGET_FACTS)
     return MonthlyBudget(limit, normalize_timezone_name(zone) or "UTC", since, raised_at)
 
 
@@ -194,6 +191,11 @@ def resolve_total_budget_usd() -> Optional[float]:
         return run_cap
     saved, answered = _saved_limits()
     return saved.monthly.limit_usd if saved.monthly else _total_budget(saved, answered)
+
+
+def limit_key() -> str:
+    """The setting that holds the limit in force, so nobody is sent to raise a number that no longer decides."""
+    return MONTHLY_BUDGET_KEY if budget_month() else "TOTAL_BUDGET"
 
 
 def limit_identity() -> Tuple[Optional[float], str]:
@@ -456,6 +458,16 @@ def parse_budget_setting(
     return value, None
 
 
+def parse_monthly_budget(raw_value: Any) -> Any:
+    """The sum for each month a save names, or ``unlimited``, which removes the month. A blank is neither: nobody loses
+    a limit to an emptied field. Raises ``ValueError`` with the sentence the owner reads."""
+    if str(raw_value).strip().lower() in UNLIMITED_ALIASES:
+        return UNLIMITED
+    if (amount := monthly_sum(raw_value)) is None:
+        raise ValueError("The limit for each month is a sum in dollars above zero. To have none, remove the monthly limit.")
+    return amount
+
+
 def secret_provider_setting_keys() -> frozenset:
     """Provider fields whose stored value must never leave the server verbatim.
 
@@ -537,6 +549,14 @@ def model_defaults_for_profile(profile: str) -> dict:
     return dict(_MODEL_DEFAULTS.get(profile) or _MODEL_DEFAULTS["openrouter"])
 
 
+def _budget_note() -> str:
+    """How the limits in force count: the month's stands in the total's place while one rules."""
+    if not budget_month():
+        return _BUDGET_NOTE
+    return _BUDGET_NOTE.replace("The Total Budget covers all work: once known spend reaches it,",
+                                "The limit for each month covers all work: once the known spend of the month reaches it,")
+
+
 def build_setup_contract(host_mode: str = "desktop") -> dict:
     """The choices Settings and the wizard offer: under a deployment policy only the Access levels it allows,
     and a Supervisor slot its checker fixes is ``managed`` (shown, never edited or written)."""
@@ -559,7 +579,7 @@ def build_setup_contract(host_mode: str = "desktop") -> dict:
         "runtimeModes": [dict(item) for item in _RUNTIME_MODES
                          if not choice_refusal("OUROBOROS_RUNTIME_MODE", item["value"])],
         "localRoutingModes": [dict(item) for item in _LOCAL_ROUTING_MODES],
-        "budgetFields": [dict(item) for item in _BUDGET_FIELDS],
+        "budgetFields": [{**item, "note": _budget_note()} for item in _BUDGET_FIELDS],
         "subscriptionFields": [dict(item) for item in _SUBSCRIPTION_FIELDS],
     }
 

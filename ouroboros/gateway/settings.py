@@ -34,7 +34,7 @@ from ouroboros.gateway.owner_settings import (
     SettingsPreconditionFailed, settings_write_refusal, read_retained_tiers,
     OWNER_SETTING_WRITERS,
     settings_receipt, settings_read_view, settings_in_place_of, setting_tokens, settings_unset_keys,
-    connection_revisions, normalize_budget_patch, settings_roster_error, settings_writer_fields, undo_shape_error,
+    connection_revisions, normalize_budget_patch, settings_roster_error, settings_writer_fields, undo_shape_error, month_refusal, settle_month,
     _CONTEXT_MODE_KEYS,
     _owner_audit,
     _owner_read_settings_raw,
@@ -1132,6 +1132,8 @@ def _api_settings_post_sync(request: Request, body: Any) -> JSONResponse:
     # that, so the whole body holds the seam-wide document lock — the
     # single-decision endpoints hold the same lock, and the loop itself stays
     # free to serve everything else.
+    if (refusal := month_refusal(request, body)) is not None:  # a new zone counts the month's days, before the lock
+        return refusal
     with settings_document_mutation():
         return _api_settings_post_locked(request, body)
 
@@ -1486,6 +1488,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             dropped.add(REVIEW_LANES_KEY)
         if fallback_edited and LOCAL_FALLBACK_ONLY_KEY not in fallback:
             dropped.add(LOCAL_FALLBACK_ONLY_KEY)
+        settle_month(document, body, written, unset, dropped)
         changes = _owner_write_settings(DecidedSettings({**written, **approved, **code_fields}, dropped), boundary=boundary,
                                         expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset,
                                         **({"role_options": role_options} if role_options else {}),

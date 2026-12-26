@@ -445,6 +445,11 @@ test('a wake held at its daily share says what its Resume may add beside it; not
     assert.equal(reason('wake-held'), 'Paused when the total budget was spent. The total budget has $120 left now: Resume continues it.');
     main.waiting.snapshot(held({ cause: 'total_budget', ceiling_usd: null }));
     assert.equal(reason('wake-held'), 'Paused when the total budget was spent.', 'a body that does not say the budget claims neither');
+    // While a monthly sum is the limit, that money is named: raising the total would change nothing.
+    main.waiting.snapshot({ ...budgetNow(0), accounting: { ...budgetNow(0).accounting, month: { limit_usd: 40000 } } });
+    assert.equal(reason('wake-held'), 'Paused when the spending limit was reached. The monthly limit has nothing left now: raise it in Costs, then Resume.');
+    main.waiting.snapshot({ ...budgetNow(0), accounting: { ...budgetNow(0).accounting, month: { limit_usd: null } } });
+    assert.equal(reason('wake-held'), 'Paused when the total budget was spent. The total budget has nothing left now: raise it in Costs, then Resume.');
     main.waiting.snapshot({ ...held({ cause: 'total_budget', ceiling_usd: null }), bg_consciousness_enabled: false });
     assert.equal(reason('wake-held'), budget, 'consciousness off: no wake is proven held');
 });

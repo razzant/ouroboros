@@ -203,6 +203,7 @@ async def api_consciousness(request: Request) -> JSONResponse:
 def _state_costs(drive_root, configured_limit):
     """Share the display wait across totals, Evolution's fallback and its at-limit classification."""
     from ouroboros.usage_accounting import usage_projection, usage_writer_snapshot
+    from ouroboros.usage_days import month_facts
     from ouroboros.usage_store import published_display_reads
     from supervisor import state as supervisor_state
     from supervisor.queue import get_evolution_status_snapshot
@@ -219,6 +220,7 @@ def _state_costs(drive_root, configured_limit):
         except Exception:
             log.exception("Physical-attempt accounting unavailable for /api/state")
             available, breakdown, accounting = False, {}, {}
+        month = month_facts(drive_root)
         # Evolution uses the supervisor's ledger, so reuse only a successful read of that same root.
         budget_projection = None
         if available and configured_limit is not None:
@@ -229,7 +231,7 @@ def _state_costs(drive_root, configured_limit):
                 pass
         evolution = (get_evolution_status_snapshot() if budget_projection is None
                      else get_evolution_status_snapshot(budget_projection=budget_projection))
-    return available, breakdown, accounting, _evolution_state_public(evolution)
+    return available, breakdown, {**accounting, "month": month}, _evolution_state_public(evolution)
 
 
 def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: Optional[tuple] = None,

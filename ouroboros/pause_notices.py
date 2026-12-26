@@ -239,6 +239,9 @@ RESUME_REFUSAL_WORDS = {
     "work_cap_export_unverified": "this work's cap is used up, and a retained cap decision is unverified. Verify that record before trying Resume again.",
     "work_cap_reconcile_pending": "this work's cap is used up, and exported cap reconciliation is pending. Complete startup migration before amending it or trying Resume again.",
 }
+# The two that name the money all works share, while a monthly sum is its limit.
+MONTH_REFUSAL_WORDS = {error: RESUME_REFUSAL_WORDS[error].replace("total budget has nothing left", "monthly limit is reached")
+                       for error in ("budget_still_exhausted", "tariff_reading")}
 
 
 def cap_exhausted_error(money: dict, axis: str | None = None) -> str:
