@@ -37,7 +37,7 @@ def test_the_servers_open_file_limit_rises_to_its_hard_limit_at_start(monkeypatc
     assert "raise_open_file_limit()" in inspect.getsource(server.main)
 
 
-def test_the_server_tunes_its_interpreter_at_start(monkeypatch, tmp_path):
+def test_the_server_tunes_its_interpreter_at_start(monkeypatch, tmp_path, caplog):
     """A read takes the interpreter lock back after each store step only when a computing thread yields, once per
     switch interval: the server asks for 1 ms instead of CPython's 5 ms, in ``main`` before it serves (#3399), and
     collects its young generation after 20,000 new objects instead of 700. The conftest fixture puts the session's own
@@ -68,12 +68,18 @@ def test_the_server_tunes_its_interpreter_at_start(monkeypatch, tmp_path):
     assert sys.getswitchinterval() == pytest.approx(0.001)
     assert gc.get_threshold() == (20_000, 7, 3), "the young generation's threshold rises with it, the older keep theirs"
     assert asked == [()], "the last of the three: its place among the processes of a Mac (#6466)"
+    assert "before ordinary processes" not in caplog.text, "nothing asked, nothing said"
+    for given, said in ((True, "The server goes before ordinary processes"), (False, "could not go before ordinary")):
+        monkeypatch.setattr(server_entrypoint.platform_darwin_abi, "go_before_ordinary_work", lambda given=given: given)
+        with caplog.at_level("INFO", logger=server_entrypoint.log.name):
+            server_entrypoint.tune_server_process()
+        assert said in caplog.records[-1].getMessage()
 
 
 def test_every_thread_of_the_server_rises_as_it_begins_and_a_refusal_changes_nothing(monkeypatch):
     """A plain thread, one whose class has its own ``run`` (the web server's pool) and an executor's rise once each and
     do their work, also where the call for it fails. A test's process never asks, and one the system refuses learns it and
-    starts as before. How far behind the server a process stands reaches the system's call."""
+    starts as before. A worker forked from the server calls once more, and its threads take the worker's place alone."""
     from concurrent.futures import ThreadPoolExecutor
 
     from ouroboros import platform_darwin_abi
@@ -88,16 +94,23 @@ def test_every_thread_of_the_server_rises_as_it_begins_and_a_refusal_changes_not
 
     risen, done, steps, begin = [], [], [], threading.Thread._bootstrap_inner
     monkeypatch.setattr(threading.Thread, "_bootstrap_inner", begin)  # put back at the end
+    monkeypatch.setattr(platform_darwin_abi, "_rise", None)
     monkeypatch.setattr(platform_darwin_abi, "IS_DARWIN", True)
     monkeypatch.setattr(platform_darwin_abi, "rise_before_ordinary_work", lambda behind: steps.append(behind) or rise)
     monkeypatch.setenv("OUROBOROS_PYTEST_ACTIVE", "1")
     assert platform_darwin_abi.go_before_ordinary_work() is None and not steps
-    assert threading.Thread._bootstrap_inner is begin, "a test's process"
+    monkeypatch.setattr(platform_darwin_abi, "IS_DARWIN", False)
     monkeypatch.delenv("OUROBOROS_PYTEST_ACTIVE")
+    assert platform_darwin_abi.go_before_ordinary_work() is None and not steps, "another system"
+    monkeypatch.setattr(platform_darwin_abi, "IS_DARWIN", True)
+    assert threading.Thread._bootstrap_inner is begin, "a test's process, and one on another system"
     with monkeypatch.context() as refused:
         refused.setattr(platform_darwin_abi, "rise_before_ordinary_work", lambda _behind: None)
         assert platform_darwin_abi.go_before_ordinary_work() is False
     assert threading.Thread._bootstrap_inner is begin
+    with monkeypatch.context() as server:
+        server.setattr(platform_darwin_abi, "rise_before_ordinary_work", lambda _behind: lambda: pytest.fail("the server's"))
+        assert platform_darwin_abi.go_before_ordinary_work() is True
     assert platform_darwin_abi.go_before_ordinary_work(platform_darwin_abi.BEHIND_THE_SERVER) is True and steps == [8]
     threads = [threading.Thread(target=done.append, args=("plain",)), OwnRun()]
     for thread in threads:

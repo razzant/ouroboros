@@ -81,30 +81,35 @@ def start_token(pid: int) -> str:
 _TASK_CATEGORY_POLICY, _TASK_DEFAULT_APPLICATION = 1, 7  # <mach/task_policy.h>
 _QOS_CLASS_USER_INITIATED = 0x19  # <sys/qos.h>: before ordinary work, behind the windows of applications
 BEHIND_THE_SERVER = 8  # steps down inside that class (<pthread/qos.h>, 0 to 15): 34, where the server has 37, ordinary work 31
+_rise = None  # what a Python thread of this process calls as it begins (``go_before_ordinary_work``)
 
 
 def go_before_ordinary_work(behind: int = 0):
     """On a Mac this process's threads go before ordinary processes, whoever started them (tests, builds, file walks,
-    other agents), and behind the windows of other applications (#6466): the server, and ``BEHIND_THE_SERVER`` the
-    processes that make an answer my human waits for, a pool worker and its memory-view job. All threads rise, not a
+    other agents), and behind the windows of other applications (#6466): the server, and ``BEHIND_THE_SERVER`` a pool
+    worker, with every turn it runs and the tools that run inside it, and its memory-view job. All threads rise, not a
     chosen few: they share one interpreter, and one that waits for the lock is as late as the ordinary thread that holds
     it. Each Python thread started from here on rises as it begins; one started before, or by C code, stays ordinary.
-    Tools, helpers and the tests they start are processes of their own and stay ordinary, and so does any process a test
-    starts: it must not go before the app a person uses. No setting. True: it does; False: the system refused, and it
-    waits for the processor as ordinary work does; None: not asked (a test, another system)."""
+    Whatever they start as a process of its own (commands, tests, the engine) stays ordinary, and so does any process a
+    test starts: it must not go before the app a person uses. The last call counts, so a forked worker leaves the
+    server's place. No setting. True: it does; False: the system refused, and it waits for the processor as ordinary
+    work does; None: not asked (a test, another system)."""
+    global _rise
     if not IS_DARWIN or os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1":
         return None
     begin = getattr(threading.Thread, "_bootstrap_inner", None)  # every thread's, also one whose class has its own run
     rise = begin and rise_before_ordinary_work(behind)
     if not rise:
         return False
+    first, _rise = _rise is None, rise
 
     def begin_risen(thread) -> None:
         with contextlib.suppress(Exception):  # whatever becomes of its place, a started thread does its work
-            rise()
+            _rise()
         begin(thread)
 
-    threading.Thread._bootstrap_inner = begin_risen
+    if first:
+        threading.Thread._bootstrap_inner = begin_risen
     return True
 
 
