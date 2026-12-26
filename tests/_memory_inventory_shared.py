@@ -34,7 +34,7 @@ def append(path: pathlib.Path, *rows: Any) -> None:
             ds.append(path.parent.parent, "chat", row)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
+    with path.open("a", encoding="utf-8", newline="\n") as handle:  # a row's number counts the bytes before it on every system
         for row in rows:
             handle.write(row if isinstance(row, str) else json.dumps(row, ensure_ascii=False) + "\n")
 

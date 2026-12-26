@@ -17,7 +17,7 @@ import pytest
 
 from ouroboros import chat_chain, dialogue_store as ds, memory_view as mv, memory_view_conversation_forms as forms
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.memory_view_rows import rows_legend
+from ouroboros.memory_view_rows import rows_legend, rows_upto
 from ouroboros.memory_view_work import gist_address
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests import _memory_inventory_shared as shared, _memory_view_synthetic as syn
@@ -158,6 +158,15 @@ def test_a_row_written_in_another_chat_than_the_room_that_shows_it_names_that_ch
 def test_a_block_of_undated_rows_still_says_what_a_short_id_is():
     undated = LEGEND.replace("; one without a year is the latest such date up to 2026-10-27", "")
     assert rows_legend({"rows_upto": ""}) == [undated] and rows_legend({}) == []  # a view saved before has nothing to explain
+
+
+def test_a_block_of_imported_rows_alone_explains_no_short_id():
+    """They keep their full addresses and whole times, so a view of an old installation reads as it did, no line more."""
+    imported, numbered = ({"kind": "chat_row", "chat_id": 1, "ts": _ts(1), "row_sha256": "0a" * 32, "hint": hint}
+                          for hint in ({"gen": "ab" * 32, "line": 3}, {"seq": 12}))
+    meta = {"ts": _ts(1)}
+    assert rows_upto([(imported, meta, 0)]) is None and rows_legend({"rows_upto": None}) == []
+    assert rows_upto([(imported, meta, 0), (numbered, meta, 1)]) == "2026-10-27"
 
 
 def test_the_turn_of_a_year_changes_no_line_and_a_row_a_year_old_names_its_year(world):
