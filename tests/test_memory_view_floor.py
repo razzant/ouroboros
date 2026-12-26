@@ -370,17 +370,23 @@ def test_just_past_my_shortest_tellings_my_story_and_the_works_of_the_room_still
     assert len(texts) <= 3, len(texts)
 
 
-def test_a_last_reply_too_large_for_the_start_comes_back_for_the_window_without_the_ones_before_it():
-    """What the replies before it weigh is spent on nothing while the last one still stands by the gist of the work: they
-    would return with it, and then the window held neither."""
-    before, last = syn.spoken(1, "ouroboros", 20_000), dict(syn.spoken(2, "ouroboros", 80_000), protected_reply=True)
-    gist = {"summary": "The count is done.", "ts": last["ts"], "address": last["address"], "room_id": "1"}
-    lane = [{**row, "task_id": "w1", "work_id": "w1", "gist": gist} for row in (before, last)]
+@pytest.mark.parametrize("one_work", [True, False], ids=["the replies of its own work", "replies of others"])
+def test_a_last_reply_too_large_for_the_start_comes_back_for_the_window_before_any_other(one_work):
+    """The reply my human answers may spend the room kept for the work, and it comes first. What stands before it took a part
+    of that room, so the window held it no more, at every start again: the earlier replies of its own work, which show
+    nothing while the last one stands by the gist, or any smaller reply that fitted the start."""
+    chars = (20_000, 80_000) if one_work else (20_000, 32_000, 80_000)
+    lane = [dict(syn.spoken(n, "ouroboros", size)) for n, size in enumerate(chars)]
+    lane[-1]["protected_reply"] = True
+    for n, row in enumerate(lane):
+        key = "w" if one_work else f"w{n}"
+        row.update(task_id=key, work_id=key, gist={"summary": "The count is done.", "ts": row["ts"], "address": row["address"], "room_id": "1"})
     snapshot = syn.snapshot(room_facts=syn.room(lane1=lane))
     least = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0, 0)))
-    level = mf.fit_memory_view(snapshot, frame(least + 6_000, least + 21_000))
+    level = mf.fit_memory_view(snapshot, frame(least + 6_000, least + 22_000))
     room = mv.render_room(snapshot, level)
-    assert last["line"] in room and before["line"] not in room and tokens(snapshot, level) <= least + 21_000
+    assert lane[-1]["line"] in room and tokens(snapshot, level) <= least + 22_000
+    assert not any(row["line"] in room for row in lane[:-1])
 
 
 def test_a_few_words_elsewhere_stand_where_the_line_on_reading_their_addresses_costs_more():

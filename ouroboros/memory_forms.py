@@ -478,29 +478,33 @@ def _equal_part(room, queues):
     return math.inf
 
 
-def by_turns(snapshot, table, taken, added, target, current, level, measure, price):
+def by_turns(snapshot, table, taken, added, target, current, level, measure, price, late=(), work_room=None):
     """How a window that cannot hold even my shortest tellings gives back what it took: first the replies my human's words
-    need, then what tells all of this conversation and all of my story in brief, each if it is within an equal part of the
-    room. The sides share the rest by turns, each from its newest end and always the piece that leaves its side with the
-    least, so what one side does not need goes to the others. A piece that does not fit is passed over, and one larger than
-    an equal part comes after all of its side: a huge paste holds up nothing. The other forms come back last
-    (``restore``), but for my story while a side still waits: its crumbs would change the beginning of every request. No
-    day, no count and no share anyone set: a part follows from the room and from what there is."""
-    if current > target:  # a few words of my human's elsewhere can weigh less than the line on how to read their addresses
-        theirs = [pair for pair, _saving in added if pair[0] == "F7"]
-        for pair in theirs:
+    need, which may spend the room kept for the work (``work_room``: the window's own bound), then what tells all of this
+    conversation and all of my story in brief, each if it is within an equal part of the room. The sides share the rest by
+    turns, each from its newest end and always the piece that leaves its side with the least, so what one side does not
+    need goes to the others. A piece that does not fit is passed over, and one larger than an equal part comes after all
+    of its side: a huge paste holds up nothing. The other forms come back last (``restore``), but for my story while a
+    side still waits: its crumbs would change the beginning of every request. No day, no count and no share anyone set: a
+    part follows from the room and from what there is. ``late``: my human's words here and on my records, which yield last
+    of all, and only as many as it takes."""
+    for step in ("F7", "F6a"):  # a few of a kind can weigh less than what their shorter form needs beside them
+        group = [pair for pair, _saving in added if pair[0] == step and pair[1] != "unread"] if current > target else []
+        for pair in group:
             taken.discard(pair)
-        if (whole := measure(level(taken))) < current:
+        if group and (whole := measure(level(taken))) < current:
             current = whole
         else:
-            for pair in theirs:
+            for pair in group:
                 taken.add(pair)
-    if current > target:  # their quotes on my records yield last of all, and only as many as it takes
-        quotes = [(step, ident) for step, ident, whole, short in table.priced if ident.startswith("quote:") and short < whole]
-        take_shortest_prefix([pair for pair in quotes if pair not in taken], taken, current, target, level, measure)
-        return measure(level(taken))
+    if current > target:
+        take_shortest_prefix(late, taken, current, target, level, measure)
+        current = measure(level(taken))
     needed = work_room_replies(snapshot, table)
-    current = restore(snapshot, table, taken, added, target, current, level, measure, price, needed)
+    current = restore(snapshot, table, taken, added, target if work_room is None else max(target, work_room), current, level,
+                      measure, price, needed)
+    if current > target:
+        return current
     queues, briefs = _takers(snapshot, table, taken, [e for e in added if e[0] in taken and e[0] not in needed], price)
     for pairs, cost in briefs:
         if cost <= _equal_part(target - current, queues):

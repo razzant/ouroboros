@@ -561,8 +561,8 @@ def test_unread_summary_is_not_taken_without_a_saving():
     global_line = mv.FloorLevel((("F6a", (group["key"], "unread")),))
     assert size(snap, global_line) >= size(snap, counted)
     level = mf.fit_memory_view(snap, frame(0))
-    assert group["key"] in dict(level.addressed)["F6a"]
-    assert "unread" not in dict(level.addressed)["F6a"]
+    assert "F6a" not in dict(level.addressed)  # nor is the count of a single conversation, heavier than its own line
+    assert size(snap, level) < size(snap, counted)
 
 
 def test_two_protected_replies_yield_after_room_emergencies_before_counts():

@@ -587,8 +587,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     measure = measure or (lambda level: tokens_of(mv.story_chars(snapshot, level)) + tokens_of(mv.room_chars(snapshot, level)))
     measure = cache(measure)  # One immutable frame; later frames have their own prices.
     current = measure(kept)
-    bounds = [b for b in (allowances.get("margin"), allowances.get("budget"), allowances.get("physical")) if b is not None]
-    bound = min(bounds) if bounds else None
+    bound = min((b for b in (allowances.get(name) for name in ("margin", "budget", "physical")) if b is not None), default=None)
     target = min(bound if bound is not None else current, current - saving) if saving else bound
     budget = allowances.get("budget") is not None and allowances.get("budget") == bound
 
@@ -605,9 +604,9 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     last = {(step, ident) for step, ident, *_ in uncovered}
     added = []
     counted_groups = {i for s, i in old if s == "F6a" and i != "unread"}
-    # Past my shortest tellings, where only the window or the target of a chosen Nano goes, every form but a quote is taken
-    # and what the room holds comes back by turns. A measure says when, never an estimate.
-    limit, turns = target if floor is None else floor_bound, False
+    # Past my shortest tellings, where only the window or the target of a chosen Nano goes, all is taken but my human's words
+    # here and on my records (``late``), and what the room holds comes back by turns. A measure says when, never an estimate.
+    limit, turns, late = target if floor is None else floor_bound, False, []
     for step, ident, whole, short in elements:
         pair, stage = (step, ident), table.stages[step, ident]
         held, past = floor is not None and (step in keeps or stage not in floor), not (clean or limit is None or stage in TELLING_STAGES)
@@ -616,10 +615,11 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
         if target is None or not turns and current <= max(target, limit if past else target):
             break
         turns = past
-        if turns and ident.startswith("quote:"):
-            forced.update([pair] if held else ())  # ``by_turns`` takes it, for the window
-            continue
         if pair in taken or pair in last or (clean and pair not in ordinary) or swallowed(snapshot, step, ident, taken):
+            continue
+        if turns and step == "F7" and ident not in snapshot.__dict__["_form_catalogue"]["words"]:
+            late.append(pair)
+            forced.update([pair] if held else ())
             continue
         if held and not turns and (floor_bound is None or (current := measure(level(taken))) <= floor_bound):
             continue  # the window's bound is judged on the priced view
@@ -655,12 +655,12 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
         if step == "F6a" and ident != "unread":
             counted_groups.add(ident)
     current = measure(level(taken))
-    current = (by_turns if turns else restore)(snapshot, table, taken, added, limit if turns else target, current, level, measure, view_tokens)
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
-    if physical is not None and not saving and not (budget and floor is None):  # the work's room alone never takes the reply "send this" needs
-        current = restore(snapshot, table, taken, added, physical, current, level, measure, view_tokens, work_room_replies(snapshot, table))
+    current = by_turns(snapshot, table, taken, added, limit, current, level, measure, view_tokens, late,
+                       None if saving or budget and floor is None else physical) if turns else (
+        restore(snapshot, table, taken, added, target, current, level, measure, view_tokens))
     # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
     # Sealed project words render separately; a range newly selected by the window may still grow.
     room = snapshot.room or {}
