@@ -578,6 +578,8 @@ test('item binding, final captions, playback acknowledgements and stale epochs n
         await f.session.start(); f.sockets[0].connect();
         const caption = (item_id, extra = {}) => f.session.receive(JSON.stringify({ type: 'caption', speaker: 'ouroboros', item_id, text: '<b>literal</b>', final: false, ...extra }));
         const audio = epoch => encodeFrame({ kind: 2, epoch, rate: 48000, pcm: new Int16Array([100]) });
+        let arrived = 0;
+        f.session.arrived = () => { arrived += 1; };
         assert.throws(() => f.session.receive(audio(0)), /without its speech item/);
         caption('one'); f.session.receive(audio(0));
         assert.equal(f.nodes[0].messages.at(-1).item_id, 'one');
@@ -595,8 +597,34 @@ test('item binding, final captions, playback acknowledgements and stale epochs n
         f.session.receive(JSON.stringify({ type: 'flush', epoch: 0 }));
         f.session.receive(audio(1));
         assert.equal(f.nodes[0].messages.at(-1).item_id, 'three');
+        assert.equal(arrived, 3);  // the light hears of every frame that will play, and of no other
         assert.equal(f.captions[0].text, '<b>literal</b>');
         assert.equal(f.captions[0].call_id, 'c');  // captions carry their call for reconciliation
+    } finally { f.session.stop(); }
+});
+
+test('a level from before the flush keeps its microphone and loses the playback that was cut', async () => {
+    const f = fixture();
+    let flushes = 0;
+    f.session.flushed = () => { flushes += 1; };
+    try {
+        await f.session.start(); f.sockets[0].connect();
+        const level = (epoch) => {
+            f.session.onAudio({ type: 'level', mic: 0.1, out: 0.1, playing: true, epoch });
+            const { mic, out, playing } = f.levels.at(-1);
+            return [mic > 0, out > 0, playing];
+        };
+        const flush = epoch => f.session.receive(JSON.stringify({ type: 'flush', epoch }));
+        assert.deepEqual(level(0), [true, true, true]);
+        flush(1);
+        assert.deepEqual(level(0), [true, false, false]);
+        assert.deepEqual(level(1), [true, true, true]);
+        flush(1); flush(0);  // the same epoch, an older one: nothing new was cut
+        assert.equal(flushes, 1);
+        f.session.epoch = 65535;
+        flush(0);  // the counter wraps
+        assert.equal(flushes, 2);
+        assert.deepEqual([level(65535), level(0)], [[true, false, false], [true, true, true]]);
     } finally { f.session.stop(); }
 });
 
@@ -808,10 +836,24 @@ test('the registered AudioWorklet captures at device rate, never echoes, and met
         const playing = processor.sent.filter(msg => msg.type === 'level').at(-1);
         assert.equal(playing.mic, 0);
         assert.ok(playing.out > 0.4 && playing.playing, JSON.stringify(playing));
+        assert.deepEqual([level.epoch, playing.epoch], [0, 1]);  // each level names the playback epoch it was measured in
         assert.equal(output[0], 0.5);
         processor.port.onmessage({ data: { type: 'flush', epoch: 2 } });
         assert.equal(processor.sent.at(-1).type, 'played');
         processor.process([[]], [[output]]); assert.equal(output[0], 0);
+        // A window that spans a flush keeps its microphone and its pace, and forgets the sound that was cut.
+        const levels = () => processor.sent.filter(msg => msg.type === 'level');
+        const blocks = count => { for (let i = 0; i < count; i++) processor.process([[new Float32Array(128).fill(0.5)]], [[output]]); };
+        while (processor.meter.count) blocks(1);
+        const before = levels().length;
+        processor.port.onmessage({ data: { type: 'audio', epoch: 2, rate: 48000, item_id: 'next', pcm: new Int16Array(4800).fill(16384) } });
+        blocks(4);
+        assert.equal(output[0], 0.5);
+        processor.port.onmessage({ data: { type: 'flush', epoch: 3 } });
+        blocks(4);
+        assert.equal(levels().length, before + 1);
+        const { epoch, mic, out, playing: sounds } = levels().at(-1);
+        assert.deepEqual([epoch, mic, out, sounds], [3, 0.5, 0, false]);
     } finally {
         for (const [key, value] of Object.entries(saved)) {
             if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
