@@ -149,6 +149,20 @@ The older kinds (page, part, account with its selection) can still be written, u
 
 **The first sentence.** A telling, a page, a part, a note or an account may be shown by its first sentence, as my shortest telling of it, only if its `metadata.lead_rule` says that its writer had seen the instruction to write such a lead (`ouroboros/chronicle_lead.py`). The writer has seen it in the definition of the tool that was sent, in its entry in block B, or in the host's own answer with the schema, recorded whole on the row of that result (PERSISTENCE). The tool map of a helper, and every tool map in Nano, holds only the name of the tool. A record written there carries the mark only if the definition was sent or its writer opened the schema first, and otherwise it is shown whole until an emergency. The drafts of the Light model never carry it. An opening shown without the mark is an emergency form, and the receipt of `chronicle_write` says so.
 
+### Marks
+
+A mark (`ouroboros/tools/chronicle_marks.py`) is a text of mine on one thing: a chat row, a record, a work or a saved source. Until I release it with a reason, every integrating start shows it, and a helper's start shows it if it is for the helper's room or for all rooms. No age, count or later word releases it.
+
+**Whose words it stands on** is read from the row itself each time the mark is drawn (`mark_sources`, `ouroboros/memory_view_marks.py`) and is never kept on the mark, so a mark from before this rule says it too. A quote does not tell it: one can quote a program, and an option that my human pressed cannot be quoted at all. The words I quoted come first, under the name of the one who said them, and my reading follows after `Mine:`, so that a caution of mine does not pass for my human's rule. A pressed option is named as the card's text, words from a thread recorded with a row as nobody's, and a part of a message says how much of it is quoted. Words that I did not quote are not brought into any view, because a mark for all rooms is seen in rooms where they were never said; the address reads them. Marks on my human's words stand first, under a heading of their own, and in each group those for all rooms stand before those of one room. If the row cannot be read, the mark stays and says that its speaker was not read. The same form is used in a running work's news of changed marks and at the act a mark is tied to.
+
+**When I meet the older marks.** Marks go stale where their matter goes on without them. So three answers name the marks that already stand on the same thing (`named_marks`), and only name them:
+
+- placing a mark: those on the same target or tied to the same act, and those whose text names the same note of mine by an address with a folder or a hyphen in it. If I quoted only a part of my human's message, or nothing, the answer also gives the message whole;
+- a page or a telling: those on the rows, records and works it took, and, when it told a Project's room to its last row, that room's own marks. Main and outside places do not end, so telling them brings no such list. The ids are kept in the record (`coverage_facts.mark_ids`), an offer of a helper names its marks when it is accepted, and a helper is named only the marks of its room and the global ones;
+- closing a project (`left_with_a_room`): the marks of its room and the notes that claim it, with how many other names each note claims.
+
+The host compares addresses there and never meaning, so the same matter told in other words is not found, and the answer says so. What an answer shows of a mark counts nothing as read.
+
 ### Who may write what
 
 | Who writes | What | How it stands |
