@@ -1,4 +1,6 @@
-"""Local Nano start prices: reuse one accepted envelope, then count changed text only.
+"""Reuses the exact count of an accepted Nano start on the built-in model, then counts changed text only.
+
+Local Nano start prices: reuse one accepted envelope, then count changed text only.
 
 A whole wire count is authoritative. Section prices are vocabulary contributions, not exact
 chat-template counts; their boundary error and everything outside the selected sections

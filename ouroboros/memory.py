@@ -1,3 +1,4 @@
+"""Keeps the mind's scratchpad, loads its identity and its map of the world, and reads history for `chat_history`."""
 from __future__ import annotations
 
 import hashlib

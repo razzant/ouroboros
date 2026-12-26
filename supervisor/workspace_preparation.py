@@ -1,4 +1,4 @@
-"""The supervisor generation's off-loop owner of admission persistence.
+"""Copies the folders of new helpers side by side and admits the helpers one at a time.
 
 Every ``schedule_subagent`` request is claimed on the event loop in memory only
 (the existing admission reservation map under Q, nothing read or written in

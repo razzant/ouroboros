@@ -1,4 +1,4 @@
-"""Host context producers for knowledge orientation and installed state.
+"""Writes the sections of a request on the mind's notes, data sources, skills, the installation and open reviews.
 
 These producers keep their captured text separate from route fitting, so every
 projection describes the same observed sources. ``context`` re-exports the

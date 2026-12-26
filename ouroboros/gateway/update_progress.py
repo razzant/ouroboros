@@ -1,4 +1,6 @@
-"""The retained observation of the existing managed-update executor.
+"""Keeps how far the last update came: managed_update_attempt in state/state.json.
+
+The retained observation of the existing managed-update executor.
 
 Presentation state, never update or recovery authority: nothing here decides,
 retries, schedules or recovers an update. Only the synchronous executor that

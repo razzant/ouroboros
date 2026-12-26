@@ -1,4 +1,4 @@
-"""The native GigaChat lane.
+"""Speaks to GigaChat through its own library, one function call a turn.
 
 GigaChat owns its own transport library and its own message vocabulary: one
 function call per turn, tool results as ``function``-role messages carrying JSON,

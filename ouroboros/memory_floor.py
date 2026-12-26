@@ -1,4 +1,4 @@
-"""One start allowance and a distance-ordered walk over an immutable memory snapshot.
+"""Takes the shorter forms of the mind's memory in order until it fits the request, and decides whether Max holds.
 
 A replacement is my telling of that source in the same block beside its address, a host fact, or a recorded window/mode
 emergency; ``memory_forms.STAGES`` is their order. What has to step down goes in strokes, my tellings first, and what the

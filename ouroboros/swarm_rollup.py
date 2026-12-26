@@ -1,4 +1,6 @@
-"""Addressed fan-out facts with one-time journal catch-up for legacy parents.
+"""Counts the helpers a task has started, each start once.
+
+Addressed fan-out facts with one-time journal catch-up for legacy parents.
 
 The producer commits one immutable event in the task's existing row-backed fields
 before best-effort diagnostic publication. A lost log append cannot lose counts;

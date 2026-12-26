@@ -1,4 +1,6 @@
-"""Call-scoped attribution for the existing Pause, Resume and Continue owners.
+"""Remembers for one call who asked for a Pause, Resume or Continue.
+
+Call-scoped attribution for the existing Pause, Resume and Continue owners.
 
 No authority is stored here. The supervisor binds the requesting mind for one
 control call; the existing fence/grant/CAS records retain who requested it.

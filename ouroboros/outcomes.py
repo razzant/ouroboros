@@ -1,4 +1,4 @@
-"""Typed task/loop outcome helpers.
+"""Judges a task's ending on separate axes, among them execution, artifacts, review and objective.
 
 Lifecycle, execution health, artifacts, review, and objective evaluation are
 separate axes. Tool errors remain evidence without degrading a delivered answer.

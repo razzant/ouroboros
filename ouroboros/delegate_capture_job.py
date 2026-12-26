@@ -1,4 +1,6 @@
-"""Addressed capture in the existing maintenance child; decisions remain with the disposition-lock holder.
+"""Has the maintenance process save the changes of a delegated run under the run's lock.
+
+Addressed capture in the existing maintenance child; decisions remain with the disposition-lock holder.
 
 ``collect_terminal`` requests an immutable binding under the snapshot disposition lock. The
 child holds that same cross-process lock while walking/copying/hashing, then publishes only an

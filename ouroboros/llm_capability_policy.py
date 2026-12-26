@@ -1,4 +1,6 @@
-"""Route capability metadata and the per-call effort disclosure slot.
+"""Asks the catalogs of OpenRouter and the engine what a route accepts, such as which effort.
+
+Route capability metadata and the per-call effort disclosure slot.
 
 A route's capabilities are discovered, not declared: OpenRouter model metadata
 answers what a model accepts, and an exact route's own rejections are adapted by

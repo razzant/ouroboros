@@ -1,4 +1,5 @@
-"""Subagent lane, cap, and metadata helpers.
+"""Settles once, at a helper's start, its model, effort, rights and way of running, and records them beside what was
+asked.
 
 A parent declares the WORK: ``write_surface`` (what the child may DO) and the
 Available-subagents row (WHO runs it, ``subagent_id``); it may also ask for the

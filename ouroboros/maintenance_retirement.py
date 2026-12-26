@@ -1,4 +1,4 @@
-"""History-sized filesystem retirement, owned by the maintenance child.
+"""Deletes generated files past their term, such as task folders and media.
 
 Prunes report their earliest retained item's age eligibility. Producers schedule
 new artifacts; startup and explicit repair discover legacy ones. Directory times

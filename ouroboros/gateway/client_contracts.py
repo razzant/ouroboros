@@ -1,4 +1,4 @@
-"""Replaceable-client envelopes beside ``contracts.py``.
+"""Describes what a separate client needs beside the chat, such as setup and files.
 
 These TypedDicts describe the generation's interface (``StateResponse.served_ui``) and its public
 configuration (``GET /api/ui/config``), read-only setup
