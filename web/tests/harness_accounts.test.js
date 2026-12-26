@@ -1902,6 +1902,31 @@ test('Settings explicit Connect recreates a cached controller disposed by recove
     }
 });
 
+test('Settings signs ChatGPT in as setup does: its ordinary page in the desktop app, a code in a browser, the other way beside', async () => {
+    const prior = { document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch };
+    for (const [bridge, way, other] of [[{ pywebview: { api: {} } }, 'browser_callback', 'Sign in with a code'],
+        [{}, 'device_auth', 'Sign in without a code']]) {
+        const { elements, doc, win } = mountSection();
+        const asked = [];
+        Object.assign(globalThis, { document: doc, window: Object.assign(doc.defaultView = win, bridge), fetch: async (url, init = {}) => {
+            if (init.method === 'POST') asked.push([url, JSON.parse(init.body)]);
+            return fakeResponse(200, { job_id: 'invented-job', job: { state: 'waiting_for_input' } });
+        } });
+        const store = createClaudexorStatusStore({ doc, fetchImpl: async () => fakeResponse(200, {
+            daemon: { state: 'running', runtime: {} }, harnesses: [{ id: 'codex' }], profiles: { profiles: [] }, quota: [] }) });
+        try {
+            await initHarnessAccounts({ store });
+            await startLogin('codex', '');
+            assert.deepEqual(asked, [['/api/claudexor/login', { harness: 'codex', login_flow: way }]]);
+            assert.ok(elements['harness-login-card'].innerHTML.includes(`data-login-other-way>${other}<`), way);
+        } finally {
+            destroyHarnessAccounts();
+            store.dispose();
+            Object.assign(globalThis, prior);
+        }
+    }
+});
+
 // ---------------------------------------------------------------------------
 // Provenance invariants carried over from the pre-store panel (9 review
 // rounds), re-bound to the store-oriented structure: daemonAnswered /
