@@ -14,6 +14,7 @@ from ouroboros.budget_period import month_key
 from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES, retained_tier_fact, tier_edit_facts
 from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
+from ouroboros.settings_scales import UNLIMITED, UNLIMITED_ALIASES, monthly_sum
 from ouroboros.provider_models import (
     CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS, OPENAI_RESPONSES_DIRECT_DEFAULTS, PROVIDER_KINDS, choice_error,
 )
@@ -37,6 +38,7 @@ MONTHLY_BUDGET_KEY = "OUROBOROS_MONTHLY_BUDGET_USD"
 BUDGET_TIMEZONE_KEY = "OUROBOROS_BUDGET_TIMEZONE"
 MONTHLY_BUDGET_SINCE_KEY = "OUROBOROS_MONTHLY_BUDGET_SINCE"
 MONTHLY_BUDGET_RAISED_AT_KEY = "OUROBOROS_MONTHLY_BUDGET_RAISED_AT"
+MONTHLY_BUDGET_FACTS = (BUDGET_TIMEZONE_KEY, MONTHLY_BUDGET_SINCE_KEY, MONTHLY_BUDGET_RAISED_AT_KEY)
 
 
 class MonthlyBudget(NamedTuple):
@@ -63,14 +65,9 @@ def _monthly_of(document: Mapping[str, Any]) -> Optional[MonthlyBudget]:
     """A finite sum above zero is a month; an absent key, ``unlimited`` or a damaged value is none."""
     from ouroboros.client_surface import normalize_timezone_name
 
-    amount, zone, since, raised_at = (str(document.get(key) or "").strip() for key in (
-        MONTHLY_BUDGET_KEY, BUDGET_TIMEZONE_KEY, MONTHLY_BUDGET_SINCE_KEY, MONTHLY_BUDGET_RAISED_AT_KEY))
-    try:
-        limit = float(amount)
-    except ValueError:
+    if (limit := monthly_sum(document.get(MONTHLY_BUDGET_KEY))) is None:
         return None
-    if not math.isfinite(limit) or limit <= 0:
-        return None
+    zone, since, raised_at = (str(document.get(key) or "").strip() for key in MONTHLY_BUDGET_FACTS)
     return MonthlyBudget(limit, normalize_timezone_name(zone) or "UTC", since, raised_at)
 
 
@@ -454,6 +451,16 @@ def parse_budget_setting(
     if min_value > 0 and value < min_value:
         return None, f"{name} must be at least {field['min']}."
     return value, None
+
+
+def parse_monthly_budget(raw_value: Any) -> Any:
+    """The sum for each month a save names, or ``unlimited``, which removes the month. A blank is neither: nobody loses
+    a limit to an emptied field. Raises ``ValueError`` with the sentence the owner reads."""
+    if str(raw_value).strip().lower() in UNLIMITED_ALIASES:
+        return UNLIMITED
+    if (amount := monthly_sum(raw_value)) is None:
+        raise ValueError("The limit for each month is a sum in dollars above zero. To have none, remove the monthly limit.")
+    return amount
 
 
 def secret_provider_setting_keys() -> frozenset:
