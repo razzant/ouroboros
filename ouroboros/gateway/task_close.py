@@ -54,6 +54,7 @@ def close_expired_response(task_id: str, token: Any) -> JSONResponse:
         return json_error(_NO_CHANGE, 409, task_id=task_id, reason_code=CHANGED)
     request_id = asked["request_id"]
     own = asked.get("settled") or drive_request(queue, task_id, request_id)  # None: this call drove nothing
+    queue.publish_queue_snapshot(reason="close_answered")  # as for a Stop: Activity reads the queue once, on any answer
     # Outcomes this request's own driver produced need no further read.
     if own == PARTIAL:
         return json_error("Some parked members were closed; changed work was left alone.", 409, task_id=task_id,

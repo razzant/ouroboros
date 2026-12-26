@@ -17,8 +17,9 @@ folded (``memory_inventory.legacy_units``), as a part's member does: it is no st
 progress counts it, and its room's line still names the telling (``sections_under``, ``folded_here``). A room whose rows a telling
 or a conversation page homed elsewhere took names what stands over them now (``rooms_of``, ``sealed_line``).
 
-What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``): whole,
-and beside its lead with my acceptances as one count; an address carries no change, as a part's address carries none.
+What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``): my
+acceptances as one count, the rest whole, and beside its lead what lies inside a nested source in that count too; an
+address carries no change, as a part's address carries none.
 
 Where it stands is a fact its write recorded (``over.scope``, ``tools/chronicle_telling._scope``), read here and
 never guessed (``scope_of``): ``conversation`` when everything under it lies in one conversation, ``across``
@@ -43,7 +44,7 @@ from ouroboros.memory_view_parts import mapping
 
 # The story's line about tellings: it follows the story's opening lines from the first telling on, and a story
 # without one says nothing (``status``).
-# What a telling across conversations is headed by: its own name, as an account across rooms has one, never
+# What a telling across conversations is headed by: its own name, as an account has one, never
 # the label of the one room it is homed in. A telling within one conversation keeps its home room's label.
 ACROSS_LABEL = "My telling across rooms"
 # The conversation key of the import's pseudo-room (``chronicle_import.LEGACY_ROOM_ID``): retellings whose rooms

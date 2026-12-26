@@ -306,17 +306,17 @@ def test_a_retelling_of_two_accounts_stands_in_their_place_and_they_keep_what_th
         assert store.select_account(account, replaces=[page], author=shared.MIND, reason="told").ok
         accounts.append(account)
     before, story_before, _room = story_of(tmp_path)
-    assert tops(before) == accounts and "My accounts across rooms: 2 written, 2 in the common view." in story_before
+    assert tops(before) == accounts and "My accounts: 2 written, 2 in the common view." in story_before
     assert [item["accounts"] for item in before.room["told"]] == [accounts]
     ctx = ctx_for(tmp_path, "retell01")
     for n, account in enumerate(accounts):
         read(ctx, call_id=f"a{n}", node_id=account)
     told = tell(ctx, text="Both stretches as one.", over=accounts)["node_id"]
     snapshot, text, room = story_of(tmp_path)
-    assert tops(snapshot) == [told] and "### My account across rooms" not in text
+    assert tops(snapshot) == [told] and "### My account" not in text
     assert [entry_of(snapshot, ident)["told_by"] for ident in (*accounts, *pages)] == [told, told, *accounts]
     assert "- stands in place of 2 records; each with its reader" in block(text, told)
-    assert "My accounts across rooms: 2 written, 0 in the common view (the rest one memory_read away)." in text
+    assert "My accounts: 2 written, 0 in the common view (the rest one memory_read away)." in text
     assert snapshot.room["told"][0]["tellings"] == [told] and snapshot.room["told"][0]["accounts"] == []
     # Four records of this room now stand under it: the two accounts and, through them, the pages they tell.
     assert "- 4 records, " in room and f"told in my story by my telling {told};" in room
@@ -776,7 +776,7 @@ def test_a_selected_account_goes_to_its_first_sentence_with_what_stands_beside_i
     taken = {pair for pair in table.listed}
     for level in (mv.FloorLevel((("F5l", (account,)),)), table.level(memory_forms.normalized(taken))):  # alone, and at the very end
         lead = mv.render_story(snapshot, level)
-        drawn = lead.split("### My account across rooms\n")[1].split("\n### ")[0].split("\nPages sealed by me")[0]
+        drawn = lead.split("### My account\n")[1].split("\n### ")[0].split("\nPages sealed by me")[0]
         assert f"account; memory_read(node_id='{account}'); selection " in drawn and WIDE_REST.strip() not in lead
         for beside in ("  What both rooms taught me.", "Said better since.", "Alpha, changed later.", "): count the crates",
                        "- 1 story records told through this account"):
@@ -786,17 +786,65 @@ def test_a_selected_account_goes_to_its_first_sentence_with_what_stands_beside_i
         ctx = _ctx(snapshot, addressed)
         reading.note_view(ctx)
         assert (account in reading.record_of(ctx)["nodes"]) is credited
-    assert table.stages["F5l", account] == "story_openings"  # written without the lead instruction: an emergency's opening
+    assert table.stages["F5l", account] == "accounts" and memory_forms.STAGES[-2:] == ("accounts", "owner")
 
 
-def test_an_account_written_with_the_lead_instruction_steps_down_where_a_marked_page_does(tmp_path):
+def test_an_account_written_with_the_lead_instruction_gives_way_where_one_without_it_does(tmp_path):
     from ouroboros import memory_floor as mf
 
     account, _pages = _chosen_account(tmp_path, marked=True)
     snapshot, _story, _room = story_of(tmp_path)
     assert entry_of(snapshot, account)["lead_rule"] == 1
-    assert mf._elements(snapshot).stages["F5l", account] == "story_ordinary"
-    assert "(record opening, no lead)" not in mv.render_story(snapshot, mv.FloorLevel((("F5l", (account,)),)))
+    assert mf._elements(snapshot).stages["F5l", account] == "accounts"
+    level = mv.FloorLevel((("F5l", (account,)),))
+    assert "(record opening, no lead)" not in mv.render_story(snapshot, level)
+    counts = mf.form_counts(snapshot, level)  # the floor note counts it where one without the instruction is counted
+    assert counts["emergency"]["story openings"]["sources"] == 1 and "story leads" not in counts["retold"]
+
+
+def test_an_account_i_selected_gives_way_after_my_other_texts_and_never_takes_room_from_my_humans_words():
+    """Owner, 25.12.2026: the story of half a year stood by first sentences, among the oldest pages of mine. An
+    account I selected now outlasts every other text of mine, written with the lead instruction or not, the longest
+    untouched first. My human's words still yield last (15.11.2026): at no size of the window does a message of theirs,
+    or a quote of theirs on a record, stand shorter than it would if no account ever came back whole. Where all of
+    theirs stands whole and there is room, each account stands whole with the corrections of what it cites. At the gate
+    of Max an account weighs whole, for it is the telling I selected to stand for months."""
+    from ouroboros import memory_floor as mf
+    from tests import _memory_view_synthetic as syn
+
+    def record(n, kind, lead, **more):
+        return {"kind": kind, "id": f"{kind}-{n}", "room_id": "1", "label": "Mine", "scope": "conversation", "period": f"day {n}",
+                "text": f"{kind} {n} in one sentence. " + syn.prose(9_000), "status": "", "stamp": "", "fixes": [], "quotes": [],
+                "selection": f"choice-{n}", "sources": [], "holds": {}, "floor_order": [n, n], **({"lead_rule": 1} if lead else {}), **more}
+
+    fix = {"id": "page-x", "kind": "page", "room_id": "1", "room_label": "Main", "revision": "page-x", "revision_known": True,
+           "status": "final", "status_now": "final", "later_fixes": ["Eleven crates, not twelve."]}
+    said = {"speaker": "human", "address": "row:1@q", "text": "Keep this decision of mine word for word."}
+    accounts = [record(1, "account", True, sources=[fix]), record(2, "account", False), record(3, "account", True)]
+    # Of their three messages elsewhere the middle one is long: while it does not fit, the oldest stays an address with it.
+    snapshot = syn.snapshot(story=[*accounts, record(9, "telling", True, quotes=[said])],
+                            room_facts=syn.room(lane1=[syn.spoken(1, "human", 4_000)]),
+                            conversations=[syn.conversation(5 + n, words=1, word_chars=chars, owner=True)
+                                           for n, chars in enumerate((900, 30_000, 900))])
+    names, room = [entry["id"] for entry in accounts], snapshot.room["lane1"][0]["address"]
+    theirs = {word["id"] for group in snapshot.conversations for word in group["rooms"][0]["words"]} | {"quote:telling-9:0", room}
+    never = mv.FloorLevel((("F5l", tuple(names)),))  # a walk in which no account comes back
+    seen, whole = set(), mf.tokens_of(mv.story_chars(snapshot)) + mf.tokens_of(mv.room_chars(snapshot))
+    for bound in (*range(whole, 2_000, -200), *range(2_000, 0, -50)):
+        frame = {"margin": bound, "physical": bound, "budget": None}
+        level, bare, last = (mf.fit_memory_view(snapshot, frame, **more) for more in ({}, {"kept": never}, {"final": 0}))
+        gone, without, counted = ({ident for _step, ids in each.addressed for ident in ids} for each in (level, bare, last))
+        short = [ident for ident in names if ident in gone]
+        assert theirs & gone == theirs & without
+        assert short == names[:len(short)] and (not short or "telling-9" in gone)
+        assert "owner" not in counted or set(names) <= counted  # their words by a count, the last form of all
+        seen |= {(len(theirs & gone), len(short)), "owner" in counted}
+        if not theirs & gone and not short and "telling-9" in gone:
+            story = mv.render_story(snapshot, level)
+            assert all(mv._indented(entry["text"]) in story for entry in accounts) and "Eleven crates, not twelve." in story
+            seen.add("whole beside a short telling")
+    assert {(0, 0), (0, 1), (0, 2), (0, 3), (2, 0), (2, 3), (3, 3), (5, 3), True, "whole beside a short telling"} <= seen, seen
+    assert dict(mf.telling_level(snapshot).addressed)["F5l"] == dict(mf.ordinary_level(snapshot).addressed)["F5l"] == ("telling-9",)
 
 
 def test_the_longest_untouched_steps_first_so_a_matter_i_carry_on_outlasts_one_closed_before_it(tmp_path):
@@ -934,19 +982,19 @@ def test_a_record_changed_after_a_telling_froze_it_shows_beside_the_telling_and_
     assert f"- source: page {mine} of {label}, revision {mine}; memory_read(node_id='{mine}', revision='{mine}')" in drawn
     assert f"- later correction of its source {mine} (not in this telling):\n  A correction I signed later." in drawn
     assert f"- my later rejection of its source {drafts[0]} (not in this telling):\n  not what happened" in drawn
-    assert f"- its source {drafts[1]}, a draft then, I have since accepted" in drawn
+    count = f"- 1 later acceptance of drafts under it, original telling text unchanged; memory_read(node_id='{told}') names each"
+    assert drawn.count(count) == 1 and drafts[1] not in drawn
     assert block(text, still) == block(before, still)  # a telling nothing changed under is the same bytes
-    # As its lead it keeps what changed beside it, my acceptance as a count with its reader; an address carries none.
+    # As its lead it keeps what changed beside it, my acceptance in the same count; an address carries none.
     lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (told,)),)))
     assert "A correction I signed later." in lead and "  not what happened" in lead and LEFT_OUT.strip() not in lead
-    assert "I have since accepted" not in lead and drafts[1] not in lead
-    assert f"- 1 later acceptance of drafts under it, its text unchanged; memory_read(node_id='{told}') names each" in lead.split("\n")
+    assert count in lead.split("\n") and drafts[1] not in lead
     assert "A correction I signed later." not in mv.render_story(snapshot, mv.FloorLevel((("F5", (told,)),)))
     # The composition map names each printed change by its own reader, and none for the address.
     changes = _rendered_changes("story_record", "whole", entry)
     assert {"kind": "correction", "target": mine, "id": fix.record["id"]}.items() <= changes[0].items()
-    assert [change["kind"] for change in changes] == ["correction", "rejection", "acceptance"]
-    assert _rendered_changes("story_record", "opening", entry) == changes[:2]  # the counted one is not printed
+    assert [change["kind"] for change in changes] == ["correction", "rejection"]  # the counted one is not printed
+    assert _rendered_changes("story_record", "opening", entry) == changes
     assert _rendered_changes("story_record", "address", entry) == [] and _rendered_changes("story_record", "whole", entry_of(snapshot, still)) == []
 
 

@@ -1761,7 +1761,8 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
     with calls.invocation_scope({"chronicle_lead_rule": 1} if marked else {}):
         reply = write(ctx, kind=kind, **args)
     fact = [UNMARKED] if kind in ("page", "part", "account") and not marked else []  # the committed record's own fact survives
-    assert reply["ok"] and reply["effect"] == "\n".join([f"saved: {kind} {reply['node_id']}; the rest of this receipt "
-                                                          "could not be read back (OSError)", *fact, CLOSE])
+    assert reply["ok"] and reply["effect"] == "\n".join([
+        f"saved: {kind} {reply['node_id']}; the rest of this receipt could not be read back (OSError); "
+        f"memory_read(node_id='{reply['node_id']}') prints what it recorded", *fact, CLOSE])
     monkeypatch.undo()
     assert ChronicleStore(tmp_path).get(reply["node_id"])["kind"] == kind

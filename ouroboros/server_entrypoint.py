@@ -507,6 +507,40 @@ def bound_service_socket(drive_root: pathlib.Path, service: str, host: str, port
                 log.warning("Could not retire %s service binding", service, exc_info=True)
 
 
+def tune_server_process() -> None:
+    """What the server asks of its interpreter and of the system for its threads, once, before it serves."""
+    shorten_switch_interval()
+    raise_gc_threshold()
+    go_before_ordinary_work()
+
+
+def go_before_ordinary_work() -> None:
+    """On a Mac the server's threads go before ordinary processes, whoever started them (tests, builds, file walks, other
+    agents), and behind the windows of other applications (#6466). All of them rise, not a chosen few: they share one
+    interpreter, and one that waits for the lock is as late as the ordinary thread that holds it. Each Python thread
+    started from here on rises as it begins; one started before, or by C code, stays ordinary. Workers, helpers, tools
+    and the tests they start are processes of their own and stay ordinary, and so does a server that a test starts: it
+    must not go before the app a person uses. No setting."""
+    if os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1":
+        return
+    from ouroboros import platform_darwin_abi
+
+    begin = getattr(threading.Thread, "_bootstrap_inner", None)  # every thread's, also one whose class has its own run
+    rise = begin and platform_darwin_abi.rise_before_ordinary_work()
+    if not rise:
+        if platform_darwin_abi.IS_DARWIN:
+            log.warning("The server could not go before ordinary processes; it waits for the processor as they do")
+        return
+
+    def begin_risen(thread) -> None:
+        with suppress(Exception):  # whatever becomes of its place, a started thread does its work
+            rise()
+        begin(thread)
+
+    threading.Thread._bootstrap_inner = begin_risen
+    log.info("The server goes before ordinary processes")
+
+
 def shorten_switch_interval() -> None:
     """A computing thread of the server is asked to hand the interpreter over after 1 ms instead of CPython's 5 ms when
     another thread waits for it (owner, 14.11.2026, #3399). A hundred threads share one interpreter, and a read takes
