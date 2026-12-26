@@ -285,17 +285,18 @@ A protected reply is my last one or one my human answered. Only a window that is
 
 **A range** stands for rows of this room in one line: their number by kind, their time and a reader. It takes in the rows and finished works that stand by their address, and rows shorter than theirs would be. A work that still stands by its gist stays beside it.
 
-**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then come the first words of each message of theirs elsewhere, which would else stand as a bare address, the newest first. They take turns with all the rest together, so where room is short they hold no more than half of it. Then five sides take turns, each from its newest end:
+**What comes back, by turns** (`memory_forms.by_turns`). Steps 1 to 4 go at one stroke too, and then what the room holds comes back. First come the replies that my human's words need. Then come the first words of each message of theirs elsewhere, which would else stand as a bare address, the newest first. They take turns with all the rest together, so where room is short they hold no more than half of it. Then six sides take turns, each but the fourth from its newest end:
 
 1. the rows of this conversation, whole;
 2. a line with the gist for each of its finished works, beside my notes here;
 3. my human's words elsewhere, whole;
-4. my story: the accounts I selected, then my newest tellings, each whole beside this conversation;
-5. a line for each of my other conversations, then its earlier results.
+4. the same words once more, from the shortest: so what is fresh stands whole at any length, and of the older messages as many as can;
+5. my story: the accounts I selected, then my newest tellings, each whole beside this conversation;
+6. a line for each of my other conversations, then its earlier results.
 
 The next piece goes to the side that it leaves with the least. So each may have an equal part of the room, and what one does not need goes to the others. A piece that does not fit is passed over, and one larger than an equal part waits behind its side: a huge paste holds up nothing. The other forms return last and take what no side can use.
 
-Equal turns have a price. In a room that would hold all of their messages elsewhere whole if nothing else came back, some of the long ones stand by their first words, and fewer of this room's works by their gist, because replies, lines of my other conversations and accounts have their part too.
+Equal turns have a price. In a room that would hold all of their messages elsewhere whole if nothing else came back, long ones that are not fresh stand by their first words, and fewer of this room's works by their gist, because replies, lines of my other conversations and accounts have their part too.
 
 **My story reads the same at the head of every such start.** It opens each request before this conversation, and a provider can read that beginning from its cache only while nothing in it differs. So past step 4, and while a side still waits for room, the story holds each record in its shortest form, the same in every room: by its first sentence or in one line with their number. What comes back of it whole stands in a section of its own before this conversation, "My tellings that stand whole here" (`F5w`), once and without my human's words, which stay in the story. Such a record counts as read whole, and a helper that starts with my story gets it whole there.
 

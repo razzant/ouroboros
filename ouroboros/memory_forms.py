@@ -442,9 +442,10 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
 
 def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside=False):
     """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
-    conversation's own rows; a line for each of its finished works, beside my notes here; my human's words elsewhere; my
-    story, the accounts I selected and then my newest tellings; a line for each of my other conversations, then its earlier
-    results. A piece is ``(the forms to lift together, what then stands in words, whether it stood by my telling)``; a finished
+    conversation's own rows; a line for each of its finished works, beside my notes here; my human's words elsewhere, from
+    the newest, and the same words from the shortest, so that what is fresh stands whole at any length and of the rest as
+    many as can; my story, the accounts I selected and then my newest tellings; a line for each of my other conversations,
+    then its earlier results. A piece is ``(the forms to lift together, what then stands in words, whether it stood by my telling)``; a finished
     work's replies are two, the last one and those before it. ``tellings``: they take their turn, not my accounts alone, and
     ``beside`` the talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those the view had there."""
     form, line, text = _catalogued(snapshot), {}, {}
@@ -493,7 +494,8 @@ def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside
     accounts, pages = [], []  # one without a lead yields later
     for ident in sorted(records, key=lambda ident: tuple(form["records"][ident].get("floor_order", ()))):
         (accounts if form["records"][ident].get("kind") == "account" else pages).append(records[ident])
-    return [queue for queue in (talk, results, theirs, pages + accounts, earlier + others) if queue]
+    shortest = sorted(theirs, key=lambda piece: -piece[1])
+    return [queue for queue in (talk, results, theirs, shortest, pages + accounts, earlier + others) if queue]
 
 
 class _Lifted:

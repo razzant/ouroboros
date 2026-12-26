@@ -305,8 +305,8 @@ def account(n, chars):
 def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side(pasted):
     """Owner, 22 and 25 Dec 2026: the fresh talk stands whole from both sides, by the room there is and by no day. My
     human's words of other rooms, of any age, took all of it: a project silent for weeks showed hundreds of them and one
-    of my own replies. This conversation, their words elsewhere, my accounts and the lines of my other conversations now
-    take turns. A paste that does not fit holds up nothing older, and a view already shown narrows by the same rule."""
+    of my own replies. This conversation, my accounts and the lines of my other conversations now take turns with them, and
+    their words have two. A paste that does not fit holds up nothing older, and a view already shown narrows by the same rule."""
     talk = [syn.spoken(i, "ouroboros", 1_600) for i in range(30)]
     groups = [syn.conversation(20 + i, notes=1, words=1, word_chars=40_000 if i == pasted else 1_600, owner=True) for i in range(40)]
     accounts = [account(n, 2_400) for n in range(3)]
@@ -332,8 +332,8 @@ def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side(past
             rest = [ident for ident in short[side] if ident != paste]
             assert rest == [ident for ident in ids if ident != paste][:len(rest)], (bound, side)
         back = {side: sum(weight[ident] for ident in ids if ident not in short[side]) for side, ids in sides.items()}
-        if short["talk"] and set(short["theirs"]) - {paste}:  # equal parts, to a few pieces
-            assert abs(back["talk"] - back["theirs"]) <= 6 * weight[talk[0]["address"]] and all(back.values()), (bound, back)
+        if short["talk"] and set(short["theirs"]) - {paste}:  # equal parts, theirs two of them, to a few pieces
+            assert abs(2 * back["talk"] - back["theirs"]) <= 6 * weight[talk[0]["address"]] and all(back.values()), (bound, back)
             seen.add("both sides")
         if paste in short["theirs"] and sides["theirs"][pasted - 4] not in short["theirs"]:
             seen.add("words older than the paste")
@@ -342,6 +342,28 @@ def test_a_tight_window_gives_back_by_turns_from_the_fresh_end_of_each_side(past
         if not short["talk"] and short["theirs"]:
             seen.add("the whole talk of a silent room")
     assert seen == {"both sides", "words older than the paste", "the whole talk of a silent room"}, seen
+
+
+def test_my_humans_words_elsewhere_come_back_whole_from_the_newest_and_from_the_shortest():
+    """Owner, 26 Dec 2026: on the start they had that evening every message of theirs from other conversations stood whole,
+    and equal turns left 265 of 972 by their first words: from the newest alone, a few long ones took the part that would
+    have held dozens of older and shorter ones. Their words now have two turns. What is fresh stands whole at any length, and
+    of the older ones as many as can: none stands by its first words while a longer older one is whole."""
+    sizes = [(3_000, 700, 1_200, 500)[i % 4] for i in range(80)]
+    groups = [syn.conversation(20 + i, words=1, word_chars=size, owner=True) for i, size in enumerate(sizes)]
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 1_600) for i in range(60)]), conversations=groups)
+    words, seen = [group["rooms"][0]["words"][0]["id"] for group in groups], set()
+    for bound in range(tokens(snapshot) // 3, tokens(snapshot), 1_500):
+        level = mf.fit_memory_view(snapshot, frame(bound))
+        gone = {ident.removeprefix("bare:") for ident in dict(level.addressed).get("F7", ())}
+        whole = [ident not in gone for ident in words]
+        fresh = next((n for n, stands in enumerate(reversed(whole)) if not stands), len(whole))
+        older = list(zip(sizes, whole))[:len(whole) - fresh]
+        kept, cut = [size for size, stands in older if stands], [size for size, stands in older if not stands]
+        assert not kept or not cut or max(kept) <= min(cut), (bound, fresh, sorted(set(kept)), sorted(set(cut)))
+        if cut and fresh > 4 and len(kept) > fresh:  # the fresh ones at any length, and more of the older ones than of them
+            seen.add(max(kept))
+    assert seen >= {700, 1_200}, seen
 
 
 def beside_talk(snapshot, level):
@@ -371,7 +393,8 @@ def test_my_humans_message_elsewhere_steps_to_its_first_words_and_only_then_to_a
         assert all(form != "first words" for form, group in zip(forms[::3], groups[::3])) and text.count(OWNER_ADDRESSES) == 1
         back = sum(tokens_of_line(line) for line in (drawn[form](word) for word, form in zip(words, forms) if form != "whole" or word["chars"] == 300)
                    ) - sum(tokens_of_line(owner_pointer(word)) for word, form in zip(words, forms) if form != "whole" or word["chars"] == 300)
-        assert sum(row["line"] in text for row in talk) >= 2 and (back <= 0.6 * room or "address" not in forms), (room, back)
+        # At most one half goes to them before the turns, and of the rest the talk has a part however many they are.
+        assert sum(row["line"] in text for row in talk) >= room // 5_000 and (back <= 0.7 * room or "address" not in forms), (room, back)
         credited = drawn_whole(snapshot, dict(level.addressed))
         assert {pos for spans in credited.values() for pos in spans} == {word["pos"] for word, form in zip(words, forms) if form == "whole"}
         seen |= set(forms)
@@ -463,7 +486,7 @@ def test_my_story_reads_the_same_at_the_head_of_every_tight_start_and_what_fits_
         assert mv.render_story(snapshot, narrowed) == story
         [one, *_rest] = sorted(told)  # and one I shorten myself leaves the talk too
         assert one not in beside_talk(snapshot, mf.level_with(snapshot, level, ["F5l:" + one]))
-    assert len(heads) == 1 and laid["a small window"] < laid["a silent room"], {name: len(told) for name, told in laid.items()}
+    assert len(heads) == 1 and laid["a small window"] < laid["a long talk"], {name: len(told) for name, told in laid.items()}
 
 
 def ordinary_install(others=10, gist_chars=0):
@@ -690,7 +713,7 @@ def test_a_chosen_low_that_the_window_itself_cuts_shares_the_room_by_turns_too()
         gone = {ident.removeprefix("bare:") for _step, ids in shown.level.addressed for ident in ids}  # their first words come before
         lane, theirs = snapshot.room["lane1"], [group["rooms"][0]["words"][0] for group in snapshot.conversations]
         back = [sum(mf.view_tokens(row["line"]) for row in side if row.get("id", row["address"]) not in gone) for side in (lane, theirs)]
-        assert min(back) > 9_000 and abs(back[0] - back[1]) < 15_000 and lane[-1]["line"] in shown.room, (owner_mode, back)
+        assert 6_000 < back[0] < back[1] < 3 * back[0] and lane[-1]["line"] in shown.room, (owner_mode, back)  # theirs has two turns
         # What the chosen target itself shortened stays so; a window alone gives my accounts their turn.
         assert {f"account-{n}" in beside_talk(snapshot, shown.level) for n in range(2)} == {owner_mode != "low"}
 
