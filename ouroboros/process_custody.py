@@ -205,6 +205,7 @@ def spawn_supervised(
     ``on_spawn`` publishes the Popen into its existing owner before custody I/O;
     it must not wait or persist. Callback failure follows normal spawn cleanup.
     The returned Popen retains its exact durable row as ``_ouroboros_custody``.
+    A ``task`` process without ``owner_task_id`` is kept like a ``session`` one: the sweep cannot tell whose it was.
     """
     from ouroboros.install_identity import require_owned_root
 

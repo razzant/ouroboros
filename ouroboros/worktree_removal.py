@@ -684,7 +684,8 @@ def listed_worktree(repo: Path, worktree: Path, *, git=None, literal: bool = Fal
 def remove_worktree_registration(repo: Path, worktree: Path, *, git=None, override_initializing: bool = False,
                                  timeout: float = 30, literal: bool = False) -> str:
     """Remove one registration; double-force an exact ``initializing`` lock only with proven ownership and writer exit.
-    ``literal`` reads Git's list as ``listed_worktree`` does for a work-domain repository."""
+    ``literal`` reads Git's list as ``listed_worktree`` does for a work-domain repository.
+    Never ``git worktree prune`` here: it also drops the registrations of copies that belong to somebody else."""
     run = git or _repo_git(repo)
 
     def attempt(target: str, *, extra_force: bool = False) -> str:

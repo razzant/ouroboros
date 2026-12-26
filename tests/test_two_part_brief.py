@@ -653,8 +653,8 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
             assert unit == _source_section(root, address), address
     if CI_TOPOLOGY in sections:  # the rules this change is reviewed by: who runs keyless, what may hold credentials
         trust = [row for row in _delivered_unit(text, CI_TOPOLOGY).splitlines()
-                 if row.startswith(("| A pull request into `ouroboros` | `context-gate.yml`", "| `skill-smoke`",
-                                    "None of these checks sees a stranger's pull request together with a key"))]
+                 if row.startswith(("| Pull request into `ouroboros` | `context-gate.yml`", "| `skill-smoke`",
+                                    "**Who sees a secret.**"))]
         assert len(trust) == 3, trust
 
 
