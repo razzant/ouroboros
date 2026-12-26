@@ -49,7 +49,7 @@ In `task_constraint`, the record of a helper's limits, `"false"` means false, be
 
 #### Whose run it is and how it goes on
 
-**Whose run it is.** Code that reads run records says whose runs it covers. A run started by a review panel (`RunCustody.review_owned`) stays with the panel when the author, the task whose work it judges, finishes, or the author's ending would stop its own critic. Only cancelling the author's task, Panic or the panel's own time limit stops it. Code for money, access checks and folder registrations covers every run, whoever started it. A review in a temporary folder made by the host registers no project with the engine (`tests/test_review_session_ephemeral_scope.py`). Add a new reader of a task's own runs to `tests/test_custody_owner_kinds.py`.
+**Whose run it is.** Say which runs a reader covers. Add readers of a task's own runs to `tests/test_custody_owner_kinds.py`. Panel runs stay with the panel (`RunCustody.review_owned`) so finishing a task cannot silence its critics. Cancelling the task, Panic or the review deadline can still stop them (ARCHITECTURE §6.9 "Ending a run"). Check that host-made review folders use ephemeral scopes where supported (`tests/test_review_session_ephemeral_scope.py`). Money, access and registration checks cover all runs.
 
 **Continuing a run.** `continue_from` refuses with a typed reason when a condition in `ouroboros/delegate_continuation.py` or, for a plan, in `ouroboros/delegate_plan.py` fails (ARCHITECTURE §6.9 "Nanny verbs and continuation"). Every other fact about the earlier run is advice, never a refusal. Put it in the new prompt, not in `instructions`, because a resumed session may keep the instructions of its first request.
 
@@ -61,14 +61,13 @@ Beside the tests named above, `tests/test_acting_subagents.py` covers profiles a
 
 **Order comes from the place in the store.** One start can leave several events, such as requests, a refusal and the runs it opened. The order in which they were saved decides which request was the first and which run the last (`event_ordinal` in `ouroboros/delegate_invocation.py`), never their time or a run's id, because an event can be written late and two can share a time. If old records cannot prove the answer, it is `legacy_gap` with a reason and never "no such run". Ordinary reads do not go through the history of events. Only an import does, or the explicit rebuild (`python -m ouroboros.startup_migrations --data-root DIR`), which may run only while nothing else writes to that data folder. Keep `invocation_record(rows=…)` independent of the store, because the tests compare the store with what it works out from the history alone (`tests/test_custody_invocation_record.py`, `tests/test_custody_fold_equivalence.py`).
 
-**Registrations in the engine.** The engine registers the folder a run works in, and runs can share a registration (ARCHITECTURE §10 invariant 18). A change in `ouroboros/delegate_registration_policy.py` keeps these rules:
+**Registrations in the engine.** Preserve shared use in `ouroboros/delegate_registration_policy.py` (ARCHITECTURE §10 invariant 18).
 
-- If the engine does not say whether it has just created the registration, look it up and create it under one lock of that folder, or two starts create two.
-- Check the id again before the start is recorded, because a cleanup may have removed or replaced the registration since.
-- One lock on the registration orders the preparation of a start, its `START_REQUESTED` and the `START_FAILED` of the start that created it. One lock for each engine orders the use of the folder by another project. Never hold either while a start copies its inputs.
-- Record who created a registration, with the engine's store, id and folder as it confirmed them, apart from who only works in its folder. Use holds a registration, and only its creator may release it.
-- If the engine refuses a release with `project_has_threads` and no run there is unsettled, or if its store and folder were never confirmed or the engine offers no release bound to them, record it as kept and do not ask again. A registration that is not proven to be this host's own is never released. After any other refusal a later pass tries again.
-- A review's registration is held by its runs alone, not by a task that may be continued. A persistent one, the owner's own project, is never released.
+- If the engine omits `created`, lock the folder across lookup and creation to prevent duplicates. Before recording a start, recheck the id in case cleanup removed or replaced the registration.
+- The registration lock orders preparation, `START_REQUESTED` and the creator's `START_FAILED`. A lock per engine orders use of the folder by other projects. Hold neither while copying inputs.
+- Record creation separately from use. Even if the last user adopted the registration, release requires proof the host created it, with the store, id and folder the engine confirmed. Never release the owner's persistent project.
+- Record a registration as kept, without retry, if its store or folder was never confirmed, the engine lacks bound release, or `409 project_has_threads` confirms refusal with all starts resolved and runs settled. Retry other refusals later.
+- Check each reviewer's pending reads and Continue with `review_use` (ARCHITECTURE §6.9 "Ending a run"). Release at settlement can lose a paid answer to archival (`tests/test_delegate_registration_lifetime.py`, `tests/test_review_session_delivery.py`). An owed read holds only its own registration. Keep and task checks still apply to others sharing that folder (`tests/test_historical_retirement.py`).
 
 **Results are collected on threads of the server** (`ouroboros/delegate_collection.py`). A job stays on the list until its thread has really returned, but no shutdown and no Panic waits for it (`tests/test_server_capture_exit.py`).
 

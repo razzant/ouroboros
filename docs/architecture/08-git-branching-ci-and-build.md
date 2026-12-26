@@ -155,7 +155,7 @@ Facts about the project for others are in `CODE_OF_CONDUCT.md`, `CITATION.cff`, 
 | `post_merge_check.py`, `post_merge_bisect.py`, `post_merge_window.py`, `post_merge_routing.py` | the check after a merge; its search for the merge that caused a failure, its record of the range and attempt measured, its issues |
 | `browser_select.py` | names the browser tests that a change touches |
 | `ci_browser_install.py` | installs browsers within a time limit for `ui-browser.yml`, `ui-browser-push.yml`, `change-check.yml`, `docker-ui-smoke` and `e2e-live` |
-| `run_external_review.py`, `contributor_review_evidence.py`, `contributor_session_evidence.py` | ask for a review of the staged change, or with `--contributor` of a branch; build its packet and judgment, and the receipts of its sessions |
+| `run_external_review.py`, `contributor_review_evidence.py`, `contributor_session_evidence.py` | review staged changes or a branch (`--contributor`); try cleanup (§6.9) before packaging the verdict and receipts |
 | `run_plan_review.py` | asks the council of `plan_task` about a plan in a data folder of its own |
 | `validate_scope_receipt.py` | checks the record of a review's scope |
 | `fetch_claudexor_runtime.py`, `download_node_standalone.py`, `download_git_standalone.py` | fetch the engine and Node by `ouroboros/claudexor_runtime_pin.json`, and Git by `scripts/git_standalone_pin.json` |

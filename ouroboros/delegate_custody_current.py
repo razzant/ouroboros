@@ -868,9 +868,7 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
         state[rid]._invocation_started_ordinal = ordinal
         request = (invocation_row or {}).get("request")
         if request is not None:
-            state[rid].request_event = dict(request)
-            group = request.get("billing_group")
-            state[rid].billing_group = dict(group) if isinstance(group, dict) else {}
+            _bind_run_request(state, state[rid], request)
     # A retained output (its canonical ``source``) staged after the run settled, with the local copy of its remote
     # facts its row pins, or that copy alone as its collection records it after that: only the closing receipt
     # publishes either, and an earlier refresh (the output's own) may already have acknowledged that receipt.
@@ -1059,6 +1057,19 @@ def _mark(mark: Dict[str, Any], event: Dict[str, Any]) -> None:
         verdicts = list(mark.get("patch_verdicts", []))
         verdicts.append({key: value for key, value in event.items() if key != "event_id"})
         mark["patch_verdicts"] = verdicts
+
+
+def _bind_run_request(state, entry, request):
+    """Bind the START before retiring its predecessor's offer. This takes no snapshot or output custody."""
+    entry.request_event = dict(request)
+    group = request.get("billing_group")
+    entry.billing_group = dict(group) if isinstance(group, dict) else {}
+    prior = state.get(entry.continuation_of) if entry.review_owned and entry.continuation_of else None
+    if (prior is not None and prior is not entry and prior.review_owned and prior.task_id == entry.task_id
+            and entry.daemon_store_id and prior.daemon_store_id == entry.daemon_store_id
+            and request.get("continuation_of") == prior.run_id
+            and all(request.get(key) and request[key] == prior.request_event.get(key) for key in ("surface", "slot_id"))):
+        prior.review_successor = entry.run_id
 
 
 def _loaded(txn, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -1407,9 +1418,7 @@ def fold(rows) -> Dict[str, Any]:
         if kind == c.STARTED and rid in state:
             state[rid]._invocation_started_ordinal = ordinal
         if kind == c.STARTED and rid in state and iid in requests:
-            state[rid].request_event = dict(requests[iid])
-            group = requests[iid].get("billing_group")
-            state[rid].billing_group = dict(group) if isinstance(group, dict) else {}
+            _bind_run_request(state, state[rid], requests[iid])
         closing = (kind == c.STARTED or (kind in (c.START_UNSENT, c.START_FAILED) and row.get("definite") is True
                    and not (kind == c.START_FAILED and row.get("pre_admission_rejected") is True
                             and (invocations.get(iid) or {}).get("state") != "failed_definite")))

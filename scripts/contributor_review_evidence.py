@@ -76,9 +76,12 @@ def _review_evidence_and_cost(actors: list[tuple[str, dict]]) -> tuple[list[dict
 
 def _seat_records(record: dict | None, drive_root: pathlib.Path) -> list[dict]:
     """Every seat row of the record with its retained answer (else failure or pending note), in full."""
+    from ouroboros.observability import read_call_manifest
     from ouroboros.review_ledger import read_source, seat_text_source
+    from ouroboros.review_seat_outcome import read_stopped_output
+    from ouroboros.tools.review_multi_model import review_request_task_id
 
-    seats = []
+    seats, owner = [], review_request_task_id((record or {}).get("task_id"))
     for row in (record or {}).get("rows") or []:
         answer, ref = "", seat_text_source(row)
         if ref is not None and ref.get("status") == "retained":
@@ -87,7 +90,21 @@ def _seat_records(record: dict | None, drive_root: pathlib.Path) -> list[dict]:
                     "utf-8", errors="replace")
             except Exception as exc:
                 answer = f"<retained answer unreadable: {type(exc).__name__}: {exc}>"
-        seats.append({**row, "answer": answer})
+        projected = {**row, "answer": answer}
+        op = str(row.get("operation_id") or "")
+        if op and row.get("status") in {"error", "interrupted", "failed"}:
+            try:
+                manifest, _ref = read_call_manifest(drive_root, task_id=owner, call_id=f"{op}_error")
+                binding = manifest.get("review_operation_binding") or {}
+                if ((binding.get("task_id"), binding.get("slot_id"), binding.get("operation_id")) ==
+                        (owner, row.get("seat_id"), op) and binding.get("pending_invocation_id")):
+                    if partial := read_stopped_output(drive_root, binding):
+                        projected["stopped_output"] = partial
+            except FileNotFoundError:
+                pass  # the original failure source already says what was unavailable
+            except (OSError, ValueError, RuntimeError) as exc:
+                projected["stopped_output_gap"] = type(exc).__name__
+        seats.append(projected)
     return seats
 
 

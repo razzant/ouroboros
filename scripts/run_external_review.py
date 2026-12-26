@@ -62,6 +62,7 @@ from ouroboros.review_run_isolation import (  # noqa: E402
 from ouroboros.settings_integrity import (  # noqa: E402
     SETTINGS_INTEGRITY_ENV, SettingsDocumentUnknown, SettingsIntegrityError, drop_projection,
     read_settings_json_strict, settings_read_environ, skill_environ, task_settings_scope, task_settings_snapshot)
+from scripts.contributor_session_evidence import retire_review_registrations  # noqa: E402
 from scripts.contributor_review_evidence import (  # noqa: E402, F401 -- the packet leaf; the wrapper's names stay
     CONTRIBUTOR_PROFILE as _CONTRIBUTOR_PROFILE,
     EXIT_CLASS as _EXIT_CLASS,
@@ -268,15 +269,9 @@ def _git_bytes(args: list[str], *, cwd: pathlib.Path | None = None) -> bytes:
 
 def _apply_contributor_review_env() -> None:
     """Pin readiness policy while preserving the contributor's reviewer slots."""
-    # Scope-review applicability follows the context mode (v6.80.0): pin max so the
-    # operator review line always asks the blocking whole-repo coupling questions, even
-    # when the host happens to sit in the owner's low mode.
+    # Contributor readiness requires Max. Retrieving reviewers answer coupling questions in every mode.
     os.environ["OUROBOROS_CONTEXT_MODE"] = "max"
     os.environ["OUROBOROS_OBSERVABILITY_KEEP_RAW"] = "0"
-
-
-def _hash_bytes(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
 
 
 def _require_clean_worktree() -> None:
@@ -300,7 +295,7 @@ def _is_ancestor(ancestor: str, descendant: str) -> bool:
 
 def _blob_sha256(commit: str, path: str) -> str | None:
     try:
-        return _hash_bytes(_git_bytes(["show", f"{commit}:{path}"]))
+        return hashlib.sha256(_git_bytes(["show", f"{commit}:{path}"])).hexdigest()
     except RuntimeError:
         return None
 
@@ -360,7 +355,7 @@ def _contributor_proposal(base_ref: str, head_ref: str) -> dict:
         "target_version": target_version,
         "target_config_sha256": _blob_sha256(base_sha, "ouroboros/config.py"),
         "patch": patch.decode("utf-8", errors="surrogateescape"),
-        "diff_sha256": _hash_bytes(patch),
+        "diff_sha256": hashlib.sha256(patch).hexdigest(),
         "changed_paths": changed_paths,
         "review_substrate_changed": substrate_changed,
         # Recorded, never executed: the installed checkout's wrapper ran this review.
@@ -1405,6 +1400,8 @@ def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, 
     no_receipts_expected = refusal or foreign_subject or (
         not actors and outcome.get("aggregate") == "NOT_DISPATCHED")
     plan_reread = ("", "") if no_receipts_expected else _slot_plan_reread(resolved_config, operator_env=operator_env)
+    if not no_receipts_expected and not returned_only and args.attach_host_engine:
+        retire_review_registrations(review_drive_root, record)
     execution_receipts, execution_mismatches, session_transcripts = ([], [], []) if no_receipts_expected else (
         bind_execution_receipts(actors=actors, resolved_config=resolved_config, drive_root=review_drive_root,
                                 live_plan_sha256=plan_reread[0], plan_reread_gap=plan_reread[1],
@@ -1452,6 +1449,7 @@ def _write_preflight_record(output_dir: pathlib.Path, ctx, review_drive_root: pa
     fact = dict(getattr(ctx, "_commit_preflight", None)
                 or {"status": "not_performed", "record_id": "", "reason": "cycle did not reach preflight"})
     record, problem = _review_record(ctx, fact) if fact.get("record_id") else (None, "")
+    retire_review_registrations(review_drive_root, record)
     seats = _seat_records(record, review_drive_root)
     text = "\n\n".join(str(seat.get("answer") or "") for seat in seats)
     summary = {"preflight": fact, "review_record": _record_link(record, fact, review_drive_root),
@@ -1483,13 +1481,11 @@ def _reviewed_tree_drift(checkout: pathlib.Path, staged: str, output_dir: pathli
 
 def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str, staged: str,
                    resolved_config: dict, output_dir: pathlib.Path, review_drive_root: pathlib.Path) -> int:
-    """The commit gate's own non-committing cycle (deterministic checks, hermetic tests
-    preflight, the author's optional ``surface=preflight`` look, the review panel, ledger record)
-    over the staged index, run in an isolated checkout of the staged patch that the runtime
-    materializes (``review_subject.isolated_checkout``): edits in this worktree during the run
-    cannot reach the reviewers, and the checkout is retained when review custody is still
-    open after the cycle."""
+    """Run the commit gate on the staged index without committing (DEVELOPMENT §14).
+    By default, isolated_checkout shields reviewers from later edits to this worktree.
+    Keep that checkout while review custody remains open."""
     from ouroboros.tools.commit_gate import preflight_reviewer_error
+    from ouroboros.delegate_registration_policy import operator_review_scope
     from ouroboros.tools.git import _run_non_committing_review_cycle
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.review_subject import ReviewSubjectSpec, isolated_checkout
@@ -1511,6 +1507,7 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
     ctx, checkout = host_ctx, None
     t0 = time.time()
     with contextlib.ExitStack() as stack:
+        stack.enter_context(operator_review_scope(spec.root if args.no_isolated_checkout else ""))
         if not args.no_isolated_checkout:
             try:
                 frozen = stack.enter_context(isolated_checkout(host_ctx, spec, retain=lambda: retained))
@@ -1546,6 +1543,7 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
 
     record_id = str(outcome.get("review_record_id") or getattr(ctx, "_current_review_record_id", "") or "")
     record, problem = _review_record(ctx, {"record_id": record_id})
+    retire_review_registrations(review_drive_root, record)
     if not retained and str(outcome.get("status") or "") in {"passed", "reviewed"}:
         # The record's verdict decides, as in the contributor lane: the review-only cycle hands
         # a FAIL back as ``reviewed`` (it never refuses on a verdict), and Cyber Pro passes it.

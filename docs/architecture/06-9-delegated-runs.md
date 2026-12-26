@@ -122,20 +122,27 @@ A run that goes on ends by itself, at the time limit it was started with, by a l
 
 The last two leave an incident, which my context shows as critical until it is closed ("The records of starts and runs"). If the engine cannot be reached at all, the call returns that error, and I repeat it.
 
-**A 404 proves that a run is absent** only if it answers a reading of this run and names the store that accepted it (`context.storeId`). For an old run whose engine named no store, the 404 of that engine is enough. A 404 to a cancel, an answer or the event stream names no store and proves nothing, and a run whose end is already recorded is never taken for absent. Absence says only that the store has no such run, so the host invents no answer, token use or cost for it.
+**Run absence.** A 404 on the run itself must come from its engine and name the admitting store (`context.storeId`). Only legacy runs without a recorded store waive the id check. A recorded terminal observation rules out absence. Cancellation, output and event reads cannot prove it. The host infers no answer, usage or cost.
 
 **A run found after a Resume.** My human can resume a paused task although the answer to one of its starts was lost, and so accepts that a run may be working and spending. If a later reading finds that run still at work, it belongs to the task and goes on, even if the task has finished meanwhile, but the host pauses the work again until my human resumes it or, if its root has already answered, until nothing of it is at work any more (§6.8 "Owner Pause of a whole tree"). A Stop, a new Pause, a cancel, a money limit or an attempt that breaks off still ends it, but by stricter rules than other runs (`ouroboros/delegate_resume.py`). The host sends one cancel, and only while task, start, engine and store are the recorded ones. Another is sent only if the first provably never left or was refused; otherwise the host just reads the run. If the fate of the first stays unknown and my human presses Stop again, one more is sent, provided that the engine shows exactly this run as active and the first sender has reported back or is gone. The runs of a review are asked to stop in the same way, but this rule for a second cancel does not hold for them. What else differs is in §6.10 ("Being woken is not having read", "Physical custody").
 
 **What a failed start leaves behind.** A start without a known run keeps its request, its incident and an open cost until a reading or the engine's own answer closes it. If the cleanup after a failed start fails too, the answer still names the first failure. `started_uncustodied` means that the engine accepted the start and the host could not record it. Only this worker knows the run then, so I stay with it to its end. Until then a nanny cannot start its saved assignment again with an empty `prompt` (`replacement_requires_settlement`).
 
-**When a folder registration can be released.** The engine registers the folder a run is started for, except one that the host made itself; an engine too old for `scope.ephemeral` registers that too (`CLAUDEXOR_EPHEMERAL_SCOPE_MIN_VERSION`). What a writing run registered for a project of my human's stays for good. Four things hold any other registration:
+**When a folder registration can be released.** Runs can share a registration. Host-made and staged roots use `scope.ephemeral` where supported (`CLAUDEXOR_EPHEMERAL_SCOPE_MIN_VERSION`; threads have their own minimum). With `--no-isolated-checkout`, `scripts/run_external_review.py` gives fresh local runs without a thread an ephemeral scope on the same checkout or refuses the start (`operator_review_scope_unavailable`). A rejoin keeps its scope.
 
-- a start that is prepared or unanswered, and a run that has not settled, a reviewer's included;
-- the task behind an ordinary run, while it lives, may be continued, is under a Keep or cannot be read; if I ended the work unfinished myself, the mere offer to continue it does not count;
-- an accepted Continue;
-- a run of another project that may use the same folder, as long as it or its task would hold a registration of its own (`ouroboros/delegate_workspace_hold.py`).
+A writer keeps my human's project registered. Release requires proof that this host registered the id and folder in that store (DELEGATED_ADMISSION §2a).
 
-For the last hold the host asks the engine under the registration's own lock, not under the lock that all starts share, so that other starts can go on. If the folders differ (`candidateMatch`) or the registration is already gone, this hold ends; the answer `unknown` keeps it. A release also needs proof that this host created the registration, with its store, id and folder (DELEGATED_ADMISSION §2a).
+- Prepared or unanswered starts, unsettled runs, accepted Continues and Keep prevent release.
+- An ordinary run holds it while its task is live, continuable or unreadable. If I ended the task unfinished, the offer alone adds no hold.
+- For another project in this folder (`ouroboros/delegate_workspace_hold.py`), ask the engine under the registration lock alone. Unless absent or `candidateMatch` is `different`, check use and Keep. Historical release requires task end. Recheck uses and mark release under both locks.
+
+**Reviewers.** Release archives the runs. A late 404 can lose a paid vote. After settlement or Stop each panel run with an invocation holds its own or adopted registration (`review_use` in `ouroboros/delegate_registration_policy.py`) until a matching receipt proves no text is owed (§6.10). Only `CLOSED_ABSENT` for this task, invocation, run and known admitting store waives the read. Legacy runs without an invocation can release at settlement.
+
+Continue needs the same registration. A resumable stop holds it until a successor binds or the original window expires, even after task end. Without a time limit, the hold follows the author's task, retries and Continues, including pending review or plan collection. On the Skills page it covers the matching job awaiting publication, an open seat or its offer, including a choice awaiting a run. A successor ends only the Continue hold. Neither hold extends to another registration for this folder.
+
+After a live save `retire_after_review_producer` tries both locks (registration and workspace) without waiting. The sweep retries deferred releases. For inactive tasks it first tries to recover stopped output, earlier evidence for a blocker or a system report. The panel collector handles outstanding votes.
+
+The one-shot command has no sweep. For a saved, taskless record `retire_review_registrations` in `scripts/contributor_session_evidence.py` retries settled reads before taking receipts. It tries release once per temporary registration the panel created. Other readers still count. Pending seats or rounds qualify only on proven absence. `--contributor` also requires `--attach-host-engine` and expected receipts.
 
 ### Nanny verbs and continuation
 

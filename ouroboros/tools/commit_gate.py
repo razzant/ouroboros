@@ -15,11 +15,13 @@ from ouroboros.preflight_receipts import commit_test_run, exhibit_handback, pass
 from ouroboros.review_cycles import (REASON_REVIEW_CYCLES_EXHAUSTED, allowance_field, allowance_words,
                                      code_review_allowance, paid_review_pool, review_max_cycles)
 from ouroboros.review_owner_custody import stamp_paid_review_owner
+from ouroboros.review_projection import seat_verdicts
 from ouroboros.review_state import (
     _attempt_has_active_review_custody,
     review_participation,
     infer_review_phase,
 )
+from ouroboros.review_state_custody import commit_stop_checkpoints, keep_commit_stop_read
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.review_change_custody import readers_frozen as _readers_frozen
 from ouroboros.tools.review_helpers import cyber_review_authority
@@ -569,6 +571,7 @@ def _record_commit_attempt(
             )
             if status != "reviewing" and "late_result_pending" not in legacy_kwargs and cyber_review_authority():
                 attempt.late_result_pending = bool(getattr(existing, "late_result_pending", False)) or _attempt_has_active_review_custody(attempt)
+            keep_commit_stop_read(attempt, existing)
             stamp_paid_review_owner(attempt, paid=bool(paid) or bind_owner)
             state.record_attempt(attempt)
 
@@ -1031,17 +1034,15 @@ COMMIT_SEAT_CHOICE = ("To continue a reviewer in continuable_seats, pass review_
 def _return_commit_feedback(ctx: ToolContext, message: str, started: float, before: dict, after: dict,
                             *, pending: bool = False, reason: str = "author_decision_required", findings: Optional[list] = None,
                             note: str = "") -> dict:
-    """Return the received outcome before any Git effect, preserving its original attempt.
-
-    Nonblocking application hands back every outcome of a committing call, a clean PASS
-    included; a pending wave keeps its exact index and attempt for a free rejoin. The
-    commit is the author's explicit continuation with the returned reference."""
+    """Return feedback (even PASS) before Git. A pending wave keeps its index; the author
+    explicitly continues with the returned reference to commit."""
     from dataclasses import asdict
     import time
     from ouroboros.tools import git as git_mod
     from ouroboros.review_state import load_state, make_repo_key
     from ouroboros.helper_receipt import service_gaps
     from ouroboros.mutation_attribution import selection_disclosure
+    from ouroboros.review_pause import commit_collection_terms
     from ouroboros.tools.git_plumbing import StagingHandbackUnavailable, unstaged_edits_sentence
 
     gap = selection_disclosure(getattr(ctx, "_commit_attribution", None))  # the reviewed composition's attribution gap
@@ -1055,8 +1056,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             advisory_findings=getattr(ctx, "_review_advisory", []),
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
-    from ouroboros.review_continuation import PREFIX, record_with_continuation_candidates
-    from ouroboros.review_pause import commit_collection_terms
+    from ouroboros.review_continuation import PREFIX, continuable_seats
     from ouroboros.tools.review_collection import offered_now, shown_field
 
     root = pathlib.Path(ctx.drive_root)
@@ -1097,8 +1097,8 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             return {"status": "blocked", "message": (f"⚠️ {exc}. No index entry was undone. The saved review is unchanged; "
                     "once the attempt is writable: " + commit_collection_terms("commit_reviewed with the review_reference below")
                     + "\n" + json.dumps({"review_reference": reference}, default=str))}
-    record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
-    offers = offered_now(ctx, root, row, record) if record else {}
+    record, handback = _recorded_review(ctx, row)
+    offers = offered_now(ctx, root, row, record) if continuable_seats(record) else {}
     if continuable:
         choice += _AUTHOR_CHOICE
     choice += COMMIT_SEAT_CHOICE + " " if offers.get("continuable_seats") else ""
@@ -1106,7 +1106,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     waiting = (": review is still pending. " if continued else ": reviewers are still running. ") if pending else ". "
     text = ("Review outcome returned before commit" + waiting + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
-            **_recorded_review(ctx, reference.get("review_record_id")),
+            **handback,
             "review_outcome": asdict(row) if row is not None else {}, **offers,
             **allowance_field(ctx, resolve_root_task_id(ctx), _current_review_tool_name(ctx))},
             ensure_ascii=False, default=str))
@@ -1114,31 +1114,30 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             "pre_fingerprint": before, "post_fingerprint": after}
 
 
-def _recorded_review(ctx: ToolContext, record_id: Any) -> Dict[str, Any]:
-    """This attempt's ledger record in the handback: who answered what (``review_projection.seat_verdicts``, the
-    record's own per-seat verdicts; omitted when unreadable) and its frozen tests exhibit (``exhibit_handback``)."""
-    from ouroboros import review_ledger
-    from ouroboros.review_projection import seat_verdicts
+def _recorded_review(ctx: ToolContext, attempt) -> tuple[dict, dict]:
+    """One exact ledger read for offers, verdicts, tests and separately saved stop evidence."""
+    from ouroboros.review_ledger import ledger_root, load_record
 
-    record, seats = {}, []
+    root, record = ledger_root(ctx), {}
     try:
-        record = review_ledger.load_record(review_ledger.ledger_root(ctx), str(record_id)) or {} if record_id else {}
+        record = (load_record(root, record_id) or {}) if (record_id := getattr(attempt, "review_record_id", "")) else {}
         seats = seat_verdicts(record)
     except Exception:
-        log.debug("seat verdicts unavailable for review record %s", record_id, exc_info=True)
-    return {**exhibit_handback(record, ctx), **({"seat_verdicts": seats} if seats else {})}
+        log.debug("review record projections unavailable", exc_info=True)
+        seats = []
+    handback = {**exhibit_handback(record, ctx), **({"seat_verdicts": seats} if seats else {})}
+    commit_stop_checkpoints(root, attempt, record, handback)
+    return record, handback
 
 
 def watch_left_commit_review(ctx: ToolContext) -> bool:
-    """The author left this commit's paid wave on an addressed message: keep the wait
-    intention and one whole-wave settlement notice (``review_pause.watch_left_review``)."""
-    from ouroboros import review_pause
+    """Keep the addressed wait or a read still owed beside the closed verdict."""
+    from ouroboros.review_pause import watch_commit_settlement
 
-    return review_pause.watch_left_review(
-        ctx, surface="commit", retry_key=str(getattr(ctx, "_current_review_retry_key", "") or ""),
+    return watch_commit_settlement(
+        ctx, retry_key=str(getattr(ctx, "_current_review_retry_key", "") or ""),
         attempt=int(getattr(ctx, "_current_review_attempt_number", 0) or 0),
-        record_id=str(getattr(ctx, "_current_review_record_id", "") or ""),
-        reissue="the same unchanged commit_reviewed call") is not None
+        record_id=str(getattr(ctx, "_current_review_record_id", "") or ""))
 
 
 def disclose_commit_review_replay(ctx: ToolContext, replay: dict) -> None:
@@ -1277,11 +1276,12 @@ def _read_only_why(ctx, attempt, record, staged):
 
 
 def commit_readback_text(ctx, attempt, record, staged, result, lead):
-    from ouroboros.review_ledger import open_additional_seats
+    from ouroboros.review_ledger import ledger_root, open_additional_seats
     from ouroboros.tools.review_collection import SHOWN_OUTCOMES, reference_for, reviewed_subject
     from ouroboros.review_waiting import publish_delivery, shown_outcomes
     from ouroboros.tools.git_plumbing import unstaged_drift_note
 
+    commit_stop_checkpoints(ledger_root(ctx), attempt, record, result)
     shown = {SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])} if (durable := result.get("durable") is not False) else {}
     payload = {**result, **exhibit_handback(record), "review_reference": {**reference_for(record, attempt), **shown},
         **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
@@ -1530,7 +1530,7 @@ def settle_commit_review_ledger(ctx: ToolContext, commit_message: str, *, goal: 
             "review_wave_budget_insufficient", "review_wave_billing_authority_unavailable",
         }:
             refusal = {"kind": block_kind, "message": str(structured.get("wave_refusal") or "")}
-        pending = dispatch_refusal is None and advisory_replay is None and bool(git_mod._review_custody_pending(ctx))
+        pending = dispatch_refusal is None and advisory_replay is None and git_mod._review_custody_pending(ctx, counted_only=True)
         facts = _review_ledger_facts(
             ctx, commit_message, goal=goal, scope=scope, pre_fingerprint=pre_fingerprint or {},
             blocked=blocked, block_reason=block_reason,
