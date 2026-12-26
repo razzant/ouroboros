@@ -369,6 +369,8 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # workpad_write: a blind overwrite of a version this task did not write landed; its receipt rides LEGACY_WARNING (ok,
     # not OK), so a finishing turn reads it (memory_texts.write_text).
     "BLIND_OVERWRITE": (False, "ok"),
+    # run_command: Git could not list the folder's changed files, a note at the end of a result whose command did run.
+    "CHANGED_FILES_UNKNOWN": (False, "ok"),
     # check_safety: a flagged call returns before any effect with its own status (no failure of the tool); a call let
     # through without a new reading trails the tool's own result with a note, so the note alone reads ok.
     "SAFETY_RETURNED": (True, "safety_returned"),
@@ -1021,6 +1023,15 @@ def test_syntax_warning_suffix_keeps_the_applied_edit_successful(tool):
     text = (f"✅ {tool} applied 1 edit(s) across 1 file(s):\n"
             "⚠️ SYNTAX_WARNING: content is not valid JSON in a.json; the edit WAS applied.")
     assert _live_answer(Case("current:syntax-suffix:" + tool, "SYNTAX_WARNING", tool, text)) == (False, "ok")
+
+
+def test_an_unlisted_folder_keeps_the_successful_command_successful():
+    """The text adapter sees the warning after the successful command's output."""
+    from ouroboros.tools.process_facts import _format_process_output, describe_returncode
+    from ouroboros.tools.shell_effects import UNLISTED_NOTE
+
+    text = f"{describe_returncode(0)}\n{_format_process_output('all is written', '')}{UNLISTED_NOTE}"
+    assert _live_answer(Case("current:unlisted-suffix", "CHANGED_FILES_UNKNOWN", "run_command", text)) == (False, "ok")
 
 
 @pytest.mark.parametrize(("tool", "arguments", "marked"), [
