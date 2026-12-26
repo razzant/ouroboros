@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 
 import pytest
@@ -16,7 +17,7 @@ from ouroboros import dialogue_store, knowledge
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.gateway import recall
 from ouroboros.tools import chronicle
-from ouroboros.tools.chronicle import _memory_mark, _memory_read
+from ouroboros.tools.chronicle import _memory_mark, _memory_read, page_covers
 from ouroboros.tools.control_runtime import _chat_history
 from ouroboros.tools.knowledge import _knowledge_read, _knowledge_write
 from tests.test_memory_members import addr, chat, ctx_for, write
@@ -80,7 +81,7 @@ def test_everything_i_wrote_with_the_words_is_found_whatever_it_is_now(tmp_path)
     assert "My own records and notes: 5 records in 2 rooms and 2 knowledge notes." in header
     assert len(mine) == 4 and sum("room:7" in line for line in mine) == 1
     main = next(line for line in mine if "room:1" in line)
-    assert "5 records" not in main and "4 records" in main and "; all 4: memory_read(words=['lantern'], room_id='1')" in main
+    assert "5 records" not in main and "4 records" in main and "; all: memory_read(words=['lantern'], room_id='1')" in main
     _head, lines = listed(ctx, ["lantern"], room_id="1")
     text = "\n".join(lines)
     assert len(lines) == 4 and all(ids[name] in text for name in ("page", "first", "second", "mark"))
@@ -106,36 +107,116 @@ def test_words_of_a_note_meet_in_one_section_and_a_page_is_found_from_each_room_
     one, two = (str(row["chat_id"]) for row in rows)
     page = write(ctx, kind="page", room_id=two, text="Quartz issues were read.",
                  covers={"to": addr(rows[1]), "conversation": True})["node_id"]
-    _head, there = listed(ctx, ["quartz"], room_id=one)
-    assert len(there) == 1 and f"recorded in room:{two} over rows of this one, page {page}" in there[0]
-    assert "recorded in" not in listed(ctx, ["quartz"], room_id=two)[1][0]
+    write(ctx, kind="correction", target_id=page, text="One of them was about basalt.")
+    for word in ("quartz", "basalt"):  # by its text, and by a correction under it, which names no room of its own
+        _head, there = listed(ctx, [word], room_id=one)
+        assert len(there) == 1 and f"recorded in room:{two} over rows of this one, page {page}" in there[0]
+        assert "recorded in" not in listed(ctx, [word], room_id=two)[1][0]
+        assert listed(ctx, [word], room_id="1")[1] == []
 
 
-def test_an_outside_door_and_an_actor_without_the_reader_get_neither_text_nor_count(tmp_path):
-    """``/api/recall`` answers byte for byte as before my records held the words; a task without a reader, or a
-    Presence whose reader is bound to one thing, is told only that it was not read here."""
-    from tests._tool_result_delivery_shared import read_ceiling
+def _granted(*grants):
+    """A Presence ceiling with these tools, each ``(name, its fixed arguments)``."""
+    from ouroboros.presence_authority import (PresenceArgumentBinding, PresenceCapabilityCeiling, PresenceToolGrant,
+                                              presence_ceiling_payload)
 
+    zero = "0" * 64
+    return {"capability_ceiling": presence_ceiling_payload(PresenceCapabilityCeiling(
+        skill_name="synthetic-presence", skill_content_hash=zero, profile_fingerprint=zero, state_fingerprint=zero,
+        selection_fingerprint=zero, model_slot="main", inline_max_rounds=1, resource_grants=(), digest=zero,
+        tool_grants=tuple(PresenceToolGrant(name, tuple(PresenceArgumentBinding((key,), "static", static_value=value)
+                                                        for key, value in fixed.items())) for name, fixed in grants)))}
+
+
+def test_the_door_for_outside_programs_answers_byte_for_byte_as_before(tmp_path):
+    chat(tmp_path)
+    write(ctx_for(tmp_path), kind="note", text="Another matter.")  # the chronicle is in use
+    before = json.dumps(recall.answer(tmp_path, [("words", "build")]))
+    write(ctx_for(tmp_path), kind="note", text="SECRETNOTE about the build.")
+    shelf_note(tmp_path, "works", "---\nsummary: Works\n---\n# Works\nSECRETSHELF build.\n")
+    assert json.dumps(recall.answer(tmp_path, [("words", "build")])) == before
+
+
+NO_RECORDS = "my records were not read here, this work has no reader of them"
+NO_NOTES = "my knowledge notes were not read here, this work has no reader of them"
+
+
+@pytest.mark.parametrize("contract, records, notes", [
+    ({}, True, True),
+    ({"disabled_tools": ["knowledge_read"]}, True, False),
+    ({"disabled_tools": ["memory_read"]}, False, True),
+    ({"disabled_tools": ["memory_read", "knowledge_read"]}, False, False),
+    (_granted(("chat_history", {}), ("memory_read", {}), ("knowledge_read", {})), True, True),
+    (_granted(("chat_history", {}), ("memory_read", {"room_id": "7"}), ("knowledge_read", {"topic": "lamps"})), False, False),
+    (_granted(("chat_history", {})), False, False),
+], ids=["a root", "no notes", "no records", "neither", "a Presence with both", "a Presence bound to one room and note", "a Presence without"])
+def test_an_actor_without_the_exact_reader_gets_neither_text_nor_count(tmp_path, contract, records, notes):
     rows, ctx = chat(tmp_path), ctx_for(tmp_path)
-    before = recall.answer(tmp_path, [("words", "build")])
     write(ctx, kind="note", text="SECRETNOTE about the build.")
     shelf_note(tmp_path, "works", "---\nsummary: Works\n---\n# Works\nSECRETSHELF build.\n")
-    assert json.dumps(recall.answer(tmp_path, [("words", "build")])[0:3:2]) == json.dumps(before[0:3:2])
-    assert "SECRET" not in json.dumps(recall.answer(tmp_path, [("words", "build")])[1])
-    both = str(_chat_history(ctx, words=["build"]))
-    assert "SECRETNOTE" in both and "SECRETSHELF" in both and "1 record in 1 room and 1 knowledge note" in both
-
-    ctx.task_contract = {"disabled_tools": ["knowledge_read"]}
+    ctx.task_contract = contract
     text = str(_chat_history(ctx, words=["build"]))
-    assert "SECRETNOTE" in text and "SECRETSHELF" not in text and "1 record in 1 room." in text
-    assert "SECRETSHELF" not in _memory_read(ctx, words=["build"]) and "(knowledge notes not read here)" in _memory_read(ctx, words=["build"])
-    ctx.task_contract = {"disabled_tools": ["memory_read", "knowledge_read"]}
-    text = str(_chat_history(ctx, words=["build"]))
-    assert "SECRET" not in text and "My own records and notes: not read here, this work has no reader of them." in text
     assert rows[0]["text"] in text  # the messages stand as before
-    ctx.task_contract = {"capability_ceiling": read_ceiling(read_file=True)}
-    text = str(_chat_history(ctx, words=["build"]))
-    assert "SECRET" not in text and "1 record" not in text
+    assert ("SECRETNOTE" in text, "1 record in 1 room" in text) == (records, records)
+    assert ("SECRETSHELF" in text, "1 knowledge note" in text) == (notes, notes)
+    if not records and not notes:
+        assert "My own records and notes: not read here, this work has no reader of them." in text
+    else:
+        assert (NO_RECORDS in text, NO_NOTES in text) == (not records, not notes)
+        header = said(tmp_path, ctx, ["zebra"])[0]  # nothing found in the half that was read is not "none"
+        assert ("none in the part that was read" in header) is not (records and notes)
+
+
+def test_a_search_beside_messages_waits_for_no_writer_and_writes_nothing(tmp_path, monkeypatch):
+    ctx, _ids = install(tmp_path)
+    monkeypatch.setattr(ChronicleStore, "_publishing", lambda *_a, **_k: pytest.fail("a lock, a catch-up or a write"))
+    assert len(said(tmp_path, ctx, ["lantern"])[1]) == 4
+    with ChronicleStore(tmp_path).log_path.open("ab") as stream:  # another writer is between its append and its index
+        stream.write(b"\n")
+    header, mine = said(tmp_path, ctx, ["lantern"])
+    assert "my records were not read (no current chronicle index at hand)" in header and "2 knowledge notes" in header
+    assert len(mine) == 2
+
+
+def test_a_lost_stretch_of_the_journal_is_named_and_a_correction_of_it_is_found(tmp_path):
+    ctx, _ids = install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    with store.log_path.open("ab") as stream:
+        stream.write(b'{"kind": "transaction", "records": [{"broken\n')
+    lost = next(record["id"] for record in store.records(kinds=("gap",)))
+    write(ctx, kind="correction", target_id=lost, text="It held the walnut plan.")
+    head, lines = listed(ctx, ["walnut"])
+    assert "; 1 stretch of my chronicle's journal could not be read" in head and f"gap {lost}" in lines[0]
+
+
+def test_an_old_projects_copy_of_a_global_note_is_not_shown_under_a_reader_that_opens_another(tmp_path):
+    ctx, _ids = install(tmp_path)
+    shelf_note(tmp_path, "overview", "---\nsummary: All\n---\n# All\nThe obsidian map, global.\n")
+    copy = tmp_path / "projects" / "demo" / "knowledge" / "overview.md"
+    copy.write_text("---\nsummary: Old\n---\n# Old\nThe obsidian map, an old copy.\n", encoding="utf-8")
+    _header, mine = said(tmp_path, ctx, ["obsidian"])
+    assert len(mine) == 1 and "global" in follow(ctx, mine[0])
+
+
+def test_each_record_says_what_it_is_now(tmp_path):
+    from tests.test_memory_members import LIGHT
+
+    ctx, ids = install(tmp_path)
+    store, rows = ChronicleStore(tmp_path), [entry.row for entry in dialogue_store.iter_rows(tmp_path, "chat")]
+    covers = page_covers(tmp_path, "1", from_addr=addr(rows[3]), to_addr=addr(rows[4]))["covers"]
+    draft = store.publish_page(room_id="1", text="A saffron draft.", covers=covers, author=LIGHT)
+    assert draft.ok and "a helper's draft, not yet accepted" in listed(ctx, ["saffron"])[1][0]
+    write(ctx, kind="decision", target_id=draft.record["id"], accepted=False, reason="No.")
+    assert ", withdrawn: «" in listed(ctx, ["saffron"])[1][0]
+    write(ctx, kind="decision", target_id=ids["page"], accepted=False, reason="Told anew.")
+    assert any(ids["page"] in line and ", withdrawn, in a correction of it" in line for line in listed(ctx, ["lantern"], room_id="1")[1])
+
+
+def test_the_oldest_first_and_one_room(tmp_path):
+    ctx, ids = install(tmp_path)
+    newest, oldest = (said(tmp_path, ctx, ["lantern"], room_id="1", order=order)[1] for order in ("newest", "oldest"))
+    assert newest == oldest[::-1] and len(newest) == 4 and ids["far"] not in "".join(newest)
+    assert "My own records: 4 records in 1 room." in said(tmp_path, ctx, ["lantern"], room_id="1")[0]
 
 
 def test_what_could_not_be_read_is_a_gap_never_none(tmp_path, monkeypatch):
@@ -149,7 +230,7 @@ def test_what_could_not_be_read_is_a_gap_never_none(tmp_path, monkeypatch):
 
     write(ctx, kind="note", text="The lantern is lit.")
     assert said(tmp_path, ctx, ["lantern"])[1]
-    monkeypatch.setattr(ChronicleStore, "_current", lambda self: None)  # another writer is ahead of the index
+    monkeypatch.setattr(ChronicleStore, "_current", lambda self, **_kw: None)  # another writer is ahead of the index
     header, mine = said(tmp_path, ctx, ["lantern"])
     assert "my records were not read (no current chronicle index at hand); memory_read(words=…) reads them" in header
     assert mine == [] and "none in the part that was read" in header
@@ -199,10 +280,13 @@ def test_dates_keep_what_was_written_then_or_stands_over_rows_of_then(tmp_path):
     header, mine = said(tmp_path, ctx, ["looked build"], date_from="2026-10-01T00:00:00Z", date_to="2026-10-01T01:00:00Z")
     assert "1 record in 1 room" in header and ids["page"] in mine[0]  # written today over rows of that hour
     header, mine = said(tmp_path, ctx, ["lantern"], date_from="2026-10-01T00:00:00Z", date_to="2026-10-01T01:00:00Z")
-    assert mine and all("lamps" in line or "harbour" in line or ids["page"] in line for line in mine)
-    assert re.search(r"in these dates, \d+ at other times", header)
-    today = said(tmp_path, ctx, ["lantern"], date_from="2026-10-05T00:00:00Z")[0]
-    assert "at other times" not in today
+    assert sum(ids["page"] in line for line in mine) == 1 and not any(ids["first"] in line for line in mine)  # by its correction
+    assert "4 at other times" in header and "at any date" not in "".join(mine)
+    old = knowledge.resolve_knowledge_address(tmp_path, "lamps").path
+    os.utime(old, (1_700_000_000, 1_700_000_000))  # last written before the dates begin
+    header, mine = said(tmp_path, ctx, ["lantern"], date_from="2026-10-01T00:00:00Z")
+    assert not any("note lamps" in line for line in mine) and "1 at other times" in header
+    assert any("; at any date: memory_read(words=['lantern'], room_id='1')" in line for line in mine)
 
 
 @pytest.mark.parametrize("filters, named", [({"voice": "owner"}, "voice"), ({"provider": "telegram"}, "a transport or actor filter")])

@@ -34,25 +34,27 @@ import yaml
 from ouroboros import dialogue_words as dw
 
 KINDS = ("telling", "page", "part", "account", "note", "legacy", "mark")
+_ACTS = ("correction", "decision", "mark_release")  # what says how a record stands now
 _PAGE = 500  # records one short read takes: a publisher never waits behind the whole pass
 _EXCERPT = 240  # as a message's excerpt (``dialogue_recall.EXCERPT_CHARS``)
 _ORDER = "newest first"
 _STATUS = {"draft": "a helper's draft, not yet accepted", "candidate": "offered, not accepted", "rejected": "withdrawn"}
 _SQL = ("SELECT sequence, id, kind, room, target, json_extract(body,'$.ts'), json_extract(body,'$.text'), "
+        "json_extract(body,'$.author.kind'), json_extract(body,'$.metadata.candidate'), json_extract(body,'$.accepted'), "
         "json_extract(body,'$.covers.ts_span'), json_extract(body,'$.covers.raw_range.ts_span'), "
-        "json_extract(body,'$.over.scope.rooms') FROM records WHERE sequence>? AND sequence<=? "
-        f"AND kind IN ({','.join('?' * (len(KINDS) + 1))}) AND NOT (kind='mark' AND json_extract(body,'$.author.kind')='host')")
-_ROOM_SQL = " AND (room=? OR id IN (SELECT page_id FROM page_rows WHERE room=?))"
+        "json_extract(body,'$.over.scope.ts_span') FROM records WHERE ")
 
 
 class Hit(NamedTuple):
-    """One record whose text or one correction holds the words: ``said`` is that field, ``fix`` its correction's id."""
+    """One record whose text or one correction holds the words: ``said`` is that field, ``fix`` its correction's id;
+    ``state`` is what the record is now, where that is not simply acting."""
     sequence: int
     ident: str
     kind: str
     room: str
     ts: str
     said: str
+    state: str = ""
     fix: str = ""
 
 
@@ -88,9 +90,14 @@ class _Unread(Exception):
     """The chronicle cannot be read on this path; its text is the gap."""
 
 
+_UNKNOWN = "chronicle not activated: my records are unknown here, not none"
+
+
 @contextmanager
-def _open(store: Any, catch_up: bool) -> Iterator[sqlite3.Connection]:
-    current = store._current()  # lock-free and only when the index holds every authority byte
+def _open(store: Any, catch_up: bool, *, any_offset: bool = False) -> Iterator[sqlite3.Connection]:
+    """One short read. Beside messages it waits for no publisher, locks and writes nothing (``catch_up`` false): an index
+    that is behind is a gap there. ``any_offset``: a pass that has begun reads on while others publish."""
+    current = store._current(probe_lock=catch_up, any_offset=any_offset)
     if current is not None:
         with closing(current) as db:
             yield db
@@ -111,54 +118,55 @@ def _holds(query: dw.WordQuery, maybe: Callable[[str], bool], text: str) -> bool
     return bool(text) and maybe(dw.normalize(text)) and dw.match_text(query, text)
 
 
-def _spans(own: Any, raw: Any, rooms: Any) -> Iterator[Tuple[str, str]]:
-    """The times of the rows a record stands over: its page's or its imported range's, or each room's of a telling."""
-    for value in (own, raw):
-        span = json.loads(value) if value else {}
-        if span.get("start") and span.get("end"):
-            yield str(span["start"]), str(span["end"])
-    for each in (json.loads(rooms) if rooms else {}).values():
-        first, last = (str((each or {}).get(key) or "").partition("@")[2].partition("#")[0] for key in ("from", "to"))
-        if first and last:
-            yield first, last
-
-
 def _record_hits(root: Path, query: dw.WordQuery, room: str, bound: Optional["Bound"], catch_up: bool
-                 ) -> Tuple[List[Hit], int]:
+                 ) -> Tuple[List[Hit], int, List[str]]:
     from ouroboros.chronicle_store import ChronicleStore
 
     store = ChronicleStore(root)
     if not store.log_path.exists():
-        raise _Unread("chronicle not activated: my records are unknown here, not none")
-    maybe, inside, outside, fixes = _maybe(query), {}, {}, []
-    after, newest, narrowed = 0, None, (_ROOM_SQL, (room, room)) if room else ("", ())
-    while newest is None or after < newest:
-        with _open(store, catch_up) as db:
-            if newest is None:
-                if not store._state(db, "activation", None):
-                    raise _Unread("chronicle not activated: my records are unknown here, not none")
-                newest = int(db.execute("SELECT coalesce(max(sequence),0) FROM records").fetchone()[0])
-            rows = db.execute(_SQL + narrowed[0] + " ORDER BY sequence LIMIT ?",
-                              (after, newest, *KINDS, "correction", *narrowed[1], _PAGE)).fetchall()
-        for sequence, ident, kind, where, target, ts, text, *spans in rows:
-            if not _holds(query, maybe, text):
-                continue
-            hit = Hit(sequence, ident, kind, where, str(ts or ""), text)
-            if kind == "correction":
-                fixes.append((str(target), hit))
-            else:
-                (inside if bound is None or bound.takes(hit.ts, _spans(*spans)) else outside)[ident] = hit
-        after = rows[-1][0] if len(rows) == _PAGE else newest
-    for target, fix in fixes:  # a correction speaks for the record under which it stands
-        if target in inside or (record := store.get(target)) is None or record.get("kind") not in KINDS:
+        raise _Unread(_UNKNOWN)
+    with _open(store, catch_up) as db:
+        if not store._state(db, "activation", None):
+            raise _Unread(_UNKNOWN)
+        newest = int(db.execute("SELECT coalesce(max(sequence),0) FROM records").fetchone()[0])
+        lost = int(db.execute("SELECT count(*) FROM records WHERE kind='gap' AND id LIKE 'journal-gap-%'").fetchone()[0])
+        over = {ident for (ident,) in db.execute("SELECT DISTINCT page_id FROM page_rows WHERE room=?", (room,))} if room else set()
+    maybe, kinds = _maybe(query), (*KINDS, *_ACTS)
+    rows, fixes, accepted, released = {}, {}, {}, set()  # type: ignore[var-annotated]
+    for after in range(0, newest, _PAGE):
+        with _open(store, catch_up, any_offset=True) as db:
+            page = db.execute(_SQL + f"sequence>? AND sequence<=? AND kind IN ({','.join('?' * len(kinds))}) ORDER BY sequence",
+                              (after, min(after + _PAGE, newest), *kinds)).fetchall()
+        for row in page:
+            kind, target = row[2], str(row[4])
+            if kind == "decision":
+                accepted[target] = bool(row[9])  # the last one stands
+            elif kind == "mark_release":
+                released.add(target)
+            elif _holds(query, maybe, row[6]):
+                if kind == "correction":
+                    fixes.setdefault(target, []).append(row)
+                elif kind != "mark" or row[7] != "host":
+                    rows[row[1]] = row
+    if others := [target for target in fixes if target not in rows]:  # found by a correction alone
+        with _open(store, catch_up, any_offset=True) as db:
+            rows.update((row[1], row) for row in db.execute(
+                _SQL + "id IN (SELECT value FROM json_each(?))", (json.dumps(others),)))
+    inside, outside = [], 0
+    for sequence, ident, kind, where, _target, ts, text, author, candidate, _accepted, *spans in rows.values():
+        if room and where != room and ident not in over:
             continue
-        hit = Hit(record["sequence"], target, record["kind"], str(record["room_id"]), str(record.get("ts") or ""), fix.said, fix.ident)
-        if bound is None or bound.takes(fix.ts, ()) or bound.takes(hit.ts, ()):
-            inside[target] = hit
-            outside.pop(target, None)
-        else:
-            outside.setdefault(target, hit)
-    return sorted(inside.values(), reverse=True), len(outside)
+        under = fixes.get(ident, ())
+        if bound is not None and not bound.takes([ts, *(fix[5] for fix in under)], spans):
+            outside += 1
+            continue
+        status = "" if kind not in ("page", "part", "telling") else ("accepted" if accepted[ident] else "rejected") if (
+            ident in accepted) else store.undecided({"author": {"kind": author}, "metadata": {"candidate": candidate}})
+        own = _holds(query, maybe, text)
+        inside.append(Hit(sequence, ident, kind, where, str(ts or ""), text if own else under[-1][6],
+                          _STATUS.get(status, "released" if ident in released else ""), "" if own else under[-1][1]))
+    gaps = [f"{_n(lost, 'stretch', 'es')} of my chronicle's journal could not be read"] if lost else []
+    return sorted(inside, reverse=True), outside, gaps
 
 
 class Bound(NamedTuple):
@@ -167,14 +175,15 @@ class Bound(NamedTuple):
     first: str
     last: str
 
-    def takes(self, written: str, spans: Iterable[Tuple[str, str]]) -> bool:
+    def takes(self, written: Iterable[Any], spans: Iterable[Optional[str]]) -> bool:
+        """A record written or corrected inside, or one over rows of it: an end inside, or the bound within its span."""
         from ouroboros.memory import chat_history_period
 
-        if self.has(written):
+        if any(self.has(ts) for ts in written):
             return True
-        for start, end in spans:  # over rows of it: an end inside, or the whole bound within the span
-            around = chat_history_period({"date_from": start, "date_to": end})
-            if self.has(start) or self.has(end) or around is not None and any(around(edge) for edge in (self.first, self.last) if edge):
+        for start, end in ((span.get("start"), span.get("end")) for span in map(json.loads, filter(None, spans))):
+            if start and end and (self.has(start) or self.has(end) or any(
+                    chat_history_period({"date_from": start, "date_to": end})(edge) for edge in (self.first, self.last) if edge)):
                 return True
         return False
 
@@ -189,12 +198,17 @@ def bound_of(filters: Mapping[str, Any]) -> Optional[Bound]:
 
 # --- the pass over the notes --------------------------------------------------------------------------
 
-def _shelves(root: Path) -> Iterator[Any]:
+def _shelves(root: Path, gaps: List[str]) -> Iterator[Any]:
     from ouroboros.knowledge import resolve_knowledge_address
     from ouroboros.memory_reader import _project_dirs
 
     yield resolve_knowledge_address(root, "index", "global")
-    for project in _project_dirs(root)[0]:
+    try:
+        projects = _project_dirs(root)[0]
+    except OSError:
+        gaps.append("the shelves of my Projects were not read")
+        return
+    for project in projects:
         yield resolve_knowledge_address(root, "index", f"project:{project}")
 
 
@@ -216,14 +230,16 @@ def _sections(raw: bytes, path: Path) -> List[Tuple[int, int, str]]:
 def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: List[str]) -> Tuple[List[NoteHit], int]:
     from datetime import datetime, timezone
 
-    from ouroboros.knowledge import _navigation_descriptor, _shelf_addresses
+    from ouroboros.knowledge import GLOBAL_ADDRESS_TOPICS, _navigation_descriptor, _shelf_addresses
 
     maybe, found, outside, unread = _maybe(query), [], 0, 0
     since = bound_of({"date_from": bound.first}) if bound is not None and bound.first else None
-    for shelf in _shelves(root):
+    for shelf in _shelves(root, gaps):
         skipped: List[Any] = []
         try:
             for address, topic, _resolved in _shelf_addresses(shelf, gaps=skipped) or ():
+                if shelf.scope != "global" and address.topic in GLOBAL_ADDRESS_TOPICS:
+                    continue  # an old Project's copy: every reader of that name opens the global note
                 try:
                     raw, stamp = address.path.read_bytes(), address.path.stat().st_mtime
                     if not maybe(dw.normalize(raw.decode("utf-8"))):
@@ -255,7 +271,7 @@ def find(root: Path, query: dw.WordQuery, *, room: str = "", bound: Optional[Bou
     hits, outside, held, passed = [], 0, [], 0
     if records:
         try:
-            hits, outside = _record_hits(root, query, room, bound, catch_up)
+            hits, outside, gaps = _record_hits(root, query, room, bound, catch_up)
         except _Unread as exc:
             gaps.append(str(exc))
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -267,15 +283,13 @@ def find(root: Path, query: dw.WordQuery, *, room: str = "", bound: Optional[Bou
 
 # --- the lines ----------------------------------------------------------------------------------------
 
-def _n(count: int, noun: str) -> str:
-    return f"{count} {noun}{'' if count == 1 else 's'}"
+def _n(count: int, noun: str, plural: str = "s") -> str:
+    return f"{count} {noun}{'' if count == 1 else plural}"
 
 
-def _record_line(store: Any, query: dw.WordQuery, hit: Hit) -> str:
+def _record_line(query: dw.WordQuery, hit: Hit) -> str:
     """One record: its kind, id, date and what it is now, the words around the match, and its reader."""
-    record = store.interpret([store.get(hit.ident)], sources=False)[0]
-    now = [_STATUS.get(str(record.get("status")), ""), "released" if record.get("released") else "",
-           f"in a correction of it, {hit.fix}" if hit.fix else ""]
+    now = [hit.state, f"in a correction of it, {hit.fix}" if hit.fix else ""]
     return (f"{hit.kind} {hit.ident}, {hit.ts[:10] or 'undated'}" + "".join(f", {each}" for each in now if each)
             + f": «{dw.excerpt(query, hit.said, _EXCERPT)}»; memory_read(node_id='{hit.ident}')")
 
@@ -288,24 +302,28 @@ def _note_line(query: dw.WordQuery, note: NoteHit) -> str:
             f"version='{note.revision}', start_char={start}, end_char={end})")
 
 
-def _place_lines(root: Path, query: dw.WordQuery, found: Found) -> Iterator[Tuple[str, Callable[[], str]]]:
-    """``(time, line)`` of each room and each note, unordered: a line is drawn only when it is shown."""
-    from ouroboros.chronicle_store import ChronicleStore
+def _place_lines(root: Path, query: dw.WordQuery, found: Found, dated: bool = False) -> List[Callable[[], str]]:
+    """A line of each room and of each note, newest first; a line is drawn only when it is shown. The room's own reader
+    also lists what is recorded elsewhere over its rows, and knows no dates."""
     from ouroboros.dialogue_provenance import RoomLabelResolver
 
-    store, labels, rooms = ChronicleStore(root), RoomLabelResolver(root), {}  # type: ignore[var-annotated]
+    labels, rooms = RoomLabelResolver(root), {}  # type: ignore[var-annotated]
     for hit in found.records:
         rooms.setdefault(hit.room, []).append(hit)
 
     def line(room: str, hits: List[Hit]) -> str:
         name = labels.label({"chat_id": int(room)}) if room.lstrip("-").isdigit() else "imported retellings of no room"
-        every = f"; all {len(hits)}: memory_read(words={list(query.items)!r}, room_id='{room}')" if len(hits) > 1 else ""
-        return f"- {name}, room:{room}, {_n(len(hits), 'record')}: {_record_line(store, query, hits[0])}{every}"
+        every = f"; {'at any date' if dated else 'all'}: memory_read(words={list(query.items)!r}, room_id='{room}')" if len(hits) > 1 else ""
+        return f"- {name}, room:{room}, {_n(len(hits), 'record')}: {_record_line(query, hits[0])}{every}"
 
-    for room, hits in rooms.items():
-        yield hits[0].ts, (lambda room=room, hits=hits: line(room, hits))
-    for note in found.notes:
-        yield note.written, (lambda note=note: _note_line(query, note))
+    lines = [(hits[0].ts, lambda room=room, hits=hits: line(room, hits)) for room, hits in rooms.items()]
+    lines += [(note.written, lambda note=note: _note_line(query, note)) for note in found.notes]
+    return [each for _ts, each in sorted(lines, key=lambda pair: pair[0], reverse=True)]
+
+
+def _room_lines(query: dw.WordQuery, found: Found, room: str) -> List[Callable[[], str]]:
+    here = lambda hit: "" if hit.room == room else f"recorded in room:{hit.room} over rows of this one, "  # noqa: E731
+    return [(lambda hit=hit: "- " + here(hit) + _record_line(query, hit)) for hit in found.records]
 
 
 def _counted(found: Found, bound: Optional[Bound]) -> str:
@@ -331,23 +349,15 @@ def beside_messages(ctx: Any, root: Path, query: dw.WordQuery, *, room: Optional
         return "My own records and notes: not read here, this work has no reader of them", ""
     bound = bound_of(filters)
     found = find(root, query, room="" if room is None else str(room), bound=bound, records=records, notes=notes)
-    lines = (_room_lines(root, query, found, str(room)) if room is not None else
-             [each for _ts, each in sorted(_place_lines(root, query, found), key=lambda pair: pair[0], reverse=True)])
+    if room is None and not (records and notes):
+        found.gaps.append(f"my {'knowledge notes' if records else 'records'} were not read here, this work has no reader of them")
+    lines = _room_lines(query, found, str(room)) if room is not None else _place_lines(root, query, found, bound is not None)
     if order == "oldest":
         lines.reverse()
-    shown = lines[:max(1, int(count))]
-    call = f"memory_read(words={words!r}" + (f", room_id='{room}')" if room is not None else ")")
-    rest = f"\n- {_n(len(lines) - len(shown), 'more line')}: {call}" if len(lines) > len(shown) and records else ""
+    shown, call = lines[:max(1, int(count))], f"memory_read(words={words!r}" + (f", room_id='{room}')" if room is not None else ")")
+    rest = f"\n- {_n(len(lines) - len(shown), 'more line')}: " + (call if records else "a larger count shows them") if len(lines) > len(shown) else ""
     phrase = "My own records" + ("" if room is not None else " and notes") + f": {_counted(found, bound)}"
     return phrase, "\n\nIn what I wrote myself:\n" + "\n".join(line() for line in shown) + rest if shown else ""
-
-
-def _room_lines(root: Path, query: dw.WordQuery, found: Found, room: str) -> List[Callable[[], str]]:
-    from ouroboros.chronicle_store import ChronicleStore
-
-    store = ChronicleStore(root)
-    here = lambda hit: "" if hit.room == room else f"recorded in room:{hit.room} over rows of this one, "  # noqa: E731
-    return [(lambda hit=hit: "- " + here(hit) + _record_line(store, query, hit)) for hit in found.records]
 
 
 def listing(ctx: Any, root: Path, words: Any, start: int, limit: int, *, room_id: Any = None) -> str:
@@ -358,10 +368,10 @@ def listing(ctx: Any, root: Path, words: Any, start: int, limit: int, *, room_id
     room = str(room_id).strip() if room_id is not None else ""
     notes = readable(ctx, "knowledge_read", {"topic": "index", "scope": "global"})
     found = find(root, query, room=room, notes=notes, catch_up=True)
-    lines = (_room_lines(root, query, found, room) if room else
-             [each for _ts, each in sorted(_place_lines(root, query, found), key=lambda pair: pair[0], reverse=True)])
-    head = (f"what I wrote with {json.dumps(list(query.items), ensure_ascii=False)}"
-            + (f" in room:{room}" if room else " in every room" + ("" if notes else " (knowledge notes not read here)"))
+    if not room and not notes:
+        found.gaps.append("my knowledge notes were not read here, this work has no reader of them")
+    lines = _room_lines(query, found, room) if room else _place_lines(root, query, found)
+    head = (f"what I wrote with {json.dumps(list(query.items), ensure_ascii=False)} in " + (f"room:{room}" if room else "every room")
             + f": {_counted(found, None)}; chat_history(words=…) finds the messages")
     return result_window(head, "\n".join(line() for line in lines), start, limit, lambda end: (
         f"memory_read(words={list(query.items)!r}" + (f", room_id='{room}'" if room else "") + f", start={end})"), _ORDER)

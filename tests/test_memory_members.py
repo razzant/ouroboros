@@ -274,8 +274,9 @@ def test_no_address_and_other_modes_are_argument_errors(tmp_path):
                  {"room_id": "1", "story": True}, {"room_id": "1", "from": "row:1@x#abc"}):
         assert "TOOL_ARG_ERROR" in members(ctx, **args), args
     for args in ({"room_id": "1", "node_id": page}, {"room_id": "Main"}, {"rows": True}, {"story": True}, {"after_seq": 2}):
-        assert "TOOL_ARG_ERROR" in _memory_read(ctx, words=["build"], **args), args
+        assert "TOOL_ARG_ERROR" in _memory_read(ctx, words=["build"], **args), args  # words alone have their own list
     assert "words is its own mode" in _memory_read(ctx, words=["build"], rows=True)
+    assert _memory_read(ctx, node_id=page, words=["build"]) == members(ctx, node_id=page, words=["build"])
     for args in ({"room_id": "1"}, {"node_id": page}, {"room_id": "1", "start": 3}):
         assert "TOOL_ARG_ERROR" not in members(ctx, **args), args
 
@@ -328,64 +329,68 @@ def test_the_schema_carries_members_and_words_and_its_lead_names_them():
     assert properties["words"]["description"] == "Matches any item (word prefixes, any order; quotes exact)."
     assert ("members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; "
             "with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its "
-            "opening and readers. words finds what my own records and notes say: in all rooms, in one (room_id) or under "
-            "one record (node_id); chat_history(words) reads the messages too.") in schema["description"]
+            "opening and readers. words alone searches my own records and notes, in all rooms or one (room_id); with "
+            "members it keeps matching records, never filtering rows; chat_history(words) reads messages too.") in schema["description"]
     assert "members=true" in _memory_read(ctx_for(pathlib.Path("/nonexistent")), node_id="x", rows=True)
 
 
-def _under(ctx, page: str, note: str):
-    """A page sealing twelve notes, and two rows of the room: what a record with much under it lists."""
-    notes = [write(ctx, kind="note", text=f"Flaky runner number {n} failed again. More.")["node_id"] for n in range(10)]
-    return write(ctx, kind="page", text="Everything the runner did.", covers={"note_ids": [note, *notes]})["node_id"]
-
-
 def test_words_drop_non_matching_listed_lines_over_the_whole_list_before_paging(tmp_path, monkeypatch):
-    """Under a record the shared predicate (``dialogue_words``) keeps the matching lines of the listed set; the filter
-    runs over every immediate entry first, so a smaller page never changes which entries match, and no context level
-    joins. A record named without ``members`` is the same call."""
+    """The shared predicate (``dialogue_words``) keeps the matching lines of the listed set; the filter runs over every
+    immediate entry first, so a smaller page never changes which entries match, and no context level joins."""
     ctx, _rows, page, note = install(tmp_path)
-    sealer = _under(ctx, page, note)
-    assert len(listed(members(ctx, node_id=sealer))) == 11
-    text = members(ctx, node_id=sealer, words=["flak number"])
-    assert ("; words: 10 of 11 listed records match in their own text or one correction (applied before paging); runs of "
-            "rows are left out: chat_history(words=['flak number']) reads the messages") in text.split("\n")[0]
-    assert [line.split(" ")[1] for line in listed(text)] == ["note"] * 10 and "context, level" not in text
-    assert _memory_read(ctx, node_id=sealer, words=["flak number"]) == text
-    assert listed(members(ctx, node_id=page, words=["build"])) == [""]  # sealed rows: this listing reads no row's words
+    for n in range(10):
+        write(ctx, kind="note", text=f"Flaky runner number {n} failed again. More.")
+    whole = members(ctx, room_id="1")
+    assert len(listed(whole)) == 14  # page, 11 notes, two untold runs
+    text = members(ctx, room_id="1", words=["flak"])
+    assert ("; words: 11 of 12 listed records match in their own text or one correction (applied before paging); "
+            "runs of rows are not filtered") in text.split("\n")[0] and "flak" not in text.split("\n")[0]
+    lines = listed(text)
+    assert [line.split(" ")[1] for line in lines[:-1]] == ["note"] * 11 and "context, level" not in text
+    # The runs' rows were not read, so they are not called non-matching: one line names their word search.
+    assert lines[-1] == ("- untold rows of room:1: 3 rows in 2 runs, not filtered by words here (this listing reads no "
+                         "row's words); a word search of room:1 over their period, which also returns told rows of "
+                         "that period: chat_history(words=['flak'], room_id='1', date_from='2026-10-01T00:00:00+00:00', "
+                         "date_to='2026-10-01T00:00:04+00:00'); the unfiltered listing prints each run's exact readers")
+    both = members(ctx, room_id="1", words=["build red", "flaky test"])
+    assert [line.split(" ", 3)[2] for line in listed(both)[:2]] == [page, note]
+    assert [line for line in listed(members(ctx, room_id="1", words=["нет такого"])) if "untold" not in line] == []
     monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 700)
     seen, start = "", 0
     while True:
-        window = members(ctx, node_id=sealer, words=["flak number"], start=start).split("\n", 2)
+        window = members(ctx, room_id="1", words=["flak"], start=start).split("\n", 2)
         assert window[0] == text.split("\n")[0]
         seen += window[2]
-        found = re.search(rf"next_start=(\d+) \(listed order\); memory_read\(members=true, node_id='{sealer}', "
-                          r"words=\['flak number'\], start=(\d+)\)", window[1])
+        found = re.search(r"next_start=(\d+) \(listed order\); memory_read\(members=true, room_id='1', "
+                          r"words=\['flak'\], start=(\d+)\)", window[1])
         if found is None:
             break
         start = int(found.group(1))
     assert seen == "\n".join(text.split("\n")[2:])
     for bad in (["   "], [], "flaky", [3]):
-        assert "TOOL_ARG_ERROR" in members(ctx, node_id=sealer, words=bad), bad
-        assert "TOOL_ARG_ERROR" in _memory_read(ctx, words=bad), bad
+        assert "TOOL_ARG_ERROR" in members(ctx, room_id="1", words=bad), bad
 
 
 def test_words_judge_what_a_record_says_never_its_id_facts_or_readers(tmp_path):
     """A word found only in reader syntax, an id or a byline matches nothing; a word in the body or in a correction
     standing under the record, though not in its printed opening, keeps the line with an excerpt showing why."""
     ctx, _rows, page, note = install(tmp_path)
-    sealer = _under(ctx, page, note)
-    for words in (["members"], ["memory_read"], [note[:8]], ["mind"], ["seals"], ["node_id"]):
-        text = members(ctx, node_id=sealer, words=words)
-        assert ": 0 of 11 listed records match" in text.split("\n")[0] and listed(text) == [""], words
-    body = listed(members(ctx, node_id=sealer, words=["name log"]))
-    assert len(body) == 1 and body[0].startswith(f"- note {note} [")
-    assert body[0].endswith("; excerpt: «Remember the flaky test. Its name is in the log.»")
-    led = listed(members(ctx, node_id=sealer, words=["remember flaky"]))[0]  # in the printed opening: no excerpt
-    assert led.startswith(f"- note {note} [") and "excerpt" not in led
+    for words in (["members"], ["memory_read"], [page[:8]], ["mind"], ["seals"], ["node_id"]):
+        text = members(ctx, room_id="1", words=words)
+        assert ": 0 of 2 listed records match" in text.split("\n")[0], words
+        assert not any(line.startswith(("- page", "- note")) for line in listed(text)), words
+    body = listed(members(ctx, room_id="1", words=["fixed"]))
+    assert body[0].startswith(f"- page {page} [") and body[0].endswith("; excerpt: «I found the build red. Then I fixed it.»")
+    assert len([line for line in body if line.startswith(("- page", "- note"))]) == 1
+    led = listed(members(ctx, room_id="1", words=["found build"]))[0]  # in the printed opening: no excerpt
+    assert led.startswith(f"- page {page} [") and "excerpt" not in led
     write(ctx, kind="correction", target_id=note, text="The runner was the cause, not the test.")
-    fixed = listed(members(ctx, node_id=sealer, words=["runner cause"]))
-    assert len(fixed) == 1 and fixed[0].startswith(f"- note {note} [") and "runner was the cause" in fixed[0]
+    fixed = listed(members(ctx, room_id="1", words=["runner cause"]))
+    assert fixed[0].startswith(f"- note {note} [") and "runner was the cause" in fixed[0]
     assert re.search(r"; excerpt \(correction [0-9a-f]+\): «", fixed[0])  # the excerpt names its correction
+    sealed = listed(members(ctx, node_id=page, words=["build"]))
+    assert len(sealed) == 1 and sealed[0].startswith("- sealed rows of room:1: 2 rows in 1 run, not filtered by words")
+    assert "date_from='2026-10-01T00:00:01+00:00', date_to='2026-10-01T00:00:02+00:00'" in sealed[0]
 
 
 def test_a_page_recorded_in_another_room_stands_on_the_rung_of_each_room_it_seals(tmp_path):
@@ -499,14 +504,15 @@ def test_words_judge_each_field_alone_and_a_cited_source_at_its_cited_revision(t
     ctx, _rows, page, note = install(tmp_path)
     zebra = write(ctx, kind="correction", target_id=page, text="Zebra stripes were the cause.")["node_id"]
     for words, kept in ((["found zebra"], 0), (["found build"], 1), (["zebra"], 1)):
-        assert len([line for line in listed(members(ctx, room_id="1", words=words)) if line]) == kept, words
+        text = members(ctx, room_id="1", words=words)
+        assert f": {kept} of 2 listed records match" in text.split("\n")[0], words
     account = write(ctx, kind="account", text="Across the build work.", sources=[page, note])["node_id"]
     write(ctx, kind="correction", target_id=page, text="Quagga markings too.", expected_revision=zebra)
     cited = members(ctx, node_id=account, words=["quagga"])
     assert ": 0 of 2 listed records match" in cited.split("\n")[0]  # added after the cited revision
     assert ": 1 of 2 listed records match" in members(ctx, node_id=account, words=["zebra"]).split("\n")[0]
-    opening = listed(members(ctx, node_id=account, words=["flaky"]))
-    assert len(opening) == 1 and opening[0].startswith("- note") and "excerpt" not in opening[0]
+    opening = [line for line in listed(members(ctx, room_id="1", words=["flaky"])) if line.startswith("- note")]
+    assert len(opening) == 1 and "excerpt" not in opening[0]
 
 
 def test_a_cited_revision_missing_from_this_chronicle_has_no_searchable_words(tmp_path, monkeypatch):

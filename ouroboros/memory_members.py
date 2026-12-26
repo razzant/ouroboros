@@ -35,8 +35,8 @@ stored order, labelled as context, and so on while a whole level fits; a level t
 readers, never cut to "the important" entries. The optional words filter (``dialogue_words``) keeps the records
 whose own text or one correction under them matches, each judged on its own, a cited source at the revision cited;
 it runs over the whole list before paging, so the page size never decides what matches. Runs of rows are not
-filtered, since this listing reads no row's words: they are left out, and the head names the reader of messages. Words
-without a record are another list, ``own_records``.
+filtered, since this listing reads no row's words: each room's runs become one line naming a word search of that
+room over their period.
 
 Passive means: it never activates the chronicle and never runs the legacy import (``tools/chronicle._activated``
 is not called); before activation it reads nothing of the chronicle and names the gap, never "no untold rows".
@@ -71,9 +71,9 @@ _ORDER = "listed order"
 def members_text(ctx: Any, root: Path, members: bool, words: Any, start: int, limit: int, *, room_id: Any, node_id: Any,
                  others: Mapping[str, Any]) -> str:
     """``memory_read(members=true, …)``'s answer, after its own argument rules (ValueError: the tool's argument error).
-    Words over a room or over every room are ``own_records``' list; under a record they filter what it stands over."""
+    ``words`` alone are the search of what I wrote myself (``own_records.listing``); beside a record they filter its members."""
     check_call(room_id=room_id, node_id=node_id, words=words, members=members, others=others)
-    if words is not None and not str(node_id or "").strip():
+    if not members and not str(node_id or "").strip():
         from ouroboros.own_records import listing
 
         return listing(ctx, root, words, start, limit, room_id=room_id)
@@ -81,13 +81,13 @@ def members_text(ctx: Any, root: Path, members: bool, words: Any, start: int, li
 
 
 def check_call(*, room_id: Any, node_id: Any, words: Any, members: bool, others: Mapping[str, Any]) -> None:
-    """The call's own argument rules (ValueError): no other mode, and one address; words alone read every room."""
+    """The call's own argument rules (ValueError): no other mode, and one address; words alone may name none."""
     given = [name for name in _SELECTORS if others.get(name) not in (None, False, 0, "", [], {})]
     if given:
         raise ValueError(f"{'members=true' if members else 'words'} is its own mode; it takes room_id or node_id, words and "
                          f"start, not {', '.join(given)}")
     room, node = room_id is not None and str(room_id).strip() != "", bool(str(node_id or "").strip())
-    if room == node and (room or words is None):
+    if room == node and (room or members):
         raise ValueError("members=true needs one address: room_id=<chat id as text> (or 'legacy') for a room, "
                          "or node_id=<record id> for a record")
     if room and str(room_id).strip() != LEGACY_ROOM_ID and not str(room_id).strip().lstrip("-").isdigit():
@@ -120,8 +120,7 @@ def read_members(root: Path, *, room_id: Any = None, node_id: Any = None, start:
         if words is not None:
             told = [entry for entry in entries if entry.fields is not None]
             head += (f"; words: {sum(1 for entry in shown if entry.fields is not None)} of {len(told)} listed records "
-                     "match in their own text or one correction (applied before paging); runs of rows are left out: "
-                     f"chat_history(words={words!r}) reads the messages")
+                     "match in their own text or one correction (applied before paging); runs of rows are not filtered")
         text = "\n".join(entry.line for entry in shown)
         reader = f"room_id='{room}'" if room is not None else f"node_id='{node}'"
         also = f", words={words!r}" if words is not None else ""
@@ -138,21 +137,41 @@ def read_members(root: Path, *, room_id: Any = None, node_id: Any = None, start:
 def _filtered(entries: List["_Entry"], words: List[str]) -> List["_Entry"]:
     """The listed set under ``words``: a record stays when its own text or one correction under it matches, each
     field on its own (never its id, facts or readers), with an excerpt naming the field when the match is not in its
-    printed opening; runs of rows, whose words this listing never reads, are left out; any other line stays."""
+    printed opening; each room's runs of rows, whose words this listing never reads, become one search line; any
+    other line stays."""
     from ouroboros.dialogue_words import excerpt, match_text, parse
 
-    query, kept = parse(words), []
+    query, kept, runs = parse(words), [], {}
     for entry in entries:
         if entry.run is not None:
-            continue
-        if entry.fields is None:
+            if entry.run[1] not in runs:
+                runs[entry.run[1]] = [entry.run[0], entry.run[1], []]
+                kept.append(runs[entry.run[1]])
+            runs[entry.run[1]][2].append(entry.run[2])
+        elif entry.fields is None:
             kept.append(entry)
         elif hit := next(((name, text) for name, text in entry.fields if match_text(query, text)), None):
             opening = first_sentence(" ".join(str(entry.record.get("text") or "").split()))
             near = "" if hit[0] == "text" and match_text(query, opening) else excerpt(query, hit[1], 200)
             label = "excerpt" if hit[0] == "text" else f"excerpt ({hit[0]})"
             kept.append(_Entry(entry.line + (f"; {label}: «{near}»" if near else ""), entry.record, entry.fields))
-    return kept
+    return [item if isinstance(item, _Entry) else _Entry(_search_line(words, *item)) for item in kept]
+
+
+def _search_line(words: List[str], what: str, room: str, runs: List[List[memory_inventory.Entry]]) -> str:
+    """One room's runs under ``words``: their count, and a word search of that room over their period (parsed times)."""
+    rows = [meta for run in runs for _address, meta, _pos in run]
+    span = _time_span(meta.get("ts") for meta in rows)
+    dates = f", date_from='{span['start']}', date_to='{span['end']}'" if span["start"] else ""
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    undated = sum(1 for meta in rows if parse_deadline_ts(meta.get("ts")) is None)  # empty or unreadable alike
+    return (f"- {what} rows of room:{room}: {_n(len(rows), 'row')} in {_n(len(runs), 'run')}, not filtered by words "
+            f"here (this listing reads no row's words); a word search of room:{room} over their period, which also "
+            f"returns told rows of that period: chat_history(words={words!r}, room_id='{room}'{dates})"
+            + (f"; {undated} of them {'carries' if undated == 1 else 'carry'} no readable time: chat_history(words="
+               f"{words!r}, room_id='{room}') searches the room at every time" if undated else "")
+            + "; the unfiltered listing prints each run's exact readers")
 
 
 class _Entry:
