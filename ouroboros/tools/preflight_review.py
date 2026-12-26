@@ -20,6 +20,9 @@ from typing import Any, Dict, List, Optional
 from ouroboros.tools.arg_feedback import argument_refusal
 from ouroboros.tools.registry import ToolContext, ToolEntry
 
+_CHECKOUT_REVIEW = ("For a paid review of a registered source checkout, use "
+                    "review_change(subject='worktree', workspace_root='<its folder>').")
+
 
 def _handle_preflight_review(
     ctx: ToolContext, reviewer: str = "", commit_message: str = "", goal: str = "", scope: str = "",
@@ -30,9 +33,10 @@ def _handle_preflight_review(
     from ouroboros.launch_roots import packaged_body
     from ouroboros.tools.commit_gate import commit_preflight_choice_error, release_diagnostics
 
-    if packaged_body(ctx.repo_dir):  # before any Git, whose answer would be about the repository the library lies in
-        return ("⚠️ PACKAGED_INSTALLATION: Ouroboros has no worktree or index here to look at. " + body_status()
-                + " review_change(workspace_root='<its folder>') reviews a change in a source checkout.")
+    # Only a running package needs to inspect the target before source validation: Git might see an enclosing repo.
+    if packaged_body() and packaged_body(ctx.repo_dir):
+        return ("⚠️ PACKAGED_INSTALLATION: Ouroboros has no worktree or index here to look at. "
+                + body_status() + " " + _CHECKOUT_REVIEW)
     if deterministic_only:
         return json.dumps(release_diagnostics(ctx, paths, source), ensure_ascii=False, indent=2)
     reviewer = str(reviewer or "").strip()
@@ -52,9 +56,8 @@ def _next_step(packaged: bool) -> str:
     from ouroboros.tools.review_helpers import cyber_review_authority
 
     if packaged:  # its commit tools refuse, while a checkout that shares this data goes on with its own attempts
-        return ("This installation is an installed package without a checkout of its own, so nothing is committed here. "
-                "The reviews recorded in this data stay readable, and a recorded commit attempt continues in its own "
-                "source checkout. review_change(workspace_root='<its folder>') reviews a change in one.")
+        return ("This package has no checkout of its own, so it cannot commit. Recorded reviews stay readable here. "
+                "Continue a recorded commit attempt in its original source checkout. " + _CHECKOUT_REVIEW)
     if cyber_review_authority():
         return ("Cyber Pro: whether and how to commit is your judgment; findings, missing evidence and pending "
                 "operations stay recorded, and this is not a PASS.")
