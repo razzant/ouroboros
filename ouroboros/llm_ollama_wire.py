@@ -16,6 +16,7 @@ import httpx
 from ouroboros.llm_stream import (
     IncompleteProviderStream, ProviderStreamError, RejectedProviderStream, _tool_call_problem, retain_stream,
 )
+from ouroboros.net_transport import note_dropped_error
 from ouroboros.transport_custody import ProviderNotDispatched
 
 
@@ -399,7 +400,8 @@ class Reply:
         try:
             try:
                 yield feed
-            except httpx.RequestError:
+            except httpx.RequestError as exc:
+                note_dropped_error(exc)  # a complete tail succeeds and a partial one raises its own error
                 reset = True
                 # A reset can follow a complete last object without its optional final newline.
                 # Parse any tail once. A partial frame or missing done still holds the attempt.

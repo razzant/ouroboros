@@ -331,7 +331,7 @@ ouroboros/event_usage.py — reads the token counts of a reply for events; a cou
 ouroboros/event_token_totals.py — adds up the token counts of saved events for benchmarks and offline tools (§11.4)
 ouroboros/observability.py — keeps the private record of model calls: a small manifest each, the content by hash (PERSISTENCE)
 ouroboros/redaction.py — masks secret values in kept copies such as call records and logs (MODEL_SEND_OBSERVABILITY)
-ouroboros/model_send_seal.py — records before a request leaves exactly what the model will see (`model-visible ⟺ logged`, MODEL_SEND_OBSERVABILITY)
+ouroboros/model_send_seal.py — seals the prepared request before dispatch and checks its recorded copy (MODEL_SEND_OBSERVABILITY)
 ouroboros/context_assembly_trace.py — notes which source each part of a request came from, by place and hash (MODEL_SEND_OBSERVABILITY)
 ouroboros/context_attempt_reader.py — lists a task's saved requests on the command line and prints one (`--report`, MODEL_SEND_OBSERVABILITY)
 ouroboros/context_report_archive.py — lists a room's recent requests for the Beautiful Context window of the Windows app (§3 "Widgets page")
