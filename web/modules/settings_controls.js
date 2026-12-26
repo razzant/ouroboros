@@ -134,7 +134,7 @@ const rowDescriptor = (row) => row.codec === 'modelKeys' ? { id: row.id, keys: r
 
 function rowState(row) {
     if (!ROW_STATES.has(row.id)) {
-        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, unit: null, reread: false, sent: undefined, left: null });
+        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, back: null, unit: null, reread: false, sent: undefined, left: null });
     }
     return ROW_STATES.get(row.id);
 }
@@ -834,6 +834,7 @@ async function drain(state, first) {
             // Only the form rebasing this press needs the exact proof document; the settled row keeps its words.
             const { observedRead, ...retained } = outcome;
             Object.assign(state, { outcome: retained, seen: false });
+            job.pair?.forEach((edit) => { if (edit) edit.said = retained; });
             if (saved || outcome.state === 'unchanged' || outcome.state === 'changed_elsewhere') settleTyped(state, job.value);
         }
         job.settle.forEach((settle) => settle(outcome));
@@ -1255,10 +1256,10 @@ function paintRow(node, row, ctx) {
     if (row.hiddenWhen) node.hidden = Boolean(HIDDEN_WHEN[row.hiddenWhen]?.(lastSettings));
     if (isTyped(row)) {
         // A field the owner is in, or has typed into, is never rewritten under them, nor is the unit its row reads in:
-        // typed text keeps the unit it was typed in until it is saved and the row is left.
-        const held = (input) => !forced && (doc?.activeElement === input || input.dataset.settingDirty === '1');
+        // typed text keeps the unit it was typed in until it is saved and the row is left. `back` is one they took back (Escape).
+        const held = (input) => !forced && input !== state.back && (doc?.activeElement === input || input.dataset.settingDirty === '1');
         if (forced || (state.typed === null && !state.pairDraft && ![...controls].some(held))) state.unit = unitOf(control, shown);
-        const text = (value) => (value === undefined ? undefined : control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : inUnit(state.unit, value));
+        const text = (value) => (control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : value === undefined ? undefined : inUnit(state.unit, value));
         const texts = control.kind === 'pair' ? (stored || []).map((value, i) => state.pairDraft?.[i]?.text ?? text(value))
             : state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
@@ -1412,10 +1413,11 @@ export function bindSettingRows(container, ctx = {}) {
     const onInput = (event) => {
         const binding = of(event);
         if (!binding || !(isTyped(binding.row) || binding.row.control?.kind === 'custom') || !event.target.matches?.('[data-setting-control]')) return;
+        const state = rowState(binding.row);
         event.target.dataset.settingDirty = '1';
-        if (binding.row.control?.kind === 'custom') rowState(binding.row).typed = event.target.value;
+        if (binding.row.control?.kind === 'custom') state.typed = event.target.value;
         // An edit of the row starts a new subject: its last result goes.
-        rowState(binding.row).outcome = null;
+        Object.assign(state, { outcome: null, back: null });
         binding.paint();
     };
     const onChange = (event) => {
@@ -1425,6 +1427,7 @@ export function bindSettingRows(container, ctx = {}) {
         // Leaving a held field agrees to nothing: its page asks (settings_secrets.js). One erased by hand is forgotten.
         if (event.target.dataset.settingHeld && event.target.value) return;
         if (row.control?.kind === 'custom') return;  // its page commits the value assembled from its fields
+        if (rowState(row).back === event.target) return;  // what Escape put back is no change, whatever the engine takes it for
         if (row.control?.kind === 'switch') { void commitValue(row, Boolean(event.target.checked), ctx); return; }
         if (!isTyped(row)) { void commitValue(row, event.target.value, ctx); return; }
         const inputs = [...node.querySelectorAll('[data-setting-control]')];
@@ -1434,9 +1437,11 @@ export function bindSettingRows(container, ctx = {}) {
     };
     // Leaving the fields of a row that reads in a unit shows the unit its stored values call for (it held while in use).
     const onFocusout = (event) => {
-        const binding = of(event);
-        const next = event.relatedTarget;
-        if (binding?.row.control?.units && !(next?.matches?.('[data-setting-control]') && binding.node.contains(next))) binding.paint();
+        const binding = of(event), next = event.relatedTarget;
+        if (!binding || (next?.matches?.('[data-setting-control]') && binding.node.contains(next))) return;
+        const { row, paint } = binding;
+        rowState(row).back = null;
+        if (row.control?.units) paint();
     };
     const onClick = (event) => {
         const binding = of(event);
@@ -1459,9 +1464,28 @@ export function bindSettingRows(container, ctx = {}) {
             void commitValue(row, hit('[data-setting-value]').dataset.settingValue, ctx);
         } else if (hit('[data-setting-door]')) ctx.openDoor?.(row, hit('[data-setting-door]'));
     };
+    // Escape in a typed field takes back what it holds unsaved, typed since or refused, and shows what stands instead. It
+    // sends nothing, and such a press is spent: the next one leaves the page. The other bound of a pair keeps its text and
+    // why it was not saved, until an edit sends it; a text on its way to the server is no draft any more. The field stays
+    // `back` until it is typed in again or left.
+    const takeBack = (event) => {
+        const binding = of(event), input = event.target, text = input.value;
+        if (!binding || event.defaultPrevented || event.isComposing || !isTyped(binding.row) || !input.matches('[data-setting-control]')) return;
+        const { row, node } = binding, state = rowState(row);
+        const edit = state.pairDraft?.[[...node.querySelectorAll('[data-setting-control]')].indexOf(input)];
+        const refused = state.outcome?.state === 'refused' && Boolean(edit || state.typed !== null);
+        if (input.dataset.settingDirty !== '1' && !refused) return;
+        delete input.dataset.settingDirty;
+        if (![state.job, state.waiting].some((job) => job?.pair?.includes(edit))) settlePair(state, [edit]);
+        const other = state.busy ? null : state.pairDraft?.find(Boolean)?.said;
+        Object.assign(state, { typed: null, back: input }, (refused || other) && { outcome: other || null });
+        repaintRow(row.id);  // here, the same row elsewhere, and what a page says beside it
+        if (refused || input.value !== text) event.preventDefault();
+    };
     // A `choices` group as a radio group: the arrows, Home and End move between its options. A press chooses, never
     // the arrow itself: a choice is written at once and may ask first.
     const onKeydown = (event) => {
+        if (event.key === 'Escape') { takeBack(event); return; }
         const option = event.target?.closest?.('[role="radio"][data-setting-value]');
         const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
         if (!option || !of(event) || !(step || event.key === 'Home' || event.key === 'End')) return;
