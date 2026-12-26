@@ -62,6 +62,65 @@ def test_a_pool_workers_context_build_holds_the_jobs_view(tmp_path, monkeypatch)
     assert "_job" not in vars(here.memory_view)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no such read there, and none is asked for")
+def test_a_job_reads_the_index_ahead_once_for_all_rooms_and_needs_none_of_it(tmp_path, monkeypatch, caplog):
+    """On a Mac the whole index passes in order before the capture and stays open to the job's end. A missing index, one
+    that cannot be read and another system leave the capture as it was."""
+    from ouroboros.chronicle_store import ChronicleStore
+
+    index = ChronicleStore(tmp_path).index_path
+    index.parent.mkdir(parents=True)
+    opened, passed, real_open, real_read = [], [], os.open, os.readv
+    monkeypatch.setattr(job.os, "open", lambda *a, **k: opened.append(real_open(*a, **k)) or opened[-1])
+    monkeypatch.setattr(job.os, "readv", lambda fd, into: passed.append(real_read(fd, into)) or passed[-1])
+    monkeypatch.setattr(job.sys, "platform", "linux")
+    job._index_ahead(tmp_path)
+    monkeypatch.setattr(job.sys, "platform", "darwin")
+    job._index_ahead(tmp_path)
+    assert not opened and not caplog.records, "another system, then nothing written yet"
+    index.write_bytes(b"x" * ((1 << 20) + 5))
+    job._index_ahead(tmp_path)
+    assert passed == [1 << 20, 5, 0] and os.fstat(opened[0]).st_size == (1 << 20) + 5, "whole, once, and still open"
+    index.unlink()
+    index.mkdir()
+    job._index_ahead(tmp_path)
+    assert "was not read ahead" in caplog.text
+    for held in opened:
+        os.close(held)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only a Mac reads ahead")
+def test_only_a_view_of_all_rooms_is_read_ahead(tmp_path, monkeypatch):
+    from ouroboros import context_timing
+
+    env, _memory, _rooms = world(tmp_path)
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "LAST_JOB", {})
+    found = {}
+    for role in ("integrator", "child"):
+        with context_timing.measured_sections():
+            job.held_view(env.drive_root, dict(_TASK), dataclasses.replace(mv.ROLE_DEFAULTS[role], room_id="1"))
+            found[role] = "memory_view.index_ahead" in context_timing.section_spans()["sections_ms"]
+    assert found == {"integrator": True, "child": False}
+
+
+def test_a_view_does_not_depend_on_the_order_a_rows_rooms_come_in(tmp_path, monkeypatch):
+    """A set of rooms has another order in every process, and each job is a new process: one state gives one view."""
+    from ouroboros import memory_inventory
+
+    env, _memory, _rooms = world(tmp_path)
+    real, views, several = memory_inventory.rooms_of_row, [], []
+    for back in (False, True):
+        def ordered(*args, **kwargs):
+            rooms = sorted(real(*args, **kwargs), reverse=back)
+            several.append(len(rooms) > 1)
+            return rooms
+
+        monkeypatch.setattr(memory_inventory, "rooms_of_row", ordered)
+        views.append(mv.snapshot_json(mv.capture_memory_view(env.drive_root, dict(_TASK), _spec(env.drive_root))))
+    assert views[0] == views[1] and any(several)
+
+
 def test_a_child_view_carries_its_parents_story_floor_through_the_job(tmp_path, monkeypatch):
     env, _memory, _rooms = world(tmp_path)
     root = env.drive_root

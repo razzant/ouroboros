@@ -1,5 +1,5 @@
 """Private Darwin ABI: a process's kernel birth record, a folder's kept spelling, the power requests
-``stay_awake.py`` makes, and the server's place before ordinary processes, all without a subprocess.
+``stay_awake.py`` makes, and a process's place before ordinary ones, all without a subprocess.
 
 ``sysctl({CTL_KERN, KERN_PROC, KERN_PROC_PID, pid})`` fills one LP64
 ``struct kinfo_proc`` (648 bytes on arm64 and x86_64). ``kp_proc.p_starttime``
@@ -18,11 +18,13 @@ nothing native; the library handle opens on the first macOS call.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import pathlib
 import struct
 import sys
+import threading
 
 IS_DARWIN = sys.platform == "darwin"
 
@@ -78,9 +80,35 @@ def start_token(pid: int) -> str:
 
 _TASK_CATEGORY_POLICY, _TASK_DEFAULT_APPLICATION = 1, 7  # <mach/task_policy.h>
 _QOS_CLASS_USER_INITIATED = 0x19  # <sys/qos.h>: before ordinary work, behind the windows of applications
+BEHIND_THE_SERVER = 8  # steps down inside that class (<pthread/qos.h>, 0 to 15): 34, where the server has 37, ordinary work 31
 
 
-def rise_before_ordinary_work():
+def go_before_ordinary_work(behind: int = 0):
+    """On a Mac this process's threads go before ordinary processes, whoever started them (tests, builds, file walks,
+    other agents), and behind the windows of other applications (#6466): the server, and ``BEHIND_THE_SERVER`` the
+    processes that make an answer my human waits for, a pool worker and its memory-view job. All threads rise, not a
+    chosen few: they share one interpreter, and one that waits for the lock is as late as the ordinary thread that holds
+    it. Each Python thread started from here on rises as it begins; one started before, or by C code, stays ordinary.
+    Tools, helpers and the tests they start are processes of their own and stay ordinary, and so does any process a test
+    starts: it must not go before the app a person uses. No setting. True: it does; False: the system refused, and it
+    waits for the processor as ordinary work does; None: not asked (a test, another system)."""
+    if not IS_DARWIN or os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1":
+        return None
+    begin = getattr(threading.Thread, "_bootstrap_inner", None)  # every thread's, also one whose class has its own run
+    rise = begin and rise_before_ordinary_work(behind)
+    if not rise:
+        return False
+
+    def begin_risen(thread) -> None:
+        with contextlib.suppress(Exception):  # whatever becomes of its place, a started thread does its work
+            rise()
+        begin(thread)
+
+    threading.Thread._bootstrap_inner = begin_risen
+    return True
+
+
+def rise_before_ordinary_work(behind: int = 0):
     """Put this process and the calling thread before ordinary processes: what every further thread calls once for
     itself, or None off macOS and where the system refused.
 
@@ -95,7 +123,7 @@ def rise_before_ordinary_work():
 
         library = ctypes.CDLL(None)
         take_role = library.task_policy_set
-        rise = functools.partial(library.pthread_set_qos_class_self_np, _QOS_CLASS_USER_INITIATED, 0)
+        rise = functools.partial(library.pthread_set_qos_class_self_np, _QOS_CLASS_USER_INITIATED, -behind)
         task, role = ctypes.c_uint.in_dll(library, "mach_task_self_"), ctypes.c_int(_TASK_DEFAULT_APPLICATION)
         refused = rise() or take_role(task, _TASK_CATEGORY_POLICY, ctypes.byref(role), 1)
     except Exception:

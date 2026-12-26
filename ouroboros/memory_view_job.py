@@ -378,7 +378,9 @@ def main() -> None:
     """The job: ``python -m ouroboros.memory_view_job <custody session> <data root> <held|none>``."""
     out = os.fdopen(os.dup(1), "wb")  # the protocol's own descriptor
     os.dup2(2, 1)  # whatever anything prints to stdout is a diagnostic, never a frame
-    from ouroboros import context_timing, store, store_bindings
+    from ouroboros import context_timing, platform_darwin_abi, store, store_bindings
+
+    platform_darwin_abi.go_before_ordinary_work(platform_darwin_abi.BEHIND_THE_SERVER)  # beside the worker that waits
     from ouroboros.process_custody import adopt_session_id, start_parent_lifeline
     from ouroboros.observability import SecretRedactingLogFilter
     from ouroboros.process_logging import utc_log_formatter
@@ -418,7 +420,10 @@ def main() -> None:
 
     try:
         with context_timing.collector_rests(), context_timing.measured_sections():
-            snapshot = _captured(root, request["task"], mv.ViewSpec(**request["spec"]), rendered)
+            spec = mv.ViewSpec(**request["spec"])
+            if spec.other_conversations:
+                context_timing.timed("memory_view.index_ahead", _index_ahead, root)
+            snapshot = _captured(root, request["task"], spec, rendered)
             window = context_timing.section_spans()
         line(b"H", {"sequence": snapshot.chronicle_sequence, "rendered": rendered, "window": window})
         digest = hashlib.sha256()
@@ -432,6 +437,26 @@ def main() -> None:
         raise
     out.flush()
     os._exit(0)  # its view is sent and nothing is owed: a large heap is not torn down object by object
+
+
+def _index_ahead(root: Any) -> None:
+    """macOS: a view of all rooms reads most of the chronicle's index, a page here and a page there, and the system
+    drops the pages of a file nobody holds open as soon as other programs open many files. So the job first reads the
+    whole index once, in order, and holds it open for its life; the capture then finds the pages in memory. The
+    descriptor is never closed: closing one would drop the locks SQLite takes on the same file in this process.
+    The capture needs none of it: whatever fails here, the capture reads the index as it always did."""
+    if sys.platform != "darwin":
+        return
+    from ouroboros.chronicle_store import ChronicleStore
+
+    try:
+        held, piece = os.open(ChronicleStore(root).index_path, os.O_RDONLY), bytearray(1 << 20)
+        while os.readv(held, [piece]):
+            pass
+    except FileNotFoundError:  # nothing was ever written, or the capture will make it
+        pass
+    except OSError as exc:
+        log.warning("The chronicle's index was not read ahead: %s", exc)
 
 
 def _end_with_worker() -> None:
