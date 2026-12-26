@@ -476,3 +476,20 @@ def test_a_forced_finish_writes_its_short_ids_out_as_a_dispatched_one_does(world
     text, usage, _trace, _calls = _run_loop(world.root, monkeypatch, [looked, final])
     assert text == f"Two rows:\n{world.full('answer')}\n{world.full('project')}"
     assert usage["wake_summary"] == f"Named {world.full('question')}."
+
+
+def test_a_short_id_credits_no_row_whose_words_i_did_not_read(world):
+    """It only names a row. A telling over it, and one that closes it, ask for the reading its full address asks for."""
+    from tests.test_memory_reading_follows_delivery import read
+
+    ctx = ToolContext(repo_dir=world.ctx.repo_dir, drive_root=world.root, task_id="reader02", current_chat_id=1)
+    world.registry.set_context(ctx)
+    question, answer = world.id("question"), world.id("answer")
+    read(ctx, room_id="1", rows=True, **{"from": world.full("question"), "to": world.full("question")})
+    for named in (answer, world.full("answer")):  # by either name a row that was never opened
+        refused = json.loads(world.call("chronicle_write", kind="telling", text="They name the fix.", told=[named],
+                                        over=[{"room_id": "1", "from": named, "to": named}]).text)
+        assert (refused["ok"], refused["reason"]) == (False, "not_read"), refused
+    told = world.record(world.call("chronicle_write", kind="telling", text="They asked for a check.", told=[question],
+                                   over=[{"room_id": "1", "from": question, "to": answer}]))
+    assert told["over"]["rooms"] == {"1": [chat_chain.row_address(world.rows["question"])["row_sha256"]]}
