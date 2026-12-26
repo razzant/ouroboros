@@ -324,6 +324,7 @@ ouroboros/session_cost_correction.py — makes listed sessions that were booked 
 ouroboros/_usage_open_sets.py — finds attempts still open, for recovery, Stop and replies nobody has taken over (USAGE_STORE)
 ouroboros/_usage_cache_splits.py — remembers how much of a task's last prompt was cached, for the next reservation (§6.2 "Budget tracking")
 ouroboros/usage_period_reads.py — reads the calls and credit choices of one period for Costs (USAGE_STORE)
+ouroboros/usage_days.py — keeps the ledger's sums by local day, from which the monthly limit reads what the month has spent (`month_facts`, USAGE_STORE)
 ouroboros/usage_journal.py — reads the retired JSONL ledger once and writes one for a return to an older version (USAGE_STORE)
 ouroboros/credit_admission_evidence.py — reads which credits the engine chose for an operation (`credit_admissions`, USAGE_STORE)
 ouroboros/video_order_receipts.py — keeps the receipts of one ordered video and settles its cost from them (VIDEO_GENERATION)

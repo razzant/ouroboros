@@ -1,0 +1,216 @@
+"""The month's money: sums of local calendar days, kept beside the usage store's other summaries.
+
+``summaries`` holds one ``day`` row per local day (``"2026-12|26"``), moved in the transaction that writes a call by the
+same signed difference as every other summary, and one row with the empty key for all money outside the days: calls
+from before the count began, folded history, rows without a readable time. All of them together equal ``global`` in
+rows and cash (``agree``). A month is the sum of its at most 31 rows and is named by the clock at each question, so at
+local midnight on the first the sum is empty and nothing had to run. ``meta.days`` says in which zone the days are cut,
+from which month on they are kept and when a count last landed.
+
+A call belongs to the day it was reserved, so the month that admitted it pays for it, whenever its price arrives.
+Counting the calls that were there before is never in the way of a start or of a paid call: it reads beside live
+writers and adds what the stored rows lack (``recount``).
+
+``usage_store.Txn`` inherits ``DayReads``; the store itself is imported only when a function here needs it.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import time
+from typing import Any, Dict, Mapping, Optional
+
+from ouroboros._usage_rows import Bucket, _with_limit, row_ts_epoch, spend_delta
+from ouroboros.budget_period import day_key, lasts_until, month_bounds, month_key
+from ouroboros.usage_ledger import ONE_SHOT_KINDS, UsageAccountingError
+
+DAY_SCOPE = "day"  # ``summaries.scope``; a key is ``budget_period.day_key``, or "" for the money outside the days
+DAYS_META = "days"  # ``meta.key``; its value is ``DayReads.days_meta``
+
+
+def machine_zone() -> str:
+    """This computer's named zone, else ``UTC``: a fixed offset without a name would drift from the clock on the wall."""
+    from ouroboros.client_surface import normalize_timezone_name
+    from ouroboros.platform_layer import local_zoneinfo
+
+    return normalize_timezone_name(getattr(local_zoneinfo(), "key", "")) or "UTC"
+
+
+def zone_in_force(days: Optional[Mapping[str, Any]]) -> str:
+    """The zone the days belong in: the one frozen with the monthly sum, else the one they are cut in (``days`` is
+    ``days_meta``'s answer), else the computer's."""
+    from ouroboros.settings_setup_contract import monthly_budget
+
+    monthly = monthly_budget()
+    return monthly.zone if monthly else str((days or {}).get("zone") or "") or machine_zone()
+
+
+def day_of(days: Mapping[str, Any], kind: Any, reserved: Any, dispatched: Any, recorded: Any) -> str:
+    """The key of the ``day`` row one ledger row moves, ``"2026-12|26"``, or ``""`` for the money outside the days.
+
+    The stamps are the row's own ISO texts. A call started when it was reserved, or dispatched where that stamp is
+    missing; a one-time record (``ONE_SHOT_KINDS``) has only its recording. Folded and pre-ledger history has no start
+    of its own, and a call from before ``days["since"]`` was never counted by day.
+    """
+    kind = str(kind or "attempt")
+    stamps = (recorded,) if kind in ONE_SHOT_KINDS else (reserved, dispatched) if kind == "attempt" else ()
+    started = next((at for at in (row_ts_epoch({"ts": stamp}) for stamp in stamps) if at is not None), None)
+    key = "" if started is None else day_key(started, days["zone"])
+    return key if key[:7] >= days["since"] else ""
+
+
+def day_delta(row: Dict[str, Any]) -> Bucket:
+    """What one row adds to its day: its money and counts, with no token, tariff or window work (``spend_delta``).
+
+    ``unknown`` counts only a missing price somebody will be billed for. A subscription's or a local model's call settles
+    without a price by its nature, and a line about unpriced calls must not count every one of them.
+    """
+    from ouroboros.usage_accounting import _SUBSCRIPTION_OR_LOCAL
+
+    delta = spend_delta(row)
+    provider = str(row.get("provider") or "").strip().lower()
+    if row.get("kind") == "subscription_session" or provider in _SUBSCRIPTION_OR_LOCAL:
+        delta.unknown = 0
+    return delta
+
+
+class DayReads:
+    """The day sums on the transaction's already held connection (``usage_store.Txn`` supplies ``bucket``, ``meta``...)."""
+
+    def days_meta(self) -> Optional[Dict[str, Any]]:
+        """``{"zone": "Europe/Moscow", "since": "2026-11", "counted": "<ISO instant>" or None}``.
+
+        ``None``: this store keeps no days yet, and a writer moves none. ``counted`` is when the last count landed; it is
+        None while the first count in this zone is still owed, and only then are the day rows not the whole truth."""
+        return self.meta(DAYS_META)
+
+    def month_bucket(self, month: str) -> Bucket:
+        """One month's money and counts (``"2026-12"``). A store whose days were never counted answers from the calls
+        themselves: slower, never "nothing was spent"."""
+        days = self.days_meta()
+        if days and days["counted"]:
+            sums = self.buckets(DAY_SCOPE, month)
+        else:
+            sums = {key: bucket for key, bucket in fold(self, zone_in_force(days), month).items() if key[:7] == month}
+        total = Bucket()
+        for bucket in sums.values():
+            total.add(bucket)
+        return total
+
+    def limit_bucket(self) -> Bucket:
+        """The money the limit in force is measured against: this month's while a month rules, else all of it. The other
+        half of ``settings_setup_contract.resolve_total_budget_usd``."""
+        from ouroboros.settings_setup_contract import budget_month
+
+        month = budget_month()
+        return self.month_bucket(month) if month else self.bucket("global")
+
+
+def fold(txn: Any, zone: str, since: str) -> Dict[str, Bucket]:
+    """``{day key: Bucket}`` of every call from the first of month ``since`` on, summed from the calls themselves."""
+    from ouroboros.usage_store import _decode
+
+    days, sums = {"zone": zone, "since": since}, {}
+    for record in txn.conn.execute("SELECT * FROM attempts WHERE rowid>=? AND rowid<?",
+                                   txn.period_bounds(month_bounds(since, zone)[0])):
+        key = day_of(days, record["kind"], record["ts_reserved"], record["ts_dispatched"], record["ts_last"])
+        if key:
+            sums.setdefault(key, Bucket()).add(day_delta(_decode(record)))
+    return sums
+
+
+def agree(txn: Any) -> bool:
+    """Whether the day rows, the empty key included, still equal ``global`` in rows and cash. They stop to when an older
+    version, which knows no days, writes calls. The counts of unpriced calls differ by design (``day_delta``)."""
+    total, whole = Bucket(), txn.bucket("global")
+    for bucket in txn.buckets(DAY_SCOPE).values():
+        total.add(bucket)
+    return (total.rows, total.cash) == (whole.rows, whole.cash)
+
+
+def recount(drive_root: Any, zone: str) -> bool:
+    """Bring the day rows to what the calls say, cut in ``zone``, beside live writers; True when this count landed.
+
+    False at once when nothing is owed: the days are counted, cut in ``zone`` and ``agree``. Otherwise one short write
+    opens the days where the store keeps none or cuts them in another zone (``counted`` None, the other zone's rows of
+    the window gone), and from then on every writer moves them; one read folds the window's calls and takes the stored
+    day rows of the same snapshot; one short write adds fold minus stored to each day, sets the empty key to what is
+    left of ``global`` and stamps ``counted``. It writes nothing (False) when ``days_meta`` is no longer what the read saw:
+    another count owns the rows. The window starts at the first of the previous month, or of the newest stored day's
+    month where that is earlier, and ``since`` never moves forward.
+
+    The caller holds no settings lock. The store's own errors leave through here and change nothing that was counted.
+    """
+    raise NotImplementedError
+
+
+def sum_zone(drive_root: Any, named: Any) -> str:
+    """The zone to save beside a monthly sum, with the days already counted in it when this returns.
+
+    A sum that rules keeps its zone: a raise from another country moves no midnight. The first one is frozen in the zone
+    of the page that saves it (``named``); a name this host cannot load gives way to the zone the days are cut in, then to
+    the computer's. The caller holds no settings lock. When the ledger cannot be read the store's error leaves through
+    here, and there is no first sum to save.
+    """
+    from ouroboros import usage_store
+    from ouroboros.client_surface import normalize_timezone_name
+    from ouroboros.settings_setup_contract import monthly_budget
+
+    if monthly := monthly_budget():
+        return monthly.zone
+    with usage_store.read(drive_root) as txn:
+        zone = normalize_timezone_name(named) or zone_in_force(txn.days_meta())
+    recount(drive_root, zone)
+    return zone
+
+
+def month_facts(drive_root: Any) -> Dict[str, Any]:
+    """This month for every surface that shows it, from one short display read. It decides nothing and never raises for
+    a ledger that cannot be read: what is not known is None, never zero.
+
+    - ``key`` str: the month now, ``"2026-12"``, in ``zone`` str, the IANA name every date here is shown in;
+    - ``limit_usd`` float or None: the monthly sum; None while no month rules, and the rest is said all the same;
+    - ``counting`` bool: the first count has not landed, so the four amounts below are None for a moment;
+    - ``spent_usd`` float or None: the month's known spend, confirmed and estimated;
+    - ``left_usd`` float or None: what the limit still admits, 0.0 once it is reached; None without a limit;
+    - ``unpriced`` int or None: this month's paid calls without a known price, which are in no sum;
+    - ``lasts_until`` ISO instant or None: when the rest runs out at this month's pace; equal to ``resets_at`` it is
+      enough for the month; None without a limit, on the first, or with nothing left;
+    - ``starts_at``, ``resets_at`` ISO instants: the first midnight of this month and of the next;
+    - ``since`` str: the first month with day sums, ``"2026-11"``, or ``""`` before there are any.
+    """
+    from ouroboros import usage_store
+    from ouroboros.settings_setup_contract import monthly_budget
+
+    now, monthly = time.time(), monthly_budget()
+    days = sums = None
+    counting = False
+    try:
+        with usage_store.read(drive_root, allow_stale=True) as txn:
+            days = txn.days_meta()
+            if days and days["counted"]:
+                sums = txn.buckets(DAY_SCOPE, month_key(now, zone_in_force(days)))
+            else:
+                counting = True
+    except (UsageAccountingError, OSError):
+        pass  # the readers of the limit beside this one log the same failure; here it is an unknown amount
+    zone, limit = zone_in_force(days), monthly.limit_usd if monthly else None
+    month = month_key(now, zone)
+    starts, resets = month_bounds(month, zone)
+    facts = {"key": month, "zone": zone, "limit_usd": limit, "counting": counting, "spent_usd": None, "left_usd": None,
+             "unpriced": None, "lasts_until": None, "starts_at": _iso_utc(starts), "resets_at": _iso_utc(resets),
+             "since": (days or {}).get("since", "")}
+    if sums is None:
+        return facts
+    total = Bucket()
+    for bucket in sums.values():
+        total.add(bucket)
+    money = _with_limit(total.render_summary(), limit, total.cash)
+    left = money.get("remaining_known_usd")
+    ends = None if left is None else lasts_until({day: bucket.cash[0] for day, bucket in sums.items()}, left, now, zone)
+    return {**facts, "spent_usd": money["settled_usd"], "left_usd": left, "unpriced": total.unknown,
+            "lasts_until": None if ends is None else _iso_utc(ends)}
+
+
+def _iso_utc(instant: float) -> str:
+    return _dt.datetime.fromtimestamp(instant, tz=_dt.timezone.utc).isoformat()

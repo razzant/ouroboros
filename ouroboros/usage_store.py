@@ -59,6 +59,7 @@ from ouroboros.usage_ledger import (
     _named_lock, _number, corrected_revision, is_one_shot_kind, known_model_outcome, late_receipt_eligible, validate_row_fields,
     validate_transition,
 )
+from ouroboros.usage_days import DayReads
 from ouroboros.usage_period_reads import ATTEMPT_ROW as ATTEMPT_ROW, PeriodReads
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -358,7 +359,7 @@ def _derived(row: Dict[str, Any], previous: Optional[Dict[str, Any]], revision: 
     }
 
 
-class Txn(PeriodReads):
+class Txn(PeriodReads, DayReads):
     """One store transaction: reads, the cash view the admission rules use
     (``summary``/``exceeds_limit``, the historical writer-view API) and writes.
     Summary buckets read or written here are cached for the transaction."""
