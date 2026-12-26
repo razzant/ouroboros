@@ -483,10 +483,11 @@ def ordinary_install(others=10, gist_chars=0):
                         conversations=[syn.conversation(n, notes=1, words=1, word_chars=900, owner=True) for n in range(others)])
 
 
-def test_what_a_start_holds_beside_my_tellings_goes_to_the_fresh_talk_and_my_accounts_before_old_pages():
-    """Where my tellings fit and there is room to spare, up to thirty old pages stood whole again before the first reply of a
-    finished work and the first account I selected. The replies, from the newest, and the accounts now share that room; a
-    page stands whole only in room neither could use, and no word of my human's is shorter for it."""
+def test_what_a_start_holds_beside_my_tellings_is_shared_by_the_fresh_talk_and_my_story():
+    """Where my tellings fit and there is room to spare, up to thirty pages stood whole again before the first reply of a
+    finished work and the first account I selected. The replies, from the newest, and my story, the accounts and then the
+    newest tellings, now share that room: while both still wait, neither has got the better of the other by more than a few
+    pieces, and no word of my human's is shorter for it. For a time every telling, yesterday's too, stood by one sentence."""
     snapshot = ordinary_install()
     accounts = [account(n, 3_000) for n in range(3)]
     snapshot = dataclasses.replace(snapshot, story=(*accounts, *snapshot.story))
@@ -494,20 +495,19 @@ def test_what_a_start_holds_beside_my_tellings_goes_to_the_fresh_talk_and_my_acc
     for bound in range(telling, tokens(snapshot), 500):
         level = mf.fit_memory_view(snapshot, frame(bound))
         room, gone = mv.render_room(snapshot, level), dict(level.addressed)
-        whole = [row["line"] in room for row in lane]
-        kept = sum(entry["id"] not in gone.get("F5l", ()) for entry in accounts)
-        pages = sum(page["id"] not in gone.get("F5l", ()) for page in snapshot.story[3:])
-        assert tokens(snapshot, level) <= bound and "F7" not in gone and whole == sorted(whole), bound
-        spare = bound - tokens(snapshot, mf.level_with(snapshot, level, ["F5l:" + page["id"] for page in snapshot.story[3:]]))
-        waits = [mv.json_chars(row["line"]) // 4 for row, shown in zip(lane, whole) if not shown] + [750] * (kept < 3)
-        assert not pages or not waits or spare < min(waits), (bound, sum(whole), kept, pages, spare)
-        seen.add((any(whole), kept > 0, all(whole), pages > 0))
+        whole, mine = [row["line"] in room for row in lane], [entry["id"] not in gone.get("F5l", ()) for entry in snapshot.story]
+        kept, pages = mine[:3], mine[3:]
+        assert tokens(snapshot, level) <= bound and "F7" not in gone and whole == sorted(whole) and pages == sorted(pages), bound
+        talk, told = (sum(len(text) for text, stands in zip(texts, shown) if stands) // 4 for texts, shown in (
+            ([row["line"] for row in lane], whole), ([entry["text"] for entry in snapshot.story], mine)))
+        assert all(whole) or all(mine) or abs(talk - told) < 2_000, (bound, sum(whole), kept, sum(pages))
+        seen.add((any(whole), any(kept), any(pages), all(whole) and all(pages)))
         window = math.ceil((bound + 100_000 + 16_384) / (1 - snapshot.spec.work_room_levels / 8))  # Max holds my tellings: the same room
         shown = mf.render_view_for_mode(snapshot, mode="max", owner_mode="max", window_tokens=window, known_window=True,
                                         output_reserve=16_384, ratio=1, non_memory_tokens=100_000)
         in_max = [row["line"] in shown.room for row in lane]
         assert in_max == sorted(in_max) and sum(whole) - 2 <= sum(in_max) <= sum(whole) + 1, (bound, sum(whole), sum(in_max))
-    assert {(False, False, False, False), (True, True, False, False), (True, True, True, True)} <= seen, seen
+    assert {(False, False, False, False), (True, True, True, False)} <= seen, seen
 
 
 @pytest.mark.parametrize("install", [(), (0, 700)], ids=["an ordinary install", "all of it in this room"])
@@ -554,10 +554,10 @@ def test_a_talk_nobody_told_keeps_its_fresh_end_in_words_and_not_every_row_by_it
         assert "read by address" not in room and f"{len(lane) - sum(whole)} earlier rows, oldest first, by address" in room
 
 
-def test_the_earlier_results_of_my_other_conversations_come_back_beside_the_fresh_talk_before_old_pages():
+def test_the_earlier_results_of_my_other_conversations_come_back_beside_the_fresh_talk_and_my_newest_tellings():
     """My human, 11 Nov 2026: the results of all works stay for the neighbouring conversations while old replies here yield;
     22 Dec: the fresh talk stands whole. Beside my tellings a neighbour kept its last result alone, and the rest of the room
-    went to old pages. The earlier results and the whole replies share it, and a page returns after both."""
+    went to pages. The earlier results, the whole replies and my newest tellings share it."""
     snapshot = ordinary_install()
     for group in snapshot.conversations:
         room = group["rooms"][0]
@@ -568,14 +568,14 @@ def test_the_earlier_results_of_my_other_conversations_come_back_beside_the_fres
                         gist={"summary": summary, "address": task["first"], "ts": task["ts"], "room_id": room["room_id"]})
             room["tasks"].append(task)
     need, lane = tokens(snapshot, mf.telling_level(snapshot)), snapshot.room["lane1"]
-    for extra, stand in ((0, 1), (1_000, 5), (3_000, 6), (9_000, 6)):
+    for extra, stand in ((0, 1), (1_000, 4), (3_000, 6), (9_000, 6)):
         level = mf.fit_memory_view(snapshot, frame(need + extra))
         room, gone = mv.render_room(snapshot, level), dict(level.addressed)
         results = [sum(f"{group['key']} result {n} stands." in room for n in range(6)) for group in snapshot.conversations]
-        replies, pages = [row["line"] in room for row in lane], sum(page["id"] not in gone.get("F5l", ()) for page in snapshot.story)
+        replies, pages = [row["line"] in room for row in lane], [page["id"] not in gone.get("F5l", ()) for page in snapshot.story]
         assert results == sorted(results) and sum(results) >= 10 * stand, (extra, results)  # the oldest conversation's go first
         assert replies == sorted(replies) and any(replies) is (extra >= 3_000), (extra, replies)
-        assert pages <= 1, (extra, pages)  # one can fill what neither could use
+        assert pages == sorted(pages) and sum(pages) * 1_600 // 4 <= extra / 2 + 400, (extra, sum(pages))
 
 
 @pytest.mark.parametrize("one_work", [True, False], ids=["the replies of its own work", "replies of others"])
@@ -1427,3 +1427,18 @@ def test_the_last_rung_keeps_my_humans_folded_words_of_other_conversations_by_th
     shown = mv.render_room(snapshot, half)
     assert all(owner_pointer(word) in shown for word in words[:24]) and shown.count(OWNER_ADDRESSES) == 1
     assert all(word["line"] in shown for word in words[24:])  # one F7 did not fold stays whole
+
+
+def test_a_telling_of_one_sentence_stands_beside_the_talk_or_in_my_story_and_never_in_both():
+    """It has no shorter form but its address, so once it stands whole beside the talk its address must stay: with a huge old
+    reply waiting that fits nowhere, what was left of the room brought it back whole inside my story as well."""
+    said = "We settled the release " + "and what follows it " * 60 + "on Monday."
+    story = [dict(page, text=said if n == 5 else page["text"]) for n, page in enumerate(syn.placed_pages(6, 900))]
+    lane, beside = [syn.spoken(0, "ouroboros", 14_000), *(syn.spoken(n, "ouroboros", 300) for n in range(1, 4))], 0
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=lane), story=story)
+    for bound in range(tokens(snapshot, mf.fit_memory_view(snapshot, frame(0))), tokens(snapshot), 40):
+        level = mf.fit_memory_view(snapshot, frame(bound))
+        drawn = mv.render_story(snapshot, level) + mv.render_room(snapshot, level)
+        assert drawn.count(said) <= 1 and tokens(snapshot, level) <= bound, bound
+        beside += story[5]["id"] in beside_talk(snapshot, level)
+    assert beside
