@@ -30,13 +30,13 @@ Code: `process_custody.py`, `process_census.py`, `supervisor/inline_carrier.py`.
 **Prove that a process is ours before you signal it,** and measure its birth once more just before. A name, a command line or a port alone proves nothing, because numbers are given out again and another installation can run the same command. Two things are proof:
 
 - **A row of the ledger,** if the process that has the number now was born at the recorded moment. Older rows hold only a weaker start time, so the hash of the command has to agree too.
-- **Membership in a task, in one start of a service or in the installation,** shown by a marker in the environment, a recorded group whose number has not been reused, or a process recorded with its birth. Record a group or a process beside the marker, because macOS hides the environment of its own programs. A process that does not lead its group gives no right to signal that group.
+- **Membership in a task, in one start of a service or in the installation,** shown by a marker in the environment, a process recorded with its birth, or a recorded group as long as its leader or a member proved otherwise is in it. Once the leader is reaped, the number of its group may be a stranger's, so services and maintenance children keep it unreaped (`contain=contained_popen`) until the group is measured. Record a group or a process beside the marker, because macOS hides the environment of its own programs. A process that does not lead its group gives no right to signal that group.
 
 **In doubt, spare the process and keep its row.**
 
 **What could not be read or ended is unverified, not gone.** Only this closes a record:
 
-- The exit has been measured. A service has ended only when the members of its group are gone too; on Windows the exit of its first process is enough.
+- The exit has been measured. A service has ended only when the members of its group are gone too; on Windows only the process that stopped it can see its whole tree end, and otherwise the record stays until the computer has been restarted (`exit_unmeasured`).
 - Another birth has been measured under the number or, for an older row, another start time and another command. Then the process is a stranger and gets no signal. A changed command alone, a failed measurement, a refused signal or a passed deadline shows no such thing.
 - The cleanup after a finished task or a Panic has recorded an outcome that no later try could change.
 
@@ -48,15 +48,15 @@ Code: `process_scope.py`, `owned_shutdown.py`, `workspace_executor.py`, `launche
 
 **Ending work starts none.** When a task ends or is stopped, at a Restart and at Quit, settle only what is already running. Start no engine and leave an unanswered start recorded for the periodic sweep, or the end of a task could download an engine and buy a run. Use `attach_only_gateway`, never `ensure_owned_gateway` (`tests/test_exit_does_not_admit.py`).
 
-**Except in Panic, which ends the engine too, end the tree of a worker only through `kill_worker_tree`** (`supervisor/worker_pool_lifecycle.py`). A worker can be the parent of the shared engine, and an ordinary tree kill would end everybody's paid runs. This function spares the engine and all that runs under it, unless the ledger cannot be read. Spare no other process this way. Pass `keep_services=True` only when a task is cancelled or runs out of time or an idle worker is retired. A call of `kill_pid_tree` anywhere else in `supervisor/` is a defect (`tests/test_claudexor_custody_lifetime.py`).
+**Except in Panic, which ends the engine too, end the tree of a worker only through `kill_worker_tree`** (`supervisor/worker_pool_lifecycle.py`). A worker can be the parent of the shared engine, and an ordinary tree kill would end everybody's paid runs. This function spares the engine and all that runs under it, unless the ledger cannot be read. Spare no other process this way. Pass `keep_services=True` only when a task is cancelled or runs out of time or an idle worker is retired. If it answers `False`, something of the tree was not seen to end, and an update is blocked. A call of `kill_pid_tree` anywhere else in `supervisor/` is a defect (`tests/test_claudexor_custody_lifetime.py`).
 
 **The launcher spares the engine too when it ends a server.** It signals a server from its record only if the recorded birth proves it or, if no birth can be compared, the server holds the lock of this data folder. Only for an old record without a birth do path, command and, on POSIX, group decide; never copy that into new code. The launcher starts no new server until the signalled one is seen to exit.
 
 **A port gives no right to a signal,** a skill companion's port included (`tests/test_companion_tree_stop.py`).
 
-**Let the code that holds a process end it,** because it also knows of a start that the ledger does not show yet (`tests/test_maintenance_child.py`).
+**Let the code that holds a process end it,** because it also knows of a start that the ledger does not show yet. It ends a child together with what the child started, while the child still runs, and closes its record before it frees the number (`ouroboros/held_launches.py`, `tests/test_maintenance_child.py`).
 
-**Look at every member before files are replaced.** Before an update every process of a recorded group counts, an unreadable one as living, because a child can still write after the first process has exited (`tests/test_process_custody_liveness.py`). This covers maintenance children, services and commands; give any other writer its own stop.
+**Look at every member before files are replaced.** Before an update every process of a recorded group counts, an unreadable one as living, because a child can still write after the first process has exited (`tests/test_process_custody_liveness.py`). The one exception, never signalled, is maintenance of an earlier server of which only the group's number is left (`unproven_group`). This covers maintenance children, services and commands; give any other writer its own stop.
 
 Code: `delegate_custody_reconcile.py`, `launcher.py`, `launcher_server_reaper.py`, `extension_companion.py`.
 

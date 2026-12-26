@@ -10,8 +10,8 @@ written), so a ``cmd &`` or ``nohup`` child stays reachable after its shell exit
 recorded group is signalled MEMBER BY MEMBER, never ``killpg`` on a bare number, and only
 under the pgid-reuse rule (every candidate born at or after the recorded leader, a live
 ``pid == G`` carrying the recorded leader birth; otherwise the id was reused and the group
-is skipped entirely; disclosed residual: a group that emptied and whose id was recycled as
-a new, leaderless group born after the recorded leader passes both rules; a recorded leader
+is skipped entirely; once that leader is gone a number proves nothing by itself: one member
+must be known as the scope's own, or the group stays owed and unsignalled; a recorded leader
 the table omits is read by name, and an unreadable one keeps its group owed, never gone).
 Tracked commands retain their waitable leader until whole-tree retirement, preventing reuse
 while their custodian lives; and
@@ -47,6 +47,10 @@ import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import platform_layer as _pl
+from ouroboros.engine_scopes import (  # noqa: F401 - the index's path is read by this module's name too
+    _INDEX_COMPLETE_STATUSES, ENGINE_RUN_SCOPES_FILE, _engine_scope_targets, _iso_floor, engine_run_scopes_path,
+    engine_scope_index,
+)
 from ouroboros.process_census import (
     IDENTITY_ABSENT,
     IDENTITY_ALIVE,
@@ -81,13 +85,6 @@ log = logging.getLogger(__name__)
 INSTALLATION_SCOPE_FILE = "installation_scope.json"
 PANIC_SWEEP_PENDING_FILE = "panic_sweep_pending.json"
 TASK_SCOPES_DIR = "task_scopes"
-# The managed engine's durable scope index, under the installation's OWN Claudexor home
-# (``claudexor_daemon.owned_config_dir()``: ``<data>/claudexor``), never another root.
-ENGINE_RUN_SCOPES_FILE = pathlib.Path("daemon") / "run-scopes.json"
-ENGINE_RUN_SCOPES_SCHEMA = 1
-# Only these index states let a Panic pass complete; unreadable, invalid or a newer schema
-# keeps the pending record while every row that was read is still acted on.
-_INDEX_COMPLETE_STATUSES = ("absent", "read")
 
 # Task-end: TERM, a bounded grace, then KILL; Panic sends KILL at once. Bounded rescans
 # catch a fork between the snapshot and the signal; nothing here is a polling monitor.
@@ -105,6 +102,7 @@ UNVERIFIED_DENIED = "signal_denied"
 UNVERIFIED_FAILED = "signal_failed"
 UNVERIFIED_CENSUS = "census_unreadable"  # the table itself could not be read: a known identity stays owed
 UNVERIFIED_SPARE_UNKNOWN = "spared_roots_unknown"  # only the parent chain reached it, and daemon roots are unreadable
+UNVERIFIED_GROUP = "group_leader_gone"  # a live group under a recorded number, and no member known as the scope's own
 UNVERIFIED_UNPUBLISHED = "custody_unwritten"  # a launch's chain-only member no custody could name: nothing signalled
 
 # The disclosure the installation census cannot resolve itself (owner decision
@@ -193,7 +191,7 @@ def scope_members(rows: Mapping[int, _Row], *, marker: str = "", markers: Iterab
                   groups: Iterable[Mapping[str, Any]] = (), captured: Iterable[Mapping[str, Any]] = (),
                   scope_start_epoch: float = 0.0, exclude: Iterable[int] = (),
                   descendants: bool = False, marker_targets: Optional[Mapping[str, Any]] = None,
-                  spared: Iterable[int] = ()) -> Dict[str, Any]:
+                  spared: Iterable[int] = (), witnesses: Iterable[Tuple[int, str, Any]] = ()) -> Dict[str, Any]:
     """The scope's live members from one snapshot: marker members ∪ members of the
     recorded groups that pass the pgid-reuse rule ∪ individually recorded descendants
     whose birth still matches (a recorded pid missing from the snapshot is read by the typed
@@ -202,7 +200,10 @@ def scope_members(rows: Mapping[int, _Row], *, marker: str = "", markers: Iterab
     read the same way, in the same batch: unreadable leaves the group unjudged and the leader
     unverified, never gone and never a group signalled on a guess; alive with that birth it
     is a member wherever its group went, like a captured descendant. A recorded floor that
-    cannot be read as an instant leaves its group unjudged too. ``descendants`` adds every
+    cannot be read as an instant leaves its group unjudged too. A group whose leader is gone
+    needs one live member the scope knows otherwise: a marker carrier, a recorded identity that
+    is not ``held``, or one of ``witnesses``, the (pid, birth, target) this pass already judged that target's own;
+    without it the number may be another program's (``group_leader_gone``). ``descendants`` adds every
     row of the same snapshot whose parent chain reaches a member, whatever its group; an
     excluded pid is never a member, so its subtree is entered only through other members.
     Births compare canonically (``canonical_birth``). Bookkeeping for one pass that ends
@@ -223,6 +224,7 @@ def scope_members(rows: Mapping[int, _Row], *, marker: str = "", markers: Iterab
     by_marker = dict(marker_targets or {})
     members: Dict[int, _Row] = {}
     origins: Dict[int, set] = {}
+    proven = set(witnesses)
 
     def tag(item: Dict[str, Any], target: Any) -> Dict[str, Any]:  # an untagged entry keeps its shape
         return item if target is None else {**item, "target": target}
@@ -294,6 +296,16 @@ def scope_members(rows: Mapping[int, _Row], *, marker: str = "", markers: Iterab
         if (leader is not None and (not leader_birth or leader.birth != leader_birth)) or any(
                 row.epoch and row.epoch < floor for row in candidates):
             reused.append(pgid)  # the id names another group now: skipped entirely
+            continue
+        alive = [row for row in candidates if row.state != IDENTITY_ZOMBIE and row.pid not in excluded]
+        if leader is None and not any(
+                (row.pid, row.birth, target) in proven or (row.pid, row.birth, target, False) in known
+                or row.pid in members and (target is None or target in origins.get(row.pid, ())) for row in alive):
+            if alive:
+                unverified.append(tag({"pid": pgid, "birth": "", "reason": UNVERIFIED_GROUP}, target))
+                own(pgid, target)
+            else:
+                gone.append(pgid)
             continue
         for row in candidates:
             if row.pid not in excluded:
@@ -399,7 +411,7 @@ def end_scope(*, marker: str = "", markers: Iterable[str] = (), groups: Iterable
     reused (ESRCH, a corpse, or a measured birth that differs) before the signal.
     ``survivors``: members alive with their recorded birth after the last pass.
     ``unverified``: members whose identity could not be read or whose signal was denied
-    or failed, and every recorded identity a failed table left unchecked
+    or failed, a group nothing vouches for (``group_leader_gone``), and every recorded identity a failed table left unchecked
     (``census_unreadable``) — never counted as ended or gone; an entry whose exact identity
     (pid AND birth) a later scan of the same pass ended or confirmed gone is dropped, while
     another birth on the same pid keeps its own. ``census_failed``: the table could not be
@@ -428,6 +440,7 @@ def end_scope(*, marker: str = "", markers: Iterable[str] = (), groups: Iterable
     seen: Dict[int, str] = {}
     resolved: set = set()  # every (pid, birth) this pass ended or confirmed gone: resolution is per identity
     origins: Dict[int, set] = {}
+    witnesses: set = set()  # whom an earlier scan of this pass judged its own, and which target's (None: the whole scope's)
 
     def own(pid: int, targets: Iterable[Any]) -> None:
         for target in targets:
@@ -459,7 +472,7 @@ def end_scope(*, marker: str = "", markers: Iterable[str] = (), groups: Iterable
         outcome["scans"] = scan + 1
         view = scope_members(rows, markers=names, groups=groups, captured=captured,
                              scope_start_epoch=scope_start_epoch, exclude=excluded, descendants=descendants,
-                             marker_targets=marker_targets, spared=spared)
+                             marker_targets=marker_targets, spared=spared, witnesses=witnesses)
         for pid, targets in view["origins"].items():
             own(pid, targets)
         for key in ("groups_reused", "groups_gone"):
@@ -467,6 +480,8 @@ def end_scope(*, marker: str = "", markers: Iterable[str] = (), groups: Iterable
         for item in view["captured_gone"]:
             _add_gone(outcome, resolved, "captured_gone", item["pid"], item["birth"])
             own(item["pid"], [item.get("target")])
+        # Each scan judges the groups anew: what the last one could not attribute may have ended since.
+        outcome["unverified"] = [item for item in outcome["unverified"] if item["reason"] != UNVERIFIED_GROUP]
         for item in view["captured_unverified"]:
             _add_unverified(outcome, item["pid"], item["birth"], item["reason"])
             own(item["pid"], [item.get("target")])
@@ -482,6 +497,7 @@ def end_scope(*, marker: str = "", markers: Iterable[str] = (), groups: Iterable
         if not fresh:
             break  # nothing in the scope, or a quiet rescan after the kill pass
         seen.update(fresh)
+        witnesses.update((pid, birth, target) for pid, birth in fresh.items() for target in [None, *view["origins"].get(pid, ())])
         if term_first:
             termed = _signal_pass(fresh, outcome, resolved, graceful=True, gone_bucket="already_gone")
             alive, unverified = _await_exit(termed, time.monotonic() + max(0.0, float(grace_sec)))
@@ -635,7 +651,8 @@ def end_owned_processes(targets: Iterable[Mapping[str, Any]], *, spared: Optiona
 def _write_ahead(prepared: List[Dict[str, Any]], held: bool, lock_wait: Any) -> Any:
     """``end_scope``'s ``before_signal``: what could outlive THIS pass's signals is durable in its launch's custody
     before any of them, so no stop loses what it knows. That is every member only a parent chain reached, as this pass
-    would owe it (``held`` while the daemon roots are unknown), and every identity the pass was handed: being judged is
+    would owe it (``held`` while the daemon roots are unknown), every member of the leader's group showing no marker
+    (the number stops proving it once that leader ends), and every identity the pass was handed: being judged is
     not being persisted, since a retained input may come from a stop whose every write failed. Only a successful write
     counts (nothing is appended for what the ledger already names), and only for this launch; its leader needs none,
     as its row names it, and neither does what the table shows dead. What no custody can name yet (a launch still
@@ -654,12 +671,15 @@ def _write_ahead(prepared: List[Dict[str, Any]], held: bool, lock_wait: Any) -> 
         withheld: set = set()
         dead = {name(entry) for entry in view["captured_gone"]} | {
             name({"pid": pid, "birth": row.birth}) for pid, row in view["members"].items() if row.state != IDENTITY_ALIVE}
+        reached: Dict[Any, List[Tuple[int, _Row]]] = {key: [] for key in every}
+        for pid, row in sorted(view["members"].items()):
+            for key in view["origins"].get(pid) or every:
+                reached[key].append((pid, row))
         for item in prepared:
-            def mine(pid: int, key: Any = item["key"]) -> bool:
-                return key in (view["origins"].get(pid) or every)
-
-            chain = [{"pid": pid, "birth": view["members"][pid].birth, **({"held": True} if held else {})}
-                     for pid in sorted(view["descended"]) if pid in view["members"] and mine(pid)]
+            marks, mine = set(item["markers"]), reached[item["key"]]
+            chain = [{"pid": pid, "birth": row.birth, **({"held": True} if held and pid in view["descended"] else {})}
+                     for pid, row in mine if pid in view["descended"]
+                     or row.pgid == item["pid"] and not (row.markers and marks & row.markers)]
             owed = {name(entry): entry for entry in [*chain, *item["known"]]}  # a retained identity keeps its own flags
             spoken = dead | item["durable"] | {(item["pid"], item["birth"])}
             unwritten = [entry for key, entry in owed.items() if key not in spoken]
@@ -670,7 +690,7 @@ def _write_ahead(prepared: List[Dict[str, Any]], held: bool, lock_wait: Any) -> 
                 judged = {name(entry) for entry in item["judged"]}
                 item["judged"] += [entry for entry in unwritten if name(entry) not in judged]
             else:
-                withheld.update(pid for pid in view["members"] if mine(pid))
+                withheld.update(pid for pid, _row in mine)
         return withheld
 
     return publish
@@ -721,10 +741,15 @@ def _owned_reach(targets: Iterable[Mapping[str, Any]], spared: Optional[Iterable
         if not (birth or floor_text or known or markers) and not _pl.IS_WINDOWS:
             blind[key] = (pid, reach)
             continue
+        # what a marked launch's own row, as its store holds it, names already: nothing to write ahead
+        stored = target["custody"][1].get("known_members") if markers and target.get("custody") else ()
         prepared.append({"key": key, "pid": pid, "birth": birth, "floor": floor_text, "markers": markers,
                          "known": known, "reach": reach, "custody": target.get("custody"),
                          # the exact input this pass measures: all it can discharge, with what it writes ahead
-                         "judged": [*known, *([{"pid": pid, "birth": birth}] if birth else [])], "durable": set(),
+                         "judged": [*known, *([{"pid": pid, "birth": birth}] if birth else [])],
+                         "durable": {(int(item.get("pid") or 0), canonical_birth(item.get("birth")))
+                                     for item in stored or () if isinstance(item, dict)},
+                         "leads": bool(target.get("leads", True)),
                          "unmeasured": mine and pid > 1 and not birth and not target.get("exited")})
     starts = [birth_epoch(item["birth"] or item["floor"]) for item in prepared]
     since = min(starts) if prepared and all(starts) else 0.0
@@ -751,11 +776,14 @@ def observe_owned_processes(targets: Iterable[Mapping[str, Any]], *,
 
     The same targets and reach as ``end_owned_processes``. Each key answers ``live`` (a member its
     reach names is alive, never a zombie: leader by birth, group under rule 2, an owed identity, a marker carrier or
-    a descendant of one), ``unknown`` (the table or an identity could not be read, the daemon roots
+    a descendant of one), ``unknown`` (the table or an identity could not be read, nothing vouches for its group, the daemon roots
     are unknown (``spared=None``) for a member only a parent chain reached, or nothing was recorded to
     judge by) or ``settled``. A reused leader pid is another process, never this target's member.
     A leader measured alive with its recorded birth (one batched identity read) already answers
-    ``live``; only the other targets need the table."""
+    ``live``; only the other targets need the table. A group it led and the table left empty is ``unknown`` while its
+    own liveness does not say so, as for the stop (``process_custody.settle_launch``)."""
+    from ouroboros import process_custody
+
     targets = list(targets)
     blind, prepared, _ = _owned_reach(targets, spared)
     states = {key: "unknown" for key in blind}
@@ -792,6 +820,9 @@ def observe_owned_processes(targets: Iterable[Mapping[str, Any]], *,
                    if pid not in held and row.state != IDENTITY_ZOMBIE)
         unsure = any(mine(pid) for pid in held if pid in view["members"]) or any(
             mine(entry["pid"]) for entry in view["captured_unverified"]) or item["pid"] in unmeasured
+        if item["leads"] and not (live or unsure or item["pid"] in view["groups_reused"]) and (
+                item["birth"] or item["unmeasured"]):
+            unsure = process_custody.process_group_has_live_members(item["pid"])
         states[item["key"]] = "live" if live else "unknown" if unsure else "settled"
     return states
 
@@ -848,47 +879,51 @@ def process_cleanup_facts(outcome: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def end_held_processes(held: Iterable[Mapping[str, Any]], *, others: Iterable[Mapping[str, Any]] = (),
-                       others_spared: Optional[Iterable[int]] = (), graceful: bool = True) -> Dict[Any, Dict[str, Any]]:
+                       others_spared: Optional[Iterable[int]] = (), graceful: bool = True,
+                       unread_kill: bool = True) -> Dict[Any, Dict[str, Any]]:
     """End children this process still holds (``Popen``) and everything each started, in one pass.
 
     ``held``: ``{key, proc, birth, started_at, markers, known, drive_root, custody}``; ``others``: recorded-only
     targets of ``end_owned_processes`` joining the same pass (their keys answer with its outcome;
     ``others_spared`` adds their daemon roots, ``None`` when unreadable). POSIX:
     ``end_owned_processes`` over each leader the Popen identifies (``birth``, else read now:
-    an unreaped pid cannot be reused), sparing the installation's daemon roots. A failed table
-    or an unmeasurable live leader stays unconfirmed: an immediate (shutdown) stop then still
+    an unreaped pid, a ``contained_popen`` corpse too, cannot be reused), sparing the installation's daemon roots.
+    A failed table or an unmeasurable live leader stays unconfirmed: an immediate (shutdown) stop then still
     sends the held child's own group the native kill, once what the pass owes is durable (that kill
-    breaks a chain like any signal), a graceful one signals nothing so a retry can find the whole tree. A leader gone before the stop leaves its chain broken: an orphan
-    with no readable marker is beyond any retry, so the stop confirms what it still reaches and
-    ``residual`` names that gap. Windows: the native tree
-    kill, and only the leader's exit is confirmed (``unsupported``). Returns ``{key: {"facts",
-    "birth", "known"}}``: the facts a stop result carries, the leader's birth and the identities
-    the next attempt must check."""
+    breaks a chain like any signal), a graceful one signals nothing so a retry can find the whole tree,
+    and so does an immediate one whose caller tries again (``unread_kill`` off). A leader gone before the stop
+    leaves its chain broken: an orphan with no readable marker is beyond any retry, so the stop confirms what it
+    still reaches and ``residual`` names that gap. Windows: the held tree's own end, noted on its row before
+    anybody is asked (``held_launches.end_windows_child``) and confirmed once that tree ended whole.
+    Returns ``{key: {"facts", "birth", "known"}}``: the facts a stop result carries, the leader's birth and the
+    identities the next attempt must check."""
+    from ouroboros.process_custody import custody_lock_budget, spared_daemon_roots
+
     held, others = list(held), list(others)
     answers: Dict[Any, Dict[str, Any]] = {}
     if _pl.IS_WINDOWS:
+        from ouroboros.held_launches import end_windows_child
+
         if others:
             answers.update(end_owned_processes(others, spared=others_spared, graceful=graceful))
+        budget = custody_lock_budget()
         for item in held:
-            proc = item["proc"]
-            if proc.poll() is None:
-                _pl.kill_process_tree(proc)
+            proc = item["proc"]  # an exited one's children too: only its handle leads there
+            whole = end_windows_child(item.get("drive_root"), proc, force=not graceful, lock_wait=budget)
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
             answers[item["key"]] = {"birth": item.get("birth") or "", "known": [], "facts": {
-                "coverage": COVERAGE_UNSUPPORTED, "reach": ["native tree"], "exit_confirmed": proc.poll() is not None,
+                "coverage": COVERAGE_UNSUPPORTED, "reach": ["native tree"], "exit_confirmed": whole and proc.poll() is not None,
                 "residual": "the native tree kill ended it; a descendant that left that tree is not verified"}}
         return answers
-    from ouroboros.process_custody import custody_lock_budget, spared_daemon_roots
-
     targets, gone, roots_of = [], {}, {}
     spared = None if others_spared is None else set(others_spared)
-    unread = [item["proc"].pid for item in held if not item.get("birth") and item["proc"].returncode is None]
-    # One read for every held leader with no recorded birth.
+    unread = {item["proc"].pid for item in held if not item.get("birth") and (
+        item["proc"].returncode is None or getattr(item["proc"], "_ouroboros_group_held", False))}
     births = _read_identities(unread) if unread else {}
     for item in held:
         proc, birth = item["proc"], item.get("birth") or ""
-        if not birth and proc.returncode is None and births.get(proc.pid) is not None:
+        if not birth and births.get(proc.pid) is not None:
             identity = births[proc.pid]
             birth = identity.birth if identity.state in (IDENTITY_ALIVE, IDENTITY_ZOMBIE) else ""
         gone[item["key"]] = proc.poll() is not None
@@ -906,7 +941,8 @@ def end_held_processes(held: Iterable[Mapping[str, Any]], *, others: Iterable[Ma
     for item, target in zip(held, targets):
         key, proc, outcome = item["key"], item["proc"], outcomes[item["key"]]
         measured = bool(target["birth"]) or gone[key]
-        if not graceful and (outcome["census_failed"] or not measured) and _owed_is_durable(target, outcome, lock_wait):
+        if unread_kill and not graceful and (outcome["census_failed"] or not measured) and _owed_is_durable(
+                target, outcome, lock_wait):
             # Shutdown/update keep their old native group kill when nothing could be measured; a stop that
             # can be retried signals nothing, so a later readable table still finds the whole tree.
             _pl.request_process_tree_kill(proc)  # refused once the held child exited
@@ -925,7 +961,9 @@ def end_held_processes(held: Iterable[Mapping[str, Any]], *, others: Iterable[Ma
                 forget_ledgered_rows(item["drive_root"], [outcome["row"]], timeout_sec=lock_wait())
     for item in held:  # a confirmed leader is a corpse to reap; any other is polled, never waited for
         with contextlib.suppress(Exception):
-            item["proc"].wait(timeout=5) if answers[item["key"]]["facts"]["exit_confirmed"] else item["proc"].poll()
+            item["proc"].wait(timeout=5) if (ended := answers[item["key"]]["facts"]["exit_confirmed"]) else item["proc"].poll()
+            if ended and getattr(item["proc"], "_ouroboros_group_held", False):
+                _pl.retained_child_group(item["proc"], release=True, measured=True, wait=1.0)
     return answers
 
 
@@ -1307,142 +1345,6 @@ def settle_task_scopes(drive_root: Any, live_task_ids: Any = None) -> List[Dict[
         if facts is not None:
             settled.append({"task_id": task_id, **facts})
     return settled
-
-
-# --------------------------------------------------------------------------- the engine's index
-
-def engine_run_scopes_path(data_dir: Any) -> pathlib.Path:
-    from ouroboros.claudexor_daemon import _OWNED_DIR_NAME
-
-    return pathlib.Path(data_dir) / _OWNED_DIR_NAME / ENGINE_RUN_SCOPES_FILE
-
-
-def engine_scope_index(data_dir: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """The managed engine's durable run-scope index (``daemon/run-scopes.json``,
-    ``schema_version`` 1): per entry ``run_id``, ``marker``, ``state``, ``opened_at`` (ISO
-    time: the members' age floor while no lstart birth exists), ``scope_start`` (lstart or
-    null), ``root_groups[{pgid, leader_pid, leader_birth | null}]``, ``captured[{pid, pgid,
-    birth}]``, births as C-locale ``ps -o lstart=`` text. Returns ``(valid entries, disclosure)``: a
-    missing, unreadable (I/O, torn JSON, not an object) or newer-schema file yields no
-    entries and a typed status; a schema-1 file without a top-level ``entries`` list is
-    ``invalid``; a malformed row is disclosed under ``malformed`` (status ``invalid``) while
-    the well-formed rows are returned — never an empty scope read as clean, never a raise."""
-    path = engine_run_scopes_path(data_dir)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return [], {"status": "absent", "path": str(path)}
-    except OSError as exc:
-        return [], {"status": "unreadable", "path": str(path), "error": type(exc).__name__}
-    try:
-        data = json.loads(raw)
-    except ValueError as exc:
-        return [], {"status": "unreadable", "path": str(path), "error": type(exc).__name__}
-    if not isinstance(data, dict):
-        return [], {"status": "unreadable", "path": str(path), "error": "not an object"}
-    version = data.get("schema_version")
-    if version != ENGINE_RUN_SCOPES_SCHEMA:
-        return [], {"status": "unsupported_schema", "path": str(path), "schema_version": version}
-    entries = data.get("entries")
-    if not isinstance(entries, list):
-        return [], {"status": "invalid", "path": str(path),
-                    "error": "entries is not a list" if "entries" in data else "entries missing"}
-    valid: List[Dict[str, Any]] = []
-    malformed: List[Dict[str, Any]] = []
-    for position, entry in enumerate(entries):
-        defect = _entry_defect(entry)
-        if defect:
-            malformed.append({"index": position, "reason": defect,
-                              "run_id": str(entry.get("run_id") or "") if isinstance(entry, dict) else ""})
-        else:
-            valid.append(entry)
-    disclosure = {"status": "invalid" if malformed else "read", "path": str(path), "entries": len(valid),
-                  "states": sorted({str(entry.get("state") or "") for entry in valid})}
-    if malformed:
-        disclosure["malformed"] = malformed
-    return valid, disclosure
-
-
-_ENTRY_ROWS = {"root_groups": {"pgid": (int,), "leader_pid": (int, None), "leader_birth": (str, None)},
-               "captured": {"pid": (int,), "pgid": (int,), "birth": (str,)}}
-
-
-def _entry_defect(entry: Any) -> str:
-    """Why ``entry`` falls outside the schema-1 contract (``""`` when it fits): a
-    grammar-shaped ``marker``; ``scope_start`` a string or null; ``root_groups`` and
-    ``captured`` lists of objects with integer pids/pgids, string births and a string or
-    null ``leader_birth`` (null keeps the entry's floor: ``scope_start``, else
-    ``opened_at``); the optional ``leader_identity`` is ignored."""
-    if not isinstance(entry, dict):
-        return "entry is not an object"
-    if not is_scope_name(str(entry.get("marker") or "")):
-        return "marker outside the grammar"
-    if entry.get("scope_start") is not None and not isinstance(entry["scope_start"], str):
-        return "scope_start is not a string"
-    for key, shape in _ENTRY_ROWS.items():
-        rows = entry.get(key)
-        if rows is None:
-            continue
-        if not isinstance(rows, list):
-            return f"{key} is not a list"
-        for row in rows:
-            if not isinstance(row, dict):
-                return f"{key} row is not an object"
-            for name, kinds in shape.items():
-                value = row.get(name)
-                if (value is None and None in kinds) or (str in kinds and isinstance(value, str)) or (
-                        int in kinds and isinstance(value, int) and not isinstance(value, bool)):
-                    continue
-                return f"{key}.{name} malformed"
-    return ""
-
-
-def _engine_scope_targets(entries: Iterable[Mapping[str, Any]]) -> Tuple[List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """``(markers, groups, captured)`` the engine recorded: every entry's marker through
-    the census; its root groups and the groups its captured pids lead (a captured pid
-    that is its own group id vouches for that group's leader birth) under rule 2; and
-    each captured pid by its recorded birth. A null ``leader_birth`` stays empty — the
-    host cannot verify a live ``pid == pgid`` for it, so rule 2 skips that group — while
-    the entry's ``scope_start``, else its ISO ``opened_at`` in lstart form (the engine's
-    contract: the floor while no lstart birth exists), rides as the group's ``floor``, an
-    age bound for the members a leaderless group still holds."""
-    markers: List[str] = []
-    groups: List[Dict[str, Any]] = []
-    captured: List[Dict[str, Any]] = []
-    for entry in entries:
-        marker = str(entry.get("marker") or "")
-        if is_scope_name(marker):
-            markers.append(marker)
-        floor = str(entry.get("scope_start") or "") or _iso_floor(entry.get("opened_at"))
-        for group in entry.get("root_groups") or []:
-            if isinstance(group, dict) and int(group.get("pgid") or 0) > 1:
-                groups.append({"pgid": int(group["pgid"]), "leader_pid": int(group.get("leader_pid") or 0),
-                               "leader_birth": str(group.get("leader_birth") or ""), "floor": floor})
-        leaders = {int(item.get("pid") or 0): str(item.get("birth") or "")
-                   for item in entry.get("captured") or [] if isinstance(item, dict)}
-        for item in entry.get("captured") or []:
-            if not isinstance(item, dict):
-                continue
-            pid, pgid, birth = int(item.get("pid") or 0), int(item.get("pgid") or 0), str(item.get("birth") or "")
-            if pid > 1 and birth:
-                captured.append({"pid": pid, "birth": birth})
-            if pgid > 1 and all(group["pgid"] != pgid for group in groups):
-                groups.append({"pgid": pgid, "leader_pid": pgid, "leader_birth": leaders.get(pgid, ""), "floor": floor})
-    return markers, groups, captured
-
-
-def _iso_floor(opened_at: Any) -> str:
-    """An entry's ISO ``opened_at`` as the lstart text the membership floor compares (whole
-    seconds; a naive time is UTC); ``""`` when absent or not ISO 8601. An instant the birth zone
-    cannot spell keeps its ISO text: recorded, unreadable, so its group stays owed."""
-    text = str(opened_at or "").strip()
-    try:
-        when = _dt.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-    except ValueError:
-        return ""
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=_dt.timezone.utc)
-    return lstart_text(when.timestamp()) or text
 
 
 # --------------------------------------------------------------------------- Panic

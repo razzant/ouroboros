@@ -406,8 +406,10 @@ def _fold_launch(stored: Dict[str, Any], copy: Dict[str, Any]) -> Dict[str, Any]
     known = owed_after(row.get("known_members"), (), copy["ledger_entry"].get("known_members"), stale=True)
     stamps = {field: min(filter(None, (stored.get(field), copy.get(field))), default=None)
               for field in ("stop_requested_at", "unconfirmed_since")}
-    return {**stored, **stamps,
-            "ledger_entry": row if known == list(row.get("known_members") or []) else {**row, "known_members": known}}
+    owes = {} if known == list(row.get("known_members") or []) else {"known_members": known}
+    owes.update({fact: copy["ledger_entry"][fact] for fact in ("exit_unmeasured", "scope_birth")
+                 if copy["ledger_entry"].get(fact) and not row.get(fact)})
+    return {**stored, **stamps, "ledger_entry": {**row, **owes} if owes else row}
 
 
 def _takes(removal: Dict[str, Any], record_id: Any, entry: Dict[str, Any]) -> bool:
@@ -592,11 +594,13 @@ def _is_stop_target(entry: Dict[str, Any]) -> bool:
 
 
 def _exit_proven(pid: int) -> bool:
-    from ouroboros.platform_layer import pid_provably_gone
+    """``pid`` exited and, where this server ended a Windows tree by it, so did all that one started."""
+    from ouroboros.platform_layer import pid_provably_gone, windows_tree_owed
     from ouroboros.process_containment import pid_is_zombie
 
     # A dead pid only moves toward absence: a corpse its parent reaps between the first two reads is gone by the last.
-    return pid <= 0 or pid_provably_gone(pid) or pid_is_zombie(pid) or pid_provably_gone(pid)
+    return pid <= 0 or not windows_tree_owed(pid) and (
+        pid_provably_gone(pid) or pid_is_zombie(pid) or pid_provably_gone(pid))
 
 
 def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, retained: set = frozenset(),
@@ -632,7 +636,7 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
                     executor._forget_process(path)
                     return not path.exists()
                 return False  # alive under an identity the record cannot prove: no right to signal
-            executor._kill_host_pid(pid)
+            executor._kill_host_pid(record, drive_root=path.parents[2])
             while not _exit_proven(pid):
                 if time.monotonic() >= deadline:
                     return False
@@ -644,28 +648,35 @@ def _stop_executor_record(root: Any, entry: Dict[str, Any], deadline: float, ret
 
 
 def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: set,
-                   shared: Optional[Dict[str, Any]] = None) -> bool:
+                   shared: Optional[Dict[str, Any]] = None, at_once: bool = False) -> bool:
+    from ouroboros.held_launches import end_recorded, met_leader, note_met_leader
     from ouroboros.process_custody import (
-        _owned_service_row, launch_pass_outcome, measured_identity_mismatch, record_not_ours, recorded_alive,
-        signal_recorded,
+        _owned_service_row, custody_record_id, launch_pass_outcome, measured_identity_mismatch, record_not_ours,
+        recorded_alive, tree_left_unended,
     )
 
     row = entry.get("ledger_entry") if isinstance(entry.get("ledger_entry"), dict) else {}
+    drive = entry.get("drive_root") or root
     reconciled: List[Dict[str, Any]] = []  # the row as its launch's pass left it, beside the row this stop read
 
+    def lock_wait() -> float:
+        return max(0.0, min(2.0, deadline - time.monotonic()))
+
     def forget() -> bool:  # rows of one shared pass finish together: their turns at the lock share its deadline
-        return _forget(root, {entry["record_id"]: [row, *reconciled]}, timeout_sec=max(2.0, deadline - time.monotonic()))
+        records = {entry["record_id"]: [row, *reconciled]}
+        for noted in reconciled:  # an unmarked row that was noted is on record under its ``instance`` too
+            records.setdefault(custody_record_id(noted), [noted])
+        return _forget(root, records, timeout_sec=max(2.0, deadline - time.monotonic()))
 
     def retire_mismatch() -> Optional[bool]:
         evidence = measured_identity_mismatch(row)
         if not evidence:
             return None
-        if not record_not_ours(root, {**row, "record_id": entry["record_id"]}, evidence,
-                               lock_timeout_sec=max(0.0, min(2.0, deadline - time.monotonic()))):
+        if not record_not_ours(root, {**row, "record_id": entry["record_id"]}, evidence, lock_timeout_sec=lock_wait()):
             return False
         return forget()
 
-    launch = _owned_service_row(row)
+    launch, met = _owned_service_row(row), met_leader(row)
     retired = None if launch else retire_mismatch()  # a launch's marker is read before its pid can retire it
     if retired is not None:
         return retired
@@ -679,11 +690,17 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
     elif recorded_alive(row):
         # Liveness keeps what cannot be told; a signal needs proof (``signal_recorded``). Installation
         # daemon subtrees are spared, as by the reaper.
-        if not signal_recorded(row, retained):
+        if met:  # earlier maintenance: what this stop cannot confirm is on record before its leader can end
+            noted, durable = note_met_leader(drive, row, lock_wait())
+            if not durable:
+                return False
+            if noted:
+                reconciled.append({key: value for key, value in noted.items() if key != "ts"})
+        if not end_recorded(drive, row, retained=retained, at_once=at_once, lock_wait=lock_wait):
             return False
         while recorded_alive(row):
-            if time.monotonic() >= deadline:
-                return False
+            if tree_left_unended(row) or time.monotonic() >= deadline:
+                return False  # an earlier process's stop left its Windows tree unended: no wait here shows its end
             time.sleep(_POLL_SEC)
     retired = retire_mismatch()
     if retired is not None:
@@ -693,15 +710,15 @@ def _stop_ledgered(root: Any, entry: Dict[str, Any], deadline: float, retained: 
     return forget()
 
 
-def _stop_entry(root: Any, entry: Dict[str, Any], deadline: float, retained: set,
-                skip_paths: frozenset = frozenset(), shared: Optional[Dict[str, Any]] = None) -> bool:
+def _stop_entry(root: Any, entry: Dict[str, Any], deadline: float, retained: set, skip_paths: frozenset = frozenset(),
+                shared: Optional[Dict[str, Any]] = None, at_once: bool = False) -> bool:
     """One record's bounded stop: True once its exit is confirmed and it left the set."""
     _require_owned_entry(root, entry)
     if entry.get("record_path") in skip_paths:
         return False  # its in-memory owner holds the Popen/backend handle and settles it
     if entry.get("kind") in _EXECUTOR_KINDS:
         return _stop_executor_record(root, entry, deadline, retained, shared)
-    return _stop_ledgered(root, entry, deadline, retained, shared)
+    return _stop_ledgered(root, entry, deadline, retained, shared, at_once)
 
 
 def _start(name: str, fn: Callable[[], Any], results: Optional[Dict[str, Any]] = None) -> threading.Thread:
@@ -722,8 +739,9 @@ def _start(name: str, fn: Callable[[], Any], results: Optional[Dict[str, Any]] =
 
 def _stop_records(root: Any, entries: List[Dict[str, Any]], deadline: float, *,
                   owners: Iterable[tuple] = (), skip_paths: frozenset = frozenset(),
-                  memory: Optional[Dict[str, Any]] = None) -> List[str]:
-    """Run all stops in parallel under one deadline; report remaining record IDs and unconfirmed memory owners."""
+                  memory: Optional[Dict[str, Any]] = None, at_once: bool = False) -> List[str]:
+    """Run all stops in parallel under one deadline; report remaining record IDs and unconfirmed memory owners.
+    ``at_once`` (Panic): a Windows process is asked before anything is written of it (``held_launches.end_recorded``)."""
     from ouroboros.process_custody import launch_stop_pass, live_daemon_root_pids
 
     retained = live_daemon_root_pids(root) if any(entry.get("kind") not in _EXECUTOR_KINDS for entry in entries) else set()
@@ -747,7 +765,7 @@ def _stop_records(root: Any, entries: List[Dict[str, Any]], deadline: float, *,
     if shared is not None:
         threads.append(_start("owned-stop-services", shared["run"]))
     threads += [_start(f"owned-stop-{entry['record_id']}",
-                       lambda entry=entry: _stop_entry(root, entry, deadline, retained, skip_paths, shared))
+                       lambda entry=entry: _stop_entry(root, entry, deadline, retained, skip_paths, shared, at_once))
                 for entry in stops]
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))

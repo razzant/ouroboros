@@ -984,7 +984,7 @@ def refuse_unready_boot_resolver(timeout_sec: float = 0.0) -> Dict[str, Any]:
         return {"finalized": False, "reason": "assisted_boot_stopped"}
     blockers = workers.kill_workers_for_update(
         result_reason="Assisted update resolver did not become ready after the restart.",
-        terminal_status="interrupted")
+        terminal_status="interrupted", goes_on=True)
     if _assisted_boot_stopping():
         return {"finalized": False, "reason": "assisted_boot_stopped"}
     ok, msg = rollback_managed_update_on_boot("assisted_resolver_unready")

@@ -355,6 +355,45 @@ def test_work_stays_held_while_this_attempts_pool_is_not_proven_ended(tmp_path, 
     assert "saved" in system.workers.RUNNING and not system.workers.PENDING and not system.launches
 
 
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("left", [[], ["worker:799999"], ["process:799998: what it started is not proven ended"]])
+def test_an_update_that_cannot_name_a_service_stops_nobody_and_opens_only_the_gate_it_closed(tmp_path, monkeypatch, left, held):
+    """The last step before the first signal refuses (#6007): the work goes on and the door says so. The gate stays as
+    this stop found it, whatever an earlier stop LEFT; that is named again. The next press reads anew, once, and returns
+    the same work."""
+    from ouroboros import held_launches
+    from supervisor import worker_pool_lifecycle
+
+    system = _system(tmp_path, monkeypatch)
+    system.saved()
+    [saved] = system.processes.values()
+    workers, stuck, answer, reads = system.workers, _Process(799999), ["the process table cannot be read"], []
+    monkeypatch.setattr(held_launches, "remember_launch_members", lambda root: reads.append(root) or (answer[0], ""))
+    owed = [item for item in left if item.startswith("process:")]
+    monkeypatch.setattr(worker_pool_lifecycle, "_owed_trees", lambda _named, *, force: list(owed))
+    if held:
+        workers.close_repo_writer_admission("managed_update:earlier")
+    if left and not owed:
+        worker_pool_lifecycle._UNENDED_SLOTS.append(workers.Worker(99, stuck, stdqueue.Queue()))
+
+    body = json.loads(system.control._refused_stop("auto_merge").body)
+
+    assert body["blockers"] == ["services: the process table cannot be read", *left] and reads == [tmp_path]
+    assert body["restart_required"] is held is workers.repo_writer_gate_held()
+    assert ("Work is held" if held else "stopped no work") in body["error"]
+    assert saved.is_alive() and stuck.is_alive() and not system.launches
+    assert [worker.proc for worker in workers.WORKERS.values()] == [saved] and not workers._WORKER_POOL_DISABLED_REASON
+    assert not workers.RUNNING["saved"].get("retained_for_boot")
+    if held or left:
+        return
+
+    answer[0] = ""
+    assert system.control._refused_stop("auto_merge") is None and reads == [tmp_path, tmp_path]
+    assert not saved.is_alive() and workers.RUNNING["saved"]["retained_for_boot"] is True
+    system.control._respawn_workers_after_failed_update()
+    _assert_returned(system, tmp_path)
+
+
 def test_a_second_press_returns_no_work_beside_a_worker_the_first_could_not_end(tmp_path, monkeypatch):
     """The first refused stop drops a worker that outlived its kill from the pool, with its task's next attempt already
     queued. The empty pool the second press finds proves nothing about that worker, so nothing starts beside it."""
@@ -371,7 +410,7 @@ def test_a_second_press_returns_no_work_beside_a_worker_the_first_could_not_end(
     assert not system.workers.WORKERS and system.queue.enqueue_task(_queued("next", root_task_id="next"))
 
     body = press()[1]
-    assert (body["blockers"], body["restart_required"]) == ([_ALIVE], True)
+    assert (body["blockers"], body["restart_required"]) == (["worker:799999"], True)
     system.workers.assign_tasks()
     assert system.workers.repo_writer_gate_held() and stuck.is_alive()
     assert not system.workers.WORKERS and not system.processes and not system.launches

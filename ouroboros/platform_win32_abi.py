@@ -36,6 +36,8 @@ if sys.platform == "win32":
         ("GetProcessTimes", ctypes.wintypes.BOOL, (ctypes.wintypes.HANDLE, *(ctypes.POINTER(ctypes.wintypes.FILETIME),) * 4)),
         ("GetProcessId", ctypes.wintypes.DWORD, (ctypes.wintypes.HANDLE,)),
         ("GetCurrentProcess", ctypes.wintypes.HANDLE, ()),
+        ("ReadProcessMemory", ctypes.wintypes.BOOL,
+         (ctypes.wintypes.HANDLE, ctypes.c_void_p, ctypes.wintypes.LPVOID, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))),
         ("IsProcessInJob", ctypes.wintypes.BOOL,
          (ctypes.wintypes.HANDLE, ctypes.wintypes.HANDLE, ctypes.POINTER(ctypes.wintypes.BOOL))),
         ("QueryInformationJobObject", ctypes.wintypes.BOOL,

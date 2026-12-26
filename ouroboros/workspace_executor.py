@@ -28,11 +28,8 @@ from ouroboros.observability import redact_projection
 from ouroboros.platform_layer import (
     IS_WINDOWS,
     bootstrap_process_path,
-    kill_pid_tree, kill_process_group_id, kill_process_tree,
-    pid_provably_gone,
-    process_group_id,
-    request_process_tree_kill,
-    scrub_repo_from_pythonpath, subprocess_new_group_kwargs,
+    end_held_now, kill_process_tree, pid_provably_gone, process_group_id,
+    request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs,
 )
 from ouroboros.process_identity import birth_identity, process_kernel_birth
 from ouroboros.tool_access_roots import refuse_unusable_launch_folder
@@ -619,12 +616,12 @@ def _host_process(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _host_pid_matches_record(record: dict[str, Any]) -> bool:
-    from ouroboros.process_custody import process_fingerprint_matches, record_birth_matches
+    from ouroboros.process_custody import process_fingerprint_matches, record_birth_matches, recorded_tree_owed
 
     process = _host_process(record)
     if process["pid"] > 0 and _recorded_launch(record) and record.get("host_birth"):  # its group outlives a dead leader
         return record_birth_matches(record)
-    return process_fingerprint_matches(process, require_measured=True)
+    return process_fingerprint_matches(process, require_measured=True) or recorded_tree_owed(process)
 
 
 def _valid_process_record(path: pathlib.Path, record: dict[str, Any], *, check_identity: bool = True) -> bool:
@@ -653,9 +650,8 @@ def _valid_process_record(path: pathlib.Path, record: dict[str, Any], *, check_i
                 return False
         elif not backend_pid.isdigit():
             return False
-    else:
-        if check_identity and not _host_pid_matches_record(record):
-            return False
+    elif check_identity and not _host_pid_matches_record(record):
+        return False
     return True
 
 
@@ -678,11 +674,34 @@ def _owned_process_records(drive_root: pathlib.Path | None, record_type: str, *,
     return records
 
 
-def _stop_record_process(path: pathlib.Path, record: dict[str, Any], *, wait: bool = True) -> bool:
-    """One durable record's typed kill; True once dispatched (Docker: once its backend receipt confirms)."""
+def _settle_records(records: list[tuple[pathlib.Path, dict[str, Any]]], *, wait: bool,
+                    together: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Ask every durable record to end, the local ones first, before one short wait for the local exits and, in Panic
+    (``wait`` off), any note of a Windows tree. ``together``: what a combined pass already measured, by record path."""
+    from ouroboros.held_launches import note_asked_trees
+
+    ended, asked = dict(together or {}), []
+    for path, record in sorted(records, key=lambda item: item[1].get("executor_type") == "docker_exec"):
+        if str(path) not in ended and record.get("executor_type") != "docker_exec":
+            asked.append((path.parents[2], {**_launch_row(record), **_host_process(record)}))
+            _kill_host_pid(record, at_once=not wait, drive_root=path.parents[2])
+        elif str(path) not in ended:
+            ended[str(path)] = {"exit_confirmed": _stop_record_process(path, record, wait=wait)}
+    if not wait:
+        note_asked_trees(asked)
+    deadline = time.monotonic() + (2.0 if wait else 0.5)
+    return [_settle_durable_record(path, record, wait=wait, ended=ended.get(str(path)), deadline=deadline)
+            for path, record in records]
+
+
+def _stop_record_process(path: pathlib.Path, record: dict[str, Any], *, wait: bool = True, deadline: float = 0.0) -> bool:
+    """Whether one durable record's process ended: a local one, asked by ``_settle_records``, once its exit is seen by
+    ``deadline`` (a Windows one with all it started); a Docker one is asked here and its backend receipt confirms."""
     if record.get("executor_type") != "docker_exec":
-        _kill_host_pid(record.get("host_pid"))
-        return True
+        from ouroboros.owned_shutdown import _exit_proven
+        while not (ended := _exit_proven(_host_process(record)["pid"])) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return ended
     if record.get("record_type") == "foreground" and record.get("backend_completed") is True:
         return _retire_docker_completion(path)
     dispatched = _kill_docker_record(record, wait=wait)
@@ -692,12 +711,14 @@ def _stop_record_process(path: pathlib.Path, record: dict[str, Any], *, wait: bo
 
 
 def _settle_durable_record(path: pathlib.Path, record: dict[str, Any], *, wait: bool,
-                           ended: dict[str, Any] | None = None) -> dict[str, Any]:
-    """``ended``: the outcome a combined pass already measured for this record (a launch record's)."""
-    dispatched = ended["exit_confirmed"] if ended else _stop_record_process(path, record, wait=wait)
-    if dispatched:
+                           ended: dict[str, Any] | None = None, deadline: float = 0.0) -> dict[str, Any]:
+    """``ended``: an answer known already (a combined pass's, Docker's). Only a seen end forgets the record. Panic, which
+    takes no census, keeps a gated command's all the same: its launch has no other, and the next start accounts for the rest."""
+    dispatched = ended["exit_confirmed"] if ended else _stop_record_process(path, record, wait=wait, deadline=deadline)
+    settled = dispatched and (wait or record.get("record_type") != "foreground" or not _recorded_launch(record))
+    if settled:
         _forget_process(path)
-    state = "stopped" if dispatched else "cleanup_pending"
+    state = "stopped" if settled else "cleanup_pending"
     if record.get("record_type") == "foreground":
         return {"record_type": "foreground", "id": record.get("id"), "executor_type": record.get("executor_type"),
                 "cleanup_dispatched": dispatched, "state": state}
@@ -707,18 +728,14 @@ def _settle_durable_record(path: pathlib.Path, record: dict[str, Any], *, wait: 
             "cleanup_dispatched": dispatched, "durable_cleanup": True}
 
 
-def _kill_host_pid(host_pid: Any) -> None:
-    try:
-        pid = int(host_pid)
-    except (TypeError, ValueError):
-        return
-    if pid <= 0:
-        return
-    if not IS_WINDOWS:
-        pgid = process_group_id(pid)
-        if pgid:
-            kill_process_group_id(pgid)
-    kill_pid_tree(pid)
+def _kill_host_pid(record: dict[str, Any], *, at_once: bool = False, drive_root: Any = None) -> bool:
+    """Request the forced end of a record's own process, its birth measured once more right before the signal: by
+    ``held_launches.end_recorded``, or ``at_once`` (Panic) with nothing written before it."""
+    from ouroboros import held_launches, process_custody
+
+    named = {**(process := _host_process(record)), "pgid": process_group_id(process["pid"]) or 0}
+    return process_custody.signal_recorded(named, at_once=True) if at_once else held_launches.end_recorded(
+        drive_root, {**_launch_row(record), **process}, named=named)
 
 
 def _recorded_launch(record: dict[str, Any]) -> bool:
@@ -735,7 +752,7 @@ def _launch_row(record: dict[str, Any]) -> dict[str, Any]:
     an ``exec`` cannot prove the leader ended (``process_custody._launch_target``)."""
     from ouroboros.process_custody import record_launch_purpose
 
-    return {"pid": int(record.get("host_pid") or 0), "scope_marker": str(record.get("scope_marker") or ""),
+    return {"pid": (pid := int(record.get("host_pid") or 0)), "pgid": pid, "scope_marker": str(record.get("scope_marker") or ""),
             "scope_birth": str(record.get("host_birth") or ""), "purpose": record_launch_purpose(record),
             "scope": "session" if record.get("keep_alive") else "task", "owner_task": str(record.get("task_id") or "")}
 
@@ -793,7 +810,6 @@ def kill_all_foreground(drive_root: pathlib.Path | None = None, *, wait: bool = 
                                   "error": "container process requires executor settlement"})
         return requested
     from ouroboros.process_custody import settle_foreground_records
-
     return settle_foreground_records(drive_root, wait=wait)
 
 
@@ -916,6 +932,7 @@ def start_service(
         from ouroboros.launch_custody import open_local_service_log
         from ouroboros.maintenance_retirement import artifact_changed
         from ouroboros.process_custody import spawn_supervised
+        from ouroboros.tools.shell_process import contained_popen
         # A service inside the bound body candidate runs isolated; a refusal precedes any log.
         base_env = candidate_env if candidate_env is not None else _executor_service_env()
         log_path, log_fh = open_local_service_log(drive_root, record.task_id, name, record.scope_marker,
@@ -948,6 +965,7 @@ def start_service(
                 purpose=f"workspace_service:{name}", scope="session" if record.keep_alive else "task",
                 owner_task_id=record.task_id, on_spawn=publish_process, cwd=str(host_cwd),
                 stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, scope_marker=record.scope_marker,
+                contain=contained_popen,
                 # Host interpreter overlay applies only to the local executor; the scope
                 # marker (or its shedding) is the last word, after every overlay.
                 env={**scoped_child_env(overlay_env(overlay_env(base_env, env_overlay), env), scope_target),
@@ -1060,12 +1078,11 @@ def service_logs(ctx: Any, name: str, tail: int) -> dict[str, Any] | None:
 def _stop_service_record(record: _ExecutorService, *, wait: bool = True, graceful: bool = True,
                          ended: dict[str, Any] | None = None, finish: Any = None) -> dict[str, Any] | None:
     """Stop one owned process and finalize its local log before forgetting env.
-    Unconfirmed termination keeps the record (a waited local stop: every process its launch identity
-    reaches, ``process_scope.end_held_processes``, which reconciles with the launch's custody; owed
-    identities are kept here and on the launch's ledger row); Docker cleanup confirms group
-    quiescence. ``ended``: that answer from a combined pass. Of stops that overlap, the first to
-    confirm this object finalizes it, with ``finish(payload)`` (its outputs), and only then frees the
-    name, since a new start reuses the log path; any other returns ``None`` and touches nothing."""
+    Unconfirmed termination keeps the record (a waited local stop: every process its launch identity reaches,
+    ``process_scope.end_held_processes``, which reconciles with the launch's custody; owed identities are kept here and
+    on the launch's ledger row); Docker cleanup confirms group quiescence. ``ended``: that answer from a combined pass.
+    Of stops that overlap, the first to confirm this object finalizes it, with ``finish(payload)`` (its outputs), and
+    only then frees the name, since a new start reuses the log path; any other returns ``None`` and touches nothing."""
     cleanup: dict[str, Any] = {}
 
     def failed(message: str, **facts: Any) -> dict[str, Any]:
@@ -1091,24 +1108,19 @@ def _stop_service_record(record: _ExecutorService, *, wait: bool = True, gracefu
                 cleanup, record.leader_birth, record.known_members = answer["facts"], answer["birth"], answer["known"]
                 if not cleanup.get("exit_confirmed"):
                     return failed("local service processes are not confirmed ended")
-            elif record.local_proc is not None and record.local_proc.poll() is None:
-                kill_process_tree(record.local_proc)
+            elif record.local_proc is not None and not end_held_now(record.local_proc):  # its handle keeps its number
+                return failed("what the local service started is not confirmed ended")
             if _safe_service_state(record) != "exited":
                 return failed("local service termination is not confirmed")
         else:
             proc = subprocess.run(
                 ["docker", "exec", record.executor.container_name, "sh", "-lc", _docker_service_stop_shell(record.backend_pid)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                timeout=10 if wait else 5,
-            )
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10 if wait else 5)
             if proc.returncode != 0:
                 return failed(proc.stderr.strip() or proc.stdout.strip() or "docker service stop failed")
-            # Stop confirmation is a group-quiescence fact.  Service status
-            # remains leader-scoped, but cleanup/fence custody must retain any
-            # live member left behind by a zombie or exited leader.
-            probe_state = _docker_observe_state(
-                record.executor.container_name, record.backend_pid, scope="group", timeout=10,
-            )
+            # Stop confirmation is a group-quiescence fact. Service status remains leader-scoped, but cleanup/fence
+            # custody must retain any live member left behind by a zombie or exited leader.
+            probe_state = _docker_observe_state(record.executor.container_name, record.backend_pid, scope="group", timeout=10)
             if probe_state != "exited":
                 return failed(f"docker service stop returned success but process-group confirmation is {probe_state}")
     except Exception as exc:
@@ -1181,13 +1193,8 @@ def stop_task_services(ctx: Any) -> list[dict[str, Any]]:
     return [*kept, *stopped]
 
 
-def kill_all_services(
-    drive_root: pathlib.Path | None = None,
-    *,
-    wait: bool = True,
-    request_only: bool = False,
-    durable: bool = True,
-) -> list[dict[str, Any]]:
+def kill_all_services(drive_root: pathlib.Path | None = None, *, wait: bool = True, request_only: bool = False,
+                      durable: bool = True) -> list[dict[str, Any]]:
     """``durable=False``: in-memory services only (the exit stop settles durable records itself)."""
     global _panic_requested
     if request_only:
@@ -1199,12 +1206,14 @@ def kill_all_services(
             )}
             for record in _SERVICES.copy().values()
         ]
-    records = _services_snapshot()
+    records = sorted(_services_snapshot(), key=lambda record: record.local_proc is None)  # no container holds up a local one
     if not wait:  # Emergency Stop's settle step: what a Popen identifies first, no census, no durable read before it
+        from ouroboros.held_launches import note_asked_trees
         stopped = [payload for payload in (_stop_service_record(record, wait=False) for record in records) if payload]
-        if durable:
-            stopped.extend(_kill_durable_service_records(drive_root, wait=False))
-        return stopped
+        try:
+            return stopped + (_kill_durable_service_records(drive_root, wait=False) if durable else [])
+        finally:  # after the last request, one that raised too
+            note_asked_trees([(record.drive_root, record.local_proc) for record in records if record.local_proc is not None])
     from ouroboros.process_custody import spared_daemon_roots
     from ouroboros.process_scope import end_held_processes, held_item
 
@@ -1218,15 +1227,13 @@ def kill_all_services(
                                   graceful=False) if held or others else {}  # every local service: one census, one wait
     stopped = [payload for payload in (_stop_service_record(record, graceful=False, ended=together.get(record.service_id))
                                        for record in records) if payload]
-    stopped.extend(_settle_durable_record(path, record, wait=True, ended=together.get(str(path)))
-                   for path, record in leftover)
-    return stopped
+    return stopped + _settle_records(leftover, wait=True, together=together)
 
 
 def _kill_durable_service_records(drive_root: pathlib.Path | None, *, wait: bool = True) -> list[dict[str, Any]]:
     memory_paths = {record.durable_record_path for record in _services_snapshot() if record.durable_record_path is not None}
-    return [_settle_durable_record(path, record, wait=wait)
-            for path, record in _owned_process_records(drive_root, "service") if path not in memory_paths]
+    return _settle_records([(path, record) for path, record in _owned_process_records(drive_root, "service")
+                            if path not in memory_paths], wait=wait)
 
 
 def validate_process_env(value: Any) -> dict[str, str]:

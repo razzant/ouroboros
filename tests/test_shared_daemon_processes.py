@@ -77,6 +77,7 @@ def test_posix_tree_reads_one_snapshot_for_target_and_whole_retained_branch(monk
 @pytest.mark.parametrize("failure", ["missing", "malformed", "negative"])
 def test_posix_snapshot_failure_retains_legacy_descendants_and_sparing(monkeypatch, failure):
     monkeypatch.setattr(pl, "IS_WINDOWS", False)
+    monkeypatch.setattr(pl, "IS_LINUX", False)  # Linux reads /proc and starts no program at all
     calls = []
     children = {10: [11, 20], 11: [12], 20: [21]}
     def run(argv, **kwargs):

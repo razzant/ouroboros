@@ -1115,7 +1115,7 @@ def test_an_owners_stop_that_joined_the_closure_still_kills_the_dispatched_worke
 
     _work_root(env.root)
     task = _paused_helper(env.root, monkeypatch)
-    real_request, alive, killed = ci.request_cancel, [True], []
+    real_request, alive, killed, named = ci.request_cancel, [True], [], []
 
     def dispatch_first(*args, **kwargs):
         assert resume_budget_paused_task(CHILD)["ok"] is True
@@ -1127,6 +1127,7 @@ def test_an_owners_stop_that_joined_the_closure_still_kills_the_dispatched_worke
         return real_request(*args, **kwargs)
 
     monkeypatch.setattr(ci, "request_cancel", dispatch_first)
+    monkeypatch.setattr(lifecycle, "remember_launch_groups", lambda slots, **_kw: named.append((slots[0].proc.pid, alive[0])))
     monkeypatch.setattr(lifecycle, "kill_worker_tree", lambda pid, **kw: killed.append(pid) or alive.__setitem__(0, False))
     monkeypatch.setattr(env.workers, "respawn_worker", lambda wid, **_kwargs: None, raising=False)  # the killed slot starts no process
     assert close_abandoned_helpers() == [CHILD]
@@ -1135,6 +1136,7 @@ def test_an_owners_stop_that_joined_the_closure_still_kills_the_dispatched_worke
     assert joined["source"] == WORK_FINISHED and joined["already_requested"] and joined["followup_stop"]
     assert sweep_cancel_intents(now=time.time() + 3600) == {CHILD: "cancelled"}
     assert killed == [123456789] and load_task_result(env.root, CHILD)["status"] == "cancelled"
+    assert named == [(123456789, True)], "its services' groups are named while the worker still proves them"
     assert CHILD not in ci.active_intents(env.root, strict=True)
 
 

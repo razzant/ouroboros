@@ -568,7 +568,8 @@ def test_a_null_engine_leader_birth_never_vouches_for_a_live_leader_while_the_fl
     is null, the floor (``scope_start``) bounds the members' age and is never the leader's
     identity: a live ``pid == pgid`` cannot be verified by the host, so the group is skipped
     (the engine's contract) even when that leader was born in the floor's second; with no
-    live leader, the members at or after the floor belong to the scope."""
+    live leader the number may be another program's by now, so without a member the scope
+    knows otherwise the group is disclosed and owed, never signalled (#6007)."""
     ps.installation_marker(tmp_path)
     leader = _sleeper(argv=["/bin/sleep", "120"])  # a live root born in the very second the floor names
     shell = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 120 >/dev/null 2>&1 & echo $!"], stdout=subprocess.PIPE,
@@ -594,7 +595,9 @@ def test_a_null_engine_leader_birth_never_vouches_for_a_live_leader_while_the_fl
         outcome = ps.panic_scope_census(tmp_path, exclude={os.getpid(), 1})
         assert leader.poll() is None and leader.pid not in outcome["ended"] and leader.pid in outcome["groups_reused"], \
             "a live pid == pgid the host cannot verify: skipped and disclosed, never signalled on the floor"
-        assert outcome["ended"] == [orphan] and _gone(orphan), "the leaderless group's child at or after the floor is the scope's"
+        assert outcome["ended"] == [] and ps.measure_birth(orphan), "a number and an age are nobody's proof"
+        assert {(item["pid"], item["reason"]) for item in outcome["unverified"]} == {(shell.pid, ps.UNVERIFIED_GROUP)}
+        assert outcome["settled"] is False and ps.panic_sweep_pending_path(tmp_path).exists(), "disclosed and still owed"
     finally:
         _end(leader)
         try:
@@ -607,8 +610,9 @@ def test_a_null_scope_start_falls_back_to_the_entrys_opened_at_as_the_members_ag
     """Astra delta3 2: schema 1 allows ``scope_start: null``; the engine's contract then names
     the ISO ``opened_at`` as the floor. For two leaderless groups (reaped shells, ``&``
     children) with ``leader_birth`` and ``scope_start`` null: a member born before the
-    entry opened is spared and disclosed; one born at or after the floor is the scope's and
-    is ended. Both ISO spellings the engine may write (``Z``, ``+00:00``) convert."""
+    entry opened proves the number reused; one born at or after the floor may be the scope's,
+    which nothing shows: its group stays owed and unsignalled. Both ISO spellings the engine
+    may write (``Z``, ``+00:00``) convert."""
     import datetime as dt
 
     ps.installation_marker(tmp_path)
@@ -645,8 +649,9 @@ def test_a_null_scope_start_falls_back_to_the_entrys_opened_at_as_the_members_ag
         outcome = ps.panic_scope_census(tmp_path, exclude={os.getpid(), 1})
         assert outcome["groups_reused"] == [older_group] and older not in outcome["ended"] and ps.measure_birth(older), \
             "born before the entry opened: not the scope's, skipped and disclosed"
-        assert outcome["ended"] == [member] and _gone(member), "at or after the opened_at floor: ended"
-        assert outcome["settled"] is True
+        assert outcome["ended"] == [] and ps.measure_birth(member), "at or after the floor, and nothing names it ours"
+        assert {(item["pid"], item["reason"]) for item in outcome["unverified"]} == {(member_group, ps.UNVERIFIED_GROUP)}
+        assert outcome["settled"] is False
     finally:
         for pid in (older, member):
             try:

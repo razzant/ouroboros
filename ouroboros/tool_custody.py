@@ -599,9 +599,9 @@ def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
         if record.get("executor_type") == "local":
             if pid <= 0:
                 raise ValueError("workspace_executor_custody_invalid")
-            if pid_provably_gone(pid) or (record.get("record_type") == "foreground" and pid_is_zombie(pid)):
-                # A WNOWAIT leader has returned. This receipt describes the
-                # root; task scope and the live registry still own its tree.
+            if pid_provably_gone(pid) or pid_is_zombie(pid):
+                # A WNOWAIT leader (a command's or a service's) has returned. This receipt
+                # describes the root; task scope and the live registry still own its tree.
                 continue
         elif record.get("backend_completed") is True and (pid <= 0 or pid_provably_gone(pid)):
             continue

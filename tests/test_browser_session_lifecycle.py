@@ -1395,7 +1395,8 @@ def test_a_stop_or_panic_of_the_worker_leaves_no_browser_and_no_new_request(lane
             stopping = time.time()
             time.sleep(1.0)
             assert lane.server.since(stopping, "/poll") == []  # nothing new between the Stop and the kill
-            kill_worker_tree(worker.pid, keep_services=True)  # the cancel custody's kill
+            held = types.SimpleNamespace(is_alive=lambda: worker.poll() is None)  # what the kill asks of a pool's Process
+            kill_worker_tree(worker.pid, proc=held, keep_services=True)  # the cancel custody's kill
         else:
             request_process_tree_kill(worker)  # the Panic request for this worker
         worker.wait(10)

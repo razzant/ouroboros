@@ -1252,8 +1252,8 @@ class _FakeChild:
         self.waited = True
         return -9 if self.killed.is_set() else 0
 
-    def poll(self):  # like Popen: no exit code before somebody waited for it
-        return self.wait() if self.waited else None
+    def poll(self):  # like Popen: no exit code before somebody waited for it, or it was killed
+        return self.wait() if self.waited or self.killed.is_set() else None
 
 
 def test_maintenance_tick_spawns_one_supervised_child_then_rests(root, monkeypatch):
