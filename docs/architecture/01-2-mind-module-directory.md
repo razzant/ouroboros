@@ -268,6 +268,7 @@ ouroboros/mark_anchors.py — adds a mark I tied to a tool or path to the first 
 ouroboros/memory_reader.py — answers `read_memory` of extensions: reads my memory and changes nothing (CREATING_SKILLS "Reading memory")
 ouroboros/chat_chain.py — finds a chat row in `state/dialog.sqlite` by address or old `(gen, line)`; `retain_memory_source` keeps exact bytes (§6.15 "Reading the stored conversation")
 ouroboros/dialogue_recall.py — answers `chat_history(words=…)`: finds rows that hold the words and names what it could not search (§6.15 "Reading the stored conversation")
+ouroboros/own_records.py — finds words in what I wrote myself, my chronicle's records and my knowledge notes, for `chat_history(words=…)` and `memory_read(words=…)` (§6.15 "Reading the stored conversation")
 ouroboros/dialogue_words.py — defines what a word is and when a row matches, for searches and the word index (§6.15 "Reading the stored conversation")
 ouroboros/dialogue_provenance.py — says who spoke a row and by which route it came, from recorded facts (§6.11 "The memory view", §12 "Chat-id delivery")
 ouroboros/return_facts.py — tells a work that gets words of my human what happened elsewhere since their previous ones
