@@ -321,6 +321,16 @@ def result_line(differences: List[str]) -> str:
     return "; ".join(differences)
 
 
+def scheduled_folderless(workspace_root: Any, resource_intent: Any, place_bound: Any) -> bool:
+    """``folderless_scratch_dir``'s choice for a child as it is scheduled, saved on its requested row: in a checkout a
+    place's child keeps its default even with an explicit no-folder intent; in an installed package every child without
+    a workspace works in its scratch."""
+    from ouroboros.launch_roots import packaged_body
+
+    return not str(workspace_root or "").strip() and (packaged_body() or (
+        str((resource_intent or {}).get("kind") or "") == "explicit_none" and not place_bound))
+
+
 def task_result_line(data: Mapping[str, Any]) -> str:
     """The repeat for a child task's result, from its saved fields only (never a live read): its scheduling-time
     facts as such (an API child's ignored ``access``, ``memory_view``, copies placed outside the session's folder;
@@ -343,8 +353,10 @@ def task_result_line(data: Mapping[str, Any]) -> str:
     if session and rows:
         from ouroboros.dialogue_provenance import presence_task_binding
 
-        # A place's child keeps its default even with an explicit no-folder intent (folderless_scratch_dir).
-        if intent.get("kind") != "explicit_none" or presence_task_binding(data) is not None:
+        folderless = data.get("scheduled_folderless")
+        if folderless is None:  # a row saved without the fact keeps a checkout's rule, whichever program reads it
+            folderless = intent.get("kind") == "explicit_none" and presence_task_binding(data) is None
+        if not folderless:
             differences.append(_outside(len(rows), past=True, when=" at scheduling"))
     return result_line(differences)
 

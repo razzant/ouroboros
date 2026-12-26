@@ -178,7 +178,7 @@ def _order_then_tail(monkeypatch, first, then):
             "metadata": {FIELD: _deduped(order), WORK_ORDER_PROJECTION: True, TYPED_STAMPS_FACT: True}}
     section = _owner_words_section(task, start_rows=evidence)
     assert section == _owner_words_section(task)  # the compiled order's bytes are as before: only its capture grew
-    monkeypatch.setattr(ow, "work_words", lambda _ctx: (
+    monkeypatch.setattr(ow, "work_words", lambda _ctx, **_kw: (
         _deduped(ow.task_governing_words({FIELD: [*order, *_replied(1, *then)]})[0]), "", []))
     monkeypatch.setattr(ow, "_earlier_refs", lambda _ctx: {})
     return section, start_words_tail(SimpleNamespace(task_metadata={"root_task_id": "root"}, task_id="root"), evidence)

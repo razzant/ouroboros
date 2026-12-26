@@ -52,7 +52,7 @@ def test_review_status_explains_the_pool_gate_codes_in_the_gates_words():
         assert f"({code})" in rendered and phrase in rendered and "NOT_PERFORMED" in rendered
         # The bare token is never the whole explanation.
         assert rendered.count(code) == 1
-    assert set(NOT_PERFORMED_PHRASES) == {"coupling_not_performed", "change_unanswered", "review_late_result_pending",
+    assert set(NOT_PERFORMED_PHRASES) == {"coupling_not_performed", "change_unanswered", "critical_not_counted", "review_late_result_pending",
                                           "no_counted_reviewers", "result_unanswered", "skill_unanswered"}
     result = _review_status_message({
         "selected_attempt": SimpleNamespace(status="blocked", block_reason="result_unanswered", tool_name="review_result"),

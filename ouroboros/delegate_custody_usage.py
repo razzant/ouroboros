@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 # Standard library only: scripts/safe_test.py imports this chain without site-packages.
-from typing import Any, Callable, Dict, Literal, Optional, Tuple, TypedDict
+from typing import Any, Callable, Dict, Iterable, Literal, Optional, Tuple, TypedDict
 
 from ouroboros._usage_response import provider_cost_value
 from ouroboros.credit_admission_evidence import (
@@ -34,7 +34,7 @@ class CostCustody(_CostCustodyRequired, total=False):
     ``closed_unrecorded_run_ids`` names those whose custody already closed (settled or
     closed absent): no collector writes for them, so their cost is unknown, not pending.
     ``closed_unpriced_invocation_ids`` names exact start closures with no run but
-    unknown diagnostic cost. Neither fact keeps accounting open.
+    an unknown cost. Neither fact keeps accounting open.
     """
 
     closed_unrecorded_run_ids: list[str]
@@ -239,32 +239,130 @@ def held_run_names(detail: Dict[str, Any], run_id: Any) -> frozenset[str]:
     return frozenset({held}) if names_another_run(detail, held) else frozenset({held, *run_names(detail)})
 
 
-def disclosed_cost(summary: Dict[str, Any], *, attempt_execution: Any = None) -> Dict[str, Any]:
+def _states_no_charge(attempt: Any) -> bool:
+    """No cash named, or a zero the engine calls ``exact`` or leaves as its accumulator's start (``unknown``)."""
+    cost = attempt.get("usageCost") if isinstance(attempt, dict) else None
+    if not isinstance(cost, dict):
+        return cost is None
+    amount, knowledge = cost.get("cashUsd"), cost.get("cashKnowledge")
+    if amount is None:
+        return knowledge in (None, "unknown")
+    return type(amount) in (int, float) and amount == 0 and knowledge in ("exact", "unknown")
+
+
+def names_paid_service(attempts: Any) -> bool:
+    """An attempt selected a credit or ran on a paid basis: its missing amount is a missing bill, not plan work."""
+    for attempt in attempts if isinstance(attempts, list) else ():
+        if isinstance(attempt, dict):
+            basis = attempt.get("processingCostBasis")
+            if attempt.get("creditAdmissions") or isinstance(basis, dict) and basis.get("kind") in ("cash", "paid_credits"):
+                return True
+    return False
+
+
+def disclosed_cost(summary: Dict[str, Any], *, attempt_execution: Any = None, budget: Any = None) -> Dict[str, Any]:
     """Known cash, estimation and missing cash are separate facts.
 
     An exact attempt plus an unpriced attempt is a known subtotal, never an
-    estimated total or an upper bound. Only reported attempts are considered.
+    estimated total or an upper bound. The total is open when the engine says so
+    (``budget.cashKnowledge`` of ``unknown``, whatever its source or the run's state)
+    or when an attempt carries an amount of unknown meaning (``unknownUsd``) and its
+    own cash is not ``exact``: no summary amount is cash then, and attempts state at most a positive subtotal.
+    A positive amount beside an attempt's own ``unknown`` is such a known part; a zero there is the accumulator's start.
+    With no part known it is ``cost_unsettled``, unless the engine marks every attempt included work and leaves none of
+    its amounts unexplained; so is an amount these attempts name or the summary adds that cannot be read as cash.
+    A reply without these fields is read as before they existed.
     """
-    partial = False
+    unknown = isinstance(budget, dict) and budget.get("cashKnowledge") == "unknown"
+    partial = included = False
+    unreadable = summary.get("spendUsd") is not None
     if isinstance(attempt_execution, list) and attempt_execution:
-        cash, priced, estimated = 0.0, False, False
+        cash, priced, estimated, included = 0.0, False, False, True
+        unreadable |= not all(map(_states_no_charge, attempt_execution))
         for attempt in attempt_execution:
-            cost = attempt.get("usageCost") if isinstance(attempt, dict) else None
-            cost = cost if isinstance(cost, dict) else {}
+            attempt = attempt if isinstance(attempt, dict) else {}
+            cost, basis = (value if isinstance(value, dict) else {} for value in (
+                attempt.get("usageCost"), attempt.get("processingCostBasis")))
             amount = provider_cost_value(cost.get("cashUsd"))
             knowledge = cost.get("cashKnowledge")
-            if amount is None or knowledge not in {"exact", "estimated"}:
-                partial = True
-            else:
+            in_plan = basis.get("kind") == "included"
+            unexplained = (provider_cost_value(cost.get("unknownUsd")) or 0) > 0
+            included &= in_plan and not unexplained
+            # Exact cash already leaves that amount out, whichever speed label the attempt carries.
+            unknown |= unexplained and knowledge != "exact"
+            stated = amount is not None and knowledge in {"exact", "estimated"}
+            partial |= not stated
+            if stated or (amount and knowledge == "unknown"):
                 cash += amount
                 priced = True
                 estimated |= knowledge == "estimated"
-        cash = provider_cost_value(cash) if priced else None
+        cash = provider_cost_value(cash) if priced and (cash or not unknown) else None
+        partial, estimated = partial or unknown, estimated and cash is not None
     else:
-        cash = provider_cost_value(summary.get("spendUsd"))
+        cash = None if unknown else provider_cost_value(summary.get("spendUsd"))
         estimated = cash is not None and summary.get("spendEstimated") is True
     return {"cost_usd": cash, "cost_estimated": estimated, "cost_partial": partial,
-            "cost_final": cash is not None and not estimated and not partial}
+            "cost_final": cash is not None and not estimated and not partial,
+            **({"cost_unsettled": True} if cash is None and (unreadable or unknown and not included) else {})}
+
+
+def books_run(receipt: Any, entry: Any) -> bool:
+    """Whether a ledger row is this custody entry's own settled session: its ID names the run, not who paid for it."""
+    return (receipt is not None and receipt.get("kind") == "subscription_session" and receipt.get("state") == "settled"
+            and receipt.get("task_id") == entry.task_id
+            and receipt.get("root_task_id") == (entry.root_task_id or entry.task_id))
+
+
+def _recorded_session_costs(root: Any, entries: Iterable[Any], *, allow_stale: bool = True) -> Dict[str, Dict[str, Any]]:
+    """``disclosed_cost``'s facts as one ledger's rows state them, by run ID; a run without a row is absent.
+
+    A replay never rewrites that row, so whoever presents a booked run states it, not a later reading. A missing or
+    another install's root and a ledger that cannot be read raise: the row may state another amount than the engine or
+    custody names. A row of another owner (``books_run``) leaves the cost unknown. ``cost_included`` is the row's own
+    word that its missing amount is plan work, by the seat query's rule (``UsageStore.review_seat_costs``)."""
+    from ouroboros import usage_store
+    from ouroboros.install_identity import check_store_root
+
+    root = pathlib.Path(root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"usage ledger root is missing: {root}")
+    check_store_root(root, write=False)  # a copied custody row can name another install's ledger; opening creates files
+    owners = {session_attempt_id(entry.run_id): entry for entry in entries}
+    if not owners or not any((root / place).exists() for place in (usage_store.STORE_REL, usage_store.LEDGER_REL)):
+        return {}  # no ledger was ever kept here, so it has no row
+    with usage_store.read(root, allow_stale=allow_stale) as txn:
+        rows = usage_store.decode_attempts(txn.attempt_rows(
+            "attempt_id IN (SELECT value FROM json_each(?))", (json.dumps(list(owners)),)))
+    costs = {}
+    for row in rows:
+        entry, price = owners[row["attempt_id"]], _settled_receipt_price(row)
+        costs[entry.run_id] = {**disclosed_cost({}), "cost_partial": True} if not books_run(row, entry) else {
+            "cost_usd": price["cost"], "cost_estimated": price["cost_estimated"],
+            "cost_partial": row.get("cost_partial") is True, "cost_final": price["cost_final"],
+            **({"cost_unsettled": True} if row.get("cost_unsettled") else {}),
+            **({"cost_included": True} if _settled_plan_work(row) else {})}
+    return costs
+
+
+def recorded_session_cost(root: Any, entry: Any, *, allow_stale: bool = True) -> Optional[Dict[str, Any]]:
+    """One booked run's facts, from the ledger its custody names or ``root``; ``None`` only when there is no such row."""
+    return _recorded_session_costs(entry.ledger_root or root, [entry], allow_stale=allow_stale).get(entry.run_id)
+
+
+def stated_session_costs(root: Any, entries: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
+    """The same facts for a reader that must answer now, each ledger read once: a run whose ledger cannot be read is
+    unknown money (``cost_unread``), never the engine's or custody's figure in its place."""
+    places: Dict[str, list] = {}
+    for entry in entries:
+        places.setdefault(str(entry.ledger_root or root), []).append(entry)
+    costs: Dict[str, Dict[str, Any]] = {}
+    for place, booked in places.items():
+        try:
+            costs.update(_recorded_session_costs(place, booked))
+        except Exception:
+            log.debug("Booked session costs unavailable at %s", place, exc_info=True)
+            costs.update({entry.run_id: {**disclosed_cost({}), "cost_partial": True, "cost_unread": True} for entry in booked})
+    return costs
 
 
 def disclosed_spend(summary: Dict[str, Any], *, attempt_execution: Any = None) -> Tuple[Optional[float], bool]:
@@ -424,10 +522,7 @@ def cost_coverage(snapshot, txn, root, *, review_wave=None) -> dict:
         if address not in ledger_roots:
             ledger_roots[address] = pathlib.Path(address).resolve()
         receipt = receipts.get(ids[rid])
-        matching = (receipt is not None and receipt.get("kind") == "subscription_session" and receipt.get("state") == "settled"
-                    and receipt.get("task_id") == entry.task_id
-                    and receipt.get("root_task_id") == (entry.root_task_id or entry.task_id)
-                    and ledger_roots[address] == root
+        matching = (books_run(receipt, entry) and ledger_roots[address] == root
                     and (review_wave is None or (receipt.get("review_skill"), receipt.get("review_wave_id")) == review_wave))
         if not matching:
             missing.add(rid)
@@ -658,6 +753,14 @@ def _settled_receipt_price(receipt: Dict[str, Any]) -> Dict[str, Any]:
             "cost_estimated": cash is not None and _review_receipt_estimated(receipt)}
 
 
+def _settled_plan_work(row: Dict[str, Any]) -> bool:
+    """A settled session or Claudexor call whose missing amount is plan work, as ``UsageStore.review_seat_costs`` says it."""
+    return (row.get("state") == "settled" and row.get("settle_reason") != "abandoned" and _receipt_cash(row) is None
+            and (row.get("provider") == "claudexor" or row.get("kind") == "subscription_session")
+            and not (row.get("cost_unsettled") or row.get("credit_admissions")
+                     or names_paid_service(row.get("attempt_execution"))))
+
+
 def _review_receipt_estimated(row: Dict[str, Any]) -> bool:
     """For a priced row, keep an exact subtotal distinct from an estimate."""
     return row.get("cost_final") is not True and not (
@@ -798,13 +901,11 @@ class ReviewAttemptCosts:
             credit_selected |= credit
             stated = _receipt_cash(row)
             cash = amount(stated) if state == "settled" else None
-            incomplete = (row.get("settle_reason") == "abandoned" or row.get("cost_partial") is True
-                          or row.get("cost_invalid") is True)
             # Keep the same non-cash case as UsageStore.review_seat_costs. A malformed stated amount,
             # an unpaid bill and an ordinary settled subscription without cash are different facts.
-            included = (state == "settled" and stated is None and not credit
-                        and (row.get("provider") == "claudexor" or row.get("kind") == "subscription_session"))
-            partial |= incomplete or (cash is None and not included)
+            included = _settled_plan_work(row) and not credit
+            partial |= (row.get("settle_reason") == "abandoned" or row.get("cost_invalid") is True
+                        or not included and (cash is None or row.get("cost_partial") is True))
             if cash is not None:
                 amounts.append(cash)
                 estimated |= _review_receipt_estimated(row)

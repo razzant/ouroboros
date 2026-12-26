@@ -12,6 +12,7 @@ import contextlib
 import logging
 import pathlib
 from functools import partial
+from itertools import chain
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.answer_facts import (
@@ -26,7 +27,7 @@ from ouroboros.answer_facts import (
 from ouroboros.chat_references import accepted_work_card, reply_target as reply_target, selected_reply_target
 from ouroboros.chat_uploads import retained_attachments_note as attachments_line
 from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, COPY_EVENT, COPY_WORDS, PEER_BODY_POINTER, REPLY_ADDRESS, REPLY_FACTS,
-                                                  SPOKEN, WORK_CARD_REPLY, captured_reply_author, copy_facts, named_by_adjacency, named_parts, reply_context,
+                                                  SPOKEN, WORK_CARD_REPLY, answered_in_brief, captured_reply_author, copy_facts, named_by_adjacency, named_parts, reply_context,
                                                   same_passage, unconfirmed_words, _carried_selection, _reply_bodies, _reply_body_key)
 from ouroboros.store import StoreError
 from ouroboros.owner_source import (
@@ -225,7 +226,8 @@ def _deduped(rows: List[Dict[str, Any]], *, addressed: bool = False, form_readin
         clock = accepted_answer_stamp(row, retained=True) if same_answer_submission(first, row) else {}
         if kind := exact_twin_mail_kind(first, row, body="text"):
             first["mail_kind"] = kind
-        first.update({k: row[k] for k in ("row_sha256", *clock, *REPLY_FACTS, *card_facts) if row.get(k) and k not in first})
+        first.update({k: row[k] for k in ("row_sha256", *clock, *REPLY_FACTS, *card_facts) if row.get(k) and k not in first
+                      and not (k == "reply_beside" and ("answer_input" in first or str(first.get(REPLY_ADDRESS)).startswith("row:")))})
         if citation := _mapping(row.get("reply_citation")):
             prior = first.setdefault("reply_citation", citation)
             # Two carriers of the same reply can differ only in whether they could read the original.
@@ -752,7 +754,7 @@ def task_governing_words(task: Mapping[str, Any], *, addressed: bool = False, un
 
 
 def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, task_id: str = "", root: Any = None,
-                addressed: bool = False, attachments: Any = None, targets: bool = True) -> List[Dict[str, Any]]:
+                addressed: bool = False, attachments: Any = None, targets: bool = True, brief: bool = False) -> List[Dict[str, Any]]:
     """One chat row of my human's (held by a focus, or read from its room) as rows of the set: its words under the
     carriers' one reference (its room and client id; ``key``, its address, for a row with no client id), its files
     named beside them, then the card it answers, else the message it replies to, under that message's own author
@@ -781,7 +783,7 @@ def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, 
                        ref=_chat_ref(row) if row.get("client_message_id") else key)
     if addressed:
         found[0]["address"] = key
-    return reply_context(found, reference, block, asker)
+    return reply_context(answered_in_brief(found, reference, block) if brief else found, reference, block, asker)
 
 
 def _held_words(held: Any, drive_root: Any, task_id: str, *, context: Any = None, accounts: Any = None,
@@ -824,28 +826,28 @@ def _later_recognitions(drive_root: Any, row: Any):
         yield kept[0].row
 
 
-def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
-                addressed: bool = False, targets: bool = True) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *, addressed: bool = False,
+                targets: bool = True, brief: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
     """``(rows, gap lines)`` read live at a handoff: my human's rows of the bound Project room (carrier ``room``),
     Project origins, then active marks (this room or Main outside Projects, plus global). Supplied ``marks`` reuse the
-    birth capture; otherwise read the store. Name failed reads, missing targets and ``room_appearances.read_gaps``;
-    keep readable rows. Name a failed place account read once if needed here (tree rows use ``tree_gaps``).
+    birth capture; otherwise read the store. Failed reads, missing targets and ``room_appearances.read_gaps`` are named once.
     ``project_words`` asks for chat addresses (``addressed``) and skips reply targets except selected passages
-    (``targets=False``, see ``_chat_words``)."""
+    (``targets=False``, see ``_chat_words``). ``brief``, for a helper and a session: ``answered_in_brief`` at global marks."""
     from ouroboros.chat_chain import address_text, format_address, resolve_row, room_rows, row_address
     from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_view_work import card_act
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.owner_relay import quotable_owner_row
     from ouroboros.project_dialogue import opening_words, project_origin_rows
     from ouroboros.room_appearances import GAP_DETAILS
 
-    def words(row: Any, carrier: str, source: str) -> List[Dict[str, Any]]:
+    def words(row: Any, carrier: str, source: str, shorter: bool = False) -> List[Dict[str, Any]]:
         if recognized_speech(row) != "call_transcript_revision" and not quotable_owner_row(row, drive_root, accounts=_noting(accounts, refused)):
             return []
         found = _chat_words(row, key=format_address(row_address(row)), carrier=carrier, source=source,
-                            root=drive_root, addressed=addressed, targets=targets)
+                            root=drive_root, addressed=addressed, targets=targets, brief=shorter)
         if addressed and carrier == "room":  # only this row passed room_rows; its quoted target did not
-            found[0]["room_id"] = str(room)
+            found[0].update({"room_id": str(room), "act": card_act(row)})
         return found
 
     def unread(why: Any, what: str, reader: str = "") -> None:  # what cannot be read: a named gap, never a withheld set
@@ -853,8 +855,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         gaps.append(f"[Host fact: {what} could not be read here ({why if isinstance(why, str) else type(why).__name__}){reader}.]")
 
     rows: List[Dict[str, Any]] = []
-    gaps, refused = [], []
-    lacking, origin_gaps = set(), set()
+    gaps, refused, lacking, origin_gaps = [], [], set(), set()
     if room is None:  # an unknown room gives neither a Project's rows nor Main's marks
         marks = []
         unread("its task bindings cannot be read now", "the room of this work",
@@ -888,7 +889,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
             marks = store.active_marks(key) if store.log_path.exists() else []
         else:  # the store's own cut of every room's acting marks: this room's and the global ones
             marks = [mark for mark in marks if str(mark.get("room_id", "")) == key or mark.get("scope", "room") == "global"]
-        for mark in marks:
+        for mark in sorted(marks, key=lambda one: brief and one.get("scope") == "global"):  # this room's whole ones first
             target, marked = _mapping(mark.get("target_ref")), f"the row that mark {mark.get('id')} targets"
             if target.get("kind") != "chat_row" or not target.get("row_sha256"):
                 continue
@@ -898,10 +899,9 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
                 if row is None:
                     unread(found["status"], what)
                     continue
-                rows += words(row, "marked", "marked_message")
-                what = f"a later recognition of {marked}"  # of a call's speech; the room pass meets them as its own rows
-                for said in _later_recognitions(drive_root, row):
-                    rows += words(said, "marked", "marked_message")
+                for said in chain([row], _later_recognitions(drive_root, row)):
+                    rows += words(said, "marked", "marked_message", brief and mark.get("scope") == "global")
+                    what = f"a later recognition of {marked}"  # of a call's speech; the room pass meets them as its own rows
             except Exception as exc:
                 unread(exc, what)
     except Exception as exc:  # unreadable marks hide no row the tree or the room already gave
@@ -990,7 +990,7 @@ def governing_words_for_schedule(ctx: Any, *, session: bool = False) -> Dict[str
     if session:
         root, metadata, task_id = _data_root(ctx), _ctx_metadata(ctx), str(getattr(ctx, "task_id", "") or "")
         facts[ROOM_FIELD], facts[ROOM_GAPS_FIELD] = ([], []) if root is None else _live_words(root, _room_of(
-            root, task_id, metadata.get("parent_task_id"), metadata.get("root_task_id")), accounts)
+            root, task_id, metadata.get("parent_task_id"), metadata.get("root_task_id")), accounts, brief=True)
     return facts
 
 
@@ -1004,7 +1004,7 @@ def _room_of(drive_root: Any, task_id: Any, parent_id: Any, root_id: Any) -> Opt
         return None
 
 
-def work_words(ctx: Any) -> Tuple[List[Dict[str, Any]], str, List[str]]:
+def work_words(ctx: Any, *, brief: bool = False) -> Tuple[List[Dict[str, Any]], str, List[str]]:
     """``(rows, absence marker, gap lines)``: my human's rows for this run's work as a handoff renders them. In
     order: the tree's rows (``_tree_words``), the rows held as context, the bound Project room's rows read once
     here, the Project's origin rows, the marked rows; the first row of one identity keeps its carrier and date."""
@@ -1013,7 +1013,7 @@ def work_words(ctx: Any) -> Tuple[List[Dict[str, Any]], str, List[str]]:
     if root is not None:
         metadata, task_id = _ctx_metadata(ctx), str(getattr(ctx, "task_id", "") or "")
         live, gaps = _live_words(root, _room_of(root, task_id, metadata.get("parent_task_id"),
-                                                metadata.get("root_task_id")), accounts)
+                                                metadata.get("root_task_id")), accounts, brief=brief)
         rows = _deduped(rows + _held_words(getattr(ctx, "_held_owner_messages", None), root, task_id, context=True,
                                            accounts=accounts, read=True) + live)
     gaps = [*gaps, *_run_gaps(ctx, rows, root, accounts, context=True).values()]
@@ -1524,14 +1524,13 @@ def words_block(row: Mapping[str, Any], indent: str = "", *, typed_stamps: bool 
 
 
 def project_words(drive_root: Any, room: int, *, open_rows: Any = (), indent: str = "") -> List[Dict[str, Any]]:
-    """A project root's rows of its human that left the open conversation: the set's room rows (``_live_words``,
-    carrier ``room``; only passages load a source, letter parts get a locator) whose reference or chat address no shown row
-    (``open_rows``: lane 1, the origins) holds, oldest first, whole (``line``) and as the dated address the floor folds it into
-    (``short``: its stamp, its size and the address that reads it; never a retelling); a store gap closes the list as a line with no address."""
+    """A project root's rows of its human that left the open conversation: the set's room rows (``_live_words``, carrier
+    ``room``; only passages load a source) whose reference or chat address no shown row (``open_rows``) holds, oldest first,
+    whole (``line``, an act on a card with its question) and as the dated address it folds into (``short``); a store gap is a last line."""
     rows, gaps = _live_words(drive_root, room, partial(owner_place_accounts, snapshots={}), [], addressed=True, targets=False)
     held = {key for item in open_rows for key in (item.get("ref"), item.get("address")) if key}
-    return [{"address": row["address"], "ref": row["ref"], "ts": row["ts"], "line": words_block(row, indent),
-             "short": f"{words_stamp(row)} (words, {len(row['text'])} chars — read by address {row['address']})"}
+    return [{"address": row["address"], "ref": row["ref"], "ts": row["ts"], "line": words_block({**row, **row["act"]}, indent),
+             "short": f"{words_stamp(row)} ({row['act'].get('size') or 'words, %d chars' % len(row['text'])} — read by address {row['address']})"}
             for row in named_parts([row for row in _deduped(rows) if row.get("carrier") == "room" and row.get("source") != REPLY_TARGET])
             if not {row["ref"], row["address"]} & held] + [{"line": line} for line in gaps]
 

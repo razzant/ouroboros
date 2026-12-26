@@ -30,6 +30,7 @@ from ouroboros.credit_admission_evidence import FIELD as CREDIT_ADMISSIONS, from
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
 from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
+from ouroboros.reply_wait import engine_wait
 from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, _READ_TIMEOUT_SEC
 from ouroboros.gateways import claudexor_metadata
 from ouroboros.gateways.claudexor_metadata import model_gateway, remembered_engine
@@ -664,25 +665,30 @@ class _ModelInvocation:
                 self.check_control()  # an engine that starts or recovers is waited for in turns, so Stop is heard
                 if (remaining := deadline - time.monotonic()) <= 0:
                     raise last_error or ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
-                turn = min(remaining, config.CLAUDEXOR_STARTUP_WAIT_SEC)
+                turn, read = min(remaining, config.CLAUDEXOR_STARTUP_WAIT_SEC), min(remaining, _READ_TIMEOUT_SEC)
                 try:
                     engine = str(self.target.get("connection") or "")
-                    self.gateway = (timed("daemon.gateway", metadata_gateway, engine, timeout_sec=remaining) if engine
+                    self.gateway = (timed("daemon.gateway", metadata_gateway, engine, timeout_sec=read) if engine
                                     else timed("daemon.gateway", model_gateway, lambda: ensure_owned_gateway(
                                         admission_wait_sec=min(turn, config.CLAUDEXOR_ADMISSION_WAIT_SEC),
                                         startup_wait_sec=turn)))
                     if (remaining := deadline - time.monotonic()) <= 0:
                         raise ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
                     operations = read_optional_operations(  # two optional evidence flags; refusals are handled below
-                        lambda: timed("daemon.operations", self.gateway.operations, timeout_sec=remaining))
+                        lambda: timed("daemon.operations", self.gateway.operations, timeout_sec=min(remaining, read)))
+                    engine_wait(None)
                     break
                 except ClaudexorUnavailable as error:
                     # No model create was attempted: wait on this call's deadline; a server engine's 503 is a refusal.
-                    unanswered = error.status_code in ((0,) if engine else (0, 503)) and (
-                        error.observation_timeout or error.code in {*DAEMON_UNANSWERED_CODES, "daemon_recovery_only"})
+                    # An answer that broke off after its headers is none yet, whichever success it announced.
+                    cut_off = error.observation_timeout and not error.observation_answered
+                    unanswered = cut_off or error.status_code in ((0,) if engine else (0, 503)) and (
+                        error.observation_timeout
+                        or error.code in {*DAEMON_UNANSWERED_CODES, "daemon_recovery_only", "poll_wall_timeout"})  # ``read`` spent
                     if not unanswered or time.monotonic() >= deadline:
                         raise
                     last_error, noted = error, engine_wait_turn(started, noted, error.code, engine)
+                    engine_wait(time.monotonic() - started, sent=False)
                     self.close()
                     time.sleep(min(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC, max(0, deadline - time.monotonic())))
             self.admit_role()  # what this call carries must be consented for the recipient reached
@@ -863,9 +869,10 @@ class _ModelInvocation:
             return self._receive()
 
     def _receive(self) -> dict:
-        outage_started = started_mono = None
+        outage_started = started_mono = silent_since = None
         while True:
             self.check_control()
+            asked = time.monotonic()
             unbound = not self.operation_id
             lookup = unbound and self.posted and "credit_approval" in self.create_options
             try:
@@ -897,15 +904,20 @@ class _ModelInvocation:
                     note_standard_retry_answer()  # the engine's typed answer on this very operation, whatever its body
                 if self.outage_episode is not None:
                     self._control_outage(recovered=True)
-                if detail.get("state") not in {"queued", "running"}:
-                    response = detail.get("response") or {}
-                    if response.get("state") != "ready":
-                        raise self.error(detail.get("problem"), detail,
-                                         unknown=(dispatch_state != "not_started" or _legacy_auth_reply_conflicts(detail)))
+                response, raw = detail.get("response") or {}, None
+                finished = detail.get("state") not in {"queued", "running"}
+                if finished and response.get("state") == "ready":
                     self.response_ref = response["ref"]
                     raw = self.gateway.get_model_result(self.operation_id, expected_ref=self.response_ref,
                                                         timeout_sec=min(self.timeout, _READ_TIMEOUT_SEC), raw_bytes=True)
                     received_mono = time.monotonic()
+                if silent_since is not None:  # only now: a ready answer that cannot be read is still waited for
+                    engine_wait(None)
+                    silent_since = None
+                if finished:
+                    if raw is None:
+                        raise self.error(detail.get("problem"), detail,
+                                         unknown=(dispatch_state != "not_started" or _legacy_auth_reply_conflicts(detail)))
                     self.retain(raw)
                     self.observe_operation(phase="response_received")
                     result = json.loads(raw.decode("utf-8"))
@@ -939,7 +951,8 @@ class _ModelInvocation:
                 # A failed read after creation is never a provider connect failure.
                 # Drop its causal HTTP chain at this boundary: even ConnectError
                 # means only the local control read failed, not inference un-sent (a refused read, 404 too).
-                if self._control_outage():
+                silent_since = asked if silent_since is None else silent_since
+                if self._control_outage(time.monotonic() - silent_since):
                     continue
                 if not transient:
                     raise self.error({"code": error.code, "message": str(error)}, self.detail, unknown=True, rejoinable=self.create_attempted) from None
@@ -948,8 +961,9 @@ class _ModelInvocation:
                     raise self.error({"code": "model_control_unreachable", "message": "Control connection lost; the same model operation may still finish."}, self.detail, unknown=True, rejoinable=True) from None
             time.sleep(min(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC, self.timeout))
 
-    def _control_outage(self, *, recovered: bool = False) -> bool:
-        """Running turns keep the same accepted operation through control loss."""
+    def _control_outage(self, silent: float = 0.0, *, recovered: bool = False) -> bool:
+        """Running turns keep the same accepted operation through control loss. ``silent``: how long the engine has given
+        this call nothing it waits for, which outlasts the episode while the operation's state is read and its answer not."""
         from ouroboros.loop_transport import TransportWaitEpisode, emit_network_wait_event, managed_transport_continuation
         waiter = current_model_wait()
         ctx = getattr(waiter, "tool_context", None)
@@ -970,6 +984,7 @@ class _ModelInvocation:
             elapsed_sec=episode.waited_sec, redials=0, model=self.target["usage_model"],
             next_sleep_sec=backoff, detail="same_model_operation_pending",
             outcome_custody={"operation_id": self.operation_id, "invocation_id": self.invocation_id})
+        engine_wait(silent, sent=self.posted or bool(self.operation_id))
         episode.wait_iterations += 1
         try:
             replacement = self.reopen()
@@ -1122,7 +1137,7 @@ class _ModelInvocation:
         elif (result.get("outcome") == "completed" and result.get("nativeContinuation") is None
               and "nativeContinuation" not in message):
             usage["claudexor"]["stateless_completed"] = True  # no finish reason inferred
-            if self.payload["account"]["mode"] == "auto" and result.get("modelMismatch") is None:
+            if (self.payload.get("account") or {}).get("mode") == "auto" and result.get("modelMismatch") is None:
                 from ouroboros.density_identity import remote_engine_scope
                 usage["claudexor"]["auto_engine"] = remote_engine_scope(self.engine_binding().get("engine_ref")) if self.target.get("connection") else "owned"
         message = copy.deepcopy(message)

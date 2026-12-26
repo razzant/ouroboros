@@ -17,21 +17,42 @@ def _answer(text, part="result", **kwargs):
 
 @pytest.mark.parametrize("text", [
     "I reviewed NOTHING: every read was denied. The contract asked for entries like " + json.dumps([PASSED]) + ". Please re-run.",
-    "I could not open the files. A finding would look like " + json.dumps([CRITICAL]),
     "Here is my review.\n" + json.dumps([{**CRITICAL, "severity": "advisory"}]),
+    "Here is my review.\n" + json.dumps([{k: v for k, v in CRITICAL.items() if k != "severity"}]),
+    "I cannot review this diff.\n[]\nNO_FINDINGS",
+    "CRITICAL: the {migration} drops the table",
+    '[{"item": "code_quality", "verdict": "FAIL", "severity": "critical", "reason": "x", "verdict": "PASS"}]',
+    json.dumps({"findings": []}),
+], ids=["refusal quoting a pass", "a phrase before advice", "a phrase before a finding without a weight", "refusal quoting the all-clear",
+        "words alone", "a key said twice", "an empty envelope"])
+def test_words_around_a_list_are_no_vote(text):
+    """Only an answer that is, whole, the asked form votes: a quoted example is no approval."""
+    assert whole_answer(text, ("result",)) is None
+    assert _answer(text) == ("parse_failure", {})
+
+
+@pytest.mark.parametrize("text", [
+    "Here is my review:\n" + json.dumps([PASSED, CRITICAL]),
     "Here is my review.\n```json\n" + json.dumps([CRITICAL]) + "\n```",
     json.dumps([CRITICAL]) + "\n\nSee [1].",
     json.dumps([CRITICAL]) + "\nOn reflection:\n" + json.dumps([PASSED]),
-    "I cannot review this diff.\n[]\nNO_FINDINGS",
-    '[{"item": "code_quality", "verdict": "FAIL", "severity": "critical", "reason": "x", "verdict": "PASS"}]',
+    "I could not open the files. A finding would look like " + json.dumps([CRITICAL]),
     json.dumps({"verdict": "FAIL", "findings": [CRITICAL]}),
-    json.dumps({"findings": []}),
-], ids=["refusal quoting a pass", "refusal quoting a finding", "a phrase before", "a phrase before a fence", "a citation after",
-        "a draft before", "refusal quoting the all-clear", "a key said twice", "another object", "an empty envelope"])
-def test_words_around_a_list_are_no_vote_and_nothing_is_looked_for_inside_them(text):
-    """A quoted example is neither an approval nor an objection: only an answer that is, whole, the asked form votes."""
+    '[' + json.dumps(CRITICAL) + ', {"item": "tests", "verdict": "FAIL", "severity": "advisory", "reason": "the name "x" is reused"}]',
+    json.dumps([CRITICAL, PASSED])[:-30],
+], ids=["a phrase before", "a phrase before a fence", "a citation after", "a draft before", "refusal quoting a finding",
+        "another object", "a list one bare quote broke", "a list cut short"])
+@pytest.mark.parametrize("parts", [("result",), ("change", "coupling")], ids=["one question", "both parts"])
+def test_a_critical_finding_that_reads_in_an_uncountable_answer_is_no_vote_and_is_kept(text, parts):
+    """The host cannot tell an objection from a quoted one, so nothing is counted; but it is not lost either. Seven of
+    185 answers of eight small models (24.12.2026) were lists one row had broken, each with a critical row that reads."""
     assert whole_answer(text, ("result",)) is None
-    assert _answer(text) == ("parse_failure", {})
+    record = parse_seat_answers({"results": [{"model": "m", "slot_id": "s", "text": text}]}, {"s": parts}).actor_records[0]
+    assert record.status == "parse_failure" and record.parsed_items == [] and list(record.answers) == [parts[0]]
+    kept = record.answers[parts[0]]
+    assert (kept["status"], kept["verdict"], kept["critical"], kept["findings"]) == ("unanswered", "", 0, [])
+    assert [(row["severity"], row["reason"]) for row in kept["discarded"]] == [("critical", "loses the row")]
+    assert kept["error"].endswith("it states 1 critical finding")
 
 
 @pytest.mark.parametrize("wrap", ["{}", "```json\n{}\n```", "{}\nNO_FINDINGS", "```json\n{}\n```\nNO_FINDINGS",
@@ -71,6 +92,9 @@ def test_a_skills_rule_weighs_a_finding_that_states_no_weight():
     assert _answer(text, "skill", severity_policy={"code_quality": "seat", "*": "advisory"})[1]["verdict"] == "FAIL"
     assert _answer(text, "skill", severity_policy={"*": "advisory"})[1]["verdict"] == "PASS"
     assert _answer(text, "skill")[0] == "parse_failure"
+    chatty = "Here is my review:\n" + text  # the rule weighs what reads among words too
+    assert _answer(chatty, "skill", severity_policy={"code_quality": "seat"})[1]["discarded"][0]["severity"] == "critical"
+    assert _answer(chatty, "skill", severity_policy={"*": "advisory"}) == ("parse_failure", {})
 
 
 def test_an_obligation_named_in_the_item_rides_as_its_own_field():

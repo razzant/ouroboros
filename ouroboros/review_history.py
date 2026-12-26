@@ -1055,7 +1055,7 @@ def review_decision_aliases(history: dict, entry: dict) -> list[tuple[list, Any]
     Unknown renderer shapes remain full; equal prose alone is never identity.
     """
     from ouroboros.review_history_view import _decision_ref, _decision_alias
-    from ouroboros.triad_review import uncounted_row
+    from ouroboros.triad_review import uncounted_finding, uncounted_row
     row, binding = entry["row"], entry["bound_decision"]
     source = _decision_ref(row.get("source"))
     alias, paths, kind = _decision_alias(binding), [], row["decision_kind"]
@@ -1090,6 +1090,7 @@ def review_decision_aliases(history: dict, entry: dict) -> list[tuple[list, Any]
                         # never assign an unrelated finding merely by matching its prose.
                         items = [item for field in ("items", "findings", "discarded")
                                  for item in answer.get(field, []) if isinstance(item, dict)]
+                        items += [uncounted_finding(row["part"], answer, item) for item in answer.get("discarded") or [] if isinstance(item, dict)]
                         # commit_review's _review_entry view drops slot_id and adds
                         # tag=triad. Reconstruct that exact producer projection only.
                         commit_items = [{"severity": item.get("severity"), "item": item.get("item"),

@@ -1518,7 +1518,7 @@ evolution = initEvolution({ ...ctx, mount: document.getElementById('dashboard-pa
 const tabAnswer = (tab) => (answer) => dashboardControls.setTabAnswer(tab, answer);
 initUpdates({ ...ctx, mount: document.getElementById('dashboard-panel-updates'), onTabAnswer: tabAnswer('updates') });
 initActivity({ ...ctx, mount: document.getElementById('dashboard-panel-activity') });
-initConsciousnessDashboard({ ...ctx, mount: document.getElementById('dashboard-panel-consciousness') });
+initConsciousnessDashboard({ ...ctx, mount: document.getElementById('dashboard-panel-consciousness'), onTabAnswer: tabAnswer('consciousness') });
 const costs = initCosts({ ...ctx, mount: document.getElementById('dashboard-panel-costs'), setControls: dashboardControls.setControls, onTabAnswer: tabAnswer('costs') });
 const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('dashboard-panel-storage'), onTabAnswer: tabAnswer('storage') });
 skillsControls = initSkills({ ...ctx, layers });

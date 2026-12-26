@@ -313,9 +313,9 @@ class SettingsRestartState(TypedDict, total=False):
 
 
 class SettingsReadResponse(TypedDict, total=False):
-    """``GET /api/settings``: every effective setting key with its value (secrets masked: a
-    password-class key reads as the configured placeholder, others as a short prefix plus
-    ``...``) and ``_meta``. Sending a masked value back means "unchanged"; ``""`` clears."""
+    """``GET /api/settings``: effective settings (no custom key set to ``""``), secrets masked (password-class
+    keys as the configured placeholder, others as a short prefix plus ``...``), and ``_meta``. Sending a
+    masked value back means "unchanged"; ``""`` clears."""
 
     _meta: _contracts.SettingsMeta
     websearch_sources: List[WebSearchSource]  # skills Settings can offer as the web search Source, the saved one always
@@ -370,13 +370,15 @@ class SettingsPolicyAxis(TypedDict, total=False):
 
 class SettingsPolicyState(TypedDict):
     """``_meta.policy_state`` of ``GET /api/settings``: configured versus effective Access and Supervisor
-    (``gateway.settings._build_policy_state``), plus what a managed deployment's policy fixes."""
+    (``gateway.settings._build_policy_state``), plus who else decides here: a managed deployment's policy, or the
+    installer of a Python package."""
 
     access: SettingsPolicyAxis
     supervisor: SettingsPolicyAxis
     consciousness_supervisor: NotRequired[SettingsPolicyAxis]
     running_task_snapshot: bool
     deployment: NotRequired[SettingsDeploymentPolicy]  # absent outside a managed deployment
+    packaged_installation: NotRequired[str]  # who updates an installed package, including an administrator if managed
 
 
 class SettingsDeploymentChecker(TypedDict):

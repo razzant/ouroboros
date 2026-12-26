@@ -255,7 +255,8 @@ def test_absent_and_unchanged_tracked_outputs_are_judged_after_the_run(project, 
     untouched = _run(registry, "run_command", system, ["tracked.txt"])
     # The command ran: an unchanged repo file is a post-run fact, never a pre-launch refusal.
     assert (system / "marker.txt").exists()
-    assert untouched.code == "ARTIFACT_OUTPUT_ERROR" and "unchanged repo output tracked.txt" in untouched.text
+    assert untouched.code == "ARTIFACT_OUTPUT_ERROR", untouched.text
+    assert "repo output tracked.txt is not a generated deliverable" in untouched.text
 
 
 def test_registered_outputs_are_production_whatever_their_size_and_a_missing_one_is_not(project):
@@ -668,3 +669,92 @@ def test_a_failed_command_registers_only_the_outputs_it_demonstrably_made(projec
     nothing = _run(registry, tool, active, ["absent.txt"], "raise SystemExit(4)")
     assert nothing.code == "SHELL_EXIT_ERROR" and not nothing.meta.get("artifact_registered")
     assert "not created by the failed command: absent.txt" in nothing.text
+
+
+def _stalled_system_repo(registry, tmp_path, monkeypatch):
+    """The system repository with two committed sources whose clean filter answers until ``gate`` exists. Their date
+    moved, so only reading them could tell that nothing changed. Returns ``(system, gate, filter pids)``."""
+    # The dispatcher's own worktree watch asks a plain ``git status``, which leaves a silent filter running; these tests
+    # measure the proof of an output, not that watch.
+    monkeypatch.setattr(type(registry), "_worktree_status_snapshot", lambda self: None)
+    system = registry._ctx.system_repo_dir
+    gate, pids, script = tmp_path / "silent", tmp_path / "filter-pids", tmp_path / "filter.sh"
+    script.write_text(f'#!/bin/sh\n[ -e "{gate}" ] || exec cat\necho $$ >> "{pids}"\nexec sleep 300\n', encoding="utf-8")
+    script.chmod(0o755)
+    (system / "assets").mkdir()
+    (system / ".gitattributes").write_text("*.raw filter=stalled\n", encoding="utf-8")
+    for name in ("kept.raw", "assets/old.raw"):
+        (system / name).write_text("as committed\n", encoding="utf-8")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(system)]
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"],
+                    ["config", "filter.stalled.clean", str(script)]):
+        subprocess.run([*git, *command], check=True)
+    for name in ("kept.raw", "assets/old.raw"):
+        moved = (system / name).stat().st_mtime - 60
+        os.utime(system / name, (moved, moved))
+    return system, gate, pids
+
+
+def _no_filter_left(pids):
+    from ouroboros.platform_layer import pid_is_alive
+
+    started = [int(line) for line in pids.read_text(encoding="utf-8").split()] if pids.exists() else []
+    until = time.monotonic() + 5
+    while any(map(pid_is_alive, started)) and time.monotonic() < until:
+        time.sleep(0.05)
+    assert not [pid for pid in started if pid_is_alive(pid)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stalled filter is a POSIX shell script")
+@pytest.mark.parametrize("tool", ["run_command", "run_script"])
+def test_an_unread_repo_source_is_not_a_generated_output(project, tmp_path, monkeypatch, tool):
+    from ouroboros.tools.services import _working_tree_changes
+
+    registry, _active, _outside = project
+    system, gate, pids = _stalled_system_repo(registry, tmp_path, monkeypatch)
+    gate.write_text("")
+    read_only = _run(registry, tool, system, ["kept.raw", "assets"])
+    assert read_only.code == "ARTIFACT_OUTPUT_ERROR" and "registered" not in read_only.text, read_only.text
+    for name in ("kept.raw", "assets"):
+        assert f"repo output {name} is not a generated deliverable" in read_only.text, read_only.text
+    assert not read_only.meta.get("artifact_registered")
+
+    # Beside an unread file, what Git did list as changed is still a result, a member of its folder too.
+    mixed = _run(registry, tool, system, ["kept.raw", "assets"], "Path('assets/new.txt').write_text('made')")
+    assert mixed.code == "ARTIFACT_OUTPUT_ERROR", mixed.text
+    assert "repo output kept.raw is not a generated deliverable" in mixed.text
+    assert "repo output assets/old.raw is not a generated deliverable" in mixed.text
+    assert "registered directory output" in mixed.text, mixed.text
+    # The service's look at stop is the same proof: no unread file in it.
+    assert _working_tree_changes(str(system)) == {"assets/new.txt", "marker.txt"}
+    _no_filter_left(pids)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stalled filter is a POSIX shell script")
+def test_a_source_that_stops_answering_dates_the_review_but_proves_no_output(project, tmp_path, monkeypatch):
+    from ouroboros.tools import shell
+
+    registry, _active, _outside = project
+    system, gate, pids = _stalled_system_repo(registry, tmp_path, monkeypatch)
+    dated = []
+    monkeypatch.setattr(shell, "_invalidate_advisory", lambda ctx, **facts: dated.append(facts["changed_paths"]))
+    result = _run(registry, "run_command", system, ["kept.raw"],
+                  f"Path({str(gate)!r}).write_text('')", "import os", "os.utime('kept.raw', (1, 1))")
+    assert result.code == "ARTIFACT_OUTPUT_ERROR", result.text
+    assert "repo output kept.raw is not a generated deliverable" in result.text
+    [changed] = dated
+    assert "kept.raw" in changed, "what nobody could read may have changed"
+    _no_filter_left(pids)
+
+
+def test_without_a_list_a_repo_output_is_refused_and_said_to_be_unknown(project, tmp_path, monkeypatch):
+    from ouroboros.tools import shell_effects
+
+    registry, _active, _outside = project
+    system = registry._ctx.system_repo_dir
+    subprocess.run(["git", "init", "-q", str(system)], check=True)
+    monkeypatch.setattr(shell_effects, "_COMMAND_LOOK_SEC", 0.0)
+    result = _run(registry, "run_command", system, ["fresh.txt"], "Path('fresh.txt').write_text('new')")
+    assert result.code == "ARTIFACT_OUTPUT_ERROR", result.text
+    assert "repo output fresh.txt is not a generated deliverable" in result.text
+    assert "CHANGED_FILES_UNKNOWN" in result.text, result.text

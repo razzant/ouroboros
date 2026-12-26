@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Optional
 
 from ouroboros.deadline_utils import bounded_seconds
 from ouroboros.delegate_start_instructions import HOST_FACTS_INSTRUCTION, SHARED_ENVIRONMENT_INSTRUCTION
+from ouroboros.launch_roots import packaged_body
 from ouroboros.route_spec import is_model_context_selector
 from ouroboros.triad_review import default_output_contract, request_output_shape
 
@@ -49,7 +50,9 @@ def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
 
 # Claudexor 6.7.0's HTTP body reader defaults to 10 MiB for runs and thread turns. Its catalog only
 # declares some harnesses' text limits. Recheck at an engine pin: too high brings back HTTP 413 for
-# busy rooms; too low sends more of the discussion by file.
+# busy rooms; too low sends more of the discussion by file. Every release up to 6.11.0 has this bound, and
+# ``delegate_accepted.decide_unclaimed`` takes that for proof that a larger request was never accepted: before it is
+# lowered here, that proof needs a bound of its own.
 ENGINE_POST_BODY_BYTES = 10 * 1024 * 1024
 # What a turn's body carries beside its prompt and instructions: options, paths, the execution grant, a schema.
 _POST_OPTIONS_BYTES = 64 * 1024
@@ -409,7 +412,8 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
                                    source_root: Any = None, delivery_facts: Optional[dict] = None,
                                    gateway: Any = None, capabilities: Optional[dict] = None,
                                    admitted_context: Optional[dict] = None) -> Dict[str, Any]:
-    """Prepare the request; a remote result seat fits text with its final map before the paid boundary.
+    """Prepare the request; a remote seat of a result or an installed body fits its text with its final map before the
+    paid boundary.
 
     ``shape`` is the seat's run shape (read-only unless its configured access is
     writable); a writable seat names its private checking copy in ``execution``
@@ -467,6 +471,17 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         run_request, route_id=route.route_id, gateway=gateway, capabilities=catalog)
     remote = bool(getattr(gateway, "stages_workspace", False))
     remote_sources = getattr(invocation, "host_sources", None) if remote else None
+    plan = getattr(invocation, "surface", None) == "plan_review"
+    task, drive = invocation.task_id or "review", str(source_root or facts.get("data_root") or "")
+    # An installed body (``uv tool install``) is its installer's folder: a seat that reads it in place gets no page
+    # there. The page stays in the task's store, as a plan's does; a remote engine is sent it beside the staged copy,
+    # as a result seat's pages are.
+    installed = not plan and not (execution or {}).get("workspaceRoot") and packaged_body(root)
+    if installed and remote and not remote_sources:
+        from ouroboros.artifacts import task_artifact_dir_path
+
+        remote_sources = {"_host_inputs": [], "_result_source": {
+            "neutral": False, "task_id": task, "drive": drive, "store": str(task_artifact_dir_path(drive, task))}}
     if remote_sources:
         run_request["_host_inputs"] = copy.deepcopy(remote_sources["_host_inputs"])
         run_request["_result_source"] = dict(remote_sources["_result_source"])
@@ -506,7 +521,6 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         # the instructions page first, and the prompt only when they cannot make room. A plan page stays in the task's
         # store at an absolute path, read there or, managed, from its copy (``plan_work_copy``): nothing is written
         # into the project or the seat's copy.
-        plan = getattr(invocation, "surface", None) == "plan_review"
 
         def fits():
             if bounded and _turn_chars(run_request) > budget:
@@ -520,13 +534,12 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             return True
 
         if not fits():
-            task, drive = invocation.task_id or "review", str(source_root or facts.get("data_root") or "")
             kept = _kept_instruction_chars(shape.access != "readonly")
             laid_out = ((not bounded or len(prompt) + kept <= budget)
                         and session_post_bytes(prompt, kept) <= ENGINE_POST_BODY_BYTES)
             first = plan and (len(run_request["instructions"]) > kept or laid_out)
             for key in ("instructions", "prompt") if first else _page_order(run_request):
-                run_request[key], source, _ = _page_turn_part(run_request, key, task, drive, local=plan)
+                run_request[key], source, _ = _page_turn_part(run_request, key, task, drive, local=plan or installed)
                 facts.setdefault("turn_sources", {})[key] = source
                 if fits():
                     break
@@ -741,7 +754,7 @@ def _fit_remote_result_turn(request, original, render, facts):
 
 @contextmanager
 def prepare_review_transfer(gateway, request, invocation_id, facts):
-    """Hold a fresh remote result's staged transfer through launch; a replay uses its saved request."""
+    """Hold a fresh remote seat's staged transfer (``_result_source``) through launch; a replay uses its saved request."""
     if not request.get("_result_source"):
         yield None
         return

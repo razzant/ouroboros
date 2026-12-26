@@ -20,7 +20,9 @@ from supervisor.state import (
 from ouroboros import config as _config
 from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args, host_git_env
 from ouroboros.git_selection import BootCheckoutUnverified, selected_git
+from ouroboros.launch_roots import package_git_answer
 from ouroboros.utils import utc_now_iso  # noqa: F401
+from ouroboros.workspace_admission import package_git_env
 from supervisor import git_ops_updates as _update_checkout
 
 log = logging.getLogger(__name__)
@@ -212,7 +214,7 @@ def _recovery_point_checkout() -> bool:
     return colab in _update_checkout.COLAB_BOOT_KINDS if colab else _is_launcher_managed_repo()
 
 
-def _restart_keeps_checkout(deployment_managed: bool) -> Dict[str, Any]:
+def _restart_keeps_checkout(owner: str) -> Dict[str, Any]:
     """How a Restart stays on what is on disk; ``{}`` when ``checkout_and_reset`` owns it.
 
     A source-mode Colab Restart never replays an armed Replace: Apply and boot recovery own that intent.
@@ -220,9 +222,9 @@ def _restart_keeps_checkout(deployment_managed: bool) -> Dict[str, Any]:
     """
     disabled = "with managed checkout disabled"
     live = {"current_branch": None, "current_sha": None}  # a managed past's stamp must not outrank the live read
-    if deployment_managed:
-        return {"event": "managed_by_deployment", "where": disabled, "receipt": {},
-                "ok": "OK: the deployed program, unchanged"}
+    if owner:  # deployment_policy.body_owner; an installed package also drops the pair a checkout recorded in this data
+        own = {"facts": live, "ok": "OK: the installed package, unchanged"} if owner == "packaged_installation" else {}
+        return {"event": owner, "where": disabled, "receipt": {}, "ok": "OK: the deployed program, unchanged", **own}
     if str(os.environ.get("OUROBOROS_DISABLE_MANAGED_UPDATES", "") or "").strip() == "1":
         return {"event": "managed_checkout_disabled", "where": disabled, "receipt": {}, "facts": live,
                 "ok": "OK: managed checkout disabled — staying on the current checkout"}
@@ -350,17 +352,17 @@ def _run_git_process_bounded(
     from ouroboros.platform_layer import subprocess_new_group_kwargs
     from ouroboros.process_containment import seconds_left
     from ouroboros.work_domain_commands import stdin_source
-    from ouroboros.tools.shell_process import (
-        CommandAdmissionClosed, _kill_process_group, _stream_text, communicate_or_stop,
-        contained_popen, retire_tracked, tracked_start,
-    )
+    from ouroboros.tools.shell_process import (CommandAdmissionClosed, _kill_process_group, _stream_text,
+                                               communicate_or_stop, contained_popen, retire_tracked, tracked_start)
 
     limit, cleanup_timeout, stop_by = None if timeout is None else float(timeout), 10, None
-    empty = "" if text else b""
     source = owned = proc = interrupted = None
+    empty = "" if text else b""
+    if said := package_git_answer(cmd, cwd or current_repo_dir()):
+        return 128, empty, said if text else said.encode()
     try:
         try:
-            piped = input_data
+            piped, env = input_data, package_git_env(cwd or current_repo_dir(), env)  # may itself ask Git: before the start
             if input_data is not None and not text:
                 source, owned = stdin_source(input_data)
                 piped = None
@@ -371,10 +373,8 @@ def _run_git_process_bounded(
                     subprocess.Popen, [selected_git(), *cmd[1:]] if cmd and cmd[0] == "git" else cmd,
                     cwd=str(cwd or current_repo_dir()),
                     stdin=source if piped is None else subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=text,
-                    env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=text, env=env,
                     **subprocess_new_group_kwargs(),
                 )
                 if stop_code is not None and getattr(proc, "_ouroboros_job", None) is not None:

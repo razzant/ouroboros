@@ -1191,7 +1191,7 @@ def stopped_review_start(root: Any, *, task_id: str, root_task_id: str, surface:
         token = next(iter(tokens)) if len(tokens) == 1 else ""
         found = inv.invocation_record(root, token) if token else inv.operation_record(root, named, seat_id, run_id=run_id)
         start = {**found, **({"invocation_id": token} if token else {})} if found else {}
-        state, own = str(start.get("state") or ""), str(start.get("run_id") or "")
+        state, own = "pending" if inv.sealed_later(start) else str(start.get("state") or ""), str(start.get("run_id") or "")
         never_sent = bool(decision) and not run_id and (
             state in ("", "failed_definite") or (state, start.get("handoff")) == ("pending", inv.HANDOFF_UNSENT))
         expected = {"task_id": task_id, "surface": surface, "slot_id": seat_id, "operation_id": named, "root_task_id": next(iter(roots), task_id)}
@@ -1229,7 +1229,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
         invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
-    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID, start_is_unsent
+    from ouroboros.delegate_invocation import NOTHING_RAN, QUEUED_WITHOUT_RUN_ID, start_is_unsent
     from ouroboros.review_session_custody import with_transport_status
     from ouroboros.review_session_usage import bound_run_pending, join_pending_source_delivery
     from ouroboros.review_state_custody import lookup_recorded_continuation_start, pending_claim_observation
@@ -1297,7 +1297,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
             "nothing was sent, so its outcome stays unknown and it is never re-sent.")), UNAVAILABLE
     if record.get("state") == "failed_definite":
         actor = _row_actor(slot, operation_id, row, state="not_dispatched",
-                           reason="This reviewer's start closed without a run.")
+                           reason=NOTHING_RAN)
         # Refusal changes delivery state, not what was prepared on this operation (legacy Plan checkpoints).
         from ouroboros.review_session_usage import prompt_page_delivery
 
@@ -1368,7 +1368,8 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         booked = review_session_usage.record_observed_review_money(root, request.task_id, invocation, gateway, detail)
         usage = review_session_usage.session_usage_chain(
             run_id, requested_route=requested_route, observed_attempt=observed, summary=summary,
-            attempt_execution=detail.get("attemptExecution"), previous=[], ledger_recorded=booked,
+            attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"),
+            previous=[], ledger_recorded=booked is not None, ledger_root=root, entry=booked,
         )
         review_session_usage.observe_collected_review_usage(usage_ctx, request, slot, invocation, usage)
         text, earlier, ask_answer_framed, pinned = "", {}, False, ""

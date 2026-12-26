@@ -63,7 +63,7 @@ EXCEPTIONS = {
 
 # --- #5639: a host row the reader can see in its language ---------------------------------------
 # Recognize the existing carrier shapes rather than require one spelling of a send.
-META_CALLS = {"fields", "notice_meta", "evolution_light_notice", "owner_evolution_start", "lines_fields"}
+META_CALLS = {"fields", "notice_meta", "evolution_block_notice", "owner_evolution_start", "lines_fields"}
 KWARG_CALLS = {"with_notice", "boot_outcome_notice"}
 NOTICE_PAIRS = {"phrase", "composed", "owed_notice_parts", "_hold_notice", "settings_change_notice", "lifecycle_progress_notice",
                 "routing_refusal_notice", "_restart_intake_refusal", "environment_review_notice", "boot_notice",
@@ -203,10 +203,11 @@ PROGRESS_SITES = {
     "ouroboros/loop_model_call.py": (6, "fallback and unsent route notes, frozen str with route names and refusal reasons"),
     "ouroboros/loop_output_exhaustion.py": (1, "the output-exhaustion notice"),
     "ouroboros/loop_round_limits.py": (4, "context-view-kept notes, frozen str"),
-    "ouroboros/loop_transport.py": (14, "connection/redial/wait and lost-answer notes, frozen str with dynamic times and counts"),
+    "ouroboros/loop_transport.py": (8, "connection/redial/wait and lost-answer notes, frozen str with dynamic times and counts; those the asking chat may hear go through reply_wait.say"),
     "ouroboros/peer_letters.py": (2, "a warning without the Safety audit and a refusal when the place holds delivery"),
     "ouroboros/place_projection.py": (1, "thread card's delivery and custody facts; line for text-only readers"),
     "ouroboros/preflight_runner.py": (2, "preflight admission wait for the task that asked, with caller-specific observations; the repeats of red tests, why the gate takes longer, frozen str"),
+    "ouroboros/reply_wait.py": (2, "what an awaited reply waits for, a typed notice for the chat that asked, and say, which carries the outage notes that chat may hear"),
     "ouroboros/review_custody.py": (1, "seat execution phase projected onto the review's work card"),
     "ouroboros/review_seat_outcome.py": (1, "the seat produced bytes; the verdict is not inferred"),
     "ouroboros/transcript_prefix.py": (1, "per-task history retirement counts, stable card row identity"),
@@ -216,7 +217,7 @@ PROGRESS_SITES = {
     "ouroboros/tools/plan_ask.py": (1, "plan ask progress line"),
     "ouroboros/tools/review_admission.py": (1, "review admission probe lines"),
     "ouroboros/tools/review_collection.py": (1, "review collection progress line"),
-    "ouroboros/tools/search.py": (2, "the OpenAI stream's own search-started line and _search_progress, which carries every attempt, fallback and outcome line"),
+    "ouroboros/tools/search.py": (1, "_search_progress, which carries every start, attempt, fallback and outcome line"),
     "ouroboros/tools/services.py": (1, "service advice progress line"),
     "ouroboros/tools/shell_outputs.py": (1, "output baseline warning line"),
     "ouroboros/tools/skill_publish.py": (2, "skill publish progress lines"),

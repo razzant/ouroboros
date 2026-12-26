@@ -516,9 +516,17 @@ const CHANNEL_ROW = 'OUROBOROS_UPDATE_CHANNEL';
 
 // What an install holds of itself, whichever selection it reads: who updates it, the running attempt and its record,
 // the running code and its checkout.
-const INSTALL_FACTS = ['managed', 'managed_by_deployment', 'update_progress', 'update_tx', 'after_update',
+const INSTALL_FACTS = ['managed', 'managed_by_deployment', 'packaged_installation', 'update_progress', 'update_tx', 'after_update',
     'lastObservedAttempt', 'boot_deferred', 'boot_waiting', 'current_version', 'current_sha', 'running_sha', 'official_repo_url',
     'dirty', 'dirty_count'];
+
+/** Who alone replaces this install's program, outside Ouroboros (deployment_policy.body_owner): its organization's
+ * administrator or its Python package installer, the headline and the server's own words. Null for a checkout. */
+export function bodyOwner(status) {
+    if (status?.managed_by_deployment) return { headline: 'Managed by your organization', hint: String(status.managed_by_deployment) };
+    if (status?.packaged_installation) return { headline: 'Installed as a Python package', hint: String(status.packaged_installation) };
+    return null;
+}
 
 /** What of a status stands from an accepted save of that row until the new selection's own read, here and on the
  * Updates page (updates.js): the install's own facts and its description writer's request, never the left selection's
@@ -802,8 +810,7 @@ export function updatesOffered(status) {
 }
 
 // Why such an install offers none, in the Updates panel's own words.
-const unofferedWords = (status) => (status?.managed_by_deployment ? 'Managed by your organization'
-    : 'Managed updates are unavailable for this checkout.');
+const unofferedWords = (status) => bodyOwner(status)?.headline || 'Managed updates are unavailable for this checkout.';
 
 // The live `log` frames of a task's own lifecycle: its start (agent.py), its end and a pause after it parked
 // (events_task_done.py, events_budget.py), a Pause requested, settled, released or resumed (supervisor/owner_pause_control.py,

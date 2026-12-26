@@ -39,7 +39,7 @@ from ouroboros.llm_stream import ProviderStreamError
 from ouroboros.local_role_order import (
     OLLAMA, alternating_sent, note_accepted, note_props, ordinary_accepted, role_order_refused, template_caution,
 )
-from ouroboros.net_transport import send_cut_scope, through_proxy
+from ouroboros.net_transport import send_cut_scope, send_trace, through_proxy
 from ouroboros.physical_attempt_context import waited_admission
 from ouroboros.server_window import ollama_load, ollama_model_maximum, ollama_proxy_evidence, private_host, server_root
 from ouroboros.transport_custody import ProviderNotDispatched
@@ -938,7 +938,7 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             reply = Reply(withheld=bool(withheld))
             try:
                 with reply.stream(ndjson=stream) as feed:
-                    with client.stream("POST", ollama_chat_url(target), json=payload,
+                    with client.stream("POST", ollama_chat_url(target), json=payload, extensions=send_trace(),
                                        timeout=physical_dispatch_timeout(llm_transport_timeout_sec(timeout))) as response:
                         if response.status_code >= 300:
                             response.read()

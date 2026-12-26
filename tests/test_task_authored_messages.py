@@ -303,7 +303,7 @@ def test_the_roster_note_includes_direct_roots_but_skips_subagents_and_discloses
         "roots": [{"task_id": f"r-{i}", "title": "", "chat_id": 1, "project_id": "", "status": "pending"} for i in range(45)],
         "incomplete": True,
     })
-    assert "…and 5 more not shown." in rendered and "roster incomplete" in rendered
+    assert rendered.count("\n- r-") == 45 and "roster incomplete" in rendered
     assert 'your note' in rendered
     assert 'owner messages by address as exact owner words with attachments' in rendered
     assert 'never as owner text' not in rendered
@@ -527,9 +527,8 @@ def test_old_transfer_receipts_remain_readable_without_creating_an_obligation(tm
 
 
 def test_a_returning_roster_is_re_announced_after_an_intervening_change(tmp_path):
-    """A → B → A: the OLD A row must not suppress the fresh A tail (the model
-    would otherwise keep reading B). Only the latest representation counts,
-    whether it stands alone or was merged into an unsent owner row."""
+    """A → B → A: the OLD A row must not suppress what changed back (the model
+    would otherwise keep reading B). Of each root its latest statement counts."""
     from ouroboros.peer_roster import maybe_append_roster_note
 
     ctx = types.SimpleNamespace(task_id="me", task_metadata={"budget_drive_root": str(tmp_path)})
@@ -539,22 +538,17 @@ def test_a_returning_roster_is_re_announced_after_an_intervening_change(tmp_path
 
     _snapshot(tmp_path, roster_a)
     assert maybe_append_roster_note(ctx, messages, tmp_path) is True
-    note_a = str(messages[-1]["content"])
     _snapshot(tmp_path, roster_b)
     assert maybe_append_roster_note(ctx, messages, tmp_path) is True
     assert "- r-2 · Audit" in str(messages[-1]["content"])
     _snapshot(tmp_path, roster_a)
     assert maybe_append_roster_note(ctx, messages, tmp_path) is True, "the roster returned to A: announce it again"
     latest = str(messages[-1]["content"])
-    assert latest == note_a or "No longer in the displayed roster (not proof of completion): r-2" in latest
+    assert "No longer in the roster (not proof of completion): r-2" in latest and "- r-1" not in latest
     assert maybe_append_roster_note(ctx, messages, tmp_path) is False, "unchanged since the latest note"
-
-    # The latest representation may be a note merged into an unsent owner row
-    # (string or text blocks); it deduplicates exactly like a standalone row.
-    merged = [{"role": "user", "content": "owner text\n\n" + note_a}]
-    assert maybe_append_roster_note(ctx, merged, tmp_path) is False
-    blocks = [{"role": "user", "content": [{"type": "text", "text": "owner text"}, {"type": "text", "text": note_a}]}]
-    assert maybe_append_roster_note(ctx, blocks, tmp_path) is False
+    _snapshot(tmp_path, roster_b)
+    assert maybe_append_roster_note(ctx, messages, tmp_path) is True
+    assert "- r-2 · Audit" in str(messages[-1]["content"]), "a root that came back is said whole"
 
 
 def test_live_roots_refusals_are_typed_failures_at_the_result_boundary(tmp_path):

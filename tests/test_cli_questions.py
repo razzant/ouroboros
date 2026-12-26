@@ -324,6 +324,7 @@ def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initia
     fixture.quiz("newest", "a", "Newest question")
     current = {**fixture.state, "current_questions_complete": True, "current_questions": [{
         "task_id": "newest", "quiz_id": "a", "chat_id": 1, "native": True, "quiz_state": "open",
+        "question": "Newest question",  # the census's words are the card's own, so a typed answer still binds to it
     }]}
     session = _ready_session()
     view = session.view
@@ -869,8 +870,9 @@ def test_project_census_keeps_the_exact_observed_private_main_question(transport
         ("POST", "/api/decisions", {"decision_id": f"quiz:{key[0]}:{key[1]}", "request_id": "request-1", "option_index": 1}),
     ]
 
-@pytest.mark.parametrize("older", [True, False], ids=["observed-older-card", "identity-only"])
-def test_secret_can_find_a_native_form_outside_the_newest_history_page(older):
+@pytest.mark.parametrize(("older", "worded"), [(True, False), (False, False), (False, True)],
+                         ids=["observed-older-card", "identity-only", "worded-by-the-census"])
+def test_secret_can_find_a_native_form_outside_the_newest_history_page(older, worded):
     with Gateway() as gateway:
         block = {"quiz_id": "q-secret", "question": "The integration needs a key", "options": [], "state": "open",
                  "secret_request": {"plugin_name": "Example integration",
@@ -881,6 +883,8 @@ def test_secret_can_find_a_native_form_outside_the_newest_history_page(older):
                                          "question_rooms": {"q-secret": {"state": "known", "chat_id": 1}}}
         gateway.state.update(current_questions_complete=True, current_questions=[{
             "task_id": "example-work", "quiz_id": "q-secret", "chat_id": 1, "native": True, "quiz_state": "open",
+            # A host that words Main's own questions says which one is a secret request; an older one says neither.
+            **({key: block[key] for key in ("question", "secret_request")} if worded else {}),
         }])
 
         async def run():

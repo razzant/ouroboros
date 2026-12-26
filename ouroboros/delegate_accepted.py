@@ -20,7 +20,7 @@ route's bare 404 and a build without durable turn reads, 501, too), a transport 
 answer missing its store identity (``unavailable``), a
 typed 4xx such as a request/key conflict, a missing project or thread, or a continuation predecessor no
 longer retained, 410 (``refused``), and a binding in a store other than the recorded admitting one
-(``store_mismatch``). No outcome proves that the original POST created nothing, and none authorizes a
+(``store_mismatch``). No outcome of a read proves that the original POST created nothing, and none authorizes a
 POST: a miss leaves the start pending and its outcome unknown; a refusal or a foreign store forbids any
 replay, other misses leave it to ``delegate_pending.replay_store_unproven``. A positive binding names
 the store that accepted the work, its own receipt (``storeId``); a handshake never does.
@@ -40,6 +40,9 @@ for the other's (``held_apart``, ``apart_note``): the start's first answer as th
 from a later read, and one given after it (a crash successor's, a continuing nanny's, a retry's) by that same rule from
 what is saved alone (``saved_facts``: never a request body, never the engine). A command no binding answers for keeps
 its answer's words and no local address.
+Once a caller has proved that nobody is left to send a start, the engine may be asked for more than a read:
+``decide_unclaimed`` has it refuse one it does not know, creating nothing. Only that, an engine's refusal to read a
+request larger than any release reads, or the start's own record that no sender entered it closes a start here.
 Nothing here lifts a Pause, sends a model request, applies a patch or repeats a review.
 """
 from __future__ import annotations
@@ -47,7 +50,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from typing import Any, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +65,7 @@ RUN_STATES = frozenset({"queued", "running", "succeeded", "failed", "cancelled",
 # retiring a start that may have been accepted). Any other miss keeps the send rule (``replay_store_unproven``).
 NO_REPLAY = frozenset({"accepted_turn_without_run", "accepted_start_unbound", "accepted_start_store_mismatch",
                        "accepted_start_refused"})
+TOO_LARGE = "request_too_large"  # the ``refusal_code`` of an HTTP 413: the engine's body reader refused it unread
 
 
 class Lookup(NamedTuple):
@@ -135,7 +139,7 @@ def locate(gateway: Any, record: Dict[str, Any]) -> Lookup:
         status = int(getattr(exc, "status_code", 0) or 0)
         outcome = ("unsupported" if status == 501 or (status == 404 and exc.code == "http_404") else
                    "refused" if 400 <= status < 500 else "unavailable")
-        return Lookup(outcome, detail=f"{exc.code}: {exc}"[:500])
+        return Lookup(outcome, detail=f"{exc.code}: {exc}"[:500], facts={"refusal_code": TOO_LARGE} if status == 413 else None)
     return _validated(answer, record, thread_id, getattr(gateway, "engine_ref", None))
 
 
@@ -383,6 +387,85 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     return held, {**{key: value for key, value in receipt.items() if not (apart and key in ("store_id", "lookup_detail"))},
                   "action": action, "run_id": held.run_id, **found, **apart,
                   **({} if bound.durable else {"reason": "start_state_not_recorded"})}
+
+
+def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read: Dict[str, Any],
+                     still: Optional[Callable[[], bool]] = None) -> Tuple[Any, Dict[str, Any]]:
+    """Have the engine decide an UNCLAIMED start its lookup (READ) left unknown, for a caller that proved nobody is left to
+    send it (#5843): ``(custody, receipt)``, READ's own where nothing can be decided here.
+
+    "Not found" is true only now: the request may still be on its way. So the claim that plain create never had is issued
+    from its own body and key, which starts nothing, and settled at once. Refused, this store holds no work of the start
+    and refuses that request too, should it still arrive (it keeps a refusal for weeks). That closes the start, and nobody
+    here sends it again; its cost stays unknown, for the store may have forgotten a run that ended. Accepted after all, the
+    claim names the run. The controls, and STILL, the caller's own proof, are asked right before the decision, which cannot
+    be taken back. Only the store the start was recorded for can say so, and only of a thread's turn or a run in a scope of
+    its own: a registered folder is looked up by its path, which another project may have taken since.
+
+    A request over ``ENGINE_POST_BODY_BYTES`` that the engine refuses to read was never accepted: each release has had that
+    one bound, for a create and a lookup alike. Neither rule holds for a remote engine, which was sent a staged copy, not
+    this body."""
+    from ouroboros import delegate_engine_claims as claims
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_session_preparation import ENGINE_POST_BODY_BYTES, _post_body
+    from ouroboros.review_thread_continuity import thread_turn_request
+
+    if getattr(gateway, "stages_workspace", False):
+        return None, read
+    wire, thread, store = claims.wire, str(record["request"].get("_thread_id") or ""), claims._recorded_store(record)
+    body = thread_turn_request(record["request"]) if thread else dict(record["request"])
+    if read.get("refusal_code") == TOO_LARGE and len(_post_body(body)) > ENGINE_POST_BODY_BYTES:
+        return None, close_unclaimed(drive_root, gateway, record, "engine_" + TOO_LARGE, status_code=413,
+                                     basis="no engine release reads a request this large")
+    scope = body.get("scope") or {}
+    if (read["reason"] != "accepted_start_not_found" or not store or read.get("store_id") != store
+            or not (thread or scope.get("kind") != "project" or scope.get("ephemeral") is True) or not wire.served(gateway)):
+        return None, read
+    key = str(record["invocation_id"])
+    try:
+        issued = wire.issue(gateway, wire.TURN if thread else wire.RUN, thread or None, body, key)
+    except ClaudexorUnavailable as exc:
+        return None, {**read, "lookup_detail": f"{exc.code}: {exc}"[:500],
+                      "reason": "engine_claim_issue_refused" if 400 <= exc.status_code < 500 else "engine_claim_unsettled"}
+    claim = {name: issued[name] for name in claims._TUPLE}
+    if not claims._may_seal(drive_root, record, None) or (still is not None and not still()):
+        return None, {**read, "reason": "engine_claim_control_held"}
+    decision = claims._decided(gateway, claim, key) if claim["store_id"] == store else None
+    receipt = {**claim, **(decision or {})}
+    if receipt.get("status") in claims._CLOSED:
+        return None, close_unclaimed(drive_root, gateway, record, f"engine_claim_{receipt['status']}", receipt,
+                                     basis="a claim issued for this start after the engine did not know it")
+    if receipt.get("status") in claims._NO_HANDLE:
+        return None, {**read, "reason": "accepted_start_unbound", "claim_resolution": claims.resolution(receipt)}
+    if receipt.get("status") == "accepted" and (looked := claims._looked(gateway, claim, decision)).bindable:
+        return recover(drive_root, gateway, record, located=looked)
+    return None, {**read, "reason": "engine_claim_unsettled"}
+
+
+def close_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], reason: str, receipt: Optional[Dict[str, Any]] = None,
+                    *, unsent: bool = False, wait: bool = True, **proof: Any) -> Dict[str, Any]:
+    """Write the end of a start that has no claim, only while it is pending and no run names it (``delegate_engine_claims.
+    admits`` asks both again for a RECEIPT) and, with UNSENT, only while no sender entered it; one still unsent is never
+    closed on an engine's decision, which would say less than its own record does. Any other may have been sent, even more
+    than once (``start_sent``): what the engine says of its key and body holds for every send."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import delegate_engine_claims as claims
+    from ouroboros.delegate_invocation import snapshot, start_is_unsent
+
+    key, task = str(record["invocation_id"]), str(record["task_id"])
+    try:
+        with custody.actor_decision_lock(drive_root, task, wait=wait):
+            held, bound = snapshot(drive_root, [key])[key]
+            written = (not bound and (held or {}).get("state") == "pending" and start_is_unsent(held) is unsent
+                       and custody.emit(drive_root, custody.START_FAILED, {
+                           **claims.closing_facts(gateway, key, reason, held["request"]), **({} if unsent else {"start_sent": True}),
+                           **({claims.RECEIPT: receipt} if receipt else {}), **proof}))
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        log.warning("The closure of start %s was not recorded", key, exc_info=True)
+        written = False
+    return {"invocation_id": key, "task_id": task, **({"action": "invocation_closed", "reason": reason} if written else
+                                                      {"action": "invocation_retained", "reason": "engine_claim_close_not_recorded"}),
+            **({"claim_resolution": claims.resolution(receipt)} if receipt else {})}
 
 
 def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
@@ -883,7 +966,7 @@ def predecessor_alias_custody_valid(
 
 
 __all__ = ["APART", "Bound", "Lookup", "NO_REPLAY", "RUN_LOOKUP", "RUN_STATES", "TURN_LOOKUP",
-           "accepted_after_refusal", "apart_note", "bind_started", "binding", "bound_custody", "custody_lead",
-           "deferred_money", "ended_note", "held_apart", "known_end", "locate", "named_command",
+           "accepted_after_refusal", "apart_note", "bind_started", "binding", "bound_custody", "close_unclaimed", "custody_lead",
+           "decide_unclaimed", "deferred_money", "ended_note", "held_apart", "known_end", "locate", "named_command",
            "predecessor_alias_custody_valid", "prove_job_run_alias", "recorded_end", "recover", "saved_facts",
            "saved_start", "wait_words"]

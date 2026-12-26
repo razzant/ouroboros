@@ -1031,7 +1031,20 @@ test('context note uses the server projection, never catalogue arithmetic', () =
         'Window 1.1M tokens (set in Settings) · 984k usable for input');
     assert.match(modelContextNote({ context_window: 272000, max_context_window: 872000 }), /not known/);
     assert.match(modelContextNote(null), /not known/);
-    // A read that answered and named no window (Claude Code's source publishes none) points at this field; a read
+    // A window the sign-in's last reply stated names that reply's day; a typed one keeps its own words.
+    const replied = { tokens: 1000000, source: 'provider_metadata', from_reply: true, usable: 934464,
+        observed_at: new Date(2026, 11, 24, 12).toISOString() };  // the reader's own noon, in any time zone
+    assert.equal(modelContextNote({ window: replied }), 'Window 1M tokens (from a reply on 24 Dec) · 934k usable for input');
+    // Another language gets the line as one sentence, its names left out; never a translated part inside an English one.
+    speak(RUSSIAN);
+    modelContextNote({ window: replied, window_inheritance: { role: 'main', tokens: 1200000, limited_by_account: true } });
+    const asked = pendingMisses().filter((said) => /\{day\}|\{role\}/.test(said));
+    speak(ENGLISH);
+    assert.deepEqual(asked, ['Window 1M tokens (from a reply on {day}) · 934k usable for input · '
+        + '{role} is set to {window}; the reply stated a smaller one']);
+    assert.equal(modelContextNote({ window: { ...replied, observed_at: 'not a date' } }),
+        'Window 1M tokens (from a reply) · 934k usable for input', 'a day nobody can read makes it no word of the server');
+    // A read that answered and named no window (Claude Code before a reply has stated one) points at this field; a read
     // still under way or failed says only that the limit is not known.
     assert.equal(modelContextNote({ window: { tokens: 0 } }),
         'Context limit not known for this route. Enter it here and this role sizes its requests by it.');
@@ -1511,6 +1524,7 @@ test('after a refused pinned Ultrafast the page asks again, and the yes stands o
     };
     const fetched = { value: read('store-a', 'first') };
     const page = await rolePage(t, 'main', { ...MAIN_ON_CODEX, OUROBOROS_MODEL_ACCOUNTS: { main: 'home' } }, { fetched });
+    await page.editor.refreshCatalogs();  // the page also holds the sources, which name the engine store
     const asRead = page.editor.entry();
     page.editor.adoptCatalog(read('store-a', 'first'));
     await page.settle();
@@ -1523,7 +1537,9 @@ test('after a refused pinned Ultrafast the page asks again, and the yes stands o
     page.editor.invalidateAccountCatalog(refused);
     assert.equal(page.options().at(-1)[1], 'Ultrafast · not confirmed', 'nothing held of the scope confirms it meanwhile');
     page.editor.adoptCatalog(read('store-b', 'second'));
+    await page.editor.refreshCatalogs({ force: false });  // the page's own read after the refusal: only what it lacks
     await page.settle();
+    assert.equal(page.options().at(-1)[1], 'Ultrafast', 'the scope answers again under the store the reread sources name');
     assert.equal(page.editor.ultrafastUnasked(asRead), true, 'the yes was for the identity the server refused');
     assert.equal(await page.editor.confirmUltrafast(), true);
     assert.deepEqual(JSON.parse(page.editor.entry().tierBinding).slice(2), ['home', 'store-b', 'second-home']);
@@ -2326,6 +2342,48 @@ test('Main on Claude Code says whose limits it spends, its conditions folded in 
     assert.deepEqual([note(light), note(setup)], [null, null]);
 });
 
+test('what only the recovering engine refused is no failed read: it is said calmly, with no press, and read again later', async (t) => {
+    const refusal = { items: [], model_sources: [], errors: [{ provider_id: 'claudexor', source_id: '', code: 'daemon_recovery_only', error: 'recovery only' }] };
+    const engine = (servingMode) => ({ daemon: { state: 'running', servingMode } });
+    const AWAITED = 'Subscription models are read here once Claudexor is ready.';
+    const options = (page) => page.host.querySelector('[data-model-role-source]').innerHTML;
+    for (const only of [true, false]) {
+        const store = { snapshot: engine('recovery_only'), error: '', accountsKnown: false, subscribe: () => () => {} };
+        let answer = refusal;
+        const page = await readsPage(t, MAIN_ON_CODEX, { only, ...(only ? {} : { slots: ['main'] }), store, answer: () => answer });
+        assert.equal(page.status(), AWAITED, 'once, though the sources and the row\'s own list were both refused');
+        assert.equal(page.retry().hidden, true, 'the engine would refuse the press');
+        assert.doesNotMatch(options(page) + page.status(), /could not be read|Read again/);
+        // The status is lost, or the engine serves and the reads it refused were not made again yet: nothing promises
+        // a read by itself, and the press stands.
+        for (const [snapshot, error] of [[engine('recovery_only'), 'HTTP 502'], [engine('normal'), '']]) {
+            Object.assign(store, { snapshot, error });
+            page.editor.adoptCatalog({});
+            assert.doesNotMatch(options(page) + page.status(), /are read here/);
+            assert.match(page.status(), /could not be read/);
+            assert.equal(page.retry().hidden, false);
+        }
+        store.error = '';
+        // The engine serves and the reads answer: the line has nothing left to say of them.
+        store.snapshot = engine('normal');
+        answer = CODEX_TIERS;
+        await page.editor.refreshCatalogs({ force: true });
+        assert.doesNotMatch(page.status(), /are read here/);
+        // Another failure during a recovery is a failure still.
+        store.snapshot = engine('recovery_only');
+        answer = { ...refusal, errors: [{ ...refusal.errors[0], code: 'catalog_unavailable', error: 'broken' }] };
+        await page.editor.refreshCatalogs({ force: true });
+        assert.match(page.status(), /Subscription sources could not be read/);
+        assert.equal(page.retry().hidden, false);
+        page.close();
+    }
+    // A role on an API model reads its own list, and its source list names what is still to be read.
+    const api = await readsPage(t, { OUROBOROS_MODEL: 'openai::m' }, { answer: () => refusal,
+        store: { snapshot: engine('recovery_only'), error: '', accountsKnown: false, subscribe: () => () => {} } });
+    assert.match(options(api), new RegExp(AWAITED));
+    assert.doesNotMatch(options(api), /press Read again/);
+});
+
 // A Claude Code turned on that this engine does not have yet is not in the source list: Main's page says the next step
 // from the status alone, so a list not read hides nothing, and follows the reads made anyway.
 test('Main says what a Claude Code turned on still waits for, before and after the list is read, and only there', async (t) => {
@@ -2353,11 +2411,18 @@ test('Main says what a Claude Code turned on still waits for, before and after t
     page.reads.length = 0;
     page.now(engine(true, { servingMode: 'recovery_only' }));
     assert.deepEqual(page.said(), ['muted', 'Claude Code is turned on. Claudexor is still recovering after its start. '
-        + 'Its model sources are read here when it is ready.']);
+        + 'What it offers is read here once it is ready.']);
+    list = { items: [], model_sources: [], errors: [{ provider_id: 'claudexor', source_id: '', code: 'daemon_recovery_only', error: 'recovery only' }] };
+    await page.editor.refreshCatalogs({ force: true });
+    assert.deepEqual([page.said(), page.status()], [null, 'Subscription models are read here once Claudexor is ready.'], 'one sentence says the wait');
+    page.now(engine(false, { servingMode: 'recovery_only' }));
+    assert.equal(page.said()[0], 'warn', 'a choice the running engine does not have is said all the same');
+    page.reads.length = 0;
     page.now(engine(true, { servingMode: 'recovery_only' }), 'HTTP 502');
     assert.match(page.said()[1], /Could not read Claudexor’s status\. Claude Code availability is unknown\.$/);
     assert.deepEqual([page.reads, page.changes()], [[], 0], 'the step follows the status, reads nothing and changes no draft');
     page.now(engine(true));
+    list = without;
     await page.editor.refreshCatalogs({ force: true });
     assert.deepEqual(page.said(), ['warn', 'Claude Code is turned on. Claudexor was started with Claude Code on but lists no '
         + 'Claude Code models. Check its version in Settings › Accounts and keys › Claude Code.']);

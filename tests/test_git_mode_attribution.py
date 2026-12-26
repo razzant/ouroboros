@@ -2,12 +2,13 @@
 import copy
 import hashlib
 import os
-import subprocess
 
 import pytest
 
 from ouroboros import mutation_attribution as attribution
+from ouroboros import tree_reading
 from ouroboros.task_results import load_task_result, write_task_result
+from ouroboros.tools import shell_process
 from tests.test_mutation_attribution import _git, _repo
 from tests.test_predecessor_mutation_handoff import _previous, _source, _start
 
@@ -72,15 +73,16 @@ def test_git_mode_capture_is_batched_and_read_only(tmp_path, monkeypatch):
     for path in paths[2:]:
         (root / path).write_text("new\n", encoding="utf-8")
     index_before = hashlib.sha256((root / ".git/index").read_bytes()).hexdigest()
-    calls, run = [], subprocess.run
+    # The one start every host Git read goes through, on each system: how it then makes the process is its own matter.
+    calls, start = [], shell_process.contained_popen
 
-    def observe(argv, **kwargs):
-        calls.append(argv)
-        return run(argv, **kwargs)
+    def observe(popen, argv, *args, **kwargs):
+        calls.append(argv[1:])
+        return start(popen, argv, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", observe)
-    fingerprints = attribution._git_path_fingerprints(root, paths)
-    assert len(calls) == 2, "one config and one index read, independent of path count"
+    monkeypatch.setattr(shell_process, "contained_popen", observe)
+    fingerprints = attribution.git_path_fingerprints(root, paths)
+    assert [call[0] for call in calls] == ["config", "ls-files"], "one config and one index read, whatever the path count"
     assert all(row["sha256"] and row["git_mode"] == "100644" for row in fingerprints.values())
     assert hashlib.sha256((root / ".git/index").read_bytes()).hexdigest() == index_before
 
@@ -93,7 +95,7 @@ def test_indexed_symlink_mode_matches_git_on_a_regular_file(tmp_path):
     blob = _git(root, "hash-object", "-w", "link")
     _git(root, "update-index", "--add", "--cacheinfo", f"120000,{blob},link")
     link.write_text("dirty.txt", encoding="utf-8")
-    fingerprint = attribution._git_path_fingerprints(root, ["link"])["link"]
+    fingerprint = attribution.git_path_fingerprints(root, ["link"])["link"]
     assert fingerprint["kind"] == "file" and fingerprint["git_mode"] == "120000"
     _git(root, "add", "--", "link")
     assert _git(root, "ls-files", "--stage", "link").startswith("120000 ")
@@ -169,16 +171,16 @@ def test_foreign_mode_change_is_visible_at_current_and_terminal_comparison(tmp_p
 
 def test_unknown_mode_cannot_authorize_a_regular_file_transfer(tmp_path, monkeypatch):
     root, data = _previous(tmp_path)
-    run_git = attribution._run_git
+    bounded_git = tree_reading.bounded_git
 
-    def unreadable_index(path, *args):
-        if args[0] == "ls-files":
-            raise RuntimeError("index unavailable")
-        return run_git(path, *args)
+    def unreadable_index(path, *args, **options):
+        if args[:2] == ("ls-files", "--stage"):  # the modes only: the changed files are listed as ever
+            raise tree_reading.TreeUnlisted("index unavailable")
+        return bounded_git(path, *args, **options)
 
-    monkeypatch.setattr(attribution, "_run_git", unreadable_index)
-    terminal = attribution.record_terminal_mutation_candidates(data, "previous")
+    with monkeypatch.context() as patch:
+        patch.setattr(tree_reading, "bounded_git", unreadable_index)
+        terminal = attribution.record_terminal_mutation_candidates(data, "previous")
     assert terminal["terminal_candidate_snapshot"]["surfaces"][0]["candidate_fingerprints"]["clean.txt"]["git_mode"] is None
-    monkeypatch.setattr(attribution, "_run_git", run_git)
     _start(data, root, "successor", _source())
     assert attribution.attributed_git_candidates(data, "successor", root)["candidates"] == []

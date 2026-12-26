@@ -331,3 +331,17 @@ def test_nested_rollup_scope_rule(tmp_path, monkeypatch, rollup, swarm, keeps_ow
     assert result['accounted_upper_bound_usd_with_children'] == rollup
     assert result['cost_presentation'] == (own['cost_presentation'] if keeps_own else None)
     assert result['accounted_upper_bound_usd'] == 0
+
+
+@pytest.mark.parametrize('spends, expected', [((None,), None), ((0.0,), 0.0), ((None, 3.5), 3.5)])
+def test_the_snapshot_before_synthesis_invents_no_zero_for_an_unpriced_tree(tmp_path, spends, expected):
+    from types import SimpleNamespace
+    from ouroboros.post_task_synthesis import _pre_synthesis_usage_snapshot
+    from ouroboros.usage_accounting import record_subscription_session
+
+    for number, spend in enumerate(spends):
+        record_subscription_session(f'run-{number}', drive_root=tmp_path, route='test',
+                                    task_id='root', root_task_id='root', spend_usd=spend)
+    snapshot = _pre_synthesis_usage_snapshot(
+        SimpleNamespace(drive_root=tmp_path), {'id': 'root', 'root_task_id': 'root'}, {})
+    assert snapshot['accounted_upper_bound_usd_with_children'] == expected

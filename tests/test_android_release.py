@@ -134,7 +134,7 @@ def test_android_ci_is_fork_safe_and_experimental_for_publication():
     workflow = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     validation = workflow.split("  android-test:", 1)[1].split("  android-build:", 1)[0]
     release = workflow.split("  android-build:", 1)[1].split("  release-preflight:", 1)[0]
-    publication = workflow.split("  release:\n", 1)[1]
+    publication = workflow.split("  release:\n", 1)[1].split("\n  # ─", 1)[0]
     assert "secrets." not in validation
     assert "--create-development-key" in validation
     assert "python -m pytest android/tests tests/test_android_release.py" in validation

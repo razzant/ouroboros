@@ -481,3 +481,20 @@ test('a slow upload\'s reduced or paused picture is one quiet line in every view
         assert.equal(h.$('.call-state').textContent, 'The connection is too slow to send live audio');
     } finally { h.done(); }
 });
+
+test('Try again starts without the talk of the call that failed', async () => {
+    const h = harness();
+    const said = () => [h.$('.call-state').textContent, h.$('.call-sub').textContent];
+    try {
+        await new Promise(done => setImmediate(done));  // the call's stylesheet counts as loaded
+        h.set({ state: 'live', turn: 'answering' });
+        h.capsule.cut();
+        assert.deepEqual(said(), ['Listening', '']);
+        h.set({ state: 'failed', code: 'socket_silent', turn: 'idle' });
+        h.set({ state: 'permission', code: '' });  // straight from the failure's sheet
+        h.set({ state: 'live' });
+        assert.deepEqual(said(), ['Listening', 'Speak whenever you’re ready']);
+        h.capsule.caption({ speaker: 'owner', item_id: 'q', text: 'A synthetic', final: false });
+        assert.deepEqual(said(), ['Listening', 'You’re speaking']);
+    } finally { h.done(); }
+});

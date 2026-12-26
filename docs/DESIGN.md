@@ -1728,21 +1728,21 @@ Reviews in their actual nodes.
 The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint; nothing follows the mark, no caret or ⋯: the capsule itself opens the list. A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
 A work comprises a request, its Continue episodes and live subagents, delegated runs or post-answer upkeep. Bar, work list, sidebar, cards and tray render the server's state; a nested card shows its own member and external work. Activity uses the chip's queue words and the work's controls, never raw codes. Parked helpers, and helpers asleep with nothing left to wake them, close when an ended root's tree falls quiet; a live member can keep them resumable and amber visible. Without a projected state (e.g. Main's owner-action message or an old card), map the recorded census phase through the table pinned to `mark_of`. Show an owner move only on `can_resume`, `requires_owner_action` or the card's own question. The room says its busiest work:
 working, then queued, waiting, paused, and its mark is the server's status mark
-(Status marks): moving dots while anything in it runs (a paused work's finishing review too), still dots while it queues or waits on
-something that ends by itself, two bars while paused, a faint ring when
-unconfirmed. While something waits for the owner the mark is amber (Status marks)
-beside the room's word; a Pause is not the owner's turn. On a narrow bar a question waiting for the owner's answer is
+(Status marks), moving while anything in it runs (a paused work's finishing review too).
+While something waits for the owner the mark is amber beside the room's word; a Pause is not the owner's turn. On a narrow bar a question waiting for the owner's answer is
 the question glyph in the amber dot's place, in the same hue; moving dots keep their shape and an action keeps the dot. What waits is the server's `turn`: a question
 a task stands on (`question`), one still unanswered while its work goes on or after it ended
 (`open_question`: the set Main's pill counts, kept across a read that does not vouch against it), an owner
-action. At rest `Online` keeps its green dot, a status sentence's own, or shows the amber one. Only what the
+action. Only what the
 client alone knows lies over the server's mark: `Reconnecting…` (a ring; `· server answers`
 once the core answered and a later attempt still failed: an observation, never a cause),
 `Updating…` (a ring) after 300 ms of history recovery, the owner's own unconfirmed send and the
 owner's own Stop press (moving), and `Starting…` with the boot phases that refine it
-(no work mark; the owner's amber stays). The transcript's typing bubble shows only while the room's work moves and
-no card speaks for it. The title
+(no work mark; the owner's amber stays). The title
 ellipsizes first, and a new word never moves a neighbour or resizes the bar.
+The transcript's typing bubble stands under the owner's last message, unless it is in doubt, until its own work
+puts words, a question or its card there; another work's card never hides it. Its dots move in a live chip's ink
+with that work, else stand grey. Work that answers no message here shows it only while no card runs.
 Pressing the status, or ↓/↑ on it, opens that
 room's work and only that room's as one floating list under the bar's capsules, the same in every
 room (an opaque sheet starting at the status, up to the last control or one reading column, whichever is narrower): one row per work, the owner's unconfirmed sends, and unfinished cards an
@@ -1786,7 +1786,7 @@ work. A landing closes the list; it stays open during the lookup and describes a
 absence, move to another room or failed read in Details. `View question`,
 at its row's end or under its words in a narrow list, goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
 row links one, and each further one, one whose work is unconfirmed, or one no listed work holds, has its own row,
-named by the question's first words (`Question` when its row carries none, as Main's own does) under its card's status word; that row's name goes to the question too. A row offers exactly the
+named by the question's first words (`Question` when its row carries none) under its card's status word; that row's name goes to the question too. A row offers exactly the
 controls the server lists for its work, each at its exact task, on the shared
 task controls: Stop ends the whole work (every episode still running, the newest
 first), `Stop earlier attempt` only what earlier attempts left running, and
@@ -2127,7 +2127,7 @@ A task that cannot continue without the owner is one System message in the feed,
 
 Work a Panic stopped comes back only by choice: one System message, `Stopped by Panic`, names every room's such work from the host's census of saved work, each with a check box, none chosen, and the `Stop…` its card had. `Choose all N` counts the rows a read offers now; it and `nothing waits` stand only on today's census saying its list is whole. The host's own word that it is not stands until a read says it is, after the last answer and through a missing read; with no row read Main holds no message: a host still starting is said by its bar's `Starting…`, a saved queue not in the host's custody is quiet (and withdraws a toast standing), and a ready host's failed census read is one toast per episode, claiming no Panic, stop or work, its Retry a read that says so again when the list still is not whole; a host that gives no reason, or one the page does not know, is judged by its word alone. It stands until a whole read or a quiet reason withdraws it, and Main left and returned to, or the tab reloaded, shows it again only on a ready host's fresh word. One the person closed stays closed for that run of the host, whole reads and quiet reasons included; the host's next run tells it again. A host silent on it is taken as neither. `Resume N selected` sends each chosen work's own Resume once, in census order, with the stop it was chosen under; each row says that stop's answer (accepted in its door's words, which is not running; refused in the host's; changed since chosen; no answer, never retried), an answer about a stop since changed reads as the earlier one's, and what was not chosen stays stopped. A work's Stop stands while its card grants it, whatever its Resume answered, and waits only for its own answer. Opening, reconnecting and repainting send nothing; the pill counts the message as one action and lands on its first box. It replaces only an owner-action card offering just that Resume; a card for anything else (a spending limit, a restart, model access) and a work the list cannot name keep their own.
 
-One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture (on his card, for a Project's) turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
+One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. The sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). A press goes straight to a single one; several open as a list, a sheet like Model's: a row for each, oldest first under its day (a question's first line; a work and what it needs), leads to its card. The card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act, and never presses it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
 
 A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, so the press moves no line. At a rest the box opens where that moves no line read; shown, a box the record fits closes to it on the sheet curve first (at once under reduced motion), and a longer record scrolls in it. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
 
@@ -2759,6 +2759,10 @@ voice… lists Automatic (a voice on this device) and every voice, "On
 this device" only when the browser marks it local, otherwise "Online voice".
 
 Live Conversation keeps the glass wave, phone controls and collapsed transcript.
+The call's status line says "Speaking" from an answer's first sound to its end,
+pauses included; after about a second of silence inside it, a person who talks
+is shown instead. An interruption shows in the next frame. The clock and the
+start of the wave keep their place as the speaker changes.
 Talk occupies empty Send only when Calls (beta) is enabled and the server confirms
 the selected engine is loaded and its credential grants are current. Until a page's
 first read answers, the answer this device last got stands from the first frame; a
@@ -3609,12 +3613,12 @@ mark of its source and `Source · how it pays`, and a chevron; one line under th
 running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
 role of a list (Other work) is a row: its name over what it does, its value at the end.
 
-**No page-wide Save, no page draft.** Switches (including entries'), strips and choices write on press; typed
-values write on leaving the field. The line shows `Saved`, the prior value and `Undo` (secrets: `Saved` only).
-It names delays from the server: next model call or wake, new tasks (and the next owned Claudexor start), app or
-local model restart. Pending restart shows both values. A refusal keeps the typed text and says why. Raising
-Access, lowering a Safety level, opening to the network, turning automatic grants on, updating the local runtime
-past the verified version and removal ask first. Multi-field editors, a choice over a whole list (§5 “List
+**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur.
+Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy elsewhere even
+if a read replaces a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
+owned Claudexor start), app or local model restart. Pending restart shows both values. Refusal keeps text and
+says why. Ask before raising Access, lowering Safety, opening to the network, enabling automatic grants,
+updating the local runtime past the verified version or removing. Multi-field editors, whole lists (§5 “List
 editors”) and the owner's rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
@@ -3720,7 +3724,7 @@ app. It never claims approval. Missing promised output, unresolved work, deliver
 uncertainty and unmet or unknown review obligations remain material. This phone
 projection never shortens full card reasons or rewrites outcomes. The status-only
 Main mirror follows the toggle too, but preserved intermediate content does not.
-Ordinary replies, files and questions remain independent. Telegram's Silent Mode sends replies, the final answer and progress, the host's typed technical notes included, without sound and never merges authored messages: only a progress note replaces the progress note before it, and questions, files and problems (a typed incident among them) keep their sound (owner decision 27.10: keep every message, muted). An answer to a question card, tapped or written, is confirmed in that card by the host's record and delivery; only a conflict, an error or a card that could not be updated adds a message (owner decision 27.10: the card confirms, a message says only a problem). A refused request is told once, replying to the owner's message: its target and the host's reason, then any choice of target and the files not attached. Telegram shows the web's System row for it only when no acknowledgement carried the reason; that row answers the owner's message, or none, never the origin of the task it names. An accepted request stays silent. Unrecoverable old mirrors keep their text rather than guessing it is status-only. There is no new mode, cross-channel deduplication or retroactive rewrite.
+Ordinary replies, files and questions remain independent. Telegram's Silent Mode sends replies, the final answer and progress, the host's typed technical notes included, without sound and never merges authored messages: only a progress note replaces the one before it, and questions, files, problems (a typed incident among them) and a reply that waits for the owner keep their sound (owner decision 27.10: keep every message, muted). An answer to a question card, tapped or written, is confirmed in that card by the host's record and delivery; only a conflict, an error or a card that could not be updated adds a message (owner decision 27.10: the card confirms, a message says only a problem). A refused request is told once, replying to the owner's message: its target and the host's reason, then any choice of target and the files not attached. Telegram shows the web's System row for it only when no acknowledgement carried the reason; that row answers the owner's message, or none, never the origin of the task it names. An accepted request stays silent. Unrecoverable old mirrors keep their text rather than guessing it is status-only. Channels are not deduplicated.
 
 **Telegram typing means a reply is being prepared for that chat.** It is a
 native header cue, not a notification. While a reply the owner asked for is
@@ -3738,11 +3742,14 @@ timer- or mail-only wait, a
 run queued or paused on its own question, Pause or Stop now renews nothing; a
 handed-off answer stops the subagents too, and background work nobody asked for
 and unknown state never count. The chat has no card to say why it fell silent, so
-when a minute of redials does not bring the model back, a reply asked for in
-Telegram says there, and only there, that it waits, and once more that the model
-answers; a shorter break says nothing. An action already sent when the answer leaves
-may still be accepted after it, and Telegram may show the last action for up
-to five seconds more; no message, card, percentage or Stop button is added.
+a reply asked for in Telegram says there, and only there, what it waits for (a
+quota and its reset, a sign-in, a connection, an engine) and what the owner can
+do: at once when it needs the owner or is to last a minute or more, else after a
+minute. In a wait already told, a new step is said at once, another cause or a
+later reset once it has lasted a minute, or at once before an outage's long pause;
+and once that the model answers. Only the owner's private chat names the account
+to sign in to. An action sent as the answer leaves may land after it, and Telegram
+may show it for five seconds; no message, card, percentage or Stop button is added.
 
 **When the client runs.** Notifications are a property of a running client, and
 there is no push channel. On the desktop the Telegram bridge runs inside the same
@@ -3754,8 +3761,7 @@ on, its event notifies whether or not the window has focus and whether or not
 the relevant chat is open. A Project's question reaches the owner even when that
 Project was never opened in this session — which is the whole point, and the
 reason the subscription belongs to the client rather than to a room. That is
-deliberate for the first version: we measure how it feels before adding clever
-exceptions.
+deliberate: we measure how it feels before adding exceptions.
 
 **Two authorities, one surface.** Every category is one of two kinds:
 
@@ -3775,10 +3781,10 @@ is stated below.
 *LLM-first* costs no extra model call and needs no new host field: the signal is
 that Ouroboros already chose to speak outside its answer
 (`send_user_message`) or to ask something optional. The decision to send is the
-mind's; the client only carries it. Stated precisely because the tool contract
-asks for such a message at the START of long work as well: this category means
-"Ouroboros said something while working", not a claim that it weighed whether
-to interrupt you. Judge it by use and turn it off if it is too chatty.
+mind's; the client only carries it. The tool contract asks for such a message at
+the START of long work as well, so this category means "Ouroboros said something
+while working", not that it weighed whether to interrupt you. Judge it by use and
+turn it off if it is too chatty.
 
 **What never notifies.** Progress, a transient failure, one tool's error and a
 reviewer's finding are not notifications; they stay in the transcript. A child
@@ -3846,8 +3852,7 @@ toast, without the launcher's balloon, Dock mark or window raise.
 **Each open window is its own client.** Settings, permission and the
 duplicate-collapsing that keeps one event to one notification all belong to one
 running page. Two windows of the same device — the desktop shell and a browser
-tab — are two clients and can each notify for the same event. That is the
-honest consequence of per-client settings, not a bug we have hidden.
+tab — are two clients and can each notify for the same event.
 
 **Click goes to the source.** A notification opens the question or the result it
 is about (a toast: Open) — the Project room and the exact question when it
@@ -3876,8 +3881,7 @@ window is never raised by an alert: Windows may show a silent indicator banner,
 macOS marks and bounces the Dock icon; the indicator or Dock opens the window.
 With browser notifications allowed, the page asks this bridge first because a
 browser click cannot unhide the window. A visible window keeps the browser banner.
-Attention cues prove no system delivery; unsupported and legacy launchers fall
-back as described above.
+Attention cues prove no system delivery.
 
 **Settings.** The controls are **Settings → Notifications**, stored per address: the desktop window and each browser keep their
 own, another port starts from the defaults, and nothing reaches the server. Under Sound,
@@ -3886,15 +3890,15 @@ fallback requires a client that can report positive system permission and sound
 settings (currently macOS); elsewhere the control affects Preview only. Moving
 it is silent; **Preview tone** explicitly plays the chosen tone, even without
 notification permission, but not with Sound or notifications off. A test
-button is the honest way to see what this system actually does with a
-notification, including a denied permission, and in the desktop app it is the
+button shows what this system actually does with a notification, a denied
+permission included, and in the desktop app it is the
 gesture that lets the system ask. The status line names the surface this client
 is using — the system's notifications, a browser banner or the in-app toast —
 keeps the system's permission apart from what became of the last alert (taken,
 unconfirmed or fallen back), and names a missing desktop method without
 prescribing an update or reinstall.
 
-**Known limits of this version**, stated rather than discovered later:
+**Known limits:**
 
 - A task retried under the same id has one conclusion as far as notifications
   are concerned; a second terminal for that id stays quiet.
@@ -3909,8 +3913,7 @@ prescribing an update or reinstall.
   first observed frame is its terminal — it would notify once.
 - An event that happens while the socket is down never rings: reconnect replays
   history, and history is deliberately silent.
-- On Windows a click opens the newest balloon's source whichever entry was
-  clicked, and a balloon stays in Windows' list at most until the app quits;
+- On Windows a balloon stays in Windows' list at most until the app quits;
   nothing is shown again. An exit removes the icon within a bounded wait: a
   shell that does not confirm in time can leave it until the pointer passes,
   and an updated launcher's own icon can briefly appear beside it.

@@ -51,6 +51,8 @@ DURATIONS_ENV = "OUROBOROS_CI_DURATIONS"
 # The owner's persisted table (ouroboros.test_evidence.TEST_DURATIONS_ENV spells the same key): read for weights when
 # CI's table is absent, and brought up to date by every owned session at its end (`record_session_durations`).
 TEST_DURATIONS_ENV = "OUROBOROS_TEST_DURATIONS"
+# The default lanes' shards that a CI run planned, as ci.yml's `shard-plan` lists them: "Linux:4 Windows:8 macOS:4".
+PLANNED_SHARDS_ENV = "OUROBOROS_CI_PLANNED_SHARDS"
 
 
 def write_json(path: Path, value) -> None:
@@ -366,7 +368,7 @@ def _ui_times(directory: Path, data: dict) -> dict:
     return times
 
 
-def collect_durations(root: Path, *, run_id: str, sha: str) -> dict:
+def collect_durations(root: Path, *, run_id: str, sha: str, planned: str = "") -> dict:
     """One run's weight table for the shards of later runs (tests/default_lane.py, tests/browser_lane.py).
 
     Integer milliseconds, keys sorted: per test FILE and system, the setup, call and
@@ -381,8 +383,14 @@ def collect_durations(root: Path, *, run_id: str, sha: str) -> dict:
     (their time lies within their test's call) are left out. Of one pass (system, lane,
     shard) the highest run attempt counts, then the larger projection (for UI, the more
     nodes timed), then the first path, so a projection downloaded twice counts once.
+
+    ``planned`` names the run's shards ($OUROBOROS_CI_PLANNED_SHARDS). Unless every one
+    of them left both its passes, each with a report of every test assigned to it,
+    `platforms` stays empty: the next plan takes the newest table's file times whole
+    (scripts/ci_shard_plan.py), and a part of them, after a red download or a killed
+    shard, must not displace the last complete ones.
     """
-    chosen = {}
+    chosen, passes = {}, set()
     for directory, dirs, files in os.walk(root):
         dirs[:] = sorted(name for name in dirs if not ROUND_DIR.fullmatch(name))
         directory = Path(directory)
@@ -400,15 +408,25 @@ def collect_durations(root: Path, *, run_id: str, sha: str) -> dict:
                      if isinstance(data.get(key), dict)), None)
         if lane is None and directory.name not in ("parallel", "serial"):
             continue
+        key = (system_of(data), lane or directory.name, str(data[lane].get("shard")) if lane else "")
         measured = _ui_times(directory, data) if lane == "ui_browser" else data["reports"]
+        if lane and lane != "ui_browser":
+            if set(data[lane].get("assigned") or ()) - {row["nodeid"] for row in measured}:
+                continue  # Broken off: a test assigned to it has no report.
+            passes.add(key)  # Also a pass that was given no test: a shard may hold none of its kind.
         if not measured:
             continue
         identity = data.get("github") if isinstance(data.get("github"), dict) else {}
         attempt = identity.get("run_attempt")
         rank = (int(attempt) if isinstance(attempt, str) and attempt.isdecimal() else 0, len(measured))
-        key = (system_of(data), lane or directory.name, str(data[lane].get("shard")) if lane else "")
         if key not in chosen or rank > chosen[key][0]:
             chosen[key] = (rank, measured)
+    lacking = [f"{name} shard {shard}/{count}" for name, _, count in (spec.partition(":") for spec in planned.split())
+               for shard in range(1, int(count) + 1)
+               if not {({"macOS": "darwin"}.get(name, name.lower()), lane, str([shard, int(count)]))
+                       for lane in ("default_parallel", "default_serial")} <= passes]
+    if lacking:
+        print(f"::notice::no whole proof of {', '.join(lacking)}: this run's table carries no file times.")
     files, nodes = {}, {}
     for (name, lane, _), (_, measured) in chosen.items():
         if lane == "ui_browser":
@@ -425,17 +443,18 @@ def collect_durations(root: Path, *, run_id: str, sha: str) -> dict:
 
     def milliseconds(totals):
         return {key: round(totals[key] * 1000) for key in sorted(totals)}
-    return {"format": 1, "platforms": {name: milliseconds(files[name]) for name in sorted(files)},
+    return {"format": 1, "platforms": {} if lacking else {name: milliseconds(files[name]) for name in sorted(files)},
             "source": {"run_id": run_id, "sha": sha}, "ui_nodes": milliseconds(nodes)}
 
 
 def durations_command(args) -> int:
-    table = collect_durations(args.evidence_root, run_id=args.run_id, sha=args.sha)
+    table = collect_durations(args.evidence_root, run_id=args.run_id, sha=args.sha,
+                              planned=os.environ.get(PLANNED_SHARDS_ENV, ""))
     write_json(args.out, table)
     counts = [f"{name} {len(files)} files" for name, files in table["platforms"].items()]
     print(f"DURATIONS run {args.run_id}: " + ", ".join(counts + [f"{len(table['ui_nodes'])} UI nodes"]))
     if not counts and not table["ui_nodes"]:
-        print("::warning::no default or UI lane pass was found; the table weighs nothing.")
+        print("::warning::no whole default lane and no UI lane pass was found; the table weighs nothing.")
     return 0
 
 

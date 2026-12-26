@@ -99,7 +99,7 @@ function outputLatency(context) {
 export class CallSession {
     constructor({ chatId, env = globalThis, open = openLiveConversation, model = () => null,
         socket = path => liveConversationSocket(path), changed = () => {}, caption = () => {},
-        level = () => {}, settled = () => {}, notice = () => {}, admitted = () => {} }) {
+        level = () => {}, arrived = () => {}, flushed = () => {}, settled = () => {}, notice = () => {}, admitted = () => {} }) {
         this.chatId = chatId;
         this.env = env;
         this.open = open;
@@ -108,6 +108,8 @@ export class CallSession {
         this.changed = changed;
         this.caption = caption;
         this.level = level;
+        this.arrived = arrived;
+        this.flushed = flushed;
         this.settled = settled;
         this.notice = notice;
         this.admitted = admitted;
@@ -324,7 +326,9 @@ export class CallSession {
     onAudio(data) {
         if (data.type === 'error') { this.fail('audio_failed', { detail: String(data.reason || '') }); return; }
         if (data.type === 'level') {
-            this.level({ mic: levelFromRms(data.mic), out: levelFromRms(data.out), playing: Boolean(data.playing),
+            // Measured before the worklet met the flush: what it played is cut already, its microphone half still counts.
+            const cut = newerEpoch(this.epoch, data.epoch);
+            this.level({ mic: levelFromRms(data.mic), out: cut ? 0 : levelFromRms(data.out), playing: Boolean(data.playing) && !cut,
                 latency: outputLatency(this.context) });
             return;
         }
@@ -358,6 +362,7 @@ export class CallSession {
             const item_id = this.items.get(frame.stream);
             if (!item_id) throw new Error('Playback arrived without its speech item.');
             this.node.port.postMessage({ type: 'audio', ...frame, item_id }, [frame.pcm.buffer]);
+            this.arrived();
             return;
         }
         if (typeof data !== 'string') throw new Error('The server sent an invalid call message.');
@@ -413,6 +418,7 @@ export class CallSession {
         this.epoch = epoch;
         this.items.clear();
         this.node?.port.postMessage({ type: 'flush', epoch });
+        this.flushed();
     }
 
     roomFinished(frame) {
@@ -504,11 +510,13 @@ export function mountCall({ page, chatId, env = globalThis, ws = null, label = (
         changed(view) {
             if (destroyed) return;
             composer.dataset.callActive = String(view.active);
-            light.setActive(view.active); capsule.render(); entry?.changed();
+            light.setActive(view.active); light.turn(view.turn); capsule.render(); entry?.changed();
         },
         caption(msg) { cards.update(msg); capsule.caption(msg); },
         admitted(callId) { if (!destroyed) cards.admit(callId); },
         level(levels) { light.level(levels); },
+        arrived() { light.arrived(); },
+        flushed() { if (light.cut()) capsule.cut(); },
         settled(view) { cards.finish(); onSettled(view); },
         notice(message) { if (!destroyed) showToast(message, 'warning'); },
     });

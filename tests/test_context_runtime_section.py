@@ -77,8 +77,8 @@ def test_an_install_with_nothing_to_show_has_no_schedule_block(tmp_path):
     assert "scheduled_tasks" not in runtime()
     idle = {"id": "idle", "enabled": False, "trigger": {"type": "cron", "expr": "0 9 * * *"}}
     path.write_text(json.dumps({"tasks": [history, idle]}), encoding="utf-8")
-    assert runtime()["scheduled_tasks"] == {"standing": [], "attention": [], "one_shots": [], "omitted_count": 0,
-                                            "inactive_standing_count": 1, "pointer": "manage_schedules(action='list')"}
+    assert runtime()["scheduled_tasks"] == {"standing": [], "one_shots": [], "attention": [],
+                                            "switched_off_count": 1, "pointer": "manage_schedules(action='list')"}
 
 
 @pytest.mark.parametrize("enforcement", ["blocking", "advisory"])
@@ -215,6 +215,39 @@ def test_runtime_section_workspace_rule_preserves_system_review_commit_authority
     assert "explicit typed root/cwd" in rule
     assert "self-review/commit tools remain available" in rule
     assert "self-review/commit tools are unavailable" not in rule
+
+
+def test_runtime_section_of_an_installed_package_says_its_program_folder_is_read_only(tmp_path, monkeypatch):
+    """Its installer owns the program's files: external work is told so instead of offered self-commit there, the
+    filesystem map does not call ``system_repo`` writable, and a separate checkout or project keeps its own root."""
+    from ouroboros import launch_roots
+    from ouroboros.tools.registry import ToolContext
+
+    env = _make_health_env(tmp_path)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    package = tmp_path / "site-packages" / launch_roots.PACKAGE_FOLDER
+    (package / "ouroboros").mkdir(parents=True)
+    (package / "ouroboros" / "launch_roots.py").write_text("# installed by a wheel\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    task = {"id": "task-1", "type": "task", "workspace_root": str(workspace), "workspace_mode": "external"}
+
+    def section(program):
+        ctx = ToolContext(repo_dir=workspace, system_repo_dir=program, drive_root=tmp_path / "data",
+                          workspace_root=workspace, workspace_mode="external")
+        return json.loads(build_runtime_section(env, task, ctx=ctx).split("\n\n", 1)[1])
+
+    checkout = section(env.repo_dir)
+    monkeypatch.setattr(launch_roots, "__file__", str(package / "ouroboros" / "launch_roots.py"))
+    installed = section(package)
+
+    rule = installed["active_workspace"]["rule"]
+    assert "read-only" in rule and "self-review/commit" not in rule, "external work is not offered self-commit there"
+    before, after = checkout["capabilities"]["filesystem"], installed["capabilities"]["filesystem"]
+    assert "system_repo" in before["writable_roots"] and "system_repo" not in after["writable_roots"]
+    assert "system_repo" in after["readonly_roots"] and "active_workspace" in after["writable_roots"]
+    assert set(before["writable_roots"]) - set(after["writable_roots"]) == {"system_repo"}
+    assert after["allowed_shell_cwd_roots"] == before["allowed_shell_cwd_roots"]
 
 
 @pytest.mark.parametrize("constraint, rights, offered", [

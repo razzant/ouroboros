@@ -54,7 +54,7 @@ from ouroboros.tool_access_roots import (  # noqa: F401 — re-exported moved su
     _is_subagent_ctx,
     _skill_payload_base,
     active_tool_profile,
-    binding_targets_system_repo, folderless_scratch_dir,
+    binding_targets_system_repo, folderless_scratch_dir, in_installed_package,
     is_external_workspace,
     load_bound_skill,
     predicted_subagent_profile,
@@ -362,12 +362,11 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
     except ValueError as exc:
         room, room_warning = None, str(exc)
         policy = {root: ops for root, ops in policy.items() if root != "active_workspace"}
-    # Read-only VCS does not make a root writable.
-    writable_roots = sorted(root for root, ops in policy.items() if ops & _WRITE_LIKE_OPS)
-    readonly_roots = sorted(
-        root for root, ops in policy.items()
-        if ops and not (ops & _WRITE_LIKE_OPS)
-    )
+    # Read-only VCS does not make a root writable, nor does the matrix make an installed package's files mine:
+    # the write gate refuses them (``serving_body_refusal``). Shell authority is unchanged.
+    installers = {"system_repo"} if in_installed_package(ctx) else set()
+    writable_roots = sorted(root for root, ops in policy.items() if ops & _WRITE_LIKE_OPS and root not in installers)
+    readonly_roots = sorted(root for root, ops in policy.items() if ops and root not in writable_roots)
     shell_roots = _side_effect_free_process_roots(ctx, "shell")
     service_roots = _side_effect_free_process_roots(ctx, "service")
     try:

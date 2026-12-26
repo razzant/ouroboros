@@ -386,7 +386,7 @@ def test_legacy_telegram_mirror_credits_only_whole_words_and_an_exact_read(root,
     assert not view.room["lane1"][1]["immune"]
     assert mirrored["text"] in whole and mirrored["text"] in other and mirrored["text"] not in pointer
     address = view.room["lane1"][1]["address"]
-    assert address in pointer
+    assert shared.short(root, mirrored) in pointer
 
     ctx = _reader(root)
     ctx.active_context_mode = "max"
@@ -472,10 +472,38 @@ def test_the_latest_ordinary_seal_changes_the_place_gate_for_local_seals(root, m
     _put(root, ordinary)
     _seal(root, 1, ordinary)
     _fill(root)
-    after, text, _, [original_gist], grouped = _parity(root, monkeypatch, level=level, readbacks=[(1, _addr(gist))])
-    assert "1" not in dict(grouped[3]) and "gist" not in after.room["lane1"][0]
-    assert ranks(after) == [1, 1] and gist["wake_summary"] not in text[2]
+    after, text, _, [original_gist], grouped = _parity(root, monkeypatch, level=level, readbacks=[(1, _addr(gist))],
+                                                       all_seals=True)
+    assert "1" not in dict(grouped[3]) and ranks(after) == [1, 1]  # the gate decides which seals the joins read
+    # It never decides what tells an open reply: its work's finish is looked up whoever holds it.
+    assert after.room["lane1"][0]["gist"] == before.room["lane1"][0]["gist"] and gist["wake_summary"] in text[2]
     assert gist["text"] in original_gist
+
+
+def test_finishes_that_records_hold_reach_open_replies_without_another_read(root, monkeypatch):
+    """Terminal rows stand whole in the pages the grouping read, so held finishes are looked up there, one of them or
+    forty: the tail is read once and the whole-row reads stay the rows shown."""
+    if not chronicle_heads.kernel_file_locks_enforced(ChronicleStore(root).lock_path):
+        pytest.skip("the two-pass reader requires kernel file locks")
+    reads, tails, read_whole, tail_input = [], [], memory_sealing.read_whole, inventory._tail_input
+    monkeypatch.setattr(memory_sealing, "read_whole",
+                        lambda store, source, wanted: reads.append(set(wanted)) or read_whole(store, source, wanted))
+    monkeypatch.setattr(inventory, "_tail_input", lambda *args, **kwargs: tails.append(kwargs) or tail_input(*args, **kwargs))
+    task, held, counts = {"id": "reader01", "type": "task", "chat_id": 1}, [], []
+    for batch in (range(1), range(1, 40)):
+        replies = [_row(n, f"Reply {n}.", direction="out", task_id=f"work{n}") for n in batch]
+        finishes = [_finish(n, f"work{n}", wake_summary=f"Work {n} is done.") for n in batch]
+        _put(root, *replies, *finishes)
+        _seal(root, 1, *finishes)
+        _fill(root)
+        held += [chat_chain.stream_position_of(root, _addr(row)) for row in finishes]
+        reads.clear()
+        tails.clear()
+        view = mv.capture_memory_view(root, task, mv.view_spec_for_task(task, root))
+        assert [word["gist"]["summary"] for word in view.room["lane1"]] == [f"Work {n} is done." for n in range(batch.stop)]
+        assert None not in held and not set().union(*reads) & set(held)
+        counts.append((len(reads), len(tails)))
+    assert counts == [(1, 1), (1, 1)]
 
 
 def test_first_room_appearance_breaks_a_gist_tie_at_one_physical_position(root, monkeypatch):
@@ -497,5 +525,6 @@ def test_first_room_appearance_breaks_a_gist_tie_at_one_physical_position(root, 
     assert opened["1"][-1] == opened[str(other)][-1]
     gist = view.room["lane1"][0]["gist"]
     assert (gist["room_id"], gist["address"], gist["established"]) == (str(other), address, True)
-    assert f"memory_read(room_id='{other}', rows=true, from='{address}', to='{address}')" in folded
+    shown = shared.short(root, finish)
+    assert f"memory_read(room_id='{other}', rows=true, from='{shown}', to='{shown}')" in folded
     assert finish["text"] in readback

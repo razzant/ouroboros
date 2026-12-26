@@ -10,6 +10,9 @@ result; no second ledger is introduced, and honest ambiguity (a pre-existing
 dirty path that changed, a stale baseline) is reported as blockers for the
 reviewing LLM panels to weigh, never as an automatic verdict.
 
+No observation waits for one file (``tree_reading``). A file nobody could read in time is
+``unread`` in its fingerprint: it proves neither a change nor equality, and no reader credits it to the task.
+
 A body candidate's surface may carry the basis its owner established
 (``body_candidate``): ``original`` (observed when prepared), ``derived`` (its
 clean creation) or ``carried`` (a predecessor's row). Dirt in any other
@@ -23,19 +26,25 @@ import hashlib
 import json
 import logging
 import pathlib
-import stat
-from typing import Any, Iterable, Mapping, Sequence
+import subprocess
+import threading
+import time
+from collections import deque
+from contextvars import copy_context
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ouroboros import work_domain
-from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
-from ouroboros.utils import safe_relpath, utc_now_iso
+from ouroboros.store import STORE_WAIT_SEC, StoreError
+from ouroboros.store_access import acquisition_until
+from ouroboros.task_results import STATUS_RUNNING, load_task_result, validate_task_id, write_task_result
+from ouroboros.task_store import patch_document
+from ouroboros.tree_reading import (
+    OBSERVE_SEC, TreeUnlisted, changed_tree, fingerprint_matches, git_path_fingerprints, path_fingerprints, untouched_since,
+)
+from ouroboros.utils import path_for_prose, safe_relpath, utc_now_iso
 
 MUTATION_EVIDENCE_VERSION = 1
 _GIT_SURFACE_TYPES = frozenset({"system_repo", "external_workspace"})
-# Full-content hashing is bounded: a dirty artifact bigger than this records a
-# size-only fingerprint. Such an observation cannot establish exact predecessor
-# content and therefore never authorizes a transfer by matching size alone.
-_FINGERPRINT_MAX_BYTES = 32 * 1024 * 1024
 # A trashed worktree (build generations, browser caches) can list tens of
 # thousands of dirty paths; storing/fingerprinting them would stall task start
 # and bloat the durable task result. Past this cap the baseline is honestly
@@ -43,6 +52,16 @@ _FINGERPRINT_MAX_BYTES = 32 * 1024 * 1024
 _BASELINE_DIRTY_PATHS_MAX = 4096
 _OBSERVED_EFFECT_STATES = frozenset({"observed_window", "quiescent"})
 ESTABLISHED_BASES = frozenset({"original", "derived", "carried"})
+UNREAD_BLOCKER = "unread_files"
+TERMINAL_OVERFLOW_BLOCKER = "terminal_changes_overflow"  # the same cap at the end; the start itself was recorded
+# Commits of Ouroboros's own code go by these observations and no conversation waits for them: an overloaded computer
+# must not cost a task its commits. One silent file holds up neither (``changed_tree``).
+_BODY_OBSERVE_SEC = 120.0
+_READS_AT_ONCE = 8  # ``LiveReads``
+_READ_BYTES_PER_SEC = 100 * 1024 * 1024  # slower than a disk
+_SAVE_UNREAD_SEC = 2 * STORE_WAIT_SEC  # two full waits for a busy store, and as long for one that refuses at once
+_SAVE_UNREAD_PAUSE_SEC = 0.5
+_LIST_SHARE = 0.75  # of an observation's time; the second look at HEAD and the digests of what changed come after the list
 
 
 def attribution_task_id(results_drive_root: Any, candidates: Iterable[Any], *, repo_root: Any = None,
@@ -50,17 +69,18 @@ def attribution_task_id(results_drive_root: Any, candidates: Iterable[Any], *, r
     """Return the first task id in lineage order with a durable baseline; with ``repo_root``, one whose baseline
     observes that Git root, and with ``surface_type`` one observing a Git surface of that type (``system_repo``:
     the body, by its serving checkout or a candidate copy). A baseline of another admitted folder says nothing
-    about either."""
+    about either. "" is proven absence: a record that cannot be read raises, or a commit would take every changed file."""
     root = str(_canonical_root(repo_root)) if repo_root is not None else ""
     for candidate in candidates:
-        task_id = str(candidate or "").strip()
-        if not task_id:
+        try:
+            task_id = validate_task_id(candidate)
+        except ValueError:  # no record can have this name
             continue
         try:
-            result = load_task_result(results_drive_root, task_id) or {}
-        except Exception:
-            continue
-        evidence = result.get("mutation_evidence")
+            evidence = (load_task_result(results_drive_root, task_id, strict=True) or {}).get("mutation_evidence")
+        except Exception as exc:
+            raise RuntimeError(f"the record of task {task_id} could not be read, so whether it holds a baseline is unknown "
+                               f"and no files were selected ({type(exc).__name__}: {exc})") from exc
         baseline = evidence.get("baseline") if isinstance(evidence, dict) else None
         if isinstance(baseline, dict) and (not (root or surface_type) or any(
                 isinstance(row, dict) and isinstance(row.get("git"), dict)
@@ -108,29 +128,62 @@ def _run_git(root: pathlib.Path, *args: str, timeout: float | None = None) -> st
     return stdout
 
 
-_GIT_PROBE_TIMEOUT_SEC = 10.0  # one rev-parse of a surface's HEAD or top level; the status walk keeps no bound
+_GIT_PROBE_TIMEOUT_SEC = 10.0  # one rev-parse of a surface's HEAD or top level
 
 
-def _current_head(root: pathlib.Path) -> str:
+def _left(deadline: float | None, most: float = _GIT_PROBE_TIMEOUT_SEC) -> float:
+    """Seconds one read may still take of its observation's shared budget."""
+    return most if deadline is None else max(0.1, min(most, deadline - time.monotonic()))
+
+
+def _deadline(surface: Mapping[str, Any], shared: float | None = None) -> float:
+    """When the observation of one surface ends: a folder's ``shared`` or short budget, the body's own longer one."""
+    if surface.get("surface_type") == "system_repo":
+        return time.monotonic() + _BODY_OBSERVE_SEC
+    return time.monotonic() + OBSERVE_SEC if shared is None else shared
+
+
+def _current_head(root: pathlib.Path, deadline: float | None = None) -> str:
     """HEAD's commit, or "" on a positively unborn branch (a folder initialized with nothing committed yet), read
-    with ``workspace_preflight.git_head_basis``'s bounded probes. A HEAD proven neither raises: never a guessed
-    empty tree."""
+    with ``workspace_preflight.git_head_basis``'s bounded probes. A HEAD proven neither is asked once more while time is
+    left (a first commit can land between two probes) and then raises: never a guessed empty tree."""
     from ouroboros.workspace_preflight import git_head_basis
 
-    head, state = git_head_basis(root)
-    if state == "unknown":
-        raise RuntimeError(f"HEAD of {root} is neither a readable commit nor a proven unborn branch")
-    return head
+    for _attempt in range(2):
+        head, state = git_head_basis(root, work_probe=lambda cmd, cwd: work_domain.run(
+            cmd, cwd=str(cwd), capture_output=True, timeout=_left(deadline, 5.0)))
+        if state != "unknown":
+            return head
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+    raise RuntimeError(f"HEAD of {root} is neither a readable commit nor a proven unborn branch")
 
 
-def _git_basis(root: pathlib.Path) -> dict[str, str]:
+def _inside_git(root: pathlib.Path, deadline: float, *top: str) -> tuple[bool, str]:
+    """Whether ``root`` lies in a Git tree (with ``--show-cdup``: is its top level), and why Git could not say although
+    a ``.git`` is there or may be. Git's own no and a folder without one are no tree; a failed question is not."""
+    try:  # at the top level cdup is empty: Git in a container prints its own spelling of any address
+        return _run_git(root, "rev-parse", "--is-inside-work-tree", *top, timeout=_left(deadline)).strip() == "true", ""
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, (RuntimeError, ValueError)) and getattr(exc, "process_not_started", None) is not True:
+            return False, ""  # Git's own no; a marked one is the executor's refusal, which asked Git nothing
+        try:
+            work_domain.lstat(root / ".git")
+        except (FileNotFoundError, NotADirectoryError):
+            return False, ""
+        except (OSError, work_domain.WorkDomainRefused):
+            pass
+        return True, f"{type(exc).__name__}: {exc}"[:400]
+
+
+def _git_basis(root: pathlib.Path, deadline: float | None = None) -> dict[str, str]:
     """The commit and tree a Git surface's observation starts from: HEAD's, or on an unborn branch no commit and the
     empty tree (``workspace_patch_capture._git_empty_tree_oid``, in the repository's own object format), marked
     ``head_state="unborn"``. Its first commit is then a moved base like any other."""
-    head = _current_head(root)
+    head = _current_head(root, deadline)
     if head:
         return {"base_commit": head,
-                "base_tree": _run_git(root, "rev-parse", f"{head}^{{tree}}", timeout=_GIT_PROBE_TIMEOUT_SEC).strip()}
+                "base_tree": _run_git(root, "rev-parse", f"{head}^{{tree}}", timeout=_left(deadline)).strip()}
     from ouroboros.workspace_patch_capture import _git_empty_tree_oid
 
     errors: list[dict[str, Any]] = []
@@ -140,32 +193,34 @@ def _git_basis(root: pathlib.Path) -> dict[str, str]:
     return {"base_commit": "", "base_tree": tree, "head_state": "unborn"}
 
 
+def _observe(root: pathlib.Path, deadline: float, known: Mapping[str, Any] | None = None,
+             ) -> tuple[dict[str, str], list[str], dict[str, dict[str, Any]]]:
+    """``(basis, changed paths, unread files)`` of one surface by ``deadline``: both rename sides and Gitlink changes, not
+    dirt inside a submodule. HEAD stood still meanwhile, or a commit landing between two reads would turn somebody's
+    older edit into a change made after the start. A failure carries the basis it had (``basis``)."""
+    basis: dict[str, str] = {}
+    try:
+        while True:
+            basis = _git_basis(root, deadline)
+            now = time.monotonic()
+            reading = changed_tree(root, deadline=now + (deadline - now) * _LIST_SHARE, known=known)
+            if _current_head(root, deadline) == basis["base_commit"]:
+                return basis, sorted(set(reading.names)), reading.unread
+    except Exception as exc:
+        failure = TreeUnlisted(str(exc)) if isinstance(exc, subprocess.SubprocessError) else exc
+        failure.basis = basis
+        raise failure
+
+
 def _git_status_paths(root: pathlib.Path) -> list[str]:
-    """Read both rename sides and Gitlink changes, but not dirt inside a submodule."""
-    raw = _run_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty")
-    fields = raw.split("\0")
-    paths: list[str] = []
-    index = 0
-    while index < len(fields):
-        row = fields[index]
-        index += 1
-        if not row:
-            continue
-        if len(row) < 4:
-            raise RuntimeError("malformed git porcelain row")
-        status = row[:2]
-        path = row[3:]
-        if path:
-            paths.append(path)
-        if "R" in status or "C" in status:
-            if index >= len(fields) or not fields[index]:
-                raise RuntimeError("malformed git rename/copy row")
-            paths.append(fields[index])
-            index += 1
-    return sorted(dict.fromkeys(paths))
+    """Every path of the body's checkout that differs from HEAD or may differ: a file nobody could read in time is
+    listed, never left out as clean."""
+    _basis, changed, unread = _observe(root, time.monotonic() + _BODY_OBSERVE_SEC)
+    return sorted({*changed, *unread})
 
 
-def _git_committed_paths(root: pathlib.Path, base_commit: str, current_head: str) -> list[str]:
+def _git_committed_paths(root: pathlib.Path, base_commit: str, current_head: str,
+                         deadline: float | None = None) -> list[str]:
     """Return both sides of paths changed after the baseline commit."""
     if not base_commit or not current_head or base_commit == current_head:
         return []
@@ -178,105 +233,15 @@ def _git_committed_paths(root: pathlib.Path, base_commit: str, current_head: str
         "--ignore-submodules=none",
         base_commit,
         current_head,
+        timeout=_left(deadline, OBSERVE_SEC),
     )
     return sorted(dict.fromkeys(path for path in raw.split("\0") if path))
 
 
-def _path_fingerprint(path: pathlib.Path) -> dict[str, Any]:
-    """Fingerprint one exact known path without walking any parent directory. A work path's metadata and bytes
-    come through the confined intake, never a service open of its pathname."""
-    try:
-        info = work_domain.lstat(path)
-    except FileNotFoundError:
-        return {"kind": "missing"}
-    if stat.S_ISLNK(info.st_mode):
-        return {
-            "kind": "symlink",
-            "target": work_domain.readlink(path),
-        }
-    if stat.S_ISREG(info.st_mode):
-        if int(info.st_size) > _FINGERPRINT_MAX_BYTES:
-            return {
-                "kind": "file",
-                "size": int(info.st_size),
-                "sha256_skipped": "over_size_cap",
-            }
-        if work_domain.is_work(path):
-            sha256 = work_domain.measure(path)["sha256"]
-        else:
-            digest = hashlib.sha256()
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            sha256 = digest.hexdigest()
-        return {
-            "kind": "file",
-            "size": int(info.st_size),
-            "sha256": sha256,
-        }
-    if stat.S_ISDIR(info.st_mode):
-        # Deliberately do not recurse.  user_files may be the owner's home and
-        # the contract permits only declared targets / existing artifact refs.
-        return {"kind": "directory"}
-    return {"kind": "other", "size": int(info.st_size)}
-
-
-def _git_path_fingerprints(root: pathlib.Path, paths: Iterable[str]) -> dict[str, dict[str, Any]]:
-    """Capture content and ordinary Git staging modes with one config/index read.
-
-    Only regular files need an additional mode fact: symlink targets and absence
-    already describe their Git type. Missing mode evidence remains unknown.
-    ``core.filemode=false`` takes the indexed mode (default 100644) and
-    ``core.symlinks=false`` keeps an indexed symlink mode; the index is only read.
-    """
-    fingerprints = {path: _path_fingerprint(root / path) for path in paths}
-    files = {path: row for path, row in fingerprints.items() if row.get("kind") == "file"}
-    if not files:
-        return fingerprints
-    for row in files.values():
-        row["git_mode"] = None
-    try:
-        config = work_domain.run(
-            ["git", "config", "--type=bool", "--null", "--get-regexp", r"^core\.(filemode|symlinks)$"],
-            cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False,
-        )
-        if config.returncode not in (0, 1):
-            raise RuntimeError("Git mode configuration unavailable")
-        options = dict(row.split("\n", 1) for row in config.stdout.split("\0") if row)
-        modes, unmerged = {}, set()
-        for entry in _run_git(root, "ls-files", "--stage", "-z").split("\0"):
-            if not entry:
-                continue
-            metadata, path = entry.split("\t", 1)
-            mode, _oid, stage = metadata.split()
-            if path in files:
-                if stage == "0":
-                    modes[path] = mode
-                else:
-                    unmerged.add(path)
-        for path, row in files.items():
-            if path in unmerged:
-                continue
-            indexed = modes.get(path)
-            if options.get("core.symlinks", "true") == "false" and indexed == "120000":
-                row["git_mode"] = indexed
-            elif options.get("core.filemode", "true") == "false":
-                row["git_mode"] = indexed if indexed in {"100644", "100755"} else "100644"
-            else:
-                row["git_mode"] = "100755" if work_domain.lstat(root / path).st_mode & stat.S_IXUSR else "100644"
-    except (OSError, RuntimeError, ValueError):
-        logging.getLogger(__name__).debug("Git fingerprint mode unavailable", exc_info=True)
-    return fingerprints
-
-
-def _foreign_fingerprint_matches(previous: Any, current: Any) -> bool:
-    """Unknown legacy mode must not globally block already-excluded foreign WIP."""
-    if not isinstance(previous, dict) or not isinstance(current, dict):
-        return False
-    if previous.get("git_mode") is not None and current.get("git_mode") is not None:
-        return previous == current
-    return ({key: value for key, value in previous.items() if key != "git_mode"}
-            == {key: value for key, value in current.items() if key != "git_mode"})
+def baseline_gap(git: Mapping[str, Any]) -> str:
+    """The blocker of a Git baseline that names no usable set of earlier changes, else "": nothing is attributed over it."""
+    return ("baseline_dirty_overflow" if git.get("dirty_overflow") else
+            "baseline_unlisted" if git.get("unlisted") else "")
 
 
 def _normalize_known_paths(root: pathlib.Path, values: Iterable[Any]) -> list[str]:
@@ -313,7 +278,7 @@ def _surface_identity(surface: Mapping[str, Any]) -> tuple[str, pathlib.Path]:
     return surface_type, root
 
 
-def _capture_surface(surface: Mapping[str, Any]) -> dict[str, Any]:
+def _capture_surface(surface: Mapping[str, Any], deadline: float) -> dict[str, Any]:
     surface_type, root = _surface_identity(surface)
     known_paths = _normalize_known_paths(root, surface.get("known_paths") or [])
     row: dict[str, Any] = {
@@ -327,25 +292,28 @@ def _capture_surface(surface: Mapping[str, Any]) -> dict[str, Any]:
         row["git"] = dict(surface["git"])  # a basis the caller established instead of today's files
         return row
     if surface_type in _GIT_SURFACE_TYPES:
-        try:
-            inside = _run_git(root, "rev-parse", "--is-inside-work-tree").strip() == "true"
-        except Exception:
-            inside = False
+        inside, silent = _inside_git(root, deadline)
+        if silent:
+            row["git"] = {"unlisted": silent}
+            return row
         if inside:
-            basis = _git_basis(root)  # an unborn branch starts from the empty tree, before any commit
-            dirty_paths = _git_status_paths(root)
+            try:  # an unborn branch starts from the empty tree, before any commit
+                basis, changed, unread = _observe(root, deadline)
+            except Exception as exc:
+                # Written down, never left out: a later turn would take the files for a start after work was done.
+                row["git"] = {**getattr(exc, "basis", {}), "unlisted": f"{type(exc).__name__}: {exc}"[:400]}
+                return row
+            dirty_paths = sorted({*changed, *unread})  # what may have changed before the start is never this task's
             if len(dirty_paths) > _BASELINE_DIRTY_PATHS_MAX:
                 row["git"] = {**basis, "dirty_overflow": len(dirty_paths)}
                 return row
             row["git"] = {
                 **basis,
                 "dirty_paths": dirty_paths,
-                "dirty_fingerprints": _git_path_fingerprints(root, dirty_paths),
+                "dirty_fingerprints": git_path_fingerprints(root, dirty_paths, deadline, unread),
             }
             return row
-    row["known_path_fingerprints"] = {
-        path: _path_fingerprint(root / path) for path in known_paths
-    }
+    row["known_path_fingerprints"] = path_fingerprints(root, known_paths, deadline)
     return row
 
 
@@ -357,8 +325,9 @@ def capture_mutation_baseline(
     owner_kind: str = "task_root",
     owner_id: str = "",
     predecessor_source: Mapping[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Capture and strictly confirm surface baselines for one task.
+    """Capture and strictly confirm surface baselines for one task, by ``deadline`` for its folders together.
 
     The host calls this when a root task starts (and may append a late,
     previously unseen surface before its first write).  Existing roots and
@@ -403,9 +372,7 @@ def capture_mutation_baseline(
                 new_paths = sorted(path for path in requested if path not in prior_paths)
                 if new_paths:
                     fingerprints = dict(existing_surface.get("known_path_fingerprints") or {})
-                    fingerprints.update({
-                        path: _path_fingerprint(root / path) for path in new_paths
-                    })
+                    fingerprints.update(path_fingerprints(root, new_paths, _deadline(surface, deadline)))
                     existing_surface["known_paths"] = sorted(prior_paths | set(new_paths))
                     existing_surface["known_path_fingerprints"] = fingerprints
                     added.append({
@@ -419,10 +386,11 @@ def capture_mutation_baseline(
                 added.append({"surface_type": key[0], "canonical_root": key[1],
                               "candidate": existing_surface["candidate"]})
             continue
-        candidate = _capture_surface(surface)
+        until = _deadline(surface, deadline)
+        candidate = _capture_surface(surface, until)
         if predecessor_source and isinstance(candidate.get("git"), dict) and "git" not in surface:
             candidate["git"]["predecessor_adoption"] = _predecessor_git_changes(
-                results_drive_root, task_id, candidate, predecessor_source,
+                results_drive_root, task_id, candidate, predecessor_source, until,
             )
         extension: dict[str, Any] = {"surface_type": key[0], "canonical_root": key[1]}
         if existing_surface is not None:  # never erased: the whole earlier row stays in this history
@@ -461,6 +429,7 @@ def capture_mutation_baseline(
         results_drive_root,
         task_id,
         status,
+        _field_projector=_with_saved_unread,
         mutation_evidence=evidence,
     )
     confirmed = written.get("mutation_evidence") if isinstance(written, dict) else None
@@ -477,29 +446,28 @@ def capture_root_baseline(
     works in when that is a Git tree of its own, for every root, a conversation's too (owner, 8 Nov 2026: queue
     membership is not what makes production attributable). A resumed task keeps the surfaces it started with:
     a folder its start never observed is not baselined after work was done. A freshly initialized folder starts
-    from the empty tree (``_git_basis``); a surface whose capture still fails is left without a baseline (a named
-    gap at its readers), never at the cost of the other."""
-    task_id = str(task.get("id") or "").strip()
+    from the empty tree (``_git_basis``). The folder's reads share one short budget; a Git folder whose changes could not be
+    listed in it is recorded as ``unlisted``, so that no later turn takes its files for a start, and nothing is
+    credited there. A surface whose capture still fails is left without a baseline (a named gap at its readers),
+    never at the cost of the other."""
+    task_id, deadline = str(task.get("id") or "").strip(), time.monotonic() + OBSERVE_SEC
     surfaces = [] if conversation else [{"surface_type": "system_repo", "host_root": str(system_repo)}]
-    folder = _canonical_root(workspace) if str(workspace or "").strip() else None
+    folder, silent = _canonical_root(workspace) if str(workspace or "").strip() else None, {}
     if folder is not None and folder != _canonical_root(system_repo):
-        try:  # at its own top level cdup is empty: Git in a container prints its own spelling of any address
-            own_tree = _run_git(folder, "rev-parse", "--is-inside-work-tree", "--show-cdup",
-                                timeout=_GIT_PROBE_TIMEOUT_SEC).strip() == "true"
-        except Exception:
-            own_tree = False
+        own_tree, why = _inside_git(folder, deadline, "--show-cdup")
+        silent = {"git": {"unlisted": why}} if why else {}
         evidence = (load_task_result(results_drive_root, task_id) or {}).get("mutation_evidence") if own_tree else None
         prior = evidence.get("baseline") if isinstance(evidence, dict) else None
         if own_tree and (not isinstance(prior, dict) or any(
                 isinstance(row, dict) and row.get("canonical_root") == str(folder) for row in prior.get("surfaces") or [])):
-            surfaces.append({"surface_type": "external_workspace", "host_root": str(folder)})
+            surfaces.insert(0, {"surface_type": "external_workspace", "host_root": str(folder), **silent})  # it is waited for
     if not surfaces:
         return None
     predecessor = (task.get("predecessor_authority") or {}).get("source")
 
     def capture(rows: list[dict[str, Any]]) -> dict[str, Any]:
         return capture_mutation_baseline(results_drive_root, task_id, rows, owner_kind="task_root",
-                                         owner_id=str(task.get("root_task_id") or task_id),
+                                         owner_id=str(task.get("root_task_id") or task_id), deadline=deadline,
                                          predecessor_source=predecessor if isinstance(predecessor, Mapping) else None)
 
     try:
@@ -518,12 +486,13 @@ def capture_root_baseline(
 
 
 def _predecessor_git_changes(
-    results_drive_root: Any, task_id: str, surface: Mapping[str, Any], source: Mapping[str, Any],
+    results_drive_root: Any, task_id: str, surface: Mapping[str, Any], source: Mapping[str, Any], deadline: float,
 ) -> dict[str, Any]:
     """Bind a host-selected predecessor's exact terminal work at task start.
 
     A path is adopted only with exact retained content: a sha256, a missing path
-    or a symlink; a size-only or mode-unknown regular file proves no transfer.
+    or a symlink; a size-only, unread or mode-unknown regular file proves no transfer.
+    That the predecessor could not read some other file says nothing against such a proof.
     """
     from ouroboros.task_status import FINAL_STATUSES, load_effective_task_result
 
@@ -545,23 +514,23 @@ def _predecessor_git_changes(
     matching = [row for row in terminal.get("surfaces") or [] if isinstance(row, dict)
                 and row.get("canonical_root") == str(root)
                 and row.get("surface_type") == surface.get("surface_type")]
-    if len(matching) != 1 or matching[0].get("blockers"):
+    if len(matching) != 1 or set(matching[0].get("blockers") or []) - {UNREAD_BLOCKER}:
         return adoption
     retained = matching[0]
     fingerprints = retained.get("candidate_fingerprints") or {}
-    git = surface["git"]
+    git, unknown = surface["git"], _unread_rows(evidence, root, {})  # a look beside the end may have found one unread
     # Unrelated landed changes need not forbid continuation, but a changed base
     # for a retained path cannot be mistaken for that path's original patch.
     previous_head = str(retained.get("base_commit") or "")
     if not previous_head:
         return adoption
     try:
-        changed_base = set(_git_committed_paths(root, previous_head, str(git.get("base_commit") or "")))
+        changed_base = set(_git_committed_paths(root, previous_head, str(git.get("base_commit") or ""), deadline))
     except Exception:
         return adoption
     for path in git.get("dirty_paths") or []:
         fingerprint = fingerprints.get(path)
-        if (path not in changed_base and path in (retained.get("candidates") or [])
+        if (path not in changed_base and path not in unknown and path in (retained.get("candidates") or [])
                 and isinstance(fingerprint, dict)
                 and (fingerprint.get("sha256") or fingerprint.get("kind") in {"missing", "symlink"})
                 and (fingerprint.get("kind") != "file"
@@ -582,6 +551,102 @@ def _uncertain_dirt(row: Mapping[str, Any], dirty: set[str], candidate_root: boo
     basis = row.get("basis") if isinstance(row.get("basis"), Mapping) else {}
     copy = candidate_root or isinstance(row.get("candidate"), Mapping)
     return set(dirty) if copy and basis.get("kind") not in ESTABLISHED_BASES else set()
+
+
+def _unread_rows(evidence: Mapping[str, Any], root: Any, git: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """What nobody could read of one surface so far: at its start (its fingerprint says so) and at an earlier end."""
+    ended = (evidence.get("unread_paths") or {}).get(str(root)) or {}
+    start = git.get("dirty_fingerprints") or {}
+    return {**ended, **{path: row for path, row in start.items() if isinstance(row, dict) and row.get("unread")}}
+
+
+def _joined_unread(stored: Mapping[str, Any], found: Mapping[str, Any]) -> dict[str, Any]:
+    """The unread files of every surface that ``stored`` or ``found`` names, with the later fact of each."""
+    return {root: {**(stored.get(root) or {}), **(found.get(root) or {})} for root in sorted({*stored, *found})}
+
+
+def _with_saved_unread(existing: Mapping[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    """Evidence is composed over seconds of observation: what another look recorded as unread meanwhile stays recorded."""
+    stored = (existing.get("mutation_evidence") or {}).get("unread_paths")
+    if not stored:
+        return fields
+    evidence = fields["mutation_evidence"]
+    return {**fields, "mutation_evidence": {
+        **evidence, "unread_paths": _joined_unread(stored, evidence.get("unread_paths") or {})}}
+
+
+def _save_unread(results_drive_root: Any, task_id: str, root: Any, found: Mapping[str, dict[str, Any]]) -> None:
+    """Record at once, beside whatever the row holds by now, what a look before the end could not read: once the file
+    answers with other bytes, only this says that nobody knows whose they are. A look that found nothing new writes
+    nothing. A store that refuses is asked again for ``_SAVE_UNREAD_SEC``: the join adds nothing twice, even after a
+    write whose answer was lost. A finding that still cannot be recorded raises."""
+    if not found:
+        return
+
+    def join(current: dict[str, Any]) -> dict[str, Any] | None:
+        evidence = current.get("mutation_evidence")
+        if not isinstance(evidence, dict):
+            raise RuntimeError(f"the evidence of task {task_id} is gone: its unread files cannot be recorded")
+        stored = evidence.get("unread_paths") or {}
+        joined = _joined_unread(stored, {str(root): found})
+        return None if joined == stored else {**current, "mutation_evidence": {**evidence, "unread_paths": joined}}
+
+    until = time.monotonic() + _SAVE_UNREAD_SEC
+    while True:
+        try:
+            with acquisition_until(until):
+                patch_document(results_drive_root, task_id, join)
+            return
+        except (OSError, StoreError):
+            if (left := until - time.monotonic()) <= 0:
+                raise
+            time.sleep(min(_SAVE_UNREAD_PAUSE_SEC, left))
+
+
+def _attribute_changes(evidence: Mapping[str, Any], root: pathlib.Path, surface: Mapping[str, Any], changed: Sequence[str],
+                       unread: Mapping[str, dict[str, Any]], *, copy: bool, deadline: float) -> dict[str, Any]:
+    """Whose the changed paths of one surface are, for the commit's selection, the result's material and the terminal
+    snapshot alike: clean at the start and changed since is the task's (``candidates``); changed before stays foreign
+    (``excluded``) or, on a body copy without an established basis, ``uncertain``. A file unread at the start, at an
+    earlier end or now is nobody's for the rest of the task, also once it can be read again: which version was whose
+    stays unknown. ``unread`` names those that may have changed; it is a blocker, as a foreign path that provably
+    changed is one."""
+    git = surface["git"]
+    dirty = _foreign_dirty_paths(git)
+    uncertain = _uncertain_dirt(surface, dirty, copy)
+    live = sorted({*changed, *unread})
+    now = git_path_fingerprints(root, live, deadline, unread)
+    earlier = _unread_rows(evidence, root, git)
+    named = {**earlier, **{path: row for path, row in now.items() if row.get("unread")}}
+    folders = tuple(path for path in named if path.endswith("/"))
+    excluded = [path for path in live if path in dirty - uncertain]
+    open_unread = sorted(path for path in named if path in now or not untouched_since(root / path, named[path]))
+    start = git.get("dirty_fingerprints") or {}
+    return {
+        "candidates": [path for path in live if path not in dirty and path not in named and not path.startswith(folders)],
+        "fingerprints": now,
+        "excluded": excluded,
+        "uncertain": [path for path in live if path in uncertain],
+        "dirty": dirty - uncertain,
+        "unread": {path: str(named[path]["unread"]) for path in open_unread},
+        # Kept with the evidence: a later turn, or a new epoch, would otherwise see only that it was clean at the start.
+        "unread_since": {path: row for path, row in named.items() if path not in dirty},
+        # Unchanged owner WIP merely persisting must not wedge the task's commits; only a known change of it does.
+        "blockers": ([UNREAD_BLOCKER] if open_unread else []) + (["preexisting_dirty_changed"] if any(
+            path not in named and not fingerprint_matches(start.get(path), now[path]) for path in excluded) else []),
+    }
+
+
+def carried_surface_git(results_drive_root: Any, task_id: str, surface: Mapping[str, Any]) -> dict[str, Any]:
+    """A recorded surface's Git basis for its next owner, what could not be read at an earlier end counted with what had
+    changed before; {} when it names no usable set."""
+    git = surface.get("git") or {}
+    if not git or baseline_gap(git):
+        return {}
+    evidence = (load_task_result(results_drive_root, task_id) or {}).get("mutation_evidence") or {}
+    unread = _unread_rows(evidence, surface.get("canonical_root"), git)
+    return {**git, "dirty_paths": sorted({*(git.get("dirty_paths") or []), *unread}),
+            "dirty_fingerprints": {**(git.get("dirty_fingerprints") or {}), **unread}} if unread else dict(git)
 
 
 def mutation_evidence_projection(evidence: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -648,9 +713,10 @@ def mutation_evidence_projection(evidence: Mapping[str, Any] | None) -> dict[str
                         blockers.append("terminal_snapshot_malformed")
                         continue
                     terminal_candidate_count += len(row.get("candidates") or [])
-                    excluded = len(row.get("excluded_preexisting_dirty") or [])
-                    terminal_excluded_count += excluded
-                    if excluded:
+                    excluded = row.get("excluded_preexisting_dirty") or []
+                    terminal_excluded_count += len(excluded)
+                    # The row's own blockers say whether one changed; a row without any says only that they are there.
+                    if excluded and row.get("blockers") is None:
                         blockers.append("preexisting_dirty_changed")
                     if row.get("uncertain"):  # a body candidate's unresolved observation, not foreign work
                         blockers.append("attribution_uncertain")
@@ -733,7 +799,8 @@ def attributed_git_candidates(
     ``candidate_root`` is the caller's host fact that this root is its bound body
     candidate; it also covers rows recorded before candidate surfaces carried an
     identity. Dirt in such a copy is ``uncertain`` unless an established basis
-    recorded it; only known foreign dirt is ``excluded`` and can block.
+    recorded it; only known foreign dirt is ``excluded`` and can block. ``unread`` names the files nobody could
+    read, with why (``_attribute_changes``).
     """
     root = _canonical_root(repo_root)
     result = load_task_result(results_drive_root, task_id) or {}
@@ -766,46 +833,40 @@ def attributed_git_candidates(
             "baseline_hash": str((baseline or {}).get("baseline_hash") or ""),
         }
     row, git = matching[0], matching[0]["git"]
-    if git.get("dirty_overflow"):
+    if gap := baseline_gap(git):
         return {
             "candidates": [],
             "excluded_preexisting_dirty": [],
-            "blockers": ["baseline_dirty_overflow"],
+            "blockers": [gap],
             "baseline_hash": str(baseline.get("baseline_hash") or ""),
         }
+    deadline = _deadline(row)
     try:
-        current_head = _current_head(root)  # "" while an unborn baseline's branch still has no commit
-        changed = _git_status_paths(root)
+        basis_now, changed, unread = _observe(root, deadline, _unread_rows(evidence, root, git))
+        current_head = basis_now["base_commit"]  # "" while an unborn baseline's branch still has no commit
     except Exception:
         blockers.append("candidate_scan_failed")
-        current_head = ""
-        changed = []
+        current_head, changed, unread = "", [], _unread_rows(evidence, root, git)
     if current_head != str(git.get("base_commit") or ""):
         blockers.append("baseline_stale")
-    dirty = _foreign_dirty_paths(git)
     copy = candidate_root or isinstance(row.get("candidate"), dict)
     basis = dict(row["basis"]) if isinstance(row.get("basis"), dict) else {"kind": "unrecorded"}
-    uncertain_dirty = _uncertain_dirt(row, dirty, copy)
-    fingerprints = git.get("dirty_fingerprints") or {}
-    excluded = sorted(path for path in changed if path in dirty - uncertain_dirty)
-    candidates = sorted(path for path in changed if path not in dirty)
-    # A pre-existing dirty path is excluded evidence either way; it becomes a
-    # blocker only when known content/mode CHANGED during the observed window
-    # (unchanged owner WIP merely persisting must not wedge the task's commits).
-    current_fingerprints = _git_path_fingerprints(root, excluded)
-    if any(not _foreign_fingerprint_matches(fingerprints.get(path), current_fingerprints[path]) for path in excluded):
-        blockers.append("preexisting_dirty_changed")
+    found = _attribute_changes(evidence, root, row, changed, unread, copy=copy, deadline=deadline)
+    if found["unread_since"] != ((evidence.get("unread_paths") or {}).get(str(root)) or {}):
+        _save_unread(results_drive_root, task_id, root, found["unread_since"])
+    blockers.extend(found["blockers"])
     blockers.extend(_evidence_blockers(evidence, _OBSERVED_EFFECT_STATES))
     return {
-        "candidates": candidates,
-        "excluded_preexisting_dirty": excluded,
+        "candidates": found["candidates"],
+        "excluded_preexisting_dirty": found["excluded"],
         "blockers": sorted(dict.fromkeys(blockers)),
+        **({"unread": found["unread"]} if found["unread"] else {}),
         "baseline_hash": str(baseline.get("baseline_hash") or ""),
         "base_commit": str(git.get("base_commit") or ""),
         "base_tree": str(git.get("base_tree") or ""),
         "canonical_root": str(root),
         **({"predecessor_adoption": dict(git["predecessor_adoption"])} if git.get("predecessor_adoption") else {}),
-        **({"uncertain": sorted(path for path in changed if path in uncertain_dirty),
+        **({"uncertain": found["uncertain"],
             "copy": {"basis": basis, **({"candidate": dict(row["candidate"])}
                                        if isinstance(row.get("candidate"), dict) else {})}} if copy else {}),
     }
@@ -824,7 +885,8 @@ def attributed_commit_paths(results_drive_root: Any, task_id: str, repo_root: An
         if (isinstance(epoch, dict) and epoch.get("reason") == "attributed_commit" and epoch.get("commit")
                 and any(isinstance(row, dict) and row.get("canonical_root") == str(root) for row in epoch.get("previous") or [])):
             raw = _run_git(root, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames",
-                           "--ignore-submodules=none", str(epoch["commit"]))  # --root: include the first commit's files
+                           "--ignore-submodules=none", str(epoch["commit"]),
+                           timeout=_GIT_PROBE_TIMEOUT_SEC)  # --root: include the first commit's files
             paths.extend(path for path in raw.split("\0") if path)
     return sorted(dict.fromkeys(paths))
 
@@ -886,6 +948,7 @@ def resolve_attributed_git_paths(
             "⚠️ GIT_ATTRIBUTION_BLOCKED: clean task attribution is unavailable "
             f"({', '.join(blockers)}). Automatic staging is disabled; preserve the "
             "unattributed changes and resolve the evidence conflict before review."
+            + (f" Not read in time: {', '.join(evidence['unread'])}." if evidence.get("unread") else "")
             + (" To send this body candidate's composition to review with this gap "
                f"disclosed, name its paths explicitly{named}." if gaps else "")
         )
@@ -959,6 +1022,7 @@ def record_terminal_mutation_candidates(
     in the remainder, as the commit consumer reads the same copy.
     """
     copies = {str(_canonical_root(path)) for path in candidate_roots if str(path or "").strip()}
+    shared = time.monotonic() + OBSERVE_SEC
     current = load_task_result(results_drive_root, task_id) or {}
     evidence = dict(current.get("mutation_evidence") or {})
     # The final task-result write publishes terminal candidates and the
@@ -971,7 +1035,7 @@ def record_terminal_mutation_candidates(
     for surface in baseline.get("surfaces") or []:
         if not isinstance(surface, dict):
             continue
-        root_text = str(surface.get("canonical_root") or "")
+        root_text, deadline = str(surface.get("canonical_root") or ""), _deadline(surface, shared)
         row: dict[str, Any] = {
             "surface_type": str(surface.get("surface_type") or ""),
             "canonical_root": root_text,
@@ -979,21 +1043,20 @@ def record_terminal_mutation_candidates(
         if isinstance(surface.get("git"), dict):
             git = surface["git"]
             blockers: list[str] = []
-            if git.get("dirty_overflow"):
-                row.update({
-                    "candidates": [],
-                    "excluded_preexisting_dirty": [],
-                    "blockers": ["baseline_dirty_overflow"],
-                    # An admitted folder's work is its delivery, never a body candidate's uncommitted remainder.
-                    **({} if row["surface_type"] == "external_workspace" else
-                       {"uncommitted_paths": [], "uncommitted_state": "unknown"}),
-                })
-                rows.append(row)
+            nothing_attributed = {
+                "candidates": [],
+                "excluded_preexisting_dirty": [],
+                # An admitted folder's work is its delivery, never a body candidate's uncommitted remainder.
+                **({} if row["surface_type"] == "external_workspace" else
+                   {"uncommitted_paths": [], "uncommitted_state": "unknown"}),
+            }
+            if gap := baseline_gap(git):
+                rows.append({**row, **nothing_attributed, "blockers": [gap]})
                 continue
+            root = _canonical_root(root_text)
             try:
-                root = _canonical_root(root_text)
-                current_head = _current_head(root)
-                uncommitted = _git_status_paths(root)
+                basis_now, uncommitted, unread = _observe(root, deadline, _unread_rows(evidence, root, git))
+                current_head = basis_now["base_commit"]
                 changed = sorted(dict.fromkeys(
                     uncommitted
                     + _git_committed_paths(
@@ -1001,38 +1064,33 @@ def record_terminal_mutation_candidates(
                         # An unborn baseline has no commit: its interval starts at the empty tree.
                         str(git.get("base_commit") or git.get("base_tree") or ""),
                         current_head,
+                        deadline,
                     )
                 ))
             except Exception:
-                current_head = ""
-                uncommitted = []
-                changed = []
+                current_head, uncommitted, changed, unread = "", [], [], _unread_rows(evidence, root, git)
                 blockers.append("candidate_scan_failed")
-            dirty = _foreign_dirty_paths(git)
-            uncertain = _uncertain_dirt(surface, dirty, root_text in copies)
-            fingerprints = git.get("dirty_fingerprints") or {}
-            excluded = sorted(path for path in changed if path in dirty - uncertain)
-            try:
-                current_fingerprints = _git_path_fingerprints(root, changed)
-            except OSError:
-                current_fingerprints = {}
-                blockers.append("candidate_fingerprint_unavailable")
-            if any(
-                not _foreign_fingerprint_matches(fingerprints.get(path), current_fingerprints.get(path))
-                for path in excluded
-            ):
-                blockers.append("preexisting_dirty_changed")
+            if (many := len({*changed, *unread})) > _BASELINE_DIRTY_PATHS_MAX:
+                # As at a start: too many to read and keep. The start is known, their number is said, none is anybody's.
+                if late := {path: fact for path, fact in unread.items() if path not in (git.get("dirty_paths") or [])}:
+                    evidence["unread_paths"] = _joined_unread(evidence.get("unread_paths") or {}, {root_text: late})
+                rows.append({**row, **nothing_attributed, "blockers": [TERMINAL_OVERFLOW_BLOCKER], "changed_count": many,
+                             "base_commit": current_head})
+                continue
+            found = _attribute_changes(evidence, root, surface, changed, unread, copy=root_text in copies, deadline=deadline)
+            blockers.extend(found["blockers"])
             blockers.extend(_evidence_blockers(evidence, frozenset({"quiescent"})))
-            candidates = sorted(path for path in changed if path not in dirty)
-            candidate_fingerprints = {path: current_fingerprints[path] for path in candidates if path in current_fingerprints}
+            if found["unread_since"]:
+                evidence["unread_paths"] = {**(evidence.get("unread_paths") or {}), root_text: found["unread_since"]}
             row.update({
-                "candidates": candidates,
-                "candidate_fingerprints": candidate_fingerprints,
+                "candidates": found["candidates"],
+                "candidate_fingerprints": {path: found["fingerprints"][path] for path in found["candidates"]},
                 "base_commit": current_head,
-                "excluded_preexisting_dirty": excluded,
-                **({"uncertain": sorted(path for path in changed if path in uncertain)} if uncertain else {}),
+                "excluded_preexisting_dirty": found["excluded"],
+                **({"uncertain": found["uncertain"]} if found["uncertain"] else {}),
+                **({"unread": found["unread"]} if found["unread"] else {}),
                 "blockers": sorted(dict.fromkeys(blockers)),
-                "uncommitted_paths": sorted(set(uncommitted) - (dirty - uncertain)),
+                "uncommitted_paths": sorted({*uncommitted, *unread} - found["dirty"]),
                 "uncommitted_state": "unknown" if blockers else "known",
                 "head_advanced": bool(
                     current_head
@@ -1042,14 +1100,14 @@ def record_terminal_mutation_candidates(
             if row["surface_type"] == "external_workspace":  # an admitted folder's work is its delivery, not a
                 row.pop("uncommitted_paths"), row.pop("uncommitted_state")  # body candidate's uncommitted remainder
         else:
-            root = _canonical_root(root_text)
             prior = surface.get("known_path_fingerprints") or {}
-            changed: list[str] = []
-            for path in surface.get("known_paths") or []:
-                normalized = str(path or "")
-                if normalized and _path_fingerprint(root / normalized) != prior.get(normalized):
-                    changed.append(normalized)
-            row.update({"candidates": sorted(changed), "blockers": []})
+            known = [str(path) for path in surface.get("known_paths") or [] if str(path or "")]
+            current_known = path_fingerprints(_canonical_root(root_text), known, deadline)
+            unread = {path: why for path, now in current_known.items()
+                      if (why := now.get("unread") or (prior.get(path) or {}).get("unread"))}
+            row.update({"candidates": sorted(path for path, now in current_known.items()
+                                             if path not in unread and now != prior.get(path)),
+                        "blockers": [UNREAD_BLOCKER] if unread else [], **({"unread": unread} if unread else {})})
         rows.append(row)
     evidence["terminal_candidate_snapshot"] = {
         "captured_at": utc_now_iso(),
@@ -1061,6 +1119,7 @@ def record_terminal_mutation_candidates(
         results_drive_root,
         task_id,
         status,
+        _field_projector=_with_saved_unread,
         mutation_evidence=evidence,
     )
     confirmed = written.get("mutation_evidence") if isinstance(written, dict) else None
@@ -1168,16 +1227,27 @@ def advance_mutation_baseline(
         # The new epoch inherits the INTERSECTION of the original pre-existing
         # dirty set with what is still dirty now. A blind re-capture would
         # re-mark the task's own not-yet-committed leftovers as foreign
-        # pre-existing dirt and wedge their follow-up commit.
-        prior_dirty = {str(path) for path in row["git"].get("dirty_paths") or []}
-        still_dirty = sorted(prior_dirty & set(_git_status_paths(root)))
+        # pre-existing dirt and wedge their follow-up commit. What was unread at
+        # the start stays so: a file that reads clean now says nothing about then.
+        prior = row["git"].get("dirty_fingerprints") or {}
+        never_read = {path: fact for path, fact in prior.items() if isinstance(fact, dict) and fact.get("unread")}
+        deadline = _deadline(row)
+        basis, changed, unread = _observe(root, deadline, _unread_rows(evidence, root, row["git"]))
+        # A file clean at the start and silent now is in no fingerprint of the new epoch: its mark goes beside it.
+        found = {path: fact for path, fact in unread.items() if path not in (row["git"].get("dirty_paths") or [])}
+        if found:
+            evidence["unread_paths"] = _joined_unread(evidence.get("unread_paths") or {}, {str(root): found})
+        still_dirty = sorted({str(path) for path in row["git"].get("dirty_paths") or []} & {*changed, *unread} | {*never_read})
+        fingerprints = git_path_fingerprints(root, still_dirty, deadline, {**unread, **never_read})
         new_row = dict(row)
         new_row["captured_at"] = utc_now_iso()
         new_row["git"] = {
-            "base_commit": _run_git(root, "rev-parse", "HEAD").strip(),
-            "base_tree": _run_git(root, "rev-parse", "HEAD^{tree}").strip(),
+            **basis,
             "dirty_paths": still_dirty,
-            "dirty_fingerprints": _git_path_fingerprints(root, still_dirty),
+            # A file that only now gives no answer keeps the content it had before.
+            "dirty_fingerprints": {path: prior.get(path, fact) if fact.get("unread") else fact
+                                   for path, fact in fingerprints.items()},
+            **{key: row["git"][key] for key in ("dirty_overflow", "unlisted") if row["git"].get(key)},
             **({"predecessor_adoption": {
                 **row["git"]["predecessor_adoption"],
                 "paths": sorted(set(row["git"]["predecessor_adoption"].get("paths") or []) & set(still_dirty)),
@@ -1208,6 +1278,7 @@ def advance_mutation_baseline(
         results_drive_root,
         task_id,
         status,
+        _field_projector=_with_saved_unread,
         mutation_evidence=evidence,
     )
     confirmed = written.get("mutation_evidence") if isinstance(written, dict) else None
@@ -1216,12 +1287,142 @@ def advance_mutation_baseline(
     return dict(confirmed)
 
 
+def baseline_expected(ctx: Any, repo: Any) -> bool:
+    """Whether a missing baseline is a gap to name: a root in a Git folder of its own got one at its start, while a
+    helper goes by its root's, and a conversation without a folder has none of the running body."""
+    from ouroboros.task_results import resolve_ctx_lineage
+
+    body = getattr(ctx, "system_repo_dir", None) or getattr(ctx, "repo_dir", None)
+    return (bool(resolve_ctx_lineage(ctx).get("is_root_task")) and work_domain.lexists(pathlib.Path(str(repo)) / ".git")
+            and work_domain.settle(str(repo)) != work_domain.settle(str(body)))
+
+
+def unread_names(snapshot: Mapping[str, Any], task_id: str, limit: int = 20) -> str:
+    """The files nobody could read, by name: whether they changed, and who changed them, stays unknown. Those left out
+    are counted, with the reader of the record that names every one."""
+    rows = [f"{path_for_prose(path)} ({why})" for path, why in (snapshot.get("unread") or {}).items()]
+    more = (f" and {len(rows) - limit} more, named in this task's record under unread_paths, or under dirty_paths if already "
+            f"changed at the start: get_task_result(task_id={task_id!r}, authority_fields=['mutation_evidence'])"
+            if len(rows) > limit else "")
+    return f"; unread, so claimed for nobody: {', '.join(rows[:limit])}{more}" if rows else ""
+
+
+class _Read(threading.Event):
+    """Set once nobody waits for these reads any more: as the sink of one it counts its bytes and then ends it."""
+    got = 0
+
+    def write(self, chunk: bytes) -> None:
+        if self.is_set():
+            raise TimeoutError("no answer in time")
+        self.got += len(chunk)
+
+
+# One live file of a result that was not read; its reader may have been silent or never asked.
+NOT_READ_ITEM = {"size": 0, "sha256": "unreadable (not read in time)", "retained_gap": "it was not read to its end in time"}
+
+
+class LiveReads:
+    """The time in which a result reads its live files, their metadata too. Silence spends it, ``seconds`` together: an
+    answer or bytes end a silence, which then cost nothing, and bytes earn time for the copy that reads them once more
+    without a word. All reads end within six times ``seconds``. Half of both is kept for the last pass, and an earlier
+    question gets half of what is left above that. On daemon threads: a read the system holds for good cannot be ended,
+    only left."""
+
+    def __init__(self, seconds: float = OBSERVE_SEC) -> None:
+        self.left, self.most = seconds, 6 * seconds
+        self.kept = self.left / 2, self.most / 2
+        self.places: dict[pathlib.Path, dict[str, Any]] = {}
+
+    def ask(self, question: Callable[[Any, _Read], Any], items: Iterable[Any], *, last: bool = False) -> dict[Any, Any]:
+        """``question(item, read)`` by item, side by side in their order. An item without an answer in time, or never asked
+        because others were silent, is missing; whoever still works on it sees ``read`` set. An exception is raised here."""
+        todo, done, read, began = deque(dict.fromkeys(items)), {}, _Read(), time.monotonic()
+
+        def work() -> None:
+            while not read.is_set():
+                try:
+                    item = todo.popleft()
+                except IndexError:
+                    return
+                try:
+                    done[item] = question(item, read)
+                except Exception as exc:
+                    done[item] = exc
+
+        share, most = (self.left, self.most) if last else ((self.left - self.kept[0]) / 2, (self.most - self.kept[1]) / 2)
+        heard, threads, seen = began, [], ()
+        while True:
+            beside = min(_READS_AT_ONCE, len(todo))  # the first ones, and more whenever all have been silent for a while
+            if seen != (seen := (len(done), read.got)):  # some answer or bytes came: those at work go on
+                heard, beside = time.monotonic(), 0 if threads else beside
+            if (wait := min(heard + share + read.got / _READ_BYTES_PER_SEC, began + most) - time.monotonic()) <= 0:
+                break
+            fresh = [threading.Thread(target=copy_context().run, args=(work,), daemon=True, name="result-read")
+                     for _ in range(beside)]
+            for thread in fresh:
+                thread.start()
+            threads = [thread for thread in (*threads, *fresh) if thread.is_alive()]
+            if not threads:
+                break
+            threads[0].join(min(wait, max(share / 8, 0.05)))
+        read.set()
+        answers, now = dict(done), time.monotonic()
+        self.left -= max(0.0, min(share, now - heard - read.got / _READ_BYTES_PER_SEC))
+        self.most -= min(most, now - began)
+        for answer in answers.values():
+            if isinstance(answer, Exception):
+                raise answer
+        return answers
+
+    def locate(self, paths: Iterable[pathlib.Path], spell: Callable[[Any], str],
+               follow: Iterable[pathlib.Path] = ()) -> dict[pathlib.Path, dict[str, Any]]:
+        """Where live files lie, as ``spell`` says it, and their sizes now: ``places``, each path asked once for the
+        whole result. One without an answer stands there as not read, by its given spelling, and its caller touches it
+        nowhere else; for those in ``follow`` the answer covers what a link there points at, which the caller resolves."""
+
+        def place(path: pathlib.Path, _read: _Read) -> dict[str, Any]:
+            key = str(path)
+            try:
+                key = spell(path)
+                if path in follow:
+                    path.resolve(strict=False)
+                return {"path": key, "size": int(work_domain.lstat(pathlib.Path(key)).st_size)}
+            except (OSError, ValueError, RuntimeError) as exc:
+                gone = isinstance(exc, FileNotFoundError) and not getattr(exc, "process_not_started", False)
+                return {"path": key, "size": 0, **({"sha256": "deleted"} if gone else {})}
+
+        fresh = [path for path in paths if path not in self.places]
+        answers = self.ask(place, fresh) if fresh else {}
+        self.places.update({path: answers.get(path) or {**NOT_READ_ITEM, "path": str(path)} for path in fresh})
+        return self.places
+
+    def keep_unread(self, results_drive_root: Any, task_id: str, root: str, live: Mapping[str, str],
+                    items: Iterable[Mapping[str, Any]], issues: list[str]) -> dict[str, dict[str, Any]]:
+        """Those of ``live`` (the path of each name) whose metadata, bytes or copy did not come in time, recorded at once: a
+        look at the folder reads only the beginning of a large file, so it may have credited one to the task, and a later
+        one may find somebody else's bytes there. A folder, a file that changed meanwhile or a read error is an answer."""
+        silent = {str(item["path"]) for item in (*items, *self.places.values())
+                  if any(item.get(key) == NOT_READ_ITEM[key] for key in ("sha256", "retained_gap"))}
+        late = {name: {"unread": "not read for the result"} for name, path in live.items() if path in silent}
+        try:
+            _save_unread(results_drive_root, task_id, root, late)
+        except Exception as exc:
+            names = ", ".join(map(path_for_prose, [*late][:20])) + (f" and {len(late) - 20} more" if len(late) > 20 else "")
+            issues.append("files not read in time could not be recorded as such, so a later look may credit them to this "
+                          f"task: {names} ({type(exc).__name__}: {exc})")
+        return late
+
+
 __all__ = [
+    "LiveReads",
     "MUTATION_EVIDENCE_VERSION",
+    "NOT_READ_ITEM",
     "advance_mutation_baseline",
     "attribution_task_id",
     "attributed_commit_paths",
     "attributed_git_candidates",
+    "baseline_expected",
+    "baseline_gap",
     "capture_mutation_baseline",
     "capture_root_baseline",
     "load_mutation_evidence_projection",
@@ -1229,4 +1430,5 @@ __all__ = [
     "record_terminal_mutation_candidates",
     "resolve_attributed_git_paths",
     "try_reanchor_stale_baseline",
+    "unread_names",
 ]

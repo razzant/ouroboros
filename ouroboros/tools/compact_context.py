@@ -274,7 +274,7 @@ def _standing_unit_ids(units, standing: dict, named=()) -> list:
 
 
 def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONICAL_OBSERVATION,
-                        fit_measurement=None, answer=None) -> None:
+                        fit_measurement=None, answer=None, cache_read=None) -> None:
     """Capture a usable turn's canonical source; prospective pricing never calls this.
 
     Nothing is added to the prompt or cache identity. Inspect pins this one
@@ -283,6 +283,8 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
     Physical vision/provider projections remain in the existing request artifacts.
     ``answer`` is that turn's message and its operation's route: on Claudexor
     only it names the recipient of a view Max may return to (``answered_recipient``).
+    ``cache_read``: ``answer_cache_read`` of this very answer, from a caller that observes
+    without a capture; a captured send's own is bound to its round here (``_cache_read``).
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.section_floor import shown_core
@@ -308,8 +310,7 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
 
         ref = getattr(physical_capture, "candidate_manifest_ref", None)
         observation["chronicle_lead_rule"] = ref.get("chronicle_lead_rule") if isinstance(ref, dict) else None
-        if (read := _cache_read(ctx, physical_capture)) is not None:
-            observation["cache_read"] = read  # the provider's counts of this very send (inspect's ``cached_prefix``)
+        cache_read = _cache_read(ctx, physical_capture)
         observation.update(exposed_units=[], exposure_version=PHYSICAL_EXPOSURE_VERSION, physical_source_status="unavailable")
         sent_mode = getattr(getattr(physical_capture, "physical_context", None), "rendered_mode", None)
         if memory and sent_mode == mode:  # whom this very view went to: a Max asked on it is theirs (``max_recipient``)
@@ -322,52 +323,85 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
             observation.update(exposed_units=list(exposed), exposure_basis=basis, physical_carriers=carriers,
                                physical_source_status="observed_projection",
                                physical_attempt_id=physical_capture.attempt_id, physical_source_ref=ref)
+    if cache_read is not None:
+        observation["cache_read"] = cache_read  # the provider's counts of this very send (inspect's ``cached_prefix``)
     publish_context_observation(ctx, observation)
 
 
-def _cache_read(ctx, capture) -> dict | None:
-    """The provider's own counts of the usable send ``capture`` records, as the loop kept them when it accepted that
-    answer (``_last_round_cache_usage``): its input and what of it was read from cache. None where the last accepted
-    call is another round's or the provider reported either count as unknown. ``part_of_input`` says whether the
-    cached count is known to lie inside the input count: only then can a place be derived from the two
-    (``capability_evidence`` owns which providers report an inclusive total and what a doubled gateway row looks like)."""
-    from ouroboros.capability_evidence import _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS, gateway_double_counted_cache
-    from ouroboros.event_usage import event_token_counts
+def rebound_view_sha256(observed: list, messages: list) -> str:
+    """How a fold of ``observed`` still binds once the answering account's rebind rewrote its memory frame in place
+    (``context_compaction._authored_view``): the digest of those rows exactly as that rebind left them. "" where a row
+    outside the frame (the system row, the program history) changed or moved: unit ids are positions, so it refuses."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, PROGRAM_HISTORY_KIND
+    from ouroboros.context_compaction import _view_source_messages, context_reclaim_transcript_sha256
 
+    prefix = messages[:len(observed)]
+    if len(prefix) != len(observed) or observed == prefix:
+        return ""  # the ordinary binding suffices
+    for index, (old, new) in enumerate(zip(observed, prefix)):
+        if old == new or (index == 0 and old.get("role") == new.get("role") == "system"):
+            continue
+        if old.get(HOST_CONTEXT_KIND_KEY) != PROGRAM_HISTORY_KIND or new.get(HOST_CONTEXT_KIND_KEY) != PROGRAM_HISTORY_KIND:
+            return ""
+    return context_reclaim_transcript_sha256(_view_source_messages(prefix))
+
+
+def _cache_read(ctx, capture) -> dict | None:
+    """``answer_cache_read`` of the usable send ``capture`` records, from what the loop kept when it accepted that
+    answer (``_last_round_cache_usage``); None where the last accepted call is another round's."""
     usage, physical = getattr(ctx, "_accumulated_usage", None) or {}, getattr(capture, "physical_context", None)
     last, record = usage.get("_last_llm_call_meta") or {}, usage.get("_last_round_cache_usage") or {}
     if not last.get("usable_solve_response") or last.get("round_id") != getattr(physical, "round_id", None):
         return None
-    counts = event_token_counts(record)
+    return answer_cache_read(record, record.get("round"), getattr(getattr(ctx, "context_fit_plan", None), "provider", ""))
+
+
+def answer_cache_read(usage, round_idx, provider="") -> dict | None:
+    """The provider's own counts of one answer, from that answer's ``usage``, never a running total: its input and what
+    of it was read from cache. None where either count is unreported, which no zero may stand for (a send that brought
+    no answer reports neither). ``part_of_input`` says whether the cached count is known to lie inside the input count
+    (``capability_evidence`` owns which providers report an inclusive total and what a doubled gateway row looks like),
+    ``one_request`` whether the two are known to describe one provider request. A Claude Code launch can hold several
+    and reports their sum: it was one only where its engine states that whole sum as the input of its first response.
+    A place or a cost is derived only where both hold. ``provider``: the route's, for a usage that names none."""
+    from ouroboros.capability_evidence import _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS, gateway_double_counted_cache
+    from ouroboros.event_usage import event_token_counts
+
+    counts = event_token_counts(usage)
     given, cached = counts["prompt_tokens"], counts["cached_tokens"]
     if not given or cached is None:
         return None
-    provider = str(record.get("provider") or getattr(getattr(ctx, "context_fit_plan", None), "provider", "") or "")
+    provider = str(usage.get("provider") or provider or "")
     inside = (0 <= cached <= given and provider.strip().lower() in _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS
               and not gateway_double_counted_cache(given, cached))
-    return {"round": record.get("round"), "input_tokens": given, "cached_tokens": cached, "part_of_input": inside}
+    # Only a Claude Code answer carries this key (``density_identity.engine_reply_facts``); None: it states none.
+    first = usage.get("_density_input_tokens", usage.get("density_input_tokens", given))  # raw, or as the loop keeps it
+    return {"round": round_idx, "input_tokens": given, "cached_tokens": cached, "part_of_input": inside,
+            "one_request": first == given}
 
 
 def cached_prefix(observed: dict, units) -> dict | str:
     """Where the provider's cache read of the observed send ended among the listed units: a fact, never advice.
 
-    ``cache_read`` holds that send's own provider counts (``_cache_read``); they are exact. The place is a host
+    ``cache_read`` holds that send's own provider counts (``answer_cache_read``); they are exact. The place is a host
     estimate: the tool schemas and each row, sized by the request estimator and scaled to sum to the provider's input,
     are counted back from the request's end until they hold the uncached tail. ``first_uncached_unit`` is the first
     listed unit that read did not hold whole (None: it held them all) and ``uncached_units`` how many stand from it
     on; all of them says the read ended before the first one, in the schemas, the system row or the start's rows.
     ``"unknown"``: this view's observation holds no such counts (the send reported none, or its caller keeps none).
     Where the cached count is not known to be a part of the input count (``part_of_input``: a provider that reports
-    them apart, a gateway row that adds the read on top) the two counts stand as given and the place is unknown."""
+    them apart, a gateway row that adds the read on top), or the two to describe one request (``one_request``: a launch
+    can sum several), both counts stand as given and the place is unknown."""
     from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
 
     read = observed.get("cache_read")
     if not isinstance(read, dict):
         return "unknown"
-    if not read.get("part_of_input"):
+    if not (read.get("part_of_input") and read.get("one_request")):
+        gap = ("the two are not known to describe one request (a launch can sum several)" if read.get("part_of_input")
+               else "this route's cached count is not known to be a part of its input count")
         return {**read, "first_uncached_unit": "unknown", "uncached_units": "unknown",
-                "basis": "provider counts of the observed send, as given; this route's cached count is not known to be "
-                         "a part of its input count, so no place is derived"}
+                "basis": f"provider counts of the observed send, as given; {gap}, so no place is derived"}
     rows = observed["messages"]
     sizes = [estimate_context_prompt_tokens([row]) for row in rows]
     whole = tool_schema_tokens(observed["tool_schemas"]) + sum(sizes)
@@ -434,13 +468,15 @@ def view_notes(messages: list, *, own: bool = False) -> list:
 
 
 def _body_source(messages: list, unit) -> str:
-    """What a removed unit was, as inspect names its kind; a tool unit adds each call's name and argument head."""
+    """What a removed unit was, as inspect names its kind; a tool unit adds each call's name and argument head, pictures
+    a tool attached their captions."""
     from ouroboros.context_compaction import _BODY_ARGUMENT_CHARS, unit_kind
+    from ouroboros.context_images import attached_captions
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
     kind = unit_kind(messages, unit)
     if kind != "tool":
-        return kind
+        return " ".join([kind, *attached_captions(messages[unit.start])])
     calls = []
     for call in messages[unit.start].get("tool_calls") or ():
         function = call.get("function") if isinstance(call.get("function"), dict) else {}
@@ -913,6 +949,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     ``not_applied`` names the note and selectors this call carried: inspection lists the view and applies none."""
     from ouroboros.context_compaction import (_capsule_metadata, _first_line, context_units, note_written,
                                               owner_protected_unit_ids, unit_kind)
+    from ouroboros.context_images import attached_captions
     from ouroboros.context_review_menu import bounded_review_menu
     from ouroboros.context_renewal import native_visible_source_rows
     from ouroboros.review_history_view import attachment_transfer_options, review_note_options
@@ -985,6 +1022,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         elif kind == "tool":  # one model turn: how many calls it made, of which tools (fold_last_n counts turns)
             names = turn_calls(messages, unit.start)
             row.update(calls=len(names), tools=turn_shape(names))
+        elif captions := attached_captions(messages[unit.start]):  # a row of its own: naming its turn does not keep it
+            row["pictures"] = captions
         if exposed is not None:
             row["exposed"] = (unit.unit_id, unit.raw_sha256) in exposed
             if field := exposed.get((unit.unit_id, unit.raw_sha256)):  # a prior reasoning carrier not plainly replayed
@@ -1036,7 +1075,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         "origin_totals": origin,
         "schema_names": [s["function"]["name"] for s in observed["tool_schemas"]],
         "rule": ("This revision names the observed messages; schemas are listed separately. Units are complete tool "
-                 "units, earlier records, your own completed replies (kind assistant) and completed prose rows (kind user; "
+                 "units, earlier records, your own completed replies (kind assistant), completed prose rows and pictures a "
+                 "tool attached, apart from its turn (both kind user; "
                  "eligibility distinguishes governing owner words); a unit with eligible=false carries protected dialogue "
                  "and stays whole, or stands (stands says why) until an explicit keep_unit_ids list omits it or its note is replaced. units is one page in transcript order (offset, total; next_offset while more remain: "
                  "call inspect again with that offset; a later page repeats only view_revision, restore_checkpoint and "
@@ -1053,7 +1093,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                  "it was written; capsule rows add authorship and first_line). cached_prefix is the provider's count of "
                  "the observed send's input and cache read and, by host estimate, the first listed unit that read did "
                  "not hold whole; unknown where this view holds no such counts, its place also where the cached count "
-                 "is not known to be a part of the input count. Restored "
+                 "is not known to be a part of the input count, or the two to describe one request. Restored "
                  "sources and host emergency records follow keep_unit_ids; keep_last_n keeps all unnamed capsules. "
                  "view_address selects listed memory forms from this snapshot; a note's restore_view_address restores it whole. Core, governing words, the assignment "
                  "and newer owner/tool messages stay whole."),

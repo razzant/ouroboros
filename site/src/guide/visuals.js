@@ -475,7 +475,7 @@ export const VISUALS = {
       art: [{ kind: "terminal", left: "8%", right: "8%", bottom: "9%", lines: ["ouroboros server", "ouroboros status", "ouroboros tasks list", ['ouroboros run "Собери отчёт"', 'ouroboros run "Weekly report"']] }],
     },
     v: [
-      { terminal: ['uv tool install "git+https://github.com/razzant/ouroboros.git@ouroboros"', "ouroboros server"] },
+      { terminal: ['uv tool install --python 3.12 "git+https://github.com/razzant/ouroboros.git@ouroboros"', "ouroboros server"] },
       { terminal: ["ouroboros status", ['ouroboros run "Собери отчёт за неделю"', 'ouroboros run "Prepare the weekly report"'], "ouroboros tasks list", "ouroboros schedule list"] },
       screen("set/computer", { aim: box("Who can reach it"), ring: box("Who can reach it") }),
     ],
