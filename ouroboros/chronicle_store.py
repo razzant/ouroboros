@@ -26,7 +26,7 @@ withdrawn while that part acts (``already_folded``). Only the mind corrects, and
 original wherever the record is shown, signed and dated (``_interpret``); it never
 replaces the record's words.
 
-An ``account`` is the mind's own text connecting experience of several rooms. It names
+An ``account`` is the mind's own text over records of one room or many. It names
 the exact versions of the records it is based on (``sources``: id, the revision the mind
 read, the body's sha256, and a draft's status then); that relation is provenance, never
 ownership: it seals no row, folds nothing, moves no room head, and the same source may

@@ -1040,7 +1040,7 @@ class FloorLevel:
 
 
 FULL_VIEW = FloorLevel()
-_STORY_INTRO = ("My parts and my accounts across rooms, oldest first, then the sealed pages no part or account holds "
+_STORY_INTRO = ("My parts and my accounts, oldest first, then the sealed pages no part or account holds "
                 "yet, in the order they were sealed; each is mine unless marked. "
                 "Anything named here is one memory_read away by its id.")
 
@@ -1274,7 +1274,7 @@ def _story_runs(snapshot, gone, put):
     put(("story heading",), lambda: ["## My story", "", _STORY_INTRO, *tellings.order_lines(status)])
     shown, leads, quotes = (set(gone.get(step, ())) for step in ("F5", "F5l", "F7"))
     if accounts:
-        put(("account heading",), lambda: ["", "### My account across rooms"])
+        put(("account heading",), lambda: ["", "### My account"])
         for entry in accounts:
             form = story_record_form(entry, (), leads)
             omit = tuple(ident for ident in gone.get("F7", ()) if ident.startswith(f"quote:{entry['id']}:"))  # only kept ones
@@ -1458,7 +1458,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
         early = [room["lane2"][n] for n in early_at]
         gists = task_gists_before_work_lines(room, gone, works)  # a telling another room shows names that room's reader
         folded = {key for key, _rows in works if any("work:" + key + suffix in mine for suffix in (":progress", ":final"))}
-        an = "a row" if "rows_upto" in room else "a row:… address"  # what the lines of a view saved before short ids print
+        an = "a row:… address" if room.get("rows_upto") is None else "a row"  # as its lines name one
         put(("tasks",), lambda: ["", f"### Task facts of this conversation (host; one line per task; {an} reads with "
                                  f"memory_read(room_id='{room['room_id']}', rows=true, from=<address>, to=<address>))"])
         if early:

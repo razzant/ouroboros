@@ -39,8 +39,8 @@ from ouroboros.server_auth import (
     validate_network_auth_configuration,
 )
 from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, admit_data_root, bind_refusal_words,
-                                         bound_service_socket, find_free_port, parse_server_args, raise_gc_threshold,
-                                         reserved_service_ports, shorten_switch_interval, unisolated_test_root, write_port_file)
+                                         bound_service_socket, find_free_port, parse_server_args,
+                                         reserved_service_ports, tune_server_process, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
@@ -1432,8 +1432,7 @@ def main() -> int:
     # Sole server.log writer; tests on the real default data root retain only the stream handler.
     configure_process_logging(drive_logs=None if _pytest_default_real_data_dir else DATA_DIR / "logs")
     raise_open_file_limit()  # the body follows each live run on its own transport: hundreds of runs are hundreds of files
-    shorten_switch_interval()  # a computing thread is asked to hand over after 1 ms, not 5, when another waits
-    raise_gc_threshold()  # a large JSON decode no longer starts a collection every 700 new objects
+    tune_server_process()  # threads hand over sooner and collect less often; on a Mac they go before ordinary processes
     try:
         if not _pytest_default_real_data_dir:
             server_boot.prepare_process_scope(DATA_DIR)
