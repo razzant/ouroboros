@@ -98,6 +98,7 @@ export function createChatDecision({
     const mirrors = new Map();
     const detailReads = new Map();
     const cardBubbles = new WeakMap();  // a question card -> the bubble its frame put it in
+    const roomRoot = feed?.closest?.('.page, .chat-instance-panel');  // what covers the room says so there (room_retire.js `cover`)
     const questionKey = (taskId, quizId) => JSON.stringify([String(taskId || ''), String(quizId || '')]);
     // A form whose state no current read answers for takes no new answer: Main's while its socket is down, or a card its
     // close marked stale, until its owner's record does.
@@ -1533,19 +1534,22 @@ export function createChatDecision({
         }
     }
 
+    // The owner looked away or back (chat.js: a hide, show, blur, focus; `broken`: the room left, its socket closed or
+    // opened; here: something came over the room or left it): each question's next press reads it first (`confirmLook`);
+    // nothing is read before, and forms, words and focus stay as they are. A Retry still waiting ends (quiz_submission `look`).
+    function look(broken = false) {
+        const source = nowSource(); source.at = Math.max(source.at, lookSource.at + 1); lookSource = source;
+        if (broken) breaks += 1;
+        submissions.look(broken);
+    }
+    const onCover = () => look();
+    roomRoot?.addEventListener('ouro:room-covered', onCover);
+
     return { buildQuizCard, buildQuestionPointer, appendQuestionPointer, appendActivityQuestion, syncCurrentQuestions, observedQuestion, readQuestion, revealQuestion, addressQuestion, addressRow,
         setCardState, applyQuizStateFrame, renderRoutingDecision,
         // The room's card or Main's copy for this question, by identity (a hidden window keeps only its own changes).
         showsQuestion: (frame) => quizViews.has(questionKey(frame?.task_id, frame?.quiz_id)),
-        // The owner looked away or back (chat.js: a hide, show, blur, focus; `broken`: the room left, its socket closed or
-        // opened): each question's next press reads it first (`confirmLook`); nothing is read before, and forms, words and
-        // focus stay as they are. A Retry still waiting ends (quiz_submission `look`).
-        look(broken = false) {
-            const source = nowSource(); source.at = Math.max(source.at, lookSource.at + 1); lookSource = source;
-            if (broken) breaks += 1;
-            submissions.look(broken);
-        },
-        applyRoutingAck, releaseViews, resayQuestionStatuses,
+        look, applyRoutingAck, releaseViews, resayQuestionStatuses,
         // The instance's reconciled work state (work_status.reconcileWorkState): a question whose task is paused, or
         // resumed, says so at once; an answer still in flight keeps its own words until it settles.
         syncWorks(state) {
@@ -1577,6 +1581,7 @@ export function createChatDecision({
         },
         destroy() {
             disposed = true;
+            roomRoot?.removeEventListener('ouro:room-covered', onCover);
             questionIndex = undefined;
             submissions.destroy();
             secretForms.dispose();
