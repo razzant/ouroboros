@@ -405,14 +405,17 @@ def forms_text(forms, kinds=("sent", "retold", "host", "emergency")):
         kind, {}).items()) or "none") for kind in kinds if kind != "sent" or forms.get(kind))
 
 
-def talk_since(room, short):
-    """Since when every row of this conversation stands whole: the time of the first row after the newest one in ``short``
-    (addresses), "" when that is the last row of all, None when the whole conversation stands."""
-    lane, whole = room.get("lane1") or (), []
-    for row in reversed(lane):
-        if row["address"] in short and not row.get("immune"):
-            return mv._minute(whole[-1].get("ts") or "?") if whole else ""
-        whole.append(row)
+def talk_since(room, gone):
+    """Since when every untold row of this conversation stands whole, by the rule that credits a reading
+    (``memory_reading.whole_positions``): the time of the first row after the newest one drawn otherwise, "" when that is
+    the last row of all, None when all of them stand."""
+    from ouroboros.memory_reading import whole_positions
+
+    whole, since = set(whole_positions(room, gone)), ""
+    for row in reversed(room.get("lane1") or ()):
+        if row.get("pos") not in whole:
+            return since
+        since = mv._minute(row.get("ts") or "?")
     return None
 
 

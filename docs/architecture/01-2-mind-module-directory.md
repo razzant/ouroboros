@@ -199,7 +199,7 @@ ouroboros/context_timing.py — measures the steps of a context build and a roun
 ouroboros/context_input_selection.py — checks the inputs a task declares and delivers a starting message that does not fit, shortened or as a pointer (§6.3)
 ouroboros/context_start_bound.py — refuses a start whose fixed part alone exceeds the known window (§6.6 "The check before sending, and a start that cannot fit")
 ouroboros/context_start_advice.py — estimates how large a window a start refused for its size would need (§6.6 "The check before sending, and a start that cannot fit")
-ouroboros/context_view_facts.py — names a request's parts by kind and size and announces a start's fall from Max to Low (§6.6 "Temporary Low")
+ouroboros/context_view_facts.py — names a request's parts by kind and size and announces a start's fall from Max to Low (§6.6 "Window Low")
 ouroboros/context_mode_compat.py — normalizes `OUROBOROS_CONTEXT_MODE`; a saved Low without `OUROBOROS_CONTEXT_MODE_AUTO_LOW=false` becomes Max (§7 "Default settings")
 ouroboros/context_budget.py — holds my context's numbers, such as the targets of Low and Nano; nothing calls `estimate_message_chars` at runtime (§6.6 "The three context modes")
 ouroboros/context_images.py — replaces a request's oldest images by notes above 4 in Nano, 10 in Low or 25 in Max (§6.6 "Tool results and pictures")

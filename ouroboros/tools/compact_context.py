@@ -867,7 +867,7 @@ def max_return_refusal(plan, mode: str) -> str:
         return ""
     return {"max": "this view already runs in Max",
             "nano": "this view runs in Nano, for the window; the host returns it to Low itself, and that Low can ask"}.get(
-                mode, "this view does not run in a temporary Low")
+                mode, "this view does not run in Low")
 
 
 def _max_recipient(observed: dict, plan, mode: str) -> tuple:

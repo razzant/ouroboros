@@ -264,7 +264,7 @@ def test_reprojected_restore_names_its_captured_build_not_an_unknown_original_st
 
 def test_a_route_whose_window_cannot_hold_the_max_floor_is_a_disclosed_fact(tmp_path, monkeypatch):
     # A Body Map larger than this route's window beside my core: Max cannot be sent, the lowered frame (the Map at
-    # its parts) can, so the start runs in the named temporary Low and the shortfall is the route's fact.
+    # its parts) can, so the start runs in Low for this window and the shortfall is the route's fact.
     plan = _start(_core(pages=1, page_chars=100, map_chars=900_000, root=tmp_path), 200_000, monkeypatch)
     fact = _fact(plan)
     assert plan.initial_mode == "low" and fact["cause"] == "route" and fact["floor_need"] > fact["window"]
@@ -896,8 +896,8 @@ def test_the_heaviest_record_opens_by_the_reader_the_ledger_prints(tmp_path):
 
 
 def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls_itself_temporary():
-    """My human, 25 Dec 2026: the line named a Low of many weeks temporary and said nothing of what it left standing. It
-    now gives the time after which every row of this conversation is whole, in any mode, and only where one is not."""
+    """The line called a Low of many weeks temporary and said nothing of what it left standing. In any mode it now gives
+    the time after which every untold row of this conversation is whole, and only where one of them is not."""
     from ouroboros.context_view_facts import mode_words
     lane = [syn.spoken(n, "ouroboros", 900) for n in range(6)]
     snapshot = syn.snapshot(room_facts=syn.room(lane1=lane))
@@ -906,11 +906,14 @@ def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls
         level = mf.level_with(snapshot, mv.FULL_VIEW, [f"F2:{lane[n]['address']}" for n in short])
         facts = mf.view_facts(snapshot, level, window_tokens=200_000, mode=mode, allowances={})
         return mode_words(SimpleNamespace(preferred_mode=preferred, projection=lambda _mode: SimpleNamespace(memory_facts=facts)), mode)
-    after = "; this conversation stands whole since 2026-09-08 00:0{}Z"
+    after = "; what I have not told of this conversation stands whole since 2026-09-08 00:0{}Z"
     assert said().startswith("low for this window (my human's mode: max)") and "whole" not in said()
     assert said(0, 2) == said() + after.format(3)
     assert said(1, preferred="low") == "low" + after.format(2) and said(preferred="low") == "low"
-    assert said(5) == said() + "; the newest row of this conversation does not stand whole"
+    assert said(5) == said() + "; the newest row I have not told of this conversation does not stand whole"
+    # A program's late result stands by its address in every view: what came after it is whole, it is not.
+    lane[3].update(kind="program", program_source="late_result")
+    assert said() == said(0) and said().endswith(after.format(4))
     # A saved start from before the fact was kept says nothing of it.
     old = SimpleNamespace(preferred_mode="low", projection=lambda _mode: SimpleNamespace(memory_facts={"floor": {}}))
     assert mode_words(old, "low") == "low"
