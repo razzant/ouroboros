@@ -121,7 +121,7 @@ def test_a_day_line_follows_one_room_and_sections_name_what_is_unknown(tmp_path:
     assert result["broken_lines"] == 1
     assert result["days"] == {DAY: {
         "receipts": 6, "held_max": 1, "room_receipts": 3, "room_memory_whole": 500, "room_memory_told": 1000, "room_memory_sent": 100,
-        "cached_share": round(190 / 2000, 4), "first_cached_share": round(90 / 1400, 4), "told_tokens": 4900, "told_unsized": 2,
+        "room_talk_since": None, "cached_share": round(190 / 2000, 4), "first_cached_share": round(90 / 1400, 4), "told_tokens": 4900, "told_unsized": 2,
         "fold_requests": 3}}
 
     starts = result["starts"]
@@ -155,6 +155,25 @@ def test_the_whole_and_the_told_memory_are_two_series(tmp_path: Path) -> None:
     days = memory_report.report(tmp_path)["days"]
 
     assert [(row["room_memory_whole"], row["room_memory_told"], row["held_max"]) for row in days.values()] == [(500, None, 1), (500, 90, 0)]
+
+
+def test_a_day_says_since_when_the_rooms_conversation_stands_whole(tmp_path: Path) -> None:
+    """The middle of the day's starts: nothing whole, then a time, then all; a start that did not say it is no answer."""
+    def start(minute: int, day: str, room: int = 1, **said) -> dict:
+        row = view(f"w{minute}", "integrator", room, minute, day=day)
+        return {**row, "floor": {**row["floor"], **said}}
+
+    early, late = "2026-12-01 08:00Z", "2026-12-04 18:00Z"
+    put(tmp_path / "logs" / "events.jsonl", [
+        start(0, "2026-12-05", talk_since=late), start(1, "2026-12-05", talk_since=None), start(2, "2026-12-05", talk_since=early),
+        start(3, "2026-12-05"), start(4, "2026-12-05", room=9, talk_since=""),  # one that said nothing, and another room
+        start(0, "2026-12-06", talk_since=""), start(1, "2026-12-06", talk_since=""), start(2, "2026-12-06", talk_since=late),
+        start(0, "2026-12-07", talk_since=None), start(0, "2026-12-08")])
+
+    result = memory_report.report(tmp_path)
+
+    assert [day["room_talk_since"] for day in result["days"].values()] == [late, "none", "all", None]
+    assert f"room_talk_since {late}" in memory_report.render(result)
 
 
 def test_a_chosen_low_prints_the_memory_as_sent_and_no_gate(tmp_path: Path) -> None:
