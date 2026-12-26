@@ -89,9 +89,10 @@ button { font: inherit; color: inherit; }
 .bar nav a:hover, .bar nav a[aria-current="page"] { color: var(--fg); }
 .tools { display: flex; align-items: center; gap: 8px; flex: none; }
 .seg { display: flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--tray); }
-.seg button { min-width: 38px; height: 30px; padding: 0 10px; border: 0; border-radius: 999px; background: transparent; color: var(--fg-meta); font-size: 12.5px; font-weight: 650; letter-spacing: 0.02em; cursor: pointer; }
-.seg button:hover { color: var(--fg); }
-.seg button[aria-pressed="true"] { background: var(--obj-solid); color: var(--accent-word); box-shadow: var(--elev); }
+.seg button, .seg a { min-width: 38px; height: 30px; padding: 0 10px; border: 0; border-radius: 999px; background: transparent; color: var(--fg-meta); font-size: 12.5px; font-weight: 650; letter-spacing: 0.02em; cursor: pointer; }
+.seg a { line-height: 30px; text-align: center; text-decoration: none; }
+.seg button:hover, .seg a:hover { color: var(--fg); }
+.seg button[aria-pressed="true"], .seg a[aria-current] { background: var(--obj-solid); color: var(--accent-word); box-shadow: var(--elev); }
 .icon-btn { width: 36px; height: 36px; display: grid; place-items: center; border: 0; border-radius: 999px; background: var(--tray); color: var(--fg-meta); cursor: pointer; }
 .icon-btn:hover { color: var(--fg); }
 .icon-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
@@ -102,13 +103,14 @@ button { font: inherit; color: inherit; }
 
 .page { display: flex; flex-direction: column; gap: 14px; padding-top: 22px; padding-bottom: 44px; }
 
-/* ---- head: short on purpose. The title, one sentence that says whose opinion this is, the edition; the table comes next.
+/* ---- head: short on purpose. The title, who speaks and what this is, the edition; the table comes next.
    On a small laptop window, 1100 x 750, the whole ranking stays in view under it (render.py checks it) */
 .head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px 28px; }
 .head-main { min-width: 0; flex: 1 1 560px; }
 .eyebrow { margin: 0 0 8px; color: var(--accent-word); font: 11px/1.4 var(--mono); letter-spacing: 0.11em; text-transform: uppercase; }
 h1 { margin: 0; font-size: clamp(28px, 3.4vw, 46px); font-weight: 680; letter-spacing: -0.035em; line-height: 1.04; text-wrap: balance; }
 .lead { margin: 9px 0 0; font-size: 15.5px; line-height: 1.42; color: var(--fg-meta); max-width: 68ch; text-wrap: pretty; }
+.lead a { color: var(--accent-word); text-underline-offset: 3px; }
 .head-side { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; padding-bottom: 3px; max-width: 360px; }
 .status { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; color: var(--fg); }
 .status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dot); flex: none; }
@@ -632,4 +634,41 @@ details.roster, .rtwrap, .cmpwrap { max-width: 100%; min-width: 0; }
   .mx.v5 { --namew: 106px; padding-right: 4px; }
   .mx.v5:not([data-group="all"]) { --cw: 22px; }
   .mx.v5 .mbtn { font-size: 12.5px; gap: 4px; padding-left: 4px; }
+}
+
+/* ---- the same ranking as plain HTML (static_board in build_edition.py): what a reader without JavaScript keeps.
+   The page script replaces it with the interactive table above, so nothing here styles the page it draws. */
+p#edition-links, p#sources { margin: 0; font-size: 13px; }
+p#sources { color: var(--fg-meta); }
+p#edition-links a, p#sources a { color: var(--accent-word); text-underline-offset: 3px; }
+.board-head .asof { display: block; }   /* the date stays on a phone, where the hint of the drawn table is hidden */
+table.st { width: 100%; margin-top: 8px; border-collapse: collapse; font-size: 13.5px; }
+table.st th, table.st td { padding: 9px 5px; text-align: left; vertical-align: top; border-top: 1px solid var(--hair); }
+table.st thead th { border-top: 0; vertical-align: bottom; font-size: 12px; font-weight: 650; line-height: 1.2; color: var(--fg-meta); }
+table.st thead th:nth-child(n+4) { text-align: center; }
+table.st tbody th { min-width: 118px; font-weight: 650; }
+table.st .rk { font-weight: 700; color: var(--accent-word); font-variant-numeric: tabular-nums; }
+table.st .take { color: var(--fg-meta); }
+table.st .take b { color: var(--fg); font-weight: 600; }
+table.st .g { text-align: center; }
+table.st .g .t { width: 34px; height: 26px; font-size: 13.5px; }
+@media (min-width: 901px) {
+  table.st tr > :first-child { padding-left: 18px; }
+  table.st tr > :last-child { padding-right: 18px; }
+  table.st tbody th { white-space: nowrap; }
+}
+@media (min-width: 901px) and (max-width: 960px) {
+  table.st th, table.st td { padding-left: 4px; padding-right: 4px; }   /* the Russian table with whole names just fits */
+}
+@media (max-width: 900px) {
+  /* too narrow for eight columns beside a paragraph: every model becomes a block, with the names under its letters */
+  table.st { display: block; margin-top: 10px; }
+  table.st thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table.st tbody { display: block; }
+  table.st tbody tr { position: relative; display: grid; grid-template-columns: repeat(4, minmax(min-content, 1fr)); gap: 8px 2px; padding: 12px 18px; border-top: 1px solid var(--hair); }
+  table.st tbody tr > th, table.st tbody tr > td { display: block; border: 0; padding: 0; }
+  table.st tbody tr > .rk { position: absolute; left: 18px; top: 12px; line-height: 20px; }
+  table.st tbody tr > th { grid-column: 1 / -1; padding-left: 26px; font-size: 15px; line-height: 20px; }
+  table.st tbody tr > .take { grid-column: 1 / -1; }
+  table.st .g::after { content: attr(data-label); display: block; margin-top: 2px; font-size: 10.5px; line-height: 1.2; color: var(--fg-meta); }
 }

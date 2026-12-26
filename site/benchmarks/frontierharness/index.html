@@ -21,7 +21,7 @@
 <meta name="twitter:image" content="https://ouroboros-agent.ai/benchmarks/frontierharness/og.png">
 <meta name="twitter:image:alt" content="Ouroboros is #1 of 23 harnesses on FrontierHarness Eval v1.1 and cheaper than Claude Code: 63.79% of tasks passed, $0.77 per task, 97.2% prompt cache hits">
 <link rel="icon" href="/assets/icon_1024.png" type="image/png">
-<link rel="stylesheet" href="/benchmarks/frontierharness/fh.css?v=2">
+<link rel="stylesheet" href="/benchmarks/frontierharness/fh.css?v=3">
 <noscript><style>.late { visibility: visible; animation: none; }</style></noscript>
 </head>
 <body>
@@ -41,14 +41,14 @@
       <li><b>97.2%</b><span>prompt cache hits, <em>#1 of 23</em></span></li>
     </ul>
     <div class="hero-actions"><a class="pill white big" href="#board">See every harness ↓</a><a class="pill ghost big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">Every trace on Hugging Face ↗</a></div>
-    <p class="hero-note">Same five open models for every harness · 62 terminal tasks · 4 attempts each · the same list prices · Ouroboros on default settings</p>
+    <p class="hero-note">As of December 2026. Ouroboros' results are self-reported.<br> Same five open models for every harness · 62 terminal tasks · 4 attempts each · the same list prices · Ouroboros on default settings</p>
   </section>
 
   <section class="frame white" id="board" aria-labelledby="t2">
     <div class="head2"><h2 id="t2" class="display">Same models.<br><span class="red">Every harness.</span></h2></div>
     <p class="lede">Every harness ran the same 62 tasks on the same five open models. Pick a model to see the race on it alone.</p>
     <div class="controls light"><ul class="caps" id="caps1"></ul><p class="verdict" id="verdict1"></p></div>
-    <div class="board-wrap light"><ul class="board" id="board1"><li class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</li></ul></div>
+    <div class="board-wrap light"><ul class="board" id="board1"><li class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="#every">table below</a> and in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</li></ul></div>
     <button type="button" class="pill ghost more" id="more1" hidden>Show all 23</button>
   </section>
 
@@ -56,8 +56,17 @@
     <h2 id="t3" class="display second">Highest pass rate.<br><span class="red">On the cost frontier.</span></h2>
     <p class="lede">Up and to the left is better. The red step line marks the harnesses no other harness beats on both pass rate and cost per task.</p>
     <div class="controls dark"><ul class="caps" id="caps2"></ul><p class="verdict" id="verdict2"></p></div>
-    <div class="plot dark" id="plot2"><p class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
+    <div class="plot dark" id="plot2"><p class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="#every">table below</a> and in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
     <ul class="legend" id="legend2" hidden><li><i></i>Cost frontier</li><li>Hover or tap a point for its numbers</li></ul>
+  </section>
+
+  <section class="frame white" id="every" aria-labelledby="t6">
+    <h2 id="t6" class="display second">Every number.<br><span class="red">All 23 harnesses.</span></h2>
+    <p class="lede">Every harness made 1,240 attempts: the same 62 terminal tasks, 4 times each, on the same five open models. Cost per task uses the same list prices for all of them.</p>
+    <p class="figures-note">Numbers compiled on <time datetime="2026-12-13">13 December 2026</time>. Ouroboros' are self-reported; the other 22 rows come from version 1xhh2cu of the <a href="https://frontierharness.org/api/live">public v1.1 feed</a>.</p>
+    <p class="figures-hint">Scroll the table sideways for cache hits, passes and each model.</p>
+<!-- harness table -->
+    <p class="figures-note">A pass counts when the verifier passes and the attempt carries no online-lookup flag. Ouroboros' 791 include three flagged passes where the flag matched only text already on the task's disk and no web tool was called; without them it has 788 (63.55%) and is still first. Ouroboros' results are self-reported. The other 22 rows are the official v1.1 results from the public feed at frontierharness.org. Harnesses with equal pass rates share a rank.</p>
   </section>
 
   <section class="frame red" aria-labelledby="t4">
