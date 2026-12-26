@@ -285,10 +285,9 @@ def floor_steps(groups: Iterable[Mapping[str, Any]], *, index=None) -> Dict[str,
                      for word, kind in others]
                     + [("bare:" + w["id"], _row_opening(w, "words"), _row_pointer(w, "words"))
                        for w, kind in others if kind == "untold"],
-            # An address stands only where it is shorter than the message itself, not than what the host says beside it;
-            # an act on a card is its whole line.
-            "F6g": lines, "F7": [(word["id"], word["line"], short) for word, _kind in owner if len(short := owner_pointer(word)) < (
-                len(word["line"]) if "act" in word else word["chars"] or len(word["line"]) - len(word["head"]) - 1)],
+            # An address stands only where it is shorter than the message itself, not than what the host says beside it.
+            "F6g": lines, "F7": [(word["id"], word["line"], short) for word, _kind in owner if len(short := owner_pointer(word))
+                                 < (word["chars"] or len(word["line"]) - len(word["head"]) - 1)],
             "F6a": counts
                     + ([("unread", "", "")] if any(kind == "unread" for _w, kind in others) else [])}
 

@@ -142,6 +142,16 @@ def typed_on_card(row):
     return str(quiz.get("comment") or "") if isinstance(quiz, dict) else closing_words(row)
 
 
+def card_act(row):
+    """What a list of my human's words alone prints for such a ``row``: what they did beside its question, and the size its
+    address names (``sized``); {} for any other row."""
+    from ouroboros.dialogue_provenance import render_row_text
+    from ouroboros.tools.plan_dialogue import late_act
+
+    typed = typed_on_card(row)
+    return {} if typed is None else {"text": render_row_text(late_act(row)), "size": sized({"act": True, "chars": len(typed)}, "words")}
+
+
 def spoken_chars(row, meta, facts):
     """How long a row's own words are, for its address: the stored text of an act on a card also holds the card."""
     if "program_words" in facts:

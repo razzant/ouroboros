@@ -311,21 +311,22 @@ def _addressed_choice(row: Mapping[str, Any]) -> str:
 
 
 def _question(quiz: Mapping[str, Any], *, whole: bool = False) -> str:
-    """The question of a card beside its answer: the sentence that asks, or the opening of one that asks nothing, with "…"
-    where more of it stands at the row's address; ``whole``: all of it, in a line of its own. "" where none was kept."""
+    """The question of a card beside its answer: the sentence that asks, or the opening of one that asks nothing, as it was
+    written, with "…" where more of it stands at the row's address; ``whole``: all of it, in a line of its own. "" where
+    none was kept."""
     from ouroboros.answer_facts import host_written_card
-    from ouroboros.text_sentences import first_whole_sentence, sentences
+    from ouroboros.text_sentences import first_whole_sentence
 
     text = str(quiz.get("question") or "").strip()
     whose = "the host's question" if host_written_card(quiz) else "my question"
     if whole or not text:
         return text and f"[{whose}] {text}"
     text = " ".join(text.split())
-    asks = re.search(r"[?？](?=[^\w\s]*(?:\s|$))", text)  # its mark may stand inside bold or quotes; a link's is followed by a word
-    said = sentences(text[:asks.end()])[-1] if asks else first_whole_sentence(text)
-    before, _, after = text.partition(said)
-    lead, rest = ("…" if any(map(str.isalnum, part)) else "" for part in (before, after))
-    return f"{whose} «{' '.join(filter(None, (lead, said.lstrip('*_# '), rest)))}»"
+    asks = re.search(r"[?？][^\w\s]*(?=\s|$)", text)  # with the bold or the quotes it closes; a link's mark is followed by a word
+    start, end = 0, asks.end() if asks else len(first_whole_sentence(text))
+    while (step := len(first_whole_sentence(text[start:end])) + 1) < end - start:
+        start += step
+    return f"{whose} «{'… ' if start else ''}{text[start:end]}{' …' if end < len(text) else ''}»"
 
 
 def late_act(row: Any, *, addressed: bool = False) -> Any:
@@ -342,20 +343,22 @@ def late_act(row: Any, *, addressed: bool = False) -> Any:
 
 
 def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: bool = False) -> str:
-    from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON
+    from ouroboros.quiz_input_facts import OWNER_CLOSE_REASON, closing_words
 
     if addressed and (choice := _addressed_choice(row)):
         return choice
     quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
-    asked = "" if provenance else _question(quiz)  # the council's snapshot holds the question's own row
+    # The council's snapshot holds the question's own row; an addressed read names the card's id and gives the question whole.
+    asked, whole = "" if provenance or addressed else _question(quiz), _question(quiz, whole=True) if addressed else ""
     options = [str(o) for o in quiz.get("options") or []] if isinstance(quiz.get("options"), list) else []
     qid = str(quiz.get("quiz_id") or "")
     if row.get("type") == "quiz_closed":
         actor = "owner" if quiz.get("closed_actor") == "owner" else f"task {quiz.get('closed_by_task_id')}"
         what = f"{asked} closed without answer" if asked else f"question closed without answer {qid}"
         reason = str(quiz.get("closed_reason") or "")
-        why = "" if reason == OWNER_CLOSE_REASON else f": {reason}"  # the host's sentence for a closing without words
-        return f"[{what}] by {actor}{why}. No approval recorded."
+        why = ("" if reason.strip() in ("", OWNER_CLOSE_REASON)  # the host's own sentence for a closing without words
+               else f': "{reason}"' if closing_words(row) else f": {reason}")
+        return "\n".join(filter(None, (f"[{what}] by {actor}{why}. No approval recorded.", whole)))
     if row.get("type") == "quiz_answer" and quiz.get("secret_request") and isinstance(quiz.get("secret_outcome"), dict):
         from ouroboros.owner_quiz import secret_outcome_summary
 
@@ -417,7 +420,7 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         return "\n".join(part for part in (
             # Their words once: beside a press, or as the own answer itself.
             f"[answer {f'to {asked}' if asked else qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""), note,
-            *missed, *about, _question(quiz, whole=True) if addressed else "",
+            *missed, *about, whole,
             f"[recorded by the host, to {to}] {row.get('text')}" if addressed and files_only else "") if part)
     from ouroboros.answer_facts import host_written_card, question_text
 
