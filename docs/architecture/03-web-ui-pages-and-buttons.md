@@ -60,6 +60,7 @@ Settings and accounts (§3.2)
   settings_local_model.js, local_model_status.js — the local model; its status is shared with setup
   settings_win_hosting.js, settings_win_hosting_passkeys.js — preparing a Windows computer for connections from other computers
   settings_models.js, model_roles.js, model_role_values.js, model_chooser.js — models, roles and web search
+  web_search_choice.js — a search's source, its model and key read together, and the words of its preview
   model_routing.js, settings_model_rules.js — which model opens a work, my human's rules, models for tools of skills
   subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js — agents for work and review
   harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — accounts of outside coding agents, their quota, their sign-in

@@ -1,7 +1,8 @@
 // Decode saved role values, resolve inherited assignments and build patches for a role's Save.
 import { DEFAULT_API_PROVIDER, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, apiConnections, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
 import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
-import { CODECS, WRITERS, SettingsComparisonError, commitSetting, landed, modelWritePending, searchChoiceFits, truthy } from './settings_controls.js';
+import { CODECS, WRITERS, SettingsComparisonError, commitSetting, landed, modelWritePending, truthy } from './settings_controls.js';
+import { searchChoiceFits } from './web_search_choice.js';
 import { CONNECTION_CONDITION, revisionIn } from './model_catalog_store.js';
 import { tierWord } from './processing_choice.js';
 
