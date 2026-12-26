@@ -221,7 +221,8 @@ jobs:
           retention-days: 30
   context:
     runs-on: ubuntu-latest
-    # The old 12-minute job stopped during the first pass, before the retry and verdict.
+    # The old 12-minute job stopped during the first pass, before the retry and verdict. On 26.12.2026 two workers
+    # met this limit too, in 8 of 45 runs; the hosted machine has four cores, so the suite uses them.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -230,4 +231,4 @@ jobs:
       - uses: ./.github/actions/setup-python-env
       - name: Refusals, serving windows, reply budgets and first contact
         shell: bash
-        run: TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 python scripts/context_gate.py --workers 2 --evidence-dir "$RUNNER_TEMP/context-gate"
+        run: TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 python scripts/context_gate.py --workers 4 --evidence-dir "$RUNNER_TEMP/context-gate"
