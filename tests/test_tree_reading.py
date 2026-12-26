@@ -416,10 +416,17 @@ def test_personal_rules_that_can_be_read_put_nothing_in_doubt(tmp_path, monkeypa
     assert (ended["candidates"], ended["blockers"], ended.get("unread")) == (["made.md", "slide.md"], [], None)
 
 
-def test_a_global_configuration_under_a_relative_name_puts_nothing_in_doubt(tmp_path, monkeypatch):
-    """Git refuses a relative include on its command line, and on Windows the null device is one (``nul``)."""
-    root = _committed(tmp_path, "slide.md")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "no-such-config")
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_global_configuration_under_any_name_puts_nothing_in_doubt(tmp_path, monkeypatch, relative):
+    """An ordinary installation names its person's own file. Git refuses a relative include on its command line, and on
+    Windows the null device, which a test run sets, is one (``nul``)."""
+    root, home = _committed(tmp_path, "slide.md"), tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[user]\n\tname = Human\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    if relative:
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "no-such-config")
     for name in ("slide.md", "made.md"):
         (root / name).write_text("by the task\n", encoding="utf-8")
     look = _look(root)
