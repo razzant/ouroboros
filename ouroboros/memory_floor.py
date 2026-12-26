@@ -28,7 +28,7 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, restore, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
-                                    take_last_forms, work_room_replies)
+                                    take_last_forms, work_room_replies, idle_addresses, price_without)
 from ouroboros.memory_form_facts import forms_text
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
@@ -621,7 +621,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
             continue  # the window's bound is judged on the priced view
         if step in (*_LIST_FORMS, "F8") or step == "F6a" and (ident == "unread" or not counted_groups):
             extra = [pair] + ([("F8", i) for i in table.ids.get("F8", ()) if ("F8", i) not in taken] if step == "F8a" else [])
-            before = measure(level(taken))
+            before = price_without(idle_addresses(snapshot, taken, old) if step == "F7a" else (), taken, lambda: measure(level(taken)))
             for added_pair in extra:
                 taken.add(added_pair)
             actual = measure(level(taken))
@@ -693,6 +693,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                         forced.discard(form)
     if final is not None and physical is not None:
         take_last_forms(table.last, taken, min(physical, measure(kept) - final), level, measure, forced)
+    for pair in idle_addresses(snapshot, taken, old) if form not in taken else ():  # no range came: the row itself is shorter
+        taken.discard(pair)
     return level(taken)
 
 

@@ -606,6 +606,29 @@ def test_my_last_reply_uses_the_works_room_while_the_window_holds_it():
     assert shown(10**9, saving=10**9)[1:] == (False, True)
 
 
+def test_a_row_no_longer_than_its_address_keeps_its_words_unless_a_range_holds_it():
+    """A short row has no opening form (that line would be longer), and its bare address is longer than the row too: such
+    an address told less in more characters, and after a refusal my short last reply went back to it, so the request grew
+    and was counted again. It goes back where no range came, for my rows and other people's alike. A range costs a row
+    nothing and still holds the short ones; a longer row goes by its address as before."""
+    def rows(lane, saving=0, kept=mv.FULL_VIEW):
+        snap = syn.snapshot(room_facts=syn.room(lane1=lane))
+        level = mf.fit_memory_view(snap, {"margin": 0, "physical": 0, "budget": None}, saving=saving, kept=kept)
+        text = mv.render_room(snap, level)
+        assert size(snap, level) <= size(snap, kept)  # no walk makes the view longer
+        return level, dict(level.addressed), [row["line"] in text for row in lane]
+
+    short = [syn.said(i, ("ouroboros", "program")[i % 2], "Done.", owner_side=False) for i in range(40)]
+    long = syn.said(40, "ouroboros", syn.prose(900), owner_side=False)
+    level, taken, whole = rows([short[1], long])
+    assert whole == [True, False] and taken == {"F2": ("bare:" + long["address"],)}
+    assert rows([short[1], long], saving=10**6, kept=level)[0] == level  # a refusal finds nothing more to take
+    for few in (1, 2, 3):  # one range line is longer than these rows, though not than their addresses
+        assert rows(short[:few])[1:] == ({}, [True] * few)
+    _level, taken, whole = rows(short)
+    assert not any(whole) and taken["F7a"] == ("1",) and len(taken["F2"]) == len(taken["F7p"]) == 20
+
+
 def test_ladder_override_rebuilds_table_with_only_requested_steps(monkeypatch):
     snap = syn.snapshot(story=syn.pages(2, 3000), room_facts=syn.room(lane1=[syn.spoken(1, "ouroboros", 1000)]))
     all_elements = mf.floor_elements(snap)
