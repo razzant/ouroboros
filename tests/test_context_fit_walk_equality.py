@@ -376,13 +376,13 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # Nano view of the list test's snapshot whose tool names come as a one-shot iterator or generator: the first level's
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
-# UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account steps to its first
-# sentence as the pages beside it do (owner, 22.12.2026); the note names no ledger of its own. Re-derived together, from
-# the render without the memo.
-ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 227}, "by_budget": 424,
-                   "note": "469cb7ff9a50ac1b29c6d7eef277af7681687ea99c96a855de48ce41dd1249fb",
-                   "facts": "76664c0fe5e35ae74c108c1213552b9dfd9fadef60bf718170a0002cca409925",
-                   "room": "a0d10157aa5d1100678e42d441c442ff7d5e58c07f6b99eeb0a4a32240ceddfd"}
+# UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account stands
+# whole, so one more page steps to its first sentence (owner, 25.12.2026); the note names no ledger of its own.
+# Re-derived together, from the render without the memo.
+ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 219}, "by_budget": 417,
+                   "note": "162a49e1b9ce57e47656f9cdde60dc2a1ab432fa6b150e67d2df2c33fc5de87b",
+                   "facts": "ef7d9517e3c070f4c36024ddee2139c7bcfb6f4aef0732d1655afc3985b4cecc",
+                   "room": "1781b1f92b857eefd6478718d382cc1cdcbe88df3d5d4b81bc09bcefe6b3f000"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():

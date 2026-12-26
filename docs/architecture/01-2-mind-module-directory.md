@@ -229,7 +229,7 @@ ouroboros/memory_view_legacy.py — shows the memory from before the chronicle, 
 ouroboros/memory_view_rows.py — names a row in my view by its time and short id, and says once how both read (§6.11 "The memory view")
 ouroboros/memory_view_parts.py — holds what the files `memory_view*.py` share, such as the frame of a story record (§6.11 "How the view is built")
 ouroboros/memory_room_activity.py — finds a room's running works and its finishes without a message, which count as considered (§6.11 "What counts as read, and what waits for me")
-ouroboros/memory_forms.py — lists my memory's shorter forms in order: distant conversations yield first, my human's words last (§6.11 "What yields first in a tight window")
+ouroboros/memory_forms.py — lists my memory's shorter forms in order: distant conversations yield first, the accounts I selected after my other texts, my human's words last (§6.11 "What yields first in a tight window")
 ouroboros/memory_floor.py — takes the forms of `memory_forms.py` in order until my memory fits, and decides whether Max holds (§6.11 "What yields first in a tight window")
 ouroboros/memory_form_facts.py — counts the shorter forms a request holds and maps every drawn piece to its sources (§6.11 "What the receipt of a tight start says")
 ouroboros/memory_fold_receipt.py — writes the receipt of a saved page or telling: what it covers and its size (§6.11 "The older kinds, and what the host writes")
