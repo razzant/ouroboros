@@ -659,6 +659,47 @@ def test_a_reply_drawn_as_its_works_line_is_taken_through_the_gist_and_left_when
 
 
 @pytest.mark.parametrize("kind", ["telling", "page"])
+def test_a_work_that_left_no_gist_goes_with_its_end_and_its_conversation_leaves_my_other_conversations(tmp_path, kind):
+    """No view draws the host's facts of a work as rows, so where a work left no gist no telling could take them, nor its
+    helpers' reports: after all of a conversation had been told, its line stood among my other conversations for good (a third
+    of them on a large install). They go with the telling, named with how the work ended. A report no final reply
+    followed stays open with its reader, and so does a work that left a gist its writer was not shown."""
+    from ouroboros.projects_registry import create_project
+    rooms, _ = _install(tmp_path)
+    store, chats = ChronicleStore(tmp_path), {}
+    for n, name in enumerate(("told", "silent", "gist")):
+        chat = chats[name] = int(create_project(tmp_path, name, name=name)["chat_id"])
+        work, at = f"{name:0<8}", 30 + 10 * n
+        asked = say(tmp_path, at, f"Count the crates, {name}.", room=chat)
+        report = shared.msg(_ts(at + 1), "Hall 2 holds forty crates.", chat_id=chat, direction="out", task_id=f"kid{n:05d}", parent_task_id=work,
+                            root_task_id=work, subagent_task_id=f"kid{n:05d}", delegation_role="subagent")
+        _append(tmp_path, report)
+        reply = [] if name == "silent" else [say(tmp_path, at + 2, "All forty crates are counted.", room=chat, direction="out",
+                                                 task_id=work, root_task_id=work, task_terminal_status="completed")]
+        end = {**_finish(at + 3, chat, work, **({"wake_summary": "Forty crates."} if name == "gist" else {})),
+               "status": "failed" if name == "silent" else "completed"}
+        _append(tmp_path, end)
+        task = {"id": f"tell{n:04d}", "type": "task", "chat_id": chat}
+        snapshot = mv.capture_memory_view(tmp_path, task, mv.ViewSpec("integrator", room_id=str(chat)))
+        ctx = ctx_for(tmp_path, task["id"], room=chat)
+        ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
+        reading.note_view(ctx, None, [{"role": "system", "content": mv.render_room(snapshot).replace("Forty crates.", "Forty")}])
+        upto = {"from": _addr(asked), "to": _addr(end)}
+        told = (tell(ctx, text="The crates were counted.", room_id=str(chat), over=[upto], told=tag(asked)) if kind == "telling" else
+                old(ctx, "page", text="The crates were counted.", room_id=str(chat), covers=upto, told=tag(asked)))
+        assert told["ok"], told
+        record, sealed = store.get(told["node_id"]), store.sealed_row_refs(str(chat))
+        through = record["over" if kind == "telling" else "covers"].get("through_gist") or {}
+        standing = {group["key"] for group in _view(tmp_path, MAIN_TASK)[0].conversations}
+        assert {sha(row) for row in (asked, *reply)} <= sealed
+        assert (sha(end) in sealed, sha(report) in sealed, f"project:{chat}" in standing) == {
+            "told": (True, True, False), "silent": (True, False, True), "gist": (False, False, True)}[name], name
+        assert through.get("without_gist", {}).get("tasks") == {
+            "told": {work: "completed"}, "silent": {work: "failed"}, "gist": None}[name], (name, through)
+        assert name == "gist" or f"task {work} ({'failed' if name == 'silent' else 'completed'})" in told["effect"]
+
+
+@pytest.mark.parametrize("kind", ["telling", "page"])
 def test_an_act_that_digests_a_room_never_makes_the_replies_it_left_stand_whole_again(tmp_path, kind):
     """The act that should make room makes room. At a start's gate its author is shown my human's words whole and each
     finished work's replies by the work's gist alone. Its page or telling takes the words and, through the gists, the

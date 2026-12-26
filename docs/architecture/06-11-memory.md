@@ -160,10 +160,11 @@ The host compares addresses there and never meaning, so the same matter told in 
 
 Whoever takes rows of a task also takes that task's open notes in the same room, if that writer wrote or read them. Any other key inside `tellings_of`, or one record in both `over` and `cite`, is refused.
 
-**One rule for every author.** A text may stand only over what its author was shown whole or read (`memory_coverage.py::sort_rows`, `knows`), because retelling something unread would be invention. A row read in one room counts as read in every room where the same row appears. Two things count without a reading of their own:
+**One rule for every author.** A text may stand only over what its author was shown whole or read (`memory_coverage.py::sort_rows`, `knows`), because retelling something unread would be invention. A row read in one room counts as read in every room where the same row appears. Three things count without a reading of their own:
 
 - What the author's own task and the tasks under it wrote, with the facts of the host about them, and the message that opened that task. For a helper this is only its own part of the tree, and for a root the rows of its helpers too.
 - What a finished focus left up to its gist, the gist included, if the author was shown that gist whole: the reports of its helpers and the facts of the host. A reply of mine counts in this way only where the gist is proved to belong to that reply (`established`, see "What counts as read, and what waits for me"). These rows are recorded as told through the gist (`over.through_gist`), the telling's line in my story gives their number, and they never count as rows read.
+- What a finished focus that left no gist has beside its own words: the facts of the host about it, and the reports of its helpers up to its final reply, if the author was shown that reply whole or a record already holds it. Nobody retells the facts of the host, and no view shows them as rows of their own, so they stayed open after everything had been told, and their conversation kept its line among my other conversations for good. They are recorded apart from what a gist tells (`without_gist`), and the receipt names each such task with how it ended.
 
 Two limits apply. A person's words stored under the id of a task count in neither way. Rows of another attempt of a task do not count through the gist of that task where both attempts are recorded; in the author's own task the rows of an earlier attempt do count.
 

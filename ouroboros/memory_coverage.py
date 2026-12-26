@@ -183,10 +183,45 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
         raise NotShown(left, words[0], words[2])
     out = restrict(covers, kept, notes=held, note_tasks=[str(found[ref].get("task_id") or "") for ref in held])
     if through:
-        gists = record.get("gists") or {}
-        out["through_gist"] = {"count": len(through), "task_ids": sorted({task for entry in through for task in (
-            str(entry[1].get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id")) if task in gists})}
+        out["through_gist"] = told_through(root, record, through)
     return out, kept, left, words
+
+
+def _tasks(row: Mapping[str, Any]) -> List[str]:
+    return [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
+
+
+def told_through(root: Any, record: Mapping[str, Any], entries: Iterable[Any]) -> Dict[str, Any]:
+    """What a record notes of the rows it took with their finished work, never as rows read (``GIST``): how many through a
+    gist and of which tasks, and apart from them, under ``without_gist``, those of works that left none, each with how it
+    ended, because nobody told their writer more than this."""
+    gists, by_gist, alone = record.get("gists") or {}, [], {}
+    for entry in entries:
+        named = [task for task in _tasks(entry[1]) if task in gists]
+        if named:
+            by_gist.append(named)
+        else:
+            alone.setdefault(str(entry[1].get("root_task_id") or entry[1].get("task_id") or ""), []).append(entry)
+    ends = _ended_without_gist(root, set(alone))
+    return {"count": len(by_gist), "task_ids": sorted({task for named in by_gist for task in named}), **(
+        {"without_gist": {"count": sum(map(len, alone.values())), "tasks": {task: ends.get(task, ("",))[0] for task in alone}}}
+        if alone else {})}
+
+
+def _ended_without_gist(root: Any, tasks: Iterable[str]) -> Dict[str, Tuple[str, Any]]:
+    """``{task: (how it ended, its final reply's (address, row, pos) or None)}`` of the works that ended and left no gist.
+    A work that left one is told by that alone, and one that runs again has not ended."""
+    from ouroboros.memory_inventory import terminal_rows
+    from ouroboros.task_store import task_facts
+
+    found: Dict[str, Tuple[str, Any]] = {}
+    told, tasks = set(), set(tasks) - {""}
+    for address, meta, pos, status in terminal_rows(root, tasks=tasks) if tasks else ():
+        task = str(meta["task_id"])
+        told.update([task] if meta.get("wake_summary") else [])
+        found[task] = (str(status), (address, meta, pos) if meta.get("direction") == "out" else found.get(task, ("", None))[1])
+    running = set(task_facts(root, where="status=?", params=("running",))) if found else set()
+    return {task: end for task, end in found.items() if task not in told and task not in running}
 
 
 def delegated(author: Mapping[str, Any]) -> bool:
@@ -214,7 +249,9 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
       (``opening``: row digests);
     - ``gist``: a row of a finished work whose gist the writer was carried whole, at or before that gist: one that
       stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read, nor
-      one another attempt of that work wrote (a Retry): that gist does not tell it;
+      one another attempt of that work wrote (a Retry): that gist does not tell it. Of a work that ended and left no
+      gist: the host's facts of it, which nobody retells, and its helpers' reports up to its final reply, where the
+      writer was shown that whole or a record holds it. They stayed open for good, and their conversation's line with them;
     - ``unread``: the rest, a human row of such a work among them."""
     from ouroboros.dialogue_provenance import row_class
     from ouroboros.memory_inventory import membership_facts, row_meta, rooms_of_row
@@ -223,12 +260,11 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
 
     entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
     busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
-    gists, out = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}
+    gists, out, beside = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}, []
     projects, facts = _project_chats(root), cache(lambda: membership_facts(root))
     for room, entry in entries:
         address, row, pos = entry
-        tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
-        cls = row_class(row, pos=pos, **(lineage or {}))
+        tasks, cls = _tasks(row), row_class(row, pos=pos, **(lineage or {}))
         attempt = recorded_attempt(row)  # of the row's own task; what either side does not record separates nothing
         told = next((gists[task] for task in tasks if task in gists and pos <= int(gists[task]["pos"]) and (
             attempt is None or task != row.get("task_id") or gists[task].get("finish_attempt", attempt) == attempt)), None)
@@ -244,6 +280,16 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
         else:
             name = UNREAD
         out[name].append((room, entry))
+        if name == UNREAD and cls["lane"] != 1 and cls["author"].get("kind") in ("host", "child"):
+            beside.append((str(row.get("root_task_id") or row.get("task_id") or ""), cls["author"]["kind"], out[name][-1]))
+    ended = _ended_without_gist(root, {work for work, _kind, _placed in beside})
+    last = {work: reply[2] for work, (_status, reply) in ended.items() if reply is not None and any(
+        _shown_row(record, room, reply, 1, projects) or reply[0]["row_sha256"] in ChronicleStore(root).sealed_row_refs(room)
+        for room in rooms_of_row(row_meta(reply[1]), facts()))}  # a reply under a record was shown to that record's writer
+    taken = {id(placed) for work, kind, placed in beside
+             if work in ended and (kind == "host" or placed[1][2] <= last.get(work, -1))}
+    out[GIST] += [placed for placed in out[UNREAD] if id(placed) in taken]
+    out[UNREAD] = [placed for placed in out[UNREAD] if id(placed) not in taken]
     return out
 
 

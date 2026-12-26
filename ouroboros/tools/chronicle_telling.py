@@ -9,8 +9,8 @@ into an exact set before the publication lock, in this order:
 2. *The read floor, for every author* (``memory_coverage.sort_rows``, ``knows``, over ``memory_reading``'s record):
    a row or record is taken when its author was shown it whole or read it; the author's own work's rows and the
    opening that work was delivered are its own; a finished work's task rows and established replies are taken
-   through that work's gist when the gist was carried whole, and are recorded as such (``over.through_gist``),
-   never as rows read. A delegated author takes no row of running work. What is not taken is left where it stood
+   through that work's gist when the gist was carried whole, or, where the work left none, with its end and its final
+   reply, and are recorded as such (``over.through_gist``), never as rows read. A delegated author takes no row of running work. What is not taken is left where it stood
    and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
 3. *My human's words* (``memory_coverage.owner_words``): a telling over them alone stands beside them. ``told`` without
    ``over`` is the later act: it closes what it names in every room where that stands, and its scope is its home's.
@@ -365,10 +365,6 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     # --- publication -------------------------------------------------------------------------------------------
     entries = [entry for _room, entry in taken]
     tasks = list(dict.fromkeys(str(entry[1]["task_id"]) for entry in entries if entry[1].get("task_id")))
-    gists = reading.get("gists") or {}
-    through = sorted({task for _room, entry in sorted_rows[coverage.GIST]
-                      for task in (str(entry[1].get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id"))
-                      if task in gists})
     # Where its writer's later terminal rows begin, in its home room and each room it took rows in (``memory_sealing``).
     ends = {room: chat_chain.last_room_position(root, room) for room in sorted({home, *rooms_out}) if room != LEGACY_ROOM_ID}
     facts = {**_facts(root, store, lineage, taken, held_records, [ref[5:] for refs in rooms_out.values() for ref in refs
@@ -379,7 +375,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         room_id=home, text=a["text"], author=author, rooms=rooms_out, tellings=members, cite=cites, left=left or None,
         request=over, quotes=quotes, record_id=ident, accept=[offer for offer in accept if offer in {m["id"] for m in members}],
         accept_reason=str(a.get("reason") or ""), host_stamp=host_stamp(root, tasks, rows=entries) if tasks else None,
-        through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
+        through_gist=coverage.told_through(root, reading, [entry for _room, entry in sorted_rows[coverage.GIST]])
+        if sorted_rows[coverage.GIST] else None,
         scope=_scope(root, *stood, held_records),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
         metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries), "told": fact,
