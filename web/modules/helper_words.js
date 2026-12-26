@@ -38,7 +38,7 @@ export function offerWords(record, { text = '', at = '', attempt, saved = false 
     if (!record?.isSubagent || !text) return false;
     const now = attemptNow(record), stamp = isoMicros(at), time = Number.isFinite(stamp) ? stamp : -Infinity;
     const held = record.collapsedActivity ? record.helperWords : null, dated = saved || attempt === undefined;
-    if (record.finished && (held?.ending || record.childFailure)) return false;
+    if (record.finished && (held?.ending || record.childFailure?.attempt >= (now ?? -1))) return false;
     if (now !== null && attempt < now || dated && time < record.wordsSince) return false;
     if (held && (time < held.at || saved && time === held.at)) return false;
     const words = boundActivityPreview(text);
@@ -58,9 +58,10 @@ export function settleWords(record) {
 }
 
 /** A helper's frame that ends nothing: its own narration speaks at once, a record of its executor's session once the card has
- *  joined it to the others (`executorWords`). A host's note is no word of the helper's. Returns whether the line changed. */
+ *  joined it to the others (`executorWords`). A host's note is no word of the helper's. A card that has ended keeps what
+ *  its ending said, whatever attempt the frame is of, until another ending takes the card. Returns whether the line changed. */
 export function hearHelper(record, summary, at) {
-    const left = settleWords(record);
+    const left = !record.finished && settleWords(record);
     if (summary.activity) record.executorSpoke = true;
     return summary.human !== false && !summary.activity
         && offerWords(record, { text: summary.activityPreview ?? summary.body, at, attempt: summary.attempt }) || left;
@@ -86,13 +87,13 @@ export function memberWords(record, member) {
     return left || said || record.latestActivityRaw !== clock;
 }
 
-/** What a helper's ending says has the line from then on: its report to its parent, or why it stopped. An ending that says
- *  neither leaves its last words there, unless another attempt's ending had the line (`clearsChildPreview`,
- *  chat_history_replay.js). */
+/** What a helper's ending says has the line from then on: its report to its parent, or why it stopped, in the host's words
+ *  too. An ending that says neither leaves its last words there, unless another attempt's ending had the line
+ *  (`clearsChildPreview`, chat_history_replay.js). */
 export function endWords(record, summary, at) {
-    const words = summary.human === false ? '' : boundActivityPreview(summary.activityPreview ?? summary.body);
+    const words = boundActivityPreview(summary.activityPreview ?? (summary.human === false ? '' : summary.body));
     record.standingCause = '';
-    if (!words) return summary.clearsChildPreview ? put(record, '', '', null) : settleWords(record);
+    if (!words) return summary.clearsChildPreview && record.helperWords?.ending ? put(record, '', '', null) : settleWords(record);
     Object.assign(record, { causeHeld: false, terminalActivity: null });
     const answer = summary.dedupeKey === `subagent-result:${record.groupId}`, { attempt } = summary;
     return put(record, words, summary.activityLead || '', { ending: true, answer, at: isoMicros(at), dated: attempt == null,

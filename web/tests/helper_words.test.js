@@ -17,6 +17,9 @@ function helper(extra = {}) {
         get textContent() { return shown; }, set textContent(text) { shown = text; paints.push(text); } };
     return { groupId: 'kid', isSubagent: true, items: [], activityEl, paints, ...extra };
 }
+// How a carrier says an ending: a plain Done by its status alone, any other with the axes its cause is read from.
+const ended = (status, outcome, axes) => ({ task_terminal_status: status, outcome_phase: outcome, outcome_final: true,
+    ...(axes && { outcome_axes: { lifecycle: { status }, ...axes } }) });
 const orders = (list) => (list.length < 2 ? [list] : list.flatMap((item, i) => orders(list.toSpliced(i, 1)).map((rest) => [item, ...rest])));
 
 test('the newest words stand, in whatever order a frame, the state and a carrier bring them', () => {
@@ -114,6 +117,43 @@ test('a finished helper keeps its report, or why it stopped, whatever is told af
     selectCardAttempt(reported, 2);
     assert.deepEqual([reported.collapsedActivity, reported.collapsedActivityLead], ['', '']);
     assert.equal(settleWords(reported), false, 'once');
+});
+
+test('a closed card keeps the words that closed it; a wordless ending takes away only another ending\'s', async (t) => {
+    // Only old records hold an ending and then a later attempt: a helper that has ended runs no more.
+    const refused = said('kid', 'Subagent failed.', 6, { role: 'system', narration: false, system_type: 'subagent_terminal_notice', subagent_event: 'failed', status: 'failed',
+        error: 'No disk.', outcome_axes: { lifecycle: { status: 'failed' } } });
+    const again = [said('kid', 'Subagent running.', 9, { role: 'system', narration: false, system_type: 'subagent_started', subagent_event: 'running', task_attempt: 2 }),
+        said('kid', 'The second try.', 10, { task_attempt: 2 })];
+    let messages = [rootRow(), row(refused, 6), ...again.map((frame, i) => row(frame, 9 + i))];
+    const room = helperRoom(t, () => ({ messages }));
+    await room.refresh();
+    assert.deepEqual([room.chip('kid'), room.line('kid')], ['Stopped', 'No disk.'], 'the word and why it stands belong together');
+    messages = [rootRow(), carrier('kid', { task_attempt: 2, last_line: 'The second try.', last_line_at: at(10), ...ended('completed', 'done') })];
+    for (const when of ['the page', 'the same page again']) {
+        await room.refresh();
+        assert.deepEqual([room.chip('kid'), room.line('kid')], ['Done', 'The second try.'], when);
+    }
+});
+
+test('an ending the host words itself says why on the helper\'s line, whichever way it comes', async (t) => {
+    // The summary row of a stopped helper, and the stored result that the reading of its plan review brings.
+    const stop = { task_attempt: 1, outcome_axes: { lifecycle: { status: 'cancelled' } },
+        cancel_origin: { source: 'http_single', scope: 'single', stop_policy: 'immediate' } };
+    const revision = 'a'.repeat(64);
+    const room = helperRoom(t, undefined, { reviewed: { task_id: 'reviewed', status: 'cancelled', updated_at: at(50), ...stop,
+        plan_review_state: { current_attempt: { fingerprint: revision, status: 'closed' }, waves_omitted: 0,
+            waves: [{ request_fingerprint: revision, aggregate: 'GREEN', closed: true }] } } });
+    await room.refresh();
+    for (const id of ['told', 'reviewed', 'clean']) room.chat(said(id, 'I read the store.', 40, { subagent_role: id }));
+    room.chat({ role: 'system', system_type: 'task_summary', task_id: 'told', ts: at(50), content: 'Stopped.', task_terminal_status: 'cancelled', ...stop });
+    room.chat({ role: 'system', system_type: 'review_reference', surface: 'plan_review', task_id: 'reviewed', state_revision: revision });
+    for (let n = 0; n < 40 && room.chip('reviewed') !== 'Stopped'; n += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    for (const id of ['told', 'reviewed']) assert.deepEqual([room.chip(id), room.line(id)], ['Stopped', 'Stopped from the app (Stop now)'], id);
+    // A clean ending has no why: that nothing examined its result is said in Details alone.
+    room.chat({ role: 'system', system_type: 'task_summary', task_id: 'clean', ts: at(50), content: 'Done.', task_terminal_status: 'completed', task_attempt: 1,
+        outcome_axes: { lifecycle: { status: 'completed' }, objective: { status: 'not_evaluated', warnings: ['receipt_absent'] } } });
+    assert.deepEqual([room.chip('clean'), room.line('clean')], ['Done', 'I read the store.']);
 });
 
 test('a root\'s line is none of this module\'s', () => {
@@ -314,5 +354,9 @@ test('an older server sends none of it: a helper says what this page heard, else
     room.chat(said('kid', 'And the index.', 9, { task_attempt: undefined }));
     assert.equal(room.line('kid'), 'And the index.');
     room.chat({ role: 'assistant', is_progress: false, content: 'The report.', ts: at(20), task_id: 'kid', ...lineage('kid') });
-    assert.deepEqual([room.chip('kid'), room.line('kid')], ['Done', 'The report.']);
+    const reported = () => [room.chip('kid'), room.lead('kid'), room.line('kid')];
+    assert.deepEqual(reported(), ['Done', 'Report to parent', 'The report.']);
+    // The ending that follows gives the card its first number: the report is that attempt's, and stays named as one.
+    room.log({ type: 'task_done', task_id: 'kid', status: 'completed', ts: at(21), task_attempt: 1, outcome_axes: { lifecycle: { status: 'completed' } } });
+    assert.deepEqual(reported(), ['Done', 'Report to parent', 'The report.']);
 });
