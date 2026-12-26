@@ -16,9 +16,9 @@ from ouroboros.launcher_window_chrome import DOCUMENT_SCRIPT
 from tests import _telegram_windows_shared as telegram_windows
 from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import shot, tap_center, telegram_page
+from tests._shell_navigation import PROJECTS, open_drawer, open_nav, open_project, rest, settle
 from tests.settings_browser_helpers import open_settings
-from tests.test_design_system_gate_browser import (PROJECTS, open_nav, rest, save_evidence, seed_page, settle,
-                                                   sidebar_metrics)
+from tests.test_design_system_gate_browser import save_evidence, seed_page, sidebar_metrics
 from tests._work_projection_shared import work_fields
 from tests._shared import answer_projects
 from tests.ui_motion_samples import SAMPLE_TRANSITION
@@ -72,20 +72,6 @@ def wait_quietly(page, expression, timeout=3_000):
 # A Project reference in Main is a jump (DESIGN "Layers and dismissal"): its room lies over the return to Main, and
 # closing the room consumes that return with it. A row of the sidebar or drawer leaves the room alone (the drawer case).
 PROJECT_LAYERS = ['page-return-1', 'project']
-
-
-def open_project(page, index=0):
-    """Open a Project the way its reference in Main does."""
-    page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))",
-                  PROJECTS[index])
-    page.wait_for_function("() => window.__ouroLayers.top() === 'project'")
-    page.wait_for_timeout(300)
-
-
-def open_drawer(page):
-    page.locator('[data-mobile-nav-toggle]:visible').first.click()
-    page.wait_for_function("() => window.__ouroLayers.top() === 'drawer'")
-    page.wait_for_timeout(250)
 
 
 def open_confirm(page):

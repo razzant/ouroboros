@@ -15,7 +15,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shared import answer_projects
-from tests._shell_navigation import open_nav, rest, settle
+from tests._shell_navigation import PROJECTS, open_nav, rest, settle
 from tests.settings_browser_helpers import HOME, walk_settings
 
 subscription_ui = setup_browser.subscription_ui
@@ -26,9 +26,6 @@ VIEWPORTS = [
     (719, 844, False), (720, 844, False), (721, 844, False),
     (1280, 860, False), (1280, 600, False), (844, 320, False),
 ]
-# Each row carries the time the list orders by, as the server's always does: gate-0 newest, so the list is this order.
-PROJECTS = [dict(id=f'gate-{i}', name=f'Project {i}: a descriptive project name', chat_id=100+i, lifecycle='active',
-                 visible_revision=0, last_message_at=f'2026-11-01T00:{59 - i:02d}:00+00:00') for i in range(30)]
 TG_STUB = """(() => {
     const listeners = new Map();
     const button = () => ({isVisible:false, show(){this.isVisible=true}, hide(){this.isVisible=false},

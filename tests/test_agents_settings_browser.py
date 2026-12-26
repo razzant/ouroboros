@@ -426,6 +426,17 @@ def test_who_reviews_is_chosen_in_the_list_and_saved_as_one_write(request, monke
     assert ids() == reviewers + others and said.inner_text().strip() == "14 chosen" and not check.is_checked()
     _no_sideways_scroll(page, "agents")
     setup_browser.capture(page, name.format("choice-end"))
+    # A standing notice leaves the pinned bar both presses: it stands below the bar, and the page as it was once it leaves.
+    page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+        window.__kept = showToast('The November conversation is ready to read.', 'info', { ttl: 0, haptic: false,
+            action: { label: 'Open', run() {} } }); }""")
+    page.evaluate(SETTLED)
+    setup_browser.capture(page, name.format("choice-end-notice"))
+    notice = page.evaluate("() => window.__kept.getBoundingClientRect().toJSON()")
+    assert control("cancel").evaluate(TAKES) and control("save").evaluate(TAKES), (at, notice)
+    assert notice["top"] >= at["bottom"], ("NOTICE_BELOW_THE_CHOICE", at, notice)
+    page.evaluate("() => window.__kept.dispose()")
+    page.evaluate(SETTLED)
 
     def bar():
         """The bar as it is drawn, inside its round corners."""

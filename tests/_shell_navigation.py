@@ -6,6 +6,12 @@ importing another collected test module.
 from __future__ import annotations
 
 
+# The Projects a seeded shell lists (test_design_system_gate_browser.py `seed_page`).
+# Each row carries the time the list orders by, as the server's always does: gate-0 newest, so the list is this order.
+PROJECTS = [dict(id=f'gate-{i}', name=f'Project {i}: a descriptive project name', chat_id=100+i, lifecycle='active',
+                 visible_revision=0, last_message_at=f'2026-11-01T00:{59 - i:02d}:00+00:00') for i in range(30)]
+
+
 def settle(page):
     page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
 
@@ -63,3 +69,28 @@ def open_nav(page, name):
     row.click()
     page.locator(f'#page-{name}').wait_for(state='visible')
     rest(page)
+
+
+def open_project(page, index=0):
+    """Open a Project the way its reference in Main does."""
+    page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))",
+                  PROJECTS[index])
+    page.wait_for_function("() => window.__ouroLayers.top() === 'project'")
+    page.wait_for_timeout(300)
+
+
+def open_drawer(page):
+    page.locator('[data-mobile-nav-toggle]:visible').first.click()
+    page.wait_for_function("() => window.__ouroLayers.top() === 'drawer'")
+    page.wait_for_timeout(250)
+
+
+# The column of the sidebar too low for its head and one Project: the head goes with the list then.
+CROWD = "document.getElementById('primary-sidebar').hasAttribute('data-bars-crowd')"
+# The crowd's own inputs (layout.js measurePinnedBars): the head's box, one Project row and the clearance at both edges.
+NEED = """() => {
+    const side = document.getElementById('primary-sidebar');
+    const h = (sel) => side.querySelector(sel).getBoundingClientRect().height;
+    const clearance = parseFloat(getComputedStyle(side).getPropertyValue('--space-4')) || 0;
+    return h('.sidebar-head') + h('#nav-projects-list .nav-project-row') + 2 * clearance;
+}"""

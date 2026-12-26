@@ -131,6 +131,35 @@ export function measurePinnedBars(sidebar, { Observer = globalThis.ResizeObserve
     return () => observer.disconnect();
 }
 
+// The controls that head each place: the drawer's first row (Find a project and +), a Project's bar, and a page's bar with
+// the search field Skills keeps under it: a short notice ends there above the controls of the first card. Other rows a
+// page needs free it names itself (toast.js noticesBelow).
+const HEADS = { drawer: '#primary-sidebar .sidebar-head > .nav-projects-header', project: '#project-panel > .app-page-header',
+    page: '#content > .page.active > .app-page-header, #content > .page.active .skills-search-chrome .ui-search' };
+
+/** The rows that head what the reader has in front (`shown`): the open drawer's, else an open Project's, else the
+ * page's. `all` is for a watch: one not drawn now comes back from nothing. */
+export function topBars(doc = globalThis.document) {
+    const open = (name) => Boolean(doc?.body?.classList?.contains?.(name));
+    const rows = Object.fromEntries(Object.entries(HEADS).map(([place, row]) => [place, [...(doc?.querySelectorAll?.(row) || [])]]));
+    const front = isStackLayout({ root: rootOf(doc) }) && open('nav-drawer-open') ? 'drawer' : open('project-panel-open') ? 'project' : 'page';
+    return { shown: rows[front], all: Object.values(rows).flat() };
+}
+
+/** Where the lowest of `bars` ends in the window, as a CSS length; '' while none is drawn (a desk's empty header is a
+ * clipped pixel). Read from layout, which the drawer's slide and scale of a room never move. A sticky head's offset
+ * carries the scroll that holds it, so that scroll is taken off; a head a short window unpins (data-bars-crowd) counts
+ * where it stands in the unscrolled column, so a column read on never takes the place off the screen. */
+export function barsEnd(bars) {
+    const pinned = (el) => globalThis.getComputedStyle?.(el)?.position === 'sticky';
+    const ends = bars.filter((bar) => bar.offsetHeight > 1).map((bar) => {
+        let end = bar.offsetHeight;
+        for (let el = bar; el; el = el.offsetParent) end += el.offsetTop - (pinned(el) ? el.offsetParent?.scrollTop || 0 : 0);
+        return end;
+    });
+    return ends.length ? `${Math.max(...ends)}px` : '';
+}
+
 /** Hear the switch move; returns the disposer. The handler gets the new layout name. */
 export function onLayoutChange(handler, { w = win() } = {}) {
     const listener = (event) => handler(event?.detail?.layout || currentLayout({ w }));
