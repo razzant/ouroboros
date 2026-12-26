@@ -6,7 +6,7 @@
 // any order and a reconnect run the same projection, so they agree.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { summarizeChatLiveEvent } from '../modules/log_events.js';
+import { summarizeChatLiveEvent, summarizeLogEvent } from '../modules/log_events.js';
 import {
     appendDelegatedItem, delegatedActivityBodyHtml, delegatedActivityView, delegatedLineView, reconcileDelegatedItems,
 } from '../modules/delegated_activity.js';
@@ -588,6 +588,139 @@ test('a cut draft cannot absorb the next piece; both original sources stay reach
     const identityCut = activity(0, 2, [draft(1, 2, 'First words', K1, { cuts: [], cuts_truncated: true })]);
     assert.deepEqual(visible(live([identityCut, records[1]]).card), [[['First words'], 0], [['tail.'], 0]],
         'the preview may be whole, but the missing identity detail does not earn a join');
+});
+
+// Claude's citations mode: each block streams under its own key, none completes, and one text joins them all. The
+// producer proved that this text is those drafts and names them (`speech.joined`).
+const K3 = 'claude:ses-1:3:0';
+const joins = (seq, text, keys) => ({ kind: 'message', actor: 'claude/a01', text, seq, last_seq: seq,
+    speech: { key: keys[0], op: 'complete', joined: keys } });
+const cited = [
+    activity(0, 2, [draft(2, 2, 'Part one.')], { technical: tool(1) }),
+    activity(2, 3, [draft(3, 3, ' Part two.', K2)]),
+    activity(3, 8, [joins(4, 'Part one. Part two.', [K1, K2]), draft(7, 8, 'Done.', K3)], { technical: tool(5) }),
+    activity(8, 11, [joins(9, 'Done.', [K3]), final(11, 'Done.')]),
+];
+
+test('a text joining several drafts is one utterance where the first began, live, from history and on reconnect', () => {
+    const { card, updates } = live(cited);
+    assert.deepEqual(updates.map((update) => update.timelineUpdate), ['append', 'append', 'render', 'render']);
+    const expected = [[['Part one. Part two.'], 1], [['Done.'], 1], [['folded answer: Done.'], 0]];
+    assert.deepEqual(visible(card), expected, 'the row that held only the second draft folds; the typed answer stays');
+    for (const order of [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]]) {
+        assert.deepEqual(visible(replay(cited, order)), expected, `history order ${order}`);
+    }
+    const reconnect = live(cited).card;
+    cited.forEach((record, index) => mergeHistoricalTimelineItem(reconnect, summarizeChatLiveEvent(frame(record, { ts: stamp(index) })), history(index), stamp(index)));
+    assert.equal(reconnect.items.length, 4);
+    assert.deepEqual(visible(reconnect), expected);
+    const first = delegatedActivityBodyHtml(delegatedLineView(card.items[0]), { expanded: true });
+    assert.equal(first.match(/chat-delegated-message/g).length, 1);
+    assert.match(first, /Full sources: <a [^>]*>seq 1–2 [^<]+<\/a> · <a [^>]*>seq 3–3 [^<]+<\/a> · <a [^>]*>seq 4–8 [^<]+<\/a><\/div>/,
+        'every draft and the text that joined them stay one click away');
+});
+
+test('a joined text waits in its own row for an older page, then takes its first draft\'s place', () => {
+    const card = replay(cited, [2, 3]);
+    assert.deepEqual(visible(card), [[['Part one. Part two.', 'Done.'], 1], [['folded answer: Done.'], 0]]);
+    for (const [index, expected] of [[1, [[['Part one. Part two.'], 0], [['Done.'], 1]]], [0, [[['Part one. Part two.'], 1], [['Done.'], 1]]]]) {
+        mergeHistoricalTimelineItem(card, summarizeChatLiveEvent(frame(cited[index], { ts: stamp(index) })), history(index), stamp(index));
+        assert.deepEqual(visible(card), [...expected, [['folded answer: Done.'], 0]]);
+    }
+});
+
+/** The saved files each visible row opens. */
+function files(card) {
+    return card.items.map(delegatedLineView).filter((view) => !view.hidden)
+        .map((view) => [...delegatedActivityBodyHtml(view, { expanded: true }).matchAll(/download="([^"]+)-[0-9a-f]{64}\.jsonl"/g)]
+            .map(([, name]) => name).sort());
+}
+
+// A read whose file could not be saved is shown at once. After a host restart the journal is read again from the last saved
+// file's beginning, or from the run's, and saved: that record repeats the first one's events and its own row folds.
+test('what a failed save lost opens from the read that saved it, whichever of the two records came first', () => {
+    const unsaved = (record) => { const { ref, ...source } = record.source; return structuredClone({ ...record, source: { ...source, retained: false } }); };
+    const own = { kind: 'message', actor: 'claude/a01', text: 'One message.', seq: 1, last_seq: 1 };
+    const cases = [
+        [[], activity(0, 3, [{ ...joins(3, 'Part one. Part two.', [K1, K2]), seq: 1 }]), 'Part one. Part two.'],
+        [[], activity(0, 1, [own]), 'One message.'],
+        [[], activity(0, 2, [draft(1, 2, 'It')]), 'It'],
+        [[activity(0, 1, [draft(1, 1, 'I')])], activity(1, 2, [draft(2, 2, 't')]), 'It', activity(0, 2, [draft(1, 2, 'It')])],
+    ];
+    for (const [before, first, words, again = first] of cases) {
+        const names = [...before, again].map(({ source }) => source.ref.path.match(/run-1-\d-\d/)[0]);
+        // Read first, a wider file holds the narrower one's events: that needs no link of its own.
+        for (const [records, opens] of [[[...before, unsaved(first), again], names], [[again, ...before, unsaved(first)], names.slice(-1)]]) {
+            for (const card of [live(records).card, replay(records, records.map((_, index) => index)), replay(records, records.map((_, index) => index).reverse())]) {
+                assert.deepEqual(visible(card), [[[words], 0]]);
+                assert.deepEqual(files(card), [opens]);
+            }
+        }
+        const other = activity(first.after_seq, first.through_seq, first.parts, {}, 'run-2');
+        assert.deepEqual(files(live([unsaved(first), other]).card)[0], [], 'the same events of another run are other events');
+    }
+});
+
+// The run ended while the feed still held its unsent frame: the terminal recovery read the joined text on its own and
+// proved nothing, then the feed's frame of the same events named its drafts. History keeps both, in either order.
+test('the event of a joined text is said once, whichever of two records of it proved the drafts and whichever came first', () => {
+    const plain = (seq, text) => ({ kind: 'message', actor: 'claude/a01', text, seq, last_seq: seq });
+    const whole = 'Part one. Part two.', second = draft(2, 2, ' Part two.', K2);
+    const began = activity(0, 1, [draft(1, 1, 'Part one.')]);
+    const proven = activity(1, 3, [{ ...joins(3, whole, [K1, K2]), seq: 2 }]);
+    for (const recovered of [activity(1, 3, [second, plain(3, whole)]), activity(2, 3, [plain(3, whole)])]) {
+        recovered.source.ref.path = `source_handles/delegated_activity/run-1-2-4-${SHA}.jsonl`;  // read again after a host restart
+        for (const records of [[began, recovered, proven], [began, proven, recovered]]) {
+            // The last order lacks the older page: the first row that holds the event says it.
+            for (const order of [[0, 1, 2], [2, 1, 0], [1, 2, 0], [1, 2]]) {
+                assert.deepEqual(visible(replay(records, order)), [[[whole], 0]], `history order ${order}`);
+            }
+            const { card } = live(records);
+            assert.deepEqual(visible(card), [[[whole], 0]]);
+            assert.deepEqual(files(card), [['run-1-1-1', 'run-1-2-3', 'run-1-2-4']], 'the folded copy keeps its source here');
+        }
+    }
+    // Equal words of another event, attempt or run are another utterance, and without the proof every word stays.
+    const again = activity(3, 4, [plain(4, whole)]), other = activity(1, 3, [{ ...plain(3, whole), actor: 'claude/a02' }]);
+    assert.deepEqual(visible(live([began, proven, again]).card), [[[whole], 0], [[whole], 0]]);
+    assert.deepEqual(visible(live([began, other, proven]).card), [[[whole], 0], [[whole], 0]]);
+    assert.deepEqual(visible(live([began, activity(1, 3, [second, plain(3, whole)], {}, 'run-2'), proven]).card),
+        [[[whole], 0], [[' Part two.', whole], 0]]);
+    assert.deepEqual(visible(live([began, activity(1, 3, [second, plain(3, whole)])]).card), [[['Part one.'], 0], [[' Part two.', whole], 0]]);
+});
+
+test('drafts and the text joining them in one record read once', () => {
+    const said = [draft(1, 1, 'Part one.'), draft(2, 2, ' Part two.', K2)], whole = 'Part one. Part two.';
+    const other = { ...draft(3, 3, 'Another attempt.', K2), actor: 'claude/a02' };
+    // Read together, the producer writes the text in its drafts' place, from the first draft's seq to its own.
+    const record = activity(0, 4, [{ ...joins(4, whole, [K1, K2]), seq: 1 }, other]);
+    assert.deepEqual(visible(live([record]).card), [[[whole, 'Another attempt.'], 0]], 'a key is its own actor\'s');
+    const unnamed = activity(0, 4, [...said, { kind: 'message', actor: 'claude/a01', text: whole, seq: 4, last_seq: 4 }]);
+    assert.deepEqual(visible(live([unnamed]).card), [[['Part one.', ' Part two.', whole], 0]],
+        'a text the producer did not prove to be those drafts stays beside them, equal words or not');
+    const crowded = live([activity(0, 4, said, { omitted: { message: 1 }, speech_omitted: [named(4)] })]).card;
+    assert.deepEqual(visible(crowded), [[['Part one.', ' Part two.'], 0]], 'a row without room for the text keeps its drafts');
+    assert.match(delegatedActivityBodyHtml(delegatedLineView(crowded.items[0])), /Not in this row: 1 message/);
+});
+
+test('Logs says that a record left a message out, and where it is whole', () => {
+    const left = { omitted: { message: 1 }, speech_omitted: [named(3)] };
+    const logs = (record) => { const { body, full } = summarizeLogEvent(frame(record)); return [body, full]; };
+    const alone = activity(2, 3, [], left);                             // a joined text longer than any row, read alone
+    const note = 'Not in this row: 1 message. The record below names its full source.';
+    assert.deepEqual(logs(alone), [note, '']);
+    assert.deepEqual(logs(activity(2, 4, [], { ...left, technical: tool(4) })), [note, `${note}\n\n1 technical event · Edit ×1`]);
+    assert.deepEqual(logs(activity(1, 3, [draft(2, 2, 'Part two.', K2)], left)), ['Part two.', `Part two.\n\n${note}`]);
+    const { ref, ...unretained } = alone.source;
+    for (const [source, where] of [[unretained, "on the run's journal"], [{ ...unretained, retryable: false }, 'they can no longer be read']]) {
+        assert.deepEqual(logs({ ...alone, source }), [`Not in this row: 1 message (${where}).`, '']);
+    }
+    // A record naming both a refusal for now and one for good says the journal is gone, whichever comes first.
+    const both = (retryable, ...gaps) => logs({ ...alone, source: { ...unretained, retryable },
+        gaps: gaps.map((again) => ({ after_seq: 2, through_seq: 3, reason: 'stream_error:x', retryable: again })) })[0];
+    assert.deepEqual([both(true, false), both(false, true), both(undefined, true, false), both(undefined, false, true)],
+        Array(4).fill('Not in this row: 1 message (they can no longer be read).'));
+    assert.equal(both(true, true), 'Not in this row: 1 message (not read yet).');
 });
 
 test('the Answer label translates through the host strings', () => {
