@@ -813,11 +813,11 @@ def _authored_view(
     observed_tool_schemas: Optional[Sequence[Mapping[str, Any]]],
     tool_schemas: Sequence[Mapping[str, Any]], fit_candidate: Optional[Callable[[list, list], Mapping[str, Any]]],
     drive_root: pathlib.Path, task_id: str, trace_refs: Mapping[str, Any],
-    exposed_units: Optional[Sequence[Mapping[str, Any]]] = None, written_at: Optional[str] = None,
+    exposed_units: Optional[Sequence[Mapping[str, Any]]] = None, written_at: Optional[str] = None, rebound_sha256: str = "",
 ) -> Tuple[list, ContextReclaimReceipt]:
     """Checkpoint dialogue units (tool turns, capsules, own completed replies, host prose); typed human words stay whole.
     Earlier notes leave only by admissible name; host source views (restores and emergency records) follow the keep selection.
-    A new note's ``written_at`` is when the mind wrote it."""
+    A new note's ``written_at`` is when the mind wrote it; ``rebound_sha256``: ``tools/compact_context.rebound_view_sha256``."""
     restore_refs = []
     for ref in request.restore_unit_refs:
         checkpoint = ref.get("checkpoint_ref") if isinstance(ref, Mapping) else None
@@ -835,7 +835,8 @@ def _authored_view(
     facts = {"observed_view_revision": observed_sha, "view_revision": before_sha,
              "schema_names": request.schema_names, "restored_unit_refs": _unique_refs(request.restore_unit_refs)}
     if (not isinstance(request.working_note, str) or observed_messages is None or request.expected_view_revision != observed_sha
-            or _view_source_messages(messages[:len(observed)]) != _view_source_messages(observed)):
+            or ((prefix := _view_source_messages(messages[:len(observed)])) != _view_source_messages(observed)
+                and (not rebound_sha256 or context_reclaim_transcript_sha256(prefix) != rebound_sha256))):
         return messages, _receipt("binding_mismatch", before_sha=before_sha, **facts)
     if any(not isinstance(ref, Mapping) or not ref for ref in request.restore_unit_refs):
         return messages, _receipt("source_unavailable", before_sha=before_sha, **facts)
@@ -971,7 +972,7 @@ def compact_tool_history_llm(
     tool_schemas: Sequence[Mapping[str, Any]] = (),
     fit_candidate: Optional[Callable[[list, list], Mapping[str, Any]]] = None,
     exposed_units: Optional[Sequence[Mapping[str, Any]]] = None,
-    written_at: Optional[str] = None,
+    written_at: Optional[str] = None, rebound_sha256: str = "",
 ) -> Tuple[list, ContextReclaimReceipt]:
     """Materialize the mind's authored view: the candidate and its receipt; the caller owns
     atomic publication.
@@ -996,4 +997,4 @@ def compact_tool_history_llm(
                           observed_tool_schemas=observed_tool_schemas,
                           tool_schemas=tool_schemas, fit_candidate=fit_candidate, drive_root=root,
                           task_id=str(task_id or "context_compaction"), trace_refs=trace_refs_by_tool_call_id or {},
-                          exposed_units=exposed_units, written_at=written_at)
+                          exposed_units=exposed_units, written_at=written_at, rebound_sha256=rebound_sha256)
