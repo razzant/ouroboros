@@ -41,6 +41,7 @@ import logging
 import os
 import pathlib
 import re
+import sqlite3
 import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -914,7 +915,10 @@ def words_history(memory: Any, query: WordQuery, *, ctx: Any = None, room: Optio
     if not offset and ctx is not None:
         from ouroboros.own_records import beside_messages
 
-        said, mine = beside_messages(ctx, root, query, room=room, voice=voice, order=order, count=count, filters=filters)
+        try:
+            said, mine = beside_messages(ctx, root, query, room=room, voice=voice, order=order, count=count, filters=filters)
+        except (OSError, sqlite3.Error, ValueError) as exc:  # the messages found stand without it
+            said = f"My own records and notes: not read ({type(exc).__name__}), unknown here and not none"
         header += f" {said}."
     if hits:
         rooms = RoomLabelResolver(root)

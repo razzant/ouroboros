@@ -13,7 +13,7 @@ import re
 
 import pytest
 
-from ouroboros import dialogue_store, knowledge
+from ouroboros import dialogue_store, dialogue_words, knowledge, own_records
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.gateway import recall
 from ouroboros.tools import chronicle
@@ -113,6 +113,9 @@ def test_words_of_a_note_meet_in_one_section_and_a_page_is_found_from_each_room_
         assert len(there) == 1 and f"recorded in room:{two} over rows of this one, page {page}" in there[0]
         assert "recorded in" not in listed(ctx, [word], room_id=two)[1][0]
         assert listed(ctx, [word], room_id="1")[1] == []
+    write(ctx, kind="decision", target_id=page, accepted=False, reason="Told anew.")  # it covers what it covered
+    for word in ("quartz", "basalt"):
+        assert ", withdrawn" in listed(ctx, [word], room_id=one)[1][0]
 
 
 def _granted(*grants):
@@ -165,6 +168,17 @@ def test_an_actor_without_the_exact_reader_gets_neither_text_nor_count(tmp_path,
         assert (NO_RECORDS in text, NO_NOTES in text) == (not records, not notes)
         header = said(tmp_path, ctx, ["zebra"])[0]  # nothing found in the half that was read is not "none"
         assert ("none in the part that was read" in header) is not (records and notes)
+    text = _memory_read(ctx, words=["build"])  # the list itself keeps the same rule
+    assert ("SECRETNOTE" in text, "SECRETSHELF" in text) == (records, notes)
+    assert (NO_RECORDS in text, NO_NOTES in text) == (not records, not notes)
+
+
+def test_notes_past_the_count_are_told_of_without_a_reader_of_records(tmp_path):
+    ctx = ctx_for(tmp_path)
+    for n in range(3):
+        shelf_note(tmp_path, f"works{n}", f"---\nsummary: Works\n---\n# Works\nThe build, part {n}.\n")
+    ctx.task_contract = {"disabled_tools": ["memory_read"]}
+    assert said(tmp_path, ctx, ["build"], count=1)[1][-1] == "- 2 more lines: a larger count shows them"
 
 
 def test_a_search_beside_messages_waits_for_no_writer_and_writes_nothing(tmp_path, monkeypatch):
@@ -176,6 +190,32 @@ def test_a_search_beside_messages_waits_for_no_writer_and_writes_nothing(tmp_pat
     header, mine = said(tmp_path, ctx, ["lantern"])
     assert "my records were not read (no current chronicle index at hand)" in header and "2 knowledge notes" in header
     assert len(mine) == 2
+
+
+def test_a_long_publication_is_a_gap_beside_messages_not_a_wait(tmp_path):
+    import sqlite3
+    import time
+    from contextlib import closing
+
+    install(tmp_path)
+    with closing(sqlite3.connect(ChronicleStore(tmp_path).index_path, isolation_level=None)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        begun = time.monotonic()
+        found = own_records.find(tmp_path, dialogue_words.parse(["lantern"]))
+        assert time.monotonic() - begun < 4 and "my records were not read" in found.gaps[0] and len(found.notes) == 2
+
+
+def test_a_failure_of_the_section_never_takes_the_messages(tmp_path, monkeypatch):
+    ctx, _ids = install(tmp_path)
+    monkeypatch.setattr("ouroboros.own_records._place_lines", lambda *_a, **_k: int("--1"))
+    text = str(_chat_history(ctx, words=["lantern"]))
+    assert "The lantern order is on its way." in text and "not read (ValueError), unknown here and not none" in text
+
+
+def test_a_record_filed_under_no_address_is_still_listed(tmp_path):
+    ctx, _ids = install(tmp_path)
+    write(ctx, kind="note", room_id="--1", text="The marmalade note.")
+    assert "room:--1, 1 record: note" in said(tmp_path, ctx, ["marmalade"])[1][0]
 
 
 def test_a_lost_stretch_of_the_journal_is_named_and_a_correction_of_it_is_found(tmp_path):
@@ -277,8 +317,9 @@ def test_a_count_is_the_list_its_reader_gives_and_the_messages_pages_stay_as_the
 def test_dates_keep_what_was_written_then_or_stands_over_rows_of_then(tmp_path):
     """The bound tests a record's own time or the time of the rows under it; what it leaves out is counted."""
     ctx, ids = install(tmp_path)
-    header, mine = said(tmp_path, ctx, ["looked build"], date_from="2026-10-01T00:00:00Z", date_to="2026-10-01T01:00:00Z")
-    assert "1 record in 1 room" in header and ids["page"] in mine[0]  # written today over rows of that hour
+    for first, last in (("00:00:00", "01:00:00"), ("00:00:01.200", "00:00:01.800")):  # around its rows, and between two of them
+        header, mine = said(tmp_path, ctx, ["looked build"], date_from=f"2026-10-01T{first}Z", date_to=f"2026-10-01T{last}Z")
+        assert "1 record in 1 room" in header and ids["page"] in mine[0]  # written today over rows of then
     header, mine = said(tmp_path, ctx, ["lantern"], date_from="2026-10-01T00:00:00Z", date_to="2026-10-01T01:00:00Z")
     assert sum(ids["page"] in line for line in mine) == 1 and not any(ids["first"] in line for line in mine)  # by its correction
     assert "4 at other times" in header and "at any date" not in "".join(mine)

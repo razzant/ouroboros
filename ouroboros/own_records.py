@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
@@ -36,13 +37,14 @@ from ouroboros import dialogue_words as dw
 KINDS = ("telling", "page", "part", "account", "note", "legacy", "mark")
 _ACTS = ("correction", "decision", "mark_release")  # what says how a record stands now
 _PAGE = 500  # records one short read takes: a publisher never waits behind the whole pass
+_WAIT = 0.25  # seconds a read beside messages gives a publisher's commit; a longer one is a gap there
 _EXCERPT = 240  # as a message's excerpt (``dialogue_recall.EXCERPT_CHARS``)
 _ORDER = "newest first"
 _STATUS = {"draft": "a helper's draft, not yet accepted", "candidate": "offered, not accepted", "rejected": "withdrawn"}
 _SQL = ("SELECT sequence, id, kind, room, target, json_extract(body,'$.ts'), json_extract(body,'$.text'), "
         "json_extract(body,'$.author.kind'), json_extract(body,'$.metadata.candidate'), json_extract(body,'$.accepted'), "
         "json_extract(body,'$.covers.ts_span'), json_extract(body,'$.covers.raw_range.ts_span'), "
-        "json_extract(body,'$.over.scope.ts_span') FROM records WHERE ")
+        "json_extract(body,'$.over.scope.ts_span'), coalesce(json_type(body,?1), json_type(body,?2)) FROM records WHERE ")
 
 
 class Hit(NamedTuple):
@@ -95,9 +97,13 @@ _UNKNOWN = "chronicle not activated: my records are unknown here, not none"
 
 @contextmanager
 def _open(store: Any, catch_up: bool, *, any_offset: bool = False) -> Iterator[sqlite3.Connection]:
-    """One short read. Beside messages it waits for no publisher, locks and writes nothing (``catch_up`` false): an index
-    that is behind is a gap there. ``any_offset``: a pass that has begun reads on while others publish."""
-    current = store._current(probe_lock=catch_up, any_offset=any_offset)
+    """One short read. Beside messages it locks and writes nothing and waits for no more than a commit (``catch_up``
+    false): an index that is behind or busy is a gap there. ``any_offset``: a pass that has begun reads on while others
+    publish."""
+    from ouroboros.store import acquisition_budget
+
+    with nullcontext() if catch_up else acquisition_budget(_WAIT):
+        current = store._current(probe_lock=catch_up, any_offset=any_offset)
     if current is not None:
         with closing(current) as db:
             yield db
@@ -130,13 +136,13 @@ def _record_hits(root: Path, query: dw.WordQuery, room: str, bound: Optional["Bo
             raise _Unread(_UNKNOWN)
         newest = int(db.execute("SELECT coalesce(max(sequence),0) FROM records").fetchone()[0])
         lost = int(db.execute("SELECT count(*) FROM records WHERE kind='gap' AND id LIKE 'journal-gap-%'").fetchone()[0])
-        over = {ident for (ident,) in db.execute("SELECT DISTINCT page_id FROM page_rows WHERE room=?", (room,))} if room else set()
-    maybe, kinds = _maybe(query), (*KINDS, *_ACTS)
+    # A record made elsewhere covers this room by its own words, acting or not: a page's or a telling's rooms.
+    maybe, kinds, over = _maybe(query), (*KINDS, *_ACTS), [f'$.{key}.rooms."{room}"' for key in ("covers", "over")]
     rows, fixes, accepted, released = {}, {}, {}, set()  # type: ignore[var-annotated]
     for after in range(0, newest, _PAGE):
         with _open(store, catch_up, any_offset=True) as db:
             page = db.execute(_SQL + f"sequence>? AND sequence<=? AND kind IN ({','.join('?' * len(kinds))}) ORDER BY sequence",
-                              (after, min(after + _PAGE, newest), *kinds)).fetchall()
+                              (*over, after, min(after + _PAGE, newest), *kinds)).fetchall()
         for row in page:
             kind, target = row[2], str(row[4])
             if kind == "decision":
@@ -148,13 +154,14 @@ def _record_hits(root: Path, query: dw.WordQuery, room: str, bound: Optional["Bo
                     fixes.setdefault(target, []).append(row)
                 elif kind != "mark" or row[7] != "host":
                     rows[row[1]] = row
-    if others := [target for target in fixes if target not in rows]:  # found by a correction alone
+    others = [target for target in fixes if target not in rows]  # found by a correction alone
+    for at in range(0, len(others), _PAGE):
         with _open(store, catch_up, any_offset=True) as db:
             rows.update((row[1], row) for row in db.execute(
-                _SQL + "id IN (SELECT value FROM json_each(?))", (json.dumps(others),)))
+                _SQL + "id IN (SELECT value FROM json_each(?))", (*over, json.dumps(others[at:at + _PAGE]))).fetchall())
     inside, outside = [], 0
-    for sequence, ident, kind, where, _target, ts, text, author, candidate, _accepted, *spans in rows.values():
-        if room and where != room and ident not in over:
+    for sequence, ident, kind, where, _target, ts, text, author, candidate, _accepted, *spans, covers in rows.values():
+        if room and where != room and not covers:
             continue
         under = fixes.get(ident, ())
         if bound is not None and not bound.takes([ts, *(fix[5] for fix in under)], spans):
@@ -162,7 +169,7 @@ def _record_hits(root: Path, query: dw.WordQuery, room: str, bound: Optional["Bo
             continue
         status = "" if kind not in ("page", "part", "telling") else ("accepted" if accepted[ident] else "rejected") if (
             ident in accepted) else store.undecided({"author": {"kind": author}, "metadata": {"candidate": candidate}})
-        own = _holds(query, maybe, text)
+        own = kind in KINDS and _holds(query, maybe, text)
         inside.append(Hit(sequence, ident, kind, where, str(ts or ""), text if own else under[-1][6],
                           _STATUS.get(status, "released" if ident in released else ""), "" if own else under[-1][1]))
     gaps = [f"{_n(lost, 'stretch', 'es')} of my chronicle's journal could not be read"] if lost else []
@@ -310,9 +317,11 @@ def _place_lines(root: Path, query: dw.WordQuery, found: Found, dated: bool = Fa
     labels, rooms = RoomLabelResolver(root), {}  # type: ignore[var-annotated]
     for hit in found.records:
         rooms.setdefault(hit.room, []).append(hit)
+    chats = {room: int(room) for room in rooms if re.fullmatch(r"-?[0-9]+", room)}
+    labels.warm(chats.values())
 
     def line(room: str, hits: List[Hit]) -> str:
-        name = labels.label({"chat_id": int(room)}) if room.lstrip("-").isdigit() else "imported retellings of no room"
+        name = labels.label({"chat_id": chats[room]}) if room in chats else "imported retellings of no room"
         every = f"; {'at any date' if dated else 'all'}: memory_read(words={list(query.items)!r}, room_id='{room}')" if len(hits) > 1 else ""
         return f"- {name}, room:{room}, {_n(len(hits), 'record')}: {_record_line(query, hits[0])}{every}"
 
@@ -366,10 +375,11 @@ def listing(ctx: Any, root: Path, words: Any, start: int, limit: int, *, room_id
 
     query = dw.parse(words)
     room = str(room_id).strip() if room_id is not None else ""
+    records = readable(ctx, "memory_read", {"words": list(query.items), **({"room_id": room} if room else {})})
     notes = readable(ctx, "knowledge_read", {"topic": "index", "scope": "global"})
-    found = find(root, query, room=room, notes=notes, catch_up=True)
-    if not room and not notes:
-        found.gaps.append("my knowledge notes were not read here, this work has no reader of them")
+    found = find(root, query, room=room, records=records, notes=notes, catch_up=True)
+    found.gaps.extend(f"my {half} were not read here, this work has no reader of them" for half, read in (
+        ("records", records), ("knowledge notes", notes or bool(room))) if not read)
     lines = _room_lines(query, found, room) if room else _place_lines(root, query, found)
     head = (f"what I wrote with {json.dumps(list(query.items), ensure_ascii=False)} in " + (f"room:{room}" if room else "every room")
             + f": {_counted(found, None)}; chat_history(words=…) finds the messages")
