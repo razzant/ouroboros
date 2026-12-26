@@ -764,9 +764,14 @@ document.addEventListener('visibilitychange', (event) => {
 });
 
 let projectNavigationGeneration = 0;
-function closeProjectPanel({ sync = true, reveal = false } = {}) {
+// What every navigation of the rooms does, whether or not it closes a Project: a lookup, a jump or a reveal still on its
+// way lands nowhere.
+function supersedeLandings() {
     projectNavigationGeneration += 1;
     projectReveals.clear();
+}
+function closeProjectPanel({ sync = true, reveal = false } = {}) {
+    supersedeLandings();
     const activeId = navState.activeProjectId;
     navState.activeProjectId = null;
     // Anything left is a room away (room_retire.js): hidden, quiet, its paint cancelled when it was put away.

@@ -658,12 +658,12 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
         ...pageProfile(proven), forgetProjectPreviews: saved.forget,  // chat_preview.js: a Project's saved text goes
     });
     vm.runInContext(`let projectNavigationGeneration = 0, projectPanelOpeningSince = 0;\n${unreadRule}
-        ${['mainOnScreen', 'enterMain', 'syncMainLifetime', 'cancelProjectPaint', 'closeProjectPanel', 'openProjectPanel',
-        'landInProject', 'registryScope', 'projectAnswer', 'resolveProjectRoom', 'freshProjectRow', 'revealProjectQuestion']
+        ${['mainOnScreen', 'enterMain', 'syncMainLifetime', 'cancelProjectPaint', 'supersedeLandings', 'closeProjectPanel',
+        'openProjectPanel', 'landInProject', 'registryScope', 'projectAnswer', 'resolveProjectRoom', 'freshProjectRow', 'revealProjectQuestion']
         .map(lift).join('\n')}\n${ackSource}
         const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint });
         Object.assign(globalThis, { rooms, openProjectPanel });
-        globalThis.api = { open: (options) => openProjectPanel(lastProjectRows[0], options), close: () => closeProjectPanel(),
+        globalThis.api = { open: (options) => openProjectPanel(lastProjectRows[0], options), close: () => closeProjectPanel(), supersedeLandings,
             openAs: (project, options) => openProjectPanel(project, options) };`,
     context);
     return { acked, built, held, saved, project, captures, navigations, context, api: context.api };
@@ -978,6 +978,26 @@ test('a reference opens what the registry answers for its id, a superseded read 
     assert.equal(h.context.projectPanelTitle.textContent, 'The name it has now');
     assert.equal(h.built.length, 1);
 });
+
+// Closing the Project is one navigation; a place opened over a room that stays open under it is another.
+for (const [leave, says, open] of [['close', 'that closes the Project', null], ['supersedeLandings', 'that leaves the Project open', 'p1']]) {
+    test(`a navigation ${says} drops the question's reveal and the lookup still on their way`, async () => {
+        const h = navigationHarness({ pendingWork: false }), held = [];
+        Object.assign(h.context, { apiClient: { projectById: () => new Promise((resolve) => held.push(resolve)) } });
+        const revealed = h.api.open({ openOnly: true, taskId: 't1', quizId: 'q1' });
+        await flush();
+        h.api[leave]();
+        assert.equal(h.context.navState.activeProjectId, open);
+        h.held[0](true);
+        await revealed;
+        assert.deepEqual(h.acked, [], 'the reveal it dropped decides no read');
+        const door = h.api.openAs({ id: 'p2', name: 'Another' }, { openOnly: true });
+        h.api[leave]();
+        held[0]({ projects: [{ ...h.project, id: 'p2', chat_id: 10 }] });
+        await door;
+        assert.deepEqual([h.built.length, h.context.navState.activeProjectId], [1, open], 'the room it looked up does not open');
+    });
+}
 
 // A reveal's claim and whether a later navigation superseded it, as app.js's two top-level lines stand.
 const claims = source.match(/^revealQuotedSource\.(claim|current) = .*$/gm);
