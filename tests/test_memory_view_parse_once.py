@@ -10,6 +10,8 @@ from __future__ import annotations
 import gc
 import weakref
 
+import pytest
+
 
 def test_one_build_holds_one_instance_of_its_view_and_no_reader_takes_another(tmp_path, monkeypatch):
     from ouroboros import context_view_facts, memory_floor, memory_view as mv, memory_view_job
@@ -31,11 +33,11 @@ def test_one_build_holds_one_instance_of_its_view_and_no_reader_takes_another(tm
     assert mv.snapshot_json(core.memory_view) == before
 
 
-def test_the_held_view_is_its_canonical_json_and_its_fingerprints_are_the_whole_texts():
+def test_the_held_view_is_its_canonical_json_and_its_fingerprint_is_the_whole_texts(monkeypatch):
+    import dataclasses
     import hashlib
-    import json
 
-    from ouroboros import memory_view as mv
+    from ouroboros import memory_view as mv, memory_view_job
     from ouroboros.memory_view_job import canonical_view, core_fingerprint, frames, joined, view_sha256
     from tests import _memory_view_synthetic as syn
 
@@ -48,9 +50,12 @@ def test_the_held_view_is_its_canonical_json_and_its_fingerprints_are_the_whole_
     assert held.chronicle_sequence == captured.chronicle_sequence
     assert view_sha256(held) == view_sha256(captured) == hashlib.sha256(text.encode("utf-8")).hexdigest()
     payload = {"base_prompt": "b", "user_content": ["u", {"z": 1}], "bible_md": 'q"', "semi_stable_text": "\U0001f600"}
-    for view, nested in ((held, text), (None, "")):  # the payload's own text, as one ``json.dumps`` has always hashed it
-        whole = json.dumps({**payload, "memory_view_json": nested}, ensure_ascii=False, sort_keys=True)
-        assert core_fingerprint(payload, view) == hashlib.sha256(whole.encode("utf-8")).hexdigest()
+    other = dataclasses.replace(captured, story=({"id": "a", "text": "another word"},))
+    names = [core_fingerprint(*core) for core in ((payload, captured), (payload, None), (payload, other),
+                                                  ({**payload, "base_prompt": "c"}, captured))]
+    assert len(set(names)) == 4, "the view, its absence and every other part tell two cores apart"
+    monkeypatch.setattr(memory_view_job, "frames", lambda _view: pytest.fail("the view was written out once more"))
+    assert core_fingerprint(payload, held) == names[0], "the same view, by the fingerprint it already has"
 
 
 def test_a_view_leaves_with_its_plan(tmp_path, monkeypatch):

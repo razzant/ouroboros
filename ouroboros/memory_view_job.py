@@ -124,16 +124,10 @@ def view_sha256(snapshot: mv.MemoryViewSnapshot) -> str:
 
 
 def core_fingerprint(payload: dict, snapshot: Optional[mv.MemoryViewSnapshot]) -> str:
-    """sha256 of a context core's payload with the view's canonical JSON as its ``memory_view_json`` string ("" without
-    a view): the value ``json.dumps`` of that whole payload hashes to, the view passed through the string escape piece
-    by piece instead of built."""
-    hole = '"memory_view_json": '
-    head, tail = json.dumps({**payload, "memory_view_json": ""}, ensure_ascii=False, sort_keys=True).split(hole + '""')
-    digest = hashlib.sha256((head + hole + '"').encode("utf-8"))
-    for piece in joined(frames(snapshot)) if snapshot is not None else ():
-        digest.update(json.encoder.encode_basestring(piece)[1:-1].encode("utf-8"))
-    digest.update(('"' + tail).encode("utf-8"))
-    return digest.hexdigest()
+    """sha256 of a context core's payload with its view named by the view's own fingerprint ("" without a view), which
+    was taken as the view was parsed: writing a long history out once more is the largest memory of a start."""
+    named = {**payload, "memory_view_sha256": "" if snapshot is None else view_sha256(snapshot)}
+    return hashlib.sha256(json.dumps(named, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 # --- the job ---------------------------------------------------------------------------------------
