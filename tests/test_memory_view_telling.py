@@ -843,8 +843,9 @@ def test_an_account_i_selected_never_takes_room_from_my_humans_words():
 def test_an_account_i_selected_goes_to_its_first_sentence_before_the_talk_of_the_room_gets_shorter(role, lead):
     """An old story is no reason to shorten a living talk. My last reply is what a person answers now, and what other people
     say in the room is the talk itself, in an outside chat all of it. An account I selected, with a lead or without one,
-    goes to its first sentence before any of these is shortened and before another conversation comes down to a number,
-    and at no size of the window does one of them stand shorter than it would if the account never came back whole."""
+    goes to its first sentence before any of these is shortened and before another conversation stands by its number alone
+    (untold words there come down to openings earlier), and at no size of the window does one of them stand shorter than it
+    would if the account never came back whole."""
     from ouroboros import memory_floor as mf
     from tests import _memory_view_synthetic as syn
 
