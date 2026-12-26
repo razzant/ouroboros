@@ -568,7 +568,7 @@ def _recorded_surface(results_root: Any, task_id: str, candidate: pathlib.Path) 
 
 def _carried_basis(results_root: Any, row: Dict[str, Any], lineage: str, candidate: pathlib.Path) -> Dict[str, Any]:
     """The previous owner's positively established row for this copy, copied into this lineage's own baseline."""
-    from ouroboros.mutation_attribution import ESTABLISHED_BASES, attribution_task_id
+    from ouroboros.mutation_attribution import ESTABLISHED_BASES, attribution_task_id, carried_surface_git
 
     owners = [str(entry) for entry in (row.get("owners") or []) if str(entry)]
     source = attribution_task_id(results_root, (owners[-2],)) if owners[-1:] == [lineage] and len(owners) > 1 else ""
@@ -579,7 +579,7 @@ def _carried_basis(results_root: Any, row: Dict[str, Any], lineage: str, candida
     clean_legacy = (not basis and surface.get("candidate") in (None, _identity(row)) and not git.get("dirty_paths")
                     and git.get("base_commit")
                     and git["base_commit"] in {row.get("base_sha"), *(row.get("reviewed_commits") or [])})
-    if not (stamped or clean_legacy) or git.get("dirty_overflow"):
+    if not (stamped or clean_legacy) or not (git := carried_surface_git(results_root, source, surface)):
         return {}
     return {"git": dict(git), "basis": {"kind": "carried", "source": f"task {source}", "task_id": source,
                                          "from_basis": str(basis.get("kind") or "unrecorded")}}
@@ -602,7 +602,8 @@ def _attribute_surface(ctx: Any, candidate: pathlib.Path, row: Dict[str, Any], *
     later — a direct turn continued in a worker, a retry, a transfer from an interrupted owner — records
     the previous owner's established row (``carried``), else the copy's clean creation (``derived``), never
     today's files as its start: changes made in the copy since then are this continued work, which does
-    not prove who wrote each line. A dirty row recorded later for the same creation base is superseded (it
+    not prove who wrote each line. A dirty row recorded later for the same creation base, or one whose files
+    could not be listed, is superseded (it
     stays whole in history); any other recorded row is kept, its dirt uncertain for an explicit selection,
     and joins this copy's identity when it lacks one.
     Without a host baseline of the body (a direct turn, whose baseline observes only its admitted folder; a
@@ -621,7 +622,7 @@ def _attribute_surface(ctx: Any, candidate: pathlib.Path, row: Dict[str, Any], *
         existing = _recorded_surface(results_root, evidence_task_id, candidate)
         recorded = existing.get("candidate")
         kept_dirt = list((existing.get("git") or {}).get("dirty_paths") or [])
-        if existing and not fresh and (recorded == _identity(row) if recorded else (
+        if existing and not fresh and not existing["git"].get("unlisted") and (recorded == _identity(row) if recorded else (
                 not kept_dirt or existing["git"].get("base_commit") != row.get("base_sha"))):
             if not recorded:  # it names this copy from now on, so no reader mistakes it for the serving checkout
                 capture_mutation_baseline(results_root, evidence_task_id, [{

@@ -29,6 +29,7 @@ from ouroboros.tools.review_subject import FrozenSubject
 
 log = logging.getLogger(__name__)
 
+_FREEZE_SEC = 30.0  # the delivery waits for the writable seats' checking copy: a tree not frozen by then is unavailable
 RESULT_LAYER = "result"
 RESULT_KIND = "result"
 RESULT_ROOT_KIND = "task_result"
@@ -442,7 +443,7 @@ def prepare_result_review(ctx: Any, subject: Any, *, goal: str = "", scope: str 
         "task_evidence": {}, "preflight_execution": {}, "layer": RESULT_LAYER,
         "governance_manifest": [], "governance_packet_slots": packet,
         "checking_source": wave_checking_source(subject.spec.root, seats, data_root=review_drive_root(ctx),
-                                                subject=SUBJECT_WORKTREE),
+                                                subject=SUBJECT_WORKTREE, within=_FREEZE_SEC),
         "retrieving_manifests": manifests, "brief_texts": texts, "user_turn": RESULT_USER_TURN,
     }, None, False
 

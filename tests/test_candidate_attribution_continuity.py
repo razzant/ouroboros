@@ -182,6 +182,22 @@ def test_commit_consumer_reattaches_after_a_failed_attach_and_stays_idempotent(b
     assert _select(again)[0] == [EDIT] and _baseline(data, "succ") == settled
 
 
+def test_a_copy_whose_files_could_not_be_listed_goes_by_its_clean_creation(body, monkeypatch):
+    from ouroboros import mutation_attribution
+
+    serving, data = body
+    _start(serving, data, "own")
+    ctx = _ctx(serving, data, "own")
+    with monkeypatch.context() as patch:
+        patch.setattr(mutation_attribution, "_observe", lambda *_: (_ for _ in ()).throw(RuntimeError("no answer in time")))
+        bound = body_candidate.prepare(ctx)
+    assert _surface(data, "own", bound["path"])["git"]["unlisted"]
+    _write(bound["path"], EDIT, "GEN = 'EDIT'\n")
+    selected, facts, error = _select(ctx)
+    assert not error and selected == [EDIT], error
+    assert facts["copy"]["basis"]["kind"] == "derived"
+
+
 def test_a_predecessors_later_observation_is_not_carried_as_its_start(body):
     serving, data = body
     bound = body_candidate.prepare(_ctx(serving, data, "pred"))  # a direct turn: no baseline yet

@@ -14,11 +14,14 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import review_checking as rc
+from ouroboros.git_selection import SELECTED_GIT_ENV
 from tests.test_review_checkout_lifecycle import directory_source
 
 
@@ -208,6 +211,66 @@ def test_a_worktree_subject_freezes_the_live_tree_once(author, tmp_path):
     assert (area / "f.txt").read_text() == "A staged\nB unstaged\n"
     late = pathlib.Path(rc.prepare_seat_area(data, "task", "op-2", source))
     assert (late / "f.txt").read_text() == "A staged\nB unstaged\n"  # a later seat reads the same frozen input
+
+
+@pytest.mark.parametrize("stalled", ["ouroboros.review_checking._stat_digest", "ouroboros.artifact_storage.clone_or_copy2"])
+def test_a_result_freeze_refuses_in_time_when_the_ignored_evidence_does_not_answer(author, tmp_path, monkeypatch,
+                                                                                   stalled):
+    data, asked, release = tmp_path / "data", threading.Event(), threading.Event()
+
+    def silent(*_args):
+        asked.set()
+        release.wait(120)
+        raise OSError("fixture: released after the wave had its answer")
+
+    monkeypatch.setattr(stalled, silent)
+    seat = SimpleNamespace(route="agent_session", session_access="full")
+    began = time.monotonic()
+    try:
+        source = rc.wave_checking_source(author, [seat], data_root=data, within=5.0)
+        assert time.monotonic() - began < 60 and asked.is_set()
+        assert source == {"unavailable": "CheckingAreaUnavailable: not read in time: .review-drive"}
+        views = data / "state" / "review_checkouts" / "views"
+        assert all(entry.name.startswith(".") for entry in views.glob("*"))  # nothing published, at most staging
+    finally:
+        release.set()
+        for thread in threading.enumerate():
+            if thread.name == "review-evidence":
+                thread.join(30)
+
+
+def test_a_result_freeze_in_time_equals_an_unbounded_one_with_and_without_a_commit(author, tmp_path):
+    data = tmp_path / "data"
+    bounded = rc.freeze_checking_source(author, data_root=data, within=30.0)
+    assert bounded == rc.freeze_checking_source(author, data_root=data)
+    view = pathlib.Path(bounded["evidence_views"][".review-drive"])
+    assert (view / "task" / "view.txt").read_bytes() == b"byte-exact evidence\n"
+    _git(author, "update-ref", "-d", "HEAD")  # unborn: the same files over the empty tree
+    unborn = rc.freeze_checking_source(author, data_root=data, within=30.0)
+    assert unborn == rc.freeze_checking_source(author, data_root=data)
+    assert unborn == {**bounded, "parent": ""}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stalled Git is a POSIX shell script")
+def test_a_result_freeze_refuses_in_time_when_head_does_not_answer(author, tmp_path, monkeypatch):
+    shim = tmp_path / "bin" / "git"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\ncase "$*" in *"HEAD^{{commit}}"*) exec sleep 60;; esac\n'
+                    f'exec "{shutil.which("git")}" "$@"\n', encoding="utf-8")
+    shim.chmod(0o755)
+    monkeypatch.delenv(SELECTED_GIT_ENV, raising=False)
+    monkeypatch.setenv("PATH", str(shim.parent), prepend=os.pathsep)
+    seat = SimpleNamespace(route="agent_session", session_access="full")
+    began = time.monotonic()
+    source = rc.wave_checking_source(author, [seat], data_root=tmp_path / "data", within=3.0)
+    assert source["unavailable"].startswith("TreeUnlisted: git rev-parse gave no answer"), source
+    assert time.monotonic() - began < 45
+
+
+def test_a_refused_result_freeze_names_every_file_that_did_not_answer(author, monkeypatch):
+    names = [f"lost-{index}.bin" for index in range(7)]
+    monkeypatch.setattr("ouroboros.tree_reading.not_readable_now", lambda *_args: names)
+    assert rc._frozen_within(author, "HEAD", 30.0) == ("", f"not read in time: {', '.join(names)}")
 
 
 def test_named_evidence_is_frozen_with_the_subject_not_read_live_by_each_seat(author, tmp_path):
