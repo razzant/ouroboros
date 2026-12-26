@@ -11,7 +11,8 @@ stands; its words growing move no row of the fork, and a member picked under its
 its standing map its chip's line leaves the team to the map, its telemetry counts its external runs and Turn into
 project is a named glyph; Team and Back keep its card where its reader holds it. Under its name a row says what its
 member said last, and fifty phrases, a wait and an ending move no row and make none anew; a team larger than four names
-three and leaves the last row to the rest, whose number and names make the door's and which opens the same list. A
+three and leaves the last row to the rest, whose number and names make the door's and which opens the same list. After a
+reload the rows say what the real server's own page and state say of every helper; a lost connection takes a row's reason. A
 background arrival keeps the fork its reader reads and fills only a free row, the line read below it staying where it is;
 a press on the member read that came to lead a team opens that team. A quote of a line or a card in an earlier episode opens that episode and
 selects the member that holds it, never its ancestor. Each member keeps its own Details through other picks and a late
@@ -55,10 +56,14 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from ouroboros import dialogue_store
 from ouroboros.project_dialogue import build_owner_message_ref
+from ouroboros.task_results import write_task_result
 from ouroboros.terminal_time import terminal_time_patch
+from supervisor import message_bus
 import tests.test_task_card_b_browser as card_b
 from tests._phone_touch import touch
+from tests._queue_state import gateway, make_queue_ready  # noqa: F401
 from tests._task_map_shared import pick_on_map
 from tests._work_projection_shared import with_work_fields
 from tests.test_task_card_b_browser import (
@@ -5038,3 +5043,137 @@ def test_a_reload_names_the_same_helpers_in_the_same_order_and_the_rest_is_as_ma
         assert listed() == ids
         if shot := _evidence("task-map/chromium-1100-reloaded.png"):
             page.locator('#chat-messages > .chat-live-card[data-task-id="p-root"]').screenshot(path=shot)
+
+
+def test_a_lost_connection_leaves_each_row_its_words_and_no_old_reason():
+    """One reader at work, one paused. The socket closes: nobody confirms either, so both rows say that and then what each
+    said last, and the reason the second stood for is not said beside it (chat.js showOutage). The connection back, each
+    row says what it said before."""
+    playwright = _skip_without_smoke()
+    frames, state = _readers(2, {"p-b": "budget_paused"})
+    words = {kid: row["text"] for kind, row in frames if (kid := row.get("subagent_task_id"))}
+    with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
+        page = room["page"]
+
+        def rows(chip):
+            page.wait_for_function(CHIP_SAYS, arg=["p-b", chip])
+            _settle(page)
+            return {kid: node["said"] for kid, node in _map(page, "p-root")["nodes"].items() if not node.get("centre")}
+
+        room["emit"](frames)
+        page.evaluate("giveState", with_work_fields(state))
+        page.wait_for_function("() => (" + MAP + ")('p-root')?.drawn.length === 3")
+        before = rows("Paused")
+        reason = before["p-b"].removeprefix("Paused · ").removesuffix(f" · {words['p-b']}")
+        assert before == {"p-a": words["p-a"], "p-b": f"Paused · {reason} · {words['p-b']}"} and reason not in ("", words["p-b"]), before
+        page.evaluate("() => window.emit('close')")
+        assert rows("Activity unconfirmed") == {kid: f"Activity unconfirmed · {said}" for kid, said in words.items()}
+        page.evaluate("() => window.emit('open', {previouslyConnected: true})")   # its /api/state is card_room's own
+        assert rows("Paused") == before
+
+
+def test_after_a_reload_the_map_says_what_the_real_server_knows_of_every_helper(gateway, monkeypatch):  # noqa: F811
+    """The two halves by their own shapes: the store, the send door, the newest page and the state are the server's, the
+    room is the page's. Two of seven helpers talk so much that no row of the other five is on the page. After a load all
+    seven stand on the map in the order they were made, each with the last words it said, the one whose Codex speaks for
+    it too; the ended ones wear their endings, and nobody's result is read for it. That Codex's next words, as the socket
+    carries them, stand in its helper's row at once; words whose frame never came stand there with the next state."""
+    from ouroboros.gateway import history as history_page
+    from tests.test_census_card_facts import _delivery
+    from tests.test_chat_history_paging import imported, write
+
+    playwright = _skip_without_smoke()
+    crew = [("k-labels", "Label checker"), ("k-queue", "Queue reader"), ("k-cards", "Card reader"), ("k-memory", "Memory reader"),
+            ("k-topics", "Topic reader"), ("k-paths", "Path reader"), ("k-books", "Book reader")]
+    root = gateway.root
+    kin = {"delegation_role": "subagent", "parent_task_id": "k-root", "root_task_id": "k-root", "subagent_event": "progress", "task_attempt": 1}
+
+    def _words(kid, role, text, clock):
+        return {"ts": _at(clock), "chat_id": 1, "task_id": kid, "content": text, "narration": True, "is_progress": True, "subagent_role": role, **kin}
+
+    model = {"executor_route": "codex=gpt-6.3-astra", "requested_executor_route": {"kind": "agent_session", "target_id": "codex=gpt-6.3-astra"}}
+    write(root / "logs" / "progress.jsonl", [
+        {"ts": _at("22:40"), "chat_id": 1, "task_id": "k-root", "content": "Handed out seven checks.", "narration": True},
+        *(_words(kid, role, f"I begin as the {role}.", f"22:41:{i:02d}") for i, (kid, role) in enumerate(crew))])
+    imported(root)
+    sent = _delivery(monkeypatch, root)
+    make_queue_ready(gateway, monkeypatch)
+    said = {"k-queue": "Page 22 read.", "k-cards": "Page 23 read.", "k-labels": "Found six labels.", "k-memory": "Three requests closed.",
+            "k-topics": "A topic is lost on forwarding.", "k-paths": "Two paths hold a space.", "k-books": "The model never answered."}
+
+    def last(kid, minute):
+        return {"last_line": said[kid], "last_line_at": _at(f"22:{minute}")}
+
+    write_task_result(root, "k-root", "running", chat_id=1, root_task_id="k-root", suggested_name="Seven checks")
+    gateway.running["k-root"] = {"attempt": 1, "started_at": _epoch("22:40"), "task": {
+        "id": "k-root", "type": "task", "root_task_id": "k-root", "chat_id": 1, "delegation_role": "root"}}
+    for i, (kid, role) in enumerate(crew):
+        ending = {"k-memory": ("completed", {"result": "All three requests are closed."}),
+                  "k-books": ("failed", {"error": "The model never answered."})}.get(kid)
+        write_task_result(root, kid, "running", chat_id=1, subagent_role=role, created_at=_at(f"22:40:{i:02d}"),
+                          delegation_admission={"status": "accepted"}, **kin, **model, **(last(kid, "42:30" if i < 3 else "41:30") if i else {}))
+        row = {"id": kid, "type": "task", "chat_id": 1, "role": role, "_attempt": 1, **kin}
+        if ending:
+            write_task_result(root, kid, ending[0], **ending[1])
+        elif kid == "k-topics":
+            gateway.pending.append({**row, "queued_at": _epoch("22:41"), "_budget_pause": {"status": "paused_before_dispatch", "reason": "budget"}})
+        else:
+            gateway.running[kid] = {"attempt": 1, "started_at": _epoch("22:41"), "task": row}
+
+    def codex(text, clock, seq):
+        """The Codex the label checker watches says `text`: the server's own frame of it."""
+        sent.clear()
+        message_bus.send_with_budget(1, f"\U0001f4ac delegated run run-1 @seq {seq}", is_progress=True, task_id="k-labels", narration=False,
+            role="system", system_type="host_progress", ts=_at(clock), progress_meta={**kin, "subagent_role": "Label checker",
+                "delegated_activity": {"v": 1, "task_id": "k-labels", "run_id": "run-1", "after_seq": seq - 1, "through_seq": seq,
+                    "source": {"kind": "run_events", "read_through": seq}, "parts": [{"kind": "message", "actor": "codex/a01", "text": text, "seq": seq}]}})
+        [frame] = [frame for frame in sent if frame["type"] == "chat"]
+        return frame
+
+    codex(said["k-labels"], "22:41:30", 3)
+    monkeypatch.setattr(history_page, "_LINEAGE_CAP", 20)   # three hundred in the product: as many more rows to write here
+    for i in range(24):
+        dialogue_store.append(root, "progress", _words(*crew[1 + i % 2], f"Page {i} read.", f"22:42:{i:02d}"))
+    read = lambda path: {**gateway.client.get(path).json(), "profile_scope": "card-fixture"}  # noqa: E731
+    history, state = read("/api/chat/history"), read("/api/state")
+    own_rows = {row["task_id"] for row in history["messages"] if row.get("delegation_role") == "subagent" and row["ts"]}
+    assert own_rows == {"k-queue", "k-cards"}, own_rows
+    results = []
+    with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750) as room:
+        page = room["page"]
+        page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(history)))
+        page.route("**/api/state*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(state)))
+        page.on("request", lambda request: results.append(request.url) if "/api/tasks/k-" in request.url and "k-root" not in request.url else None)
+        page.reload()   # its first state is the server's too: a body that names no helper would have the page read each one's result
+        page.wait_for_function("() => window.chat?.hasPaintedHistory()")
+        page.evaluate("giveState", state)
+        page.wait_for_function("() => (" + MAP + ")('k-root')?.nodes['k-queue']?.said === 'Page 22 read.'")
+        facts = _at_rest(page, "k-root")
+        # The money that holds the topic reader is the owner's to give, so it stands by name before the others at work.
+        assert facts["door"] == "Team, 7 subagents" and facts["drawn"] == ["k-root", "k-labels", "k-queue", "k-topics", "more"], facts
+        assert {key: node["said"] for key, node in facts["nodes"].items() if not node.get("centre")} == {
+            "k-labels": said["k-labels"], "k-queue": said["k-queue"], "k-topics": f"Paused · Spending limit reached · {said['k-topics']}",
+            "more": "2 working · 1 done · 1 stopped"}, facts["nodes"]
+        cards = page.evaluate("""() => Object.fromEntries([...document.querySelectorAll('.chat-live-card.subagent')].map((card) => [card.dataset.taskId,
+            ['title', 'phase', 'activity'].map((part) => card.querySelector(`:scope > .chat-live-summary-button [data-live-${part}]`).textContent.trim())]))""")
+        assert {kid: [title, words] for kid, (title, _, words) in cards.items()} == {kid: [role, said[kid]] for kid, role in crew}, cards
+        assert {kid: chip.split(" · ")[0] for kid, (_, chip, _) in cards.items() if kid in ("k-memory", "k-topics", "k-books")} == {
+            "k-memory": "Done", "k-topics": "Paused", "k-books": "Stopped"}, cards
+        _door(page, "k-root").click()
+        page.wait_for_function("() => (" + MAP + ")('k-root').list")
+        assert _at_rest(page, "k-root")["listed"] == [kid for kid, _ in crew]
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => (" + MAP + ")('k-root').open")
+        assert results == [], "what each said and how it ended came with the page and the state"
+
+        def rows():
+            nodes = _map(page, "k-root")["nodes"]
+            return nodes["k-queue"]["said"], nodes["k-labels"]["said"]
+
+        room["emit"]([("chat", codex("All six are corrected.", "22:48", 4))])
+        assert rows() == (said["k-queue"], "All six are corrected.")
+        message_bus.send_with_budget(1, "All pages read.", is_progress=True, task_id="k-queue", narration=True, ts=_at("22:49"),
+                                     progress_meta={**kin, "subagent_role": "Queue reader"})
+        page.evaluate("giveState", read("/api/state"))
+        _settle(page)
+        assert rows() == ("All pages read.", "All six are corrected.")

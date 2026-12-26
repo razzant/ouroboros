@@ -2901,8 +2901,9 @@ producers without a named bound keep their old label.
 
 A delegated executor keeps its attributed voice in the root or child timeline:
 messages lead, thinking folds into its details, technical events count with
-detail under the line's Details. Problems, unread ranges and omitted previews stay visible
-with their source. Overlapping reads show each sequence once and keep an unseen
+detail under the line's Details. On a helper's card its newest message is the card's
+line too, so its row's on the map; a root's line stays its own. Problems, unread
+ranges and omitted previews stay visible with their source. Overlapping reads show each sequence once and keep an unseen
 tail's notice. An engine-keyed utterance shows once where it began: its complete
 text replaces the draft (`Updated`, with its source, if changed), an abandoned
 draft is marked, equal words never merge. The typed final answer is an `Answer`

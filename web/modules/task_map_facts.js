@@ -31,7 +31,7 @@ export function wordsOf(record) {
  *  card's fact names (card_model.js), the acting one after a fallback and in the card's own word for it, then once that
  *  fact is gone what its own record says; an executor session its run started is its tool, never its model, whatever
  *  chip that session brings to its line. A member is named as its card's
- *  head names it, a twin's short id included (chat.js childTitle): `tail`, the end that tells namesakes apart. `sig` is
+ *  head names it, a twin's short id included (child_lineage.js childTitle): `tail`, the end that tells namesakes apart. `sig` is
  *  what a token, the list and the rows' choice depend on: its words (wordsOf) are in none of them. */
 export function factsOf(record, agentModel = (r) => r?.agentModel || '', rootName = '') {
     const phase = record?.phaseEl;
