@@ -56,7 +56,7 @@ owner succeeds; no failure authorizes unsafe WAL continuation.
 | `bindings` | the earliest root/group cap binding (`BindingIndex` semantics: carried, `legacy_live`, `legacy_default`, explicit unlimited `None`); scope `root_cap` materializes each root task's earliest confirmed sourced root cap (finite or proven unlimited `None`) — or an ambiguous older root-cap record — apart from group-only first rows; scope `work_cap` is the one row a later write replaces: a started work's whole cap, by its group (§3). |
 | `dirty_owners` | task/root projection debt, indexed by its dirty revision; one entry per owner, removed with acknowledged debt. |
 | `one_shots` | the identity of single-row kinds (external dispatch, subscription session, legacy rows). |
-| `meta` | `schema_version`, `lock_tier`, the import provenance and the publication marker. |
+| `meta` | `schema_version`, `lock_tier`, the import provenance, the publication marker and what the day sums cover (`days`, §11). |
 
 Scopes: `global`; `root` and `group` (with the cap multiset); `task`; `kind`;
 `model`/`provider`/`category` with `unattributed` for empty values (legacy
@@ -64,7 +64,8 @@ metadata/delta rows always unattributed); inside an address `root_<axis>`,
 `root_task`, `root_delegated` and `task_<axis>`, `task_root`, `task_delegated`
 (key `"<id>|<value>"`). A breakdown of one root or task is assembled from those
 rows; a pair of addresses with no scope of its own aggregates only that root's
-attempts.
+attempts. `day` holds the money of one local calendar day and is reduced more
+narrowly (§11).
 
 ## 2. One reducer
 
@@ -813,3 +814,50 @@ generation, applies a price or corrects a session.
 - Absent owners keep `dirty_owners` debt. Successful absence rests until arrival,
   their own money change, repair or restart; a changed ledger epoch reselects all.
   Only a successful projection or explicit repair retires debt.
+
+## 11. Local days and the month a limit counts
+
+`usage_days.py` keeps one sum more: scope `day`, key `"2026-12|26"`, one row per
+local calendar day. The transaction that writes a call moves its day by the same
+signed difference as every other summary. A day carries the cash and the counts of
+`_usage_rows.spend_delta`, no tokens, tariffs or windows. One row with the empty key
+holds the money outside the days: calls from before the first month kept, folded
+and pre-ledger history, rows without a readable time. All `day` rows together equal
+`global` in rows and in the five cash sums (`usage_days.agree`).
+
+- **Whose day.** The local day the call was reserved; without that stamp the day it
+  was dispatched; for a one-time record (a session, an external dispatch) the day it
+  was recorded. The month that admitted a call pays for it: a December estimate of $8
+  that becomes $3 in January takes $5 off its December day and leaves January alone,
+  and a call reserved at 23:59:59 and sent two seconds later belongs to the old month.
+- **Without a price.** `unknown_unmetered` of a day counts only calls somebody is
+  billed for. Sessions, the subscription engine and the local lane settle without a
+  price by their nature and are left out (`day_delta`); `global` counts them all.
+- **`meta.days`** is `{zone, since, counted}`: the IANA zone whose midnights cut the
+  days (the one frozen with the monthly sum; before there is one, the computer's), the
+  first month kept, and when a count last landed (null while the first one is owed).
+- **A month** is the sum of its at most 31 rows (`Txn.month_bucket`). The clock names it
+  at each question, so on the first the sum is empty and nothing had to run or be
+  written.
+- **The count** (`usage_days.recount`). A ledger that an older version wrote keeps no
+  days, or days that no longer `agree`. The boot step `usage_days` then counts on a
+  thread of its own (`start_count`), so no start waits for it. One short write opens the
+  days, and from then on every writer moves them. One read takes the calls from the
+  first of the previous month on, together with the stored day rows; if an older version
+  wrote for longer than that, it begins with the month of the newest stored day. One
+  short write adds to each day what the calls say minus what was stored, and gives the
+  empty key the rest of `global`. So a writer in between loses nothing and is counted
+  once, and of two counts at a time only one lands. Older days stay as they are, and
+  `since` never moves forward. A count that fails or is cut short changes nothing that
+  was counted and is owed to the next start.
+- **Before it lands.** The save of a first monthly sum counts the days before it is
+  written (`sum_zone`). After a return from an older version the gates go on with the
+  days as they stand. A month nobody counted, as in another data root an older version
+  wrote, is answered from its calls: slower, never "nothing spent".
+- **What it costs.** 300,000 calls (a 700 MB ledger) take about three seconds of
+  processor time, once, nearly all of it inside SQLite with the interpreter free, and
+  8 MB of memory. In WAL writers go on meanwhile; with a rollback journal (§1) a COMMIT
+  waits for that one read. A write carries one summary row more.
+- **An older version** does not read the scope and leaves its rows alone. The journal of
+  §7 does not carry them; the import that follows counts its days as it builds the
+  store, so a new ledger is counted from its birth.

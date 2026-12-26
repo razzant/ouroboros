@@ -519,8 +519,8 @@ class Bucket:
     caps: Dict[str, int] = field(default_factory=dict)
 
     def add(self, other: "Bucket", sign: int = 1, *, cap: Optional[str] = None) -> "Bucket":
-        """Add (``sign=1``) or subtract (``sign=-1``) ``other``; ``cap`` is the cap
-        literal the row carries on THIS bucket's axis (root or group scope)."""
+        """Add (``sign=1``, or as many times as it says) or subtract (``sign=-1``) ``other``; ``cap``
+        is the cap literal the row carries on THIS bucket's axis (root or group scope)."""
         self.rows += sign * other.rows
         with exact_money():
             self.cash = tuple(a + sign * b for a, b in zip(self.cash, other.cash))

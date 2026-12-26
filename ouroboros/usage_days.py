@@ -17,15 +17,44 @@ writers and adds what the stored rows lack (``recount``).
 from __future__ import annotations
 
 import datetime as _dt
+import json
+import logging
+import threading
 import time
-from typing import Any, Dict, Mapping, Optional
+from dataclasses import replace
+from decimal import Decimal
+from typing import Any, Dict, List, Mapping, Optional
 
+from ouroboros._usage_money import ZERO_CASH, change_cash, exact_money
 from ouroboros._usage_rows import Bucket, _with_limit, row_ts_epoch, spend_delta
 from ouroboros.budget_period import day_key, lasts_until, month_bounds, month_key
+from ouroboros.store_capture import Captured, capture
 from ouroboros.usage_ledger import ONE_SHOT_KINDS, UsageAccountingError
+from ouroboros.utils import utc_now_iso
+
+log = logging.getLogger(__name__)
 
 DAY_SCOPE = "day"  # ``summaries.scope``; a key is ``budget_period.day_key``, or "" for the money outside the days
 DAYS_META = "days"  # ``meta.key``; its value is ``DayReads.days_meta``
+# The calls of a stretch of rows as the count takes them: by column, never as whole receipts (an odd value stands in
+# ``extra``, ``usage_store._encode``), and those of one quarter of an hour with the same facts as one row, with their
+# amounts listed. Every zone's midnight falls on a quarter, so such calls have one local day and any of their stamps
+# names it. SQLite does this work while the interpreter is free for the rest of the server; LIMIT -1 keeps it from
+# flattening the subquery and carrying every whole receipt through the sorter.
+_FLAGS = ("cost_final", "pricing_known", "cost_partial", "cost_estimated")
+_CALL_COLUMNS = ("kind", "state", "provider", "final", "known", "flags", "calls", "costs", "bounds",
+                 "reserved", "dispatched", "recorded")
+_CALLS_SQL = """SELECT kind, state, provider, final, known, flags, COUNT(*) AS calls, group_concat(cost) AS costs,
+        group_concat(bound) AS bounds, MIN(ts_reserved) AS reserved, MIN(ts_dispatched) AS dispatched, MIN(ts_last) AS recorded
+    FROM (SELECT kind, state, provider, cost_final AS final, pricing_known AS known, ts_reserved, ts_dispatched, ts_last,
+            '' || json_extract(extra, '$.cost_final', '$.pricing_known', '$.cost_partial', '$.cost_estimated') AS flags,
+            COALESCE(cost_usd, json_extract(extra, '$.cost_usd')) AS cost,
+            COALESCE(reservation_upper_bound_usd, json_extract(extra, '$.reservation_upper_bound_usd')) AS bound
+        FROM attempts WHERE rowid>=? AND rowid<? LIMIT -1)
+    GROUP BY kind, state, provider, final, known, flags, cost IS NULL, bound IS NULL, """ + ", ".join(
+    f"substr({stamp}, 1, 14) || (substr({stamp}, 15, 2) / 15) || substr({stamp}, -6)"
+    for stamp in ("ts_reserved", "ts_dispatched", "ts_last"))
+_PAGE_ROWS = 5_000  # the rows of one capture (``store_capture``)
 
 
 def machine_zone() -> str:
@@ -84,14 +113,29 @@ class DayReads:
         None while the first count in this zone is still owed, and only then are the day rows not the whole truth."""
         return self.meta(DAYS_META)
 
-    def month_bucket(self, month: str) -> Bucket:
-        """One month's money and counts (``"2026-12"``). A store whose days were never counted answers from the calls
-        themselves: slower, never "nothing was spent"."""
+    def move_day(self, row: Dict[str, Any], sign: int, reserved: Any, dispatched: Any) -> set:
+        """Add a row's money to its day, or take it back (``sign``), in the writer's own transaction; the stamps are
+        the ledger's own for this call. Returns the address moved, none while this store keeps no days."""
         days = self.days_meta()
-        if days and days["counted"]:
-            sums = self.buckets(DAY_SCOPE, month)
-        else:
-            sums = {key: bucket for key, bucket in fold(self, zone_in_force(days), month).items() if key[:7] == month}
+        if days is None:
+            return set()
+        address = (DAY_SCOPE, day_of(days, row.get("kind"), reserved, dispatched, row.get("ts")))
+        self.bucket(*address).add(day_delta(row), sign)
+        return {address}
+
+    def day_sums(self, month: str) -> Optional[Dict[str, Bucket]]:
+        """The day rows of one month, ``{"08": Bucket}``; None where they are not the whole truth of it: the first count
+        in this zone is still owed, or the month lies before the first counted one (a clock set back)."""
+        days = self.days_meta()
+        return self.buckets(DAY_SCOPE, month) if days and days["counted"] and month >= days["since"] else None
+
+    def month_bucket(self, month: str) -> Bucket:
+        """One month's money and counts (``"2026-12"``). A month whose days were never counted is answered from the
+        calls themselves: slower, never "nothing was spent"."""
+        sums = self.day_sums(month)
+        if sums is None:
+            sums = {key: bucket for key, bucket in fold(self, zone_in_force(self.days_meta()), month).items()
+                    if key[:7] == month}
         total = Bucket()
         for bucket in sums.values():
             total.add(bucket)
@@ -106,17 +150,41 @@ class DayReads:
         return self.month_bucket(month) if month else self.bucket("global")
 
 
+def _capture_calls(txn: Any, zone: str, since: str) -> List[Captured]:
+    """The calls ``fold`` counts, taken inside the caller's one read for ``_count_calls`` after it closed."""
+    first, end = txn.period_bounds(month_bounds(since, zone)[0])
+    return [capture(txn.conn, _CALLS_SQL, (start, start + _PAGE_ROWS), _CALL_COLUMNS)
+            for start in range(first, end, _PAGE_ROWS)]
+
+
+def _count_calls(pages: List[Captured], zone: str, since: str) -> Dict[str, Bucket]:
+    """The captured calls by day. Those of one day that differ only in their amounts are reduced as one: the money
+    rules ask which amounts a call has, and its cash is the amount itself, so the sum of them gives the sum."""
+    from ouroboros.usage_store import _BOOL, _apply_columns
+
+    days, sums, alike = {"zone": zone, "since": since}, {}, {}
+    with exact_money():
+        for page in pages:
+            for *facts, calls, costs, bounds, reserved, dispatched, recorded in page.tuples():
+                group = alike.setdefault((day_of(days, facts[0], reserved, dispatched, recorded), costs is None,
+                                          bounds is None, *facts), [0, Decimal(0), Decimal(0)])
+                group[0] += calls
+                for part, amounts in ((1, costs), (2, bounds)):
+                    if amounts is not None:
+                        group[part] = sum(map(Decimal, amounts.split(",")), group[part])
+    for (key, unpriced, unbound, kind, state, provider, final, known, flags), (calls, cost, bound) in alike.items():
+        if key:
+            row = _apply_columns(dict(zip(_FLAGS, json.loads(flags))), {"cost_final": final, "pricing_known": known}, _BOOL)
+            row.update(kind=kind, state=state, provider=provider, cost_usd=None if unpriced else cost,
+                       reservation_upper_bound_usd=None if unbound else bound)
+            delta = day_delta(row)  # the cash of all of them, the counts of one
+            sums.setdefault(key, Bucket()).add(delta).add(replace(delta, cash=ZERO_CASH), calls - 1)
+    return sums
+
+
 def fold(txn: Any, zone: str, since: str) -> Dict[str, Bucket]:
     """``{day key: Bucket}`` of every call from the first of month ``since`` on, summed from the calls themselves."""
-    from ouroboros.usage_store import _decode
-
-    days, sums = {"zone": zone, "since": since}, {}
-    for record in txn.conn.execute("SELECT * FROM attempts WHERE rowid>=? AND rowid<?",
-                                   txn.period_bounds(month_bounds(since, zone)[0])):
-        key = day_of(days, record["kind"], record["ts_reserved"], record["ts_dispatched"], record["ts_last"])
-        if key:
-            sums.setdefault(key, Bucket()).add(day_delta(_decode(record)))
-    return sums
+    return _count_calls(_capture_calls(txn, zone, since), zone, since)
 
 
 def agree(txn: Any) -> bool:
@@ -128,20 +196,85 @@ def agree(txn: Any) -> bool:
     return (total.rows, total.cash) == (whole.rows, whole.cash)
 
 
-def recount(drive_root: Any, zone: str) -> bool:
-    """Bring the day rows to what the calls say, cut in ``zone``, beside live writers; True when this count landed.
+def _first_month(zone: str) -> str:
+    """Where the days begin: the month before the running one, so the calendar opens with a whole month behind it."""
+    return month_key(month_bounds(month_key(time.time(), zone), zone)[0] - 1, zone)
 
-    False at once when nothing is owed: the days are counted, cut in ``zone`` and ``agree``. Otherwise one short write
-    opens the days where the store keeps none or cuts them in another zone (``counted`` None, the other zone's rows of
-    the window gone), and from then on every writer moves them; one read folds the window's calls and takes the stored
-    day rows of the same snapshot; one short write adds fold minus stored to each day, sets the empty key to what is
-    left of ``global`` and stamps ``counted``. It writes nothing (False) when ``days_meta`` is no longer what the read saw:
-    another count owns the rows. The window starts at the first of the previous month, or of the newest stored day's
-    month where that is earlier, and ``since`` never moves forward.
+
+def born_days() -> Dict[str, Any]:
+    """``days_meta`` of a ledger the import is making: it reads every call anyway and counts its day as it goes."""
+    zone = zone_in_force(None)
+    return {"zone": zone, "since": _first_month(zone), "counted": utc_now_iso()}
+
+
+def recount(drive_root: Any, zone: str = "") -> bool:
+    """Bring the day rows to what the calls say, cut in ``zone`` (else the zone in force), beside live writers; True
+    when this count landed.
+
+    False at once when nothing is owed: the days are counted, cut in that zone and ``agree``. Otherwise one short write
+    opens the days where the store keeps none or cuts them otherwise (``counted`` None), and from then on every writer
+    moves them. One read takes the window's calls and the stored day rows of the same snapshot, one short write adds to
+    each day what the calls say minus what was stored: whatever writers moved in between stays in, and whatever was
+    stale or cut in another zone goes out. The money outside the days becomes what is left of ``global``. It writes
+    nothing (False) when ``days_meta`` is no longer what was opened: another count owns the rows.
+
+    The window starts at the first of the previous month, or at the month of the newest stored day where an older
+    version, which moves no days, wrote for longer than that; a first count that never landed is owed whole. ``since``
+    never moves forward: older days stay as they are.
 
     The caller holds no settings lock. The store's own errors leave through here and change nothing that was counted.
     """
-    raise NotImplementedError
+    from ouroboros import usage_store
+
+    with usage_store.hold(drive_root) as txn:
+        days = txn.days_meta()
+        zone, counted = zone or zone_in_force(days), (days or {}).get("counted")
+        previous = _first_month(zone)
+        wanted = {"zone": zone, "since": min(previous, days["since"]) if days else previous, "counted": counted}
+        if counted and days == wanted and agree(txn):
+            return False
+        newest = max(txn.keys(DAY_SCOPE), default="")[:7]
+        window = min(previous, newest or previous) if counted else wanted["since"]
+        if days != wanted:
+            days = {**wanted, "counted": None}
+            txn.set_meta(DAYS_META, days)
+    with usage_store.read(drive_root) as txn:
+        pages, stored = _capture_calls(txn, zone, window), txn.buckets(DAY_SCOPE)
+    calls = _count_calls(pages, zone, window)
+    with usage_store.hold(drive_root) as txn:
+        if txn.days_meta() != days:
+            return False
+        keys = {key for key in (*calls, *stored) if key[:7] >= window}
+        for key in keys:
+            txn.bucket(DAY_SCOPE, key).add(calls.get(key, Bucket())).add(stored.get(key, Bucket()), -1)
+        txn.save_buckets((DAY_SCOPE, key) for key in keys)
+        dated, whole = Bucket(), txn.bucket("global")
+        for key, bucket in txn.buckets(DAY_SCOPE).items():
+            if key:
+                dated.add(bucket)
+        rest = txn.bucket(DAY_SCOPE)
+        rest.rows, rest.cash = whole.rows - dated.rows, change_cash(whole.cash, dated.cash)
+        txn.save_buckets([(DAY_SCOPE, "")])
+        txn.set_meta(DAYS_META, {**days, "counted": utc_now_iso()})
+    return True
+
+
+def start_count(drive_root: Any) -> threading.Thread:
+    """``recount`` on a thread of its own beside a start, which never waits for it: the first start of this version and
+    a return from an older one read two months of calls, any other finds nothing owed. A failure is logged and leaves
+    the count to the next start."""
+
+    def count() -> None:
+        began = time.time()
+        try:
+            if recount(drive_root):
+                log.info("The usage store's calls were counted by day in %.1f s", time.time() - began)
+        except Exception:
+            log.warning("Counting the usage store's calls by day is left to the next start", exc_info=True)
+
+    thread = threading.Thread(target=count, name="usage-days-count", daemon=True)
+    thread.start()
+    return thread
 
 
 def sum_zone(drive_root: Any, named: Any) -> str:
@@ -188,10 +321,8 @@ def month_facts(drive_root: Any) -> Dict[str, Any]:
     try:
         with usage_store.read(drive_root, allow_stale=True) as txn:
             days = txn.days_meta()
-            if days and days["counted"]:
-                sums = txn.buckets(DAY_SCOPE, month_key(now, zone_in_force(days)))
-            else:
-                counting = True
+            sums = txn.day_sums(month_key(now, zone_in_force(days)))
+        counting = sums is None
     except (UsageAccountingError, OSError):
         pass  # the readers of the limit beside this one log the same failure; here it is an unknown amount
     zone, limit = zone_in_force(days), monthly.limit_usd if monthly else None

@@ -4,7 +4,8 @@ Contract: docs/USAGE_STORE.md. One ``attempts`` row per physical id, updated on 
 ``summaries`` holds exact scope/key buckets, maintained transactionally by
 ``_usage_rows.summary_delta`` (subtract old, add new; Decimal arithmetic on decimal text).
 ``bindings`` holds earliest root/group caps; ``dirty_owners`` holds stale projections;
-``one_shots`` holds single-row identities; ``meta`` holds schema, tier, import and publication facts.
+``one_shots`` holds single-row identities; ``meta`` holds schema, tier, import and publication facts, and
+what the sums of local days cover (``usage_days``).
 
 Nothing on an ordinary path aggregates the ``attempts`` table: admission, sends,
 displays and status read summary rows and addressed rows (one attempt by id,
@@ -59,7 +60,7 @@ from ouroboros.usage_ledger import (
     _named_lock, _number, corrected_revision, is_one_shot_kind, known_model_outcome, late_receipt_eligible, validate_row_fields,
     validate_transition,
 )
-from ouroboros.usage_days import DayReads
+from ouroboros.usage_days import DAY_SCOPE, DAYS_META, DayReads, born_days, day_delta, day_of
 from ouroboros.usage_period_reads import ATTEMPT_ROW as ATTEMPT_ROW, PeriodReads
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -718,14 +719,10 @@ class Txn(PeriodReads, DayReads):
                 raise UsageAccountingError(f"usage attempt changed under its writer: {attempt_id}")
         stored = self.attempt(attempt_id)
         touched = self._apply(previous, -1) | self._apply(stored, 1)
-        for scope, key in touched:
-            bucket = self._buckets[(scope, key)]
-            if bucket.rows:
-                self.conn.execute(
-                    f"INSERT OR REPLACE INTO summaries ({','.join(_SUMMARY_COLUMNS)}) "
-                    f"VALUES ({','.join('?' * len(_SUMMARY_COLUMNS))})", _bucket_record(scope, key, bucket))
-            else:
-                self.conn.execute("DELETE FROM summaries WHERE scope=? AND key=?", (scope, key))
+        touched |= self.move_day(stored, 1, columns["ts_reserved"], columns["ts_dispatched"])
+        if stamps:
+            touched |= self.move_day(previous, -1, stamps["_ts_reserved"], stamps["_ts_dispatched"])
+        self.save_buckets(touched)
         bind_root_attribution(self.conn, stored, materialize_root_cap=not root_caps_backfill_pending(self.meta("import")))
         for owner in dict.fromkeys((str(stored.get("task_id") or ""), str(stored.get("root_task_id") or ""))):
             if owner:
@@ -741,6 +738,18 @@ class Txn(PeriodReads, DayReads):
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('publication_marker', ?)",
                           (_json(self._marker),))
         return stored
+
+    def save_buckets(self, touched: Iterable[Tuple[str, str]]) -> None:
+        """Write these buckets of this transaction back. One without rows leaves, except a day that still carries
+        something: while its calls are being counted, a day can hold a changed price without the call it belongs to."""
+        for scope, key in touched:
+            bucket = self._buckets[(scope, key)]
+            if bucket.rows or (scope == DAY_SCOPE and bucket != Bucket()):
+                self.conn.execute(
+                    f"INSERT OR REPLACE INTO summaries ({','.join(_SUMMARY_COLUMNS)}) "
+                    f"VALUES ({','.join('?' * len(_SUMMARY_COLUMNS))})", _bucket_record(scope, key, bucket))
+            else:
+                self.conn.execute("DELETE FROM summaries WHERE scope=? AND key=?", (scope, key))
 
     def _apply(self, row: Optional[Dict[str, Any]], sign: int) -> set:
         if row is None:
@@ -1261,6 +1270,7 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
             (*_open_sets.INDEXES.values(), _open_sets.WORKING_DDL)) + ";")
         conn.execute(f"PRAGMA application_id = {_APPLICATION_ID[tier]}")
         buckets: Dict[Tuple[str, str], Bucket] = {}
+        days = born_days()
         for attempt_id, row in sorted(last.items(), key=lambda item: int(item[1]["seq"])):
             materialized = durable_literals(row)
             columns = _encode(materialized)
@@ -1272,6 +1282,8 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
             delta = summary_delta(stored)
             for scope, key, cap in summary_keys(stored):
                 buckets.setdefault((scope, key), Bucket()).add(delta, cap=cap if scope in {"root", "group"} else None)
+            day = day_of(days, stored.get("kind"), columns["ts_reserved"], columns["ts_dispatched"], stored.get("ts"))
+            buckets.setdefault((DAY_SCOPE, day), Bucket()).add(day_delta(stored))
             if is_one_shot_kind(str(stored.get("kind") or "")):
                 conn.execute("INSERT INTO one_shots VALUES (?,?,?,?,?,?,?,?)", (
                     attempt_id, *(str(stored.get(key) or "") for key in (
@@ -1295,7 +1307,7 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
                          [(owner, last_seq) for owner in owners])
         counts = {"attempts": len(last), "summaries": sum(1 for bucket in buckets.values() if bucket.rows),
                   "bindings": len(bound), "dirty_owners": len(owners), "epoch": epoch, "last_seq": last_seq}
-        meta = {"schema_version": SCHEMA_VERSION, "lock_tier": tier, "publication_marker": [epoch, last_seq],
+        meta = {"schema_version": SCHEMA_VERSION, "lock_tier": tier, "publication_marker": [epoch, last_seq], DAYS_META: days,
                 "import": {**provenance, "header": durable_literals(header) if header else None, "counts": counts}}
         conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)",
                          [(key, _json(value)) for key, value in meta.items()])
