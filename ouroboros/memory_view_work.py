@@ -295,7 +295,7 @@ def task_gists_before_work_lines(room, gone, listed=None):
         return []
     folded, facts = set(gone.get("F2", ())), set(gone.get("F1", ()))  # a level's ids are tuples: never searched work by work
     waiting = {key for key, _rows in (works(room) if listed is None else listed) if folded.isdisjoint(
-        ("work:" + key + ":progress", "work:" + key + ":final"))}
+        bare + "work:" + key + suffix for bare in ("", "bare:") for suffix in (":progress", ":final"))}
     return [t for t in room.get("lane2", ()) if t.get("gist") and t.get("task") in waiting and t["first"] in facts]
 
 
@@ -327,13 +327,15 @@ def works(room):
     return sorted(found.items(), key=lambda pair: pair[1][-1]["pos"])
 
 
-def work_line(rows):
+def work_line(rows, bare=False):
+    """A finished work by its gist, or (``bare``) by its address alone: what a range of the room's rows takes in."""
     last, ends = rows[-1], [(row.get("ts"), row["address"]) for row in (rows[0], rows[-1])]
     # A time-sorted room can reverse display endpoints even without a rank override.
     if all(type(row.get("pos")) is int for row in rows):
         ends = stored_row_extents(rows)
-    return (f"[{run_mark(rows, *ends)}; work {last.get('task_id') or 'relay'}] "
-            f"«{last['gist']['summary']}»; {len(rows)} replies, {sum(r['chars'] for r in rows)} chars")
+    head = f"[{run_mark(rows, *ends)}; work {last.get('task_id') or 'relay'}]"
+    size = f"{len(rows)} replies, {sum(r['chars'] for r in rows)} chars"
+    return f"{head} ({size} — read by address)" if bare else f"{head} «{last['gist']['summary']}»; {size}"
 
 
 def snapshot_works(snapshot):
@@ -344,33 +346,36 @@ def snapshot_works(snapshot):
 
 
 def taken_works(listed, gone):
-    """``(key, rows, taken, final)`` of each listed work ``gone`` folds: every reply under its final line, else its
-    intermediate unprotected replies under its progress line; a work with nothing taken folds nothing."""
+    """``(key, rows, taken, form)`` of each listed work ``gone`` folds: every reply under its final line (``final``), else its
+    intermediate unprotected replies under its progress line (``progress``), or either under that line's address
+    (``address``); a work with nothing taken folds nothing."""
     selected = set(gone.get("F2", ()))
     for key, rows in listed:
-        final = "work:" + key + ":final" in selected
-        if final:
-            taken = rows
-        elif "work:" + key + ":progress" in selected:
-            taken = [r for r in rows[:-1] if not r.get("protected_reply")]
-        else:
-            continue
-        if taken:
-            yield key, rows, taken, final
+        for form in ("final", "progress"):
+            name = "work:" + key + ":" + form
+            if (bare := "bare:" + name in selected) or name in selected:
+                if taken := rows if form == "final" else [r for r in rows[:-1] if not r.get("protected_reply")]:
+                    yield key, rows, taken, "address" if bare else form
+                break
 
 
 def work_folds(listed, gone):
     """``(hidden, shown)``: every reply address any taken work folds (the union over all of them, so a work whose last
     reply shares its address with another's still hides its own), and at each last address the fold displayed there,
-    ``(key, final, taken)`` of the last listed work ending at it."""
+    ``(key, form, taken)`` of the last listed work ending at it."""
     hidden, shown = set(), {}
-    for key, rows, taken, final in taken_works(listed, gone):
+    for key, rows, taken, form in taken_works(listed, gone):
         hidden.update(row["address"] for row in taken)
-        shown[rows[-1]["address"]] = (key, final, taken)
+        shown[rows[-1]["address"]] = (key, form, taken)
     return hidden, shown
 
 
-def folded_work_rows(room, gone, listed=None):
-    """Reply addresses replaced by a work line, and those lines at their work's last reply. ``listed``: the room's works."""
-    hidden, shown = work_folds(works(room) if listed is None else listed, gone)
-    return hidden, {address: work_line(taken) for address, (_key, _final, taken) in shown.items()}
+def works_by_address(listed, gone):
+    """The replies of the finished works that stand by their address alone: a range of the room's rows takes them in, and
+    never a work that still stands by its gist."""
+    return {row["address"] for _key, _rows, taken, form in taken_works(listed, gone) if form == "address" for row in taken}
+
+
+def folded_work_rows(room, gone):
+    """Reply addresses replaced by a work line."""
+    return work_folds(works(room), gone)[0]

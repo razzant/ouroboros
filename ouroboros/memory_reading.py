@@ -148,7 +148,7 @@ def whole_positions(room: Mapping[str, Any], gone: Mapping[str, Iterable[str]]) 
     from ouroboros.memory_view_work import folded_work_rows
 
     short = {ident.removeprefix("bare:") for step in ("F2", "F7", "F7p") for ident in gone.get(step, ())}
-    work, _lines = folded_work_rows(room, gone)
+    work = folded_work_rows(room, gone)
     return [item["pos"] for item in room.get("lane1") or ()
             if item.get("program_source") != "late_result"
             and (item.get("immune") or (item["address"] not in short and item["address"] not in work))]

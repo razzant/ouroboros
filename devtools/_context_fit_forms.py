@@ -34,7 +34,7 @@ def told_reply_candidates(snapshot, level):
 def view_counts(snapshot, level):
     """Whole source forms and the floor's final visible replacements, without counting swallowed rungs."""
     from ouroboros import memory_form_facts, memory_view_conversations as conv
-    from ouroboros.memory_view_work import (folded_work_rows, task_line, works, conversation_task_lines,
+    from ouroboros.memory_view_work import (folded_work_rows, taken_works, task_line, works, conversation_task_lines,
                                           task_gist_line, task_gists_before_work_lines)
     import re
     from collections import Counter
@@ -48,10 +48,9 @@ def view_counts(snapshot, level):
                                   else group['key'] in lined or word['id'] in gone.get('F6w', ()) or 'bare:' + word['id'] in gone.get('F6w', ()))
     summary = lambda line: '— summary: «' in line or '; «' in line
     early = [item for item in room.get('lane2', ()) if item['first'] in gone.get('F1', ())]
-    folded = {key for key, _rows in works(room) if any('work:' + key + suffix in gone.get('F2', ())
-                                                     for suffix in (':progress', ':final'))}
+    folded = {key for key, _rows, _taken, form in taken_works(works(room), gone) if form != 'address'}
     lines = [task_gist_line(t, room['room_id']) for t in task_gists_before_work_lines(room, gone)] + [
-             task_line(item, folded=not gone.get('F7a') and item.get('task') in folded)
+             task_line(item, folded=item.get('task') in folded)
              for item in room.get('lane2', ()) if item not in early] + [
         line for group in snapshot.conversations if group['key'] not in lined
         for task_lines in conversation_task_lines(group).values() for line in task_lines]
@@ -74,7 +73,7 @@ def view_counts(snapshot, level):
                  for name, fact in forms['retold'].items() if name != 'task gists'})
     emergency = Counter({name: fact['lines'] for name, fact in forms['emergency'].items()})
     addressed = {ident.removeprefix('bare:') for step in ('F2', 'F7', 'F7p') for ident in gone.get(step, ())}
-    addressed |= folded_work_rows(room, gone)[0]
+    addressed |= folded_work_rows(room, gone)
     rows = [*room.get('lane1', ()), *(item for item in room.get('project_words') or () if item.get('address'))]
     return {'retellings': dict(+told), 'host_facts': dict(+host), 'unconsidered': dict(+unconsidered),
             'emergency': dict(+emergency), 'reduced_forms': forms, 'rows_as_words': sum(item['address'] not in addressed for item in rows)

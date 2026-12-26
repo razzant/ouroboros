@@ -375,17 +375,24 @@ def test_replaced_words_are_told_once_in_their_own_block_at_every_level(remote_t
                 assert f"[{address}]" in text
 
 
-def test_room_range_is_physical_and_returns_surviving_task_tellings():
+def test_a_room_range_takes_a_finished_work_by_its_address_only_and_its_gist_stands_once():
+    """The range line took in every finished work at once: a room lost all its results the moment one line was too many. A work
+    stands by its gist beside the range until it steps down to its own address; its gist then stands on its task's line."""
     snap, gist = completed_room()
     assert forms.stage_of(snap, "F7a", snap.room["room_id"]) == "room_ranges"
     assert forms.STAGES.index("physical_rows") < forms.STAGES.index("room_ranges") < forms.STAGES.index("owner")
     final = mf.level_with(snap, mv.FULL_VIEW, ["F2:work:done:final"])
-    aggregate = mf.level_with(snap, final, ["F7a:" + snap.room["room_id"]])
+    beside = mf.level_with(snap, final, ["F7a:" + snap.room["room_id"]])
+    address = mf.level_with(snap, final, ["F2:bare:work:done:final"])
+    aggregate = mf.level_with(snap, address, ["F7a:" + snap.room["room_id"]])
     task_count = mf.level_with(snap, mv.FULL_VIEW, ["F1:" + snap.room["lane2"][0]["first"]])
-    for level in (task_count, final, aggregate, final, task_count, mv.FULL_VIEW):
+    for level in (task_count, final, beside, address, aggregate, final, task_count, mv.FULL_VIEW):
         text = mv._room_text(snap.room, dict(level.addressed))
         assert text.count(gist["summary"]) == 1
-        assert ("work done]" in text) is (level == final)
+        assert ("work done]" in text) is (level in (final, beside, address)) and ("read by address" in text) is (level == address), level
+        assert ("earlier rows, oldest first" in text) is (level == aggregate)
+    assert forms.form_counts(snap, beside)["retold"]["works"] == {"lines": 1, "sources": 3}
+    assert forms.form_counts(snap, address)["emergency"]["room addresses"] == {"lines": 1, "sources": 3}
     counts = forms.form_counts(snap, aggregate)
     assert counts["retold"]["task gists"] == {"lines": 1, "sources": 1}
     assert "works" not in counts["retold"]
