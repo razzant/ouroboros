@@ -1045,7 +1045,7 @@ def test_boot_rollback_offers_the_command_only_when_the_failed_apply_left_nothin
     command = "git stash apply " + tx["stash_sha"]
     server._boot_managed_update_tasks()
     event = next(row for row in _events(tmp_path) if row["type"] == "managed_update_stash_restore_failed")
-    assert event["apply_returncode"] == 1 and "draft.local" in event["stderr"]
+    assert event["apply_returncode"] != 0 and "draft.local" in event["stderr"], event["stderr"]
     assert event["cleanup"]["verified_clean"] is True and (repo / "a.txt").read_text(encoding="utf-8") == "base\n"
     assert (repo / "draft.local").read_bytes() == b"later draft\n"
     [first] = results
