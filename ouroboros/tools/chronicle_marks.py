@@ -179,7 +179,7 @@ def _beside(root: Path, store: ChronicleStore, record: Dict[str, Any]) -> Dict[s
         whole = ""
         if source.get("human") and (row := chat_chain.resolve_row(root, target)[0]) is not None:
             squeezed = ["".join(part.split()) for part in source["parts"]]
-            if row.get("type") != "quiz_closed" and not row.get("text_placeholder") and (source["pressed"] or ["".join(str(record.get("quote") or "").split())] != squeezed):
+            if not row.get("text_placeholder") and (source["pressed"] or squeezed and ["".join(str(record.get("quote") or "").split())] != squeezed):
                 whole = render_row_text(row, root=root, addressed=True)
         return {**({"my_human_said_there": whole} if whole else {}),
                 "also_standing": {"what": ALSO, "marks": named_marks(root, others, "memory_mark")} if others else NONE_BESIDE}

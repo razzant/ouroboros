@@ -39,10 +39,12 @@ def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp
     pressed = _row(2, "", "system", **card, quiz={**quiz, "answered_index": 1})
     beside = _row(6, "", "system", **card, quiz={**quiz, "answered_index": 0, "comment": "but not today"})
     closed = _row(7, "", "system", type="quiz_closed", task_id="asker001", quiz={"state": "closed", "closed_actor": "owner", "question": "Send?"})
+    why = {**closed["quiz"], "closed_reason": "Not now, ask on Monday"}
+    refused = _row(8, "", "system", type="quiz_closed", task_id="asker001", quiz=why)
     program = _row(3, "Please do not clone live databases.", agent_note_text="Please do not clone live databases.",
                    declared_author=recorded_author("Claude Code"))
     mine = _row(4, "I will rename the cookie", "out", task_id="root0001", root_task_id="root0001", delegation_role="root")
-    chat(tmp_path, [typed, pressed, program, mine, beside, closed])
+    chat(tmp_path, [typed, pressed, program, mine, beside, closed, refused])
     ctx = ctx_for(tmp_path)
     _mark(ctx, address=addr(typed), text="quoted", quote="Ask me before a public reply.")
     _mark(ctx, address=addr(typed), text="unquoted")
@@ -50,6 +52,7 @@ def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp
     _mark(ctx, address=addr(beside), text="beside")
     _mark(ctx, address=addr(beside), text="comment", quote="but not today")
     _mark(ctx, address=addr(closed), text="closed")
+    assert '"Not now, ask on Monday"' in _mark(ctx, address=addr(refused), text="refused", quote="ask on Monday")["my_human_said_there"]
     _mark(ctx, address=addr(program), text="program", quote="do not clone live databases")
     _mark(ctx, address=addr(mine), text="promise")
     _mark(ctx, task_id="task0001", text="lesson")
@@ -64,6 +67,7 @@ def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp
     assert 'pressed "Send it" (the option is the card\'s text) and wrote words beside it, not quoted\n' in drawn["beside"]
     assert 'pressed "Send it" (the option is the card\'s text) and wrote: "but not today"\n' in drawn["comment"]
     assert f"closed — on [My human, closing a question; {addr(closed)}]; " in drawn["closed"]
+    assert f'- [room; Main] [My human, closing a question; {addr(refused)}]: "ask on Monday" (13 of 22 characters)\n' in drawn["refused"]
     assert "my_human_said_there" not in _mark(ctx, address=addr(closed), text="closed again"), "the host's sentence is not theirs"
     assert "Claude Code" in drawn["program"].split(']: "')[0] and "[My human" not in drawn["program"]
     assert drawn["promise"].startswith("- [room; Main] promise — on [Ouroboros") and "Mine:" not in drawn["promise"]
@@ -72,7 +76,7 @@ def test_a_mark_names_who_spoke_in_the_row_and_never_takes_it_from_the_quote(tmp
     # The marks on their words stand first, under their own heading, whatever room or order they were placed in.
     block = mv._marks_text(mv._capture_marks(ChronicleStore(tmp_path), mv.ROLE_DEFAULTS["integrator"], mv.room_labeler(tmp_path)))
     theirs, others = block.split("### On my human's words\n")[1].split("\n### On other words and on my own work\n")
-    assert all(f"{name} — " in theirs for name in ("quoted", "unquoted", "press", "beside", "comment", "closed"))
+    assert all(f"{name} — " in theirs for name in ("quoted", "unquoted", "press", "beside", "comment", "closed", "refused"))
     assert all(f"{name} — " in others for name in ("program", "promise", "lesson"))
 
 

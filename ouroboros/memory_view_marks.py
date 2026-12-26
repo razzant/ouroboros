@@ -111,8 +111,7 @@ def mark_sources(root: Any, marks: Iterable[Mapping[str, Any]], lineage: Mapping
                 label = f"someone named {label!r}"
             author = {**author, "label": _my_human(label, row) if human else label}
             found[digest] = {"header": memory_row_header(targets[digest], row, author=author), "human": human,
-                             # a question closed without an answer holds the host's words alone
-                             "parts": [part for part in quote_parts(row, root) if part.strip()] if row.get("type") != "quiz_closed" else [],
+                             "parts": [part for part in quote_parts(row, root) if part.strip()],
                              "pressed": _pressed(row, root) if human else ""}
         except Exception:
             log.warning("the row of a mark could not be named", exc_info=True)
