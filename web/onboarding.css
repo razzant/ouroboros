@@ -618,6 +618,10 @@ textarea::placeholder {
   line-height: var(--line-meta);
 }
 
+.wizard-error[data-waits] {
+  color: var(--text-meta);
+}
+
 .wizard-error[data-empty] {
   position: absolute;
 }

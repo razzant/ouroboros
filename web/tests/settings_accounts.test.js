@@ -2,14 +2,15 @@
 // settings_secrets.js; docs/DESIGN.md "Settings"): the list, a provider's page, a key's page and the stored keys, each
 // mounted the way the shell mounts it, against a server that answers like the settings server with its receipt.
 // What must never happen by itself is proved in both directions: showing the list reads no status, starts no daemon
-// and calls no provider, while a provider's page observes accounts/quota independently of full discovery and wake.
+// and calls no provider (a recovery on screen is followed by status reads alone), while a provider's page observes
+// accounts/quota independently of full discovery and wake.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { LOCATION_REFUSAL_SENTENCE, claudexorStatus } from '../modules/claudexor_status_store.js';
 import { accountGroups, destroyHarnessAccounts, familyAction, harnessFamilyMarkup } from '../modules/harness_accounts.js';
-import { otherKeyRows, providerLead, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
+import { accountMarkHtml, otherKeyRows, providerLead, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
 import { editorLine, keyHeads, keyPath, keyTitle, parseKeyPath, referencesLine, setKeyEnabled } from '../modules/settings_connections.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
 import { isQwenCloudUrl, qwenCloudDraftProblem } from '../modules/qwencloud_preset.js';
@@ -143,7 +144,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
         }
         if (path === '/api/claudexor/wake') { state.wakes += 1; state.onWake?.(); return state.wakeAnswer?.() ?? response(statusAnswer()); }
         if (path === '/api/claudexor/maintenance/harnesses') return state.inventoryRefused
-            ? response({ error: { code: 'daemon_unreachable', message: typeof state.inventoryRefused === 'string' ? state.inventoryRefused : 'The engine is not running.' } }, 503)
+            ? response({ error: { code: state.inventoryCode || 'daemon_unreachable', message: typeof state.inventoryRefused === 'string' ? state.inventoryRefused : 'The engine is not running.' } }, 503)
             : state.executableGone
                 // The engine's own typed observation: the executable its last inspection reported is gone (#2461).
                 ? response({ error: { code: 'ENOENT', message: `spawn ${state.executableGone} ENOENT`, retryable: false, requiredActions: [],
@@ -442,9 +443,9 @@ test('a provider\'s head says how many take turns and who needs the owner, from 
     assert.deepEqual(providerRowFacts(codex), { meta: '16 of 18 in rotation', chip: { text: '1 needs sign-in', tone: 'warn' }, action: null });
     assert.deepEqual(providerRowFacts(claude), { meta: '2 of 2 in rotation', chip: null, action: null });
     assert.deepEqual(providerRowFacts(cursor), { meta: 'No account connected', chip: null, action: null }, 'a provider with no account says so once it was read');
-    // A store nobody read claims nothing, and a remembered row is dated and raises no alarm.
+    // A store nobody read claims nothing; a remembered roster is dated, raises no alarm and counts as it was read.
     assert.deepEqual(providerRowFacts(codex, { asked: false }), { meta: 'Not checked', chip: null, action: null });
-    assert.deepEqual(providerRowFacts(codex, { accountsRead: 'failed' }), { meta: '17 of 18 in rotation · last known', chip: null, action: null });
+    assert.deepEqual(providerRowFacts(codex, { accountsRead: 'failed' }), { meta: '16 of 18 in rotation · last known', chip: null, action: null });
     // The program's one fact rides only when this session already read it, and only when it asks for the owner.
     const installed = { selection: { path: '/vendor/claude', version: '2.4.0' } };
     assert.equal(providerRowFacts(claude, { program: { ...installed, updateAvailable: 'yes', newest: { status: 'available', version: '2.5.0' } } }).meta,
@@ -561,6 +562,10 @@ test('the glance is one bar per account from windows that were read; the account
     assert.equal(quotaLeft(payload, rows[0]), 1);
     assert.equal(quotaLeft(payload, rows[10]), 0.5);
     assert.equal(quotaLeft({ quota: [] }, rows[0]), null, 'no reading is no number');
+    // The row says "Limits not checked" after a failed read; its ring keeps no share from before it.
+    const ring = (quotaRead) => accountMarkHtml({ row: rows[10], badge: { tone: 'ok' } }, payload, quotaRead);
+    assert.match(ring('ok'), /settings-gauge-lit/);
+    for (const read of ['failed', 'transport', 'not_read']) assert.doesNotMatch(ring(read), /settings-gauge-lit/, read);
     const glance = quotaBars(rows, payload);
     assert.equal(glance.bars.length, 18);
     assert.equal(glance.words, '16 in rotation · 1 spent · 1 needs sign-in · 1 out of rotation');
@@ -904,18 +909,23 @@ test('Claudexor stopped: the list says once that Connect installs a missing prog
     assert.equal(world.state.wakes, 1);
     assert.match(line().textContent, /Could not start the agent daemon: claudexor_unavailable: The engine could not start\./);
     assert.equal(press().textContent, 'Show programs to install (starts the agent daemon)');
+    // A recovery that outlasted the wait is a started engine: no failed start is said.
+    world.state.wakeAnswer = () => response({ error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' }, 503);
+    await world.container.fire('click', { target: press() });
+    await settle();
+    assert.doesNotMatch(line().textContent, /Could not start|daemon_recovery_only/);
     // It starts: the programs as it reads them, each missing one with its one press; the line has said its part.
     world.state.wakeAnswer = null;
     world.state.onWake = () => { world.state.inventoryRefused = false; world.state.inventory = [absent('agy'), absent('opencode')]; };
     await world.container.fire('click', { target: press() });
     await settle();
-    assert.equal(world.state.wakes, 2);
+    assert.equal(world.state.wakes, 3);
     assert.equal(line().hidden, true);
     assert.deepEqual(heads().map((head) => head.dataset.entryId), ['codex', 'claude', 'cursor', 'agy', 'opencode']);
     const head = (id) => heads().find((node) => node.dataset.entryId === id);
     assert.match(head('agy').textContent, /Not installed where Claudexor runs/);
     assert.equal(head('opencode').querySelector('[data-program-install]').textContent, 'Install');
-    assert.deepEqual(effects().map((call) => call.path), ['/api/claudexor/wake', '/api/claudexor/wake'], 'it installs and signs in nothing');
+    assert.deepEqual(effects().map((call) => call.path), Array(3).fill('/api/claudexor/wake'), 'it installs and signs in nothing');
     list.unmount();
 
     // An engine that runs yet refuses its inventory (one too old for it): its own words, and a press that only reads
@@ -3147,6 +3157,166 @@ test('a daemon that stopped since the list last knew it: the refused inventory r
     assert.ok(status().length > 1, 'the refused inventory read the status once more, so no stale row decides');
     assert.deepEqual(world.state.calls.filter((call) => /wake|login|operations/.test(call.path)), [], 'and started nothing by itself');
     list.unmount();
+});
+
+test('the list follows an engine\'s recovery by itself, and arms no poll once the engine serves', async (t) => {
+    const daemon = { state: 'running', engine_version: '3.8.0', servingMode: 'recovery_only', runtime: { state: 'ready' } };
+    const world = server(t, { status: statusAnswer({ daemon }) });
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();
+    const list = await world.mount('accounts');
+    const line = () => world.find('[data-accounts-engine]').textContent;
+    assert.match(line(), /^Claudexor is recovering after its start and takes no new work until it is ready\. This page updates by itself\./);
+    // Its programs wait with it: nothing the engine must refuse is asked, no failure is shown and no press is offered.
+    await settle();
+    const programs = () => world.find('[data-programs-unknown]');
+    const inventories = () => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses');
+    assert.equal(programs().textContent, 'Programs to install are read here once Claudexor is ready.');
+    assert.equal(programs().hidden, false);
+    assert.deepEqual(inventories(), []);
+    assert.equal(claudexorStatus.polling, true, 'the page does what its line says');
+    world.state.status = statusAnswer();
+    await claudexorStatus.refresh();
+    await settle();
+    assert.doesNotMatch(line(), /recovering/);
+    assert.equal(claudexorStatus.polling, false);
+    assert.equal(programs().hidden, true, 'the programs are read once the engine serves');
+    assert.deepEqual(inventories().map((call) => call.url.includes('fresh=true')), [true]);
+    list.unmount();
+});
+
+test('a list opened on a held recovery reads the programs when the very next status says the engine serves', async (t) => {
+    const recovering = { state: 'running', engine_version: '3.8.0', servingMode: 'recovery_only', runtime: { state: 'ready' } };
+    const world = server(t, { status: statusAnswer({ daemon: recovering }) });
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();
+    world.state.status = statusAnswer();  // the recovery ended while no list was open
+    const list = await world.mount('accounts');
+    await settle();
+    assert.equal(world.find('[data-programs-unknown]').hidden, true, 'no press is asked for');
+    assert.deepEqual(world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses')
+        .map((call) => call.url.includes('fresh=true')), [true]);
+    list.unmount();
+});
+
+test('a press that finds the engine recovering ends with the true sentence, and the programs follow the recovery', async (t) => {
+    const recovering = statusAnswer({ daemon: { state: 'running', servingMode: 'recovery_only', runtime: { state: 'ready' } } });
+    const world = server(t, { status: statusAnswer({ daemon: { state: 'stale', runtime: { state: 'ready' } }, reads: 'not_read' }) });
+    t.after(() => { destroyHarnessAccounts(); });
+    world.state.inventoryRefused = true;
+    await claudexorStatus.refresh();
+    const list = await world.mount('accounts');
+    await settle();
+    const programs = () => world.find('[data-programs-unknown]');
+    assert.match(programs().textContent, /Program inspection unavailable/);
+    world.state.inventoryRefused = false;
+    world.state.onWake = () => { world.state.status = recovering; };
+    world.state.wakeAnswer = () => response({ error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' }, 503);
+    world.container.fire('click', { target: programs().querySelector('[data-program-action="find"]') });
+    await settle();
+    assert.equal(programs().textContent, 'Programs to install are read here once Claudexor is ready.');
+    world.state.status = statusAnswer();
+    await claudexorStatus.refresh();
+    await settle();
+    assert.equal(programs().hidden, true, 'the refusal of the stopped engine does not outlive the recovery');
+    list.unmount();
+});
+
+test('a refusal between two states is read once more by the first status that serves, never in a loop and never off screen', async (t) => {
+    const serving = statusAnswer();
+    const recovering = statusAnswer({ daemon: { state: 'running', servingMode: 'recovery_only', runtime: { state: 'ready' } } });
+    const refusal = (world) => { world.state.inventoryRefused = 'recovery only'; world.state.inventoryCode = 'daemon_recovery_only'; };
+    const inventories = (world) => world.state.calls.filter((call) => call.path === '/api/claudexor/maintenance/harnesses').map((call) => call.url.includes('fresh=true'));
+    const programs = (world) => world.find('[data-programs-unknown]');
+    t.after(() => { destroyHarnessAccounts(); });
+    // The start is refused, and the status asked after it already says that the engine serves.
+    let world = server(t, { status: statusAnswer({ daemon: { state: 'stale', runtime: { state: 'ready' } }, reads: 'not_read' }) });
+    world.state.inventoryRefused = true;
+    await claudexorStatus.refresh();
+    let list = await world.mount('accounts');
+    await settle();
+    let before = inventories(world).length;
+    world.state.onWake = () => { world.state.status = serving; world.state.inventoryRefused = false; };
+    world.state.wakeAnswer = () => response({ error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' }, 503);
+    world.container.fire('click', { target: programs(world).querySelector('[data-program-action="find"]') });
+    await settle();
+    assert.deepEqual([inventories(world).slice(before), programs(world).hidden, world.state.wakes], [[true], true, 1], 'no second press is needed');
+    list.unmount();
+    // The list of programs is refused while the status, before and after, says that the engine serves.
+    for (const again of [false, true]) {
+        world = server(t);
+        refusal(world);
+        await claudexorStatus.refresh();
+        world.ctx.onScreen = () => world.shown;
+        world.shown = false;
+        list = await world.mount('accounts');
+        await settle();
+        before = inventories(world).length;
+        await claudexorStatus.refresh();
+        await settle();
+        assert.equal(inventories(world).length, before, 'a list nobody sees reads nothing');
+        world.shown = true;
+        if (!again) world.state.inventoryRefused = false;
+        await claudexorStatus.refresh();
+        await settle();
+        assert.deepEqual([inventories(world).slice(before), programs(world).hidden], [[true], !again]);
+        for (let round = 0; round < 3; round += 1) { await claudexorStatus.refresh(); await settle(); }
+        assert.equal(inventories(world).length, before + 1, 'a second refusal asks for no third');
+        list.unmount();
+    }
+    // Check asks for both at once. The status it began before the refusal answers late that the engine serves: only the
+    // one asked after the refusal may spend the read.
+    world = server(t);
+    await claudexorStatus.refresh();
+    list = await world.mount('accounts');
+    await settle();
+    refusal(world);
+    world.state.status = recovering;
+    const answer = globalThis.fetch;
+    let late = null;
+    globalThis.fetch = (url, init) => (!late && String(url).split('?')[0] === '/api/claudexor/status' && !String(url).includes('view=quota')
+        ? new Promise((resolve) => { late = () => resolve(response(serving)); }) : answer(url, init));
+    before = inventories(world).length;
+    world.container.fire('click', { target: world.find('[data-accounts-check]') });
+    await settle();
+    assert.deepEqual(inventories(world).slice(before), [true], 'refused, while the older status is still on its way');
+    late();
+    await settle();
+    assert.equal(inventories(world).length, before + 1, 'the older status spends nothing');
+    world.state.status = serving;
+    world.state.inventoryRefused = false;
+    await claudexorStatus.refresh();
+    await settle();
+    assert.deepEqual([inventories(world).slice(before), programs(world).hidden], [[true, true], true]);
+    list.unmount();
+    // The recovery refuses every read: the list offers no Check for it, and polls also while the engine says nothing yet.
+    world = server(t, { status: recovering });
+    await claudexorStatus.refresh();
+    list = await world.mount('accounts');
+    await settle();
+    assert.equal(world.find('[data-accounts-check]').hidden, true);
+    world.state.status = statusAnswer({ daemon: { state: 'stale', self_started: true, runtime: { state: 'ready' } }, reads: 'not_read' });
+    await claudexorStatus.refresh();
+    await settle();
+    assert.match(world.find('[data-accounts-engine]').textContent, /not answering yet\. Ouroboros checks again by itself/);
+    assert.equal(claudexorStatus.polling, true, 'the page does what its line says');
+    list.unmount();
+});
+
+test('an account whose own refresh failed loses its share in the bars as in its ring', async (t) => {
+    const world = server(t);
+    t.after(() => { destroyHarnessAccounts(); });
+    await claudexorStatus.refresh();
+    const page = await world.mount('accounts/codex');
+    const lit = () => world.find('[data-provider-bars]').children.filter((bar) => !bar.children[0].getAttribute('style').endsWith(':0%')).length;
+    const before = lit();
+    assert.ok(before > 3);
+    const answer = globalThis.fetch;
+    globalThis.fetch = (url, init) => (String(url).startsWith('/api/claudexor/quota/refresh') ? Promise.resolve(response({ error: 'Not reached.' }, 502)) : answer(url, init));
+    await claudexorStatus.refreshResources({ harness: 'codex', profile_id: 'studio-11' });
+    await settle();
+    assert.equal(lit(), before - 1);
+    page.unmount();
 });
 
 test('an engine that serves yet refuses its inventory: its own words stand, the press only reads them again, and the Check stays', async (t) => {

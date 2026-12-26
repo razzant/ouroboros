@@ -11,15 +11,16 @@
  *
  * What starts a read: showing a provider's page is the owner's act that reads the accounts and the program, and may
  * start an idle agent daemon, as opening the Accounts tab was. The home and the list never do: the list draws the
- * shared accounts store as it stands (its subscriber is never a visible surface, so it arms no poll), says "Not
- * checked" for what nobody read, and offers one Check, which only reads. Shown, the list asks the engine's program
+ * shared accounts store as it stands, says "Not checked" for what nobody read, and offers one Check, which only
+ * reads. Its subscriber arms the status poll only while the engine starts and the list is on screen, so that it
+ * sees the recovery end; a list returned to then reads the status once. Shown, the list asks the engine's program
  * inventory once as it stands (never fresh; that read never starts the engine), so a program it lacks can be found. */
 
 import { writeText } from './kept_rows.js';
 import { RESTART_LABEL } from './claudexor_restart.js';
 import { CLAUDE_SOURCE_ID, mountClaudeModelSource } from './claude_model_source.js';
 import { quotedHtml, revealAccountResources } from './account_resources.js';
-import { FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows, claudexorStatus, familyLabel,
+import { FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows, claudexorStatus, enginePhase, familyLabel,
     quotaWindowCoversText, quotaWindowIsGeneral } from './claudexor_status_store.js';
 import { accountGroups, daemonAnswered, destroyHarnessAccounts, familyAction, initHarnessAccounts, needsSignIn, quotaSummary,
     renderAgentsServiceBanner, serviceBannerLine } from './harness_accounts.js';
@@ -70,8 +71,8 @@ function providerMarkHtml(harness) {
 
 /** An account that takes turns now: switched on, with no failed sign-in check (`needsSignIn`), and not refused by
  *  Google where it runs (#793). It does not prove a sign-in: an account whose login was never verified counts too.
- *  A provider's head counts by it, and so does its page's lead. */
-const takesTurns = (row, known) => row.enabled !== false && !needsSignIn(row, known) && !row.location_refusal;
+ *  A provider's head counts by it, a last known roster included, and so does its page's lead. */
+const takesTurns = (row) => row.enabled !== false && !needsSignIn(row) && !row.location_refusal;
 
 /**
  * A provider page's lead: what taking turns gives its accounts, promised to none out of rotation, waiting for a
@@ -80,7 +81,7 @@ const takesTurns = (row, known) => row.enabled !== false && !needsSignIn(row, kn
 export function providerLead(rows, known = true, agentsOnly = false) {
     if (!known) return '';
     if (!rows.length) return 'No account yet.';
-    const turns = rows.filter((row) => takesTurns(row, known)).length;
+    const turns = rows.filter(takesTurns).length;
     if (agentsOnly) return fmt('Agent accounts: {turns} of {total} in rotation.', { turns, total: rows.length });
     if (turns === rows.length && turns === 1) return 'One account. Add a second one and they take turns.';
     if (turns > 1) {
@@ -124,7 +125,7 @@ export function providerRowFacts(group, { accountsRead = READ_OK, asked = true, 
     const say = (words, chip = null) => ({ meta: [words, update].filter(Boolean).join(' · '), chip, action });
     const known = accountsRead === READ_OK;
     const waiting = group.rows.filter((row) => needsSignIn(row, known)).length;
-    const turns = group.rows.filter((row) => takesTurns(row, known)).length;
+    const turns = group.rows.filter(takesTurns).length;
     const familyLine = () => `${turns} of ${total} in rotation${known ? '' : ' · last known'}`;
     const signInChip = () => (waiting ? { text: `${waiting} ${waiting === 1 ? 'needs' : 'need'} sign-in`, tone: 'warn' } : null);
     // The press speaks first. A family with accounts keeps its own line and the press rides beside it; a program alone,
@@ -181,14 +182,15 @@ export function quotaLeft(payload, row) {
  * #793), `need` (sign-in), `off` (out of rotation). In the picture's order: the ones that take turns by what they have
  * left, then spent, then the ones that wait.
  */
-export function quotaBars(rows, payload, { accountsRead = READ_OK, quotaRead = READ_OK } = {}) {
+export function quotaBars(rows, payload, { accountsRead = READ_OK, quotaRead = READ_OK, limitsReadOf = () => quotaRead } = {}) {
     const known = accountsRead === READ_OK;
     const rank = { ok: 0, spent: 1, away: 2, need: 3, off: 4 };
     const bars = rows.map((row) => {
+        const limitsRead = limitsReadOf(row);  // this account's own: its last refresh may have failed alone
         const spent = quotaSummary(payload?.quota || [], row.harness, row.profile_id,
-            { quotaRead, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope }).exhausted;
+            { quotaRead: limitsRead, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope }).exhausted;
         const state = needsSignIn(row, known) ? 'need' : row.enabled === false ? 'off' : row.location_refusal ? 'away' : spent ? 'spent' : 'ok';
-        return { state, left: state === 'ok' && quotaRead === READ_OK ? quotaLeft(payload, row) : null };
+        return { state, left: state === 'ok' && limitsRead === READ_OK ? quotaLeft(payload, row) : null };
     }).sort((a, b) => rank[a.state] - rank[b.state] || (b.left ?? -1) - (a.left ?? -1));
     const count = (state) => bars.filter((bar) => bar.state === state).length;
     const words = [`${count('ok') + count('spent')} in rotation`, count('spent') ? `${count('spent')} spent` : '',
@@ -198,11 +200,12 @@ export function quotaBars(rows, payload, { accountsRead = READ_OK, quotaRead = R
 }
 
 /** The lead mark of an account's row: the owner's dot while it needs sign-in, else what is left of its window as a
- *  ring (an empty one when no reading says, or rotation does not take it: switched off, or refused by Google where it
- *  runs, #793; what was read of its window stays under its More). */
-function accountMarkHtml({ row, badge }, payload) {
+ *  ring (an empty one when no reading says or the last read of the limits failed, as the row says it, or rotation does
+ *  not take it: switched off, or refused by Google where it runs, #793; what was read of its window stays under its
+ *  More). */
+export function accountMarkHtml({ row, badge }, payload, quotaRead = READ_OK) {
     if (row.enabled !== false && badge.tone === 'error') return statusMarkHtml('', { shape: 'dot', hue: 'owner' });
-    const left = row.enabled === false || row.location_refusal ? null : quotaLeft(payload, row);
+    const left = row.enabled === false || row.location_refusal || quotaRead !== READ_OK ? null : quotaLeft(payload, row);
     const around = 2 * Math.PI * 9;
     const arc = (share, name) => `<circle class="${name}" cx="12" cy="12" r="9" stroke-dasharray="${(share * around).toFixed(2)} ${around.toFixed(2)}" transform="rotate(-90 12 12)"/>`;
     return `<svg class="settings-gauge" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">`
@@ -328,7 +331,7 @@ function mountList(container, { ctx = {} }) {
     // The engine's programs, as any surface of this session last read them; this list asks once when shown and never
     // polls (a page that installs one reads it and says so here). An absence is said only from a read that answered
     // since this list was shown and that no later read refused (`currentMissing`): an earlier row is no current fact.
-    const programs = createHarnessMaintenanceController({ onChange: () => paintProviders(), visible: () => false,
+    const programs = createHarnessMaintenanceController({ store, onChange: () => paintProviders(), visible: () => false,
         onSettled: refreshMaintenanceCatalogs });  // an install left running on a provider's page settles here: catalogs read again
     let programsRead = false, programsTried = false, programsFailed = false;
     // A refusal of the engine's inventory — the whole read's, or one program row still live — stands in the shared
@@ -352,17 +355,34 @@ function mountList(container, { ctx = {} }) {
         const words = maintenanceProblemText(programs.inspectionProblem);
         return error && !(words && String(error).includes(words)) ? error : '';
     };
-    const missingOf = (harness) => (programsRead ? currentMissing(programs.view(harness)) : null);
+    const recovers = () => !store.error && enginePhase(store.snapshot) === 'recovers';
+    const missingOf = (harness) => (programsRead && !recovers() ? currentMissing(programs.view(harness)) : null);
     // A refused inventory says nothing about the engine's own readiness, and the row an older visit left may
     // promise a daemon that has since stopped. One passive status read — a plain GET that never starts it —
     // makes the words below current; the list keeps its own read either way, and only the owner's own press asks
     // for a fresh one — an answered cache proves nothing current (U106).
-    const readPrograms = ({ fresh = false } = {}) => programs.refresh({ fresh }).then((inventory) => {
+    const readPrograms = ({ fresh = false, last = false } = {}) => programs.refresh({ fresh }).then((inventory) => {
         if (gone) return;
         programsRead = Boolean(inventory); programsTried = true; programsFailed = !inventory;
+        if (programs.takeOwed() && !last) awaited = true;
         paintProviders();
-        if (programsFailed) void Promise.resolve(store.refresh()).catch(() => {}).then(() => { if (!gone) paintProviders(); });
+        if (!programsFailed) return;
+        asking += 1;
+        void store.refresh({ afterCurrent: true }).catch(() => {}).then(() => { asking -= 1; if (!gone && !readAwaited()) paintProviders(); });
     });
+    // What an engine that still starts refused (a start, the list of programs) is read once more, by the first status that
+    // says it serves and while this list is on screen. A refusal of that read (`last`) asks for no other. A status begun
+    // before the refusal says nothing of it: while one asked after it is on its way (`asking`), the read waits.
+    const onScreen = () => ctx.onScreen?.('accounts') ?? true;
+    const waits = () => ['recovers', 'silent'].includes(enginePhase(store.snapshot));
+    let awaited = waits(), asking = 0;
+    function readAwaited() {
+        if (waits()) awaited = true;
+        if (!awaited || asking || store.error || enginePhase(store.snapshot) !== 'serves' || !onScreen()) return false;
+        awaited = false;
+        void readPrograms({ fresh: true, last: true });
+        return true;
+    }
     // The programs are listed by the owner's press: an engine this client sees answering, with no live read error on
     // the store behind it, is only read again, fresh, and wakes nothing; one it cannot prove answers is started first,
     // as Accounts' wake does, with the same fresh read behind it. Either way one press is one fresh read.
@@ -377,8 +397,10 @@ function mountList(container, { ctx = {} }) {
             if (gone) return;
             waking = false;
             if (!woke?.ok) {
-                findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
-                finding = false; paintProviders();
+                if (woke?.recovering) awaited = true;
+                else findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
+                finding = false;
+                if (!readAwaited()) paintProviders();
                 return;
             }
         }
@@ -414,11 +436,11 @@ function mountList(container, { ctx = {} }) {
         // A refused inventory stands though this list's own last answer was a cached success: the refusal's words and
         // the press that reads the programs again stay, so a cache never hides why a program is missing.
         const refused = standingInventoryError();
-        unknown.hidden = (!programsTried || programsRead) && !refused;
+        unknown.hidden = (!programsTried || programsRead) && !refused && !recovers();
         // An engine this client's own current read sees serving (`daemonAnswered`) keeps its refusal's own words and
         // the press that only reads the programs again; a retained 'running' row behind a request that died promises
         // nothing, so the press that says it starts the daemon stands wherever the store does not answer that it serves.
-        writeHtml(unknown, unknown.hidden ? '' : programsUnknownHtml({
+        writeHtml(unknown, unknown.hidden ? '' : programsUnknownHtml({ recovering: recovers(),
             starts: engineAnswers(store, payload) ? 'reads the programs again' : wakeWords(payload),
             busy: waking, error: findError, reason: sectionReason(refused),
             // While a press that starts nothing is reading the programs, say what it is doing instead of a start.
@@ -431,8 +453,9 @@ function mountList(container, { ctx = {} }) {
         if (engine.textContent !== line.text) engine.textContent = line.text;
         engine.dataset.tone = line.tone === 'error' ? 'danger' : line.tone;
         // The programs' own refusal keeps the list's one read: Check reads the engine and the programs again, fresh,
-        // and it never hides while the programs are unread or refused — a cached success is no proof they are current.
-        find('[data-accounts-check]').hidden = (accountsRead === READ_OK && !programsFailed && !refused) || Boolean(store.loading);
+        // and it never hides while the programs are unread or refused — a cached success is no proof they are current —
+        // but during a recovery, which refuses both reads and which this list follows by itself.
+        find('[data-accounts-check]').hidden = (accountsRead === READ_OK && !programsFailed && !refused) || Boolean(store.loading) || recovers();
     }
 
     function paintKeys() {
@@ -553,10 +576,13 @@ function mountList(container, { ctx = {} }) {
         if (door && container.contains(door)) ctx.openSettings?.(door.dataset.openPath);
     };
     const onChange = (event) => { if (event.target?.matches?.('[data-entry-switch]')) void switchKey(event.target); };
+    // The engine line says that this page follows a start by itself: the list on screen keeps the status poll that long.
+    const followsStart = () => waits() && onScreen();
     const onShown = (event) => {
         if (event.detail?.path !== 'accounts') return;
+        if (followsStart()) void store.refresh();  // a list returned to arms that poll again
         void read({ withSkills: true });
-        void readPrograms();
+        if (!readAwaited()) void readPrograms();
     };
     // One of the keys here was written (a row of this page, a key's page): the document is read again, and a stored
     // key whose write landed puts its field away.
@@ -566,7 +592,7 @@ function mountList(container, { ctx = {} }) {
         void read();
     };
     const onPage = (event) => { if (event.detail?.page !== 'settings') otherRows.forEach(({ handle }) => handle.leave()); };
-    const offStore = store.subscribe((view) => paintProviders(view), { visible: () => false });
+    const offStore = store.subscribe((view) => { readAwaited(); paintProviders(view); }, { visible: followsStart });
     const stopFollowing = onSettingsRead((doc) => { settings = doc; paintKeys(); });
     const win = globalThis.window;
     container.addEventListener('click', onClick);
@@ -637,7 +663,7 @@ function mountProvider(container, { path, ctx }) {
     };
     const mine = providerMounts += 1;
     void initHarnessAccounts({ family: harness, path, paintOverview, onScreen: () => ctx.onScreen?.(path) ?? true,
-        mark: (facts) => accountMarkHtml(facts, store.snapshot || {}) });
+        mark: (facts) => accountMarkHtml(facts, store.snapshot || {}, facts.limitsRead) });
     if (pressed?.harness === harness && familyAction(harness, pressed.action)) pressed = null;
     // Claude Code's page also holds whether the engine offers it as a model source (claude_model_source.js).
     const source = find('[data-claude-model-source]');
