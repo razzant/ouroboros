@@ -136,15 +136,17 @@ When the view does not fit, memory steps down in this order (`memory_forms.STAGE
 3. Untold words elsewhere become openings and then a number. All replies of a finished focus in this room become its gist, if none is protected.
 4. My story: the records with a lead become their first sentences.
 5. Emergency forms, which may keep no telling: openings, bare addresses, numbers and ranges, for my story, the rows of this room and my other conversations.
-6. My human's words: first those I passed on, then their open words elsewhere, each as a line with its address, then their quotes on my records. Their other open words in this room yield only when the window itself cannot hold them.
+6. My human's words: first those I passed on, then their open words elsewhere, each as a line with its first words and address, then their quotes on my records. Their other open words in this room yield only when the window itself cannot hold them.
 
 The host first tries only the forms that keep a telling of mine or a fact, so my story may shrink while untold words elsewhere stay whole. Only a window that is too small or the target of a chosen Nano reaches steps 5 and 6.
+
+What stepped down then shares the room that is left by equal turns, so that no one kind of text takes all of it: the fresh end of this conversation; the results of its works, then my notes; my human's words elsewhere twice, the newest and the shortest; my accounts and newest tellings; my other conversations. As a rule no message of theirs that this room could hold whole sinks to a bare address: where it must yield, its first words stay. After step 5 what comes back of my story stands beside this conversation and not in the story, so that the beginning of a request reads the same in every room and stays in the provider's cache.
 
 In Nano, as the last resort, my human's words may become a number with a reader. These are spared: the words that govern the work, the message that opened it, what came after my last reply here, and what an account I selected, or a telling across conversations that I wrote or accepted, quotes itself. If even these do not fit, the turn ends.
 
 A telling across conversations never sinks below its first sentence with the address. One within a single conversation steps down like a page, and so does a helper's draft until I accept it.
 
-Code: `memory_forms.py` (the stages), `memory_view_telling.py` (the scope of a telling).
+Code: `memory_forms.py` (the stages and, in `by_turns`, the sharing), `memory_view_telling.py` (the scope of a telling).
 
 ### What the receipt of a tight start says
 
