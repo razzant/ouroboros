@@ -481,7 +481,7 @@ def _count_forms(snapshot, level):
             add("retold" if entry.get("standing") or form == "lead" else "emergency", "room records", 1 if form == "address" else
                 _kept(snapshot, ("label lines", "F4", id(entry)), lambda: len(mv._page_label(entry).splitlines())), 1)
     for step, entries, aggregate_step, label in (
-            ("F5", standing_story(snapshot)[-1], "F5a", "story"),
+            ("F5", [e for e in standing_story(snapshot)[-1] if e["id"] not in gone.get("F5w", ())], "F5a", "story"),
             ("F8", room.get("notes", ()), "F8a", "notes")):
         aggregated = [e for e in entries if e["id"] in gone.get(step, ())] if gone.get(aggregate_step) else []
         grouped_ids = {e["id"] for e in aggregated}
@@ -491,7 +491,7 @@ def _count_forms(snapshot, level):
                 continue
             if step == "F5" and entry["id"] in gone.get(step, ()):
                 add("emergency", label + " pointers", 1, 1)
-            elif entry["id"] in gone.get("F5l" if step == "F5" else step, ()) and not (step == "F5" and entry["id"] in gone.get("F5w", ())):
+            elif entry["id"] in gone.get("F5l" if step == "F5" else step, ()):
                 lead = "lead_rule" in entry and bool(entry.get("text", "").strip())
                 lines = _kept(snapshot, ("label lines", step, id(entry)), lambda: len(
                     (mv._page_label(entry) if step == "F5" else mv._note_pointer(entry)).splitlines()))

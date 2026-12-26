@@ -444,6 +444,17 @@ def test_my_story_reads_the_same_at_the_head_of_every_tight_start_and_what_fits_
         assert held_whole >= held_short + sum(len(entry["text"]) for entry in accounts if entry["id"] in told) // 4 - 200
         assert level.by_budget == 0 and mf.kept_level(snapshot, mf.view_facts(
             snapshot, level, window_tokens=0, mode="max", allowances={})) == level  # a saved view draws the same
+        # The note counts as cut only what stands nowhere whole, and every reader of the drawn parts knows an account for one.
+        counts = [fact["sources"] for bins in (mf.form_counts(snapshot, level)[kind] for kind in ("retold", "emergency"))
+                  for form, fact in bins.items() if form.startswith("story ")]
+        assert sum(counts) == len({*gone["F5l"], *gone.get("F5", ())} - told), counts
+        kinds = {}
+        mv.render_room(snapshot, level, part=lambda lines, kind="framing", sources=(), form="whole", room_id=None: (
+            kinds.update({source["id"]: kind for source in sources if source.get("id") in told}), lines)[1])
+        assert kinds == {ident: "account" if ident.startswith("account") else "story_record" for ident in told}
+        # A walk that stops at my tellings takes from there only what the story also holds by one: a page it only counts stays.
+        floored = mf.fit_memory_view(snapshot, {}, kept=level, saving=10**6, floor=mf.TELLING_STAGES)
+        assert beside_talk(snapshot, floored) == told & set(gone.get("F5", ())) and told - beside_talk(snapshot, floored)
         # A view already shown that must narrow gives these up first, and nothing it never held is laid.
         held = tokens(snapshot, level)
         narrowed = mf.fit_memory_view(snapshot, frame(held - 400), kept=level)

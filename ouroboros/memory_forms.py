@@ -473,8 +473,8 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=False):
             results.append((form["tasks"][ident]["last_pos"], ([pair], price(form["tasks"][ident]["line"]), False)))
         elif step == "F8a" or step == "F8" and not saving:  # labels that weigh more than their notes go back with the list
             notes.append((pair, saving))
-        elif step == "F7":  # its first saving is what the whole message adds: to its first words, where it has such a form
-            theirs.setdefault(ident.removeprefix("bare:"), ([], saving, False))[0].append(pair)
+        elif step == "F7":
+            theirs.setdefault(ident.removeprefix("bare:"), []).append((pair, saving))
         elif step == "F5l" and (beside or form["records"][ident].get("kind") == "account"):
             apart = beside and ident in table.positions.get(BESIDE, ())
             records[ident] = [(BESIDE, ident)] if apart else [pair], text[ident] if apart else saving, True
@@ -486,7 +486,8 @@ def _sides(snapshot, table, taken, added, price, laid=(), beside=False):
             for rows, pairs, told in sorted(talk.values(), key=lambda piece: piece[0][-1]["pos"])]
     results = [piece for _pos, piece in sorted(results, key=lambda entry: entry[0])] + (
         [([pair for pair, _saving in notes], sum(saving for _pair, saving in notes), False)] if notes else [])
-    theirs = [theirs[ident] for ident in sorted(theirs, key=lambda ident: form["words"][ident]["pos"])]
+    theirs = [([pair for pair, _saving in forms], sum(saving for _pair, saving in forms), False)
+              for _ident, forms in sorted(theirs.items(), key=lambda item: form["words"][item[0]]["pos"])]
     records.update({ident: ([(BESIDE, ident)], text[ident], True) for _step, ident in laid if ident in text})
     accounts, tellings = [], []  # one without a lead yields later
     for ident in sorted(records, key=lambda ident: tuple(form["records"][ident].get("floor_order", ()))):
@@ -550,14 +551,14 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     if current > target:
         return current
     fits, apart, missing, lifted = missing is None, missing not in (None, math.inf), math.inf if missing is None else missing, _Lifted(taken)
-    queues = _sides(snapshot, table, taken, [e for e in added if e[0] in taken and e[0] not in needed], price, laid, apart)
-    def need(queue):
-        return sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
-    if first := {pair: cost for pair, cost in added if pair in taken and pair[0] == "F7" and pair[1].startswith("bare:")}:
-        half = _equal_part(target - current, [sum(first.values()), sum(map(need, queues))])  # no bound where both fit
+    held = [entry for entry in added if entry[0] in taken and entry[0] not in needed]
+    if first := {pair: saving for pair, saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}:  # no bound where both fit
+        half = _equal_part(target - current, [sum(first.values()), sum(saving for pair, saving in held if pair not in first)])
         current = restore(snapshot, table, taken, added, min(target, current + half), current, level, measure, price, first)
-        queues = [[piece for piece in queue if any(pair in lifted for pair in piece[0])] for queue in queues]
-    part, spent = _equal_part(target - current, [need(queue) for queue in queues]), [0] * len(queues)
+    queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, apart)
+    part, spent = _equal_part(target - current, [
+        sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told))
+        for queue in queues]), [0] * len(queues)
     queues = [sorted(queue, key=lambda piece: piece[1] <= part) for queue in queues]
     def waiting(pairs, cost, told):  # too large now, or replies before a last one that stays short, which would not show
         return cost > (min(left, missing) if told else left) or swallowed(snapshot, *pairs[-1], taken)
@@ -588,12 +589,8 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
                 for pair in pairs:
                     lifted.add(pair)
             current, waits = _return_counted_prefix(batch, lifted, current, target, actual, lambda held: level(held.taken), measure), True
-        rest = [entry for entry in added if entry[0][0] not in ("F3", "F5l", "F5", "F5a")] if waits and not fits else added
-        current = restore(snapshot, table, taken, rest, target, current, level, measure, price)
-        for ident in [i for step, i in taken.pairs if step == BESIDE and not {("F5l", i), ("F5", i)} & taken.pairs]:
-            taken.discard((BESIDE, ident))  # whole in my story again
-            current = None
-        return measure(level(taken)) if current is None else current
+        story = ("F3", "F5l", "F5", "F5a") if waits and not fits else ("F5l",) if apart else ()  # whole only beside the talk
+        return restore(snapshot, table, taken, [entry for entry in added if entry[0][0] not in story], target, current, level, measure, price)
 
 
 def work_room_replies(snapshot, table):
@@ -683,6 +680,13 @@ def beside(snapshot):
     return [(BESIDE, r["id"]) for r in sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", ())))
             if r.get("kind") in ("page", "part", "telling", "account") and not r.get("told_by") and r.get("text", "").strip()
             ] if snapshot.holds("story") and snapshot.holds("marks") else []  # ``_room_parts`` draws nothing without the marks
+
+
+def beside_held(table, old, floor):
+    """What a view held whole beside the talk (``old``) and a walk may take from there: all of it, or, where the walk stops at my
+    tellings (``floor``), what my story also holds by one: of any other record that whole text is the only one in view."""
+    return [(step, i) for step, i in old if step == BESIDE and (
+        floor is None or ("F5", i) not in old and table.stages["F5l", i] in floor)]
 
 
 def last_forms(snapshot):

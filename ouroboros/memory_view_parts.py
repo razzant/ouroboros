@@ -59,7 +59,7 @@ def beside_text(snapshot, told, whole, part):
     for entry in standing_story(snapshot)[4]:
         if entry["id"] in told:
             quotes = tuple(f"quote:{entry['id']}:{n}" for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human")
-            lines.extend(part(whole(entry, quotes), "story_record", [entry]))
+            lines.extend(part(whole(entry, quotes), "account" if entry["kind"] == "account" else "story_record", [entry]))
     return "\n".join(lines)
 
 

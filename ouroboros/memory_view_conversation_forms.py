@@ -38,7 +38,8 @@ def _owner_line(word, gone):
     """``(line, form)`` of my human's message elsewhere: whole, by its first words or by its address, as ``gone`` names it."""
     if "bare:" + word["id"] in gone:
         return owner_pointer(word), "address"
-    return (owner_opening(word), "opening") if word["id"] in gone else (word["line"], "whole")
+    opening = owner_opening(word) if word["id"] in gone else ""
+    return (opening, "opening") if opening else (word["line"], "whole")
 
 
 def _by_room(rooms, gone, emit, named=True):

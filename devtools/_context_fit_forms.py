@@ -44,7 +44,7 @@ def view_counts(snapshot, level):
     lined = {g["key"] for g in snapshot.conversations if conv.group_form(g, gone) or g["key"] in gone.get("F6a", ())}
     rooms = [(group, item) for group in snapshot.conversations for item in group['rooms']]
     words = [(group, word) for group, item in rooms for word in item['words']]
-    hidden = lambda group, word: (word['id'] in gone.get('F7', ()) if word['owner_side'] and not word.get('again')
+    hidden = lambda group, word: ({word['id'], 'bare:' + word['id']} & gone.get('F7', set()) if word['owner_side'] and not word.get('again')
                                   else group['key'] in lined or word['id'] in gone.get('F6w', ()) or 'bare:' + word['id'] in gone.get('F6w', ()))
     summary = lambda line: '— summary: «' in line or '; «' in line
     early = [item for item in room.get('lane2', ()) if item['first'] in gone.get('F1', ())]
