@@ -1,15 +1,16 @@
 /**
  * The subagent map (docs/DESIGN.md §5 "The subagent map"): the A2 fork, drawn in a
  * root work's card over its real helper cards. Beside the root's words, which flow around it (under its foot on a
- * narrow card), its team forks from the team's centre token in thin curves to at most four named rows; the member the
- * reader picks is read under the card in its own card, the one record with its Details, Reviews, Reply and controls,
- * while the root and its controls stay.
+ * narrow card), its team forks from the team's centre token in thin curves to at most four rows, a larger team's last
+ * one standing for everyone it does not name; the member the reader picks is read under the card in its own card, the
+ * one record with its Details, Reviews, Reply and controls, while the root and its controls stay.
  * A lead picked heads its own fork, a leaf is read among its siblings, and Back, Root and its parent lead up again. The
  * team's door, `Team N` first among the root's commands, opens its list in place of the fork at the card's whole width
  * (task_map_roster.js); the way back keeps the list's field, scroll and keyboard.
  *
- * The map owns places and drawing only: what a token says is read from the member's own record (task_map_facts.js),
- * which members stand and how a curve runs from the pure parts (task_map_layout.js). Every card stays in the DOM where
+ * The map owns places and drawing only: what a member says is read from its own record (task_map_facts.js), which
+ * members stand and how a curve runs from the pure parts (task_map_layout.js), and a row is written by task_map_rows.js:
+ * words that change alone go straight into it (`sayRows`). Every card stays in the DOM where
  * chat.js keeps it, so counting, hydration and completion read every member whatever is in view. A member card's place
  * (`data-map-place`): `plate` the selected one; `path` its ancestors below the root, which give their place to it
  * (style.css); `off` everyone else.
@@ -24,9 +25,10 @@
  * the team it draws and its rows their places while their reader can see them, and states change on them. A settled
  * tree whose root is closed waits behind its Team door; the reader's own opening holds until their next gesture.
  */
-import { front, frontChanged, forkPath, mapTree, teamOwner } from './task_map_layout.js';
-import { factsOf, memberLine, metaHtml, stateOf, teamCounts, tokenHtml } from './task_map_facts.js';
+import { front, frontChanged, forkPath, inTeamOrder, mapTree, rowsFor, teamOwner } from './task_map_layout.js';
+import { factsOf, memberLine, teamCounts, tokenHtml, urgentOf, wordsOf } from './task_map_facts.js';
 import { createRoster } from './task_map_roster.js';
+import { createRows, rowKey } from './task_map_rows.js';
 import { ensureLiveActionsEl } from './chat_activity.js';
 import { afterHold, holdPress, isSubagentCard, repaintMappedLine } from './task_phase_chip.js';
 import { paintConvertDoor } from './work_portal.js';
@@ -39,13 +41,15 @@ import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { renderBackControl } from './page_header.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { fmt, tr } from './i18n.js';
-import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
+import { escapeHtmlAttr } from './utils.js';
 
 const WATCHED = ['data-finished', 'data-expanded', 'data-subagent', 'data-subagent-role', 'data-phase', 'data-shape', 'data-hue', 'hidden',
     'aria-label',   // a chip's accessible words (task_phase_chip.js): the owner's move is said there
     'aria-expanded'];   // a popup's trigger: its popup closing lets go of the card (pressed)
-// The parts of a card a token says: its chip, its name, its line and its model's own row (card_model.js).
+// The parts of a card a token says: its chip, its name, its facts and its model's own row (card_model.js); and the line
+// its row says, whose change alone is no paint (sayRows).
 const SAID = '.chat-live-phase, .chat-live-title, .chat-live-meta, .chat-live-model';
+const SPOKEN = '.chat-live-activity';
 const ENTER = 260, STAGGER = 14;   // a fork's newcomer enters beside its curve, one after another (the owner's A2)
 // A host without frames or observers (a test's DOM) still renders and closes the chat; the map then simply holds still.
 const cancelFrame = (id) => { if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id); };
@@ -88,24 +92,24 @@ const faceOf = (root) => { root.paintMeta?.(); repaintMappedLine(root); paintCon
 /**
  * One chat instance's maps. `records` are its live card records; `write(fn, options)` its reading owner's write and
  * `claim()` its way to take the reading place for the reader's own move; `hydrate` the settled card reader a member shown
- * again may need (settled_card.js); `surface(node)` what else a navigation landing on `node` opens (a tucked deck);
+ * again may need (settled_card.js); `teamOf(id)` the ids of a card's own team in its order, those with no card here too;
+ * `surface(node)` what else a navigation landing on `node` opens (a tucked deck);
  * `disclose(record)` the reader's own opening of a folded card (a member a landing lies inside, or the successor whose
  * history holds an earlier episode's team); `agentModel(record)` the model its card's line reads; `feed` its own feed,
  * where a press on a card is taken.
  */
 export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}, hydrate = () => {}, surface: deck = () => null,
-    disclose = () => {}, agentModel = (r) => r?.agentModel || '', feed = null }) {
+    disclose = () => {}, agentModel = (r) => r?.agentModel || '', teamOf = () => [], feed = null }) {
     const instances = new Map();   // root container → its map
     const waiting = new Map();     // a released map's pick by its root's id, until a map takes that card in (release)
     let destroyed = false, picks = 0;   // picks: the order of the reader's picks, so a map taken in keeps the newest
 
-    // ---- members: the real cards under a root, in order of appearance ------------------------------------------------
+    // ---- members: the real cards under a root, each team in its own order --------------------------------------------
     function collect(I) {
         const out = [], seen = new Set();
         const walk = (box, parentId, depth) => {
             if (!box || depth > 64) return;
-            for (const card of box.children) {
-                if (!isSubagentCard(card)) continue;
+            for (const card of inTeamOrder(Array.from(box.children).filter(isSubagentCard), teamOf(parentId), (c) => c.dataset.taskId)) {
                 const id = card.dataset.taskId, record = records.get(id);
                 if (!id || seen.has(id) || !record) continue;
                 seen.add(id);
@@ -136,14 +140,14 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         el.append(roster.el);
         Object.assign(I, { el, bar: q('.task-map-bar'), page: q('.task-map-page'), head: q('.task-map-head'), back: q('.task-map-head > [data-back]'),
             up: q('[data-root]'), parent: q('[data-parent]'), lead: q('.task-map-lead'), fork: q('.task-map-fork'), wires: q('.task-map-wires'),
-            hub: q('.task-map-hub'), rows: q('.task-map-rows'), roster, rowEls: new Map(), lit: '' });
+            hub: q('.task-map-hub'), rows: createRows(q('.task-map-rows')), roster, lit: '' });
         el.addEventListener('click', (e) => onClick(I, e));
         el.addEventListener('keydown', (e) => onKeys(I, e));
         // A pointer over a row (not a finger) and the keyboard on one light its curve, as the pressed row's is lit.
-        el.addEventListener('pointerover', (e) => { if (e.pointerType !== 'touch') light(I, e.target.closest?.('.task-map-row')?.dataset.member); });
-        el.addEventListener('pointerleave', () => light(I, I.rows.contains(document.activeElement) ? document.activeElement.dataset.member : ''));
-        el.addEventListener('focusin', (e) => light(I, e.target.closest?.('.task-map-row')?.dataset.member));
-        el.addEventListener('focusout', (e) => { if (!I.rows.contains(e.relatedTarget)) light(I, ''); });
+        el.addEventListener('pointerover', (e) => { if (e.pointerType !== 'touch') light(I, rowKey(e.target)); });
+        el.addEventListener('pointerleave', () => light(I, I.rows.el.contains(document.activeElement) ? rowKey(document.activeElement) : ''));
+        el.addEventListener('focusin', (e) => light(I, rowKey(e.target)));
+        el.addEventListener('focusout', (e) => { if (!I.rows.el.contains(e.relatedTarget)) light(I, ''); });
         if (globalThis.ResizeObserver) {
             // The curves follow the fork's own size (a card that grows, a wrap of a row's words); a motion draws its own. A
             // card that crossed the width where its words flow around the fork takes the map's other seat on its next frame,
@@ -166,7 +170,7 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         I.el?.remove();
         I.team?.remove();
         // What the gone nodes held goes with them: a map mounted again draws its list and curves anew.
-        Object.assign(I, { el: null, team: null, rowEls: new Map(), held: null, listed: '', wiresHtml: '', band: false });
+        Object.assign(I, { el: null, team: null, rows: null, held: null, listed: '', wiresHtml: '', band: false });
         delete I.box.dataset.map;
         if (root?.root?.dataset.taskMap) { delete root.root.dataset.taskMap; faceOf(root); }
     }
@@ -234,13 +238,26 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         return Boolean(el.classList?.contains('chat-live-card') || el.closest?.('.chat-live-phase'));
     }
 
+    const spoken = (m) => Boolean((m.target.nodeType === 1 ? m.target : m.target.parentElement)?.closest?.(SPOKEN));
+    // A member's words changed: its row says them where it stands, at once and under a hold too, for no box depends on
+    // them. An ending waits for its paint, which says how it ended.
+    function sayRows(I) {
+        I.rows?.speak((id) => {
+            const n = I.T.by.get(id), record = records.get(id);
+            return n && record && n.live === (record.root?.dataset.finished !== '1') ? Object.assign(n, wordsOf(record)) : null;
+        });
+    }
+
     function observe(I, root) {
         I.mo?.disconnect();
         if (I.observed?.summaryButtonEl) I.ro?.unobserve(I.observed.summaryButtonEl);
         I.observed = root;
         if (root?.summaryButtonEl) I.ro?.observe(root.summaryButtonEl);
         if (typeof MutationObserver !== 'function') return;
-        I.mo = new MutationObserver((list) => { if (list.some((m) => relevant(I, m))) schedule(I, 'live'); });
+        I.mo = new MutationObserver((list) => {
+            if (list.some((m) => relevant(I, m))) schedule(I, 'live');
+            if (list.some(spoken)) sayRows(I);
+        });
         I.mo.observe(I.box, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: WATCHED });
         if (root?.root) I.mo.observe(root.root, { attributes: true, attributeFilter: ['data-finished', 'data-expanded', 'data-subagent', 'data-portal', 'hidden'] });
         // Its chip, its name and its foot, where its line, its model fact and its commands stand (card_model.js): the
@@ -369,9 +386,12 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         const rootFacts = factsOf(root, agentModel, tr('task.map.root', 'Root'));
         const list = [{ id: I.rootId, parent: null, ...rootFacts }];
         for (const m of found) list.push({ id: m.id, parent: m.parentId, ...factsOf(m.record, agentModel) });
-        const previous = I.T, T = (I.T = mapTree(list, rootFacts.name));
+        const previous = I.T, T = (I.T = mapTree(list, rootFacts.name, teamOf));
         // A namesake reads apart by its number wherever the map names it, the first keeping its name (mapTree twin).
-        for (const n of T.nodes) { const k = T.twin(n.id); if (k) n.name = fmt('{name} ({n})', { name: n.name, n: k }); }
+        for (const n of T.nodes) {
+            const k = T.twin(n.id), own = n.name;
+            if (k) n.tail = (n.name = fmt('{name} ({n})', { name: own, n: k })).slice(own.length);
+        }
         // A member gone takes the reader to the nearest one still standing above it; a list's owner gone, to the root's.
         if (!T.size.has(I.sel)) I.sel = I.selParent && T.size.has(I.selParent) ? I.selParent : I.rootId;
         const lostTeam = I.view === 'team' && !I.whole && !T.kids(I.owner).length;
@@ -498,9 +518,8 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
     // are the door's description (its list says them again).
     function teamDoor(I, root, own) {
         const T = I.T, f = T.by.get(I.view === 'team' ? I.owner : I.forkOf) || T.root;
-        const whole = I.view === 'team' ? I.whole : f === T.root, n = whole ? T.nodes.length - 1 : T.kids(f.id).length;
-        const counts = teamCounts(whole ? T.below(T.root.id) : T.kids(f.id));
-        const urgent = counts.find((c) => c.key === 'owner' || c.key === 'failed');
+        const whole = I.view === 'team' ? I.whole : f === T.root, n = T.count(whole ? T.root.id : f.id, whole);
+        const counts = teamCounts(whole ? T.below(T.root.id) : T.kids(f.id)), urgent = urgentOf(counts);
         const host = (own && ensureLiveActionsEl(root)) || I.bar;
         if (!I.team) {
             I.team = document.createElement('button');
@@ -529,18 +548,6 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
     }
 
     // ---- the fork -----------------------------------------------------------------------------------------------------
-    // A row's line under its name: a live member's state word and model, a settled one's model with its outcome said
-    // first unless it is a plain Done (its chip's typed phase: Done with warnings says itself); the executor before the
-    // model where two rows would read alike.
-    function lineOf(n, twin) {
-        const model = n.model || (n.live && n.harnessWords) || n.modelWords;
-        const plain = !n.live && stateOf(n.view) === 'done' && n.phase === 'done';
-        return [plain ? '' : n.word, twin && n.model && n.harnessName ? `${n.harnessName} · ${model}` : model].filter(Boolean);
-    }
-    function budsHtml(T, n) {
-        const kids = T.kids(n.id);
-        return kids.length ? `<span class="task-map-buds" aria-hidden="true"><span>${'<i class="task-map-bud"></i>'.repeat(Math.min(4, kids.length))}</span>${kids.length}</span>` : '';
-    }
     // Read visibility only when ranking changed, before this paint writes. Scrolling itself is no reason to reorder.
     function forkAway(I) {
         if (!I.el || I.el.hidden || I.page.hidden || I.flying || I.focusTo) return false;
@@ -551,11 +558,12 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         const box = I.el.getBoundingClientRect(), view = feed.getBoundingClientRect();
         return box.bottom > box.top && view.bottom > view.top && (box.bottom <= view.top || box.top >= view.bottom);
     }
+    // A team grown past its rows gives the last of them to More, so whom the others name is chosen afresh.
     function forkRows(I, fork, how, previous) {
-        const T = I.T, group = T.kids(fork.id);
-        const kept = I.held?.owner === fork.id ? I.held : null;
+        const T = I.T, group = T.kids(fork.id), count = rowsFor(T.count(fork.id));
+        const kept = I.held?.owner === fork.id && I.held.ids.length <= count ? I.held : null;
         const rerank = kept && how.kind === 'live' && frontChanged(previous, T, fork.id, I.sel) && forkAway(I);
-        const shown = front(T, group, I.sel, rerank ? null : kept?.ids);
+        const shown = front(T, group, I.sel, rerank ? null : kept?.ids, count);
         I.held = { owner: fork.id, ids: shown.map((n) => n.id) };
         return shown;
     }
@@ -590,46 +598,22 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         } else {
             if (I.hub.dataset.member !== f.id) I.hub.dataset.member = f.id;
             if (I.hub.dataset.hub != null) delete I.hub.dataset.hub;
-            say(I.hub, 'aria-label', [f === T.root ? fmt('Root: {name}', { name: nameOf(T, f) }) : f.name, memberLine(f, T, true)].filter(Boolean).join(' — '));
+            say(I.hub, 'aria-label', [f === T.root ? fmt('Root: {name}', { name: nameOf(T, f) }) : f.name, memberLine(f, T)].filter(Boolean).join(' — '));
             say(I.hub, 'aria-pressed', 'false');
         }
         // The root's own token is its card's (Reply there is about the root); any other centre is a pick (MAP_PICK).
         const kind = f === T.root ? 'root' : current ? 'hub' : 'member';
         if (I.hub.dataset.kind !== kind) I.hub.dataset.kind = kind;
         say(I.fork, 'aria-label', f === T.root ? tr('task.map.label', 'Subagent map') : fmt('Team of {name}', { name: f.name }));
-        // The rows: what stood keeps its place while the reader may see it; the chosen member always stands.
-        const lines = shown.map((n) => lineOf(n, false).join(' · ')), seen = new Map();
-        shown.forEach((n, i) => { const k = `${n.name}|${lines[i]}`; seen.set(k, (seen.get(k) || 0) + 1); });
-        let at = I.rows.firstElementChild;
-        const keep = new Set();
-        shown.forEach((n, i) => {
-            let b = I.rowEls.get(n.id);
-            if (!b) {
-                b = document.createElement('button');
-                b.type = 'button'; b.className = 'task-map-row'; b.dataset.member = n.id; b.dataset.kind = 'member';
-                I.rowEls.set(n.id, b);
-            }
-            keep.add(n.id);
-            const line = lineOf(n, seen.get(`${n.name}|${lines[i]}`) > 1);
-            const kids = T.kids(n.id), sig = [n.sig, n.name, line.join(' · '), kids.map((k) => `${k.view.shape}.${k.view.hue}`).join(',')].join('|');
-            if (b.dataset.sig !== sig) {
-                b.innerHTML = `${tokenHtml(n)}<span class="task-map-words"><span class="task-map-name">${escapeHtmlText(n.name)}</span>`
-                    + `${metaHtml(line)}</span>${budsHtml(T, n)}`;
-                // Buds: the first members of its own team by their marks (status_mark.js paints them, standing at rest too).
-                const buds = b.querySelectorAll('.task-map-bud');
-                front(T, kids).forEach((k, j) => paintStatusMark(buds[j], k.view, { stands: true }));
-                b.dataset.sig = sig;
-                say(b, 'aria-label', [n.name, memberLine(n, T, true)].filter(Boolean).join(' — '));
-            }
-            say(b, 'aria-pressed', String(n.id === I.sel));
-            if (at !== b) I.rows.insertBefore(b, at); else at = at.nextElementSibling;
-        });
-        for (const [id, b] of I.rowEls) {
-            if (keep.has(id)) continue;
-            if (b === document.activeElement) I.focusTo = I.focusTo || (I.rowEls.has(I.sel) && keep.has(I.sel) ? `f:${I.sel}` : 'hub');
-            b.remove(); I.rowEls.delete(id);
+        // The rows: what stood keeps its place while the reader may see it; the chosen member always stands. More stands
+        // for the rest of the set its list opens (teamDoor), so the names and its number make the door's.
+        const whole = f === T.root, named = new Set(shown);
+        const rest = shown.length < T.count(f.id) && { n: T.count(f.id, whole) - shown.length,
+            members: (whole ? T.below(f.id) : T.kids(f.id)).filter((n) => !named.has(n)) };
+        if (I.rows.paint(T, shown, { sel: I.sel, rest })) {
+            I.focusTo ||= rest ? 'more' : I.rows.get(I.sel) ? `f:${I.sel}` : 'hub';
         }
-        if (I.lit && !keep.has(I.lit)) I.lit = '';
+        if (I.lit && !I.rows.get(I.lit)) I.lit = '';
     }
 
     // The curves, from the centre token to each row's, in the fork's own pixels (a scaled card is undone): computed in
@@ -639,10 +623,7 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         const box = I.fork.getBoundingClientRect(), k = I.fork.offsetWidth ? box.width / I.fork.offsetWidth || 1 : 1;
         const mid = (el) => { const r = el.getBoundingClientRect(); return { x: (r.left + r.width / 2 - box.left) / k, y: (r.top + r.height / 2 - box.top) / k }; };
         const a = mid(I.hub.firstElementChild);
-        return [...I.rows.children].map((b) => {
-            const t = b.firstElementChild;
-            return t ? `<path data-for="${escapeHtmlAttr(b.dataset.member)}" d="${forkPath(a, mid(t))}"></path>` : '';
-        }).join('');
+        return [...I.rows.el.children].map((b) => `<path data-for="${escapeHtmlAttr(rowKey(b))}" d="${forkPath(a, mid(b.firstElementChild))}"></path>`).join('');
     }
     function drawWires(I, html) {
         if (!I.el) return;
@@ -733,8 +714,8 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
     }
 
     // ---- the reader's moves -------------------------------------------------------------------------------------------
-    // A control by its key (`hub`, `team`, `back`, `root`, `parent`, `f:<id>` a fork row, or the list's own:
-    // task_map_roster.js), and back.
+    // A control by its key (`hub`, `team`, `back`, `root`, `parent`, `f:<id>` a member's row, `more` the last one, or the
+    // list's own: task_map_roster.js), and back.
     function control(I, key) {
         // A folded fork's old row can still be mounted, but its Team door is the only visible landing.
         if (key === 'team' || I.compact) return I.team;
@@ -745,8 +726,9 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         if (key.startsWith('f:')) {
             const id = key.slice(2);
             if (I.view === 'team') return I.roster.control(`r:${id}`) || I.roster.start();
-            return I.rowEls.get(id) || (I.hub.dataset.hub === id || I.hub.dataset.member === id ? I.hub : null) || control(I, 'hub');
+            return I.rows.get(id) || (I.hub.dataset.hub === id || I.hub.dataset.member === id ? I.hub : null) || control(I, 'hub');
         }
+        if (key === 'more' && I.view !== 'team') return I.rows.get(key) || control(I, 'hub');
         return I.roster.control(key) || (I.view === 'team' ? I.roster.start() : I.hub);
     }
     function keyOf(I, node) {
@@ -755,7 +737,8 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         if (!I.el.contains(node)) return '';
         if (I.roster.el.contains(node)) return I.roster.keyOf(node);
         if (node === I.hub) return 'hub';
-        if (node.closest('.task-map-row')) return `f:${node.closest('.task-map-row').dataset.member}`;
+        const row = rowKey(node);
+        if (row) return row === 'more' ? row : `f:${row}`;
         return node === I.up ? 'root' : node === I.parent ? 'parent' : node.closest('[data-back]') ? 'back' : '';
     }
     // The control the reader lands on with a member: its own fork's centre where it leads a team, else its row.
@@ -841,11 +824,12 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         if (id === I.sel && I.view !== 'team' && (I.forkOf === id || !I.T.kids(id).length)) { unwind(I); return; }
         go(I, { sel: id, view: 'fork' }, '', from);
     }
-    function onTeam(I) {
+    // The list of the team the fork draws, opened by its door or by its last row (`from`), where the way back returns.
+    function onTeam(I, from = I.team) {
         if (!I.T || I.disposed) return;
         if (I.view === 'team') { unwind(I); return; }
         const f = I.T.by.get(I.forkOf) || I.T.root;
-        go(I, { view: 'team', owner: f.id, whole: f === I.T.root }, '', I.team);
+        go(I, { view: 'team', owner: f.id, whole: f === I.T.root }, '', from);
     }
     function onRoster(I, kind, value, from) {
         if (kind === 'back') unwind(I);
@@ -855,12 +839,12 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
     function onClick(I, ev) {
         const t = ev.target;
         if (!t?.closest || I.roster.el.contains(t)) return;   // the list answers its own presses (onRoster)
-        const b = t.closest('[data-back], [data-root], [data-parent], [data-hub], [data-member]');
+        const b = t.closest('[data-back], [data-root], [data-parent], [data-hub], [data-member], [data-kind="more"]');
         if (!b || !I.el.contains(b) || !I.T) return;
         if (b.hasAttribute('data-back')) unwind(I);
         else if (b.hasAttribute('data-root')) unwind(I, true);
         else if (b.hasAttribute('data-parent')) pick(I, I.T.up(I.T.by.get(I.sel))?.id, b);
-        else if (b.dataset.hub) { const f = I.T.by.get(b.dataset.hub); if (f) go(I, { view: 'team', owner: f.id, whole: f === I.T.root }, '', b); }
+        else if (b.dataset.kind === 'more' || b.dataset.hub) onTeam(I, b);
         else pick(I, b.dataset.member, b);
     }
     function onKeys(I, ev) {
@@ -871,7 +855,7 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
             return;
         }
         // The arrows walk the fork's rows and its centre; they only move the keyboard, a press picks.
-        const rows = [...I.rows.children], i = rows.indexOf(ev.target.closest?.('.task-map-row'));
+        const rows = [...I.rows.el.children], i = rows.indexOf(ev.target.closest?.('.task-map-row'));
         const to = ev.target === I.hub ? { ArrowRight: rows.find((b) => b.getAttribute('aria-pressed') === 'true') || rows[0] }[ev.key]
             : i < 0 ? null : { ArrowDown: rows[i + 1], ArrowUp: rows[i - 1], ArrowLeft: I.hub, Home: rows[0], End: rows[rows.length - 1] }[ev.key];
         if (!to) return;
@@ -977,7 +961,6 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         retranslate() {
             for (const I of instances.values()) {
                 if (!I.el || I.disposed) continue;
-                I.rowEls.forEach((b) => { delete b.dataset.sig; });
                 delete I.hub.dataset.sig;
                 I.roster.retranslate();
                 paintConvertDoor(records.get(I.rootId));   // its root's glyph door is named in words too (work_portal.js)

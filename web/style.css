@@ -4292,7 +4292,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 /* The subagent map (DESIGN §5 "The subagent map", task_map.js; A2 fork): beside a root's
-   words (under them on a narrow card) its team forks from the team's centre token in thin curves to at most four named
+   words (under them on a narrow card) its team forks from the team's centre token in thin curves to at most four
    rows, and the member the reader picks is read under the card in its own card. The map gives each member card a
    place: `plate` the picked one, `path` its ancestors (only their child containers stay, so the plate keeps its
    nesting), `off` the rest. Every card stays in the DOM, so counting, hydration and completion read the whole team; a
@@ -4499,21 +4499,47 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     --tk: 28px;
 }
 .task-map-words { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--task-map-tight-gap); min-width: 0; }
-/* A member's name is its card's in two lines at most (its accessible name says it whole); under it its state, executor
-   and model, each part whole on a line while it fits. */
-.task-map-name {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    overflow: hidden;
-    overflow-wrap: anywhere;
+/* A member's name is its card's in two lines at most (its accessible name says it whole). A row keeps the end that tells
+   namesakes apart (a short id, a number) out of that cut. */
+.task-map-name,
+.task-map-tail {
     font-size: var(--type-body);
     font-weight: 500;
     line-height: var(--line-title);
     color: var(--text-primary);
     transition: var(--motion-tone);
 }
+.task-map-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    min-width: 0;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
+.task-map-named { display: flex; align-items: flex-end; min-width: 0; }
+.task-map-tail { flex: none; white-space: pre; }
+/* Under a row's name, one line (task_map_rows.js): what the member said last, cut where the line ends, and its model at
+   that end. It is one line high whatever it says, words or none, so no row moves while its member talks, stands or ends.
+   The words keep half of it; a model that does not fit whole beside them goes to a second line, which is never seen. */
+.task-map-line {
+    display: flex;
+    flex-flow: row wrap;
+    align-content: flex-start;
+    column-gap: var(--space-3);
+    block-size: calc(1em * var(--line-meta));
+    overflow: hidden;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.task-map-said { flex: 1 1 50%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.task-map-model { flex: none; }
+.task-map-model:empty { display: none; }
+/* In the list under it its state, executor and model, each part whole on a line while it fits. */
 .task-map-meta,
 .task-map-from {
     color: var(--text-meta);
@@ -4533,8 +4559,9 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 /* The rows' lines stand on whole pixels, so a row arriving above the reader moves the feed by whole pixels, which every
    engine's scroll keeps exactly (a WebKit scroll offset is whole). */
 @supports (line-height: round(1em, 1px)) {
-    .task-map-name { line-height: round(1em * var(--line-title), 1px); }
-    :is(.task-map-meta, .task-map-from) { line-height: round(1em * var(--line-meta), 1px); }
+    :is(.task-map-name, .task-map-tail) { line-height: round(1em * var(--line-title), 1px); }
+    :is(.task-map-line, .task-map-meta, .task-map-from) { line-height: round(1em * var(--line-meta), 1px); }
+    .task-map-line { block-size: round(1em * var(--line-meta), 1px); }
 }
 /* A row's buds: the first members of its own team by their marks' colours and shapes (status_mark.js paints them),
    then how many it leads. */
@@ -4552,6 +4579,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     line-height: var(--line-meta);
     font-variant-numeric: tabular-nums;
 }
+.task-map-buds:empty { display: none; }
 .task-map-buds > span {
     display: flex;
     flex-wrap: wrap;
@@ -4585,6 +4613,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     transition: var(--motion-tone);
 }
 .task-map-mark { width: 50%; height: 50%; fill: currentColor; }
+/* `+N`: everyone a larger team's fork does not name. */
+.task-map-rest { font-size: var(--type-meta); font-weight: 600; line-height: var(--line-meta); font-variant-numeric: tabular-nums; }
 .task-map-ring { position: absolute; inset: 0; display: none; width: 100%; height: 100%; pointer-events: none; }
 .task-map-ring circle { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 3.4 3.1; }
 /* Only the request names this executor's model, or nothing does yet: an unlit token, its words say which. */
@@ -4636,7 +4666,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 :is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token > .task-map-ring {
     display: none;
 }
-:is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { color: var(--tone-crimson-word); }
+:is(.task-map-row, .task-map-member)[aria-pressed="true"] :is(.task-map-name, .task-map-tail) { color: var(--tone-crimson-word); }
 :is(.task-map-row, .task-map-hub):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .task-map-member:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 
@@ -4703,9 +4733,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 .task-map-member > .ui-door-sign { color: var(--text-meta); }
 
-/* A narrow card: the centre heads its rows at their start edge, its token in line with the words above. */
+/* A narrow card: the centre heads its rows at their start edge, its token in line with the words above, and a row's line
+   is all its member's words: the model stands on the card a press opens. */
 @container livecard (max-width: 560px) {
     .task-map-hub { align-self: start; margin-inline-start: var(--task-map-hub-narrow-shift); }
+    .task-map-model { display: none; }
 }
 /* System colours drop fills: the member read and the centre stand in the highlight, a bud in the text colour, and the
    member read underlines its name. */
@@ -4720,7 +4752,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     :is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { text-decoration: underline; }
 }
 @media (prefers-reduced-motion: reduce) {
-    .task-map-token, .task-map-name, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }
+    .task-map-token, .task-map-name, .task-map-tail, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }
 }
 
 /* The one narrow-column rule: any chat column of 620px or less (a phone, a
