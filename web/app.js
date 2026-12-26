@@ -1446,16 +1446,16 @@ ws.on('close', () => {
 ws.on('projects_changed', (msg) => {
     const cid = Number(msg && msg.chat_id) || 0;
     if (cid) state.projectChatIds.add(cid);
-    const openId = navState.activeProjectId;
-    const navigation = projectNavigationGeneration;
+    const openId = navState.activeProjectId, room = projectInstances.get(openId);
     if (openId) {
         // A complete-list refresh may not include the open room. Re-read its exact registry row so a deletion started
-        // elsewhere cannot leave a panel with a title for a room that no longer exists. Read failures keep the panel:
-        // an unavailable answer is not proof of deletion.
+        // elsewhere cannot leave a panel with a title for a room that no longer exists. Read failures keep the panel, an
+        // answer without its list too: neither proves a deletion. The answer is about this room, so it holds while the
+        // very same room is the open one, whatever else was navigated meanwhile.
         void apiClient.projectById(openId).then((data) => {
             const row = projectAnswer(openId, data);
-            if (navigation !== projectNavigationGeneration || navState.activeProjectId !== openId) return;
-            if (!row || row.lifecycle === 'deleting') closeProjectPanel();
+            if (navState.activeProjectId !== openId || projectInstances.get(openId) !== room) return;
+            if (row?.lifecycle === 'deleting' || (Array.isArray(data?.projects) && !data.projects.length)) closeProjectPanel();
         }).catch(() => {});
     }
     refreshProjectsNav();
