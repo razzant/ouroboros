@@ -272,6 +272,8 @@ test('only a forward jump without a named row lands at the top; vetoes, map choi
     assert.deepEqual(calls.splice(0), ['show'], 'reopening the same place is not a forward jump');
     await nav.go('project:nova', commit);
     assert.deepEqual(calls.splice(0), ['show'], 'a Project lands its own room; what was scrolled in Main beside it stays');
+    await nav.go('chat', commit);
+    assert.deepEqual(calls.splice(0), ['show'], 'nor is Main turned to its top: a long draft and a wide block stand where they were read');
     allow = false;
     await nav.go('skills', commit);
     assert.deepEqual(calls, []);

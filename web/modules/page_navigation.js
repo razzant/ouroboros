@@ -91,8 +91,8 @@ export function createPageNavigation({ layers, page = () => 'chat', capture, can
             if (left && !map && isRoom(key) && !isRoom(page())) origin = takeReturns(origin);
             commit(turn);
             turn();
-            // A Project's room lands by itself, and Main, the page still active beside it, is not where the jump led.
-            if (!map && (left || !owes) && !row && !resume && !key.startsWith('project:')) land();
+            // A room stands as it was left, its draft and a wide block's sideways place with it; who jumps there places what it needs.
+            if (!map && (left || !owes) && !row && !resume && !isRoom(key)) land();
         });
         skipped?.release?.();
         if (through && !id) origin.release?.();  // it came back where the first was pressed: nothing to return to
