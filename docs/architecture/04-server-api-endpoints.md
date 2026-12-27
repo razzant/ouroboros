@@ -50,6 +50,7 @@ The files under a table are in `gateway/` or beside it.
 | POST | `/api/onboarding/complete` | Saves the setup whole or not at all |
 | GET | `/api/onboarding/complete` | What became of it; `null` is unknown |
 | POST | `/api/onboarding/restart` | The one restart a first setup offers, into the access level it chose |
+| DELETE | `/api/onboarding/restart` | My human goes on without it, and it is offered no more |
 | POST | `/api/onboarding/subagents/preview` | Agents it proposes |
 | POST | `/api/onboarding/model-catalog` | Models it can offer |
 | POST | `/api/onboarding/connection/identity` | Whose account a typed token is |

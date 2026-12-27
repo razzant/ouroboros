@@ -328,15 +328,6 @@ def _has_started_agent_tasks() -> bool:
         return False
 
 
-def _work_has_begun() -> bool:
-    """Whether this process ever queued a task or began a turn, finished ones too: from then on a restart that nobody
-    pressed could stop somebody's work."""
-    from supervisor import active_activity, queue
-
-    return bool(_has_running_agent_tasks() or queue.QUEUE_SEQ_COUNTER_REF["value"]
-                or active_activity.get_direct_activity_registry().begun)
-
-
 async def _run_settings_writer(fn: Any, context: Any, body: Any) -> JSONResponse:
     """Run one settings WRITER endpoint body off the event loop, bounded.
 
