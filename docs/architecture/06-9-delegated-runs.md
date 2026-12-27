@@ -114,7 +114,7 @@ Code: `subagent_work_order.py`, `delegate_source_coverage.py` (orders that arriv
 
 **Waiting for a run is a sleep** (§6.8 "The model's own sleep"). `delegate_wait` wakes me when a chosen run ends or its linked Ouroboros is lost, when any of my runs asks something, when a helper I started ends or needs attention, for mail, a word of my human, a cancel or my deadline, and for one look I may plan ahead (`checkpoint_after_sec`). Progress is shown on the card and wakes nobody.
 
-**What a run says** reaches the card as the agent's words and proves nothing.
+**What a run says** reaches the card as the agent's words and proves nothing. On a helper's card its newest message is also the helper's line (§3.1).
 
 **When a run asks something,** I answer with `delegate_answer`, or pass the question up with `escalate`: from a helper to the nearest living task above it, from a root to my human. A question with a `timeout_at` lapses at that time, and the run goes on without an answer. An agent that cannot ask while it works is told to go on with an assumption; if it ends with `input_required`, I answer with a continuation.
 

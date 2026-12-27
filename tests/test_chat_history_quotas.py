@@ -169,7 +169,7 @@ def test_task_bound_skill_review_owners_use_the_progress_window(tmp_path, health
     }
     assert len(review_rows) == 4
     assert all(len(row["review_group"]["attempts"]) == 2 for row in review_rows)
-    assert payload["window"] == {"complete": False, "truncated_by": ["quota"]}
+    assert payload["window"] == {"complete": False, "truncated_by": ["quota"], "teams": {}}
 
     expanded = _run_full(tmp_path, {"n_progress": "10"})
     expanded_reviews = [
@@ -180,7 +180,7 @@ def test_task_bound_skill_review_owners_use_the_progress_window(tmp_path, health
     assert {row["presentation_owner_task_id"] for row in expanded_reviews} == {
         f"owner-{index}" for index in range(5)
     }
-    assert expanded["window"] == {"complete": True, "truncated_by": []}
+    assert expanded["window"] == {"complete": True, "truncated_by": [], "teams": {}}
 
 
 def test_legacy_skill_refs_fold_only_with_safe_root_and_skill(tmp_path, healthy_main):
@@ -604,7 +604,7 @@ def test_window_metadata_complete_when_everything_fits(tmp_path, healthy_main):
         encoding="utf-8",
     )
     window = _run_full(tmp_path, {})["window"]
-    assert window == {"complete": True, "truncated_by": []}
+    assert window == {"complete": True, "truncated_by": [], "teams": {}}
 
 
 def test_window_metadata_reports_quota_truncation(tmp_path, healthy_main):
@@ -677,14 +677,14 @@ def test_review_references_use_the_progress_window_without_consuming_telemetry(t
     assert [row["text"] for row in telemetry] == [
         "telemetry-1", "telemetry-2", "telemetry-3",
     ]
-    assert payload["window"] == {"complete": False, "truncated_by": ["quota"]}
+    assert payload["window"] == {"complete": False, "truncated_by": ["quota"], "teams": {}}
 
     expanded = _run_full(tmp_path, {"n_progress": "10"})
     assert len([
         row for row in expanded["messages"]
         if row.get("system_type") == "review_reference"
     ]) == 5
-    assert expanded["window"] == {"complete": True, "truncated_by": []}
+    assert expanded["window"] == {"complete": True, "truncated_by": [], "teams": {}}
     assert not [
         row for row in _run(tmp_path, {"n_progress": "0"})
         if row.get("system_type") == "review_reference"
@@ -716,7 +716,7 @@ def test_window_metadata_reports_quota_when_slice_cuts_only_system_rows(tmp_path
     (logs / "progress.jsonl").write_text("", encoding="utf-8")
 
     payload = _run_full(tmp_path, {"n_human": "3"})
-    assert payload["window"] == {"complete": False, "truncated_by": ["quota"]}
+    assert payload["window"] == {"complete": False, "truncated_by": ["quota"], "teams": {}}
     human = [m for m in payload["messages"] if not m.get("is_progress")]
     assert len(human) == 3  # the slice really dropped the two oldest system rows
 
@@ -746,7 +746,7 @@ def test_window_metadata_is_complete_when_the_read_reaches_the_oldest_archive(tm
     assert dialogue_import.run_dialogue_import(tmp_path)["state"] == "done"  # every archive is imported
 
     payload = _run_full(tmp_path, {})
-    assert payload["window"] == {"complete": True, "truncated_by": []}
+    assert payload["window"] == {"complete": True, "truncated_by": [], "teams": {}}
     assert payload["has_more"] is False
     texts = [m["text"] for m in payload["messages"]]
     assert {"archived-1", "archived-2", "archived-4", "live step"} <= set(texts)

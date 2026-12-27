@@ -4001,6 +4001,47 @@ test('a focused parent heading holds the earlier helper row that places it, even
     assert.equal(child.isConnected, false);
 });
 
+// The host's carrier names a helper no row of the newest page tells of and has no address of its own (CLIENT_CONTRACT §5).
+const quietHelper = (id, parent, ending = { task_phase: 'unfinished' }) => ({ task_id: id, ts: '', role: 'system', system_type: 'task_evidence', text: '',
+    is_progress: false, narration: false, delegation_role: 'subagent', subagent_task_id: id, parent_task_id: parent, root_task_id: 'A',
+    task_attempt: 1, last_line: `${id} said this`, last_line_at: '2026-09-12T11:00:00Z', ...ending });
+const quietPage = (rows, helpers, teams) => ({ ...page([...rows, ...helpers]), window: { complete: true, truncated_by: [], teams } });
+
+test('a helper only a carrier tells of leaves with the last row of its task\'s tree, and holds no card after that', async (t) => {
+    offScreenCards(t);
+    const said = (n) => row(`chat:${n}`, `A says ${n}`, { task_id: 'A', is_progress: true, narration: true });
+    const newest = (...rows) => quietPage(rows, [quietHelper('lead', 'A'), quietHelper('leaf', 'lead')], { A: ['lead'], lead: ['leaf'] });
+    const f = fixture(t, newest(said(10), said(11)));
+    await f.refresh();
+    const cards = ['A', 'lead', 'leaf'].map(id => walkCard(f.messages, id));
+    assert.ok(cards[0].contains(cards[1]) && cards[1].contains(cards[2]), 'each stands in its own lead\'s card');
+    await f.refresh(newest(said(11), said(12)));
+    assert.deepEqual(cards.map(card => card.isConnected), [true, true, true], 'its first row left: the task is still here');
+    await f.refresh(page([row('chat:20', 'The conversation went on')]));
+    assert.deepEqual(cards.map(card => card.isConnected), [false, false, false]);
+    assert.equal(liveCards(f).length, 0, 'no card of it stays behind');
+});
+
+test('a quiet helper stays while the page names it, though its working task has no row left there, and leaves with that page', async (t) => {
+    offScreenCards(t);
+    const done = { task_terminal_status: 'completed', outcome_phase: 'done', outcome_final: true };
+    const newest = (...rows) => quietPage(rows, [quietHelper('ended', 'A', done), quietHelper('open', 'A')], { A: ['ended', 'open'] });
+    // What such a page says of the task itself: evidence of its calls, with no address either.
+    const working = { task_id: 'A', ts: TS, role: 'system', system_type: 'task_evidence', text: '', is_progress: false, narration: false,
+        task_phase: 'unfinished', tool_evidence: { observations: [], coverage: { scope: 'task', complete: true } } };
+    const f = fixture(t, newest(row('chat:10', 'A says it hands out two checks', { task_id: 'A', is_progress: true, narration: true })));
+    await f.refresh();
+    f.instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
+        active_chat_activities: [{ activity_id: 'A', chat_id: 2, kind: 'managed_task', phase: 'working' }] }, Infinity, 1);
+    const cards = ['ended', 'open'].map(id => walkCard(f.messages, id));
+    for (const n of [20, 21]) {
+        await f.refresh(newest(row(`chat:${n}`, 'Another talk goes on'), working));
+        assert.deepEqual(['ended', 'open'].map(id => walkCard(f.messages, id)), cards, 'the very cards');
+    }
+    await f.refresh(page([row('chat:30', 'And on')]));
+    assert.deepEqual(cards.map(card => card.isConnected), [false, false]);
+});
+
 test('the middle episode\'s page leaving takes only its Details; the loaded one stays folded, returned ones fold back', async (t) => {
     offScreenCards(t);
     const pages = workPages([['C', 12]], [[['B', 11, 'C']], [['A', 10, 'B']]]);

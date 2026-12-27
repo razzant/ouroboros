@@ -13,6 +13,7 @@
  */
 import { paintCardModel } from './card_model.js';
 import { noteRouting } from './model_routing.js';
+import { memberWords } from './helper_words.js';
 import { adoptCardAttempt, selectCardAttempt } from './settled_card.js';
 import { syncStandardRetry } from './standard_retry.js';
 import { catalogChrome, fmt, tr, tx } from './i18n.js';
@@ -393,16 +394,27 @@ export function lineReason(work = {}) {
  *  its live episode says it. */
 export const returnsOn = (work) => work?.returns_on || work?.members?.states?.[work.episode?.task_id]?.returns_on || '';
 
+// What stands beside the work's word: why it waits (nothing where that only says the word again) and, where the monthly
+// limit holds it, when it goes on by itself.
+function reasonBeside(word, work) {
+    const first = lineReason(work);
+    const returns = first?.code === 'spending_limit' && !deadlineExpiredState(work) ? returnClause(returnsOn(work)) : '';
+    const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? ''
+        : returns ? tr('work.because.monthly_limit', 'Monthly limit reached') : reasonText(first);
+    return [said === word ? '' : said, returns];
+}
+
+// Why a helper stands, in words: what holds or queues it, '' for one that works. One nobody confirms gives no reason
+// (displayedMember).
+const standingCause = (member) => (member.activity === 'working' ? ''
+    : reasonBeside(activityWord(member), member).filter(Boolean).join(' · '));
+
 // `leave` the tails a root's subagent map says itself: its helpers on the fork and its Team door, its external runs on
 // the card's telemetry line (chat_activity.js renderLiveCardMeta; projectedCardView).
 const TEAM_TAILS = new Set(['helpers_running', 'delegated_running']), RUN_TAILS = new Set(['delegated_running']);
 const HELPER_TAILS = new Set(['helpers_running']);
 export function workLine(work = {}, word = activityWord(work), { leave = null } = {}) {
-    const first = lineReason(work);
-    const returns = first?.code === 'spending_limit' && !deadlineExpiredState(work) ? returnClause(returnsOn(work)) : '';
-    const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? ''
-        : returns ? tr('work.because.monthly_limit', 'Monthly limit reached') : reasonText(first);
-    const sentence = said === word ? '' : said;
+    const [sentence, returns] = reasonBeside(word, work), first = lineReason(work);
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';
     const tails = list(work.tails).filter((tail) => !leave?.has(tail?.code));
     return [sentence, pressed, returns, ...tailWords(tails), resumeAttemptClause(work.last_resume)]
@@ -612,6 +624,7 @@ export function resayCardWorkView(record) {
     // Only translate an existing view. A census, a portal or an unconfirmed episode may own the chip instead.
     const view = record.workView && projectedCardView(source, record.isSubagent, false);
     applyCardWorkLook(record, source, view);
+    if (record.isSubagent && record.standingCause) record.standingCause = standingCause(source);
 }
 
 // What waits in the work, said as the room says it: the chip's name names that, never only "something".
@@ -635,8 +648,8 @@ export function applyPortalWorkView(record, work, census) {
 /**
  * Each room card's view from one state: the current episode speaks its status and turn, and its `lead` is painted
  * from the episode or the activity row. A portal's cross-room phase is applied separately, with no model fact.
- * A nested card speaks for its own member. A live frame accepted since a read began (`livePhaseAt`) outranks the
- * read's silence, not an explicit member state, a recorded hold or a failed read.
+ * A nested card speaks for its own member, its newest saved words and why it stands included. A live frame accepted since
+ * a read began (`livePhaseAt`) outranks the read's silence, not an explicit member state, a recorded hold or a failed read.
  */
 export function applyCardWorkViews(records, state) {
     let changed = false;
@@ -698,13 +711,15 @@ export function applyCardWorkViews(records, state) {
         // Before the look stores this view: a requeue is read against the view it replaces (task_phase_chip.js).
         const startChanged = child && observeChildMember(record, view);
         changed = applyCardWorkLook(record, subject, view) || changed;
+        const said = child && Boolean(subject) && memberWords(record, subject);
         // A root's telemetry says the external runs its line leaves to a standing map (chat_activity.js).
         if (!child) followRuns(record);
         if (child) {
             const desired = desiredLiveCardPhase(record);
-            if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged) {
+            if (subject) record.standingCause = standingCause(subject);
+            if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged || said) {
                 changed = true;
-                record.paintMeta?.();  // its line's clock reads the chip and attempt it moved (chat_activity.js clockLabel)
+                record.paintMeta?.();  // its line's clock reads the chip, the attempt and the words it moved (chat_activity.js clockLabel)
             }
         }
     }

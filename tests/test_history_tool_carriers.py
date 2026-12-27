@@ -590,7 +590,8 @@ def test_only_a_childs_own_row_carries_its_in_room_parent(tmp_path, healthy_main
 def test_a_stop_receipt_hides_no_tool_evidence_of_its_own_task(tmp_path, healthy_main, task, lineage):
     """#4549: a stopped task whose only row on the page is its own Stop receipt keeps the card its recorded tools
     evidence (``task_evidence``: its outcome, journal and Continue facts), once. The receipt stays a standalone row,
-    stamped with no truth, the room's newest message; a child's still places no card of its settled in-room parent."""
+    stamped with no truth, the room's newest message; a child's still places no card of its settled in-room parent, while
+    a root's card brings the helper it had."""
     from ouroboros.owner_continue import continuation_offer
     from ouroboros.task_results import load_task_result, write_task_result
 
@@ -601,9 +602,11 @@ def test_a_stop_receipt_hides_no_tool_evidence_of_its_own_task(tmp_path, healthy
     _write(tmp_path / "logs/tools.jsonl", [_tool(task)])
     page = _room_read(tmp_path, 1)
     (receipt,) = [row for row in page["messages"] if row["system_type"] == "cancel_receipt"]
-    (carrier,) = [row for row in page["messages"] if row is not receipt]
+    (carrier, *helpers) = [row for row in page["messages"] if row is not receipt]
     assert (carrier["system_type"], carrier["task_id"], carrier["ts"], carrier["task_terminal_status"]) == (
         "task_evidence", task, _STOP["ts"], "cancelled"), "its own evidence alone: no parent is made up"
+    assert [(row["task_id"], row["parent_task_id"], row["task_terminal_status"]) for row in helpers] == (
+        [("skid", "spar", "cancelled")] if task == "spar" else [])
     assert [call["key"] for call in carrier["tool_evidence"]["observations"]] == [f"tool:{task}:{task}-call"]
     assert carrier["continuation_offer"] == continuation_offer(load_task_result(tmp_path, task), task)
     assert not {"task_terminal_status", "current_outcome", "tool_evidence", "outcome_phase"} & receipt.keys()
