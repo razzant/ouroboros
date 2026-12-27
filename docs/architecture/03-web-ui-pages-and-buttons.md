@@ -124,11 +124,13 @@ Code: `widget_card.js` (starting), `widget_list.js`, `widget_job.js`, `widget_mo
 
 A skill can describe a widget from the parts in CREATING_SKILLS instead of programming it. What a widget draws from live events never contains active controls, so events cannot slip in unvalidated ones.
 
-Code: `card_components.js`.
+In a message, copies of one widget card share the latest edits to each field (never passwords) and each part’s answer and job until reload. A changed declaration keeps only compatible fields. Another widget or `input` starts clean.
+
+Code: `card_components.js`, `widgets.js`, `widget_memory.js`.
 
 #### Module widget bridge
 
-With `entry_type: module` a widget's script is a real module with a finite list of `assets`, captured in one step, so versions never mix. A **lease** is an address with a token through which a frame reads its files or the skill's own routes, by GET and HEAD and without needing cookies. Whoever copies such an address can read with it while the lease lasts. The policy of a module's frame allows no other connection, but cannot stop a navigation; a page from a skill's route keeps the policy of its skill.
+With `entry_type: module` a widget's script is a real module with a finite list of `assets`, captured in one step, so versions never mix. A **lease** is an address with a token through which a frame reads its files or the skill's own routes, by GET and HEAD and without needing cookies. Whoever copies such an address can read with it while the lease lasts. The policy of a module's frame allows no other connection, but cannot stop a navigation; a page from a skill's route keeps the policy of its skill. A widget in a message receives the card’s optional `input` only over its own verified channel, so another card of the same tab can open a different object (WIDGET_HOST_PROTOCOL §9).
 
 Code: `gateway/widget_assets.py`, `widget_assets.js`, `widget_frame_bridge.js`, `widget_frame.js`.
 
