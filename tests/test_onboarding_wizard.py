@@ -7,9 +7,9 @@ from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_setup_contract import (
     SKIP_SUBSCRIPTION_PRESETS_FIELD,
     SUBSCRIPTIONS_CONNECTED_FIELD,
-    build_setup_bootstrap,
     build_setup_contract,
 )
+from ouroboros.setup_bootstrap import build_setup_bootstrap
 
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -51,7 +51,7 @@ def test_prepare_onboarding_settings_requires_runnable_config():
     prepared, error = prepare_onboarding_settings(_base_payload(), {})
 
     assert prepared == {}
-    assert error == "Connect Codex, an API provider, or a local model before continuing."
+    assert error == "Connect ChatGPT, an API provider, or a local model before continuing."
 
 
 def test_prepare_onboarding_settings_accepts_openai_only_setup():
@@ -66,7 +66,7 @@ def test_prepare_onboarding_settings_accepts_openai_only_setup():
     assert prepared["TOTAL_BUDGET"] == 10.0
     assert prepared["OUROBOROS_PER_TASK_COST_USD"] == 20.0
     assert "OUROBOROS_REVIEW_ENFORCEMENT" not in prepared, "the retired key is never written"
-    assert prepared["OUROBOROS_MODEL_CONSCIOUSNESS"] == ""
+    assert "OUROBOROS_MODEL_CONSCIOUSNESS" not in prepared, "a role the draft leaves out is no blank choice"
     # Onboarding no longer manages auto-grant; the global SSOT default applies.
     assert "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS" not in prepared
 
@@ -383,7 +383,7 @@ def test_setup_saves_the_compatible_consent_as_the_id_of_the_address_it_names():
     assert moved[key] == consent_token(other) and moved[key] != consent_token(address)
     # A consent alone connects nothing.
     alone, refused = prepare_onboarding_settings({**_base_payload(), key: address}, {})
-    assert alone == {} and refused == "Connect Codex, an API provider, or a local model before continuing."
+    assert alone == {} and refused == "Connect ChatGPT, an API provider, or a local model before continuing."
     # The setup state starts without one, so a client that maps the contract sends none.
     state = build_setup_bootstrap({}, "web")["initialState"]
     assert state["compatibleContinueUnconfirmed"] == ""
@@ -458,7 +458,7 @@ def test_prepare_onboarding_settings_rejects_openai_compatible_key_without_base_
     prepared, error = prepare_onboarding_settings(payload, {})
 
     assert prepared == {}
-    assert error == "Connect Codex, an API provider, or a local model before continuing."
+    assert error == "Connect ChatGPT, an API provider, or a local model before continuing."
 
 
 def test_onboarding_frontend_uses_base_url_first_compatible_validation():
@@ -530,16 +530,9 @@ def test_reopened_wizard_shows_the_saved_vision_choice_and_defaults_only_a_missi
 
 def test_onboarding_steps_and_stylesheet_keep_their_owner_facing_shape():
     contract = build_setup_contract("web")
-    titles = {step["title"] for step in contract["steps"]}
-    rails = {step["railCopy"] for step in contract["steps"]}
     css = (REPO / "web" / "onboarding.css").read_text(encoding="utf-8")
 
-    assert {"Connect your accounts", "Choose models", "Choose access", "Review limits"} <= titles
-    assert {"Subscriptions + API", "model slots"} <= rails
-    # The rail names each step by one short word, so seven fit one line; the step heads keep their titles.
-    assert [step["railTitle"] for step in contract["steps"]] == [
-        "Accounts", "Models", "Access", "Consciousness", "Skills", "Limits", "Review"]
-    assert all(" " not in step["railTitle"] for step in contract["steps"])
+    assert [step["railTitle"] for step in contract["steps"]] == ["Sign in", "Skills", "Limits", "Review"]
     # A phone's rail shows the current pill alone with «N of M» (no sideways rail of clipped pills).
     phone = css.split("@media (max-width: 720px)", 1)[1].split("\n}\n", 1)[0]
     assert ".wizard-step {\n    display: none;" in phone and ".wizard-step.active {" in phone and ".wizard-step-of {" in phone
@@ -561,19 +554,18 @@ def test_setup_contract_exports_active_model_slots_only():
 # --------------------------------------------------------------------------
 
 
-def test_agents_share_accounts_in_the_seven_step_onboarding():
-    """Subscriptions and API access share the first step, then the same role editors; Consciousness (owner decision
-    2026-11-20) and Skills (owner 2026-11-21) are their own steps between access and limits, each only where setup
-    offers it."""
+def test_setup_is_four_steps_and_offers_skills_only_where_the_ticks_count():
+    """Four steps under ids a client already knows; the models, the access and Consciousness have no step of their own.
+    The Consciousness offer still comes with the bootstrap: the Limits step draws its switch from it."""
     contract = build_setup_contract("web")
     ids = [step["id"] for step in contract["steps"]]
-    assert ids == ["accounts", "models", "review_mode", "consciousness", "skills", "budget", "summary"]
+    assert ids == ["accounts", "skills", "budget", "summary"]
     assert build_setup_bootstrap({}, "web")["stepOrder"] == ids
     assert build_setup_bootstrap({}, "web", starter_choice=False)["stepOrder"] == [i for i in ids if i != "skills"]
-    assert build_setup_bootstrap({}, "web", starter_choice=False, consciousness_first_state=False)["stepOrder"] == [
-        "accounts", "models", "review_mode", "budget", "summary"]
+    later = build_setup_bootstrap({}, "web", starter_choice=False, consciousness_first_state=False)
+    assert later["stepOrder"] == ["accounts", "budget", "summary"] and later["consciousnessOffer"]["offered"] is False
+    assert build_setup_bootstrap({}, "web")["consciousnessOffer"]["offered"] is True
     assert "coding agent" not in repr(contract).lower()
-    assert contract["steps"][0]["title"] == "Connect your accounts"
 
 
 def test_wizard_declares_the_subscription_intent_the_endpoint_expects():
@@ -986,21 +978,21 @@ def test_browser_render_smoke_fixture_is_the_live_bootstrap():
     The fixture must be byte-for-byte the bootstrap the server injects for a
     fresh desktop install, so the browser smoke walks the real step order and
     field lists; regenerate it with
-    ``python -c 'import json; from ouroboros.settings_setup_contract import
-    build_setup_bootstrap; print(json.dumps(build_setup_bootstrap({}, "desktop"),
-    indent=2, sort_keys=True))'`` when the contract changes."""
+    ``python -c 'import json; from ouroboros.setup_bootstrap import
+    build_setup_bootstrap; print(json.dumps(build_setup_bootstrap({}, "desktop",
+    fresh_install=True), indent=2, sort_keys=True))'`` when the contract changes."""
     import json
     import pathlib
 
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     fixture_path = (
         pathlib.Path(__file__).resolve().parents[1]
         / "web" / "tests" / "fixtures" / "onboarding_bootstrap.json"
     )
-    live = json.dumps(build_setup_bootstrap({}, "desktop"), indent=2, sort_keys=True) + "\n"
+    live = json.dumps(build_setup_bootstrap({}, "desktop", fresh_install=True), indent=2, sort_keys=True) + "\n"
     assert fixture_path.read_text(encoding="utf-8") == live, (
-        "web/tests/fixtures/onboarding_bootstrap.json drifted from build_setup_bootstrap({}, 'desktop')"
+        "web/tests/fixtures/onboarding_bootstrap.json drifted from build_setup_bootstrap({}, 'desktop', fresh_install=True)"
     )
 
 
@@ -1043,7 +1035,7 @@ def test_onboarding_rejects_malformed_connection_draft_without_partial_settings(
 ])
 def test_named_connection_needs_an_enabled_endpoint_for_remote_access(row):
     prepared, error = prepare_onboarding_settings({**_base_payload(), "OUROBOROS_CONNECTIONS": [row]}, {})
-    assert prepared == {} and error == "Connect Codex, an API provider, or a local model before continuing."
+    assert prepared == {} and error == "Connect ChatGPT, an API provider, or a local model before continuing."
 
 
 def test_onboarding_seeds_a_new_openai_key_on_responses_and_keeps_an_existing_choice():

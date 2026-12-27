@@ -780,16 +780,19 @@ def test_an_empty_role_beside_a_chosen_main_and_an_unconfirmed_empty_main_stay_t
     assert {key: onboarding.saved()[key] for key in SIX_ROLES} == {**SIX_ROLES, **cleared}
 
 
-@pytest.mark.parametrize("routed", [False, True], ids=["local-model-left-out", "local-model-kept"])
-def test_a_role_saved_for_this_computers_model_never_becomes_its_network_id(onboarding, routed):
+@pytest.mark.parametrize("choice", ["cleared", "left-out", "all-local"])
+def test_a_role_saved_for_this_computers_model_never_becomes_its_network_id(onboarding, choice):
     """A role is its model on its lane: a body that drops the local model leaves Light and Fallbacks unchosen, so they
-    follow the subscription Main and no key pays for the id the local lane never sent."""
+    follow the subscription Main and no key pays for the id the local lane never sent. One that does not name the local
+    model drops nothing."""
     from ouroboros.route_choice import following_route
 
     local = {"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"}
     onboarding.settings_path.write_text(json.dumps({
         **SIX_ROLES, **local, "USE_LOCAL_LIGHT": True, "USE_LOCAL_FALLBACK": True}), encoding="utf-8")
-    body = {**PARTIAL, **({**local, "LOCAL_ROUTING_MODE": "all"} if routed else {})}
+    body = {**PARTIAL, **{"cleared": {"LOCAL_MODEL_SOURCE": "", "LOCAL_ROUTING_MODE": "cloud"}, "left-out": {},
+                          "all-local": {**local, "LOCAL_ROUTING_MODE": "all"}}[choice]}
+    routed = choice != "cleared"
     response = onboarding.client.post("/api/onboarding/complete", json=body)
     assert response.status_code == 200, response.text
     saved = onboarding.saved()
@@ -812,7 +815,7 @@ def _repeat_setup(onboarding, document, mode, **edits):
     (``localFallbackOnly``) while no edit of its route was made, which an edit of it in ``edits`` stands for.
     ``(form, preview, start, saved)``."""
     from ouroboros.gateway.onboarding import _setup_read
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     onboarding.settings_path.write_text(json.dumps(document), encoding="utf-8")
     read, stored = _setup_read()
@@ -865,7 +868,7 @@ def test_a_repeat_start_keeps_the_local_roles_mixed_in_settings(onboarding, on):
     """Setup offers three ways to run on the local model, Settings › Models any mixture of roles. Over such a mixture the
     wizard shows it as it is, and a Start that changes only the budget leaves each role where it ran; it read as
     "Cloud only", which moved the role to the network and its bill. A routing the person presses still replaces it."""
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     flags = {f"USE_LOCAL_{role}": role in on for role in ("MAIN", "LIGHT", "CONSCIOUSNESS", "FALLBACK")}
     document = {"OPENROUTER_API_KEY": WIZARD_PAYLOAD["OPENROUTER_API_KEY"], "OUROBOROS_MODEL": "openai/gpt-5.6-luna",

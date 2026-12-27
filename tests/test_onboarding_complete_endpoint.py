@@ -2676,10 +2676,9 @@ def test_start_stores_its_form_but_not_operator_rows_and_unshown_values(onboardi
     assert saved["OUROBOROS_MODEL_LIGHT"] == "" and daily not in saved
     assert saved[mcp] == [local_mcp] and saved[list_layer_key(mcp)] == layer
     assert saved.get(api, []) == ([local_api] if choice == "add_and_label" else [])
-    # Start also writes its own empty local chat format and skills path. Keep the unrelated saved blank.
-    blanks = sorted([objective, "LOCAL_MODEL_CHAT_FORMAT", "OUROBOROS_SKILLS_REPO_PATH"])
-    assert saved[EXPLICIT_BLANKS_KEY] == blanks
-    assert all(saved[key] == "" for key in blanks) and config.load_settings()[objective] == ""
+    # Only the saved blank is one: Start makes no choice of the local model or the skills folder, which it was not sent.
+    assert saved[EXPLICIT_BLANKS_KEY] == [objective] and saved[objective] == config.load_settings()[objective] == ""
+    assert not {"LOCAL_MODEL_SOURCE", "LOCAL_MODEL_CHAT_FORMAT", "OUROBOROS_SKILLS_REPO_PATH"} & saved.keys()
     projected = onboarding.calls["env"][-1]
     assert projected[api] == _setup_read()[0][api] and projected[mcp] == [local_mcp, launch_mcp]
     monkeypatch.setenv(daily, "31")
@@ -2797,11 +2796,11 @@ def test_start_keeps_a_built_in_key_the_page_never_showed(onboarding, sent, key)
     assert {**older, "OPENAI_COMPATIBLE_API_KEY": ""}.items() <= onboarding.saved().items()
 
 
-@pytest.mark.parametrize("limit,kept", [(5.0, 5.0), (0, 200.0)], ids=["lowered", "none-shown-as-the-default"])
-def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboarding, limit, kept):
+@pytest.mark.parametrize("limit", [5.0, 0], ids=["lowered", "none"])
+def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboarding, limit):
     """The page opened with Advanced and other limits. Chosen since in another window, they are money and rights, so a
-    page that did not change them does not name them (``ownChanges``) and Start leaves them; a limit cleared there is an
-    answer. The page cannot show "no limit" (0) and shows the default: Start saves the ceiling the person saw."""
+    page that did not change them does not name them (``ownChanges``) and Start leaves them, "no limit" (0) too; a limit
+    cleared there is an answer."""
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
     lowered = {"OUROBOROS_RUNTIME_MODE": "light", "TOTAL_BUDGET": limit, "OUROBOROS_PER_TASK_COST_USD": 2.0,
@@ -2810,7 +2809,7 @@ def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboardi
     body = {key: value for key, value in WIZARD_PAYLOAD.items() if key not in lowered}
     response = onboarding.client.post("/api/onboarding/complete", json=body)
     assert response.status_code == 200, response.text
-    assert {**lowered, "TOTAL_BUDGET": kept}.items() <= onboarding.saved().items()
+    assert lowered.items() <= onboarding.saved().items()
     assert onboarding.client.post("/api/onboarding/complete", json={**body, "TOTAL_BUDGET": ""}).status_code == 200
     assert {**lowered, "TOTAL_BUDGET": SETTINGS_DEFAULTS["TOTAL_BUDGET"]}.items() <= onboarding.saved().items()
 

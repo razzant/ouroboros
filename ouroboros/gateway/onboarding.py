@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from ouroboros.client_surface import normalize_client_surface
 from ouroboros.configured_subagents import (
     SOURCE_CONFIGURED,
     SOURCE_ONBOARDING_DEFAULT,
@@ -65,8 +66,10 @@ from ouroboros.gateway.owner_settings import (
     settings_document_digest,
     SettingsDocumentBusy,
     settings_document_mutation,
+    month_refusal,
     settings_in_place_of,
     settings_write_refusal,
+    settle_month,
     unsaved_error,
 )
 from ouroboros.gateway._helpers import request_drive_root
@@ -86,8 +89,9 @@ from ouroboros.skill_starter import (
     reset_selection_for_completion,
 )
 from ouroboros.settings_setup_contract import (
-    CONNECTIONS_READ_FIELD, ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, completion_facts, local_routing_flags,
-    parse_completion_attempt, parse_subscription_intent, setup_tier_read_token, validate_setup_choices,
+    BUDGET_TIMEZONE_KEY, CONNECTIONS_READ_FIELD, MONTHLY_BUDGET_KEY, ONBOARDING_COMPLETED_KEY, SURFACE_FIELD,
+    TIERS_READ_FIELD, completion_facts, draft_local_model, draft_routing_mode, parse_completion_attempt, parse_subscription_intent,
+    setup_tier_read_token, validate_setup_choices,
 )
 from ouroboros.subscription_install_presets import (
     HARNESS_CODEX, PRESET_HARNESSES,
@@ -754,12 +758,34 @@ def _held_roles(body: Mapping[str, Any], settings: Mapping[str, Any],
 
     operator = operator_variables(skill_environ(), set(_role_keys()) - stored.keys() - {_SAFETY_KEY})
     held = {**operator, **{key: stored[key] for key in _role_keys() if key in stored and (stored[key] or key != _MAIN_KEY)}}
-    lanes = local_routing_flags(str(body.get("LOCAL_ROUTING_MODE") or "").strip(),
-                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()), settings)
-    for role, local in zip(("main", "light", "consciousness", "fallback"), lanes):
+    for role, local in zip(("main", "light", "consciousness", "fallback"), draft_local_model(body, settings)[1]):
         if not local and box_checked(settings.get(f"USE_LOCAL_{role.upper()}")):
             held.pop(MODEL_ROLE_SETTINGS[role], None)
     return held, held.keys() & operator.keys()
+
+
+def _adds_nothing(key: str, value: Any, body: Mapping[str, Any], read: Mapping[str, Any]) -> bool:
+    """A field the body does not name whose value is the one in force already: saving it would only turn an inherited
+    default, a launch variable or a saved zero into a choice nobody made."""
+    from ouroboros.route_choice import box_checked
+
+    held = read.get(key)
+    return key not in body and (box_checked(value) == box_checked(held) if isinstance(value, bool)
+                                else str(value or "") == str(held or ""))
+
+
+def _left_by_main(body: Mapping[str, Any], main: Any, read: Mapping[str, Any]) -> Dict[str, Any]:
+    """The role maps without what a Main sent without them leaves behind: the size of context chosen for the model it
+    was, and its account unless the subscription is the same (the rule of ``owner_effort._write_main_route``)."""
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
+
+    held, left = read.get(_MAIN_KEY), {}
+    if _MAIN_KEY in body and str(main) != str(held):
+        for key in (MODEL_CONTEXT_WINDOWS_KEY, *(() if _same_subscription(main, held) else (MODEL_ACCOUNTS_KEY,))):
+            options = normalize_model_role_options(key, read.get(key))[0]
+            if key not in body and options.pop("main", None):
+                left[key] = normalize_model_role_options(key, options)[1]
+    return left
 
 
 def _local_fallback_kept(prepared: Dict[str, Any], body: Mapping[str, Any], read: Mapping[str, Any],
@@ -783,7 +809,9 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     """(old_settings, prepared_settings, authored model roles, the setup's disk choices, error) from the one
     strict ``_setup_read``. A role the body leaves out, or leaves empty for a pending subscription to propose, keeps
     what the install authors (``_held_roles``); an unauthored Light or Fallbacks left out takes
-    ``subscription_slot_defaults``; the local-only Fallback choice is kept as Settings keeps it (``_local_fallback_kept``)."""
+    ``subscription_slot_defaults``; the local-only Fallback choice is kept as Settings keeps it (``_local_fallback_kept``).
+    A new install saves the whole draft. Over a saved document only what the body names and what follows from it is
+    saved (``_adds_nothing``), so a second setup without an edit changes nothing."""
     # Like bootstrap and the starter list, ``read`` is the current document with operator env, not our old mirrors.
     # It wrote nothing; only completion persists the compatibility upgrades first (``migrate=True``).
     old_settings = dict(read)
@@ -817,7 +845,11 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     left = _start_leaves_open(body, set())
     kept = {key: held[key] for key in _SETUP_ROLE_KEYS if key in left and key in held and (pending or key not in body)}
     # Main, and a choice about to be saved from the operator's environment, pass the same route checks as a posted one.
-    posted = {**body, **{key: value for key, value in kept.items() if key in operator or key == _MAIN_KEY}}
+    # A role left out of a new install's draft is empty, and so is one whose model only this computer ran and no longer does.
+    empty = {key: "" for key in _SETUP_ROLE_KEYS if not stored or key in stored and key not in held or (
+        untouched and key == _FALLBACKS_KEY)}
+    posted = {**empty, **body, "LOCAL_ROUTING_MODE": draft_routing_mode(body),
+              **{key: value for key, value in kept.items() if key in operator or key == _MAIN_KEY}}
     posted_rows = []
     fields, error = ({}, error) if error else validate_setup_choices(posted, old_settings, posted_out=posted_rows)
     if error:
@@ -826,6 +858,7 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     prepared = {**old_settings, **fields}
     defaults = {key: value for key, value in subscription_slot_defaults(prepared).items()
                 if key not in body and key not in held}
+    defaults.update(_left_by_main(body, prepared.get(_MAIN_KEY), old_settings))
     fields.update(defaults)
     prepared.update(defaults)
     disk = {}
@@ -840,7 +873,8 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     kept_fallback = _local_fallback_kept(normalized, body, old_settings, stored)
     if LOCAL_FALLBACK_ONLY_KEY in stored and LOCAL_FALLBACK_ONLY_KEY not in kept_fallback:
         kept_fallback[LOCAL_FALLBACK_ONLY_KEY] = None
-    fields = {key: normalized[key] for key in fields if key != _SAFETY_KEY or normalized[key] or key in stored}
+    fields = {key: normalized[key] for key in fields if (key != _SAFETY_KEY or normalized[key] or key in stored)
+              and not (stored and _adds_nothing(key, normalized[key], body, old_settings))}
     try:  # the wizard's starter and hub-trust choices join the same one write
         skills = onboarding_skill_choices(body, normalized)
     except ValueError as exc:
@@ -1253,7 +1287,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     project_tiers(current)  # the catalog, judgements and projection below read the same tiers
 
     if not has_startup_ready_provider(current):
-        return unsaved_error("The connected accounts do not provide a Main model. Connect Codex, an API provider, or a local model.",
+        return unsaved_error("The connected accounts do not provide a Main model. Connect ChatGPT, an API provider, or a local model.",
                              400, code="model_source_unavailable")
     if install_preset_applied and owner_draft is None:  # only a generated roster can still need factory API rows
         preset = preset_saving(preset, with_factory_review_rows(json.loads(preset.available_subagents), current))
@@ -1263,7 +1297,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     pool_error = review_pool_save_judgement(current.get(SUBAGENTS_SETTING), old_settings, allow_empty=allow_empty_pool)
     if pool_error:
         return unsaved_error(pool_error, 400, code="empty_review_pool")
-    if current.get(SUBAGENTS_SETTING):
+    if disk.get(SUBAGENTS_SETTING):  # the older review lanes give way to a roster this save brings, as in Settings
         current.pop(REVIEW_LANES_KEY, None)
         disk[REVIEW_LANES_KEY] = None
 
@@ -1320,8 +1354,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY
 
         excluded.add(MODEL_PROCESSING_PREFERENCES_KEY)  # an echoed tier map keeps the old source
-    choices = DecidedSettings({key: value for key, value in disk.items() if value is not None and key not in excluded},
-                              {key for key, value in disk.items() if value is None})
+    written = {key: value for key, value in disk.items() if value is not None and key not in excluded}
+    dropped = {key for key, value in disk.items() if value is None}
 
     def _complete_locked(request: Request, _body: Any) -> JSONResponse:
         # ONE synchronous body — the persist, its exception mapping and the
@@ -1334,9 +1368,17 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         # "Saving..." for as long as the hot-reload took. ``SettingsDocumentBusy``
         # is left to the seam, which answers the same 503 ``settings_busy``
         # this endpoint used to map itself (issue #464's second half).
+        if MONTHLY_BUDGET_KEY in written:
+            # The money part's own two steps, as a Settings save takes them: the count of the month comes before the
+            # settings lock. The zone is the page's, which Start names of itself (``client_surface``).
+            month = {MONTHLY_BUDGET_KEY: written[MONTHLY_BUDGET_KEY],
+                     BUDGET_TIMEZONE_KEY: (normalize_client_surface(body.get(SURFACE_FIELD)) or {}).get("timezone")}
+            if (refusal := month_refusal(request, month)) is not None:
+                return refusal
+            settle_month(dict(stored), month, written, (), dropped)
         try:
             installed = _persist(
-                request, old_settings, choices,
+                request, old_settings, DecidedSettings(written, dropped),
                 install_preset_applied, boundary, read_fingerprint, condition, consent=consent,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
             )
