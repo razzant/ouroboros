@@ -304,7 +304,7 @@ def test_an_unstarted_message_waits_past_the_turn_window_and_then_runs_once(lane
     assert reads == ({"room": 2, "billing": 1} if phase == "room" else {"room": 1, "billing": 2})
     assert not lane.workers.PENDING, "storage contention is never a saved-work hold"
     rows = [json.loads(line) for line in (lane.root / "logs" / "events.jsonl").read_text().splitlines()]
-    waits = [row for row in rows if row.get("checkpoint_kind") == "usage_lock_wait"]
+    waits = [row for row in rows if row.get("checkpoint_kind") == "control_store_wait"]
     assert [row["phase"] for row in waits] == ["entered", "ended"] and all(row["owner_visible"] for row in waits)
 
 

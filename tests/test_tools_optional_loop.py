@@ -645,11 +645,11 @@ def test_an_ordinary_main_reads_the_leave_after_store_writes(main_call, monkeypa
                     release.pop()
         return execute(request, send, before_dispatch)
 
-    def waiting(waiter, phase, started, episode):
+    def waiting(waiter, phase, *args):
         if phase == "entered" and release and not saved:
             saved.append(_owner_saves_fallback(ctx, other))
             release[0].set()
-        return hold(waiter, phase, started, episode)
+        return hold(waiter, phase, *args)
     if inside == "accounting":
         monkeypatch.setattr(llm_attempt, "_execute_candidate", contended)
         monkeypatch.setattr(admission, "_hold", waiting)

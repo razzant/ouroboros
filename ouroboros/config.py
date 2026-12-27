@@ -766,8 +766,8 @@ def _acquire_settings_lock(timeout: float = 2.0) -> Optional[int]:
     lock_path = _settings_lock_path()
     if _settings_integrity.expected_settings_sha256() or not os.access(lock_path.parent, os.W_OK | os.X_OK):
         return None  # nor in a folder that is missing or takes no new file: every try would be refused until the timeout
-    # A living holder keeps it however long it takes, a dead one frees it at once. ``stale_sec`` judges only an earlier
-    # version's lock, an empty file that names nobody: that version's own ten seconds.
+    # An active holder keeps the lock. Empty files from earlier versions or a cleared name-only
+    # stamp retain the original ten-second grace.
     with contextlib.suppress(OSError):  # the folder went away in between
         return acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=10.0, poll_sec=0.01, owner_aware_stale=True)
     return None

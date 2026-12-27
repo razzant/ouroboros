@@ -93,11 +93,12 @@ class OwnerPauseRefused(Exception):
 
 
 class LaunchBusy(OwnerPauseRefused):
-    """A root submission lock could not be acquired; the physical reason is retained."""
+    """A submission lock could not be acquired. Keep the cause and its host checkpoint separate."""
 
-    def __init__(self, reason="unknown"):
+    def __init__(self, reason="unknown", *, wait_kind="launch_lock_wait"):
         super().__init__("owner_launch_authority_unavailable")
         self.reason = reason
+        self.wait_kind = wait_kind
 
 
 # --- the durable fence --------------------------------------------------------------
@@ -1404,7 +1405,7 @@ def admitted_again(*, create: bool = False, before_admission: Optional[Callable[
                 for owner in dict.fromkeys((current_model_wait(), caller_owner)):
                     if owner is not None:
                         if not owner.lock.acquire(blocking=False):
-                            raise LaunchBusy("contention")
+                            raise LaunchBusy("contention", wait_kind="model_control_wait")
                         admission.callback(owner.lock.release)
             if isinstance(function, CheckedSubmission):
                 admission.enter_context(function.admission(**({} if wait else {"wait": False})))

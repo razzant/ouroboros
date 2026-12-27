@@ -2,7 +2,14 @@
 import contextlib
 import datetime
 import json
+import os
+import queue
+import subprocess
+import sys
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +37,118 @@ def publish(root, *, generation="new", fences=()):
     (root / "state/queue_dispatch.json").write_text(json.dumps({
         "generation": generation, "budget_root_fences": list(fences), "members": {}}), encoding="utf-8")
     (root / "state/queue.alive").write_text(json.dumps({"generation": generation}), encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows reader denies deletion through release")
+def test_a_living_worker_can_dispatch_after_its_launch_lock_outlives_release(root, monkeypatch, caplog):
+    """Another process must respect the recovered hold; Pause still fences its next handoff."""
+    from tests._shared import suite_python
+
+    publish(root)
+    path = owner_pause._lock_path(root, "root")
+    with contextlib.ExitStack() as readers:
+        with owner_pause.launch_lock(root, "root"):
+            readers.enter_context(path.open("rb"))
+        assert path.exists()
+        with pytest.raises(owner_pause.LaunchBusy) as busy:
+            with owner_pause.launch_lock(root, "root", wait=False):
+                pytest.fail("the reader still prevents deletion")
+        assert busy.value.reason == "contention"
+
+    with owner_pause.launch_lock(root, "root", wait=False):
+        subprocess.run([suite_python(), "-c", """
+import sys
+from ouroboros import owner_pause
+try:
+    with owner_pause.launch_lock(sys.argv[1], 'root', wait=False):
+        raise AssertionError('two launch holders')
+except owner_pause.LaunchBusy as busy:
+    assert busy.reason == 'contention'
+""", str(root)], check=True, timeout=20)
+    assert any(path.name in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+    monkeypatch.setattr(queue_observation, "_sleep", lambda _: pytest.fail("unexpected pre-send retry"))
+    sends = []
+    ua.execute_physical_attempt(request(root), lambda: sends.append(1) or "answer",
+                                extractor=lambda _r: ({}, 0.1, True))
+    assert [row["state"] for row in ua.read_usage_records(root)] == ["settled"]
+    owner_pause.install_fence(root, "root", request_id="pause")
+    with pytest.raises(Exception, match="owner_pause|paused pending explicit resume"):
+        ua.execute_physical_attempt(request(root), lambda: sends.append(2))
+    assert sends == [1]
+
+
+def test_five_original_attempts_resume_after_launch_release_and_stop_respects_legacy(root, monkeypatch, caplog):
+    """On Windows keep a real reader open past the release deadline. Only the five original
+    callers can recover the file. The same live process without a kernel marker still blocks."""
+    from ouroboros import cancel_intents, platform_layer
+    from ouroboros.checkpoint_waits import WAIT_LABELS
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+    publish(root)
+    path = owner_pause._lock_path(root, "root")
+    tasks = ["root", "helper1", "helper2", "helper3", "helper4"]
+    for child in tasks[1:]:
+        write_task_result(root, child, "running", root_task_id="root", parent_task_id="root")
+    events = queue.Queue()
+    prepared, sent = {}, []
+
+    def execute(task_id):
+        deadline = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+        task = {"id": task_id, "root_task_id": "root", "deadline_at": deadline.isoformat()}
+        req = replace(request(root), task_id=task_id, parent_task_id="" if task_id == "root" else "root")
+        with task_model_wait_scope(task=task, drive_root=root, event_queue=events, worker_slot_held=False):
+            return ua.execute_physical_attempt(
+                req, lambda: sent.append(ua.last_physical_attempt_capture().attempt_id) or "answer",
+                before_dispatch=lambda held: prepared.setdefault(task_id, []).append(held.attempt_id),
+                extractor=lambda _r: ({}, 0.01, True))
+
+    with ThreadPoolExecutor(max_workers=5) as pool, contextlib.ExitStack() as readers:
+        with owner_pause.launch_lock(root, "root"):
+            if sys.platform == "win32":
+                readers.enter_context(path.open("rb"))
+            jobs = [pool.submit(execute, task_id) for task_id in tasks]
+            waiting = set()
+            until = time.monotonic() + 15
+            while waiting != set(tasks):
+                row = events.get(timeout=max(0, until - time.monotonic()))["data"]
+                if row["checkpoint_kind"] == "launch_lock_wait" and row["phase"] == "entered":
+                    assert row["detail"] == WAIT_LABELS["launch_lock_wait"][0]
+                    waiting.add(row["task_id"])
+            assert not sent and all(not job.done() for job in jobs)
+            assert all(len(prepared[task_id]) == 1 for task_id in tasks)
+            started = time.monotonic()
+        if sys.platform == "win32":
+            assert 1.9 <= time.monotonic() - started < 10
+            assert any(r.name == platform_layer.__name__ and "unlink" in r.getMessage() and path.name in r.getMessage()
+                       and r.levelname == "WARNING" for r in caplog.records)
+            pid, birth, marked = platform_layer.platform_lock_stamp.read(path.read_bytes(), windows=True)
+            assert pid == os.getpid() and birth == platform_layer._birth(pid) and birth and marked
+            assert not sent and all(not job.done() for job in jobs)
+        readers.close()
+        assert [job.result(timeout=20) for job in jobs] == ["answer"] * 5
+    ids = sorted(values[0] for values in prepared.values())
+    assert len(set(ids)) == 5 and sorted(sent) == ids
+    assert sorted((row["attempt_id"], row["state"]) for row in ua.read_usage_records(root)) == [
+        (attempt, "settled") for attempt in ids]
+
+    # Same live PID and birth, no kernel holder, but an old writer never earned the marker.
+    legacy = f"pid={os.getpid()} birth={platform_layer._birth(os.getpid())} ts=0\n".encode()
+    with path.open("xb") as file:
+        file.write(legacy)
+    os.utime(path, (0, 0))
+    attempts = []
+
+    def stop_after_two_probes(_seconds):
+        attempts.append(path.read_bytes())
+        if len(attempts) == 2:
+            cancel_intents.request_cancel(root, "root", reason="owner stop", source="http_single")
+        assert len(attempts) <= 2
+
+    monkeypatch.setattr(queue_observation, "_sleep", stop_after_two_probes)
+    with pytest.raises(PhysicalDispatchInterrupted) as stopped:
+        execute("root")
+    assert stopped.value.control_reason == "cancelled"
+    assert attempts == [legacy, legacy] and path.read_bytes() == legacy and sorted(sent) == ids
 
 
 @contextlib.contextmanager
@@ -172,6 +291,7 @@ def test_an_interruption_after_the_handoff_is_no_proof_that_nothing_was_sent(roo
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
     now, probes, waits, sends = [100.0], [], [], []
+    events = queue.Queue()
     monkeypatch.setattr(_usage_wait, "time", SimpleNamespace(monotonic=lambda: now[0]))
     original_lock = owner_pause.launch_lock
 
@@ -184,6 +304,8 @@ def test_an_interruption_after_the_handoff_is_no_proof_that_nothing_was_sent(roo
                 raise owner_pause.LaunchBusy("contention")
         with original_lock(*args, **kwargs):
             yield
+            if len(probes) == 2:
+                now[0] += 2  # a Windows reader delays release after the sender was admitted
 
     def sleep(seconds):
         assert not waits
@@ -200,7 +322,7 @@ def test_an_interruption_after_the_handoff_is_no_proof_that_nothing_was_sent(roo
     monkeypatch.setattr(owner_pause, "launch_lock", launch_lock)
     monkeypatch.setattr(queue_observation, "_sleep", sleep)
     with task_model_wait_scope(task={"id": "root", "_is_direct_chat": True}, drive_root=root,
-                               event_queue=None, worker_slot_held=False), ua.physical_attempt_limit(1):
+                               event_queue=events, worker_slot_held=False), ua.physical_attempt_limit(1):
         with pytest.raises(PhysicalDispatchInterrupted) as error:
             ua.execute_physical_attempt(request(root), send)
         assert physical_attempt_headroom() == 0
@@ -212,6 +334,7 @@ def test_an_interruption_after_the_handoff_is_no_proof_that_nothing_was_sent(roo
     assert capture.state == row["state"] == "unresolved"
     assert outcome_unknown_on_chain(error.value)
     assert probes == [row["attempt_id"]] * 2
+    assert [e["data"]["elapsed_sec"] for e in events.queue if e["data"].get("phase") == "ended"] == [3600.0]
     assert waits == [_usage_wait.ACQUISITION_SLICE_SEC]
     assert sends == [True]
     projection = ua.usage_breakdown(root)
@@ -228,6 +351,121 @@ def test_noncontention_never_enters_presend_retry(root, monkeypatch, error):
     with pytest.raises(type(error)) as caught:
         _usage_wait.retry_presend(fail, check=False)
     assert caught.value is error
+
+
+def test_one_retry_clock_pairs_each_resource_and_defers_only_the_last_end(root, monkeypatch):
+    from ouroboros import delegate_custody, delegate_resume
+    from ouroboros.usage_ledger import UsageLockUnavailable
+
+    events, now = queue.Queue(), [0]
+    money = UsageLockUnavailable(str(root), reason="contention")
+    money.rollback_confirmed = True
+    busy = store.StoreBusy(str(root), reason="contention")
+    with delegate_custody.actor_decision_lock(root, "root"):
+        with pytest.raises(owner_pause.LaunchBusy) as actor:
+            with delegate_resume._admit_start(root, "root", "id", wait=False):
+                pytest.fail("actor lock ignored")
+    launch = owner_pause.LaunchBusy("contention")
+    errors = iter([launch, launch, busy, money, actor.value, launch, None])
+
+    def attempt():
+        if now[0] == 0:
+            now[0] += 5  # preparation before the first contention is not a lock wait
+        if error := next(errors):
+            raise error
+        return "admitted"
+
+    def tick(_):
+        now[0] += 1
+
+    monkeypatch.setattr(_usage_wait, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(queue_observation, "_sleep", tick)
+    generation = _usage_wait.presend_wait_generation()
+    with task_model_wait_scope(task={"id": "root"}, drive_root=root, event_queue=events, worker_slot_held=False):
+        with contextlib.ExitStack() as boundary:
+            assert _usage_wait.retry_presend(attempt, defer_wait_close=boundary) == "admitted"
+            assert events.qsize() == 9
+            now[0] += 50  # time spent on the admitted effect is excluded
+    assert _usage_wait.presend_wait_generation() == generation + 1
+    rows = [event["data"] for event in events.queue]
+    assert len(rows) == 10 and len({row["episode_id"] for row in rows}) == 5
+    assert str(root) not in json.dumps(rows)
+    kinds = ["launch_lock_wait", "control_store_wait", "usage_lock_wait", "actor_decision_wait", "launch_lock_wait"]
+    for i, kind in enumerate(kinds):
+        start, end = rows[2 * i:2 * i + 2]
+        assert start["checkpoint_kind"] == end["checkpoint_kind"] == kind
+        assert start["episode_id"] == end["episode_id"]
+        assert (start["phase"], end["phase"], end["elapsed_sec"]) == ("entered", "ended", 2 if i == 0 else 1)
+
+
+def test_changing_lock_does_not_extend_an_unowned_deadline(monkeypatch):
+    now = 0
+    monkeypatch.setattr(_usage_wait, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(_usage_wait, "USAGE_LOCK_TIMEOUT_SEC", 3)
+    wait = _usage_wait._PresendWait(check=False)
+    wait.delay(owner_pause.LaunchBusy("contention"))
+    now = 2
+    wait.delay(store.StoreBusy("busy", reason="contention"))
+    now = 3
+    with pytest.raises(owner_pause.LaunchBusy):
+        wait.delay(owner_pause.LaunchBusy("contention"))
+
+
+@pytest.mark.parametrize("control", ["deadline", "cancelled", "absolute_ceiling"])
+def test_model_control_contention_is_visible_and_controlled_on_a_real_budget(root, monkeypatch, control):
+    """Another worker keeps this owner's lock for the whole wait: the row, Stop and every clock are read without it."""
+    from ouroboros import cancel_intents, model_wait
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+    events, slices, armed = queue.Queue(), [], []
+    held, release, overdue = threading.Event(), threading.Event(), threading.Event()
+
+    def rows():
+        return [(e["data"]["checkpoint_kind"], e["data"]["phase"]) for e in events.queue]
+
+    with task_model_wait_scope(task={"id": "root", "execution_timeout_sec": 3600}, drive_root=root,
+                               event_queue=events, worker_slot_held=False) as owner:
+        # Started two hours ago, all of it one open quota wait: nothing of the one-hour budget is spent.
+        owner.started_monotonic -= 7200
+        owner.quota_enter("quota", "", now=owner.started_monotonic)
+
+        def hold():
+            with owner.lock:
+                held.set()
+                if not release.wait(20):
+                    overdue.set()  # a reader that needs this lock fails below instead of hanging
+
+        def tick(seconds):
+            assert not overdue.is_set() and rows() == [("model_control_wait", "entered")]
+            slices.append(seconds)
+            assert len(slices) <= 2
+            if len(slices) == 2:  # the control arrives late, while the lock is still held
+                if control == "deadline":
+                    owner.task["deadline_at"] = "2000-01-01T00:00:00+00:00"
+                elif control == "cancelled":
+                    cancel_intents.request_cancel(root, "root", reason="owner stop", source="http_single")
+                else:
+                    owner.started_monotonic -= 7200
+
+        monkeypatch.setattr(queue_observation, "_sleep", tick)
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        token = owner_pause._ADMITTED.set((None, None))
+        try:
+            assert held.wait(10)
+            with (model_wait.execution_deadline_scope(model_wait.monotonic_now() + 600),
+                  pytest.raises(PhysicalDispatchInterrupted) as interrupted):
+                owner_pause.admitted_again(before_admission=lambda: None, before_arm=lambda: armed.append(True))
+            assert interrupted.value.control_reason == control
+            assert holder.is_alive() and not overdue.is_set() and not armed
+            assert slices == [_usage_wait.ACQUISITION_SLICE_SEC] * 2
+            assert rows() == [("model_control_wait", "entered"), ("model_control_wait", "ended")]
+            assert len({e["data"]["episode_id"] for e in events.queue}) == 1
+        finally:
+            owner_pause._ADMITTED.reset(token)
+            release.set()
+            holder.join(10)
+        assert not holder.is_alive()
 
 
 def test_storebusy_from_the_provider_body_is_never_a_presend_retry(root):

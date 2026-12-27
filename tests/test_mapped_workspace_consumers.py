@@ -518,7 +518,7 @@ def test_managed_launch_rechecks_selected_cwd_on_presend_retry(mapped, monkeypat
     assert entered["episode_id"] == ended["episode_id"] and ended["elapsed_sec"] == 1.0
     for event_queue, task_id, logs, data in checkpoints:
         assert (event_queue, task_id, logs) == (None, ctx.task_id, mapped.DRIVE_ROOT / "logs")
-        assert data["checkpoint_kind"] == "usage_lock_wait" and data["chat_id"] == 7
+        assert data["checkpoint_kind"] == "launch_lock_wait" and data["chat_id"] == 7
         assert data["owner_visible"] is True and data["system_type"] == "task_checkpoint"
 
 
