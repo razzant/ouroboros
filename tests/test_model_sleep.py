@@ -481,6 +481,23 @@ def test_a_cold_sleep_is_refused_over_its_own_live_writers(tmp_path, monkeypatch
     assert armed["reason"] == "sleep_armed" and ctx._model_sleep["mode"] == "cold"
 
 
+def test_cold_refusal_and_default_sleep_distinguish_unbound_starts(tmp_path):
+    from ouroboros import delegate_custody as custody, model_sleep
+
+    ctx = _ctx(tmp_path)
+    _result(tmp_path, ctx.task_id)
+    for token in ("invoke-one", "invoke-two"):
+        assert custody.emit(tmp_path, custody.START_REQUESTED, {
+            "task_id": ctx.task_id, "root_task_id": ctx.task_id, "source": "delegate_start",
+            "invocation_id": token, "idempotency_key": token, "route": "route", "request": {"prompt": token}})
+    chosen = model_sleep.selectors(ctx, wake_after_sec=60)
+    with pytest.raises(model_sleep.ColdSleepBlocked) as refused:
+        model_sleep.request_sleep(ctx, chosen, model_sleep.MODE_COLD)
+    kept = model_sleep.request_default_sleep(ctx, chosen)["kept_process"]
+    assert all(label in str(refused.value) and label in kept
+               for label in ("delegated_run invoke-one", "delegated_run invoke-two"))
+
+
 def _cold_park(tmp_path, monkeypatch, workers, task_id="sleeper", arm=None, barrier=None, **selected):
     """``arm(ctx)`` arms the sleep through the tool instead of these ``selected`` sources."""
     from ouroboros import budget_pause, model_sleep

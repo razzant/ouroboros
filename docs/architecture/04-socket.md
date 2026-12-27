@@ -38,7 +38,7 @@ Code: `supervisor/log_addressing.py`, `web/modules/chat_activity.js`.
 
 After a break the page keeps its content and draft and tries again. It then checks two things:
 
-- **The page.** My built-in page reloads if its version has changed or can no longer be told, if another interface is served, and once if the server keeps answering while the socket stays closed. An interface that replaces it handles its own updates. A failed read never reloads a page; while the socket is closed, 401 leads to the sign-in form.
+- **The page.** My built-in page reloads if its version has changed or can no longer be told, if another interface is served, and once, but never over a Setup form, if the server keeps answering while the socket stays closed. An interface that replaces it handles its own updates. A failed read never reloads a page; while the socket is closed, 401 leads to the sign-in form.
 - **The data.** Chat messages, the waiting ones included, leave only when the server has named the same data profile, the id of the data it serves; a button's command goes out at once. If the profile is another one, for example after a reset, the page drops the waiting messages and reloads. The browser keeps the draft and the tab's copies and offers them again once this address serves the old data again.
 
 Code: `web/modules/ws.js`.

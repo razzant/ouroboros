@@ -407,7 +407,7 @@ class WindowsTray(Indicator):
                 _drain(self._balloons, lambda *fields: False)  # never shown now: their callers fall back at once
                 self._stopped()
                 if window_loop_ended:
-                    # pywebview's setup window calls Application.Exit(), ending
+                    # pywebview's window before the main one calls Application.Exit(), ending
                     # other WinForms loops too. The launcher still owns one icon.
                     threading.Thread(target=background._indicator_up, name="ouroboros-tray-reopen",
                                      daemon=True).start()

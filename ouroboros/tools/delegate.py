@@ -1333,8 +1333,8 @@ def get_tools() -> List[ToolEntry]:
                 "checkpoint_reason": {"type": "string", "description":
                     "Why this one look is worth a model call. It does not repeat."},
                 "sleep_mode": {"type": "string", "enum": list(SLEEP_MODES), "description": (
-                    "Omitted: the process is released once my state is saved, unless something live keeps it (the answer names it); "
-                    "a task that cannot be saved waits inside the call, and warm and cold are refused there. " + SLEEP_MODE_WORDS)},
+                    SLEEP_MODE_WORDS + " If the task cannot be saved, it defaults to in_slot. "
+                    "warm and cold are refused unless ready now.")},
             }},
         }, _published_entry(_delegate_wait_entry),  # no lifetime: no outer bound; the wait wakes on controls
            timeout_sec=None if (lifetime := get_task_abs_ceiling_sec()) is None else lifetime + 120),

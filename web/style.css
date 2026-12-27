@@ -2426,6 +2426,7 @@ html[data-layout="stack"] .chat-find {
     display: flex;
     align-items: stretch;
     justify-content: center;
+    outline: none;
 }
 
 .onboarding-overlay-backdrop {
@@ -2483,6 +2484,9 @@ html[data-layout="stack"] .chat-find {
     color: var(--text-secondary);
     line-height: 1.5;
 }
+.onboarding-restart-card[data-onboarding-restart="asking"] p { margin: 0; text-align: center; }
+.onboarding-restart-card .status-mark { --mark-ink: var(--status-live-fg); margin-inline-start: 6px; }
+.onboarding-restart-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* A wide room reads in one column (DESIGN "A wide room reads in one column"): the conversation and the composer share
    one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column in the room (100%

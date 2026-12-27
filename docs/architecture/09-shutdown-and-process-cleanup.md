@@ -38,7 +38,7 @@ Code: `owned_shutdown.py`, `server_process.py`, `engine_pin_policy.py` (when a r
 
 ### Closing the desktop app
 
-**Closing the window** hides it when my human chose to keep me running and an icon in the tray or menu bar leads back to it; Linux has none. With such an icon but no saved choice a close asks for one, and closing the question is saved as Quit. **Quit** comes from the icon, Cmd+Q, signing out of the computer or a signal to a launcher without a window. It never asks and never changes the saved choice. It also asks the engine to end, and with it the runs of every program that uses it; only then can another copy of the app start.
+**Closing the window** hides it when my human chose to keep me running and an icon in the tray or menu bar leads back to it; Linux has none. With such an icon but no saved choice a close asks for one, and closing the question is saved as Quit; until a new installation's Setup is saved, a close is a Quit and asks nothing. **Quit** comes from the icon, Cmd+Q, signing out of the computer or a signal to a launcher without a window. It never asks and never changes the saved choice. It also asks the engine to end, and with it the runs of every program that uses it; only then can another copy of the app start.
 
 Code: `launcher_background.py`, `launcher_pre_main.py` (a Quit during the start), `launcher_server_reaper.py`.
 

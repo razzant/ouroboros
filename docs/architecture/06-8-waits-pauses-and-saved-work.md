@@ -64,17 +64,17 @@ Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who 
 
 ### The model's own sleep
 
-**How I wait.** `await_messages`, `wait_task`, `wait_tasks` and `delegate_wait` can put the work to sleep. If I name no mode, the host tries a cold sleep and falls back to a warm one, as for a conversation turn. With `in_slot` the call waits inside its process, and the time counts. A turn that nobody could restore, such as an answer in an outside chat, can only wait like this.
+**How I wait.** `await_messages`, `wait_task`, `wait_tasks` and `delegate_wait` default to warm on conversation turns, for service waits or with a pending child Resume. Otherwise the host tries cold and names what keeps it warm. With `in_slot` the call keeps its process and time counts. Only `in_slot` works for turns the host cannot restore, such as outside replies.
 
 **What wakes me.** My human's words, answers and controls end every sleep, and so do a Reply to the work, an outside message marked to wake me, a question a helper escalates and a new question of my ordinary delegated run. If `await_messages` names tasks, runs or services, ordinary messages of others stay unread until I wake, and their senders are told so. A lost task record (`await_messages` does not notice one) or a service that cannot be checked wakes me as `unknown`, never as success. If nothing is ready and a named task is itself held, the wait answers at once with `dependency_held`; the same request sleeps once I have read that answer whole, and a hold that begins later does not wake me.
 
 **A warm sleep** keeps the browser and the services and does not count against the worker cap. A root keeps its turn to write in the folder, a conversation turn does not. A warm sleep is refused if queued work of another tree that I wait for needs that folder, because neither could go on.
 
-**A cold sleep** frees the worker. It closes the browser, is refused while a service of the task runs, and hands my ordinary delegated runs to the host, which watches them and stops none when I wake. A root as a rule loses its turn to write in the folder (§6.15), and another work may write there before it wakes. So I commit first or sleep warm.
+**A cold sleep** closes the browser and frees the worker. The host watches my ordinary delegated runs and stops none on wake. My live services and local reviews need warm sleep: cold would cancel unsent requests, even a skill review still starting after install or update. Explicit cold is refused then. A root usually yields its folder (§6.15), so I commit first or sleep warm.
 
 **A sleep holds only the task that sleeps:** its helpers go on, and queued ones start. Waking is not a permission to work: a Stop, a Pause, spent money, a passed limit or a taken folder can still hold the task. After my human's Restart a sleeper waits for a Resume, after a Panic for my human; after a crash or another stop of the app a cold sleeper sleeps on. A helper in cold sleep that nothing can wake is closed when the work it helped has ended, after a Restart or a shutdown only once that work's Continue is admitted. Its words and files are kept.
 
-**`continue_in_background`** moves a conversation turn to a project worker under the same id, card and limits; the global ceiling then binds too, with the time already used. An open service or reviewer's run or a wait for my human's answer, among others, prevents it.
+**`continue_in_background`** moves a conversation turn to a project worker with the same id, card and limits. The global ceiling also applies, counting time already used. An open service, review or wait for my human's answer can prevent it.
 
 Code: `model_sleep.py`, `tools/control_events.py`, `sleep_custody.py` (runs handed to the host), `supervisor/ended_work_helpers.py` (closing helpers), `web/modules/work_status.js` (the words of the card).
 

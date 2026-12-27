@@ -45,9 +45,11 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 log = logging.getLogger(__name__)
 
 SLEEP_MODES = ("in_slot", "warm", "cold")
-# What each named mode keeps, in the one wording every sleep_mode says (the task waits below, ``delegate_wait``).
-SLEEP_MODE_WORDS = ("in_slot waits inside the call. warm keeps the process. cold saves the work and releases the process; it is "
-                    "refused where another process could not take the work over. Each gives the place among working tasks free.")
+# The default and named modes shared by the task waits and delegate_wait.
+SLEEP_MODE_WORDS = (
+    "Omitted: you sleep if the task can be saved: cold, or warm on conversation turns, with a pending child Resume or "
+    "blockers the host names. in_slot waits in the call. warm keeps the process. "
+    "cold saves work and frees the process, or is refused if another cannot take over. All free a working slot.")
 # What a sleep's own hour asks of the computer, said by every tool that takes one (its answer comes after the sleep).
 KEEP_AWAKE_PARAM = {"type": "boolean", "description": (
     "By default a wake time asks a supported computer to stay awake until then (on mains; warn your human of a long one). "
@@ -55,10 +57,10 @@ KEEP_AWAKE_PARAM = {"type": "boolean", "description": (
 # The schema fragment both task-wait catalog entries splice in (``tools/control.py``).
 SLEEP_PARAMS: Dict[str, Dict[str, Any]] = {
     "sleep_mode": {"type": "string", "enum": list(SLEEP_MODES), "description": (
-        "Omitted: you sleep and your process is released once nothing live keeps it (what does is named). "
-        + SLEEP_MODE_WORDS + " You wake on this wait's condition, a waited child's attention beacon, addressed mail, owner "
-        "input or a question of your executor; your next request gets its result. A lost task record wakes you as "
-        "unknown, never success.")},
+        SLEEP_MODE_WORDS + " An unsavable task or timeout_sec <= 0 defaults to in_slot, without wake_after_sec or "
+        "wake_at. You wake on this wait's condition, a waited child's beacon, addressed mail, owner input or your "
+        "executor's question; your next request gets its result. A lost task record wakes you as unknown, never "
+        "success.")},
     "wake_after_sec": {"type": "integer", "minimum": 1, "description": (
         "Sleep: inspect after this many seconds (not with wake_at).")},
     "wake_at": {"type": "string", "description": "Sleep: inspect at this ISO-8601 time with timezone."},

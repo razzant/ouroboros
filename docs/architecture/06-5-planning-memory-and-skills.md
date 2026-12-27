@@ -40,7 +40,7 @@ Code: `tools/plan_packet.py` (the prompt), `tools/plan_body_pack.py` (the books)
 
 **An objection to a revision stands until the reviewer who raised it withdraws it.** No revision, no other reviewer and no silence closes it, or a live objection would vanish from what is reported with my final answer.
 
-**Delivery.** An ask returns when its requests are handed over. While the task runs, each answer reaches me at my next step. A background job collects what comes after the end of the task, free of charge, and marks it in the room.
+**Delivery.** An ask may return before any request goes out. Answers reach my next step. After the task ends, a background job collects late answers for free and marks them in the room.
 
 **At the finish.** A refusal, silence, a pending ask or a spent budget never holds my final answer; the host lists the open objections with it. As a rule an answer that I have not read yet is shown to me first, which costs one more step; Hurry up skips this. One hold remains outside Cyber Pro: if the plan record cannot be read, my answer waits (`[PLAN_REVIEW_HOLD]`) until the record can be read, I stop, or a limit or Wrap up forces the answer out. This can hit work without a plan. In every mode a task that a worker starts again while the record is unreadable ends with `authority_source_unavailable`.
 
