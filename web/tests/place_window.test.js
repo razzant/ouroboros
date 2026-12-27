@@ -150,6 +150,22 @@ test('the veil keeps the second click of a double one, the press that closed a m
     assert.equal(w.isOpen(), false, 'the next one closes, right under the row');
 });
 
+test('the press on × that closed a menu closed the menu alone; a key on × and the next press close the window', async (t) => {
+    for (const next of ['the next press', 'a key']) {
+        const s = shell(t), { w } = s, cross = w.box.querySelector('.place-close'), glyph = s.el('span'), menu = s.el('div', { attrs: { role: 'menu' } });
+        cross.append(glyph);
+        s.open('files');
+        s.doc.body.append(menu);
+        s.win.emit('pointerdown', { target: glyph });
+        menu.remove();  // a menu closes as it hears a press outside it
+        cross.emit('click', { detail: 1 }); await settle();
+        assert.equal(w.isOpen(), true, 'the press was the menu\'s');
+        if (next === 'a key') { s.win.emit('keydown', { key: 'Enter', target: cross }); cross.emit('click', { detail: 0 }); } else s.press(cross);
+        await settle();
+        assert.equal(w.isOpen(), false, next);
+    }
+});
+
 test('the focus goes back to the very element that had it before the press that opened the window', async (t) => {
     for (const engine of ['chromium', 'webkit']) {
         const s = shell(t);
@@ -191,6 +207,18 @@ test('that element gone, the unsent message takes it, never under a finger; else
         await s.released(selected);
         assert.equal(s.doc.activeElement, { input: s.input, settings: s.icons.settings, body: s.doc.body }[expected], what);
     }
+});
+
+test('an element that takes no focus does not end the search for one', async (t) => {
+    const s = shell(t, { draft: 'half a sentence' }), answer = s.el('input', { attrs: { type: 'text' } });
+    s.content.append(answer);
+    s.doc.activeElement = answer;
+    s.press(s.icons.settings);
+    s.open('settings');
+    answer.focus = () => {};  // a question's field, disabled since the connection went
+    await s.w.close(); s.doc.activeElement = s.doc.body;
+    await s.released();
+    assert.equal(s.doc.activeElement, s.input);
 });
 
 test('a way into a conversation gives nothing back, a focus placed meanwhile stays, and a named one comes first', async (t) => {
@@ -359,4 +387,21 @@ test('a press on the way turns the motion round from where it is, and what waite
     assert.deepEqual([w.box.inert, w.box.hasAttribute('data-leaving'), s.content.inert, moves(s)], [false, false, true, []]);
     await w.close(); await s.ended(); await s.released();
     assert.equal(s.doc.activeElement, s.input, 'the focus it had not given back is still owed');
+});
+
+test('Tab waits for no motion: the way in or out ends there, with all that waits for its end, before the focus moves on', async (t) => {
+    const s = shell(t, { motion: true }), { w } = s, tab = async () => { s.win.emit('keydown', { key: 'Tab' }); await settle(); };  // no frame, no end of a track
+    s.doc.activeElement = s.input;
+    s.press(s.icons.settings);
+    s.open('settings');
+    assert.equal(s.content.inert, false);
+    await tab();
+    assert.deepEqual([w.arrived(), s.content.inert, s.content.hasAttribute('data-still'), w.box.style.contentVisibility, moves(s)], [null, true, true, '', []],
+        'the window stands, its page laid out for the key');
+    await w.close();
+    assert.deepEqual([w.covers(), w.box.inert, s.content.inert], [true, false, true]);
+    void w.gone().then(() => w.giveBack());  // app.js, once the rooms are released
+    await tab();
+    assert.deepEqual([w.covers(), w.box.inert, w.box.hasAttribute('data-leaving'), s.content.inert, s.doc.activeElement === s.input], [false, true, false, false, true],
+        'the window has gone, the room is free and has its focus: the key goes on from there');
 });

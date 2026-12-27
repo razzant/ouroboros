@@ -46,6 +46,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     box.setAttribute('data-layer-landing', '');  // its root takes the focus and draws no ring (style.css)
     // First in the box, as the drawer's × caps its rail: a keyboard meets the way out before the place's own controls.
     box.innerHTML = `<button class="shell-icon-control place-close" type="button" title="Close" aria-label="Close">${SHELL_ICONS.close}</button>`;
+    const cross = box.querySelector('.place-close');
     // What grows and folds: an empty sheet of the box's own paper, there from the start, since a part put into the app as
     // the window opens has every room styled anew in the press's own frame.
     const paper = doc.createElement('div');
@@ -59,7 +60,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
 
     let page = '';         // the place shown, '' while none is
     let sheet = false;     // it opened as a sheet: the rooms under it rest until it closes, whatever the layout does meanwhile
-    let motion = null;     // the window on its way in or out: { tracks, rate, settle }
+    let motion = null;     // the window on its way in or out: { tracks, rate, settle, end }
     let entry = null;      // the way in of an open window, else null
     let exit = null;       // the way out of a closed window: a reopening voids it
     let covering = null;   // a closing whose room is still covered: { row, back, to, done, settle }
@@ -88,16 +89,17 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         }
         const done = new Promise((settle) => { mine.settle = settle; });
         const frame = new Promise((next) => { win.requestAnimationFrame(next); });
-        Promise.all([frame, ...mine.tracks.map((track) => track.finished.catch(() => null))]).then(() => {
+        mine.end = () => {
             if (motion !== mine) return;
             motion = null;
             // What it leaves behind is the window as the stylesheet draws it, open or closed, in this same frame.
             for (const track of mine.tracks) track.cancel();
             paper.classList.remove('open');
-            box.style.boxShadow = box.style.transform = '';
+            box.style.boxShadow = box.style.transform = box.style.contentVisibility = '';
             placeNoticesSoon();  // one placed below a row of the sheet on its way stands where that row was then (toast.js)
             mine.settle();
-        });
+        };
+        Promise.all([frame, ...mine.tracks.map((track) => track.finished.catch(() => null))]).then(mine.end);
         return done;
     }
 
@@ -127,7 +129,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
             box.style.contentVisibility = 'hidden';
             win.requestAnimationFrame(() => win.requestAnimationFrame(() => { box.style.contentVisibility = ''; }));
         }
-        return { tracks, rate: 1, settle: null };
+        return { tracks, rate: 1, settle: null, end: null };
     }
 
     // A press moves the focus to what is pressed, and in WebKit to nothing, before a click answers it. What had it as that
@@ -204,11 +206,14 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         const closing = settle(true), at = doc.activeElement;
         if (!closing?.back || (at && at !== doc.body && !box.contains(at) && !at.closest('[inert]'))) return;
         const draft = field(), icon = iconOf(closing.row);
-        const target = [closing.to, before, ...(selected ? [] : [!isCoarsePointer() && draft?.value.trim() && draft, icon])].find((node) => node && usable(node));
-        if (!target) return;
-        const { scrollTop } = target;
-        target.focus({ preventScroll: true });
-        if (target.scrollTop !== scrollTop) target.scrollTop = scrollTop;  // a long draft stays where it was read
+        for (const target of [closing.to, before, ...(selected ? [] : [!isCoarsePointer() && draft?.value.trim() && draft, icon])]) {
+            if (!target || !usable(target)) continue;
+            const { scrollTop } = target;
+            target.focus({ preventScroll: true });
+            if (doc.activeElement !== target) continue;  // disabled meanwhile, or not seen
+            if (target.scrollTop !== scrollTop) target.scrollTop = scrollTop;  // a long draft stays where it was read
+            return;
+        }
     }
 
     // In the Mac window an empty press in the native band drags the window (launcher_window_chrome.py asks the same two
@@ -219,9 +224,11 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         return clientY < (row > 0 ? Math.min(bar, row) : bar);
     };
     // On the window, before the pressed control takes the focus and before a menu hears the same press and closes.
-    const onPress = ({ type, target }) => {
+    const onPress = ({ type, target, key }) => {
+        // The keyboard waits for no motion: it ends there, and all that waits for its end is done before the focus moves on.
+        if (key === 'Tab') motion?.end();
         if (!page) press = type === 'pointerdown' ? { on: target, held: doc.activeElement } : null;
-        else overPopup = target === scrim && layers.hasPopup();
+        else overPopup = type === 'pointerdown' && (target === scrim || cross.contains(target)) && layers.hasPopup();
     };
     for (const type of ['pointerdown', 'keydown']) win.addEventListener(type, onPress, { capture: true, passive: true });
     // The second click of a double one (the first opened the window under it) closes nothing. While the window folds away
@@ -234,7 +241,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         if (event.detail > 1 || overPopup || inTitleBar(event)) return;
         if (exit) iconAt(event)?.click(); else layers.back('scrim', LAYER);
     });
-    box.querySelector('.place-close').addEventListener('click', () => layers.back('control', LAYER));
+    cross.addEventListener('click', () => { if (!overPopup) layers.back('control', LAYER); });
 
     return {
         box, scrim, show, close, giveBack,

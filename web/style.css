@@ -1357,7 +1357,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
 }
 :root[data-theme="light"] .place-window { background: var(--bg-primary); }
 .place-window:not(.open, [data-leaving]) { visibility: hidden; }
-.place-window[data-leaving] { pointer-events: none; }
+/* A press on its way out reaches nothing in it, whatever a control inside takes for itself (the head of Files). */
+.place-window[data-leaving]::after { content: ""; position: absolute; inset: 0; z-index: calc(var(--z-page-header) + 2); }
 .place-window > .page[data-leaving] { display: flex; }
 .place-close {
     position: absolute;
