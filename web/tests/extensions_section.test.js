@@ -237,7 +237,7 @@ test('local pages share levels, visibility and reading place; a sibling replaces
     const answer = id => w.section.page.querySelector(`[data-extensions-open="${id}"]`).querySelector('[data-extensions-answer]').textContent;
     assert.deepEqual([answer('installed'), answer('sources')], ['3 installed · 1 needs you', '2 connected']);
     await w.resize(false);
-    w.section.pressedAgain();
+    await w.close('button');
     assert.equal(w.section.page.dataset.sectionView, 'home');
     assert.equal(w.back(), null);
 });

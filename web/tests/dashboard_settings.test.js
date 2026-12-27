@@ -1033,7 +1033,7 @@ test('returning to a Settings level preserves its history entry, including a ref
     }
 });
 
-test('the automatic Dashboard view keeps its focused rail through both width crossings before any callback', (t) => {
+test('a Dashboard page read beside its list stays when the list gives way, and Back still returns to the list', (t) => {
     const { mount, window } = setup(t);
     const content = new NodeStub(); content.id = 'content'; mount.append(content);
     window.CSS = { supports: () => true };
@@ -1051,21 +1051,17 @@ test('the automatic Dashboard view keeps its focused rail through both width cro
     const header = dashboard.page.querySelector('.app-page-header');
     const list = dashboard.page.querySelector('.dashboard-tabs');
     const band = () => ['data-empty', 'data-controls'].map((name) => header.hasAttribute(name));
-    // The stub moves focus only when code calls focus(), so no claim about the focused row is made here: a browser keeps
-    // it while the rail stays drawn, and that is the 'auto' view and the same mounted list asserted below (the sheets
-    // draw the rail in 'auto' at every width: tests/test_shell_layout_static.py
-    // ::test_an_automatic_section_page_keeps_its_list_when_the_container_narrows_before_javascript). Back's return of
-    // the focus to the chosen row is the test 'a page explicitly chosen beside the Dashboard list survives narrowing'.
     try {
         for (const [layout, pixels] of [['stack', 390], ['docked', 1000], ['stack', 390]]) {
             width = pixels;
-            assert.deepEqual([dashboard.page.dataset.sectionView, shell.dataset.sectionView], ['auto', 'auto'],
-                'only an explicit page may hide the rail: the container can narrow before either callback');
+            assert.deepEqual([dashboard.page.dataset.sectionView, shell.dataset.sectionView], ['page', 'page'],
+                'nobody chose it: it is the page the Dashboard opened on, and it stands before either callback');
             window.ouroLayout.layout = layout;
             window.dispatchEvent(new CustomEvent('ouro:layout-changed', { detail: { layout } }));
             assert.equal(dashboard.page.querySelector('.dashboard-tabs'), list, 'the same list stays mounted');
             observers.forEach(fn => fn([{ target: dashboard.page }]));
-            assert.equal(shell.dataset.sectionView, 'auto', 'the later observer keeps the automatic view');
+            assert.equal(shell.dataset.sectionView, 'page', 'the later observer keeps the page');
+            assert.equal(layers.has('dashboard-level'), pixels < 640, 'alone it has the way back to the list');
             assert.deepEqual(band(), [false, false], 'the band carries no measured fact: the two-pane query decides it is empty');
         }
         const controls = new NodeStub(); controls.setAttribute('data-dashboard-controls', 'costs');  // the stub reads attributes
@@ -1078,7 +1074,8 @@ test('the automatic Dashboard view keeps its focused rail through both width cro
             assert.equal(shell.dataset.sectionView, 'page', 'an explicit page stays open in either layout');
         }
         layers.get('dashboard-level').onClose();
-        assert.equal(shell.dataset.sectionView, 'auto', 'Back restores the list and its automatic page on a desk');
+        observers.forEach(fn => fn([{ target: dashboard.page }]));
+        assert.equal(shell.dataset.sectionView, 'auto', 'Back restores the list, which stands');
     } finally { dashboard.destroy(); }
 });
 
@@ -1115,6 +1112,12 @@ test('the Dashboard owns only its list level; a jump keeps its return while its 
     assert.equal(panel.querySelector('details').open, true);
     assert.equal(document.activeElement, panel.querySelector('input'));
     assert.equal(focusSettingRow(panel, 'missing'), false);
+    const field = new NodeStub('textarea'), control = panel.querySelector('[data-setting-control]');
+    globalThis.document.activeElement = field;
+    assert.equal(focusSettingRow(panel, 'rounds', () => false), true, 'a row that comes late is shown');
+    assert.equal(globalThis.document.activeElement, field, 'and leaves the focus where the person has put it');
+    focusSettingRow(panel, 'rounds');
+    assert.equal(globalThis.document.activeElement, control);
     dashboard.destroy();
 });
 
@@ -2248,9 +2251,9 @@ function costsInDashboard(t, { twoPanes = false, ws = undefined } = {}) {
     return { dashboard, layers, pending, window, state, open, doors, calls, routes, costs };
 }
 
-test('Costs › Subscriptions ends its pending read when one column’s Back or a second press of Dashboard leaves Costs, and reads anew when it is opened', async (t) => {
+test('Costs › Subscriptions ends its pending read when one column’s Back leaves Costs, and reads anew when it is opened', async (t) => {
     const { dashboard, layers, pending, open, doors } = costsInDashboard(t);
-    for (const [leave, how] of [[() => layers.get('dashboard-level').onClose(), 'Back'], [() => dashboard.pressedAgain(), 'Dashboard pressed again']]) {
+    for (const how of ['Back', 'Back again']) {
         const before = pending.length;
         await open();
         await settle();
@@ -2258,7 +2261,7 @@ test('Costs › Subscriptions ends its pending read when one column’s Back or 
         assert.equal(layers.has('dashboard-level'), true, 'Costs is a level of the one column');
         const read = pending.at(-1);
         assert.equal(read.signal.aborted, false);
-        leave();
+        layers.get('dashboard-level').onClose();
         assert.equal(dashboard.page.dataset.sectionView, 'auto', `${how}: the list is back`);
         assert.equal(read.signal.aborted, true, `${how}: Costs is hidden, so its read is released as it is when another tab is chosen`);
     }
@@ -2274,7 +2277,7 @@ test('Costs › Subscriptions ends its pending read when one column’s Back or 
     dashboard.destroy();
 });
 
-test('Costs › Subscriptions reads nothing when Dashboard returns as one column’s list, and reads anew when Costs is opened', async (t) => {
+test('Costs › Subscriptions reads anew when one column’s Dashboard returns with Costs open, and nothing when it returns as its list', async (t) => {
     const { dashboard, layers, pending, window, state, open, doors } = costsInDashboard(t);
     const show = (page) => {
         state.activePage = page;
@@ -2287,11 +2290,9 @@ test('Costs › Subscriptions reads nothing when Dashboard returns as one column
     assert.equal(pending[0].signal.aborted, true, 'Chat in front releases the read');
     show('dashboard');
     await settle();
-    assert.equal(dashboard.page.dataset.sectionView, 'auto', 'one column: the list comes back, not Costs');
-    assert.equal(pending.length, 1, 'no read starts for a page that is not on screen');
-    await open();
-    await settle();
-    assert.equal(pending.length, 2, 'opening Costs reads anew, as a new showing');
+    assert.equal(dashboard.page.dataset.sectionView, 'page', 'one column: the Dashboard stands as it was left, on Costs');
+    assert.equal(layers.has('dashboard-level'), true, 'with the way back to its list');
+    assert.equal(pending.length, 2, 'and Costs reads anew, once, as a new showing');
     layers.get('dashboard-level').onClose();
     assert.equal(pending[1].signal.aborted, true, 'one column’s Back releases the read');
     show('chat');
@@ -2348,9 +2349,7 @@ test('Costs › Subscriptions keeps its read while its page is on screen and end
     const two = costsInDashboard(t, { twoPanes: true });
     two.dashboard.activateTab('costs');
     await settle();
-    two.dashboard.pressedAgain();
     assert.equal(two.pending.length, 1);
-    assert.equal(two.pending[0].signal.aborted, false, 'beside its list the page keeps its box: nothing is hidden');
     two.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-hidden', { detail: { tab: 'logs' } }));
     assert.equal(two.pending[0].signal.aborted, false, 'another tab’s page hidden is not Costs’ page');
     two.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-hidden', { detail: { tab: 'costs' } }));
@@ -2359,24 +2358,19 @@ test('Costs › Subscriptions keeps its read while its page is on screen and end
 });
 
 test('a Dashboard page that loses its box while the Dashboard stays is announced hidden, once, and never when the Dashboard itself is left', async (t) => {
-    const { dashboard, window, state, pending } = costsInDashboard(t, { twoPanes: true });
+    const { dashboard, layers, window, state, pending } = costsInDashboard(t);
     const hidden = [];
     window.addEventListener('ouro:dashboard-subtab-hidden', (event) => hidden.push(event.detail.tab));
-    const pane = dashboard.page.querySelector('.dashboard-panels');
-    let box = true;
-    pane.getClientRects = () => (box ? [{ width: 390 }] : []);
     dashboard.activateTab('costs');
     await settle();
     assert.deepEqual(hidden, [], 'a page with its box is not hidden');
-    box = false;  // the window narrowed to one column: the open page loses the pane beside the list
-    dashboard.pressedAgain();
-    dashboard.pressedAgain();
+    layers.get('dashboard-level').onClose();  // one column's Back: the list takes the page's place
+    dashboard.setControls('logs', new NodeStub());  // any later repaint of the list
     assert.deepEqual(hidden, ['costs'], 'announced once, for the page that was open');
     assert.equal(pending[0].signal.aborted, true);
-    box = true;
-    dashboard.pressedAgain();
+    dashboard.activateTab('costs');
+    dashboard.page.querySelector('.dashboard-panels').getClientRects = () => [];
     state.activePage = 'chat';
-    box = false;
     window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'chat' } }));
     assert.deepEqual(hidden, ['costs'], 'leaving the Dashboard is the page event’s to announce');
     dashboard.destroy();
@@ -3196,7 +3190,7 @@ test('in a wide window the Dashboard holds its list beside a page; an engine wit
         return { dashboard, layers };
     };
     const wide = start(true);
-    assert.equal(wide.dashboard.page.dataset.sectionView, 'auto', 'two panes: a page stands beside the list at once');
+    assert.equal(wide.dashboard.page.dataset.sectionView, 'page', 'two panes: a page stands beside the list at once');
     assert.equal(wide.dashboard.page.querySelector('.app-page-header').hasAttribute('data-controls'), false, 'a pane named by its row puts nothing in the band');
     assert.equal(wide.dashboard.page.querySelector('[data-dashboard-lead-name]').tagName.toLowerCase(), 'h2', 'the pane keeps its accessible heading');
     wide.dashboard.activateTab('costs');
@@ -3267,13 +3261,14 @@ test('reopening the selected Dashboard row announces its page after the one-colu
     const content = new NodeStub(); content.id = 'content'; mount.appendChild(content);
     window.CSS = { supports: () => false };
     const state = { activePage: 'dashboard', dashboardActiveSubtab: 'logs' };
-    const dashboard = initDashboard({ state });
+    const layers = new Map();
+    const dashboard = initDashboard({ state, layers: { push: (layer) => layers.set(layer.id, layer), remove: (id) => layers.delete(id) } });
     const shown = [];
     window.addEventListener('ouro:dashboard-subtab-shown', (event) => shown.push([event.detail.tab, dashboard.page.dataset.sectionView]));
     const list = dashboard.page.querySelector('.dashboard-tabs');
     const row = list.querySelector('[data-dashboard-tab="logs"]');
     await list.fire('click', { target: row, preventDefault() {} });
-    dashboard.pressedAgain();
+    layers.get('dashboard-level').onClose();
     await list.fire('click', { target: row, preventDefault() {} });
     assert.deepEqual(shown, [['logs', 'page'], ['logs', 'page']], 'each reopening restores the same selected reader while visible');
     dashboard.destroy();
@@ -3295,7 +3290,7 @@ test('a root font that moves the two panes\' 40rem repaints the Dashboard: the p
     const stack = new Map();
     const dashboard = initDashboard({ state, layers: { push: layer => stack.set(layer.id, layer), remove: id => stack.delete(id) } });
     const said = () => [dashboard.page.dataset.sectionView, [...stack.keys()], stack.get('dashboard-level')?.back.label];
-    assert.equal(dashboard.page.dataset.sectionView, 'auto', '735 px hold the list beside a page at 16 px');
+    assert.equal(dashboard.page.dataset.sectionView, 'page', '735 px hold the list beside a page at 16 px');
     dashboard.activateTab('costs');
     assert.deepEqual(said(), ['page', [], undefined], 'a page chosen beside the list has no Back: the list is the way to it');
     // The browser's font grows to 20 px: 40rem is 800 px, so the sheets draw one column while the box keeps its width.
@@ -3347,7 +3342,7 @@ test('a page that gains its box as one column widens to two is announced shown, 
     } finally { dashboard.destroy(); }
 });
 
-test('a page explicitly chosen beside the Dashboard list survives narrowing, while the automatic landing returns to the list', async (t) => {
+test('a page beside the Dashboard list survives narrowing, chosen or only opened on; one column\'s Back returns to the list', async (t) => {
     for (const gesture of ['same row', 'another row', 'keyboard']) await t.test(gesture, async (sub) => {
         const { mount, window, document } = setup(sub);
         const content = new NodeStub(); content.id = 'content'; mount.append(content);
@@ -3366,7 +3361,8 @@ test('a page explicitly chosen beside the Dashboard list survives narrowing, whi
             const rows = list.querySelectorAll('[data-dashboard-tab]');
             const resize = value => { width = value; observers.forEach(fn => fn([{ target: dashboard.page }])); };
             resize(390);
-            assert.deepEqual([dashboard.page.dataset.sectionView, layers.size], ['auto', 0], 'automatic landing has not chosen a page');
+            assert.deepEqual([dashboard.page.dataset.sectionView, [...layers.keys()]], ['page', ['dashboard-level']], 'the page it opened on stays');
+            layers.get('dashboard-level').onClose();
             // In one column the arrow keys move along the list; only a press (or the keyboard beside it) chooses a page.
             await list.fire('keydown', { target: rows[0], key: 'ArrowDown', preventDefault() {} });
             assert.deepEqual([state.dashboardActiveSubtab, dashboard.page.dataset.sectionView, layers.size], [rows[1].dataset.dashboardTab, 'auto', 0]);

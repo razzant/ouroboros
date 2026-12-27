@@ -21,6 +21,7 @@ import { readBand } from './project_read_state.js';
 import { bindExcerptAction, clearExcerptHighlight, excerptRange, highlightExcerpt } from './chat_reply_excerpt.js';
 import { createChatSearch } from './chat_search.js';
 import { foldHides } from './project_answer.js';
+import { focusWaits, takesTyping } from './selection_lifecycle.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { letterLocator, letterRef } from './peer_letter_card.js';
 
@@ -203,11 +204,15 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         return matches.find(node => node.matches('[data-reply-tile]')) || matches[0] || null;
     };
 
-    function markTarget(target, focus = true) {
+    // `free` says whether the focus may go to the row. A room that a closing window still covers can take none yet: the
+    // row has it once the room is uncovered (room_retire.js `cover`).
+    function markTarget(target, free) {
         void target.offsetWidth;
         target.classList.add('is-quote-target');
         if (target.tabIndex < 0) target.tabIndex = -1;
-        if (focus) target.focus({ preventScroll: true });
+        const land = () => { if (free()) target.focus({ preventScroll: true }); };
+        const cover = target.closest?.('[data-covered]');
+        if (cover) cover.addEventListener('ouro:room-covered', land, { once: true }); else land();
         targetTimer = setTimeout(() => target.classList.remove('is-quote-target'), TARGET_MS);
     }
 
@@ -228,7 +233,8 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
      * belongs to, a press's, begun at the press (`jump`), or a door's landing's (app.js), whose follow of a moved row is
      * that jump. Otherwise it claims the one it begins in (a search's step, a jump landing in its new room). A later
      * navigation drops its landing, its follow and what it would say; the live edge is the reader's own, given back as
-     * above. */
+     * above. The landing takes the focus along from where the press found it (`continues.free`, `jump`); a field the
+     * person has gone to since, here or in the room the jump came through, keeps it. */
     async function reveal(address, isCurrent = () => true, prepared = null, { focus = true, locate = null, elsewhere = false, continues = null } = {}) {
         const claim = continues || navigate?.claim?.() || null;
         clearExcerptHighlight(feed.ownerDocument);
@@ -239,11 +245,14 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         const claimed = position.claim ? position.claim() : (position.cancel(), () => true);
         // Find may retire a match while this is still the reader's claim to the viewport.
         const theirs = () => !destroyed && present() && claimed();
-        const wanted = () => theirs() && isCurrent() && (!claim || navigate?.current?.(claim) !== false);
+        const standing = () => !claim || navigate?.current?.(claim) !== false;
+        const wanted = () => theirs() && isCurrent() && standing();
+        const doc = feed.ownerDocument;
+        const free = continues?.free || (continues || prepared ? () => !takesTyping(doc.activeElement) : focusWaits(doc));
         const generation = revealing = ++revealGeneration;
         const own = held = { following, claimed };
         position.stick = false;
-        const result = await seek(address, position, wanted, prepared, focus, locate, elsewhere, claim)
+        const result = await seek(address, position, wanted, prepared, () => focus && standing() && free(), locate, elsewhere, claim)
             .catch(error => (wanted() ? { state: 'unknown', error } : null));
         if (generation === revealing) revealing = 0;
         if (held === own) held = null;
@@ -282,7 +291,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         feed.scrollTop += shift(top, bottom, word.top, word.bottom);
     }
 
-    async function seek(address, position, wanted, prepared, focus = true, locate = null, elsewhere = false, continues = null) {
+    async function seek(address, position, wanted, prepared, free, locate = null, elsewhere = false, continues = null) {
         const find = locate?.find ? () => locate.find(feed) : null;
         const ready = locate?.ready ? (page, signal) => locate.ready(page, feed, signal) : null;
         let target = !prepared && !elsewhere && drawn(address, find);
@@ -314,7 +323,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         // This explicit placement measured the current column. An ordinary scroll
         // keeps the old-width anchor until reflow; a newly opened room must replace it.
         position.remember(true);
-        markTarget(target, focus);
+        markTarget(target, free);
         return { state: 'found', target };
     }
 
@@ -336,8 +345,10 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         // question's, as a derived quote naming its room is: the read of the address decides. A real row here lands.
         const copy = ref.link === true && Boolean(drawn(ref.address)?.classList?.contains('project-question'));
         // A press is a navigation of its own from the click: one still on its way (a door awaiting its room) is dropped.
+        const claim = navigate?.claim?.(true) || null;
+        if (claim) claim.free = focusWaits(feed.ownerDocument);
         const result = await reveal(ref.row_address || ref.address, () => true, null, { locate, elsewhere: copy || (ref.derived_question === true && Boolean(ref.room)),
-            continues: navigate?.claim?.(true) || null });
+            continues: claim });
         if (!result || result.state === 'found') return;
         const [code, english] = failureText(result, ref.link ? 'linked message' : undefined);
         const key = `chat.reply.${ref.link ? 'link_' : ''}${code}`;

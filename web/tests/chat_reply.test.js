@@ -364,7 +364,9 @@ test('a link to a saved row in Ouroboros\'s words opens that row like a quote, b
     words.click();
     assert.equal(generation, 4, 'minted at the press, before any read');
     await settle();
-    assert.deepEqual(moves.at(-1), [address, 9, { navigation: 4, layer: null }]);
+    const { free, ...own } = moves.at(-1)[2];
+    assert.deepEqual([moves.at(-1).slice(0, 2), own], [[address, 9], { navigation: 4, layer: null }]);
+    assert.equal(free(), true, 'the follow knows where the focus was at the press');
     // A row link outside this room's feed is not its control; a room that is gone follows nothing.
     elsewhere.click();
     replies.destroy();
@@ -409,6 +411,45 @@ test('a link pressed before a door lands nowhere and says nothing once the door 
     release.resolve({ state: 'found', target: row });
     await settle();
     assert.deepEqual([scrolls, row.classList.contains('is-quote-target')], [1, true]);
+});
+
+// What is typed must not land elsewhere: a read that comes late shows its row, and the field the person has gone to since
+// keeps the focus. A room that a closing window still covers can take none: its row has it once the room is uncovered.
+test('a late landing shows its row and leaves the focus in a field taken since; under a closing window it waits for the room', async t => {
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const feed = env.el('div'), input = env.el('textarea'), page = env.el('div'), door = env.el('button');
+    const row = env.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: 'row:7' } });
+    env.doc.body.append(page, door); page.append(feed, input); feed.append(row);
+    let release = null, navigation = 1;
+    const navigate = async () => ({ state: 'found' });
+    navigate.claim = () => ({ navigation, layer: null });
+    navigate.current = (claim) => claim.navigation === navigation;
+    const replies = createChatReplies({ feed, input, navigate, reading: () => ({ cancel() {}, scroll() {}, remember() {}, stick: false }),
+        history: () => ({ exact: () => null, reference: () => new Promise((resolve) => { release = resolve; }) }) });
+    t.after(() => replies.destroy());
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const land = async (options, meanwhile = () => {}) => {
+        door.focus();
+        const shown = replies.reveal('row:7', undefined, null, options);
+        meanwhile();
+        release({ state: 'found', target: row });
+        assert.equal((await shown).state, 'found');
+        assert.equal(row.classList.contains('is-quote-target'), true);
+        return env.doc.activeElement;
+    };
+    assert.equal(await land({}), row, 'nobody has moved: the row has the focus');
+    assert.equal(await land({}, () => input.focus()), input, 'the message field was taken while the row was read');
+    assert.equal(await land({ continues: { navigation, layer: null } }, () => input.focus()), input, 'nor does a door\'s landing take it');
+    // Covered: the focus comes with the room, unless another navigation has come first.
+    const uncover = async () => { delete page.dataset.covered; page.emit('ouro:room-covered'); await settle(); return env.doc.activeElement; };
+    page.dataset.covered = '';
+    assert.equal(await land({}), door);
+    assert.equal(await uncover(), row);
+    page.dataset.covered = '';
+    await land({});
+    navigation += 1;  // a place opened again
+    assert.equal(await uncover(), door);
 });
 
 test('a derived question quote that names another room is read at its address, never landed on the copy drawn under it', async t => {

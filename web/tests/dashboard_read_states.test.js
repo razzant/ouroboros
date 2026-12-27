@@ -63,7 +63,8 @@ test('Activity, the Dashboard\'s first page, reads once it is in view after a na
     emptyActivity(routes);
     const content = new NodeStub(); content.id = 'content'; mount.appendChild(content);
     const state = { activePage: 'chat', dashboardActiveSubtab: 'activity' };
-    const dashboard = initDashboard({ state });
+    const layers = new Map();
+    const dashboard = initDashboard({ state, layers: { push: (layer) => layers.set(layer.id, layer), remove: (id) => layers.delete(id) } });
     const panel = dashboard.page.querySelector('#dashboard-panel-activity');
     // Its panel has a box while the Dashboard is the page shown on it, beside the list (two panes) or opened as a level.
     let twoPanes = true;
@@ -93,8 +94,9 @@ test('Activity, the Dashboard\'s first page, reads once it is in view after a na
     window.dispatchEvent(new CustomEvent('ouro:page-shown'));  // an event with no detail says nothing either
     await settled();
     assert.equal(reads(), 2, 'Costs chosen earlier: a visit reads nothing for Activity');
-    // One column: the list stands alone, and a page has a box only once its row is pressed.
+    // One column: Back leaves the list alone, and a page has a box only once its row is pressed.
     twoPanes = false;
+    layers.get('dashboard-level').onClose();
     const strip = dashboard.page.querySelector('[role="tablist"]');
     await strip.fire('keydown', { target: dashboard.page.querySelector('#dashboard-tab-costs'), key: 'Home', preventDefault() {} });
     await settled();

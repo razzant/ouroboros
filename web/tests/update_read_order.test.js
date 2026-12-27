@@ -136,12 +136,12 @@ function start(t, { channel = 'qa', first = null, settings = true, visualViewpor
         choose: async (value) => { const card = panel.querySelector('[data-updates-settings]'); await card.fire('click', { target: card.querySelectorAll('[data-setting-value]').find((choice) => choice.dataset.settingValue === value) }); await settle(); },
         elsewhere(value) { stored.OUROBOROS_UPDATE_CHANNEL = value; token += 1; },
         narrow() { wide = false; },
-        // web/app.js commitPage: the page shown changes and says so; the sidebar's Dashboard row then presses it again,
-        // and a door to one of its pages (`jump`) names that page instead.
+        // web/app.js commitPage: the page shown changes and says so, and stands as it was left; a door to one of its pages
+        // (`jump`) names that page.
         async go(page, jump = '') {
             state.activePage = page;
             window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page, reveal: false } }));
-            if (jump) dashboard.activateTab(jump); else if (page === 'dashboard') dashboard.pressedAgain();
+            if (jump) dashboard.activateTab(jump);
             await settle();
         },
         openRow: async () => { const list = dashboard.page.querySelector('.dashboard-tabs'); await list.fire('click', { target: tab }); await settle(); },
@@ -685,7 +685,7 @@ for (const away of ['on another page', 'on another tab']) {
     });
 }
 
-test('coming back to the Dashboard on Updates is one visit: a wide window reads the status once and keeps what it showed until the answer, a door to the page reads once, and one column\'s list reads nothing until its row opens the page', async (t) => {
+test('coming back to the Dashboard on Updates is one visit: a wide window reads the status once and keeps what it showed until the answer, a door to the page reads once, and one column stands on the page as it was left', async (t) => {
     const app = start(t);
     await app.boot(offer('qa'));
     await app.go('settings');
@@ -702,14 +702,12 @@ test('coming back to the Dashboard on Updates is one visit: a wide window reads 
     assert.equal(app.asked.length, 1);
     await app.answer(app.asked.shift(), offer('qa'));
     assert.deepEqual([app.calls.filter((url) => url === '/api/update/status').length - before, app.asked.length], [1, 0]);
-    // One column: the Dashboard comes back as its list, the page has no box and reads nothing for its closed row.
+    // One column: the Dashboard comes back on the page it was left on, in one read.
     app.narrow();
     await app.go('settings');
     app.elsewhere('stable');
     await app.go('dashboard');
-    assert.deepEqual([app.marked(), app.asked.length], ['stable', 0], 'the list reads no status');
-    await app.openRow();
-    assert.equal(app.asked.length, 1, 'the opened page reads');
+    assert.deepEqual([app.marked(), app.asked.length], ['stable', 1], 'the page left open reads');
     await app.answer(app.asked.shift(), current('stable'));
     assert.deepEqual([[app.summary(), app.row()], app.asked.length, requests(app)], [STABLE, 0, 0]);
 });

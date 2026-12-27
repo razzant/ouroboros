@@ -15,6 +15,7 @@
 import { bindPageHeader, renderPageHeader } from './page_header.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { tr, tx, fmt } from './i18n.js';
+import { focusWaits } from './selection_lifecycle.js';
 import { chipHtml, relativeAge, skillIconHtml } from './skill_presentation.js';
 import { PLACES_CHANGED_EVENT, connectorKey, createCircle, deleteCircle, failureText, isOwnerBotPair, readPlaceConnector, readPlaces, updateCircle } from './consciousness_api.js';
 import { noKindChecked, placeInstance, placeModelWord, placeService, placeStateWord, placeTitle, sameWords, writtenByWord } from './consciousness_words.js';
@@ -634,11 +635,12 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
         if (!circle) return;
         ui.open = circle; ui.opened = true;
         if (edit) { ui.editing = circle; void readSuggestions(); }
+        const free = focusWaits();  // a circle read late does not take the focus from a field gone to since
         const land = () => {
             const fold = body.querySelector(`[data-circle="${CSS.escape(circle)}"]`);
             if (!fold) return false;
             fold.scrollIntoView({ block: 'start' });
-            if (edit) fold.querySelector('[data-circles-draft$=":text"]')?.focus({ preventScroll: true });
+            if (edit && free()) fold.querySelector(`[data-circles-draft="${CSS.escape(circle)}:text"]`)?.focus({ preventScroll: true });
             return true;
         };
         paint();

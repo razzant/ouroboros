@@ -675,7 +675,7 @@ test('connector section counts its own places without listing them, and aborts o
         const dispose=mountConnectorPlaces(host,'telegram-user-session',{read:async (request)=>{signal=request.signal;return {places:[...supplied,normalizePlace({...rawPlace('foreign'),connector:'elsewhere'})]}}});
         await tick();
         assert.match(host.textContent, new RegExp(`${words} · Circles$`), 'another connector\'s place is not counted');
-        assert.deepEqual(doorIn(host.innerHTML, 'data-circles-open'), drawnDoor('Circles', true), 'Circles is another section: ↗ drawn after its word');
+        assert.deepEqual(doorIn(host.innerHTML, 'data-circles-open'), drawnDoor('Circles', false), 'Circles is another place: the chevron drawn after its word');
         assert.equal(host.querySelectorAll('[data-place-open]').length,0,'the places are listed once, on Circles');
         assert.equal(host.querySelector('[data-place-connect]'),null);
         dispose(); assert.equal(signal.aborted,true); host.remove();

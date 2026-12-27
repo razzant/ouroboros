@@ -406,15 +406,6 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
         } finally { opening = false; }
     }
 
-    /** The section's row pressed in the sidebar while it is shown (app.js), as Settings': beside the list a deeper level
-     *  returns to its first-level page; in one column the list comes back. */
-    function pressedAgain() {
-        if (!shown()) return false;
-        if (!panes()) { if (levels.length) closeLevels(0); }
-        else if (levels.length > 1) closeLevels(1);
-        return true;
-    }
-
     /* ---- Wiring ---------------------------------------------------------------------------------------------------- */
     const onRow = (event) => {
         const row = event.target.closest?.('[data-extensions-open]');
@@ -495,7 +486,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     paint({ quiet: true });
 
     return {
-        page, open: openFromOutside, go, fromPage, pressedAgain, paintAnswers, rowsOnScreen,
+        page, open: openFromOutside, go, fromPage, paintAnswers, rowsOnScreen,
         capture(opener) {
             const snapshot = sectionLevels.capture();
             const origin = rail.contains(opener) ? [] : levels;

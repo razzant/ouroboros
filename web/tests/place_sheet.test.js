@@ -24,8 +24,9 @@ const { places } = normalizePlacesResponse(FIXTURE.places);
 const [slack, community, mail] = places;
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 
-// A door's sign after its words (the shared ui-door-sign): the chevron for a move inside the sheet, ↗ out of it.
-const IN = false, OUT = true;
+// A door's sign after its words (the shared ui-door-sign): the chevron, also to another place, which opens in the same
+// window; ↗ would say a conversation.
+const IN = false;
 
 test('the subtitle says only what the title does not: the service and the state, never the label again or a raw id', () => {
     assert.equal(placeSheetMetaText(slack, 'Acme'), 'Slack · active');
@@ -917,7 +918,7 @@ test('a cause that keeps the place quiet is said under the strip with its door; 
     const off = (place) => ({ ...place, quiet: { cause: 'off', word: 'Hears only · consciousness off', note, door: 'consciousness' } });
     const active = placeSheetBodyHtml(off(slack));
     assert.match(active, new RegExp(`<p class="place-state-note">${note.replace(/\./g, '\\.')} <button[^>]*data-place-act="open-consciousness"[^>]*>[^]*?</button></p>`));
-    assert.deepEqual(doorIn(active, 'data-place-act="open-consciousness"'), drawnDoor('Consciousness', OUT));
+    assert.deepEqual(doorIn(active, 'data-place-act="open-consciousness"'), drawnDoor('Consciousness', IN));
     assert.doesNotMatch(active, /Lives here: listens/);
     // «A checked kind calls it here at once» stays the rule; the exception under it says Off suspends it, as Paused does.
     assert.match(active, /While consciousness is off, nothing here wakes it\./);
@@ -927,7 +928,7 @@ test('a cause that keeps the place quiet is said under the strip with its door; 
     assert.doesNotMatch(active, /data-place-act="start"|>Start<|>Turn on</);
     assert.doesNotMatch(placeSheetBodyHtml(slack), /open-consciousness/);
     const spent = placeSheetBodyHtml({ ...slack, quiet: { cause: 'allowance', word: 'Waits · allowance spent', note: 'Its allowance…', door: 'costs' } });
-    assert.deepEqual(doorIn(spent, 'data-place-act="open-costs"'), drawnDoor('Costs', OUT));
+    assert.deepEqual(doorIn(spent, 'data-place-act="open-costs"'), drawnDoor('Costs', IN));
     assert.doesNotMatch(spent, /While consciousness is off/, 'only the switch and Panic suspend the wakes here');
     const silent = placeSheetBodyHtml(off(community));
     assert.match(silent, /While consciousness is off, nothing here wakes it\./);
@@ -1188,7 +1189,7 @@ test('the context section: the circle as a choice, its words with both origins, 
     assert.match(first, /<p class="place-circle-text" data-i18n-authored>Help the team by the facts\.\nKeep money out\.<\/p>/, 'the words whole in the DOM; CSS clamps them');
     assert.match(strip(first), /written by you · placed here by you/);
     assert.doesNotMatch(first, /keep-circle/, 'my human\'s own placement needs no keeping');
-    assert.deepEqual(doorIn(first, 'data-place-act="edit-circle"'), drawnDoor('Edit in circle', OUT), 'Circles is another section: ↗');
+    assert.deepEqual(doorIn(first, 'data-place-act="edit-circle"'), drawnDoor('Edit in circle', IN), 'Circles is another place, in the same window');
     // Ouroboros placed it: both origins named, and my human may make the placement theirs without a pending state.
     const placed = placeSheetBodyHtml(inCircle('team', 'ouroboros'), { circles: CIRCLES });
     assert.match(strip(placed), /written by you · placed here by Ouroboros · Keep it in Team/);

@@ -300,14 +300,14 @@ export function subscriptionDoors(payload, { transportError = '', nowMs = Date.n
         : doors.length ? 'Sign in, add an account or take one out of rotation.' : 'No subscription account yet.';
     return [...doors, { path: 'accounts', name: 'Accounts and keys', meta, value: '', tone: '', harness: '' }];
 }
-function subscriptionDoorHtml({ path, name, meta, value, tone, harness }, out) {
+function subscriptionDoorHtml({ path, name, meta, value, tone, harness }) {
     const mark = harness ? harnessPresentation(harness) : null;
     const glyph = mark ? `<svg viewBox="${mark.viewBox}" width="1em" height="1em" fill="currentColor" focusable="false"><path d="${mark.path}"></path></svg>` : controlIcon('globe', 16);
     return `<button type="button" class="ui-row settings-row" data-kind="door" data-lead data-costs-account="${escapeHtmlAttr(path)}">`
         + `<span class="settings-head-glyph dashboard-settings-glyph" aria-hidden="true">${glyph}</span>`
         + `<span class="ui-row-title"${harness ? ' data-i18n-authored' : ''}>${escapeHtmlAttr(name)}</span><span class="ui-row-meta"><span>${escapeHtmlAttr(meta)}</span></span><span class="ui-row-actions">`
         + `${value ? `<span class="settings-row-value"${tone ? ` data-tone="${tone}"` : ''}>${escapeHtmlAttr(value)}</span>` : ''}`
-        + `${doorSignHtml(out)}</span></button>`;
+        + `${doorSignHtml()}</span></button>`;
 }
 
 // A flat definition list keeps its grid: each fact's English label keys its own two direct cells, not the overlay's words.
@@ -648,10 +648,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         } finally { read.end(); }
     }
 
-    // The subscription doors as last read. Each opens a page of Settings: from the Dashboard that leaves the section (↗),
-    // under Settings it is a move inside it (the chevron; page_icons.js doorSignHtml). The sign follows the list that shows
-    // this page, so the doors are painted again when that list changes, before any new read; a row and its focus are kept.
-    let doors = null;
+    // The subscription doors, each to a page of Settings; painted again, a row and its focus are kept.
     // Read on show and Refresh, never on a settings save. A read and its body expire together. Refresh or leaving
     // Costs cancels quietly; an expiry of the current read is a read failure, never an engine that stopped.
     async function loadSubscriptions() {
@@ -668,16 +665,14 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         } catch (error) { transportError = String(error?.message || error || 'unreachable'); }
         if (!read.current()) return;
         read.end();
-        doors = subscriptionDoors(payload, { transportError });
-        paintDoors();
+        paintDoors(subscriptionDoors(payload, { transportError }));
     }
-    function paintDoors() {
+    function paintDoors(doors) {
         const host = page.querySelector('[data-costs-subscriptions]');
         const focused = host.contains(document.activeElement) ? document.activeElement : null;
         const kept = new Map([...host.children].map((row) => [row.dataset.costsAccount, row]));
         const desired = document.createElement('div');
-        const out = livePageShown('costs') !== 'settings';
-        desired.innerHTML = doors.map((door) => subscriptionDoorHtml(door, out)).join('');
+        desired.innerHTML = doors.map(subscriptionDoorHtml).join('');
         for (const [index, next] of [...desired.children].entries()) {
             const row = kept.get(next.dataset.costsAccount) || next;
             kept.delete(next.dataset.costsAccount);
@@ -821,7 +816,6 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // undrawn, and nothing is read then (`startRead`).
     const unmount = mountLivePage('costs', { state, body: page, control: setControls ? refresh : null, settle: placed.settled });
     const offShown = watchLivePage('costs', state, { hidden: leaveCosts, shown(how) {
-        if (doors) paintDoors();
         sayHeldWakeAgain();  // use the new scope before the visit's reads return
         showing(how === 'returned');
     } });
