@@ -30,7 +30,11 @@
 .signin-paste .ui-control { flex: 1; min-width: 0; }
 .signin-paste .ui-control[aria-invalid="true"], .signin-key .ui-control[aria-invalid="true"] { box-shadow: 0 0 0 2px var(--status-error-word, var(--red)); }
 
-/* A form: its words centred over it, its fields read from the left. */
+/* A form: its words centred over it, its fields read from the left. A tall one keeps its title clear of the language chip. */
+.sheet-body:has(> .signin-form) { --step-gap: 20px; padding-bottom: 16px; }
+.sheet-body:has(> .signin-local) { --step-gap: 20px; padding-bottom: 16px; }
+@container setup (min-width: 720px) { .sheet-body:has(> .signin-local), .sheet-body:has(> .signin-form), .sheet-body:has(> .signin-login) { padding-top: 70px; } }
+.signin-said .key-check { min-height: 0; }
 .signin-form { gap: 12px; text-align: start; }
 .signin-key { display: flex; gap: 8px; width: 100%; }
 .signin-key .ui-control { flex: 1 1 auto; min-width: 0; min-height: 44px; }
@@ -82,12 +86,15 @@
 
 .sheet-act.signin-local { width: min(460px, 100%); }
 .signin-models { display: grid; gap: 6px; width: 100%; }
+.signin-models[hidden] { display: none; }
 .signin-bar { flex: none; width: 96px; height: 6px; overflow: hidden; border-radius: 3px; background: rgba(var(--neutral-rgb), 0.1); }
 .signin-bar > i { display: block; height: 100%; border-radius: 3px; background: var(--tone-crimson); transition: width 0.4s linear; }
 .signin-other { display: flex; align-items: center; justify-content: center; gap: 8px; }
 .signin-file { width: 100%; text-align: start; }
 .signin-file > summary { width: fit-content; margin-inline: auto; color: var(--text-secondary); font-size: var(--type-meta); line-height: 1.4; font-weight: 600; }
 .signin-file[open] > .signin-fields { margin-top: 12px; }
+.signin-file > .signin-fields { grid-template-columns: 1fr 1fr; }
+.signin-file > .signin-fields > :is(.field:nth-child(-n + 2), .field:nth-child(5), .sheet-note, .btn) { grid-column: 1 / -1; }
 .signin-file .btn { justify-self: center; }
 
 @container setup (max-width: 719px) {
@@ -101,8 +108,10 @@
     .sheet-row[data-choice] { flex-wrap: wrap; }
     .sheet-row[data-choice] > .signin-words { flex-basis: 100%; }
     .sheet-row > select.ui-control { flex: 1 1 7rem; }
-}
-/* On the narrowest phones a state beside its press keeps the tick; its word is said by the row's own line. */
-@container setup (max-width: 380px) {
-    .signin-ready:not(:last-child) > span { display: none; }
+    /* The whole sheet scrolls under a tall form, its footer after it, never over it. */
+    [data-hero] .wizard-content { min-height: min-content; }
+    [data-hero] .sheet-body { flex: none; }
+    /* A state beside its press keeps the tick; its word is still read out. */
+    .signin-ready { position: relative; }
+    .signin-ready:not(:last-child) > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }

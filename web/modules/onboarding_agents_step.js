@@ -519,13 +519,6 @@ export function createAgentsStep({
                 return '';
             },
             refuseDisabled: true,
-            // Another sign-in the card found running answers later (#5499): revealed once above the pinned footer
-            // (the page's scroll padding), unless the page has moved meanwhile.
-            reveal: () => {
-                const win = getDoc()?.defaultView;
-                const top = win?.scrollY;
-                return (node) => { if (win && win.scrollY === top) node?.scrollIntoView?.({ block: 'nearest' }); };
-            },
             onSettled: () => { void programs.read(); paint(); noticeLogin(); },
         });
     }
@@ -551,6 +544,9 @@ export function createAgentsStep({
             state.loginSaid = said;
             paint();
             onLogin();
+            // Pressed from its row, it may open below what is seen: each new state is brought into view once.
+            const host = el('agents-login-host');
+            if (active && el('agents-family-list')?.contains?.(host)) host.firstElementChild?.scrollIntoView?.({ block: 'nearest' });
         });
     }
 

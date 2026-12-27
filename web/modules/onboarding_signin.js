@@ -208,7 +208,7 @@ export function createSigninStep(env) {
         const plan = kimi(), entry = provider();
         const title = plan ? KIMI.title : entry.title;
         const pill = `<button type="button" class="btn btn-default signin-provider" data-provider aria-haspopup="menu" aria-expanded="false"><span data-i18n-skip>${escapeHtml(title)}</span>${controlIcon('chevron', 14)}</button>`;
-        const start = hello(fmt('Use an API key'), plan ? fmt(plan.note) : fmt('You pay the provider for what I use.'));
+        const start = hello(fmt('Use an API key'), plan ? fmt('Kimi has two plans, each with a key of its own.') : fmt('You pay the provider for what I use.'));
         if (plan) {
             return `${start}<div class="sheet-act signin-form"><div class="signin-key">${pill}
                 <input class="ui-control" type="password" data-form="kimiKey" data-first aria-label="${escapeHtml(fmt('{provider} key', { provider: title }))}" placeholder="Paste your key" value="${escapeHtml(form.kimiKey)}" autocomplete="off" spellcheck="false"></div>
@@ -281,7 +281,7 @@ export function createSigninStep(env) {
             const data = await fetchJson('/api/openai-compatible/models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: asked, cache: 'no-store' });
             if (server.listed !== asked) return;
             server.models = (data.models || []).map(trim).filter(Boolean).sort();
-            words = server.models.length > 1 ? fmt('Pick one of its {n} or type a name.', { n: server.models.length }) : server.models.length ? fmt('It lists this one.') : fmt('It lists none. Type the name.');
+            words = server.models.length > 1 ? fmt('Pick one of its {n} models or type a name.', { n: server.models.length }) : server.models.length ? fmt('It lists this one.') : fmt('It lists none. Type the name.');
         } catch { words = fmt('It did not list its models. Type the name.'); }
         if (server.listed !== asked || destroyed) return;
         const list = el('signin-models'), name = kimi() ? 'kimiModel' : 'serverModel', input = el(`signin-${name}`);
@@ -309,7 +309,7 @@ export function createSigninStep(env) {
             let said;
             try {
                 const answer = await apiClient.providerTest({ provider_id: SERVER, connection: row.name, overrides, connections_if_unchanged: initial.connections_if_unchanged });
-                said = { ...testVerdict(answer), ok: answer?.ok === true };
+                said = { ...testVerdict(answer), ok: answer?.ok === true, ...(answer?.error === 'Could not reach provider' && { text: fmt('Nothing answers at this address.') }) };
             } catch (error) { said = { tone: 'danger', text: providerTestNetworkErrorStatus(error), ok: false }; }
             if (destroyed) return;
             server.busy = false;
@@ -337,7 +337,7 @@ export function createSigninStep(env) {
         const consent = root.querySelector('[data-server-consent]');
         if (consent) consent.hidden = !server.offersConsent;
         if (use) {
-            use.disabled = server.busy;
+            use.disabled = server.busy || Boolean(kimi() && !trim(form.kimiKey));
             use.firstElementChild.textContent = server.asked && said && !said.ok && !said.wait && !serverProblem() ? fmt('Use it anyway') : kimi() ? fmt('Use this key') : fmt('Use this server');
         }
     }
@@ -605,6 +605,8 @@ export function createSigninStep(env) {
             if (strip) strip.hidden = !trim(form[entry.key.stateKey]);
         }
         body.querySelector('[data-consent]')?.addEventListener('change', ({ target }) => { form.consent = target.checked; paintServer(); });
+        body.querySelector('.signin-file')?.addEventListener('toggle', () => { showModels(); });
+        showModels();
         el('agents-login-host')?.addEventListener('click', openedPage, true);
         if (face === 'local' || env.thinking()?.kind === 'local') local.watch();
         agents.mount();
@@ -621,6 +623,11 @@ export function createSigninStep(env) {
         env.sync();
     }
 
+    // A file of one's own stands in the place of the offered models; what is on its way is always shown.
+    function showModels() {
+        const models = root.querySelector('[data-models]');
+        if (models) models.hidden = Boolean(root.querySelector('.signin-file')?.open) && !local.wanted;
+    }
     let drawn = '';  // the models' rows as they stand
     function sync() {
         if (face === 'asking' && !settling && (inside() || env.thinking()?.state !== asked)) return void Promise.resolve().then(settleAsking);
@@ -629,6 +636,7 @@ export function createSigninStep(env) {
         if (models) {
             const next = localRowsHtml();
             if (next !== drawn || !models.firstElementChild) { drawn = next; swap(models, next); }
+            showModels();
         }
         if (face === 'in') freshen();
         if (face === 'key') {

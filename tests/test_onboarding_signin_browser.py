@@ -31,14 +31,17 @@ FITS = r"""() => {
   const free = foot.every((b) => { const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return Boolean(hit?.closest('.wizard-footer')); });
   const rows = [...body.querySelectorAll('.sheet-row')].map(shown).filter(Boolean);
   const over = rows.slice(1).some((b, at) => b.top < rows[at].bottom - 0.5);
-  return {sideways: body.scrollWidth - body.clientWidth, out, free, over,
+  const chip = shown(document.querySelector('#setup-language')), title = [...body.querySelectorAll('.step-title')].map(shown).find(Boolean);
+  const covered = Boolean(title && body.scrollTop === 0 && title.right > chip.left && title.bottom > chip.top && title.top < chip.bottom
+    && getComputedStyle(body).textAlign === 'center');
+  return {sideways: body.scrollWidth - body.clientWidth, out, free, over, covered,
     footIn: foot.every((b) => b.left >= shell.left - 0.5 && b.right <= shell.right + 0.5 && b.bottom <= innerHeight + 0.5)};
 }"""
 
 
 def _fits(page):
     facts = page.evaluate(FITS)
-    assert facts == {"sideways": 0, "out": [], "free": True, "over": False, "footIn": True}, facts
+    assert facts == {"sideways": 0, "out": [], "free": True, "over": False, "covered": False, "footIn": True}, facts
 
 
 @pytest.fixture(params=["chromium", "webkit"])

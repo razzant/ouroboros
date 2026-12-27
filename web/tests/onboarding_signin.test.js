@@ -259,7 +259,7 @@ test('an own server: its models are listed, it is asked once, and one that does 
     await page.click('[data-use="server"]');
     assert.match(page.words(), /Start the address with http/);
     await page.type('[data-form="url"]', 'http://lab.test:11434/v1/');
-    assert.match(page.words(), /Pick one of its 2 or type a name\./);
+    assert.match(page.words(), /Pick one of its 2 models or type a name\./);
     await page.click('[data-use="server"]');
     assert.match(page.words(), /Name the model I should use\./);
     await page.type('[data-form="serverModel"]', 'big');
