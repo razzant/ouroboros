@@ -26,19 +26,19 @@ export function readCustomSecretDraft(root) {
 }
 
 const PASSWORD_KEYS = ['OUROBOROS_NETWORK_PASSWORD', 'GIGACHAT_PASSWORD', 'GIGACHAT_CREDENTIALS'];  // shown as one word, never cut
-const MASKED = 'That looks like a masked placeholder, which Settings would not keep. Enter the real value.';
+export const MASKED = 'That looks like a masked placeholder, which Settings would not keep. Enter the real value.';
 const stripped = (text) => text.replace(/^[\p{White_Space}\x1c-\x1f]+|[\p{White_Space}\x1c-\x1f]+$/gu, '');  // as Python strips it
-/** Whether `text` is a mask of a stored key, not a value: the one `shown` for it now, or any the server would take for its
- *  own (secret_masking.looks_masked_settings_secret; blanks and characters as Python counts them). Sent, the latter changes
- *  nothing and the former may be stored as the key, and either is answered like a save. */
+/** Match secret_masking.mask_settings_secret, counting Unicode characters after stripping as Python does. */
+const maskOf = (key, text) => {
+    const chars = [...stripped(text)];
+    if (PASSWORD_KEYS.includes(key)) return chars.length ? '***set***' : '';
+    return chars.length > 8 ? `${chars.slice(0, 8).join('')}...` : text && '***';
+};
+/** Refuse the mask shown even by an older server, the setup marker, and any text that is its own mask. */
 export function isKeyMask(key, text, shown = '') {
     const said = stripped(text);
-    return said === '***set***' || (shown && sameValue(shown, text))
-        || (!PASSWORD_KEYS.includes(key) && /^(\*{3}|.{8}\.{3})$/su.test(said));
+    return said === '***set***' || (shown && sameValue(shown, text)) || (said !== '' && said === maskOf(key, said));
 }
-/** The mask the server shows for a key saved as `text` (secret_masking.mask_settings_secret); '' for none. */
-const maskOf = (key, text) => (PASSWORD_KEYS.includes(key) ? stripped(text) && '***set***'
-    : [...text].length > 8 ? `${[...text].slice(0, 8).join('')}...` : text && '***');
 
 /** Compile the existing custom-key wire shape and return every local error. */
 export function collectCustomSecretDraft(rows, knownKeys = []) {
@@ -365,14 +365,16 @@ function savedOutcome(row, value, data = {}) {
     const base = { effect: effectOf(row), withheld: '', message: (data?.warnings || []).join(' '), code: '',
         references: Array.isArray(data?.connection_references) ? data.connection_references : [] };
     const ignored = data?.ignored_keys;
-    if (row.keys.some((key) => (Array.isArray(ignored) ? ignored.includes(key) : Boolean(ignored && Object.hasOwn(ignored, key))))) {
+    const masks = Object.keys(ignored || {}).filter((path) => ignored[path] === 'POST /api/settings'
+        && row.keys.some((key) => path === key || path.startsWith(`${key}[`)));
+    if (!masks.length && row.keys.some((key) => (Array.isArray(ignored) ? ignored.includes(key) : Object.hasOwn(ignored || {}, key)))) {
         return { ...base, state: 'refused', code: 'ignored_key', message: tx('This setting is not changed from here.') };
     }
     const changes = data?.changes && typeof data.changes === 'object' ? data.changes : null;
     const entries = row.keys.map((key) => changes?.[key] || null);
     const receipt = entries.some(Boolean);
     const noChange = data?.no_changes === true || (changes && !receipt && data.receipt !== 'unavailable');
-    // A secret that changed nothing is saved all the same: the server holds this very text, which no mask could say.
+    // Retyping an unchanged secret succeeds. A mask can leave just that field out of a larger write.
     const same = noChange && !isSecret(row);
     const outcome = { ...base, state: same ? 'unchanged' : 'saved', code: same ? 'no_changes' : '',
         withheld: entries.find((entry) => entry?.withheld)?.withheld || '' };
@@ -389,6 +391,11 @@ function savedOutcome(row, value, data = {}) {
     const tokens = Object.fromEntries((row.receiptKeys || row.keys).map((key) => [key, changes?.[key]?.token])
         .filter(([, token]) => typeof token === 'string' && token));
     if (Object.keys(tokens).length) outcome.token = (row.receiptKeys || row.keys.length > 1) ? tokens : tokens[row.keys[0]];
+    if (masks.length) {
+        const message = Object.keys(changes || {}).length
+            ? 'The secret stayed unchanged. Other changes were saved. Enter the real value instead of a mask.' : MASKED;
+        return { ...refusal(row, tx(message), 'ignored_key'), masks, token: outcome.token, connectionEdit: outcome.connectionEdit };
+    }
     // The proof of this change's inverse, where its old value is one no new save may write (Undo sends it back).
     const proofs = Object.fromEntries(row.keys.map((key, i) => [key, entries[i]?.undo]).filter(([, proof]) => proof));
     if (Object.keys(proofs).length) outcome.undo = proofs;
@@ -411,7 +418,9 @@ function failureOutcome(row, value, error) {
     if (settingsWriteFailure(error).unknown) return { ...base, state: 'unknown' };
     if (body.saved !== true) return { ...base, state: 'refused' };
     const failed = body.post_commit_failed ? fmt('The {step} step failed afterwards.', { step: body.post_commit_failed }) : said;
-    return { ...savedOutcome(row, value, body), state: 'saved_then_failed', message: failed, details: words.details || words.text, code };
+    const saved = savedOutcome(row, value, body);
+    if (saved.state === 'refused') return { ...saved, message: `${saved.message} ${failed}`, details };
+    return { ...saved, state: 'saved_then_failed', message: failed, details: words.details || words.text, code };
 }
 
 // `message` is said already, or `{ own }`: the page's own English, which the result line says in the language of the moment.

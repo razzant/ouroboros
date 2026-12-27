@@ -40,6 +40,7 @@ class RecipientConfirmation(TypedDict, total=False):
     fingerprint: str
     checker: Literal["keep", "send"]
     engine: str
+    media_scope: Literal["main", "vision", "main_chat", "room", "work"]
 
 
 class RecipientRoute(TypedDict):
@@ -55,6 +56,7 @@ class RecipientRoute(TypedDict):
     room: NotRequired[str]
     room_name: NotRequired[str]
     rooms_following: NotRequired[List[str]]  # Main's scope: the rooms that follow Main now
+    media: NotRequired[bool]  # this confirmation adds (true) or removes (false) the media extension
 
 
 class RecipientEngine(TypedDict):
@@ -377,6 +379,7 @@ class OwnerChatModelResponse(TypedDict):
     choice_token: str  # the saved choice as one word: ``ChatInbound.new_work`` names it
     processing_choice: NotRequired[ProcessingTier]
     processing_choice_copied: NotRequired[bool]
+    media_recipients: NotRequired[Dict[str, str]]  # the saved own model's word, as ``GET /api/state`` spells it
 
 
 class ConfirmedChatUltrafast(TypedDict):

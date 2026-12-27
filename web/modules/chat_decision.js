@@ -4,7 +4,7 @@
 import { createQuizSubmission } from './quiz_submission.js';
 import { MAX_QUIZ_OPTIONS } from './api_types.js';
 import { renderRoutingAnnotation, routingOptionLabel } from './routing_receipt.js';
-import { paintAttachmentOutcome } from './chat_attachments.js';
+import { paintAttachmentOutcome } from './chat_attachment_receipts.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
 import { ANSWERABLE_QUIZ_STATES, SETTLED_QUIZ_STATES, QUIZ_LIFECYCLE, questionMark, paintStatusText, questionStatusIsLocal, waitFacts, WAIT_FIELDS,
     normalizeQuiz, appendRecommendedBadge, renderOwnerAnswer, questionDeliveryPending, unknownDeliveryRemovable,

@@ -265,10 +265,10 @@ def test_absolute_and_home_pdf_addresses_keep_their_meaning(world):
 def test_extract_video_frames_hands_ffmpeg_the_workspace_clip(world, monkeypatch):
     registry, project = _registry(world, _external_project)
     _put(project / VIDEO, TASK[VIDEO])
-    commands = []
+    read = []
 
     def fake_ffmpeg(cmd, **_kwargs):
-        commands.append(cmd)
+        read.append(pathlib.Path(cmd[cmd.index("-i") + 1]).read_bytes())
         pathlib.Path(cmd[-1]).write_bytes(b"jpg")
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -277,7 +277,7 @@ def test_extract_video_frames_hands_ffmpeg_the_workspace_clip(world, monkeypatch
     result = registry.execute_result("extract_video_frames", {"path": VIDEO, "timestamps": "0"})
 
     assert "Extracted video frame" in result.text, result.text
-    assert [cmd[cmd.index("-i") + 1] for cmd in commands] == [str((project / VIDEO).resolve())]
+    assert read == [TASK[VIDEO]]
 
 
 def test_a_staged_attachment_resolves_in_this_tasks_store_after_the_workspace(world):

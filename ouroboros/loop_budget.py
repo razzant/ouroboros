@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 from ouroboros import budget_pause
 from ouroboros import task_pacing
 from ouroboros.context_timing import measured_sections, section_spans, timed
+from ouroboros.delivery_facts import release_candidate
 from ouroboros.loop_transport import TransportWaitEpisode, park_transport_wait
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE, set_terminal_host_notice
 from ouroboros.tools.registry import ToolRegistry
@@ -756,8 +757,7 @@ def _cleanup_loop_resources(
     # hash/revision projection remains in llm_trace after this cleanup. Clear
     # it after the idempotent teardown safety net so cleanup cannot erase the
     # only complete answer before service evidence lands.
-    ctx.tools._ctx._delivery_candidate = None
-    ctx.tools._ctx._delivery_control_required = False
+    release_candidate(ctx.tools._ctx)
     if ctx.drive_root is None or not ctx.task_id:
         return
     if getattr(ctx.tools._ctx, "_budget_pausing", False):

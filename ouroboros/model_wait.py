@@ -494,6 +494,8 @@ _LOGICAL: contextvars.ContextVar[tuple[tuple[float, str], ...]] = contextvars.Co
 # A helper's send window: it refuses sends like a calendar bound, never the wait for an operation it admitted.
 _DISPATCH: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "ouroboros_model_wait_dispatch", default=())
+# The Stop and the time limit a call's caller set, for what its preparation asks an engine before a send exists.
+CALLER_BOUNDS: contextvars.ContextVar[dict] = contextvars.ContextVar("ouroboros_model_wait_caller_bounds", default={})
 # One call's own scope, like its physical capture: never copied into a helper's context.
 _DEFERRED: contextvars.ContextVar[tuple["ResourceDeferral", ...]] = contextvars.ContextVar(
     "ouroboros_model_wait_deferred", default=())
@@ -1364,6 +1366,23 @@ def dispatch_control_reason(owner, *, handed_off=False, before_task_start=False)
     return None
 
 
+def pre_dispatch_control_reason(owner, *, poll=None, raise_busy=False) -> str | None:
+    """Read launch authority before the soft send cutoff, keeping hard deadlines in force.
+
+    An accounting wait that already handles contention can keep the original StoreBusy.
+    """
+    from ouroboros.store import StoreBusy
+
+    poll = getattr(poll, "_model_wait_original", poll)  # the task controls are read once, strictly, below
+    try:
+        with accepted_operation_scope():
+            return dispatch_control_reason(owner) or (poll() if poll is not None else None)
+    except StoreBusy:
+        if raise_busy:
+            raise
+        return "owner_launch_authority_unavailable"
+
+
 def current_model_wait() -> TaskModelWait | None:
     return _CURRENT.get()
 
@@ -1493,8 +1512,11 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                  **({"processing_preference": values.get("processing_preference")} if role == "safety" else {}),
                  "credential_profile_id": account if account is not None else model_role_option(
                      MODEL_ACCOUNTS_KEY, role, model=values["model"], use_local=bool(values.get("use_local")))}
-        if before_send and (control := values["model_poll_control"]()):
-            raise ModelWaitInterrupted(control, role=values["model_role"])
+        if before_send and (control := pre_dispatch_control_reason(current_model_wait(), poll=values["model_poll_control"])
+                            or ("deadline" if dispatch_deadline_remaining_sec() == 0.0 else None)):
+            from ouroboros.llm_attempt import _PhysicalSendNotStarted
+
+            raise ModelWaitInterrupted(control, role=role, cause=_PhysicalSendNotStarted(control))
         return route
 
     def begin_wait(context, receiver, error, values, attempts, quota_ids):

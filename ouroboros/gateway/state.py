@@ -369,8 +369,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "main_chat": main_chat,
         "model_routing": model_routing_settings(settings, catalog=model_catalog),
         # The recipient each shown route's original goes to, as an opaque word the page returns at Send
-        # (``vision_media.recipient_witnesses``; ``composer_cognition.accepted_web_choices`` compares it).
-        "media_recipients": _media_recipients(main_route, main_chat, projects),
+        # (``vision_media_recipient.recipient_witnesses``; ``composer_cognition.accepted_web_choices`` compares it).
+        **_media_recipients(main_route, main_chat, projects),
         "projects": projects,
         "project_messages_revision": messages_revision,
         "project_listable_count": project_listable_count,
@@ -397,18 +397,24 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     }
 
 
-def _media_recipients(main_route: Any, main_chat: Any, projects: Any) -> Dict[str, str]:
-    """The witness of each route a composer may show: Main's and every room's own model; {} when unreadable."""
+def _media_recipients(main_route: Any, main_chat: Any, projects: Any) -> Dict[str, Any]:
+    """The witness of each route a composer may show (Main's and every room's own model), and the account it names
+    beside Main's, from one settings reading: what a window shows and what it returns at Send never tell of two
+    accounts. ``main_account`` is None, and nothing is witnessed, when unreadable."""
     try:
-        from ouroboros.tools.vision_media import recipient_witnesses
+        from ouroboros.model_slots import route_binding
+        from ouroboros.route_choice import live_route_scope
+        from ouroboros.tools.vision_media_recipient import recipient_witnesses
 
         rooms = [row.get("model_choice") for row in projects if isinstance(row, dict)] if isinstance(projects, list) else []
         chosen = [choice for choice in [(main_chat or {}).get("model_choice"), *rooms]
                   if isinstance(choice, dict) and choice.get("kind") == "model"]
-        return recipient_witnesses([main_route, *chosen])
+        with live_route_scope():
+            return {"media_recipients": recipient_witnesses([main_route, *chosen]),
+                    "main_account": route_binding(main_route["model"], main_route["use_local"], "main")[2]}
     except Exception:
         log.warning("media recipient witnesses unavailable", exc_info=True)
-        return {}
+        return {"media_recipients": {}, "main_account": None}
 
 
 def _computers() -> Optional[Dict[str, Any]]:

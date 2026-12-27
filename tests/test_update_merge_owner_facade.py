@@ -19,7 +19,7 @@ import importlib
 UPDATE_MERGE_LEAF_OWNERS: dict[str, str] = {
     "update_merge_plan": (
         "_build_clean_merge_commit plan_managed_update_merge "
-        "materialize_assisted_merge_live"
+        "materialize_assisted_merge_live detect_duplicate_local_commits"
     ),
     "update_candidate": (
         "_MERGE_NEUTRAL_FLAGS _git_run _merge_head_sha _preserve_failed_update_attempt "

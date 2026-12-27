@@ -542,6 +542,7 @@ def test_a_request_asked_again_repeats_its_boundary(setup, connected):
 
 
 PICTURED = {"role": "user", "content": [{"type": "text", "text": "Seen."}, IMAGE]}
+FILED = {"role": "user", "content": [{"type": "file", "file": {"file_id": "one"}}, {"type": "input_file", "file_id": "two"}]}
 
 
 @pytest.mark.parametrize("added, reach", [
@@ -549,6 +550,8 @@ PICTURED = {"role": "user", "content": [{"type": "text", "text": "Seen."}, IMAGE
     pytest.param(_call_round("next", 19), 19, id="the twentieth stays behind"),
     pytest.param([PICTURED] * 6, 6, id="a picture counts three"),
     pytest.param([PICTURED] * 7, 6, id="the seventh picture stays behind"),
+    pytest.param([*[FILED] * 3, PICTURED, TASK], 5, id="a file counts as a picture does: nineteen blocks"),
+    pytest.param([*[FILED] * 3, PICTURED, TASK, TASK], 5, id="with files, the twentieth block stays behind"),
     pytest.param([{"role": "user", "content": [IMAGE] * 10}, TASK], 2, id="one row past the reach: the newest row"),
 ])
 def test_what_the_provider_looks_back_over(added, reach):

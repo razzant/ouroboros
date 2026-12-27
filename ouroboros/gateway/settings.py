@@ -54,7 +54,7 @@ from ouroboros.provider_connections import (
     routing_rule_error, seed_new_api_surfaces,
 )
 from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
-from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
+from ouroboros.provider_models import CONNECTIONS_KEY, clean_key, normalize_builtin_choices
 from ouroboros.gateway.secret_rows import (
     ConnectionSecretIdentityAmbiguous, MCPSecretIdentityAmbiguous, InvalidSettingsList, LaunchRowsChanged,
     mask_connections, persist_list_edits, read_list_edits,
@@ -240,7 +240,7 @@ def _effect_buckets(all_changed: list) -> tuple:
 
 
 def _merge_settings_payload(current: Dict[str, Any], body: Dict[str, Any],
-                            authored: Optional[set] = None) -> Dict[str, Any]:
+                            authored: Optional[set] = None, masked: Optional[set] = None) -> Dict[str, Any]:
     """Apply the request's choices and record which keys they actually author (#5044)."""
     from ouroboros.config import get_runtime_mode, normalize_context_mode
     from ouroboros.gateway.owner_authorship import EXPLICIT_EMPTY_CHOICES
@@ -259,14 +259,16 @@ def _merge_settings_payload(current: Dict[str, Any], body: Dict[str, Any],
             key = str(key or "").strip().upper()
             if not is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS):
                 continue  # even a wrong-case spelling of a built-in key is not a custom key
-        if (custom or key in SECRET_SETTING_KEYS) and looks_masked_settings_secret(key, value):
+        if (custom or key in SECRET_SETTING_KEYS) and looks_masked_settings_secret(key, value, current=current.get(key)):
+            if masked is not None and value != current.get(key):
+                masked.add(key)  # a replacement the server would keep as an echo, even if the page shows another mask
             continue
         # Keep legacy blanks on disk; a newly chosen local/default mode must actually override the launch mode.
         if value is None or isinstance(value, str) and not value.strip():
             value = EXPLICIT_EMPTY_CHOICES.get(key, "" if key in EXPLICIT_BLANK_KEYS else value)
         elif key == search_sources.SOURCE_KEY and isinstance(value, str) and search_sources.is_skill_source(source := value.strip()):
             value = source
-        choices[key] = value
+        choices[key] = clean_key(key, value)
     if "OUROBOROS_CONTEXT_MODE" in choices:
         choices["OUROBOROS_CONTEXT_MODE"] = normalize_context_mode(choices["OUROBOROS_CONTEXT_MODE"])
         choices["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = "false"
@@ -1393,7 +1395,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         pending_runtime_mode = _norm_runtime_mode(document.get(mode_key, old_settings.get(mode_key)))
         current_runtime_mode = get_runtime_mode()
         old_effective_settings = {**old_settings, mode_key: current_runtime_mode}
-        incoming_lists = read_list_edits(body, old_settings)
+        incoming_lists = read_list_edits(body, old_settings, masked := set())
         if body.get("GITHUB_REPO") is not None and not isinstance(body["GITHUB_REPO"], str):
             return unsaved_error("GITHUB_REPO must be a repository name or empty.", 400)
         code_local = settings_keep_code_local(original_body)
@@ -1416,7 +1418,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             return unsaved_error(twin_error, 400)
         if catalog_saved and (pool_error := review_pool_save_judgement(canonical_subagents, old_settings, allow_empty=allow_empty_pool)):
             return unsaved_error(pool_error, 400, code="empty_review_pool")
-        current = _merge_settings_payload(old_effective_settings, body, authored := set())
+        current = _merge_settings_payload(old_effective_settings, body, authored := set(), masked)
         current.update(restored)
         if (refusal := unconfirmed_code_copy_refusal(current, old_settings)) is not None:
             return refusal
@@ -1489,6 +1491,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if fallback_edited and LOCAL_FALLBACK_ONLY_KEY not in fallback:
             dropped.add(LOCAL_FALLBACK_ONLY_KEY)
         settle_month(document, body, written, unset, dropped)
+        echoes = dict.fromkeys(sorted(masked - authored), "POST /api/settings")
         changes = _owner_write_settings(DecidedSettings({**written, **approved, **code_fields}, dropped), boundary=boundary,
                                         expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset,
                                         **({"role_options": role_options} if role_options else {}),
@@ -1542,12 +1545,13 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         resp: Dict[str, Any] = {"status": "saved", **settings_receipt(changes)}
         if "connection_edit" in boundary.receipt:
             resp["connection_edit"] = boundary.receipt["connection_edit"]
-        # A key with its own writer is skipped here, and the save says so instead of reading as applied.
         ignored = sorted(k for k in body if k in _ENDPOINT_WRITTEN_SETTINGS)
         if not runtime_mode_at_least(current_runtime_mode, "cyber_pro"):  # Cyber Pro saves the owner controls here
             ignored = sorted({*ignored, *(k for k in body if k in OWNER_SETTING_WRITERS)})
         if ignored:
             resp["ignored_keys"] = {k: _ENDPOINT_WRITERS.get(k, OWNER_SETTING_WRITERS.get(k, "its own endpoint")) for k in ignored}
+        if echoes:
+            resp.setdefault("ignored_keys", {}).update(echoes)
         if agent_task_running:
             resp["agent_task_running"] = True
         if not (all_changed or code_local or approved or (role_options and changes)):
@@ -1579,9 +1583,9 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         return JSONResponse(resp)
     except Exception as e:
         if boundary.committed:
-            # The bytes ARE on disk. Reporting this as a failed save would send
-            # the owner looking for changes that landed (BIBLE P1). This branch
-            # comes FIRST so a post-commit lock refusal is not misread as one.
+            # The write landed, even on a later lock error. A masked field still did not change.
+            if echoes:
+                boundary.receipt["ignored_keys"] = echoes
             return post_commit_failure_response(e, boundary)
         if isinstance(e, LocalCodeChoiceFailure):
             return e.response()

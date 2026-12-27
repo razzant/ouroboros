@@ -7,12 +7,12 @@ ingresses (``gateway.ws``, ``chat_uploads``, ``artifacts.stage_task_attachments`
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 try:
-    from typing import Literal, TypedDict
+    from typing import Literal, Required, TypedDict
 except ImportError:  # pragma: no cover - Python 3.10 compatibility.
-    from typing_extensions import Literal, TypedDict
+    from typing_extensions import Literal, Required, TypedDict
 
 
 class ChatAttachmentInbound(TypedDict, total=False):
@@ -57,6 +57,30 @@ class ChatAttachmentView(TypedDict, total=False):
     url: str
     unavailable: Literal["too_large", "download_failed"]
     limit_bytes: int
+
+
+class AttachmentAccessRow(TypedDict, total=False):
+    """Public send evidence; ``attachment_access_rows.stored`` owns sanitization and coverage."""
+
+    n: Required[int]
+    name: Required[str]
+    kind: Required[Literal["image", "video", "audio", "pdf", "file"]]
+    access: Required[Literal["original", "read", "sample", "path", "omitted", "unknown"]]
+    m: int
+    same_name: Literal[True]
+    by: str
+    whole: Literal[True]
+    other: Literal[True]
+    later: Literal[True]
+    part: dict[str, Any]
+    why: str
+    limit: int
+
+
+class AnswerAttachmentFields(TypedDict, total=False):
+    """Evidence on an answer, not on its owner input; absence carries no conclusion."""
+
+    attachment_access: list[AttachmentAccessRow]
 
 
 class QuizAnswerFile(TypedDict, total=False):

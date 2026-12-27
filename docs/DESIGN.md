@@ -2182,24 +2182,21 @@ explicitly. Existing task-detail hydration and replay refresh this projection.
 
 A living card is an object Ouroboros made inside its own message (`show_card`), never a host decision: no status
 chip, no amber, no answer field. The bubble is the object, so the card adds no box of its own: its title
-(`--type-section`, 600) leads, then its body — components drawn exactly as on the Widgets board, a skill's widget, or
+(`--type-section`, 600) leads, then its body — components drawn as on the Widgets board, a skill's widget, or
 an app in a tray — and a foot that says `Ouroboros made this` in meta ink with the card's capsules on the right:
-`Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when it was kept before; on
-the Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
-app, which only puts a request into the draft. Until the body arrives, the card shows its plain words (the text
-Telegram gets) with its loading, retry, unavailable or skill-off line. A failed quiet reconnect keeps the body on
-screen. Each room fetches at most two bodies at once. Queued reads wait while the room is away;
-a row leaving the feed drops its read. A reported press invalidates earlier requests already sent.
-Rooms can share the next fetch, even if queued before the press.
-An explicit refresh keeps a mounted form and draft with Retry on a transient failure; a `404` on that
-refresh replaces the body with its plain words and unavailable line. A press on a card's control is the owner's:
-it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a paused task reads it) or
-the honest failure, and a control meant once locks after it counted. An app's
-frame reads the theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and
-surfaces), at mount and at every theme change. A frame in
-a message (an app, a skill's widget) is at least 120 px and at most 70 % of the window, with `Expand` / `Collapse`
-beyond (a widget the host draws fades where the cap cuts it); at most three run at once, started near the view, and a far one rests as its words with `Open`. A running
-frame has `Close`, which leaves it as its words with `Open` on this device until the owner opens it again; a frame
+`Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when kept before; on the
+Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
+app, which only puts a request in the draft. Until the body arrives, the card shows its plain words (the text
+Telegram gets) with its loading, retry, unavailable or skill-off line. After a failed read the card stands as it was,
+shows the error with `Retry` under its components or its plain words, or, on a `404`, its plain words with the
+unavailable line and no `Retry`; CLIENT_CONTRACT §5 ("Drawing a card") says when each applies. A press on a card's
+control is the owner's: it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a
+paused task reads it) or the honest failure, and a control meant once locks after it counted. An app's frame reads the
+theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and surfaces), at mount and
+every theme change. A frame in a message (an app, a skill's widget) is from 120 px to 70 % of the window tall, with
+`Expand` / `Collapse` beyond (a widget the host draws fades where the cap cuts it); at most three run at once, started
+near the view, and a far one rests as its words with `Open`. A running frame has `Close`, which rests it the same way
+on this device until the owner opens it again; a frame
 held after a start the page did not outlive rests the same way with its one line (Skills in the page). An app's
 script error, unhandled rejection or policy refusal shows on the status line (`App error: …`). What an app hands
 back lands as one line in the owner's draft: nothing in a card ever sends. Copy takes the plain words, Reply
@@ -2219,7 +2216,7 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
   one sits inside a `--chat-photo-min-box` box so its `•••` is never clipped
   (either side); several share the existing two-column grid with
   letterboxed (`contain`) tiles, one column in a narrow chat column. Ouroboros's
-  own photo tiles letterbox the same way — no side crops an image.
+  own photo tiles letterbox the same way.
 - **Video and audio** play in the existing inline players; every other file is
   the existing file card (no PDF viewer). A preview the engine cannot show (HEIC
   in Chromium, an unsupported codec) becomes an ordinary card with Open/Download
@@ -2235,11 +2232,20 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
 - **Handing a file to a task adds nothing on success:** it arrives in the task's
   own message. A file the host could not attach is named in one wrapping line
   right under the owner's words ("Not attached to the task: …", from the routing
-  receipt, live and on replay, never folded away in Main), and Telegram gets the
-  same line. A new turn whose every file was refused is the System mark "Not
-  started: the attachments could not be staged (N files)", except a late answer
-  to a question card, which starts and says why; one that starts with only some
-  says so in its own words.
+  receipt); a file an answer's model did not get whole is named the same way
+  under the answer's words, one line per file from the accepted sends and tool
+  receipts: partly read or seen (pages, frames, sound, span or share; what reached
+  a model for this answer precedes a whole only an earlier request had), seen
+  only by another model or in an earlier request, only its path, not shown, or
+  not confirmed. A long list names its first pages or moments and counts the
+  rest, apart from frames whose time is unknown. Keep the reason when known and
+  the next step visible; files that share a step say it once.
+  A quiet **Files received in full** disclosure names the file and receiving
+  model. Live and replay use the same receipt; Telegram and the terminal say it
+  in text. A new turn whose every file was refused is the
+  System mark "Not started: the attachments could not be staged (N files)",
+  except a late answer to a question card, which starts and says why; one that
+  starts with only some says so in its own words.
 - **The same view everywhere:** the sender's bubble, another tab and the replay
   after reload or restart render the one server view of each attachment. The
   stored text still names the files for the model; only the exact tail the web
@@ -3696,6 +3702,7 @@ there, `Where Safety checks actions` offers `Keep the checker it has now · <mod
 each only where it is open (else disabled, its reason under it), with what is known of that checker (set here,
 missing, or unknown); a checker on a server stays only while its checks are confirmed there, and Main's sheet saves
 `Send` through Safety's own owner settings. With neither open the dialog only explains and OK saves nothing.
+Media sharing in those existing choices opens the same confirmation for adding or removing audio, PDF and video for the selected scope.
 Confirming saves the change and its consent in one write; Cancel changes nothing and accepts nothing; a composition that
 changed meanwhile is shown again and never sent on unasked. A room's sheet says before the pick, under its head when a
 server engine is connected, `On a server engine, this work's context can include other rooms' memory; checks of other

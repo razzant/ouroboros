@@ -105,6 +105,8 @@ limits and API reviewers; its other choices (context mode, efforts, review-cycle
 behind, and the container keeps a fresh install's values. The FrontierHarness preset reads
 the found file whole. A shell started by a running Ouroboros carries that server's settings
 in its environment, and the launch environment counts: `settings_source` shows it.
+Leave background-work Safety at the fresh default. The fileless container does not support
+lowering it via `--agent-env`: the adapter records the mismatch and refuses the trial before dispatch.
 
 Harbor uses built-in connections only. A saved switch can withhold a disabled connection's
 key. Named connection rows stay on the host. A model or reviewer that needs one stops the
@@ -499,7 +501,10 @@ note deleted/retried trial dirs drop their cost record, so the on-disk sum is a 
   generated-name run). Invalid, parent-traversing (`..`, `sub/..`), or escaping `job_name` values
   are refused before writing outputs or dispatching Harbor. When stored `config.json` or prior
   direct trials exist, `run_tb.py` records only a partial named-job observation (`new_or_changed`
-  valid trials). Harbor deletes incomplete direct subdirectories (without `result.json`) on
+  valid trials). Ordinary Terminal-Bench uses portable model directory names. A named job under
+  the old spelling, or a failure to check that location, stops dispatch. Old names can match
+  several models: check the saved configuration before resuming. For a fresh run choose another
+  `job_name` or submission root. Harbor deletes incomplete direct subdirectories (without `result.json`) on
   resume, so root-level names (`.`, `""`, `./`, or the canonical jobs-dir path) need their own
   dedicated jobs directory (`--submission-root`). Resuming an old forced-build job through
   `run_tb.py` may need explicit `--force-build` so the config matches `config.json`; for robust
@@ -557,6 +562,12 @@ consistent tuple if launches overlap in the same run root (including the default
 jobs dir and one `metadata.yaml`: use separate `--submission-root` directories when runs need
 different metadata, and generated job names with distinct `--run-root` directories for independent
 or leaderboard-submittable measurements (METHODOLOGY "Job attribution").
+
+Find the model directory via `extra.metadata_yaml` in the run manifest. Qualified names such
+as `openrouter::vendor/model` and other names that lose information in a portable path get
+a digest suffix. Selecting the FrontierHarness preset or its dataset (including an `@ref`
+pin) keeps the original directory layout. The report keeps the requested
+model name. To resume an older job, use `harbor job resume -p <jobdir>` with its original path.
 
 Task images: by default neither launcher passes an image flag, so Harbor's job
 configuration decides (for `run_tb.py`, a `--base-job-config` `environment.force_build`,

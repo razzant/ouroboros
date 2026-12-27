@@ -1301,15 +1301,16 @@ def _quiz_projection_fixture():
         {"name": "clip.mp4", "kind": "file", "mime": "video/mp4",
          "unavailable": "too_large", "limit_bytes": 10 * 1024 * 1024},
     ]
+    stored = {"attachments": raw_refs, "_attachment_route": {"model": "m", "key": "a|b", "task_id": "asker-1"}}
     answer_row = {
         "type": "quiz_answer", "task_id": "asker-1", "chat_id": 1, "attachments": copy.deepcopy(raw_refs),
-        "quiz": {"quiz_id": "q-files", "state": "answered", "attachments": copy.deepcopy(raw_refs)},
+        "quiz": {"quiz_id": "q-files", "state": "answered", **copy.deepcopy(stored)},
     }
     delivery = {"kind": "answer", "state": "delivered", "route": "fresh_head",
                 "answer_row": copy.deepcopy(answer_row)}
     file_only_block = {
         "quiz_id": "q-files", "question": "Send the screenshot", "options": ["Skip"], "state": "answered",
-        "comment": "", "attachments": copy.deepcopy(raw_refs), "delivery": copy.deepcopy(delivery),
+        "comment": "", **copy.deepcopy(stored), "delivery": copy.deepcopy(delivery),
     }
     button_block = {
         "quiz_id": "q-btn", "question": "Which option?", "options": ["Skip", "Keep"], "state": "answered",
@@ -1323,12 +1324,12 @@ def _quiz_projection_fixture():
     late_row = {
         "ts": "2026-11-18T12:01:30+00:00", "direction": "in", "chat_id": 1, "source": "web",
         "client_message_id": "quiz_late_answer:asker-1:q-late", "text": "use this one",
-        "attachments": copy.deepcopy(raw_refs),
+        **copy.deepcopy(stored),
         "late_answer": {
             "task_id": "asker-1", "quiz_id": "q-late",
             "answer_snapshot": {"task_id": "asker-1",
                                 "quiz": {**copy.deepcopy(button_block), "quiz_id": "q-late",
-                                         "attachments": copy.deepcopy(raw_refs),
+                                         **copy.deepcopy(stored),
                                          "delivery": copy.deepcopy(delivery)}},
         },
     }
@@ -1429,6 +1430,9 @@ def test_held_late_chat_event_and_mailbox_quiz_copies_project_in_public_readers(
             tmp_path, text, task_id, msg_id=mid, kind=KIND_QUIZ_ANSWER,
             quiz_delivery={"task_id": task_id, "quiz_id": qid, "canonical_root": str(tmp_path),
                            "answer_snapshot": copy.deepcopy(block)},
+            attachment_route=block.get("_attachment_route"),
+            attachment_manifest=[{"relpath": "attachments/note.png", "label": "note.png", "status": "staged"}]
+            if "_attachment_route" in block else None,  # its writer keeps a recipient only beside the files it is for
         )
     assert write_owner_message(tmp_path, "ordinary owner letter", task_id, msg_id=mail_plain_id, kind=KIND_OWNER_TEXT)
     assert acknowledge_task_messages(tmp_path, task_id, [mail_btn_id], wake_id="test")
@@ -1444,6 +1448,8 @@ def test_held_late_chat_event_and_mailbox_quiz_copies_project_in_public_readers(
     stored, expected_files = read_result(tmp_path, task_id), fx["expected_files"]
     stored_owner = {json.loads(line)["msg_id"]: line for line in stored["owner_mailbox"]["rows"]}
     stored_unread = {json.loads(line)["msg_id"]: line for line in stored["unread_mailbox"]["rows"]}
+    assert "_attachment_route" not in json.dumps([detail_payload, get_events, post_events])
+    assert json.loads(stored_unread[mail_files_id])["_attachment_route"] == fx["file_only_block"]["_attachment_route"]
 
     for surface in (detail_payload, get_result, post_result):
         for held_map in (surface["held_owner_messages"],
@@ -1529,7 +1535,7 @@ def test_public_quiz_projection_keeps_inputs_immutable_and_boundaries_exact():
         "task_id": "t1", "quiz_id": "q-txt", "answer_snapshot": {"quiz_id": "q-txt", "state": "answered", "comment": "yes"}})
     secret_quiz_line = _mail_line("m3", "quiz_answer", "secret", quiz_delivery={
         "task_id": "t1", "quiz_id": "q-sec", "answer_snapshot": {**fx["secret_block"], "attachments": raw_refs}})
-    file_quiz_line = _mail_line("m4", "quiz_answer", "with file", quiz_delivery={
+    file_quiz_line = _mail_line("m4", "quiz_answer", "with file", _attachment_route={"model": "m"}, quiz_delivery={
         "task_id": "t1", "quiz_id": "q-files", "answer_snapshot": copy.deepcopy(fx["file_only_block"])})
     in_mem = {
         "task_id": "task-mem", "status": "completed",
@@ -1550,6 +1556,7 @@ def test_public_quiz_projection_keeps_inputs_immutable_and_boundaries_exact():
     assert isinstance(out_rows[3], str)
     assert json.loads(out_rows[3])["quiz_delivery"]["answer_snapshot"]["attachments"] == expected_files
     assert json.loads(projected["unread_mailbox"]["rows"][0])["quiz_delivery"]["answer_snapshot"]["attachments"] == expected_files
+    assert "_attachment_route" not in json.dumps([pub_direct, projected])
     assert in_mem == in_mem_before
 
     chat_ev = {"type": "quiz_answer", "task_id": "t1", "source": "owner_quiz_answer",

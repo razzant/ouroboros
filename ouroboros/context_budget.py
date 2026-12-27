@@ -25,6 +25,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Literal, Mapping, Optional, Tuple
 
+from ouroboros.tools.tool_result import TOOL_MEDIA_REFS_KEY
+
 # Canonical host-row classification; physical requests omit this top-level metadata.
 HOST_CONTEXT_KIND_KEY = "_host_context_kind"
 
@@ -57,7 +59,8 @@ FACTS_DELTA_KEY = "_facts_delta_state"  # Structured static-facts baseline bound
 # Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
 # payloads, schemas or tool arguments, where same-named fields stay opaque.
 ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY,
-                                NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY, FACTS_DELTA_KEY})
+                                NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY, FACTS_DELTA_KEY,
+                                TOOL_MEDIA_REFS_KEY})
 
 
 def bound_host_row(kind: str, text: str, *, extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:

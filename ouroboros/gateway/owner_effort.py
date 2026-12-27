@@ -285,6 +285,9 @@ def _scope_refusal(body: dict, project_id: str) -> str:
 
 
 def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
+    from ouroboros.remote_recipients import current_answer
+    from ouroboros.tools.vision_media_recipient import own_recipient
+
     if not isinstance(body, dict):
         return unsaved_error("JSON body must be an object with a kind.", 400, code="chat_model_invalid")
     if "if_unchanged" in body:
@@ -325,7 +328,7 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
                             {"processing_choice": room_tier, "processing_choice_copied": room_tier_copied})
         result = {"ok": True, "project_id": project_id, "model_choice": choice, "previous_model_choice": previous,
                   "choice_token": model_choice_token(project_id, choice), **extra_processing}
-        if choice["kind"] == "model":
+        if choice["kind"] == "model" and not (current_answer() or {}).get("media_scope"):  # a media answer picks no model
             from ouroboros.gateway.ui_preferences import record_model_recent
             from ouroboros.gateway.owner_settings import CommitBoundary, post_commit_failure_response
 
@@ -337,7 +340,7 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
                 boundary.at("model recents")
                 return post_commit_failure_response(exc, boundary)
     _owner_audit(request, "chat_model", result)
-    return JSONResponse(result)
+    return JSONResponse({**result, **own_recipient(choice)})
 
 
 @owner_write_guard

@@ -217,6 +217,9 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
         fact = (meta.get("lead") or {}) if running else {}
         action, request_id = body["action"], body["request_id"]
         duplicate = False
+        recipient = body.get("recipient")
+        media_only = (body.get("_media_on_existing_model") and isinstance(recipient, dict)
+                      and recipient.get("media_only") is True)
 
         def mutate(row):
             nonlocal duplicate
@@ -240,15 +243,26 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
                     raise ModelActRefused("wait_model_unsupported", message="This turn cannot wait for a model.")
             if action in {"return", "wait", "keep"} and (not running or fact.get("basis") != "fallback"):
                 raise ModelActRefused("model_action_state")
-            if action in {"return", "wait"}:
-                verified = recipients.verify_work_recipient(raw_lead)  # raises on unreadable settings: never mints
-                primary = recorded_primary(row)
-                if refusal := recipients.work_choice_refusal(
-                        root, task_id, primary["model"], primary["use_local"], category,
-                        own=True, role=primary["role"], task=row, durable=True, use_rules=True):
-                    raise recipients.RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, refusal)
-                if carrier and verified:
-                    carrier = {**carrier, ("recipient" if carrier["source"] == "owner" else recipients.OWNER_RECIPIENT_KEY): verified}  # where the owner's card was kept
+            if media_only:
+                if (action != "set" or not carrier or (carrier.get("model"), carrier.get("use_local")) != (
+                        body["model"], bool(body.get("use_local")))):
+                    raise ModelActRefused("model_action_state", message="This work's model choice changed. Review media sharing again.")
+                if not recipients.verify_work_recipient(recipient, carrier["model"], use_local=carrier["use_local"]):
+                    raise ModelActRefused("model_action_state")
+                carrier = recipients.change_work_media(raw_lead, recipient)
+                kept = True  # the owner did not change the lead or its start authority
+            elif action in {"return", "wait"}:
+                # One settings view decides where the primary reaches, what this work keeps for it, and whether its
+                # base permission stands. A later send rechecks authority against the live recipient.
+                with route_choice.live_route_scope():
+                    consents, _ = recipients.kept_consents(raw_lead, None, carrier or {})
+                    primary = recorded_primary(row)
+                    if refusal := recipients.work_choice_refusal(
+                            root, task_id, primary["model"], primary["use_local"], category,
+                            own=True, role=primary["role"], task=row, durable=True, use_rules=True):
+                        raise recipients.RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, refusal)
+                if carrier:
+                    carrier = {**carrier, **consents}
             elif action == "follow":
                 main_model, main_local = route_choice.following_route("main")
                 if refusal := recipients.work_choice_refusal(
@@ -285,23 +299,25 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             metadata = {**(row.get("metadata") or {}), **({"lead": carrier} if carrier else {})}
             if action == "follow" or (action in {"set", "keep"} and not kept):
                 metadata.pop(recipients.STARTED_KEY, None)
-            prior_choice = "" if action in _PRIMARY_CHOICES else primary_choice_id(control)
-            if action in _PRIMARY_CHOICES:
-                metadata.pop(APPROVAL_KEY, None)
-                if not mine:  # my own choice lifts nothing of their rules
-                    owner_chose(metadata)
-                    row = {key: value for key, value in row.items() if key != LOCAL_KEY}
-            projected = project_lead(fact, {"metadata": metadata, "owner_model": {"request_id": request_id, "action": action}}, queued=not running)
+            if media_only:
+                act = control  # the same lead stands, beside the rules' approval and intent when they chose it
+            else:
+                act = {"request_id": request_id, "action": action, **({"own": True} if mine else {}),
+                       "recent_recorded": mine or action not in {"set", "keep"}}  # only their choices in their picker
+                if action in _PRIMARY_CHOICES:
+                    metadata.pop(APPROVAL_KEY, None)
+                    if not mine:  # my own choice lifts nothing of their rules
+                        owner_chose(metadata)
+                        row = {key: value for key, value in row.items() if key != LOCAL_KEY}
+                elif prior_choice := primary_choice_id(control):
+                    act["primary_request_id"] = prior_choice
+            projected = project_lead(fact, {"metadata": metadata, "owner_model": act}, queued=not running)
             if not projected:
                 projected = project_lead(task={"metadata": metadata}, queued=True)
             receipt = {"ok": True, "task_id": task_id, "applied": "next_step" if running else "at_start",
                        "decided_at": utc_now_iso(),  # the decision's own time: a later handover is dated by it
-                       "lead": projected}
-            return {**row, "metadata": metadata, "owner_model": {
-                "request_id": request_id, "action": action, **({"own": True} if mine else {}),
-                "recent_recorded": mine or action not in {"set", "keep"},  # their picker lists their choices alone
-                **({"primary_request_id": prior_choice} if prior_choice else {}),
-                "receipts": {**receipts, request_id: receipt}}}
+                       "lead": projected, **({"_media_only": True} if media_only else {})}
+            return {**row, "metadata": metadata, "owner_model": {**act, "receipts": {**receipts, request_id: receipt}}}
 
         stored = patch_document(root, task_id, mutate)
         _mirror_route_metadata(task, stored, (*_MODEL_METADATA_KEYS, APPROVAL_KEY, INTENT_KEY), additive=_ADDITIVE_IDENTITY_KEYS)
@@ -310,7 +326,7 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
         task["owner_model"] = copy.deepcopy(stored["owner_model"])
         result = copy.deepcopy(stored["owner_model"]["receipts"][request_id])
         current = copy.deepcopy(task)
-    if not stored["owner_model"]["recent_recorded"]:
+    if not result.get("_media_only") and not stored["owner_model"].get("recent_recorded", True):
         from ouroboros.gateway.ui_preferences import record_model_recent
 
         chosen = stored["metadata"]["lead"]
@@ -361,8 +377,9 @@ def request(task_id: str, body: Mapping, *, source: str = "owner") -> dict:
         wake = f"owner_processing:{task['owner_processing']['request_id']}"
     else:
         result, task, _duplicate = admit(task_id, body, source=source)
-        wake = f"owner_model:{task['owner_model']['request_id']}"
-    if result["applied"] == "next_step" and not write_owner_message(
+        # An extension is checked directly at send time. It must neither replace nor wake a route decision.
+        wake = "" if result.pop("_media_only", False) else f"owner_model:{task['owner_model']['request_id']}"
+    if wake and result["applied"] == "next_step" and not write_owner_message(
             _task_drive_for_task(task, task_id), "owner_model", task_id, msg_id=wake, kind=KIND_OWNER_MODEL):
         raise ModelActRefused("model_wake_failed", 503)
     return result

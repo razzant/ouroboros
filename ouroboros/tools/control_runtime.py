@@ -679,16 +679,16 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
         try:
             resolved = resolve_reply(source_root, relay["source"]["address"]) if source_root is not None else {}
         except Exception:
-            if relay.get("work_reply"):
-                resolved = {}
-            else:
+            if not relay.get("work_reply"):
                 raise
+            resolved = {}
         if relay.get("work_reply") and (not isinstance(resolved, dict) or not resolved
                                         or resolved.get("unresolved") or resolved.get("chat_id") != chat_id):
             return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
                 f"RELAY_RETURN_UNRESOLVED: originating message {relay['source']['address']} is unavailable in room {chat_id}. Nothing was sent."
             ), meta={"reason_code": "RELAY_RETURN_UNRESOLVED"}))
-        reply_meta = {"reply_to": resolved, "reply_to_relay": relay["relay_id"]}
+        from ouroboros.tools.owner_delivery import work_reply_attachment_meta
+        reply_meta = {"reply_to": resolved, "reply_to_relay": relay["relay_id"], **work_reply_attachment_meta(ctx, relay)}
     from ouroboros.mermaid_repair import authoring_step, delivered_text, unshown
     from ouroboros.tools.owner_delivery import deliver_owner_event, own_words, publish_delivery_receipt, stamp_lineage
     from ouroboros.utils import append_jsonl
@@ -735,7 +735,7 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
         "text_preview": text[:200],
     })
     if relay:
-        return _relay_answered(ctx, relay, event["delivery_id"])
+        return _relay_answered(ctx, relay, event["delivery_id"], live=mode == "live")
     if target == "main":
         return "OK: notice accepted for delivery to the main chat." if mode == "live" else "OK: notice queued for delivery to the main chat."
     return publish_delivery_receipt(ctx, event, mode, "message")
@@ -823,7 +823,7 @@ def first_answer_recorded(root: object, did: str, chat_id: object, relay_id: str
         return None
 
 
-def _relay_answered(ctx: ToolContext, relay: dict, delivery_id: str, earlier: str = "") -> str:
+def _relay_answered(ctx: ToolContext, relay: dict, delivery_id: str, earlier: str = "", *, live: bool = False) -> str:
     """Retire an open return whose answer is owed: these words, or with ``earlier`` the outbox standing of a first
     answer already registered under this id (or only in history: ``recorded``), these words unsent and that answer
     answering the Reply's own owner row (``discharge_reply_row``). ``unknown`` (forgotten there, history inconclusive
@@ -837,7 +837,7 @@ def _relay_answered(ctx: ToolContext, relay: dict, delivery_id: str, earlier: st
     from ouroboros.owner_relay import persist_held_state
 
     ctx._open_relays.pop(relay["relay_id"], None)
-    if earlier:
+    if earlier or live and relay.get("work_reply") is True:
         discharge_reply_row(ctx, relay)
     persist_held_state(ctx)
     rid, said = relay["relay_id"], {"owed": "owed: the outbox retries it until sent",

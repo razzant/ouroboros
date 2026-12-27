@@ -5,12 +5,15 @@
 // nothing else while it is unanswered, and an unknown answer is never sent again; an action's ring lies only on its own
 // frame; an ended or refused view loses its pictures, its point, a pending answer and a pending question. The door
 // opens only in the desktop app and stages a helper's point as a Reply to its root work, keeping the typed sentence.
+// Their words go to the translator as templates and are said again in place when the language changes (i18n.js itself).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import nodeModule from 'node:module';
 
 import { domDouble, installDomDouble } from './dom_double.js';
-import { closeWindowPreviews, followWindowPreviews } from '../modules/window_preview.js';
+import { ResizeObserverStub } from './helpers/resize_observer.js';
+import { applyPayload, flushMisses, fmt, pendingMisses, setMissTransport, withPassiveLookups } from '../modules/i18n.js';
+import { closeWindowPreviews, followWindowPreviews, resayWindowPreview } from '../modules/window_preview.js';
 import { createWindowView } from '../modules/window_preview_view.js';
 import { createWindowStream, parseWindowAnswer, parseWindowFrame } from '../modules/window_preview_wire.js';
 
@@ -46,16 +49,17 @@ function hostDouble() {
         memberTitle: () => 'Fix the invoice',
         reply: (text) => { host.replies.push(text); return host.replyOutcome; },
         attach: (file) => { host.files.push(file); return host.attachOutcome; },
-        confirmTake: (control, signal, app) => new Promise((resolve) => host.asked.push({ control, signal, app, resolve })),
+        confirmTake: (returnFocus, signal, app) => new Promise((resolve) => host.asked.push({ returnFocus, signal, app, resolve })),
         viewport: (write) => write(),
         clock: () => host.now,
     };
     return host;
 }
 
-function mountView() {
+function mountView(arrange = () => {}) {
     const { doc } = domDouble();
     withCanvases(doc);
+    arrange(doc.defaultView);
     const host = hostDouble();
     const windowView = createWindowView({ doc, target: TARGET, host });
     const view = { ...windowView, paint(picture, meta) { windowView.paint(picture, meta); windowView.hold(meta || null); },
@@ -79,6 +83,25 @@ const control = (fields = {}) => ({ role: 'AXButton', label: 'Send', identifier:
 const answered = (fields, op = 'locate') => ({ status: 'ok', answer: parseWindowAnswer({ ok: true,
     input_held: false, hold_generation: fields.input_held || op === 'give' ? 1 : 0, ...fields }, op) });
 const factsOf = (text) => JSON.parse(text.split('\n')[2]);
+
+// The page's own dictionary (i18n.js) with the test as its translator: `asked` is what left for translation, and `answer`
+// puts each template asked for between ⟦ and ⟧ and speaks it. `speak` puts any dictionary in force.
+function dictionary() {
+    const asked = [], entries = {};
+    setMissTransport(({ items }) => { asked.push(...items); return Promise.resolve(null); });
+    const speak = (language, words = entries) => {
+        const page = globalThis.document;
+        globalThis.document = undefined;  // the producers alone: no overlay walks this double
+        try { applyPayload({ language, english: language === 'en', entries: { ...words } }); } finally { globalThis.document = page; }
+    };
+    return { asked, entries, speak,
+        answer() {
+            flushMisses();
+            for (const { key, context: { source } } of asked.splice(0)) entries[key] = { text: `⟦${source}⟧`, source, provenance: 'generated' };
+            speak('ru');
+        },
+        end() { flushMisses(); speak('en', {}); setMissTransport(() => Promise.resolve(null)); } };
+}
 
 test('a point on Live freezes that frame: the answer about it, its crop, then a Reply and a crop handed over, nothing sent', async () => {
     const { doc, host, view, $, command, sent } = mountView();
@@ -380,7 +403,7 @@ test('Take control asks first and goes once; nothing else goes while it is unans
     take.focus();
     take.click();
     assert.equal(host.asked.length, 1);
-    assert.equal(host.asked[0].control, take, 'the question gives the keyboard back to the pressed command');
+    assert.equal(typeof host.asked[0].returnFocus, 'function');
     assert.equal(host.asked[0].app, 'TextEdit');
     assert.equal(view.node.dataset.effect, 'take');
     assert.equal(take.getAttribute('aria-busy'), 'true');
@@ -463,6 +486,32 @@ test('empty views name their own app, and withholding cancels its open Take ques
     editor.view.dispose();
 });
 
+test('without an app name the control buttons honor literal and scoped pins on render and resay', () => {
+    const words = dictionary();
+    const pins = { 'Take control': { text: 'Take', provenance: 'owner' },
+        'Check control': { text: 'Check', provenance: 'imported' },
+        'Give back': { text: 'Give', provenance: 'owner' },
+        'code:window_preview.take': { text: 'Generated', provenance: 'generated' } };
+    words.speak('ru', pins);
+    const { view, command, sent } = mountView();
+    const take = command('take'), give = command('give');
+    const labels = () => [take.textContent, give.textContent];
+    try {
+        view.hold({ held: false, pending: false, holdGeneration: 0, app: '' });
+        assert.deepEqual(labels(), ['Take', 'Give']);
+        view.hold({ held: true, pending: true, holdGeneration: 1, app: '' });
+        assert.deepEqual(labels(), ['Check', 'Give']);
+        words.speak('ru', { ...pins,
+            'Check control\u001f[data-window-preview-command="take"]': { text: 'Verify', provenance: 'owner' },
+            'Give back\u001f[data-window-preview-command="give"]': { text: 'Release', provenance: 'owner' } });
+        withPassiveLookups(() => view.resay());
+        assert.deepEqual([labels(), pendingMisses(), sent()], [['Verify', 'Release'], [], []]);
+        words.speak('en', {});
+        withPassiveLookups(() => view.resay());
+        assert.deepEqual(labels(), ['Check control', 'Give back']);
+    } finally { view.dispose(); words.end(); }
+});
+
 test('Live loses confirmation on disconnect or another view’s Give; a delayed verify cannot restore it', async () => {
     const { host, view, $, command, sent } = mountView();
     const caption = $('[data-window-preview-control-status]');
@@ -503,10 +552,22 @@ test('after the owner\'s yes the hold is checked again; a no, a failed question 
 
     const no = mountView();
     no.view.paint(picture(), frame());
+    no.command('take').focus();
     no.command('take').click();
+    assert.equal(no.host.asked[0].returnFocus(), null);
+    no.doc.body.focus();  // the dialog has gone
     no.host.asked[0].resolve(false);
     await flush();
+    assert.equal(no.doc.activeElement, no.command('take'));
     assert.deepEqual([no.host.calls.length, no.command('take').disabled, no.view.node.dataset.effect], [0, false, undefined]);
+
+    no.command('take').click();
+    no.host.asked[1].returnFocus();
+    no.command('point').focus();
+    no.host.asked[1].resolve(false);
+    await flush();
+    assert.equal(no.doc.activeElement, no.command('point'), 'do not steal the keyboard from a new focus');
+    assert.equal(no.host.calls.length, 0);
 
     const broken = mountView();
     broken.host.confirmTake = () => Promise.reject(new Error('no dialog'));
@@ -782,6 +843,126 @@ test('a view says how old its picture is, its place among several, its size, and
     assert.equal(view.node.parent, null);
     view.paint(picture(), frame());
     assert.equal($('[data-window-preview-frame]').width, 0, 'nothing is painted on a disposed view');
+});
+
+test('a view asks for its words as templates, and another dictionary says them all again on the nodes that stand', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });  // an action stays named
+    const words = dictionary();
+    words.speak('ru', {});
+    const { doc, host, view, $, command } = mountView();
+    const live = $('[data-window-preview-frame]'), crop = $('[data-window-preview-crop]');
+    const app = 'Quill', label = 'Zanzibar', own = ['Quill', '“Zanzibar”', ' AXButton “Zanzibar”'];
+    // Every text and accessible name in the view, by its node.
+    const shown = () => [view.node, ...view.node.descendants()].flatMap((node) => [
+        [node, 'text', node.children.length ? '' : node.textContent],
+        ...['aria-label', 'aria-description'].map((name) => [node, name, node.getAttribute(name) ?? '']),
+    ]).filter(([, , said]) => /\p{L}/u.test(said));
+    const bare = (text) => text.replace(/[⟦⟧]/g, '');
+    const untranslated = (text) => {
+        for (let was = null; was !== text;) { was = text; text = text.replace(/⟦[^⟦⟧]*⟧/g, ''); }
+        return text;
+    };
+    const standing = () => [host.calls.length, host.asked.length, host.replies.length, host.files.length, view.node.dataset.state,
+        view.node.dataset.pointing, doc.activeElement === live, live.drawn.length, crop.drawn.length, crop.width, crop.height];
+    const resay = () => withPassiveLookups(() => { view.setIndex(1, 3); view.resay(); });
+    const saidAgain = (moment, kept = own) => {
+        flushMisses();
+        for (const { key, context: { source, params = [] } } of words.asked) {
+            assert.match(key, /^code:window_preview\./, moment);
+            assert.deepEqual([...source.matchAll(/\{(\w+)\}/g)].map(([, name]) => name), params, key);
+        }
+        assert.doesNotMatch(JSON.stringify(words.asked), /Quill|Zanzibar|AXButton|\d/, `${moment}: templates only`);
+        const before = shown(), still = standing();
+        words.answer();
+        resay();
+        const after = shown(), texts = after.map(([, , said]) => said);
+        assert.ok(after.every(([node, what], i) => node === before[i]?.[0] && what === before[i][1]), `${moment}: the same nodes`);
+        assert.deepEqual(texts.map(bare), before.map(([, , said]) => bare(said)), moment);
+        assert.deepEqual(texts.map(untranslated).filter((said) => /\p{L}/u.test(said)), kept, `${moment}: only the window's own words stay`);
+        assert.deepEqual([standing(), pendingMisses()], [still, []], `${moment}: nothing drawn, sent, focused or asked for`);
+    };
+    try {
+        view.setIndex(1, 3);
+        view.say('opening');
+        saidAgain('before a picture', []);
+
+        view.paint(picture(), frame({ app, frame_age_ms: 4_200, input_held: true, input_pending: true,
+            action: { number: 1, seq: 3, x: 5, y: 5, label } }));
+        view.guide(picture(), frame({ seq: 3, app, frame_age_ms: 5_000, point: { x: 40, y: 30, label } }));
+        command('point').click();
+        press(live, 100, 120);
+        host.calls[0].resolve(answered({ seq: 4, control: control({ label }) }));
+        await flush();
+        command('reply').click();
+        saidAgain('a late picture, a Guide, a pending hold and a matched point');
+
+        view.note(frame({ app, frame_age_ms: 95_000, hold_generation: 1, action: { number: 2, seq: 4, x: 5, y: 5, label } }));
+        press(live, 20, 20);
+        host.calls[1].resolve(answered({ seq: 4, control: null,
+            observation: { control: control({ label }), observed_at_ms: NOW, live_seq: 4 } }));
+        await flush();
+        saidAgain('minutes late, acting on this frame, a point read at selection');
+
+        view.note(frame({ app, hold_generation: 1, action: { number: 3, seq: 3, x: 5, y: 5, label: '' } }));
+        saidAgain('live, acted without a name');
+
+        const status = () => $('[data-window-preview-status]').textContent;
+        const names = () => [live, $('[data-window-preview-guide-frame]')].map((node) => node.getAttribute('aria-label'));
+        const [line, was] = [status(), names()];
+        for (const id of ['live_app', 'guide_label']) words.entries[`code:window_preview.name.${id}`].text += '!';
+        words.speak('ru');
+        resay();
+        assert.deepEqual([status(), names()], [line, was.map((name) => `${name}!`)], 'a name reworded alone, under an equal caption');
+
+        view.say('unavailable');  // the view still holds the picture
+        words.speak('en', { 'Frame {seq}': { text: 'Shot {seq}', provenance: 'owner' },
+            'code:window_preview.pixel': { text: '{x} × {y}', provenance: 'owner' } });
+        resay();
+        assert.deepEqual([view.node.dataset.state, status(), names()[0]],
+            ['unavailable', 'Window unavailable · retrying', 'The task’s window, Quill']);
+        assert.match($('[data-window-preview-where]').textContent, /^Shot 4 · about .+ · 10 × 10$/, 'an owner\'s pins, by English and by code');
+        words.speak('en', {});
+        resay();
+        assert.doesNotMatch(shown().map(([, , said]) => said).join('\n'), /[⟦⟧]/, 'English again');
+    } finally {
+        view.dispose();
+        words.end();
+    }
+});
+
+test('an enlarged picture’s box is named in the language of the moment, and a later frame asks for nothing', () => {
+    const words = dictionary(), frames = [];
+    words.speak('ru', {});
+    const { view, $ } = mountView((win) => Object.assign(win, { ResizeObserver: ResizeObserverStub,
+        MutationObserver: class { observe() {} disconnect() {} }, requestAnimationFrame: (run) => frames.push(run), cancelAnimationFrame() {} }));
+    const box = $('.chat-live-window-box');  // Live's
+    const lay = (scrollWidth) => {  // its picture's width in 320 pixels, measured in a later frame
+        Object.assign(box, { clientWidth: 320, clientHeight: 200, scrollWidth, scrollHeight: 200, scrollLeft: 0, scrollTop: 0 });
+        box.emit('scroll');
+        for (const run of frames.splice(0)) run();
+        return named();
+    };
+    const named = () => [box.getAttribute('role'), box.getAttribute('aria-label')];
+    const resay = () => withPassiveLookups(() => view.resay());
+    try {
+        assert.deepEqual(pendingMisses().filter((key) => key.includes('.name.')),
+            ['code:window_preview.name.live', 'code:window_preview.name.guide'], 'asked for as the view is made');
+        assert.deepEqual(lay(640), ['region', 'The task’s window']);
+        words.answer();
+        resay();
+        assert.deepEqual(named(), ['region', '⟦The task’s window⟧']);
+        assert.deepEqual(lay(320), [null, null], 'a picture that fits is no region');
+        words.speak('ru', { 'code:window_preview.name.live': { text: 'Окно задачи', provenance: 'owner' } });
+        resay();
+        assert.deepEqual([named(), lay(640), pendingMisses()], [[null, null], ['region', 'Окно задачи'], []]);
+        assert.deepEqual(lay(320), [null, null]);
+        words.speak('ru', {});  // a dictionary without the name
+        resay();
+        assert.deepEqual([named(), lay(640), pendingMisses()], [[null, null], ['region', 'The task’s window'], []]);
+    } finally {
+        view.dispose();
+        words.end();
+    }
 });
 
 // ---- The card's door in the room -------------------------------------------------------------------------------
@@ -1065,6 +1246,36 @@ test('outside the desktop app a card asks for nothing: a browser and an older de
         assert.equal(asked, 0);
     }));
 
+test('the note in the door’s place follows the language, also one that was hidden meanwhile', () => withGlobals(['pywebview'], (env) => {
+    for (const [where, bridge, english] of [['browser', undefined, 'Its window shows in the desktop app'],
+        ['launcher', { api: { shell_info() {} } }, 'Update the desktop app to see its window here']]) {
+        if (bridge) globalThis.pywebview = bridge;
+        else delete globalThis.pywebview;
+        const words = dictionary(), { helper, records, state } = room(env);
+        const follow = (sessions) => {
+            state.memberStates.get('t-help').window_previews = sessions;
+            followWindowPreviews(records, state, { room: 7 });
+        };
+        const resay = () => withPassiveLookups(() => resayWindowPreview(helper));
+        const note = () => [helper.windowPreview.note.hidden, helper.windowPreview.note.textContent];
+        try {
+            words.speak('ru', {});
+            follow([SESSION]);
+            words.answer();
+            resay();
+            assert.deepEqual(note(), [false, `⟦${english}⟧`], where);
+            follow([]);
+            words.speak('en', {});
+            resay();
+            follow([SESSION]);
+            assert.deepEqual(note(), [false, english], `${where}: shown again after the change`);
+        } finally {
+            closeWindowPreviews(records);
+            words.end();
+        }
+    }
+}));
+
 test('the Guide’s age goes on with no Live picture', () => {
     const { host, view, $ } = mountView();
     view.guide(picture(), frame({ seq: 3, point: { x: 1, y: 1, label: '' } }));
@@ -1269,6 +1480,7 @@ function doorScene(env, attempt, holds) {
         ?.querySelector('[data-window-preview-command="give"]');
     const viewport = (write) => { const changed = write(); scene.words.push(door().textContent); return changed; };
     return Object.assign(scene, {
+        record: helper,
         offer(sessions = Object.keys(scene.holds)) {
             member.window_previews = sessions;
             followWindowPreviews(records, state, { room: 7, viewport });
@@ -1483,11 +1695,13 @@ test('a hold whose windows are gone asks only until every window offered now has
         } finally { scene.end(); }
     }));
 
-// The owner's yes to every Take: the dialog's module is stood in for while the test runs.
-const withYes = (run) => withGlobals(['fetch', 'pywebview', 'createImageBitmap'], async (env) => {
+// The owner's yes to every Take, or a test's own answer to the question (`takeQuestion`): the dialog's module is stood in
+// for while the test runs.
+const ANSWERS = 'data:text/javascript,export const openConfirmDialog = async (asked) => '
+    + '{ if (globalThis.takeQuestion) return globalThis.takeQuestion(asked); return true; };';
+const withYes = (run) => withGlobals(['fetch', 'pywebview', 'createImageBitmap', 'takeQuestion'], async (env) => {
     const stood = nodeModule.registerHooks({ resolve: (specifier, context, next) => (specifier === './confirm_dialog.js'
-        ? { url: 'data:text/javascript,export const openConfirmDialog = async () => true;', shortCircuit: true }
-        : next(specifier, context)) });
+        ? { url: ANSWERS, shortCircuit: true } : next(specifier, context)) });
     try { await run(env); } finally { stood.deregister(); }
 });
 const free = (number = 0) => ({ input_held: false, hold_generation: number });
@@ -1675,3 +1889,121 @@ test('a Give back answered as failed stays as open as one without an answer', ()
         }
         assert.equal(said[1], said[0]);
     }));
+
+test('the door, its open panel and its views take another dictionary in place: nothing opens, closes or is sent', () => withGlobals(
+    ['fetch', 'pywebview', 'createImageBitmap'], async (env) => {
+        const words = dictionary(), [mine, other] = ['60', '61'].map((pair) => pair.repeat(16));
+        const scene = doorScene(env, 60, { [mine]: holding(1), [other]: free() });
+        const point = () => scene.part(mine, '[data-window-preview-command="point"]');
+        const resay = () => withPassiveLookups(() => resayWindowPreview(scene.record));
+        try {
+            scene.offer();
+            scene.toggle();
+            await scene.read();
+            scene.hang = true;  // the next reads stay unanswered
+            await within(() => scene.hanging === 2, 'both windows are being read again');
+            const { panel, toggle } = scene.record.windowPreview, before = point();
+            const said = () => [scene.says(), panel.getAttribute('aria-label')];
+            assert.deepEqual([said(), before.textContent], [['2 windows · you have control', 'The task’s windows'], 'Point']);
+            words.speak('ru', { 'code:window_preview.doors': { forms: { one: '{n} окно', few: '{n} окна', many: '{n} окон' } },
+                'code:window_preview.door_held': { text: 'управление у вас' }, 'code:window_preview.panel_all': { text: 'Окна задачи' },
+                'code:window_preview.point': { text: 'Указать' } });
+            resay();
+            assert.deepEqual([said(), before.textContent], [['2 окна · управление у вас', 'Окна задачи'], 'Указать']);
+            assert.equal(point(), before, 'the same view');
+            assert.deepEqual([toggle.getAttribute('aria-expanded'), panel.hidden, scene.posts.length, scene.hanging, pendingMisses()],
+                ['true', false, 0, 2, []]);
+            scene.toggle();
+            words.speak('en', {});
+            resay();
+            assert.deepEqual([said(), panel.hidden], [['2 windows · you have control', 'The task’s windows'], true], 'closed too');
+        } finally {
+            scene.end();
+            words.end();
+        }
+    }));
+
+test('a drawer’s retained selection follows the mounted heading and hold text only during resay', () => withGlobals(
+    ['fetch', 'pywebview', 'createImageBitmap'], async (env) => {
+        const words = dictionary(), session = '62'.repeat(16);
+        const scene = doorScene(env, 62, { [session]: holding(1), ['65'.repeat(16)]: free() });
+        // Give the DOM double the single Text child that writeTextInPlace edits in a browser.
+        const select = (selector, word) => {
+            const node = scene.part(session, selector), start = node.textContent.indexOf(word);
+            assert.ok(start >= 0);
+            const leaf = Object.assign(env.doc.createTextNode(node.textContent), { nodeType: 3 });
+            Object.defineProperty(leaf, 'data', { get() { return this.textContent; }, set(value) { this.textContent = value; } });
+            node.replaceChildren(leaf);
+            node.firstChild = leaf;
+            return [leaf, start, leaf, start + word.length];
+        };
+        try {
+            scene.offer(); scene.toggle();
+            await scene.read();
+            const ranges = [select('.chat-live-window-heading', '1'), select('[data-window-preview-control-status]', 'type')];
+            words.speak('en', { 'code:window_preview.window_n': { text: 'Window number {n}', provenance: 'owner' },
+                'code:window_preview.hold_confirmed': { text: 'You may now type.', provenance: 'owner' } });
+            withPassiveLookups(() => resayWindowPreview(scene.record, ranges));
+            assert.deepEqual(ranges.map(([leaf, from, , to]) => leaf.data.slice(from, to)), ['1', 'type']);
+            const offsets = ranges.map(([, from, , to]) => [from, to]);
+            scene.record.windowPreview.views.get(session).view.hold(null);
+            assert.deepEqual(ranges.map(([, from, , to]) => [from, to]), offsets, 'a later read borrows no ranges');
+        } finally { scene.end(); words.end(); }
+    }));
+
+test('the Take question asks for its words as templates and says them all again while it waits', () => withYes(async (env) => {
+    for (const [attempt, app, titleKey] of [[63, 'Quill', 'Take control of {app}?'], [64, '', 'code:window_preview.take_title']]) {
+        const words = dictionary(), session = String(attempt).repeat(16);
+        const scene = doorScene(env, attempt, { [session]: { ...free(), app } });
+        const take = () => scene.part(session, '[data-window-preview-command="take"]');
+        let question = null, answer = null;
+        globalThis.takeQuestion = (options) => new Promise((resolve) => { question = options; answer = resolve; });
+        const nodes = { title: env.el('h3'), body: env.el('p'), confirmLabel: env.el('button') };
+        nodes.body.setAttribute('data-confirm-body', '');
+        nodes.confirmLabel.setAttribute('data-confirm-ok', '');
+        const copy = () => {
+            const { title, body, confirmLabel } = question.recompose(nodes);
+            return [question.titleParams ? fmt(question.title, question.titleParams) : title, body, confirmLabel];
+        };
+        try {
+            words.speak('ru', {});
+            scene.offer();
+            scene.toggle();
+            await within(() => take() && !take().disabled, 'read: nobody holds it');
+            take().click();
+            await within(() => question, 'the owner is asked');
+            const said = `Take control of ${app || 'this app'}?`;
+            const body = 'This task pauses its window actions across the app until you give control back. Other tasks and tools can still act. Wait for confirmation, then work in the app itself.';
+            assert.deepEqual(copy(), [said, body, 'Take control']);
+            flushMisses();
+            const asked = words.asked.map(({ key }) => key);
+            assert.deepEqual([titleKey, 'code:window_preview.take_body', 'code:window_preview.take', '{title}']
+                .map((key) => asked.includes(key)), [true, true, true, false]);
+            assert.doesNotMatch(JSON.stringify(words.asked), /Quill/, 'an app\'s name never leaves for translation');
+            words.answer();
+            assert.deepEqual(withPassiveLookups(() => [copy(), pendingMisses()]),
+                [[`⟦${said}⟧`, `⟦${body}⟧`, '⟦Take control⟧'], []]);
+            const pins = { ...words.entries, [body]: { text: 'Действия приостановлены.', provenance: 'imported' },
+                'Take control': { text: 'Взять управление', provenance: 'owner' },
+                'Take control of this app?': { text: 'Взять управление?', provenance: 'owner' } };
+            words.speak('ru', pins);
+            assert.deepEqual(withPassiveLookups(copy),
+                [app ? `⟦${said}⟧` : 'Взять управление?', 'Действия приостановлены.', 'Взять управление']);
+            words.speak('ru', { ...pins,
+                'Take control of this app?\u001fh3': { text: 'Передать управление?', provenance: 'owner' },
+                [`${body}\u001f[data-confirm-body]`]: { text: 'Пауза.', provenance: 'owner' },
+                'Take control\u001f[data-confirm-ok]': { text: 'Подтвердить', provenance: 'owner' } });
+            assert.deepEqual(withPassiveLookups(() => [copy(), pendingMisses()]),
+                [[app ? `⟦${said}⟧` : 'Передать управление?', 'Пауза.', 'Подтвердить'], []]);
+            assert.equal(question.returnFocus(), null);
+            env.doc.body.focus();
+            answer(false);
+            await within(() => env.doc.activeElement === take() && !take().disabled, 'Cancel returns focus to Take');
+            assert.equal(scene.posts.length, 0);
+        } finally {
+            answer?.(false);
+            scene.end();
+            words.end();
+        }
+    }
+}));

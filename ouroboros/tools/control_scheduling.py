@@ -1409,9 +1409,9 @@ def _materialize_child_attachment_manifest(
 ) -> tuple[dict, str]:
     """Copy inherited task inputs into the child's own artifact store.
 
-    ``selected`` (``attachment_paths``) must name staged, non-image inputs of the owner; a
-    ``declared`` child receives only those, its declared material (the caller copies nothing
-    for a declared child without a selection). Each copy carries the owner's ready document
+    ``selected`` (``attachment_paths``) names staged inputs of the owner; a
+    ``declared`` child receives only those (no copies without a selection).
+    Each copy can carry the owner's observed engine
     imports (``engine_imports``), so the child reuses those resourceIds.
     """
 
@@ -1423,8 +1423,7 @@ def _materialize_child_attachment_manifest(
         if parent_contract.get("attachment_manifest_ref") and (owner_drive is None or not owner_task_id):
             return {}, "attachment manifest source owner is unavailable"
         if inherited_paths is not None:
-            inherited = select_inputs(retained_inputs(owner_drive, owner_task_id, parent_contract),
-                                      inherited_paths, allow_images=True)
+            inherited = select_inputs(retained_inputs(owner_drive, owner_task_id, parent_contract), inherited_paths)
         else:
             inherited = resolve_attachment_manifest(owner_drive, owner_task_id, parent_contract)
             if owner_drive is not None and owner_task_id:
@@ -1436,7 +1435,7 @@ def _materialize_child_attachment_manifest(
             if declared:
                 inherited = [row for row in inherited if row.get("status") == "staged" and row.get("relpath") in chosen]
         if custody_drive is not None and owner_task_id:
-            carry_owner_receipts(custody_drive, owner_task_id, inherited)
+            carry_owner_receipts(custody_drive, owner_task_id, inherited, selected=selected)
         copied, error = materialize_inherited_attachment_manifest(inherited, target_root, task_id)
         if error:
             return {}, error

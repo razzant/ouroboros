@@ -916,7 +916,7 @@ def prospective_wrapup_attempt_request(
 
     # priced, never dispatched: the send's binding (``LLMClient.chat``), its record untouched, so a wire read only
     # now (native Ollama) notes each original from the history the send's own notes read
-    messages, resolved = bind_for_target(messages, model, resolved, record=False)
+    messages, resolved = bind_for_target(messages, model, resolved, record=False, role=model_role, account=model_account_override)
     processing_preference = processing_on_target(resolved, processing_preference, processing_connection)
     target = {**resolved, "processing_preference": processing_preference,
               "chat_conversation_id": task_chat_conversation_id(task_id)}
@@ -1003,9 +1003,11 @@ def prepared_wrapup_candidate(
 
     The forced send this candidate admits continues the loop's active transport
     turn, so the candidate is built from that same owner slot."""
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, propagate_model_error
     from ouroboros.loop_llm_call import _prepare_main_messages
     from ouroboros.send_clock import MainSendClock, main_clock_policy
     from ouroboros.transcript_prefix import append_reasoning_retirement_fact, retire_main_reasoning
+    from ouroboros.vision_routing import withhold_images
 
     owner_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     options = wrapup_model_options(ctx)
@@ -1013,17 +1015,21 @@ def prepared_wrapup_candidate(
     retire_main_reasoning(ctx, messages)
     append_reasoning_retirement_fact(ctx.accumulated_usage, getattr(ctx, "round_idx", None), messages)
     # Named residual: reads the task's refused-image memory, never recovers a first refusal (vision_routing).
-    send_messages = _prepare_main_messages(
-        messages, model=ctx.active_model, llm=ctx.llm,
-        accumulated_usage=ctx.accumulated_usage,
-        drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs or ".").parent,
-        task_id=ctx.task_id, event_queue=ctx.event_queue,
-        use_local=ctx.active_use_local,
-        task_attempt=ctx.accumulated_usage.get("_task_attempt"), round_idx=getattr(ctx, "round_idx", None),
-        deadline_ts=ctx.deadline_ts,
-        model_role=options["model_role"],
-        model_account_override=options["model_account_override"],
-    )
+    try:
+        send_messages = _prepare_main_messages(
+            messages, model=ctx.active_model, llm=ctx.llm,
+            accumulated_usage=ctx.accumulated_usage,
+            drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs or ".").parent,
+            task_id=ctx.task_id, event_queue=ctx.event_queue,
+            use_local=ctx.active_use_local,
+            task_attempt=ctx.accumulated_usage.get("_task_attempt"), round_idx=getattr(ctx, "round_idx", None),
+            deadline_ts=ctx.deadline_ts,
+            model_role=options["model_role"],
+            model_account_override=options["model_account_override"],
+        )
+    except ClaudexorModelNotDispatched as error:  # Stop ends it; a silent engine is the last send's own wait
+        propagate_model_error(error)
+        send_messages = withhold_images(messages, error)
     from ouroboros.loop_forced_finalization import _forced_physical_context
     from ouroboros.usage_accounting import bind_physical_attempt_context
 

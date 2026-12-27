@@ -884,6 +884,7 @@ class ProjectListResponse(TypedDict):
     delete_error, has_thread_activity."""
 
     projects: List[ProjectEntry]
+    media_recipients: NotRequired[Dict[str, str]]  # one room's read: its own model's word, as ``GET /api/state`` spells it
     complete: NotRequired[bool]  # ``?all=1`` only: its registry read covered every row; only true proves an absence
     profile_scope: NotRequired[str]  # the serving generation's frozen data-profile scope, as history's; absent: none
 

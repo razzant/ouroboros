@@ -50,6 +50,7 @@ test('#931 every typed checkpoint kind says what happened; only a kindless one i
         ['continuation_tools_changed', 'Tools changed since this work last ran'],
         ['host_state_retired', 'Outdated status notes removed from the context'],
         ['image_refusal_retry', 'A request with images did not go through'],
+        ['media_refusal_retry', 'A request with files did not go through'],
         ['task_input_by_source', 'The task text did not fit whole: Ouroboros has a saved copy to read'],
         ['wake_input_by_source', 'The wake-up overview did not fit whole: Ouroboros has a saved copy to read'],
         ['wake_input_inline', 'The wake-up overview fits whole now'],
@@ -98,10 +99,12 @@ test('a work that stands still says what it waits for, one row for the same word
     assert.notEqual(keyOf(rows[0][0]), keyOf({ ...rows[0][0], pause_id: 'p2' }));
 });
 
-test('a request refused with its images is one row on the card: its note, or this one where no note was said', () => {
-    const refusal = (outcome) => summarizeChatLiveEvent({ type: 'task_checkpoint', task_id: 't1', round: 4,
-        checkpoint_kind: 'image_refusal_retry', outcome });
-    assert.deepEqual(['answered', 'failed', 'not_sent', undefined].map((outcome) => refusal(outcome).visible), [false, false, true, true]);
+test('a request refused with its images or files is one row on the card: its note, or this one where no note was said', () => {
+    for (const kind of ['image_refusal_retry', 'media_refusal_retry']) {
+        const refusal = (outcome) => summarizeChatLiveEvent({ type: 'task_checkpoint', task_id: 't1', round: 4,
+            checkpoint_kind: kind, outcome });
+        assert.deepEqual(['answered', 'failed', 'not_sent', undefined].map((outcome) => refusal(outcome).visible), [false, false, true, true]);
+    }
 });
 
 test('a start whose checks could not look is no clean start', () => {

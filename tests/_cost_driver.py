@@ -754,6 +754,7 @@ def _view_receipt(root: pathlib.Path) -> Dict[str, Any]:
                         receipt = row if row.get("type") == "context_memory_view" else receipt
     floor = receipt.get("floor") or {}
     return {"work": receipt.get("work") or {}, "mode": floor.get("mode"), "mode_switch": floor.get("mode_switch"),
+            "tool_frame": receipt.get("tool_frame") or "",
             "steps": floor.get("steps") or {}, "window_tokens": floor.get("window_tokens"),
             "blocks": receipt.get("blocks") or {}, "max_room": receipt.get("max_room") or {}}
 

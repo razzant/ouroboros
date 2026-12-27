@@ -82,7 +82,7 @@ def test_first_setup_voice_ticks_use_only_the_bundled_providers_flat_keys(tmp_pa
     assert {slug for slug in _VOICE_KEYS if items[slug]["recommended"]} == {"builtin/gemini_live"}
     assert items["builtin/device_voice"]["recommended"] and items["builtin/live_conversation"]["recommended"]
     assert not items["builtin/browser_speech"]["recommended"]
-    settings.update(OPENAI_API_KEY="fixture-openai-key", XAI_API_KEY="fixture-xai-key")
+    settings.update(OPENAI_API_KEY="abcd...", XAI_API_KEY="fixture-xai-key")
     assert all(offer()[slug]["recommended"] for slug in _VOICE_KEYS)
     settings["OPENAI_BASE_URL"] = "https://example.invalid/compatible"
     openai = offer()["builtin/openai_realtime"]

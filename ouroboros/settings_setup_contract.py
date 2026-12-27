@@ -21,6 +21,7 @@ from ouroboros.provider_models import (
 from ouroboros.secret_masking import (
     CONFIGURED_SECRET_PLACEHOLDER,
     MASKED_SECRET_SETTING_KEYS as SECRET_SETTING_KEYS,
+    looks_masked_settings_secret,
 )
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
@@ -492,14 +493,6 @@ def secret_provider_setting_keys() -> frozenset:
     )
 
 
-def _is_secret_placeholder(value: str) -> bool:
-    # Imported lazily: the predicate's home is the MCP client, and the launcher
-    # imports this contract long before any MCP machinery is wanted.
-    from ouroboros.mcp_client import looks_masked_secret
-
-    return looks_masked_secret(value)
-
-
 def derive_provider_profile(settings: dict) -> str:
     """The profile the settings propose: what the connections that serve NOW (enabled and credentialed, built-in key
     or named row, the legacy compatible pair included, as ``provider_connections.configured_connections`` reads them)
@@ -805,7 +798,7 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
     }
 
 
-def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str], set, str | None]:
+def draft_access(data: dict, current_settings: dict, *, posted_out: list | None = None) -> Tuple[Any, Dict[str, str], set, str | None]:
     """A setup draft's access as it would be saved: its connection rows and its provider fields, every kept
     secret restored from ``current_settings`` (an untouched field posts back its marker; a row keeps its secret by
     kind and name). ``(connections, keys, typed, error)``: what the validator below prepares and what the draft's
@@ -819,17 +812,18 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
         connections, error = normalize_connections(data["OUROBOROS_CONNECTIONS"])
         if error:
             return [], {}, typed, error
-        typed |= typed_connection_secrets(connections)
+        posted = [] if posted_out is None else posted_out
         try:
-            connections = rehydrate_connections(connections, current_settings.get("OUROBOROS_CONNECTIONS"))
+            connections = rehydrate_connections(connections, current_settings.get(CONNECTIONS_KEY), posted_out=posted)
         except ValueError as exc:
             return [], {}, typed, str(exc)
+        typed |= typed_connection_secrets(posted)
     for field in _PROVIDER_FIELDS:
         setting_key = field["settingKey"]
-        if setting_key not in data:  # blank on a page that did not change this provider: what is saved stays; '' clears
+        if setting_key not in data and setting_key not in secret_keys:
             keys[setting_key] = _string(current_settings.get(setting_key))
             continue
-        raw_value = data[setting_key]
+        raw_value = data.get(setting_key, CONFIGURED_SECRET_PLACEHOLDER)  # an omitted secret is kept too
         if raw_value is not None and not isinstance(raw_value, str):
             # A JSON object/array/number here is a malformed API post, never a
             # credential: str()-ing it would persist unusable garbage as a
@@ -843,8 +837,9 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
         # of settings.json on every host, since every save path (the atomic
         # completion endpoint, the desktop bridge) shares this validator. With
         # nothing stored the marker resolves to empty, so it cannot become a key.
-        if setting_key in secret_keys and _is_secret_placeholder(value):
-            value = _string(current_settings.get(setting_key))
+        if setting_key in secret_keys and looks_masked_settings_secret(
+                setting_key, raw_value, current=current_settings.get(setting_key)):
+            value = str(current_settings.get(setting_key) or "")
         elif setting_key in secret_keys and value:
             typed.add(value)
         keys[setting_key] = value
@@ -860,7 +855,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     return ({**current_settings, **choices}, None) if error is None else ({}, error)
 
 
-def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, str | None]:
+def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: list | None = None) -> Tuple[dict, str | None]:
     """The fields the wizard authors (the flat provider fields it names, every role), apart from the read it builds on.
 
     Requires a remote key or URL, a local model source, or an agent subscription (a pending connection or
@@ -881,7 +876,7 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
             parse_claudexor_model(_string(data.get("OUROBOROS_MODEL")))
         except ValueError as exc:
             return {}, str(exc)
-    connections, keys, _typed, error = draft_access(data, current_settings)
+    connections, keys, _typed, error = draft_access(data, current_settings, posted_out=posted_out)
     if error:
         return {}, error
     local_source = _string(data.get("LOCAL_MODEL_SOURCE"))
@@ -892,7 +887,7 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     runtime_mode = raw_runtime_mode.lower() if raw_runtime_mode else _string(current_settings.get("OUROBOROS_RUNTIME_MODE")) or str(SETTINGS_DEFAULTS["OUROBOROS_RUNTIME_MODE"])
 
     has_remote = any(
-        value
+        _string(value)
         for setting_key, value in keys.items()
         if setting_key not in {"OPENAI_COMPATIBLE_API_KEY", _COMPATIBLE_CONSENT, "MINIMAX_REGION", "ZAI_PLAN",
                                "OPENAI_API_SURFACE", "GIGACHAT_USER", "GIGACHAT_PASSWORD"}

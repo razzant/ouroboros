@@ -1413,15 +1413,28 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     home = attach_home()
     sweep = admission_wait_sec is not None and wait <= 0
     allowance = _caller_allowance() if admission_wait_sec is None and home is None else None
+    if startup_wait_sec is not None and admission_wait_sec is not None and not sweep:
+        # A model call owns its retries. Its dispatch cutoff still bounds the opening handshake and admission.
+        from ouroboros.model_wait import dispatch_deadline_remaining_sec
+        allowance = dispatch_deadline_remaining_sec()
     deadline = None if allowance is None else time.monotonic() + max(0.0, allowance)
-    gateway = body = None
-    if home is not None:  # attach-only: no start, no runtime pin, no ownership claim
-        gateway = ClaudexorGateway(attached_endpoint(home))
+
+    def handshake(endpoint):
+        gateway = ClaudexorGateway(endpoint)
         try:
-            body = gateway.handshake(timeout_sec=max(wait, SHORT_POLL_TIMEOUT_SEC))
+            bound = max(wait, SHORT_POLL_TIMEOUT_SEC)
+            if deadline is not None:
+                bound = min(bound, deadline - time.monotonic())
+                if bound <= 0:
+                    raise ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before handshake")
+            return gateway, gateway.handshake(timeout_sec=bound)
         except Exception:
             gateway.close()
             raise
+
+    gateway = body = None
+    if home is not None:  # attach-only: no start, no runtime pin, no ownership claim
+        gateway, body = handshake(attached_endpoint(home))
     attach = getattr(daemon, "_attach", None)
     while gateway is None:
         fresh: list = []
@@ -1434,7 +1447,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
             proven = True
         except ClaudexorUnavailable as exc:
             unanswered = exc.code in ("daemon_not_answering", "daemon_starting", "runtime_install_in_progress")
-            if deadline is None or not unanswered or time.monotonic() >= deadline:
+            if admission_wait_sec is not None or deadline is None or not unanswered or time.monotonic() >= deadline:
                 raise
             time.sleep(min(_ADMISSION_POLL_SEC, max(0.0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
@@ -1448,12 +1461,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
         if fresh:
             gateway, body = fresh[-1]
         else:  # a replaced probe proved nothing this caller can reuse: handshake once, as before
-            gateway = ClaudexorGateway(endpoint)
-            try:
-                body = gateway.handshake(timeout_sec=max(wait, SHORT_POLL_TIMEOUT_SEC))
-            except Exception:
-                gateway.close()
-                raise
+            gateway, body = handshake(endpoint)
     try:
         admitted_from = time.monotonic()
         admission = admitted_from + wait
