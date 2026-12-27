@@ -9,12 +9,15 @@ import { domDouble } from './dom_double.js';
 const settle = async () => { for (let i = 0; i < 12; i += 1) await Promise.resolve(); };
 
 /** The shell around the window: the list with its icons, Main with an unsent message, a Project's panel. `frames()` runs the
- * frames that end the window's way out; `leave` answers as app.js `leavePlace` does. */
-function shell(t, { layout = 'docked', pointer = 'fine', draft = '' } = {}) {
+ * frames that end the window's way in or out; `leave` answers as app.js `leavePlace` does. With `motion` the engine animates:
+ * `s.tracks` are the animations made so far, `s.ended()` lets the running ones reach their end. */
+function shell(t, { layout = 'docked', pointer = 'fine', draft = '', motion = false, reduce = false } = {}) {
     const env = domDouble({ parseHtml: true }), { doc, el } = env, win = doc.defaultView, queue = [], prior = [globalThis.document, globalThis.window];
     globalThis.document = doc; globalThis.window = win;
     t.after(() => { [globalThis.document, globalThis.window] = prior; });
-    const css = { '--window-chrome-top': '58px', 'scroll-padding-top': '44px' };
+    const css = { '--window-chrome-top': '58px', 'scroll-padding-top': '44px',
+        ...(motion ? { '--motion-open': '340ms', '--motion-close': '280ms', '--motion-fade': '180ms', '--ease-sheet': 'sheet' } : {}) };
+    win.matchMedia = () => ({ matches: reduce });
     Object.assign(win, { document: doc, requestAnimationFrame: (fn) => queue.push(fn), cancelAnimationFrame() {},
         getComputedStyle: () => ({ transitionProperty: 'all', transitionDuration: '0s', transitionDelay: '0s', getPropertyValue: (name) => css[name] || '' }) });
     doc.documentElement = el('html', { dataset: { layout, pointer } });
@@ -27,8 +30,14 @@ function shell(t, { layout = 'docked', pointer = 'fine', draft = '' } = {}) {
     [list, content, panel].forEach(reflect);
     const layers = createLayerStack({ win, doc, history: null }), asked = [], cleared = [];
     let allow = true;
-    const create = doc.createElement;
-    doc.createElement = (tag) => { const node = create(tag); if (tag === 'section') reflect(node); return node; };
+    const create = doc.createElement, tracks = [];
+    const animate = (node) => { node.animate = (frames, timing) => {
+        const track = { node, frames, ...timing, rate: 1, cancelled: false, cancel() { this.cancelled = true; }, updatePlaybackRate(rate) { this.rate = rate; } };
+        track.finished = new Promise((end) => { track.end = end; });
+        tracks.push(track);
+        return track;
+    }; };
+    doc.createElement = (tag) => { const node = create(tag); if (tag === 'section') reflect(node); if (motion) animate(node); return node; };
     const w = createPlaceWindow({ app, layers, room: () => ({ page }), clearReturns: () => cleared.push(layers.ids()),
         leave: async () => { asked.push(layers.ids()); if (!allow) return false; layers.batch(() => w.show('chat'), { inertAfter: Promise.all([w.gone()]).then(() => w.gone()) }); return true; } });
     doc.createElement = create;
@@ -38,7 +47,8 @@ function shell(t, { layout = 'docked', pointer = 'fine', draft = '' } = {}) {
         return [id, place];
     }));
     const frames = async () => { for (let i = 0; i < 4; i += 1) { queue.splice(0).forEach((fn) => fn()); await settle(); } };
-    const open = (id) => { layers.batch(() => w.show(id)); w.takeFocus(); };
+    const open = (id) => { layers.batch(() => { w.show(id); layers.batch(() => {}, { inertAfter: w.arrived() }); }); w.takeFocus(); };
+    const ended = async () => { tracks.forEach((track) => track.end()); await frames(); };
     // A pointer's press as an engine sends it: Chromium moves the focus to the pressed control, WebKit to nothing.
     const press = (node, { engine = 'chromium', detail = 1, clientY = 400 } = {}) => {
         win.emit('pointerdown', { target: node }); node.emit('pointerdown', {});
@@ -46,14 +56,14 @@ function shell(t, { layout = 'docked', pointer = 'fine', draft = '' } = {}) {
         else doc.activeElement = doc.body;
         node.emit('click', { detail, clientY });
     };
-    return { ...env, win, app, list, content, panel, page, input, icons, places, layers, w, asked, cleared, frames, open, press, refuse: () => { allow = false; },
+    return { ...env, win, app, list, content, panel, page, input, icons, places, layers, w, asked, cleared, tracks, frames, ended, open, press, refuse: () => { allow = false; },
         /** The rooms are released, as app.js says it once the window has gone. */
         released: async (selected) => { await frames(); w.giveBack(selected); await settle(); } };
 }
 
 test('closed, the window is no dialog for anybody; a document without one keeps its places in the room\'s column', (t) => {
     const s = shell(t), { box } = s.w;
-    assert.deepEqual(s.app.children, [s.list, s.content, s.panel, s.w.scrim, box], 'made once, beside what it covers');
+    assert.deepEqual(s.app.children, [s.list, s.content, s.panel, s.w.scrim, s.app.children[4], box], 'made once, beside what it covers');
     assert.deepEqual([box.getAttribute('role'), box.inert, box.getAttribute('aria-hidden'), box.classList.contains('open')], ['dialog', true, 'true', false]);
     assert.equal(box.getAttribute('aria-modal'), null, 'the page\'s notices and a place\'s own keys go on');
     assert.equal(s.places.settings.parentElement, box);
@@ -70,6 +80,9 @@ test('a place opens in the one window, another takes its room in it, and closed 
     s.open('settings');
     assert.deepEqual([layers.ids(), box.getAttribute('aria-label'), box.getAttribute('aria-hidden'), box.inert], [['place'], 'Settings', null, false]);
     assert.equal(s.doc.documentElement.dataset.placeOpen, 'settings');
+    assert.deepEqual(under(), [[false, false], [false, false], [false, false]], 'the press\'s own frame styles no room anew');
+    await s.frames();
+    assert.equal(w.arrived(), null);
     assert.deepEqual(under(), [[true, true], [true, true], [true, true]], 'nothing outside it can be used, and what moved there rests');
     assert.equal(scrim.hasAttribute('inert'), false, 'the veil takes the press outside');
     assert.equal(s.doc.activeElement, box, 'the window has the focus');
@@ -81,19 +94,19 @@ test('a place opens in the one window, another takes its room in it, and closed 
     layers.batch(() => w.show('chat'), { inertAfter: w.gone() });
     const gone = w.gone();
     assert.deepEqual([layers.ids(), s.cleared], [[], [['place']]], 'its returns went while its layer still said where they begin');
-    assert.deepEqual([box.inert, w.isOpen(), w.covers(), Boolean(gone)], [true, false, true, true]);
+    assert.deepEqual([box.getAttribute('aria-hidden'), w.isOpen(), w.covers(), Boolean(gone)], ['true', false, true, true]);
     assert.deepEqual([box, scrim, s.places.files, s.places.settings].map((node) => node.hasAttribute('data-leaving')), [true, true, true, false], 'the page last shown is drawn until then');
     assert.equal(s.content.hasAttribute('data-still'), true);
     await s.frames();
     await gone;
-    assert.deepEqual([w.gone(), w.covers()], [null, false]);
+    assert.deepEqual([w.gone(), w.covers(), box.inert], [null, false, true]);
     assert.deepEqual([box, scrim, s.places.files, s.content].map((node) => node.hasAttribute('data-leaving') || node.hasAttribute('data-still')), [false, false, false, false]);
 });
 
 test('a place opened again on the way out voids it: the room is not told it is uncovered', async (t) => {
     const s = shell(t);
     let told = 'nothing yet';
-    s.open('settings');
+    s.open('settings'); await s.frames();
     await s.w.close();
     void s.w.uncovered().then((uncovered) => { told = uncovered; });
     s.open('files');
@@ -239,4 +252,97 @@ test('words put into the draft from an open place close the window and take the 
     assert.equal(draft.insert('from a place'), true, 'the answer waits for nothing');
     await settle(); await s.released();
     assert.deepEqual([said, s.w.isOpen(), s.doc.activeElement], [['at rest', 'from a place'], false, s.input]);
+});
+
+/** What moves now, one word a part: the paper by its transform, the box and the veil by theirs. */
+const moves = (s) => s.tracks.filter((track) => !track.cancelled).map(({ node, frames, duration, direction, easing, rate }) => ({
+    part: node === s.w.box ? 'box' : node === s.w.scrim ? 'veil' : 'paper', by: Object.keys(frames[0]).filter((key) => key !== 'offset').join(), duration, direction, easing, rate }));
+
+test('the window grows out of the pressed icon, its page after its paper, and folds back into the icon of the place it shows', async (t) => {
+    const s = shell(t, { motion: true }), { w } = s, paper = s.app.children[4];
+    s.icons.settings.rect = { left: 8, top: 700, width: 36, height: 36, right: 44, bottom: 736 };
+    s.icons.files.rect = { left: 8, top: 108, width: 36, height: 36, right: 44, bottom: 144 };
+    w.box.rect = { left: 168, top: 48, width: 720, height: 360, right: 888, bottom: 408 };
+    s.press(s.icons.settings);
+    s.open('settings');
+    const at = { direction: 'normal', duration: 340, rate: 1 };
+    assert.deepEqual(moves(s), [{ part: 'veil', by: 'opacity', easing: 'linear', ...at }, { part: 'paper', by: 'transform', easing: 'sheet', ...at }, { part: 'box', by: 'opacity', easing: 'linear', ...at }]);
+    assert.deepEqual(s.tracks[1].frames, [{ transform: 'translate(-160px, 652px) scale(0.05, 0.1)' }, { transform: 'none' }]);
+    assert.deepEqual(s.tracks[2].frames.map(({ opacity, offset }) => [opacity, offset]), [[0, undefined], [0, 1 - 180 / 340], [1, undefined]], 'laid out at full size, the page only fades');
+    assert.equal(w.box.style.boxShadow, 'none', 'one shadow, the paper\'s');
+    assert.equal(s.content.inert || s.content.hasAttribute('data-still'), false, 'the room waits for the end');
+    await s.frames();
+    assert.equal(s.content.inert, false, 'frames alone end nothing');
+    await s.ended();
+    assert.deepEqual([moves(s), paper.classList.contains('open'), w.box.style.boxShadow, w.arrived()], [[], false, '', null], 'nothing of the motion is left');
+    assert.equal(s.content.inert && s.content.hasAttribute('data-still'), true);
+
+    s.open('files');
+    assert.deepEqual(moves(s), [], 'another place takes the window it stands in');
+    await w.close();
+    assert.deepEqual(moves(s).map(({ part, duration, direction }) => [part, duration, direction]), [['veil', 280, 'reverse'], ['paper', 280, 'reverse'], ['box', 280, 'reverse']]);
+    assert.deepEqual(s.tracks.at(-2).frames[0], { transform: 'translate(-160px, 60px) scale(0.05, 0.1)' }, 'into the icon of Files');
+    assert.equal(Boolean(w.gone()) && s.content.inert && !w.box.inert, true);
+    await s.ended();
+    assert.deepEqual([w.gone(), moves(s), w.box.inert], [null, [], true]);
+});
+
+test('opened by a key, a door or a start it fades in where it stands, and under reduced motion always', async (t) => {
+    const fade = [['veil', 'opacity', 180], ['box', 'opacity', 180]], said = (s) => moves(s).map(({ part, by, duration }) => [part, by, duration]);
+    const s = shell(t, { motion: true });
+    s.open('settings');
+    assert.deepEqual(said(s), fade, 'a start');
+    await s.ended(); await s.w.close(); await s.ended();
+    s.press(s.icons.settings);
+    s.win.emit('keydown', { key: ',' });
+    s.open('settings');
+    assert.deepEqual(said(s), fade, 'a key after a press that opened nothing');
+    await s.ended(); await s.w.close(); await s.ended();
+    s.press(s.input);
+    s.open('dashboard');
+    assert.deepEqual(said(s), fade, 'a door in the chat');
+    const r = shell(t, { motion: true, reduce: true });
+    r.press(r.icons.settings);
+    r.open('settings');
+    assert.deepEqual(said(r), fade, 'reduced motion');
+    await r.ended(); await r.w.close();
+    assert.deepEqual([said(r), moves(r)[0].direction], [fade, 'reverse']);
+});
+
+test('on a phone the sheet itself comes from below, and leaves from where a finger has pulled it', async (t) => {
+    const s = shell(t, { layout: 'stack', pointer: 'coarse', motion: true }), sheet = () => s.tracks.at(-1);
+    s.press(s.icons.settings);
+    s.open('settings');
+    assert.deepEqual([sheet().node, sheet().frames, sheet().duration, sheet().easing], [s.w.box, [{ transform: 'translateY(100%)' }, { transform: 'none' }], 340, 'sheet']);
+    await s.ended();
+    s.w.box.style.transform = 'translateY(120px)';
+    await s.w.close();
+    assert.deepEqual([sheet().frames, sheet().duration, sheet().direction], [[{ transform: 'translateY(120px)' }, { transform: 'translateY(100%)' }], 280, 'normal']);
+    await s.ended();
+    assert.equal(s.w.box.style.transform, '', 'the next one opens in its place');
+});
+
+test('a press on the way turns the motion round from where it is, and what waited for its end goes on', async (t) => {
+    const s = shell(t, { motion: true }), { w } = s;
+    s.doc.activeElement = s.input;
+    s.press(s.icons.settings);
+    s.open('settings');
+    let arrived = false;
+    void w.arrived().then(() => { arrived = true; });
+    await s.frames();
+    await w.close();
+    assert.deepEqual([s.tracks.length, moves(s).map(({ rate }) => rate), arrived], [3, [-1, -1, -1], true], 'the same three, backwards');
+    assert.equal(s.content.inert || s.content.hasAttribute('data-still'), false, 'a room it had not reached is never made inert');
+    s.press(s.w.scrim, { clientY: 400 });
+    let gone = false;
+    void w.gone().then(() => { gone = true; });
+    s.icons.files.rect = { left: 8, top: 390, width: 36, height: 36, right: 44, bottom: 426 };
+    s.icons.files.addEventListener('click', () => s.open('files'));
+    w.scrim.emit('click', { detail: 1, clientX: 20, clientY: 400 });
+    await settle();
+    assert.deepEqual([w.isOpen(), s.doc.documentElement.dataset.placeOpen, moves(s).map(({ rate }) => rate), gone], [true, 'files', [1, 1, 1], true], 'the veil still over it, the icon answers');
+    await s.ended();
+    assert.deepEqual([w.box.inert, w.box.hasAttribute('data-leaving'), s.content.inert, moves(s)], [false, false, true, []]);
+    await w.close(); await s.ended(); await s.released();
+    assert.equal(s.doc.activeElement, s.input, 'the focus it had not given back is still owed');
 });

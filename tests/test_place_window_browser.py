@@ -85,8 +85,8 @@ def press_icon(page, size, place, room=ROOMS['main']):
         page.locator(f'{room} .composer-menu').click()
         page.wait_for_function("() => window.__ouroLayers.top() === 'drawer'")
     page.locator(f'.nav-rail [data-nav-page="{place}"]').click()
-    page.wait_for_function('(place) => document.documentElement.dataset.placeOpen === place', arg=place)
-    page.wait_for_timeout(350)
+    page.wait_for_function("""(place) => document.documentElement.dataset.placeOpen === place
+        && document.getElementById('content').hasAttribute('data-still')""", arg=place)  # it stands, and the room rests
 
 
 def close(page, size, how):
@@ -155,6 +155,56 @@ def test_a_press_outside_only_closes(shell_ui, tmp_path):
         page.close()
     assert double['place'] == 'files', double
     assert after['place'] == '' and after['layers'] == [], ('the icon under the veil opened nothing', after)
+
+
+# The motion held still at its two ends and let go, with a key pressed in its middle; what of the room is written meanwhile.
+TURN = """() => new Promise((told) => {
+    const box = document.getElementById('place-window'), paper = document.querySelector('.place-window:not(#place-window)'), facts = {writes: 0};
+    const round = (node) => { const b = node.getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map(Math.round); };
+    new MutationObserver((all) => { facts.writes += all.length; }).observe(document.getElementById('content'), {attributes: true, attributeFilter: ['inert', 'data-still']});
+    window.addEventListener('ouro:page-shown', () => requestAnimationFrame(() => {
+        const moving = [paper, box, document.getElementById('place-scrim')].flatMap((node) => node.getAnimations());
+        const at = (time) => { moving.forEach((one) => { one.currentTime = time; }); return {paper: round(paper), page: getComputedStyle(box).opacity, veil: getComputedStyle(document.getElementById('place-scrim')).opacity}; };
+        moving.forEach((one) => one.pause());
+        Object.assign(facts, {moving: moving.length, box: round(box), start: at(0), middle: at(170), end: at(340)});
+        at(170);
+        moving.forEach((one) => one.play());
+        requestAnimationFrame(() => {
+            window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+            const since = performance.now(), sizes = [];
+            const step = () => { if (box.hasAttribute('data-leaving')) sizes.push(round(paper)[2]); if (sizes.length && !box.hasAttribute('data-leaving')) told({...facts, sizes, took: performance.now() - since,
+                left: [paper, box].flatMap((node) => node.getAnimations()).length}); else requestAnimationFrame(step); };
+            requestAnimationFrame(step);
+        });
+    }), {once: true});
+    document.querySelector('.nav-rail [data-nav-page="files"]').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+    document.querySelector('.nav-rail [data-nav-page="files"]').click();
+})"""
+
+
+def test_it_grows_out_of_its_icon_and_a_key_on_the_way_turns_it_round(shell_ui, tmp_path):
+    page = seed_page(shell_ui, *DESK)
+    rows(page)
+    facts = {}
+    try:
+        room = enter(page, shell_ui, DESK, 'main')
+        before = page.evaluate(SNAP, room)
+        icon = page.locator('.nav-rail [data-nav-page="files"]').bounding_box()
+        facts = {'icon': [round(icon[key]) for key in ('x', 'y', 'width', 'height')], **page.evaluate(TURN)}
+        page.wait_for_function(CLOSED)
+        page.wait_for_timeout(200)
+        after = page.evaluate(SNAP, room)
+        caret = page.evaluate("document.activeElement?.closest('.chat-field') !== null")
+    finally:
+        evidence(tmp_path, f'place-window-turned-{shell_ui["engine"]}', facts)
+        page.close()
+    assert facts['moving'] == 3, facts
+    assert all(abs(a - b) <= 1 for a, b in zip(facts['start']['paper'], facts['icon'])), ('from the very icon', facts)
+    assert facts['end']['paper'] == facts['box'], ('to the window', facts)
+    assert (facts['start']['page'], facts['end']['page'], facts['start']['veil'], facts['end']['veil']) == ('0', '1', '0', '1'), facts
+    assert facts['sizes'] == sorted(facts['sizes'], reverse=True), ('from where it was it only shrinks', facts)
+    assert facts['left'] == 0 and facts['writes'] == 0, ('nothing is left of it, and the room was never written', facts)
+    assert after == before and caret, ('everything as it was', before, after)
 
 
 @pytest.mark.parametrize('size', [DESK, PHONE], ids=['computer', 'phone'])

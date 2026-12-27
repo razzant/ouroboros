@@ -246,10 +246,11 @@ function commitPage(pageName, options = {}, turn = () => {}) {
         // What a room opened over the whole app closes under a place; the field in use in a place lets go while it shows.
         if (state.activePage === 'chat') for (const room of roomsOnScreen()) room.closeOver?.(); else placeWindow.letGo();
         restorePlaces.take();  // the scrolls of the page going, still waiting for their frame (page_places.js)
+        state.activePage = pageName;
+        // Before the window takes the focus, which ends a selection in WebKit, and before a page is laid out for it.
+        if (pageName !== 'chat') coverRooms();
         document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
         document.getElementById(`page-${pageName}`)?.classList.add('active');
-        state.activePage = pageName;
-        if (pageName !== 'chat') coverRooms();  // before the window takes the focus, which ends a selection in WebKit
         placeWindow.show(pageName);
     }
     turn();

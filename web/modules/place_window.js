@@ -10,15 +10,20 @@
  * `show(page)` hears the shell's one commit (app.js `commitPage`): a place opens, or takes the other's in the same window;
  * `chat` closes it. The window's layer (layers.js, a `container`) goes in or out right there, before the place hears that
  * it is shown: the levels, files and returns opened inside lie above it, and what the covered room owes waits under it.
- * What is covered is inert from the opening press until the window has gone (`gone`); only then does anything in it take
- * the focus (`giveBack`).
+ * What is covered hears it at the opening press, is inert and rests once the window stands (`arrived`: either write restyles
+ * a whole room) and stays so until the window has gone (`gone`); only then does anything in it take the focus (`giveBack`).
+ *
+ * The window grows out of the icon that was pressed and folds back into the icon of the place it shows: its page is laid
+ * out once, at full size, and only fades, while an empty sheet of the window's own paper behind it travels. Opened by a
+ * key, a link or a start it fades in where it stands; on a phone the sheet itself comes from below. A press meanwhile turns
+ * the motion round from where it is.
  *
  * ×, Escape, Back and a press outside ask the leave guards and find the room as it was; a way into a conversation closes
  * the window first and then lands there (page_navigation.js). The focus goes back to the very element that had it before
  * the press that opened the window. */
 
 import { isCoarsePointer, placeIsSheet } from './layout.js';
-import { afterMotion } from './motion.js';
+import { motionMs, reducedMotion, sheetTiming } from './motion.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { navRowFor, pageLabel } from './pages.js';
 import { takesTyping } from './selection_lifecycle.js';
@@ -40,13 +45,21 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     box.setAttribute('data-layer-landing', '');  // its root takes the focus and draws no ring (style.css)
     // First in the box, as the drawer's × caps its rail: a keyboard meets the way out before the place's own controls.
     box.innerHTML = `<button class="shell-icon-control place-close" type="button" title="Close" aria-label="Close">${SHELL_ICONS.close}</button>`;
+    // What grows and folds: an empty sheet of the box's own paper, there from the start, since a part put into the app as
+    // the window opens has every room styled anew in the press's own frame.
+    const paper = doc.createElement('div');
+    paper.className = 'place-window';
+    paper.setAttribute('aria-hidden', 'true');
+    paper.style.pointerEvents = 'none';
     const parts = [scrim, box], under = [...app.children];
-    const away = (closed) => { box.inert = closed; if (closed) box.setAttribute('aria-hidden', 'true'); else box.removeAttribute('aria-hidden'); };
-    away(true);
-    app.append(...parts);
+    const hide = (closed) => { if (closed) box.setAttribute('aria-hidden', 'true'); else box.removeAttribute('aria-hidden'); };
+    hide(box.inert = true);
+    app.append(scrim, paper, box);
 
     let page = '';         // the place shown, '' while none is
     let sheet = false;     // it opened as a sheet: the rooms under it rest until it closes, whatever the layout does meanwhile
+    let motion = null;     // the window on its way in or out: { tracks, rate, settle }
+    let entry = null;      // the way in of an open window, else null
     let exit = null;       // the way out of a closed window: a reopening voids it
     let covering = null;   // a closing whose room is still covered: { row, back, to, done, settle }
     let press = null;      // the pointer's last press outside an open window: what it was on, and what had the focus then
@@ -57,11 +70,57 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     const field = () => room()?.page.querySelector('.chat-field textarea');
     const usable = (node) => Boolean(node?.isConnected && node.getClientRects().length && !node.closest('[inert], [hidden]'));
     const settle = (uncovered) => { const closing = covering; covering = null; closing?.settle(uncovered); return closing; };
-    // Nothing of the window is drawn any more: the marks of its way out go, and what lay under it moves again.
-    const putAway = () => {
-        for (const part of [...parts, ...box.querySelectorAll('.page[data-leaving]')]) part.removeAttribute('data-leaving');
-        for (const part of under) part.removeAttribute('data-still');
+    const iconOf = (row) => app.querySelector(`.nav-rail [data-nav-page="${row}"]`);
+    const drawAsLeaving = (on, shown = [...box.querySelectorAll('.page[data-leaving]')]) => {
+        for (const part of [...parts, ...shown]) part?.toggleAttribute('data-leaving', on);
     };
+
+    /** The window's way in, or `out`; the promise ends with it, or as a press turns it round. */
+    function move(out, icon) {
+        const before = motion, mine = motion = before || start(out, icon);
+        if (before) {
+            before.settle();
+            mine.rate = -mine.rate;
+            // Not `reverse()`: one whose first frame has not come yet would jump to its other end first.
+            for (const track of mine.tracks) track.updatePlaybackRate(mine.rate);
+        }
+        const done = new Promise((settle) => { mine.settle = settle; });
+        const turn = mine.rate, frame = new Promise((next) => { win.requestAnimationFrame(next); });
+        Promise.all([frame, ...mine.tracks.map((track) => track.finished.catch(() => null))]).then(() => {
+            if (motion !== mine || mine.rate !== turn) return;
+            motion = null;
+            // What it leaves behind is the window as the stylesheet draws it, open or closed, in this same frame.
+            for (const track of mine.tracks) track.cancel();
+            paper.classList.remove('open');
+            box.style.boxShadow = box.style.transform = '';
+            mine.settle();
+        });
+        return done;
+    }
+
+    function start(out, icon) {
+        const { open: opens, close: closes, ease } = sheetTiming(win), fades = motionMs('--motion-fade', win), tracks = [];
+        const still = reducedMotion(win), rises = !still && icon && placeIsSheet(), from = !still && !rises && icon?.getBoundingClientRect();
+        const duration = !rises && !from?.width ? fades : out ? closes : opens;
+        const track = (el, frames, easing = 'linear', direction = out ? 'reverse' : 'normal') => {
+            if (duration && el.animate) tracks.push(el.animate(frames, { duration, easing, direction, fill: 'both' }));
+        };
+        track(scrim, [{ opacity: 0 }, { opacity: 1 }]);
+        if (rises) {
+            // From where a finger has pulled it (drawer_drag.js), and off with the curve it came on, as the drawer.
+            const way = [{ transform: 'translateY(100%)' }, { transform: box.style.transform || 'none' }];
+            track(box, out ? way.reverse() : way, ease, 'normal');
+        } else if (from?.width) {
+            const at = box.getBoundingClientRect();
+            paper.classList.add('open');
+            Object.assign(paper.style, { inset: 'auto', margin: 0, left: `${box.offsetLeft}px`, top: `${box.offsetTop}px`, width: `${at.width}px`, height: `${at.height}px`, transformOrigin: '0 0' });
+            box.style.boxShadow = 'none';  // the paper carries the one shadow meanwhile
+            track(paper, [{ transform: `translate(${from.left - at.left}px, ${from.top - at.top}px) scale(${from.width / at.width}, ${from.height / at.height})` }, { transform: 'none' }], ease);
+            // The page comes last and goes first: until then the paper is not under all of it.
+            track(box, [{ opacity: 0 }, { opacity: 0, offset: 1 - fades / opens }, { opacity: 1 }]);
+        } else track(box, [{ opacity: 0 }, { opacity: 1 }]);
+        return { tracks, rate: 1, settle: null };
+    }
 
     // A press moves the focus to what is pressed, and in WebKit to nothing, before a click answers it. What had it as that
     // press began is what the window owes it back; a field pressed has it in its own right.
@@ -70,44 +129,54 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         const moved = press && !takesTyping(at) && (at === doc.body || press.on.contains(at) || at.contains(press.on));
         const held = moved ? press.held : at, drawer = layers.get('drawer');
         // Pressed in the phone's drawer, which closes as the place opens: what the drawer itself owes its focus back to.
-        return held === doc.body ? null : drawer?.el.contains(held) ? drawer.opener : held;
+        return held === doc.body || box.contains(held) ? null : drawer?.el.contains(held) ? drawer.opener : held;
     }
 
     function show(next) {
         const place = next === 'chat' ? '' : next, was = page;
         if (place === was) return;
-        if (place && !was) open();
         page = place;
         if (!place) { shut(was); return; }
         box.setAttribute('aria-label', pageLabel(place));
         root.dataset.placeOpen = place;
+        if (!was) open();
     }
 
     function open() {
-        before = heldFocus();
+        // Opened again on its way out, it still owes the focus it had not given back.
+        before = heldFocus() || (covering?.back ? before : null);
+        const icon = placeIsSheet() ? press : press?.on.closest?.('.nav-rail [data-nav-page]');
+        press = null;
         sheet = placeIsSheet();
         exit = null;
         settle(false);
-        putAway();
-        away(false);
+        drawAsLeaving(false);
+        hide(box.inert = false);
         for (const part of parts) part.classList.add('open');
-        for (const part of under) part.setAttribute('data-still', '');  // its own motion rests (style.css)
+        const mine = entry = move(false, icon).then(() => {
+            if (entry !== mine) return;
+            entry = null;
+            for (const part of under) part.setAttribute('data-still', '');  // its own motion rests (style.css)
+        });
         layers.push({ id: LAYER, el: box, modal: true, container: true, live: [scrim], focus: false, opener: null, onClose: () => close() });
     }
 
     function shut(was) {
         clearReturns();  // the window's own, while its layer still marks where they begin
         layers.remove(LAYER);
-        away(true);
+        hide(true);  // no dialog for the layer stack from now on; inert, which styles the whole page anew, waits for the end
         delete root.dataset.placeOpen;
-        for (const part of [...parts, pageOf(was)]) part?.setAttribute('data-leaving', '');  // drawn until the window has gone
+        drawAsLeaving(true, [pageOf(was)]);  // drawn until the window has gone
         for (const part of parts) part.classList.remove('open');
+        entry = null;
         const closing = covering = { row: navRowFor(was), back: false, to: null };
         closing.done = new Promise((done) => { closing.settle = done; });
-        const mine = exit = Promise.all(['transform', 'opacity'].map((property) => afterMotion(box, { property, win }).done)).then(() => {
+        const mine = exit = move(true, placeIsSheet() || iconOf(closing.row)).then(() => {
             if (exit !== mine) return;
             exit = null;
-            putAway();
+            box.inert = true;
+            drawAsLeaving(false);
+            for (const part of under) part.removeAttribute('data-still');
         });
     }
 
@@ -125,7 +194,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     function giveBack(selected = false) {
         const closing = settle(true), at = doc.activeElement;
         if (!closing?.back || (at && at !== doc.body && !box.contains(at) && !at.closest('[inert]'))) return;
-        const draft = field(), icon = app.querySelector(`.nav-rail [data-nav-page="${closing.row}"]`);
+        const draft = field(), icon = iconOf(closing.row);
         const target = [closing.to, before, ...(selected ? [] : [!isCoarsePointer() && draft?.value.trim() && draft, icon])].find((node) => node && usable(node));
         if (!target) return;
         const { scrollTop } = target;
@@ -146,8 +215,16 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         else overPopup = target === scrim && layers.hasPopup();
     };
     for (const type of ['pointerdown', 'keydown']) win.addEventListener(type, onPress, { capture: true, passive: true });
-    // The second click of a double one (the first opened the window under it) closes nothing.
-    scrim.addEventListener('click', (event) => { if (event.detail < 2 && !overPopup && !inTitleBar(event)) layers.back('scrim', LAYER); });
+    // The second click of a double one (the first opened the window under it) closes nothing. While the window folds away
+    // the veil still lies over the icons: a press on one is that icon's.
+    const iconAt = ({ clientX: x, clientY: y }) => [...app.querySelectorAll('.nav-rail [data-nav-page]')].find((icon) => {
+        const at = icon.getBoundingClientRect();
+        return x >= at.left && x < at.right && y >= at.top && y < at.bottom;
+    });
+    scrim.addEventListener('click', (event) => {
+        if (event.detail > 1 || overPopup || inTitleBar(event)) return;
+        if (exit) iconAt(event)?.click(); else layers.back('scrim', LAYER);
+    });
     box.querySelector('.place-close').addEventListener('click', () => layers.back('control', LAYER));
 
     return {
@@ -158,8 +235,8 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         covers: () => Boolean(page || exit),
         /** The way out of a closed window while it is still on it, else null. */
         gone: () => exit,
-        /** What the covered rooms' `inert` waits for as the window opens; nothing moves in yet. */
-        arrived: () => null,
+        /** The way in of an open window while it is still on it, else null: the covered rooms' `inert` waits for it. */
+        arrived: () => entry,
         /** Settles once the room is uncovered (false: a place opened again), null where nothing covers it. */
         uncovered: () => covering?.done || null,
         /** The field in use lets go while its place still shows: a row of Settings saves itself, as whenever it is left. */
