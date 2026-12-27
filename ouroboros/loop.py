@@ -70,7 +70,7 @@ from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failur
 from ouroboros.preflight_receipts import canonical_data_root
 from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
 from ouroboros.context_renewal import notes_as_input
-from ouroboros.window_learning import NANO_STEP_KEY, last_step
+from ouroboros.window_learning import NANO_STEP_KEY, last_step, note_bound_route, unbound_route
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
 from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send, settle_rewrite_reread
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
@@ -728,11 +728,11 @@ def _record_answered_request(tools, messages, round_idx, accumulated_usage, even
     from ouroboros.model_wait import current_model_wait
     from ouroboros.tools.compact_context import answered_recipient, max_return_refusal, rebound_view_sha256
 
-    ctx, route = tools._ctx, accumulated_usage.get("_model_route")
+    ctx = tools._ctx
     _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
                               tool_schemas, answer=answer)
     plan, sent_mode = ctx.context_fit_plan, ctx.active_context_mode
-    if plan is None or not isinstance(route, dict) or route == getattr(plan, "model_route", {}):
+    if (route := unbound_route(ctx, accumulated_usage, plan)) is None:
         return plan, sent_mode
     role = str(getattr(plan, "model_role", "") or "main")
     choice = (getattr(current_model_wait(), "overrides", None) or {}).get(role) or {}  # a wait card's account
@@ -740,6 +740,7 @@ def _record_answered_request(tools, messages, round_idx, accumulated_usage, even
         plan, tools, messages, model=ctx.active_model, use_local=ctx.active_use_local, start_mode=sent_mode,
         tool_schemas=tool_schemas, model_role=role, model_route=route,
         credential_profile_id=choice.get("model_account_override"))
+    note_bound_route(ctx, accumulated_usage, plan)
     seen = getattr(ctx, "_last_context_observation", None) or {}
     if mode == sent_mode and "recipient" in seen:
         seen["recipient"] = [] if max_return_refusal(plan, mode) else answered_recipient(
@@ -827,6 +828,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._selected_answer_context = ctx._recovered_tool_draft = ctx._delivery_author = None  # its writer too
     ctx._delivery_evidence_revision, ctx._delivery_evidence_fingerprint = 0, ""
     ctx.model_turn_state, ctx._authoring_handover, ctx._pending_handover_reason = ModelTurnState(), None, None
+    ctx._answer_binding = None  # the first answer of a turn binds its plan anew (``window_learning.unbound_route``)
     ctx.route_wait_on_primary, ctx.active_role_override, ctx._switch_role, ctx._route_facts_pending = False, None, None, ""
     ctx._round_prep_since = None  # an earlier turn's batch end starts no round of this one (``round_window``)
     ctx._primary_route_observation, ctx._accepted_route_binding, ctx._primary_return_requested = None, None, None
@@ -1034,7 +1036,7 @@ def run_llm_loop(
 
         llm_trace[VIEW_TRACE_KEY] = dict(ctx.memory_view_facts)
     accumulated_usage: Dict[str, Any] = {"_task_attempt": getattr(ctx, "task_attempt", None)}
-    ctx._accumulated_usage = accumulated_usage
+    ctx._accumulated_usage = ctx.model_turn_state.usage = accumulated_usage
     ctx._reasoning_retirement_progress = emit_progress
     invalidate_task_cache_splits(task_id or getattr(ctx, "task_id", ""))  # rebuilt attempt = new prefix
     max_retries = 3

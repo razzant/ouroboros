@@ -855,16 +855,16 @@ def refresh_disposed_reconciliation(drive_root: Any, run_id: str, *, reader_task
     controls a live execution and never creates a missing result.
 
     The debt is removed from the starter task, and from its retry chain only
-    when ``_confirmed_retry_chain`` validates it for ``reader_task_id``; an
-    unreadable custody log, or a run that is not both settled and
-    patch-disposed, clears nothing. Returns the number of results cleared.
+    when ``_confirmed_retry_chain`` validates it for ``reader_task_id``; unreadable custody, or a
+    run not both settled and patch-disposed, clears nothing. Returns the number of results cleared.
     """
+    from ouroboros.delegate_custody_current import run
     from ouroboros.delegate_shared import _confirmed_retry_chain
     from ouroboros.task_results import write_task_result
 
     if custody.custody_log_unreadable(drive_root):
         return 0
-    entry = custody.replay(drive_root).get(str(run_id or ""))
+    entry = run(drive_root, run_id)
     if entry is None or entry.review_owned or not entry.settled or not entry.patch_disposed:
         return 0
     chain = _confirmed_retry_chain(drive_root, entry.task_id, reader_task_id)

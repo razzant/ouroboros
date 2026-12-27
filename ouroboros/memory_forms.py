@@ -1,8 +1,9 @@
-"""Memory forms and their distance order, independent of a request's budget and fit.
+"""Lists the shorter forms of the mind's memory in the order they yield, and shares by turns what a tight window gives back.
 
 Each element keeps an existing rung and source identity. Stages order those
 elements; the clean-start guard walks only ordinary forms, event counts first.
 """
+import math
 from collections import defaultdict, deque
 from itertools import groupby
 
@@ -10,7 +11,8 @@ from ouroboros import memory_view as mv, memory_view_conversations as conversati
 from ouroboros.memory_view_work import works, work_line, task_gist_line, task_line, told_by_count
 from ouroboros.memory_form_facts import form_counts as form_counts
 
-LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7", "F7a", "F8", "F8a", "F6a")
+BESIDE = "F5w"  # the one form that adds: a record my story holds shorter stands whole beside the talk (``by_turns``)
+LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7", "F7a", "F8", "F8a", "F6a", BESIDE)
 # The owner's order A keeps work_final before remote_last.
 STAGES = ("remote_events", "remote_told", "remote_unread", "remote_gists", "task_facts", "work_progress",
           "remote_mine", "remote_people", "remote_all", "work_final", "remote_last", "story_ordinary",
@@ -43,11 +45,14 @@ def _catalogue(snapshot):
                           or mv.tellings.keeps_lead(r) and "lead_rule" in r})
 
 
+def _catalogued(snapshot):
+    if "_form_catalogue" not in snapshot.__dict__:
+        object.__setattr__(snapshot, "_form_catalogue", _catalogue(snapshot))
+    return snapshot.__dict__["_form_catalogue"]
+
+
 def stage_of(snapshot, step, ident):
-    cached = snapshot.__dict__.get("_form_catalogue")
-    if cached is None:
-        cached = _catalogue(snapshot)
-        object.__setattr__(snapshot, "_form_catalogue", cached)
+    cached = _catalogued(snapshot)
     if ident.startswith("bare:") and step in ("F2", "F6w", "F7p"):
         return "owner" if step == "F2" and cached["own"].get(ident[5:], {}).get("owner_quoted") else "physical_rows"
     if step == "F1":
@@ -104,8 +109,8 @@ def ordinary_pairs(snapshot, elements=None, stages_of=ORDINARY_STAGES):
 
 
 def supersedes(step, ident):
-    if step in ("F2", "F6w", "F7p") and ident.startswith("bare:"):
-        return ((step, ident[5:]),)
+    if step in ("F2", "F6w", "F7p", "F7") and ident.startswith("bare:"):
+        return ((step, ident[5:]), *(supersedes(step, ident[5:]) if ident.startswith("bare:work:") else ()))
     if step == "F5":
         return (("F5l", ident),)
     if step == "F2" and ident.startswith("work:") and ident.endswith(":final"):
@@ -200,11 +205,12 @@ class WorkPrices:
     """Marginal savings from a work's own pieces, including the telling it replaces.
 
     A final line replaces the remaining replies plus the intermediate line, when
-    selected. The task's gist moves to the work line only once, on its first fold.
+    selected. The task's gist moves to the work line only once, on its first fold,
+    and back to a task line that still stands when the work goes by its address.
     """
     def __init__(self, room, elements, price):
         self.replies = {ident: (whole, short) for step, ident, whole, short in elements
-                        if step == "F2" and ident.startswith("work:")}
+                        if step == "F2" and ident.removeprefix("bare:").startswith("work:")}
         self.tellings = defaultdict(list)
         for task in room.get("lane2", ()):
             if task.get("gist"):
@@ -213,6 +219,9 @@ class WorkPrices:
 
     def saving(self, ident, selected):
         whole, short = self.replies[ident]
+        if ident.startswith("bare:"):
+            return whole - short - sum(inline for first, _gist, inline in self.tellings.get(ident[10:].rsplit(":", 1)[0], ())
+                                       if ("F1", first) not in selected)
         progress = ident.removesuffix(":final") + ":progress"
         if ident.endswith(":final") and ("F2", progress) in selected:
             previous_whole, previous_short = self.replies[progress]
@@ -286,9 +295,10 @@ class Selection:
             ids = self.by_step.get(step)
             if not ids:
                 continue
-            if step in self.aggregates and not any(self.by_step.get(s) for s in self.aggregates[step]):
+            if step == BESIDE or step in self.aggregates and not any(self.by_step.get(s) for s in self.aggregates[step]):
                 new -= sum((step, i) not in self.old for i in ids)
-                continue
+                if step != BESIDE:
+                    continue
             if step not in self.ordered:
                 whole = self.table.ids[step]
                 self.ordered[step] = whole if len(ids) == len(whole) else tuple(sorted(ids, key=self.table.positions[step].__getitem__))
@@ -329,7 +339,7 @@ def _unread_return_prices(snapshot, price):
 
 
 def _return_counted_prefix(batch, taken, current, target, failed, level, measure):
-    """Locate the fitting nearest prefix after a failed batch, without replaying every one of its forms.
+    """Locate the fitting nearest prefix after a failed batch of pieces, without replaying every one of its forms.
 
     The full batch has already failed; the view with none of it back fits. The measured
     costs of both ends place every other probe and the one between halves what is left: forms of like size take a few
@@ -339,11 +349,11 @@ def _return_counted_prefix(batch, taken, current, target, failed, level, measure
     low, high, shown, halve = 0, len(batch), 0, False
     def move(count):
         nonlocal shown
-        if count > shown:
-            for pair, _delta in batch[shown:count]:
+        for pairs, _delta in batch[shown:count]:
+            for pair in pairs:
                 taken.discard(pair)
-        else:
-            for pair, _delta in reversed(batch[count:shown]):
+        for pairs, _delta in reversed(batch[count:shown]):
+            for pair in pairs:
                 taken.add(pair)
         shown = count
     while high - low > 1:
@@ -370,7 +380,7 @@ def take_shortest_prefix(pairs, taken, current, target, level, measure):
         taken.add(pair)
     least = measure(level(taken))
     if least <= target:
-        _return_counted_prefix([(pair, 0) for pair in reversed(pairs)], taken, least, target, current, level, measure)
+        _return_counted_prefix([((pair,), 0) for pair in reversed(pairs)], taken, least, target, current, level, measure)
 
 
 def restore(snapshot, table, taken, added, target, current, level, measure, price, only=None):
@@ -383,7 +393,7 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
     """
     if target is None:
         return current
-    added = added if only is None else [entry for entry in added if entry[0] in only]
+    added = [entry for entry in added if entry[0] in taken and (only is None or entry[0] in only)]
     for _stage, entries in groupby(reversed(added), key=lambda item: table.stages[item[0]]):
         extra = _unread_return_prices(snapshot, price) if _stage == "remote_count" and ("F6a", "unread") in taken else {}
         pending = deque((pair, delta + extra.get(pair[1], 0)) for pair, delta in entries)
@@ -395,13 +405,14 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                     pending.popleft()
                     continue
                 step, ident = pair
-                if step in ("F2", "F7p") and ident.startswith("bare:") and (step, ident[5:]) in taken and taken.by_step.get("F7a"):
+                if step in ("F2", "F7p") and ident.startswith("bare:") and not ident.startswith("bare:work:") and (
+                        step, ident[5:]) in taken and taken.by_step.get("F7a"):
                     delta = 0  # under this room's range a row's address and its opening read alike
                 if current > target or current + cost + delta > target:  # a batch comes back only to a view that fits
                     break
                 pending.popleft()
                 taken.discard(pair)
-                batch.append((pair, delta))
+                batch.append(((pair,), delta))
                 cost += delta
             if not batch:
                 if not pending:
@@ -421,7 +432,7 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
             if actual <= target:
                 current = actual
                 continue
-            for pair, _delta in reversed(batch):
+            for (pair,), _delta in reversed(batch):
                 taken.add(pair)
             if len(batch) > 1:
                 current = _return_counted_prefix(batch, taken, current, target, actual, level, measure)
@@ -429,28 +440,189 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
     return current
 
 
+def _sides(snapshot, table, taken, added, price, laid=(), tellings=False, beside=False):
+    """Who shares the room a tight window leaves (``by_turns``), each queue's next piece last, as they yield: this
+    conversation's own rows; a line for each of its finished works, then my notes here; my human's words elsewhere, from
+    the newest, and the same words from those that need the least room, so that a fresh message stands whole though it is
+    long, and of the older ones as many as can; my story, the accounts I selected and then my newest tellings; a line for
+    each of my other conversations, then its earlier results. A piece is ``(the forms to lift together, what then stands in
+    words, whether it stood by my telling)``; a finished work's replies are two, the last one and those before it. ``tellings``: they take their turn, not my accounts alone, and
+    ``beside`` the talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those the view had there."""
+    form, line, text = _catalogued(snapshot), {}, {}
+    unread = _unread_return_prices(snapshot, price) if ("F6a", "unread") in taken else {}
+    for step, ident, whole, short in table.priced:  # what a conversation's shortest line, listed last, adds to its count
+        if step == "F6g":
+            line[ident.split(":", 1)[1] if ident.startswith(("events:", "all:", "last:")) else ident] = short
+        elif step == "F6a" and ident != "unread":
+            line[ident] = line.get(ident, whole) - short + unread.get(ident, 0)
+        elif step in ("F5l", "F5"):
+            text.setdefault(ident, whole)
+    talk, results, labels, notes, theirs, records, others, earlier = {}, [], [], [], {}, {}, [], []
+    for pair, saving in added:
+        step, ident = pair
+        if step in ("F2", "F7p"):
+            reply = ident.removeprefix("bare:")
+            rows = form["finals"].get(reply) or form["progress"].get(reply) or [form["own"][reply]]
+            if work := reply.rpartition(":")[0] if reply.startswith("work:") else "":
+                before = [r for r in rows[:-1] if not r.get("protected_reply")]
+                rows = (before if reply == work + ":progress" else rows if ("F2", work + ":progress") not in taken else
+                        [r for r in rows if r not in before])
+                results += [(rows[-1]["pos"], ([pair], price(work_line(rows)), False))] if reply != ident else []
+            if (step, reply) not in taken.old:  # else it stood shorter before this walk: only that form comes back
+                talk.setdefault(reply, (rows, [], bool(work)))[1].append(pair)
+        elif step == "F1" and table.stages[pair] not in TELLING_STAGES:
+            results.append((form["tasks"][ident]["last_pos"], ([pair], price(form["tasks"][ident]["line"]), False)))
+        elif step == "F8a" or step == "F8" and not saving:  # labels that weigh more than their notes go back with the list
+            labels.append((pair, saving))
+        elif step == "F8":
+            notes.append(([pair], saving, True))
+        elif step == "F7":
+            theirs.setdefault(ident.removeprefix("bare:"), []).append((pair, saving))
+        elif (step == "F5l" or step == "F5" and ident not in table.positions.get("F5l", ())) and (  # one sentence: only an address
+                tellings or form["records"][ident].get("kind") == "account"):
+            apart = beside and ident in table.positions.get(BESIDE, ())
+            records[ident] = [(BESIDE, ident)] if apart else [pair], text[ident] if apart else saving, True
+        elif step == "F6a" and ident != "unread":
+            others.append(([pair], line[ident], False))
+        elif step == "F6g" and ident.startswith("last:"):
+            earlier.append(([pair], saving, True))
+    talk = [(pairs, sum(price(r["line"]) for r in rows), told)
+            for rows, pairs, told in sorted(talk.values(), key=lambda piece: piece[0][-1]["pos"])]
+    results = notes + [piece for _pos, piece in sorted(results, key=lambda entry: entry[0])] + (
+        [([pair for pair, _saving in labels], sum(saving for _pair, saving in labels), False)] if labels else [])
+    theirs = [([pair for pair, _saving in forms], sum(saving for _pair, saving in forms), False)
+              for _ident, forms in sorted(theirs.items(), key=lambda item: form["words"][item[0]]["pos"])]
+    records.update({ident: ([(BESIDE, ident)], text[ident], True) for _step, ident in laid if ident in text})
+    accounts, pages = [], []  # one without a lead yields later
+    for ident in sorted(records, key=lambda ident: tuple(form["records"][ident].get("floor_order", ()))):
+        (accounts if form["records"][ident].get("kind") == "account" else pages).append(records[ident])
+    shortest = sorted(theirs, key=lambda piece: -piece[1])
+    return [queue for queue in (talk, results, theirs, shortest, pages + accounts, earlier + others) if queue]
+
+
+class _Lifted:
+    """The selection as a return sees it: a form is lifted from its source, and what stands beside the talk is laid there."""
+    def __init__(self, taken):
+        self.taken = taken
+
+    def __contains__(self, pair):
+        return (pair in self.taken) != (pair[0] == BESIDE)
+
+    def discard(self, pair):
+        (self.taken.add if pair[0] == BESIDE else self.taken.discard)(pair)
+
+    def add(self, pair):
+        (self.taken.discard if pair[0] == BESIDE else self.taken.add)(pair)
+
+
+def _equal_part(room, needs):
+    """The most each side may have of ``room`` when what one does not need goes to the others; no bound where all fit."""
+    for n, need in enumerate(sorted(needs)):
+        if need * (len(needs) - n) > room:
+            return room / (len(needs) - n)
+        room -= need
+    return math.inf
+
+
+def by_turns(snapshot, table, taken, added, target, current, level, measure, price, late=(), work_room=None, missing=None, laid=()):
+    """How a view that had to step down gives back what the room still holds. The replies my human's words need come first
+    and may spend the room kept for the work (``work_room``: the window's own bound). Then the first words of each message of
+    theirs elsewhere, which else stands as a bare address, take turns with all the rest together: they weigh little, and
+    this first pass gives them no more than one half of the room, or as much as a text needs for each message that all the
+    room would hold whole. The sides (``_sides``) share the rest by turns, each from
+    its newest end, and my human's words elsewhere once more from those that need the least room. Always the piece that
+    leaves its side with the least, so each may have an equal part and what one does not need goes to the others. A piece
+    that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge paste holds up
+    nothing. Inside my story alone no older telling goes before a newer one. What stood by a telling of mine (whole replies
+    of a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is told nowhere
+    began to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh talk stands
+    beside old words. The other forms come back last (``restore``), but below my tellings none of my story while a side
+    still waits: its crumbs would change the beginning of every request (``missing`` is None where my tellings fit). No day,
+    no count and no share anyone set: a part follows from the room and from what there is. ``late``: my human's words here
+    and on my records, which yield last of all, and only as many as it takes."""
+    for step in ("F7", "F6a"):  # a few of a kind can weigh less than what their shorter form needs beside them
+        group = [pair for pair, _saving in added if pair[0] == step]
+        for pair in group:
+            taken.discard(pair)
+        if group and (whole := measure(level(taken))) < current:
+            current = whole
+        else:
+            for pair in group:
+                taken.add(pair)
+    if current > target:
+        take_shortest_prefix(late, taken, current, target, level, measure)
+        current = measure(level(taken))
+    needed = work_room_replies(snapshot, table)
+    current = restore(snapshot, table, taken, added, target if work_room is None else max(target, work_room), current, level,
+                      measure, price, needed)
+    if current > target:
+        return current
+    fits, apart, missing, lifted = missing is None, missing not in (None, math.inf), math.inf if missing is None else missing, _Lifted(taken)
+    held = [entry for entry in added if entry[0] in taken and entry[0] not in needed]
+    if first := {pair: saving for pair, saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}:  # no bound where both fit
+        half = _equal_part(target - current, [sum(first.values()), sum(saving for pair, saving in held if pair not in first)])
+        rest, left, firm = dict(held), target - current, set()
+        for pair in reversed(first):  # what stood whole and all this room would hold whole never stands as a bare address
+            if (whole := ("F7", pair[1].removeprefix("bare:"))) not in taken.old:
+                firm.add(pair)
+                left -= first[pair] + rest.get(whole, 0)
+            if left < 0:
+                break
+        half += current
+        current = restore(snapshot, table, taken, added, target, current, level, measure, price, firm)
+        current = restore(snapshot, table, taken, added, min(target, half), current, level, measure, price, first)
+    queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, fits or apart, apart)
+    def in_order(piece):  # a telling that comes back inside my story
+        step, ident = piece[0][0]
+        return step == "F5l" and _catalogued(snapshot)["records"][ident].get("kind") != "account"
+    part, spent = _equal_part(target - current, [
+        (sum(cost for _p, cost, told in queue if not told) + min(missing, sum(cost for _p, cost, told in queue if told)))
+        / (2 if queue[0][0][0][0] == "F7" else 1) for queue in queues]), [0] * len(queues)  # their two turns hold the same pieces
+    queues = [sorted(queue, key=lambda piece: 0 if in_order(piece) else 1 + (piece[1] <= part)) for queue in queues]
+    def waiting(pairs, cost, told):  # too large now, or replies before a last one that stays short, which would not show
+        return cost > (min(left, missing) if told else left) or swallowed(snapshot, *pairs[-1], taken)
+    while True:
+        batch, left, passed = [], target - current, [[] for _side in queues]
+        while True:
+            for queue, side in zip(queues, passed):
+                while queue and ((back := not any(pair in lifted for pair in queue[-1][0])) or waiting(*queue[-1])):
+                    piece = queue.pop()
+                    side.extend([] if back else [piece])  # ``back``: it came back inside another piece
+                    if not back and in_order(piece):
+                        side.extend(reversed(queue))
+                        queue.clear()
+            ready = [n for n, queue in enumerate(queues) if queue]
+            if not ready:
+                break
+            n = min(ready, key=lambda n: spent[n] + queues[n][-1][1])
+            pairs, cost, told = queues[n].pop()
+            batch.append(([pair for pair in pairs if pair in lifted], cost))
+            spent[n], left, missing = spent[n] + cost, left - cost, missing - cost * told
+            for pair in batch[-1][0]:
+                lifted.discard(pair)
+        queues = [side[::-1] for side in passed]
+        waits = any(cost <= part and not (told and cost > missing) and not swallowed(snapshot, *pairs[-1], taken)
+                    for queue in queues for pairs, cost, told in queue)
+        if batch and (actual := measure(level(taken))) <= target:
+            current = actual  # what a piece weighs is an estimate: the room it left goes round again
+            continue
+        if batch:
+            for pairs, _cost in batch:
+                for pair in pairs:
+                    lifted.add(pair)
+            current, waits = _return_counted_prefix(batch, lifted, current, target, actual, lambda held: level(held.taken), measure), True
+        story = ("F3", "F5l", "F5", "F5a") if waits and not fits else ("F5l",) if apart else ()  # whole only beside the talk
+        beside = {("F5", i) for i in taken.by_step.get(BESIDE, ()) if ("F5l", i) not in taken}  # one sentence, once
+        return restore(snapshot, table, taken, [entry for entry in added if entry[0][0] not in story and entry[0] not in beside],
+                       target, current, level, measure, price)
+
+
 def work_room_replies(snapshot, table):
     """The forms of my replies here that may spend the work's room beside my human's words: one that passes those words
     on, my last one, and each that their protected words answer."""
     own = {r["address"] for r in (snapshot.room or {}).get("lane1", ()) if r.get("protected_reply") or r.get("owner_quoted")}
     return {("F2", i) for i in table.ids.get("F2", ())
-            if i.removeprefix("bare:") in own or table.stages["F2", i] == "protected_replies"}
-
-
-def idle_addresses(snapshot, taken, old):
-    """The addresses this walk took for rows of this room no longer than them. Such an address says less in more
-    characters, so it stands only under the room's range, where a row costs nothing."""
-    return [pair for pair in snapshot.__dict__.get("_idle_addresses", ()) if pair in taken and pair not in old]
-
-
-def price_without(pairs, taken, price):
-    """``price()`` of the view with ``pairs`` given back for that moment."""
-    for pair in pairs:
-        taken.discard(pair)
-    priced = price()
-    for pair in pairs:
-        taken.add(pair)
-    return priced
+            if (reply := i.removeprefix("bare:")) in own or table.stages.get(("F2", reply)) == "protected_replies"}
 
 
 def list_elements(snapshot):
@@ -459,20 +631,25 @@ def list_elements(snapshot):
     room = snapshot.room or {}
     lane1, lane2 = room.get("lane1") or [], room.get("lane2") or []
     block = conversations.floor_steps(snapshot.conversations, index=conversations.source_index(snapshot))
-    work, covered = [], set()
+    work, covered, bare = [], set(), []  # ``bare``: every row and finished work by its address, which a range takes in
     for key, rows in works(room):
-        partial = [r for r in rows[:-1] if not r.get("protected_reply")]
+        partial, last = [r for r in rows[:-1] if not r.get("protected_reply")], None  # ``last``: its last line below, by address
         for suffix, taken in ((":progress", partial), (":final", rows)):
             if taken:
                 whole, short = "\n".join(r["line"] for r in taken), work_line(taken)
                 work.append(("work:" + key + suffix, whole, short))
                 # A reply of a finished work keeps its work line only where that line is listed (shorter than the
                 # replies it replaces, as below); every other reply of mine takes the plain reply forms.
-                covered |= {r["address"] for r in taken} if len(short) < len(whole) else set()
+                if len(short) < len(whole):
+                    covered |= {r["address"] for r in taken}
+                    last = taken[-1]["pos"], ("bare:work:" + key + suffix, short, work_line(taken, bare=True))
+        bare += [last] if last else []
     mine = sorted((r for r in lane1 if r["kind"] == "ouroboros" and r["address"] not in covered), key=lambda r: r["pos"])
     # The longest untouched first, in my story and on a storyless view's room page alike; a record without a place before them.
     story, room_records = (sorted(records, key=lambda r: tuple(r.get("floor_order", ()))) for records in (
         snapshot.story, [*room.get("legacy", ()), *room.get("under_parts", ())]))
+    bare += [(r["pos"], ("bare:" + r["address"], min(mv._row_opening(r, "my reply"), r["line"], key=len), mv._row_pointer(r, "my reply")))
+             for r in mine]
     whole_records = {}
 
     def whole_record(entry):
@@ -492,12 +669,12 @@ def list_elements(snapshot):
                 + (task_gist_line(r, room["room_id"]) if r.get("gist") and r.get("task") in work_keys else "")) for n, r in enumerate(lane2)],
         **{step: block[step] for step in ("F6w", "F6g", "F6a")},
         "F2": work + [(r["address"], r["line"], mv._row_opening(r, "my reply")) for r in mine]
-              + [("bare:" + r["address"], mv._row_opening(r, "my reply"), mv._row_pointer(r, "my reply")) for r in mine],
+              + [element for _pos, element in sorted(bare, key=lambda entry: entry[0])],
         "F3": [(rid, "\n".join(map(legacy.retold_record, group)), legacy.room_pointer(group))
                for rid, group in legacy.pointer_rooms(snapshot.story).items()],
         "F4": [(r["id"], mv._retold(r, r.get("standing", False)), mv._retold(r, True))
                for r in room_records if not mv.tellings.keeps_lead(r) or lead_form(r)],
-        "F7p": [(prefix + r["address"], mv._row_opening(r, "words") if prefix else r["line"], render(r, "words"))
+        "F7p": [(prefix + r["address"], min(mv._row_opening(r, "words"), r["line"], key=len) if prefix else r["line"], render(r, "words"))
                  for prefix, render in (("", mv._row_opening), ("bare:", mv._row_pointer)) for r in lane1
                  if r["kind"] != "ouroboros" and not r.get("owner_side", r["kind"] == "human")],
         "F7": [(r["address"], r["line"], r["short"]) for r in room.get("project_words") or () if r.get("address")]
@@ -513,16 +690,21 @@ def list_elements(snapshot):
         "F8": [(n['id'], '\n'.join(mv._note_lines([n])), mv._note_pointer(n)) for n in room.get('notes', ())],
         "F8a": [(str(room['room_id']), '', '')] if room.get('notes') else [],
     }
-    listed = [(step, ident, whole, short) for step in LADDER for ident, whole, short in steps[step]
-              if step in ("F1", "F5a", "F7a", "F8", "F8a", "F6a") or len(short) < len(whole)]
+    listed = [(step, ident, whole, short) for step in LADDER for ident, whole, short in steps.get(step, ())
+              if step in ("F1", "F5a", "F7a", "F8", "F8a", "F6a") or step in ("F2", "F7p") and ident.startswith("bare:")
+              or len(short) < len(whole)]
     stages = {(step, ident): stage_of(snapshot, step, ident) for step, ident, *_ in listed}
     object.__setattr__(snapshot, "_form_stages", stages)
-    lines = {r["address"]: r["line"] for r in lane1}
-    object.__setattr__(snapshot, "_idle_addresses", frozenset(
-        (step, ident) for step, ident, _whole, short in listed if step in ("F2", "F7p") and ident.startswith("bare:")
-        and mv.json_chars(short) >= mv.json_chars(lines[ident[5:]])))
     order = {stage: n for n, stage in enumerate(STAGES)}
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
+
+
+def beside_held(table, old, floor):
+    """What a view held whole beside the talk (``old``) and a walk takes from there before all else, to give back by turns what
+    still fits: all of it, or, where the walk stops at my tellings (``floor``), what my story also holds by one: of any other
+    record that whole text is the only one in view."""
+    return [(step, i) for step, i in old if step == BESIDE and (
+        floor is None or ("F5", i) not in old and table.stages.get(("F5l", i)) in floor)]
 
 
 def last_forms(snapshot):
