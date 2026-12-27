@@ -500,7 +500,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     }
 
     const onClick = async (event) => {
-        const row = event.target.closest?.('[data-place-open]');
+        const row = event.target.closest?.('button[data-place-open]');
         if (row && body.contains(row)) {
             const place = (view?.places || []).find((entry) => entry.id === row.dataset.placeOpen);
             if (place) openSheet(place, { returnFocus: current(`[data-place-open="${CSS.escape(place.id)}"]`), circles: view.circles,
@@ -702,7 +702,7 @@ function focusKeyOf(node) {
     if (draft) return `[data-circles-draft="${CSS.escape(draft.dataset.circlesDraft)}"]`;
     const act = node.closest?.('[data-circles-act]');
     if (act) return `[data-circles-act="${act.dataset.circlesAct}"]${act.dataset.circle ? `[data-circle="${CSS.escape(act.dataset.circle)}"]` : ''}`;
-    const row = node.closest?.('[data-place-open]');
+    const row = node.closest?.('button[data-place-open]');  // not the page: it says by the same word which place is open
     if (row) return `[data-place-open="${CSS.escape(row.dataset.placeOpen)}"]`;
     const head = node.closest?.('.circle-fold > summary');
     return head ? `[data-circle="${CSS.escape(head.parentElement.dataset.circle)}"] > summary` : ownFocusKey(node);

@@ -439,7 +439,7 @@ function page(t, { response = RESPONSE, writes = {}, askConfirm = async () => tr
     const priorCss = globalThis.CSS;
     globalThis.CSS = { escape: (value) => value };
     t.after(() => { globalThis.CSS = priorCss; });
-    env.mount.innerHTML = '<div id="content"></div>';
+    env.mount.innerHTML = '<div data-place-open="circles"><div id="content"></div></div>';  // the page says which place is open (place_window.js)
     const state = { activePage: 'circles' };
     let reads = 0, current = response, gate = null;
     const opened = [], connects = [], confirms = [];
@@ -484,6 +484,25 @@ test('the page reads places and circles once and opens the first circle; a row o
     assert.equal(view.opened[0][1].returnFocus(), row);
     await view.press('[data-circles-act="add-place"]');
     assert.equal(view.connects[0].returnFocus(), view.body.querySelector('[data-circles-act="add-place"]'));
+});
+
+test('a repaint gives the focus back to the row or the field that had it', async (t) => {
+    const view = page(t), at = () => view.env.document.activeElement;
+    await settled();
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    for (const selector of ['[data-circles-draft="team:text"]', 'button[data-place-open="alpha"]']) {
+        const had = view.env.document.activeElement = view.body.querySelector(selector);
+        assert.ok(had, selector);
+        await view.controller.refresh();
+        assert.ok(at() !== had && at() === view.body.querySelector(selector), `${selector} after another window's change`);
+    }
+    // A rule under Your Ouroboroses is named by that block (own_ouroboroses.js `ownFocusKey`), never by the page around it.
+    const rule = view.body.appendChild(view.env.document.createElement('textarea')), asked = [], find = view.body.querySelector;
+    rule.setAttribute('data-own-draft', 'peer');
+    view.env.document.activeElement = rule;
+    view.body.querySelector = (selector) => { asked.push(selector); return find.call(view.body, selector); };
+    await view.controller.refresh();
+    assert.ok(asked.includes('[data-own-draft="peer"]'), asked.join());
 });
 
 test('a new install shows its places at once, open, with Add a place and New circle', async (t) => {
