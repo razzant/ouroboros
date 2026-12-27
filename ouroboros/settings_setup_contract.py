@@ -250,15 +250,13 @@ for _profile_defaults in _MODEL_DEFAULTS.values():
 # and the agents have no step: setup proposes them, and Settings changes them.
 _STEPS = _rows(("id", "title", "railTitle", "railCopy", "copy", "footer"), (
     ("accounts", "Sign in", "Sign in", "", "One plan, one API key or a local model is enough to start.", ""),
-    ("skills", "What I start with", "Skills", "", "Connect your phone, and untick what you don't need.", "Add or remove skills any time in Extensions."),
+    ("skills", "What I start with", "Skills", "", "Connect your phone, and untick what you don’t need.", "Add or remove skills any time in Extensions."),
     ("budget", "How much may I do?", "Limits", "", "Already set. Change anything, now or later.", ""),
-    ("summary", "This is how I'll work.", "Review", "", "Change any line, or start.", ""),
+    ("summary", "This is how I’ll work.", "Review", "", "Change any line, or start.", ""),
 ))
 _STEP_ORDER = [step["id"] for step in _STEPS]
 
-# The "group" column drives onboarding layout only: "primary" fields render in
-# the always-visible access grid, "more" fields render inside the collapsed
-# "More options" disclosure. Every input stays mounted in the DOM either way.
+# The "group" column orders setup's menu of keys: the "primary" kinds stand first.
 _PROVIDER_FIELDS = _rows(("id", "stateKey", "settingKey", "settingsInputId", "label", "placeholder", "note", "inputType", "group"), (
     ("openrouter-key", "openrouterKey", "OPENROUTER_API_KEY", "s-openrouter", "OpenRouter API Key", "sk-or-v1-...", "Best when you want one router for OpenAI, Anthropic, Google, and more.", "password", "primary"),
     ("openai-key", "openaiKey", "OPENAI_API_KEY", "s-openai", "OpenAI API Key", "sk-...", "", "password", "primary"),

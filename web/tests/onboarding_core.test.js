@@ -132,6 +132,22 @@ test('the way pressed last is Main, and what the other ways typed is not sent', 
     assert.deepEqual(env.draft().OUROBOROS_CONNECTIONS, []);
 });
 
+test('a new install whose launch already gives it a key thinks with it at once and sends the seven steps\' whole draft', async (t) => {
+    const { main } = BOOTSTRAP.modelDefaults.openrouter;
+    const shown = await page(t, () => openSetup({ state: { openrouterKey: '***set***', mainModel: main } }));
+    const { env } = shown, { kind, name, state, before } = env.thinking();
+    assert.deepEqual([kind, name, state, before], ['key', 'OpenRouter', 'ready', null]);
+    shown.agents.answer = SUBSCRIPTION.preview;
+    shown.agents.connect(['codex']);
+    await shown.agents.refreshSubagentsPreview();
+    assert.equal(env.draft().OUROBOROS_MODEL, main, 'nobody pressed the plan');
+    await shown.press('skip-btn');
+    await shown.press('next-btn');
+    assert.deepEqual([shown.posted[0]?.OUROBOROS_MODEL, shown.posted[0]?.propose_models.includes('OUROBOROS_MODEL')], [main, true]);
+    const bare = await page(t, () => openSetup());
+    assert.equal(bare.env.thinking(), null, 'the shipped route without a key is nobody');
+});
+
 test('a plan signed in for the helpers proposes itself as Main beside a local model or a key, and is not taken', async (t) => {
     const shown = await page(t, () => signedIn({ bootstrap: scoped, server: plans() }));
     const { env, agents } = shown;

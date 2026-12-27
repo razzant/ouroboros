@@ -106,7 +106,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     let previewed = {};  // what a preview put into a slot: one still holding it is asked again (an updated catalog proposes anew)
     const ours = (key) => key in proposed && state[key] === proposed[key];
     const asked = ({ stateKey }) => ours(stateKey) && previewed[stateKey] === state[stateKey];
-    const proposing = () => Boolean(state.way);  // nothing moves by itself until a way is chosen in this run
+    const proposing = () => FRESH || Boolean(state.way);  // where setup ran before nothing moves by itself until a way is chosen
     const mayPropose = (slot) => proposing() && ours(slot.stateKey) && (slot.slot !== 'vision' || !localSlot('main'));
     const flags = (mode) => (contract.localRoutingModes || []).find((entry) => entry.value === mode)?.flags || [];
     const hasLocalModel = () => trim(state.localSource).length > 0;
@@ -197,11 +197,13 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     function thinking() {
         const localName = trim(state.localFilename) || trim(state.localSource).split(/[\\/]/).at(-1);
         const read = { localName, sources: sourceRead.model_sources || [], profiles: PROFILES, connections: connections() };
-        const before = FRESH ? null : wayOfMain(INITIAL.mainModel, { ...read, local: hasLocalModel() && flags(INITIAL.localRoutingMode)[0] === true });
+        const opening = wayOfMain(INITIAL.mainModel, { ...read, local: hasLocalModel() && flags(INITIAL.localRoutingMode)[0] === true });
+        const before = FRESH ? null : opening;
         if (!state.way) {
-            if (!before) return null;
-            const error = mainProblem();
-            return { ...before, state: !error ? 'ready' : agents()?.accountsKnown === false ? 'reading' : 'failed', error, before: null };
+            const error = opening ? mainProblem() : '';
+            // A new install names the shipped route as Main; it thinks at once only by a key its launch already gave it.
+            if (!opening || (FRESH && error)) return null;
+            return { ...opening, state: !error ? 'ready' : agents()?.accountsKnown === false ? 'reading' : 'failed', error, before: null };
         }
         const shown = state.way.kind === 'local' ? { name: localName } : { name: planName(state.way.source, read.sources) };
         const error = state.way.error || (state.way.state === 'ready' ? mainProblem() : '');
@@ -236,7 +238,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     }
     // Main is the way chosen here, whatever a preview proposes: a plan signed in for the helpers never becomes it. A
     // local model is Main under the shipped route, which the host takes for one nobody chose.
-    const foreign = (settings) => Boolean(settings?.OUROBOROS_MODEL && state.way) && (state.way.kind === 'local'
+    const foreign = (settings) => Boolean(settings?.OUROBOROS_MODEL) && (!state.way || state.way.kind === 'local'
         || parseModelSource(settings.OUROBOROS_MODEL).source !== (state.way.kind === 'subscription' ? `subscription:${state.way.source}` : state.way.source));
     function heldPreview(request, answer) {
         const held = Object.fromEntries(SLOTS.map(({ settingKey, stateKey }) => [settingKey, trim(state[stateKey])]));

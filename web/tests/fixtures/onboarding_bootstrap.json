@@ -481,7 +481,7 @@
         "title": "Sign in"
       },
       {
-        "copy": "Connect your phone, and untick what you don't need.",
+        "copy": "Connect your phone, and untick what you don\u2019t need.",
         "footer": "Add or remove skills any time in Extensions.",
         "id": "skills",
         "railCopy": "",
@@ -502,7 +502,7 @@
         "id": "summary",
         "railCopy": "",
         "railTitle": "Review",
-        "title": "This is how I'll work."
+        "title": "This is how I\u2019ll work."
       }
     ],
     "subscriptionFields": [
