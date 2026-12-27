@@ -42,6 +42,7 @@ from ouroboros.provider_models import (
     choice_error,
     compatible_endpoint_configured,
     connection_id,
+    endpoint_identity,
     parse_model_route,
 )
 from ouroboros import hopscotch, qwencloud
@@ -1063,7 +1064,7 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
             api_key = str(current_key or "").strip()
             saved_url = (row or {}).get("base_url") if name else settings.get(_COMPATIBLE_PAIRS[pair])
             # Provider Test's endpoint identity (``_saved_secret_moved``): one key-to-address binding for both.
-            if api_key and _endpoint_identity(saved_url) != _endpoint_identity(base_url):
+            if api_key and endpoint_identity(saved_url) != endpoint_identity(base_url):
                 return json_error("This server's address changed since its key was saved. Enter its key again "
                                   "to list its models.", 400, code="masked_key_endpoint_changed")
         async with httpx.AsyncClient(timeout=10.0, **model_read_client_options({"base_url": base_url})) as client:
@@ -1087,8 +1088,8 @@ _PROVIDER_TEST_KNOWN_IDS: frozenset[str] = frozenset({
 def _provider_test_model(provider_id: str, settings: dict, connection: str = "") -> str:
     """One deterministic runtime/default model of the kind, without catalog I/O, spelled
     on the connection under test (``connection`` '' = the built-in one). A route on that
-    connection wins; a fixed provider serves the same ids on every key, while another
-    compatible connection is another server with its own models (catalog discovery). The web search
+    connection wins. Without one, Cloud.ru uses its current default because another key may
+    still name a retired model. A compatible server needs its own catalog. The web search
     Model is no chat route: in its own grammar a bare id is OpenAI-native (``search_routes``)."""
     from ouroboros.model_slots import MODEL_ROLE_SETTINGS
 
@@ -1104,7 +1105,7 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
     # Another key's route only where it proposes the same profile as the key under test: an OpenAI key on
     # Chat Completions never borrows a model its peer runs on Responses (``direct_provider_defaults``).
     profile = direct_provider_defaults(provider_id, settings, connection)
-    shared = [] if provider_id == "openai-compatible" else [
+    shared = [] if provider_id in {"openai-compatible", "cloudru"} else [
         route for route in routes if direct_provider_defaults(provider_id, settings, route.connection) == profile]
     native = next((route.model.strip() for route in own or shared), "")
     if not native:
@@ -1171,7 +1172,7 @@ def _provider_test_log(provider_id: str, model: str, result: dict, duration_ms: 
 
 
 def _run_provider_test_with_settings(provider_id: str, settings: dict, connection: str = "") -> dict:
-    """Run selection, optional discovery, client construction and one send."""
+    """Run selection, optional discovery, client construction and one readiness probe."""
     from typing import get_args, get_type_hints
     from ouroboros.gateway.contracts import ProviderTestResponse
     from ouroboros.llm import LLMClient
@@ -1308,25 +1309,6 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
 _ADDRESSED_KINDS = frozenset(kind for kind, spec in PROVIDER_KINDS.items() if spec.flat_key("base_url"))
 
 
-def _endpoint_identity(base_url: object) -> tuple:
-    """Where requests built on a base URL go. The OpenAI SDK and httpx (the GigaChat library)
-    append each path after one enforced trailing slash and catalog reads strip it, so one
-    trailing slash, case, a default port and dot segments change nothing. They append after
-    a query too (the private compatible client composes before it, ``net_transport.openai_client_class``),
-    and a catalog path lands inside a fragment, so a URL with either is the same endpoint only when
-    spelled the same."""
-    text = str(base_url or "").strip()
-    try:
-        url = httpx.URL(text)
-    except Exception:
-        return ("verbatim", text)
-    if "?" in text or "#" in text:
-        return ("verbatim", text)
-    path = url.raw_path.decode("ascii", "replace")
-    port = url.port or {"http": 80, "https": 443}.get(url.scheme)
-    return (url.scheme, url.userinfo, url.host, port, path[:-1] if path.endswith("/") else path)
-
-
 def _sent_secrets(target: dict) -> list[str]:
     """The secrets a target's transport sends: its key, except that the GigaChat library
     refreshes its token with the authorization key whenever one is set, and only otherwise
@@ -1341,7 +1323,7 @@ def _sent_secrets(target: dict) -> list[str]:
 
 def _same_endpoint(before: dict, target: dict) -> bool:
     """Where a kept key may go: the same endpoint, and for a profiled key also the same profile."""
-    return (_endpoint_identity(before.get("base_url")) == _endpoint_identity(target.get("base_url"))
+    return (endpoint_identity(before.get("base_url")) == endpoint_identity(target.get("base_url"))
             and not key_move_profile(before, target))
 
 

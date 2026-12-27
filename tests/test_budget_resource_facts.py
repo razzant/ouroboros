@@ -207,7 +207,9 @@ MONTH = {"TOTAL_BUDGET": 250, "OUROBOROS_MONTHLY_BUDGET_USD": 20, "OUROBOROS_BUD
 
 
 def save(root, document):
-    (root / "settings.json").write_text(json.dumps(document), encoding="utf-8")
+    """As the product saves: a new file takes the old one's place, so it is another file even within one tick of Windows' clock."""
+    (root / "settings.new").write_text(json.dumps(document), encoding="utf-8")
+    (root / "settings.new").replace(root / "settings.json")
 
 
 def test_a_monthly_sum_takes_the_place_of_the_total_until_it_is_removed(root, monkeypatch):

@@ -943,10 +943,10 @@ def test_an_unreadable_author_census_is_disclosed_and_never_hides_a_local_author
             problems.check(moved["status"] == 200, f"the move answered {moved}")
             whole = c.state()
             problems.check(whole.get("active_chat_activities_complete") is True, "the census is incomplete before any gap")
-            gate = c.root / "state" / "presence_turn_gate"
-            problems.check(gate.is_dir(), "the author left no gate directory")
+            live = c.root / "state" / "presence_turn_gate" / "live"
+            problems.check(live.is_dir(), "the author left no witness directory")
             repo = pathlib.Path(__file__).resolve().parents[1]
-            holder = subprocess.Popen([sys.executable, "-c", _HOLDER, str(gate)], cwd=str(repo), stdin=subprocess.PIPE,
+            holder = subprocess.Popen([sys.executable, "-c", _HOLDER, str(live)], cwd=str(repo), stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
             problems.check(holder.stdout.readline().strip() == "held", "the foreign witness holder did not start")
             c.states["gap"] = state = c.state()

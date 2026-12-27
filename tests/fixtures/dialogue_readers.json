@@ -188,7 +188,8 @@
       "latest_message": {
         "history_id": "chat:784",
         "out_of_order": false
-      }
+      },
+      "teams": {}
     },
     "coverage": {
       "v": 1,
@@ -403,7 +404,8 @@
     "window": {
       "complete": true,
       "truncated_by": [],
-      "latest_message": null
+      "latest_message": null,
+      "teams": {}
     },
     "coverage": {
       "v": 1,
@@ -538,7 +540,8 @@
       "latest_message": {
         "history_id": "chat:689",
         "out_of_order": false
-      }
+      },
+      "teams": {}
     },
     "coverage": {
       "v": 1,
@@ -636,7 +639,8 @@
     "window": {
       "complete": true,
       "truncated_by": [],
-      "latest_message": null
+      "latest_message": null,
+      "teams": {}
     },
     "coverage": {
       "v": 1,

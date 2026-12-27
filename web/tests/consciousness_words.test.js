@@ -7,6 +7,7 @@ import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { initActivity } from '../modules/activity.js';
 import { setup } from './dashboard_dom_fixture.js';
 import { overlayPage } from './helpers/overlay_page.js';
+import { inZone } from './helpers/time_zone.js';
 
 const now = Date.parse('2027-01-15T12:00:00Z');
 const facts = { enabled: true, status: 'due', next_wake_at: '2027-01-15T11:50:00Z', appointment_at: '2027-01-15T11:30:00Z' };
@@ -17,9 +18,7 @@ const clock = (hours, minutes) => new Date(Date.UTC(2027, 0, 15, hours, minutes)
 
 for (const [zone, past, future] of [['UTC', clock(11, 30), clock(13, 0)], ['Europe/Moscow', clock(14, 30), clock(16, 0)]]) {
     test(`deadline words use the appointment and the viewer's clock in ${zone}`, (t) => {
-        const prior = process.env.TZ;
-        process.env.TZ = zone;
-        t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
+        inZone(t, zone);
         const snapshot = normalizeConsciousness(facts);
         assert.equal(snapshot.appointmentAt, facts.appointment_at);
         assert.equal(snapshot.liveWakeHeld, false);
@@ -75,9 +74,7 @@ test('chip deadline words are registered with i18n', (t) => {
 });
 
 test('Activity refresh keeps the host sentence as its only clock and names own tasks', async (t) => {
-    const prior = process.env.TZ;
-    process.env.TZ = 'Europe/Moscow';
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
+    inZone(t, 'Europe/Moscow');
     const cleanups = [];
     const { mount, routes, ws } = setup({ after: (cleanup) => cleanups.push(cleanup) });
     t.mock.method(Date, 'now', () => now);

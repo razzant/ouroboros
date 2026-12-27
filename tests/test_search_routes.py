@@ -52,7 +52,9 @@ def test_generic_extension_search_executes_when_builtin_search_is_unavailable(tm
 
 @pytest.mark.parametrize('source,selected,expected', [
     # A blank saved Model is the recommended one of every source Auto tries.
-    ('auto', '', [('openai', SEARCH_MODELS['openai']), ('openrouter', SEARCH_MODELS['openrouter']), ('anthropic', RECOMMENDED)]),
+    ('auto', '', [('openai', 'gpt-6.2-sol'), ('openrouter', 'openai/gpt-6.2-sol'), ('anthropic', RECOMMENDED)]),
+    # A saved one that was recommended before stays as saved.
+    ('auto', 'gpt-5.5', [('openai', 'gpt-5.5'), ('openrouter', 'openai/gpt-5.5'), ('anthropic', RECOMMENDED)]),
     ('auto', 'future', [('openai', 'future'), ('openrouter', 'openai/future'), ('anthropic', RECOMMENDED)]),
     ('auto', 'vendor/future', [('openrouter', 'vendor/future'), ('anthropic', RECOMMENDED)]),
     ('openai', 'anthropic::future', []), ('openai', 'vendor/future', []),
