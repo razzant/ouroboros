@@ -1,5 +1,6 @@
 """Native Ollama contracts for llm_ollama_wire."""
 import copy
+import errno
 import json
 import httpx
 import pytest
@@ -494,7 +495,7 @@ def test_reset_preserves_the_original_native_attempt(install_http, tmp_path, fra
         def __iter__(self):
             yield wire
             tail_reads.append(True)
-            raise httpx.ReadError("reset")
+            raise httpx.ReadError("reset") from OSError(errno.ECONNRESET, "reset")
 
     server = install_http(OllamaHTTP(lambda body: httpx.Response(200, stream=Stream())))
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="wire", root_task_id="wire")):
@@ -514,6 +515,8 @@ def test_reset_preserves_the_original_native_attempt(install_http, tmp_path, fra
     [row] = attempt_rows_in_start_order(tmp_path)
     assert len(server.posts) == 1 and receipt["attempt_id"] == row["attempt_id"]
     assert receipt["complete"] is terminal
+    # The reset ends in an answer or in an error of ours; its symbol stays, and an unread tail shows none.
+    assert row.get("network_error") == ("ECONNRESET" if tail_reads else None)
     if terminal:
         assert row["cost_evidence"]["stream_receipt"] == receipt["manifest_ref"]
         assert row["prompt_tokens"] == 25 and row["completion_tokens"] == 4

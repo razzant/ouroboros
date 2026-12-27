@@ -214,10 +214,10 @@ def memory_facts(plan, mode, messages=(), *, reference=None):
     if snapshot.spec.role in DELEGATED_FOCUS_ROLES:
         return _unseen(registry_fact(snapshot).removeprefix("; "), messages)
     room, blocks, pages = receipt.get("max_room"), receipt.get("blocks") or {}, floor.unfolded_pages(snapshot)
-    composition = start_facts(plan, snapshot, receipt) if room else ""
+    composition = start_facts(core, snapshot, receipt)
     if not room:
         line = (f"memory: story {blocks.get('story_tokens', 0):,} ({floor.pages_text(pages)}) + rooms "
-                f"{blocks.get('room_tokens', 0):,}")
+                f"{blocks.get('room_tokens', 0):,}" + (f"; my shortest tellings by kind: {composition}" if composition else ""))
     else:
         line = "Max room in this captured build: " + floor.measure_text(room, parts=True, pages=pages, composition=composition)
         if room.get("cause") == "held":
@@ -226,7 +226,7 @@ def memory_facts(plan, mode, messages=(), *, reference=None):
             cause = floor.lowered_cause(room)  # Nano where protected words left the Low frame no room
             start = str((getattr(plan, "start", None) or ("",))[0])
             built = start if start in ("low", "nano") else mode  # the captured build's mode, not a later route's
-            ran = "Nano, temporarily, for the window" if built == "nano" else floor.TEMPORARY_LOW
+            ran = "Nano for this window" if built == "nano" else floor.WINDOW_LOW
             line += f"; {ran}, cause {cause}" + (
                 ", a disclosed fact of this route: folding memory or dropping tool schemas cannot make room here"
                 if cause == "route" else "")
@@ -358,23 +358,30 @@ def mode_words(plan, mode):
     (``row_window``), whatever its start, a rebind or restore onto an unknown window too, and a window learned later
     (a rebind, a refusal) is a measured Max; a route whose requests are prepared within a limit meanwhile
     (``response_limits.preparation_limit``) says that number. A first send that a refusal recorded on its connection lowered (the Body
-    Map at its parts, every telling kept) is the same Low, temporarily, for the window; its cause is that refusal, which
-    stated no window."""
+    Map at its parts, every telling kept) is the same Low for this window; its cause is that refusal, which stated no window.
+    Whatever the mode, a view that shortens this conversation says since when its untold rows stand whole (``talk_since``)."""
+    facts = (plan.projection(mode).memory_facts or {}) if hasattr(plan, "projection") else {}
+    since = (facts.get("floor") or {}).get("talk_since")
+    return _mode_words(plan, mode, facts) + (
+        "" if since is None else f"; what I have not told of this conversation stands whole since {since}" if since
+        else "; the newest row I have not told of this conversation does not stand whole")
+
+
+def _mode_words(plan, mode, facts):
     preferred = str(getattr(plan, "preferred_mode", "") or "")
     if mode == "low" and preferred == "max":
         from ouroboros.context_fit import FIRST_CONTACT_START
         from ouroboros.context_measurement import mode_cause
 
-        facts = (plan.projection(mode).memory_facts or {}) if hasattr(plan, "projection") else {}
         room = facts.get("max_room")
         room = room if isinstance(room, dict) else {}
         saved_maps = getattr(plan, "start", None) == ("low", FIRST_CONTACT_START["maps"])
         if facts.get("first_contact_preference") == "maps" or (saved_maps and room.get("cause") not in ("crowded", "route")):
-            return f"{floor.TEMPORARY_LOW.lower()} (my human's mode: max); cause {FIRST_SEND_REFUSED}"
+            return f"{floor.WINDOW_LOW.lower()} (my human's mode: max); cause {FIRST_SEND_REFUSED}"
         cause = mode_cause(plan, mode)
         same = cause in floor.LOWERED_CAUSES and room.get("cause") in ("crowded", "route") and floor.lowered_cause(room) == cause
         short = floor.lowered_need(room)[1] - room["window"] if same else 0
-        return (f"{floor.TEMPORARY_LOW.lower()} (my human's mode: max)" + (f"; cause {cause}" if cause else "")
+        return (f"{floor.WINDOW_LOW.lower()} (my human's mode: max)" + (f"; cause {cause}" if cause else "")
                 + (f"; short {short:,}{_SHORT_BASIS.get(cause, '')}" if short > 0 else ""))
     if mode == "max" and plan is not None and row_window(plan).usable is None:
         from ouroboros.response_limits import preparation_limit
@@ -989,15 +996,20 @@ def gate_ledger(core: Any, snapshot: mv.MemoryViewSnapshot) -> Optional[Tuple[An
     return held["chars"]
 
 
-def start_facts(plan: Any, snapshot: mv.MemoryViewSnapshot, receipt: Mapping[str, Any]) -> str:
-    """The composition of the gate's shortest telling by kind, then its heaviest rooms, where this projection's Max room
-    fact priced a telling, else "". The telling's tokens are read from this projection's fact every time. A failure drops
-    the composition, never the facts row."""
+def start_facts(core: Any, snapshot: mv.MemoryViewSnapshot, receipt: Mapping[str, Any]) -> str:
+    """The composition of my shortest telling of the whole horizon by kind, then its heaviest rooms: where this
+    projection's Max room fact priced it (its tokens are read from this projection's fact every time), and where no Max
+    room was priced (my human's own Low or Nano, a window not known) but this view went below that telling; else "". A
+    failure drops the composition, never the facts row."""
     fact = receipt.get("max_room") if isinstance(receipt.get("max_room"), Mapping) else {}
     try:
-        if not fact.get("telling") or not (chars := gate_ledger(plan.core, snapshot)):
+        telling = fact.get("telling")
+        if not telling and (fact or not floor.untold_forms(snapshot, floor.kept_level(snapshot, receipt), floor.TELLING_STAGES)):
             return ""
-        kinds = ", ".join(f"{kind} {tokens:,}" for kind, tokens in telling_parts(snapshot, int(fact["telling"]), chars))
+        if not (chars := gate_ledger(core, snapshot)):
+            return ""
+        telling = telling or sum(floor.tokens_of(sum(block.values())) for block in chars[:2])
+        kinds = ", ".join(f"{kind} {tokens:,}" for kind, tokens in telling_parts(snapshot, int(telling), chars))
         rooms = heaviest_rooms(chars[2])
         return kinds + (f"; by room: {rooms}; every room: compact_context(inspect=true)" if rooms else "")
     except Exception:  # the composition is a segment of the facts row: its failure drops it alone

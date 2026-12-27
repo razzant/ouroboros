@@ -2010,10 +2010,10 @@ test('a lower pin under a newer engine is never promised to activate', () => {
     assert.ok(!/keeps serving/.test(gap.text), gap.text);
     assert.match(gap.text, /[Aa]gent accounts were not read/);
     assert.match(gap.text, /pins older Claudexor 4\.3\.0/);
-    // Recovery-only facts still ride the line, which never turns green; the action stays plain Connect.
+    // A recovery still rides the line, which never turns green; the action stays plain Connect.
     const recovering = daemonStatusLine({ ...read, daemon: { ...read.daemon, servingMode: 'recovery_only' } }, {});
     assert.equal(recovering.tone, 'warn');
-    assert.match(recovering.text, /Recovery only; product work is not admitted/);
+    assert.match(recovering.text, /Claudexor is recovering after its start and takes no new work until it is ready\. This page updates by itself\.$/);
     assert.equal(runtimeActionLabel(read), 'Connect');
 });
 
@@ -2202,7 +2202,7 @@ test('an error the engine gives rides in the service line and the account notice
         daemon('unreachable', { last_error: error, runtime: { state: 'update_staged', staged_version: '6.10.0' } }),
         daemon('unreachable', { last_error: error, engine_version: '6.10.0', runtime: { state: 'newer_serving', target_version: '6.9.0' } }),
         serviceBannerLine({}, { wakeError: error }).text,
-        daemon('running', { store: { migration: { phase: 'copying', currentPartition: 'quill-room' } } }),
+        daemon('running', { servingMode: 'recovery_only', store: { migration: { phase: 'importing', currentPartition: 'quill-room', completedPartitions: 1, totalPartitions: 2, processedBytes: 1, totalBytes: 2 } } }),
         removeAccountConfirmBody('Quill', 'Codex'),
         vendorCredentialRetainedNotice({ vendorCredentialDisposition: { owner: 'vendor', state: 'left_unchanged', scope: 'os_user' } }, 'Quill', 'Codex'),
     ];
@@ -2212,7 +2212,7 @@ test('an error the engine gives rides in the service line and the account notice
     for (const key of ['Claudexor is running, but {names} were not read{failure}. What those cover is unknown.', 'agents',
         'This daemon home is not managed from here: {problem}', 'Claudexor needs repair: {error}. {next}',
         'Connect retries automatically. Agents were not read.', 'Could not start the agent daemon: {error}',
-        'Import {phase}: {done}/{all} partitions, {read}/{size} MiB{partition}']) assert.ok(asked.includes(key), `${key} is asked for`);
+        'Claudexor is moving its saved data to a new format after its start: {done} of {all} parts, {read} of {size} MiB. It takes no new work until it is ready. This page updates by itself.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
 
 test('a partial refusal is not announced as a dead daemon', () => {
@@ -2256,6 +2256,38 @@ const WAKE_UP = {
     config_dir: '/home/agent', harnesses: [], profiles: {}, quota: [],
     reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
 };
+
+test('a press whose recovery outlasted the wait reads as a recovery, never as a failed start', async () => {
+    const { elements, doc, win } = mountSection();
+    const priorDoc = globalThis.document;
+    const priorWin = globalThis.window;
+    globalThis.document = doc;
+    globalThis.window = win;
+    let statusBody = WAKE_STILL_DOWN;
+    const store = createClaudexorStatusStore({
+        fetchImpl: async (url, init = {}) => {
+            if ((init.method || 'GET') !== 'POST') return fakeResponse(200, statusBody);
+            statusBody = { ...WAKE_UP, daemon: { ...WAKE_UP.daemon, servingMode: 'recovery_only' },
+                reads: { catalog: 'failed', accounts: 'failed', quota: 'failed' },
+                facets: Object.fromEntries(['catalog', 'accounts', 'quota'].map((name) => [name, { error: 'daemon_recovery_only' }])) };
+            return fakeResponse(503, { error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' });
+        },
+        doc,
+    });
+    const banner = () => elements['agents-service-banner'].textContent;
+    try {
+        assert.equal(await initHarnessAccounts({ store }), true);
+        await store.refresh();
+        await wakeDaemon();
+        assert.match(banner(), /^Claudexor is recovering after its start/);
+        assert.doesNotMatch(banner(), /Could not start the agent daemon|daemon_recovery_only/);
+    } finally {
+        await destroyHarnessAccounts();
+        store.dispose();
+        globalThis.document = priorDoc;
+        globalThis.window = priorWin;
+    }
+});
 
 test('the wake is a store method: single-flighted and serialized against the poll in both orders', async () => {
     // Two writers, two orders — now both inside the ONE store, which is what

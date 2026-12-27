@@ -384,12 +384,11 @@ def runtime_environ() -> dict[str, str]:
     """Explicit child environment with this task's next-task settings overlaid."""
     with SETTINGS_ENV_LOCK:
         env = dict(os.environ)
-    # Launcher authority belongs only to the launcher-owned server process. A
-    # child shell/server (including an external-workspace test fixture) must not
-    # inherit it and gain permission to run destructive managed bootstrap
-    # against its own checkout.
-    env.pop("OUROBOROS_MANAGED_BY_LAUNCHER", None)
-    env.pop("OUROBOROS_MANAGED_REPO_DIR", None)
+    # Launcher authority and the command line a restart repeats belong only to this server process. A child
+    # shell/server (including an external-workspace test fixture) must not inherit them: it would gain permission
+    # to run destructive managed bootstrap against its own checkout, or restart into this server's command.
+    for own in ("OUROBOROS_MANAGED_BY_LAUNCHER", "OUROBOROS_MANAGED_REPO_DIR", "OUROBOROS_SERVER_REEXEC_ARGV_JSON"):
+        env.pop(own, None)
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
 
     record = _projection_record(env)

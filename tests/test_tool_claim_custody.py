@@ -585,7 +585,8 @@ def test_one_refusing_row_never_starves_the_other_tasks_of_an_ended_process(tmp_
 def test_a_receiver_retirement_owed_for_a_task_that_is_gone_is_discharged(tmp_path):
     from ouroboros import model_wait
 
-    model_wait._owe_consumer_retirement(tmp_path, "gone-task", {"consumer": 1})
+    model_wait._retire_or_owe(tmp_path, "gone-task", {"consumer": 1})
+    assert custody_owed.pending() == 1, "the write that failed is owed"
     assert custody_owed.drain() == 0, "nothing is left to retire on a task whose row is gone"
 
 

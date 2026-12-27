@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import copy
 import errno
+import logging
 import uuid
 
+log = logging.getLogger(__name__)
 POLICY = "immutable-named-evidence-v1"
 GENERATION = uuid.uuid4().hex
 
@@ -28,6 +30,7 @@ GENERATION = uuid.uuid4().hex
 def failure_retry(exc, *, first_directory_entry=None):
     """Retry typed read failures; permission repairs need new input or an explicit attempt."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, DAEMON_BUSY_CODES
+    from ouroboros.gateways.claudexor_observation import is_observation_hole
     from ouroboros.skill_loader import SkillPayloadUnreadable
 
     if isinstance(exc, SkillPayloadUnreadable):
@@ -35,6 +38,8 @@ def failure_retry(exc, *, first_directory_entry=None):
     if isinstance(exc, ClaudexorUnavailable):
         if exc.status_code in (410, 413):
             return "changed_input"  # Reclaimed/over-cap bytes cannot heal with another generation.
+        if exc.status_code == 503 and is_observation_hole(exc):
+            return "transient"  # A typed stopping daemon did not answer the read, even without retryable.
         if first_directory_entry is not None and not exc.status_code:
             if exc.code == "run_store_mismatch":
                 return "transient"  # Before GET; the next pass must still prove the same store.
@@ -183,3 +188,18 @@ def record_fact_snapshot(root, entry, fact_snapshot):
     outcome = {**copy.deepcopy(attempt), "fact_snapshot": fact_snapshot}
     return custody.emit(root, custody.COLLECTION_ATTEMPTED,
                         {"run_id": entry.run_id, "task_id": entry.task_id, "outcome": outcome})
+
+
+def refresh_after_absence(root, entry) -> None:
+    """A run closed as absent is never collected, so its closure brings up to date the capture that an ended helper owes
+    for the folder the run wrote in place. Best effort, outside the closure's decision lock: the capture takes its own
+    task custody, and what it cannot do now the parent's apply still does."""
+    from ouroboros.delegate_directory import is_in_place_run
+    from ouroboros.headless import refresh_in_place_native_capture
+
+    if not is_in_place_run(entry):
+        return
+    try:
+        refresh_in_place_native_capture(root, entry)
+    except Exception:
+        log.warning("The capture owed after absent run %s was not refreshed", entry.run_id, exc_info=True)

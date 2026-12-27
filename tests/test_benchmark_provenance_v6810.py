@@ -215,6 +215,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         "before its note is written: completed_no_effect when the call wrote nothing, arrival_handed when its arrival "
         "was handed over earlier in the same call and stands) returned to the LLM; the root task remains live",
     ),
+    "row_unreadable": (False, "tools/arg_feedback.py: a row named by its short id could not be read, so the call was not made; the turn continues"),
     "argument_invalid": (
         False,
         "tools/control_relay.py tell_task argument refusal (TOOL_ARG_ERROR, published as completed_no_effect before "

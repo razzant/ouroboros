@@ -1187,7 +1187,7 @@ def test_an_administered_deployment_is_told_to_ask_for_a_newer_ouroboros(monkeyp
     from ouroboros import deployment_policy
 
     stand = _floor_stand(monkeypatch, tmp_path)
-    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "managed deployment")
+    monkeypatch.setattr(deployment_policy, "body_owner", lambda: "managed_by_deployment")
     stand.fail_once()
     [row] = _owed_floor_rows(stand.data_dir)
     assert row["progress_meta"]["notice"]["step"] == "deploy_newer_ouroboros"

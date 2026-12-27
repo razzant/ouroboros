@@ -14,6 +14,7 @@
 import { APP_SETTINGS_ORIGIN, jsonPost } from './api_client.js';
 import { describeRoute, normalizeRoute, routeKey, shortName } from './chat_model_routes.js';
 import { openConfirmDialog } from './confirm_dialog.js';
+import { failureValue } from './harness_presentation.js';
 import { fmt, tr, tx } from './i18n.js';
 import { CONFIRMATION_FIELD, PICK_ORIGINAL_MODEL, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 
@@ -156,14 +157,14 @@ export const isStale = (error) => Number(error?.status) === 409 && String(error?
 
 // A recipient the server could not check, by what it is for (routing_policy.py `complete_save`).
 const UNCHECKED = /^(router|lead|plugin_tool) (.+): the model recipient is unavailable or unverified\.$/;
-/** Why a save was refused, in the owner's words: the model the server could not check, found by its name in `changes`
- *  (`{ policy }` or `{ toolModels }`, as `saveRouting` took them), else the server's own sentence. */
+/** Why a save was refused, as a value of a phrase (`fmt`): the model the server could not check, found by its name in
+ *  `changes` (`{ policy }` or `{ toolModels }`, as `saveRouting` took them), else the server's own sentence. */
 export function refusedWords(error, changes, index = null) {
     const said = String(error?.message || error || '');
     const [, scope, name] = said.match(UNCHECKED) || [];
     const route = normalizeRoute(scope === 'lead' ? changes?.policy?.options?.find((row) => row.id === name)
         : scope === 'router' ? changes?.policy?.evaluator : scope ? changes?.toolModels?.[name] : null);
-    return route ? fmt('{model} could not be checked now: its connection or engine does not answer, or it has no saved key.', { model: routePlace(route, index) }) : said;
+    return route ? fmt('{model} could not be checked now: its connection or engine does not answer, or it has no saved key.', { model: routePlace(route, index) }) : failureValue(error);
 }
 
 // Why a router could not decide, by the code the host names (plugin_api.py HOST_CALL_CODES), as whole sentences; its

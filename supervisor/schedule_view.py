@@ -363,45 +363,39 @@ def _run_in_flight(row: dict[str, Any]) -> bool:
     return isinstance(row.get("occurrence"), dict) or bool(last and cached.get("task_id") != last)
 
 
-def digest(rows: list[dict[str, Any]], now: datetime.datetime, limit: int = 8) -> dict[str, Any]:
-    """Every enabled standing (cron or watch) row, each with its last run, until it is ``finished``; every other row
-    whose occurrence is held, under attention (``_held``: owed work that cannot start is never reduced to a count);
-    and, within one bound shared with the one-shots, the other rows with an outstanding effect (a switched-off
-    standing row also while a run of it is in flight, ``_run_in_flight``). A switched-off standing row with nothing
-    outstanding is counted beside the reader; nothing to show is no digest."""
-    groups: dict[str, list[dict[str, Any]]] = {"standing": [], "attention": [], "one_shots": []}
-    inactive = 0
+def digest(rows: list[dict[str, Any]], now: datetime.datetime) -> dict[str, Any]:
+    """What starts by itself and what is owed, every such row by name; the rest is a count beside the reader.
+
+    ``standing``: each cron or watch row that is on, with its last run. ``one_shots``: each one-time row that is on and
+    has not fired, or is switched off with its moment still ahead, nearest first. ``attention``: each other row with an
+    outstanding effect (``_OUTSTANDING``; a withdrawn one owes only a run still open), or switched off or withdrawn
+    while a run of it goes on (``_run_in_flight``): owed work is never reduced to a count. Any other row switched off or
+    withdrawn is counted, never in the way of a live one: it starts only if someone turns it on again. History is
+    neither, and nothing to show is no digest."""
+    groups: dict[str, list[dict[str, Any]]] = {"standing": [], "one_shots": [], "attention": []}
+    switched_off = 0
     for row in rows:
         if not isinstance(row, dict):
             continue
-        trigger = row.get("trigger") or {}
-        standing = trigger.get("type", "cron") in ("cron", "watch") and not finished(row, now)
-        if standing and row.get("enabled", True) and not row.get("delete_requested_at"):
-            group = "standing"
-        elif any(row.get(key) for key in _OUTSTANDING) or (standing and _run_in_flight(row)):
-            group = "attention"
-        elif standing:
-            inactive += 1
-            continue
-        elif trigger.get("type") == "once" and (not row.get("completed_at") or row.get("delete_requested_at")):
-            group = "one_shots"
-        else:
-            continue
-        groups[group].append(row)
-    out: dict[str, Any] = {"standing": [_entry(row, now) for row in groups["standing"]]}
-    remaining = max(0, int(limit))
-    for group in ("attention", "one_shots"):
-        selected = []
-        for row in groups[group]:
-            if _held(row):  # outside the bound
-                selected.append(row)
-            elif remaining > 0:
-                selected.append(row)
-                remaining -= 1
-        out[group] = [_entry(row, now) for row in selected]
-    out["omitted_count"] = sum(map(len, groups.values())) - sum(len(out[key]) for key in groups)
-    if not any(out[key] for key in groups) and not out["omitted_count"] and not inactive:
+        once, over = (row.get("trigger") or {}).get("type") == "once", finished(row, now)
+        withdrawn = bool(row.get("delete_requested_at"))
+        on = row.get("enabled", True) and not withdrawn and not over
+        if on and not once:
+            groups["standing"].append(row)
+        elif any(row.get(key) for key in (("previous_run_open",) if withdrawn else _OUTSTANDING)) or (
+                not on and (withdrawn or not over) and _run_in_flight(row)):
+            groups["attention"].append(row)
+        elif on or (once and not over and not withdrawn and (due := _due_once(row)) is not None and due > now):
+            groups["one_shots"].append(row)
+        elif not over:
+            switched_off += 1
+    groups["one_shots"].sort(key=lambda row: _due_once(row) or datetime.datetime.max.replace(tzinfo=datetime.timezone.utc))
+    if not any(groups.values()) and not switched_off:
         return {}
-    out["inactive_standing_count"] = inactive
-    out["pointer"] = "manage_schedules(action='list')"
-    return out
+    return {**{group: [_entry(row, now) for row in found] for group, found in groups.items()},
+            "switched_off_count": switched_off, "pointer": "manage_schedules(action='list')"}
+
+
+def _due_once(row: dict[str, Any]) -> datetime.datetime | None:
+    """When a one-time row is due, in its own zone; None for an instant that cannot be read."""
+    return parse_schedule_time(row["trigger"].get("run_at"), timezone_for_schedule(row))

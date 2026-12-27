@@ -29,7 +29,7 @@ from importlib.util import MAGIC_NUMBER
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISREG
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros.deployment_policy import BODY_STATUS, body_replacement_refusal
+from ouroboros.deployment_policy import body_owner, body_replacement_refusal, body_status
 
 
 def _go():
@@ -595,12 +595,12 @@ def runtime_dependency_command(repo_dir: pathlib.Path) -> Optional[List[str]]:
 def _installs_nothing() -> str:
     """Why the one install chokepoint every caller reaches (bootstrap, managed update pre-restart, the reset fallbacks)
     installs nothing here, else ``""``: a frozen bundle's packages are bundled, a managed deployment's interpreter is
-    its administrator's, and a verification run (tests/conftest.py's marker, re-injected into every scrubbed child
+    its administrator's, an installed package's its installer's, and a verification run (tests/conftest.py's marker, re-injected into every scrubbed child
     environment by ouroboros/test_environment.py) never mutates the interpreter, or fixture venv, it verifies."""
     if getattr(sys, 'frozen', False):
         return "frozen:bundled"
-    if body_replacement_refusal():
-        return "managed_by_deployment"
+    if owner := body_owner():
+        return owner
     return "pytest:suppressed" if os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1" else ""
 
 
@@ -706,10 +706,12 @@ _SMOKED: Dict[str, str] = {}  # this generation's passing smoke of a clean manag
 def _clean_dev_head() -> str:
     """HEAD of a clean, boot-identified dev checkout, else ``""``: what a passing smoke proves for
     ``advance_recovery_point`` (an update being finalized, its receipt kept off, counts)."""
+    if not _go()._recovery_point_checkout():
+        return ""
     out = [_go().git_capture(["git", *args]) for args in (["rev-parse", "--abbrev-ref", "HEAD"], ["status", "--porcelain"],
                                                          ["rev-parse", "HEAD"])]
     clean = not any(rc for rc, _o, _e in out) and out[0][1].strip() == _go().BRANCH_DEV and not out[1][1].strip()
-    return out[2][1].strip() if clean and _go()._recovery_point_checkout() else ""
+    return out[2][1].strip() if clean else ""
 
 
 def advance_recovery_point(ready: bool, *, served_sha: str | None = None) -> str:
@@ -806,11 +808,11 @@ def safe_restart(
     unsynced_policy: str = "rescue_and_reset",
 ) -> Tuple[bool, str]:
     """Checkout dev, sync deps, import-test, else fall back to stable. ``git_ops._restart_keeps_checkout`` instead
-    keeps the tree for source-mode Colab (``git_ops_updates.colab_checkout_kind``), a deployment policy, disabled updates or an unmanaged checkout:
-    deps sync (none under a policy), import test, a stale managed stamp cleared; a failure is told, never repaired
+    keeps the tree for source-mode Colab (``git_ops_updates.colab_checkout_kind``), a deployment policy, an installed package, disabled updates or
+    an unmanaged checkout: deps sync (none under a policy or in a package), import test, a stale managed stamp cleared; a failure is told, never repaired
     with another tree. EVERY unrequested tree move comes here; Update / Rollback call ``checkout_and_reset``."""
-    managed = body_replacement_refusal()
-    kept = _go()._restart_keeps_checkout(bool(managed))
+    owner = body_owner()
+    kept = _go()._restart_keeps_checkout(owner)
     if kept:
         _go().append_jsonl(
             _go().current_drive_root() / "logs" / "supervisor.jsonl",
@@ -819,15 +821,15 @@ def safe_restart(
         )
         if "facts" in kept:  # the tree did not move: its observed-SHA stamp still describes it
             _record_checkout_facts(kept["facts"], invalidate_bootstrap=False, stamp_observed=False)
-        deps_ok, deps_msg = _go().sync_runtime_dependencies(reason=reason)  # managed: installs nothing
+        deps_ok, deps_msg = _go().sync_runtime_dependencies(reason=reason)  # an owned body: installs nothing
         if not deps_ok:
             return False, f"Failed deps {kept['where']}: {deps_msg}; the checkout was left untouched."
         t = _go().import_test()
         if t["ok"]:
             return True, kept["ok"]
-        if managed:  # an older recovery point is not the program this policy was deployed with
+        if owner:  # an older recovery point is not the program its owner put here
             return False, (f"Import test failed (rc={t.get('returncode', -1)}); no other version or package was "
-                           f"tried. {BODY_STATUS}")
+                           f"tried. {body_status()}")
         return False, f"Import test failed {kept['where']}{_go()._import_failure(t)}; the checkout was left untouched."
 
     ok, err = _checkout_outcome(_go().BRANCH_DEV, reason, unsynced_policy)
@@ -1000,6 +1002,8 @@ def _bootstrap_snapshot() -> Optional[dict]:
                 or holds_checkout(drive, repo)):
             return None
         git_dir = _go()._git_dir()
+        if not git_dir.exists():  # no checkout of its own: Git here could only answer for an enclosing one
+            return None
         if git_dir.is_file():
             rc, path, _ = _go().git_capture(["git", "rev-parse", "--absolute-git-dir"])
             if rc or not path:

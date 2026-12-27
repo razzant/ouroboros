@@ -15,7 +15,7 @@ import sys
 import pytest
 import yaml
 
-from tests.test_release_proof import GREEN_GATES, REPO, SIGNER, _fixture_release, _gate_env, _git_pin, _verdict, release_proof
+from tests._release_proof import GREEN_GATES, REPO, SIGNER, _fixture_release, _gate_env, _git_pin, _verdict, release_proof
 
 RED = {"full-test": "failure", "system-e2e-mock": "cancelled", "ui-smoke": "failure"}
 ABSENT_COVERAGE = object()
@@ -26,7 +26,7 @@ def _assemble_args(tmp_path, version, results, verdict):
     return release_dir, argparse.Namespace(
         directory=release_dir, version_file=version_file, readme=readme,
         git_pin=_git_pin(tmp_path), repository="razzant/ouroboros",
-        tag=f"v{version}", commit="a" * 40, run_url="https://example.test/run/7", previous_tag=None,
+        tag=f"v{version}", commit="a" * 40, run_url="https://example.test/run/7", event="push", previous_tag=None,
         generated_at=None, notes_output=tmp_path / "notes.md", android_build_result="skipped",
         android_attestation_result="not_run", windows_signer_thumbprint=SIGNER, github_output=None,
         test_verdict=verdict,
@@ -66,7 +66,7 @@ def test_green_gates_record_the_run_verdict_and_disclose_it_in_the_notes(tmp_pat
                                        "earlier_attempts": earlier}
     assert "ownerException" not in workflow
     text = args.notes_output.read_text(encoding="utf-8")
-    assert "passed the full test matrix" in text
+    assert "Before publication the release workflow passed the full test suite" in text
     assert "`tests/test_b.py::test_known` — [#2083](https://github.com/razzant/ouroboros/issues/2083)" in text
     assert "1 test(s) failed once and passed on their retry in the same job (flaky):" in text
     assert "`tests/test_a.py::test_once` (full-test-windows-latest-shard-3/parallel)" in text
@@ -170,7 +170,7 @@ def test_release_step_passes_actual_results_and_the_run_verdict(tmp_path, result
         Path(sys.executable).as_posix(), (REPO / "scripts/release_proof.py").as_posix()])))
     env = dict(os.environ, GITHUB_OUTPUT=str(tmp_path / "output"), WINDOWS_SIGNER_THUMBPRINT=SIGNER,
                GITHUB_REF_NAME="v7.7.1", GITHUB_SHA="a" * 40, GITHUB_REPOSITORY="razzant/ouroboros",
-               GITHUB_SERVER_URL="https://example.test", GITHUB_RUN_ID="123",
+               GITHUB_SERVER_URL="https://example.test", GITHUB_RUN_ID="123", GITHUB_EVENT_NAME="push",
                ANDROID_BUILD_RESULT="skipped", ANDROID_ATTESTATION_RESULT="not_run",
                RELEASE_GATE_RESULTS=_gate_env(jobs, results))
     done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",

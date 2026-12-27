@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from ouroboros.net_transport import env_proxies_configured, remote_httpx_transport, verify_kwargs
+from ouroboros.net_transport import env_proxies_configured, remote_httpx_transport, send_trace, verify_kwargs
 from ouroboros.provider_models import ZAI_PLAN_ENDPOINTS
 from ouroboros.deadline_utils import llm_transport_timeout_sec, physical_dispatch_timeout
 from ouroboros._usage_response import provider_cost_value
@@ -150,7 +150,7 @@ def send_image_request(url: str, body: dict, api_key: str, headers: dict | None 
     """
     try:
         with _client(physical_dispatch_timeout(llm_transport_timeout_sec()), follow_redirects=False) as client:
-            with client.stream("POST", url, json=body,
+            with client.stream("POST", url, json=body, extensions=send_trace(),
                                headers={**(headers or {}), "Authorization": f"Bearer {api_key}"}) as response:
                 if response.status_code >= 400:
                     raise _provider_error(response)

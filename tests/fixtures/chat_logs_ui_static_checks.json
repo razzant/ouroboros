@@ -489,7 +489,7 @@
     "id": "test_live_card_timeline_body_renders_markdown",
     "path": "web/modules/chat_activity.js",
     "kind": "regex",
-    "value": "plainBody\\s*\\?\\s*escapeHtml\\(displayBody\\)\\s*:\\s*markdownPart\\(item, 'body', displayBody\\)"
+    "value": "plainBody\\s*\\?\\s*escapeHtml\\(displayBody\\)\\s*:\\s*markdownPart\\(line, 'body', displayBody\\)"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
@@ -501,7 +501,7 @@
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
     "path": "web/modules/chat_activity.js",
     "kind": "contains",
-    "value": "richTitle ? markdownPart(item, 'title', displayHeadline) : escapeHtml(displayHeadline)"
+    "value": "richTitle ? markdownPart(line, 'title', displayHeadline) : escapeHtml(displayHeadline)"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",

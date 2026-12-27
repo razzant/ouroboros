@@ -105,11 +105,13 @@ def review_wave_cost(seats: Sequence[dict], current_costs: Sequence[dict]) -> di
 
 
 def review_credit_observed(usage: dict) -> bool:
-    """Look only at this usage's physical selections or its host-folded observation."""
+    """Look only at this usage's physical selections or its host-folded observation. A booked row that calls the session
+    plan work (``cost_included``) has already decided; a later reading's selections stay beside it as evidence."""
     from ouroboros.credit_admission_evidence import of_attempt_execution, raw_fields
 
-    return (usage.get("credit_selection_observed") is True or bool(raw_fields(usage, usage.get("credit_operation_id")))
-            or any(of_attempt_execution(usage.get("attempt_execution"))))
+    return usage.get("cost_included") is not True and (
+        usage.get("credit_selection_observed") is True or bool(raw_fields(usage, usage.get("credit_operation_id")))
+        or any(of_attempt_execution(usage.get("attempt_execution"))))
 
 
 def incomplete_review_cash(usage: dict) -> bool:
@@ -126,8 +128,9 @@ def incomplete_review_cash(usage: dict) -> bool:
     return review_credit_observed(usage) or provider_cost_value(usage.get("cost_disclosed_usd", usage.get("cost"))) is not None
 
 
-def record_observed_review_money(root: Any, task_id: str, invocation: dict, gateway: Any, detail: dict) -> bool:
+def record_observed_review_money(root: Any, task_id: str, invocation: dict, gateway: Any, detail: dict) -> Any:
     """Book an attach-only terminal against the invocation's own durable custody, never the reader's payer.
+    Returns the run's custody entry once its ledger row is booked, else ``None``.
 
     Keep this exact read-back for the existing terminal collector's retries. No output is acknowledged or retired.
     Ledger and custody are idempotent by run ID, including when the original worker or orphan sweep got there first.
@@ -151,9 +154,9 @@ def record_observed_review_money(root: Any, task_id: str, invocation: dict, gate
                 or (gateway is not None and entry.daemon_store_id
                     and entry.daemon_store_id != getattr(gateway, "store_identity", ""))
                 or summary_of(detail).get("contentWithheld")):
-            return False
+            return None
         if entry.settled:
-            return entry.ledger_recorded
+            return entry if entry.ledger_recorded else None
         # Save the verified detail (not a usage/event projection) before even a fallible monetary write.
         try:
             if gateway is not None:
@@ -161,11 +164,11 @@ def record_observed_review_money(root: Any, task_id: str, invocation: dict, gate
         except Exception:
             log.warning("Review terminal observation was not retained for %s", rid, exc_info=True)
         with usage_scope(UsageScope()):
-            return record_terminal_money(root, entry, detail)["ledger_recorded"]
+            return entry if record_terminal_money(root, entry, detail)["ledger_recorded"] else None
     except Exception as exc:
         raise_review_read_contention(exc, enabled=gateway is None)
         log.warning("Review terminal money remains owed for %s", rid, exc_info=True)
-        return False
+        return None
 
 
 def observe_collected_review_usage(ctx: Any, request: Any, slot: Any, invocation: dict, usage: dict) -> None:
@@ -198,18 +201,41 @@ def observe_retained_review_usage(root: Any, request: Any, slot: Any, actor: Any
     observe_collected_review_usage(usage_ctx, request, slot, invocation, usage)
 
 
-def _session_cost_facts(summary: dict, attempt_execution: Any) -> dict:
+# The cash ``_session_cost_facts`` states of one run; the last three only where they hold.
+_SESSION_CASH = ("cost", "cost_disclosed_usd", "cost_final", "cost_estimated", "cost_partial", "cost_unsettled", "cost_included",
+                 "cost_unread")
+
+
+def _session_cost_facts(summary: dict, attempt_execution: Any, budget: Any, booked: Any) -> dict:
     from ouroboros.delegate_custody_usage import disclosed_cost
 
-    cash = disclosed_cost(summary, attempt_execution=attempt_execution)
+    cash = booked or disclosed_cost(summary, attempt_execution=attempt_execution, budget=budget)
     spend, final = cash["cost_usd"], cash["cost_final"]
     return {"cost": spend if final else None, "cost_disclosed_usd": spend, "cost_final": final,
-            "cost_estimated": cash["cost_estimated"], "cost_partial": cash["cost_partial"]}
+            "cost_estimated": cash["cost_estimated"], "cost_partial": cash["cost_partial"],
+            **{key: True for key in ("cost_unsettled", "cost_included", "cost_unread") if key in cash}}
+
+
+def _without_cash(usage: dict) -> dict:
+    return {key: value for key, value in usage.items() if key not in _SESSION_CASH}
+
+
+def _chain_cash(runs: list) -> dict:
+    """A continued session's subtotal over its runs' own cash: a total only where every run states all of its own."""
+    from ouroboros._usage_response import provider_cost_value
+
+    known = [row["cost_disclosed_usd"] for row in runs if row["cost_disclosed_usd"] is not None]
+    spend = provider_cost_value(sum(known)) if known else None
+    partial = any(row["cost_partial"] for row in runs)
+    estimated = any(row["cost_estimated"] for row in runs)
+    final = spend is not None and not (partial or estimated)
+    return {"cost": spend if final else None, "cost_disclosed_usd": spend, "cost_partial": partial,
+            "cost_estimated": estimated, "cost_final": final, "session_usage_events": runs}
 
 
 def session_usage_facts(run_id: str, *, requested_route: str = "",
                         observed_attempt: Any = None, summary: Any = None,
-                        attempt_execution: Any = None) -> Dict[str, Any]:
+                        attempt_execution: Any = None, budget: Any = None, booked: Any = None) -> Dict[str, Any]:
     """A reviewer session's own usage identity for its ``llm_usage`` row (#1578).
 
     The ``claudexor`` receipt keeps the run, the requested route, the final
@@ -217,7 +243,7 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
     echo or an earlier attempt is never an observation. Token counters are the
     run summary's disclosed native counts (the ledger's ``subscription_session``
     sources), null when the harness disclosed none; the light verdict-extraction
-    call reports its own usage, never these.
+    call reports its own usage, never these. ``booked`` is the run's ledger row, which outranks this reading's cash.
     """
     from ouroboros.delegate_custody_usage import disclosed_input_split
 
@@ -234,7 +260,7 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
         "delegated_run_started": bool(run_id), "delegated_run_id": str(run_id or ""),
         "requested_route": receipt["requested_route"], "delegated_route": delegated_route,
         "observed_attempt": observed, "claudexor": receipt,
-        **_session_cost_facts(summary, attempt_execution),
+        **_session_cost_facts(summary, attempt_execution, budget, booked),
         **({"attempt_execution": copy.deepcopy(attempt_execution)} if isinstance(attempt_execution, list) else {}),
         **({"input_token_usage": split} if split is not None else {}),
         # The engine's own receipt of how a continued run was carried (native, moved or packet), never inferred.
@@ -247,69 +273,53 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
 
 
 def session_usage_chain(run_id: str, *, requested_route: str, observed_attempt: Any,
-                        summary: dict, attempt_execution: Any, previous: list,
-                        source_delivery: dict | None = None, ledger_recorded: bool = True) -> Dict[str, Any]:
+                        summary: dict, attempt_execution: Any, previous: list, budget: Any = None,
+                        source_delivery: dict | None = None, ledger_recorded: bool = True,
+                        ledger_root: Any = None, entry: Any = None) -> Dict[str, Any]:
     """Keep per-run identity/attempts beside the continued session's cash subtotal.
 
     The final run's attempts describe only that run, never the combined chain.
     The same assembly covers a successful return and a failed successor.
     """
-    from ouroboros._usage_response import provider_cost_value
+    from ouroboros.delegate_custody_usage import stated_session_costs
 
+    booked = stated_session_costs(ledger_root, [entry]).get(run_id) if entry is not None and ledger_recorded else None
     part = session_usage_facts(run_id, requested_route=requested_route, observed_attempt=observed_attempt,
-                               summary=summary, attempt_execution=attempt_execution)
+                               summary=summary, attempt_execution=attempt_execution, budget=budget, booked=booked)
     if source_delivery is not None:
         part["review_source_delivery"] = copy.deepcopy(source_delivery)
     if not ledger_recorded:  # keep the disclosure, but do not present unbooked money or included usage
         part.update(cost=None, cost_final=False, cost_partial=True)
     elif part["cost_disclosed_usd"] is None:
-        part["cost_partial"] = not _settled_included_session(part, summary, attempt_execution)
+        # The booked row answers for its own missing amount; a later reading's attempts stay beside it as evidence.
+        part["cost_partial"] = not (booked.get("cost_included") if booked else
+                                    _settled_included_session(part, summary, attempt_execution))
     if not previous:
         return part
     runs = [*previous, part]
-    known = [row["cost_disclosed_usd"] for row in runs if row["cost_disclosed_usd"] is not None]
-    spend = provider_cost_value(sum(known)) if known else None
-    partial = any(row["cost_partial"] for row in runs)
-    estimated = any(row["cost_estimated"] for row in runs)
-    final = spend is not None and not (partial or estimated)
-    usage = {key: value for key, value in part.items() if key not in ("attempt_execution", "input_token_usage")}
+    usage = {key: value for key, value in _without_cash(part).items() if key not in ("attempt_execution", "input_token_usage")}
     usage["claudexor"] = {key: value for key, value in part["claudexor"].items() if key != "usage_scope"}
     for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
         values = [row.get(key) for row in runs]
         usage[key] = sum(values) if None not in values else None
-    return {**usage, "cost": spend if final else None, "cost_disclosed_usd": spend, "cost_partial": partial,
-            "cost_estimated": estimated, "cost_final": final, "session_usage_events": runs,
+    return {**usage, **_chain_cash(runs),
             **({"credit_selection_observed": True} if any(map(review_credit_observed, runs)) else {})}
 
 
 def _settled_included_session(usage: dict, summary: dict, attempts: Any) -> bool:
-    """A booked terminal summary may omit ordinary cash, but not a required bill (USAGE_STORE §4)."""
+    """A booked terminal summary may omit ordinary cash, but not a required bill or settlement (USAGE_STORE §4)."""
     from ouroboros.delegate_custody import is_terminal
+    from ouroboros.delegate_custody_usage import names_paid_service
 
     # Claudexor sets spendEstimated even for a null spend. An unknown attempt can
     # carry the accumulator's initial zero, not an estimated or exact cash amount.
     if (not usage["delegated_run_id"] or not is_terminal({"summary": summary}) or summary.get("contentWithheld")
-            or summary.get("spendUsd") is not None or review_credit_observed(usage)):
+            or summary.get("spendUsd") is not None or usage.get("cost_unsettled") or review_credit_observed(usage)):
         return False
     if attempts is None:
         return True  # legacy summary-only run, nevertheless booked under this run's ID
-    if not isinstance(attempts, list):
-        return False
-    for attempt in attempts:
-        if not isinstance(attempt, dict) or attempt.get("creditAdmissions") not in (None, []):
-            return False
-        basis = attempt.get("processingCostBasis")
-        if isinstance(basis, dict) and basis.get("kind") in ("cash", "paid_credits"):
-            return False  # a paid service basis keeps the missing amount unknown; it is not a bill
-        cash = attempt.get("usageCost")
-        if cash is None:
-            continue
-        if not isinstance(cash, dict) or cash.get("cashKnowledge") not in (None, "unknown"):
-            return False
-        amount = cash.get("cashUsd")
-        if amount is not None and not (cash.get("cashKnowledge") == "unknown" and type(amount) in (int, float) and amount == 0):
-            return False
-    return True
+    # An amount that cannot be read as cash already left the part ``cost_unsettled`` (``disclosed_cost``).
+    return isinstance(attempts, list) and all(isinstance(attempt, dict) for attempt in attempts) and not names_paid_service(attempts)
 
 
 def session_invocation_fields(invocation: Any) -> Tuple[Any, ...]:
@@ -347,7 +357,7 @@ def session_failure_identity(usage: Dict[str, Any]) -> Dict[str, Any]:
     return {key: usage[key] for key in ("provider", "requested_route", "delegated_route", "resolved_model",
                                         "observed_attempt", "claudexor", "review_source_delivery", "attempt_execution",
                                         "cost", "cost_disclosed_usd", "cost_estimated", "cost_final", "cost_partial",
-                                        "credit_selection_observed") if key in usage}
+                                        "cost_included", "credit_selection_observed") if key in usage}
 
 
 def claim_exception_usage(exc: BaseException) -> dict:
@@ -396,6 +406,75 @@ def recovered_producer_usage(payload: dict, invocation: dict | None) -> dict:
                 and (page := prompt_page_delivery(invocation.get("work_order_source_request")))):
             usage["review_source_delivery"] = {**delivery, **page}
     return usage
+
+
+def replayed_producer_usage(payload: dict, reading: dict, booked: Any) -> dict:
+    """The paid producer's own facts of the run whose answer it judged, without the earlier look it no longer owes.
+    That producer may have saved its money before the ledger held it, or before a correction: once the run is ``booked``,
+    the cash of this ``reading`` (what its ledger row says now, ``session_usage_chain``; a row that does not read says
+    ``cost_unread``) replaces the saved one; an unbooked run keeps it. In the continued chain of an older host this run is
+    the last part alone: its cash is replaced there, and the subtotal is counted again beside the runs before it."""
+    kept = {key: value for key, value in payload["usage"].items()
+            if key not in ("earlier_answer_read_pending", "pending_invocation_id")}
+    if booked is None:
+        return kept
+    cash = {key: reading[key] for key in _SESSION_CASH if key in reading}
+    if runs := kept.get("session_usage_events"):
+        return {**kept, **_chain_cash([*runs[:-1], {**_without_cash(runs[-1]), **cash}])}
+    return {**_without_cash(kept), **cash}
+
+
+def collected_run_usage(root: Any, producer: Any, reading: dict, booked: Any, invocation: dict, detail: dict,
+                        read: tuple, wait: Any, *, replayed: bool) -> dict:
+    """What a collected vote says of its run: the own facts of the producer that paid for it (``replayed_producer_usage``).
+    ``replayed``: the text ``read`` is that producer's saved final. Read beside an answer checkpoint instead, it must be
+    the very answer this producer judged (``_judged_receipt``), looked up once nothing of the pair is owed any more. Any
+    other text keeps this ``reading``, and so does a receipt that is gone or damaged: it never holds the vote back. One
+    that does not read now (busy, an I/O error) is read by the next pass. Beside a checkpoint the pass still tries a failed
+    capture of the seat's checking copy again, so that failure is not carried over; an older host's typed ``capture_gap`` is."""
+    from ouroboros.delegate_pending import _retryable_io
+    from ouroboros.evidence_packs import evidence_read_contended
+
+    if not replayed:
+        if not producer or not read[0] or read[1].get("retry") == "transient":
+            return reading
+        try:
+            producer = _judged_receipt(root, producer, invocation, detail, read[0], wait)
+        except Exception as exc:
+            gone = getattr(exc.__cause__, "call_manifest_present", False)  # its manifest reads, but its body is no more
+            if evidence_read_contended(exc) or (_retryable_io(exc) and not gone):
+                raise
+            log.warning("Producer facts of review run %s did not read; its vote keeps this reading", invocation["run_id"], exc_info=True)
+            return reading
+        if not producer:
+            return reading
+    usage = replayed_producer_usage(producer, reading, booked)
+    evidence = usage.get("checking_evidence") or {}
+    if not replayed and evidence.get("status") == "capture_failed" and not evidence.get("capture_gap"):
+        del usage["checking_evidence"]
+    return usage
+
+
+def _judged_receipt(root: Any, producer: dict, invocation: dict, detail: dict, text: str, wait: Any) -> dict | None:
+    """The producer's whole receipt if it judged exactly ``text``, of the same run, START and completion; else None. The
+    projection a ``wait`` carries has no body (``keep_wait_producer``): it opens here, under the manifest that wait verified."""
+    from ouroboros.delegate_output import kept_terminal_identity, terminal_answer_identity
+    from ouroboros.review_seat_outcome import answer_identity, read_review_producer_receipt
+
+    binding, run_id = producer["producer_outcome"]["recovery_binding"], invocation["run_id"]
+    if "message" not in producer:
+        found, pinned = read_review_producer_receipt(root, binding["task_id"], binding["operation_id"]), (wait or {}).get("producer") or {}
+        if not (found and found[0] == pinned.get("suffix")
+                and found[1][2]["manifest_ref"]["sha256"] == pinned.get("manifest_sha256")):
+            return None
+        producer = found[1][1]
+    usage, message = producer["usage"], producer.get("message") or {}
+    judged = usage.get("verdict_provenance") or {}
+    if (usage.get("delegated_run_id") != run_id or binding.get("pending_invocation_id") != invocation.get("invocation_id")
+            or answer_identity(text) != {key: judged.get(f"raw_transcript_{key}") for key in ("sha256", "chars")}):
+        return None
+    stamp = (message.get("earlier_assistant_output") or {}).get("terminal_answer_identity")
+    return producer if kept_terminal_identity(root, run_id, stamp) in ("", terminal_answer_identity(detail, run_id)) else None
 
 
 def pending_custody_facts(state: Any) -> Dict[str, Any]:

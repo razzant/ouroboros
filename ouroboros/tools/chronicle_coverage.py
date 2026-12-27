@@ -11,15 +11,17 @@ imports a writer.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
-from ouroboros.chronicle_store import ChronicleStore, PublishResult, source_time_span, verify_quotes
+from ouroboros.chronicle_store import (ChronicleStore, ChronicleWriteUnconfirmed, PublishResult, is_late_review_mark,
+                                       source_time_span, verify_quotes)
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -327,6 +329,58 @@ def host_stamp(root: Any, task_ids: Iterable[Any], *, rows: Iterable[Any] = ()) 
     from ouroboros.terminal_projection import stamp_facts  # D15->D17 is lazy-only
 
     return {"tasks": list(stamp_facts(root, task_ids, rows=rows).values()), "computed_at": utc_now_iso()}
+
+
+def _source_bytes(ctx: Any, root: Path, ref: Any) -> Tuple[bytes, str]:
+    """A retained source's exact bytes and its header facts; a chat row's address reads the context recorded
+    with that row (``chat_chain.recorded_context``), its provider thread whole. Reads and quote checks
+    share source admission; a reference grants no rights."""
+    from ouroboros.tools.recent_tasks import read_scoped_actor_source  # D15->D05 is lazy-only
+
+    if not isinstance(ref, dict):
+        raise ValueError("source_ref is a retained source reference object")
+    if ref.get("kind") == "chat_row":
+        address, raw = chat_chain.recorded_context(root, ref)
+        return raw, (f"[source {chat_chain.format_address(address)}; recorded with this chat row; {len(raw)} bytes; "
+                     f"sha256 {hashlib.sha256(raw).hexdigest()[:12]}]")
+    raw = read_scoped_actor_source(ctx, root, ref)
+    location = f"; location {ref['location']}" if ref.get("location") else ""
+    return raw, (f"[source {ref.get('path')}; task {ref.get('task_id')}; {len(raw)} bytes; "
+                 f"sha256 {str(ref.get('sha256') or '')[:12]}{location}]")
+
+
+def _unconfirmed_write(ctx: Any, operation: str, exc: ChronicleWriteUnconfirmed, **fields: Any) -> str:
+    return _reply(ctx, {"ok": False, "operation": operation, "reason": "write_unconfirmed", "detail": str(exc),
+                        "record_ids": exc.record_ids, **fields}, code="TOOL_REPORTED_FAILURE",
+                  meta={"operation_outcome": "unknown"})
+
+
+def told_out(root: Path, last: Mapping[str, int], ends: Mapping[str, int]) -> List[str]:
+    """The Projects' rooms among ``last`` (a room: the position of the last row taken there) told to their very last row
+    (``ends``): a Project is one matter, and this is how it most often ends in my memory. Main and places go on."""
+    ended = [room for room, pos in last.items() if room.isdecimal() and room in ends and pos >= ends[room]]
+    projects = memory_inventory.membership_facts(root).project_chat_ids if ended else ()
+    return [room for room in ended if int(room) in projects]
+
+
+def marks_on(store: ChronicleStore, rows: Iterable[Any], records: Iterable[Any], tasks: Iterable[Any],
+             rooms: Iterable[str] = ()) -> List[str]:
+    """The acting marks a page or a telling meets, by id: those whose target it takes (a row, a record or note, a work
+    it tells) and those of ``rooms`` it told out (``told_out``). Kept whole in the record's coverage facts; its receipt
+    names those its reader holds (``memory_fold_receipt.standing_marks``). The host's late reviews are no marks of mine."""
+    rooms = set(rooms)
+    taken = {("chat_row", str(row)) for row in rows} | {("chronicle", str(ident)) for ident in records} | {
+        ("task", str(task)) for task in tasks}
+    key = {"chat_row": "row_sha256", "chronicle": "id", "task": "task_id"}
+    found = []
+    for mark in store.active_marks(None):
+        target = mark.get("target_ref") if isinstance(mark.get("target_ref"), dict) else {}
+        kind = str(target.get("kind") or "")
+        met = kind in key and (kind, str(target.get(key[kind]) or "")) in taken or (
+            mark.get("scope") != "global" and str(mark.get("room_id")) in rooms)
+        if met and not is_late_review_mark(mark):
+            found.append(str(mark["id"]))
+    return found
 
 
 def _quote_resolver(root: Path, lineage: Dict[str, Any],

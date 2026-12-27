@@ -3,7 +3,7 @@
 import { byHandHtml, createHarnessMaintenanceController, currentMissing, maintenanceLatestLine, maintenanceOperationLine,
     maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml,
     wakeWords } from './harness_maintenance.js';
-import { claudexorStatus, familyLabel } from './claudexor_status_store.js';
+import { claudexorStatus, enginePhase, familyLabel } from './claudexor_status_store.js';
 import { daemonAnswered } from './harness_accounts.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { harnessPresentation } from './harness_presentation.js';
@@ -62,7 +62,8 @@ export function modelProgramMarkup(program, view = {}, lead = '', { install = tr
     const pending = Boolean(view.request) || maintenanceOperationPending(operation);
     const action = entry?.actions?.[entry.selection?.path ? 'update' : 'install'];
     const needsUpdate = entry && entry.updateAvailable !== 'no';
-    const disabled = Boolean(view.busy || view.inspectionPending || pending);
+    const held = view.held ? ' disabled' : '';  // the engine takes no press while it recovers
+    const disabled = Boolean(held || view.busy || view.inspectionPending || pending);
     const [verb, press] = entry?.selection?.path ? ['Update', 'latest'] : ['Install', 'install'];
     const readError = view.inspectionError || view.inventoryError;
     const error = view.operationError || readError;
@@ -79,15 +80,15 @@ export function modelProgramMarkup(program, view = {}, lead = '', { install = tr
     const current = pending ? null : currentMissing(view);
     const latest = needsUpdate ? maintenanceLatestLine(entry) : '';
     let button = '';
-    const checkAgain = `<button type="button" class="btn btn-default" data-program-action="inspect"${view.inspectionPending ? ' disabled' : ''}>${view.inspectionPending ? 'Checking…' : 'Check again'}</button>`;
+    const checkAgain = `<button type="button" class="btn btn-default" data-program-action="inspect"${view.inspectionPending ? ' disabled' : held}>${view.inspectionPending ? 'Checking…' : 'Check again'}</button>`;
     // The owner's unresolved press outranks any receipt: the row offers Retry same request, never a Check
     // operation labelled by an older operation's receipt — unless the controller says the resend is unsafe
     // (`retryBlocked`): the press stays on the record, the reason shows and the way on is a read-only Check again.
     const blocked = view.retryBlocked;
     const blockedText = typeof blocked === 'string' ? blocked : (blocked?.reason || '');
     if (view.request && blocked) button = checkAgain;
-    else if (view.request) button = `<button type="button" class="btn btn-default" data-program-action="rejoin"${view.busy ? ' disabled' : ''}>${view.busy ? 'Sending…' : 'Retry same request'}</button>`;
-    else if (pending && (view.operationError || operation?.termination === 'unconfirmed')) button = '<button type="button" class="btn btn-default" data-program-action="rejoin">Check operation</button>';
+    else if (view.request) button = `<button type="button" class="btn btn-default" data-program-action="rejoin"${view.busy ? ' disabled' : held}>${view.busy ? 'Sending…' : 'Retry same request'}</button>`;
+    else if (pending && (view.operationError || operation?.termination === 'unconfirmed')) button = `<button type="button" class="btn btn-default" data-program-action="rejoin"${held}>Check operation</button>`;
     // An operation under way keeps the press it made, disabled, whatever the last read said.
     else if (pending) button = `<button type="button" class="btn btn-default" data-program-action="${press}"${disabled ? ' disabled' : ''}>${verb}</button>`;
     else if (missing) button = (install && current?.installable ? `<button type="button" class="btn btn-default" data-program-action="install"${disabled ? ' disabled' : ''}>Install</button>` : '')
@@ -127,7 +128,7 @@ function syncStatus() {
 function programsController() {
     if (!controller) controller = createHarnessMaintenanceController({
         onChange: () => { for (const view of views) view.render(); syncStatus(); },
-        onSettled: refreshMaintenanceCatalogs,
+        onSettled: refreshMaintenanceCatalogs, store: claudexorStatus,
     });
     return controller;
 }
@@ -225,7 +226,9 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
     // engine ANSWERS (`daemonAnswered`, so a facet that landed outranks a partial refusal of another) and the store
     // carries no live read error behind the row. A `running` an earlier visit left under a transport error is not a
     // serving engine: nothing is drawn from it, and the owner's press says the ordinary start it will actually make.
-    const serving = () => !store.error && daemonAnswered(store.snapshot || {});
+    // An engine that still recovers answers and refuses these reads: its rows wait with it, and `observe` reads after.
+    const recovering = () => !store.error && enginePhase(store.snapshot) === 'recovers';
+    const serving = () => !store.error && daemonAnswered(store.snapshot || {}) && !recovering();
     const missing = (harness) => (serving() ? currentMissing(controller.view(harness)) : null);
     // This family's true pending intent, from the same standing view its row reads: the owner's unresolved press
     // or an operation under way. A family holding it keeps its row, and its independent Connect must not start a
@@ -253,7 +256,7 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
         if (!serving()) {
             const woke = await store.wake();
             if (!woke?.ok) {
-                findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
+                if (!woke?.recovering) findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
                 finding = false; onChange();
                 return;
             }
@@ -261,7 +264,7 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
         await read();
         finding = false; onChange();
     }
-    const controller = createHarnessMaintenanceController({ ...(api ? { api } : {}), visible, onChange,
+    const controller = createHarnessMaintenanceController({ ...(api ? { api } : {}), store, visible, onChange,
         onSettled: (harness, operation) => { void onSettled(harness, operation); void read(); } });
     async function read() {
         if (!serving()) return null;
@@ -326,7 +329,7 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
         }),
         /** One line for the engine's other programs (no subscription family) it lacks or this session installs: each its
          *  own Install, no sign-in or model promised; the press's operation then speaks there. */
-        others() {
+        others({ waitSaid = false } = {}) {
             // Stopped, the engine is asked nothing until the owner's press; a refused inventory keeps the engine's words.
             if (!store.snapshot) return '';  // nothing heard of the engine yet: nothing to say
             const row = (harness, view) => modelProgramMarkup({ harness }, view,
@@ -334,7 +337,7 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
             if (!serving()) {
                 // The deliberate start says what it does: a reading the owner may ask again lives on the answered
                 // engine's own refusal row, never behind a start.
-                const notice = `<div class="agent-other-programs" data-programs-unknown>${programsUnknownHtml({
+                const notice = waitSaid ? '' : `<div class="agent-other-programs" data-programs-unknown>${programsUnknownHtml({ recovering: recovering(),
                     starts: wakeWords(store.snapshot), busy: finding, error: findError })}</div>`;
                 // A stopped engine hides nothing of the owner's own: an unresolved press and an operation under
                 // way keep their row and their receipt.

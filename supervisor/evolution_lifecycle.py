@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from ouroboros.consciousness_authority import consciousness_origin_metadata
 from ouroboros.host_notice import fields, fixed_source, phrase
+from ouroboros.launch_roots import packaged_body
 from ouroboros.cost_projection import honest_cost_pair_amount
 from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
 from ouroboros.outcomes import normalize_outcome_axes
@@ -151,9 +152,12 @@ def _deliver_pending_owner_report() -> None:
 def enqueue_evolution_task_if_needed() -> None:
     """Queue evolution only when idle (no conversation turn holds it), enabled and admitted by the global budget limit.
 
-    Failure and repeat counts are evidence for the mind, never a stop (owner, 2026-11-02)."""
+    Failure and repeat counts are evidence for the mind, never a stop (owner, 2026-11-02). In an installed package a
+    campaign is a checkout's: it and its switch wait there as they are."""
     from supervisor import queue as q
 
+    if packaged_body():  # The checkout that ran the cycle also owns its pending report.
+        return
     q._deliver_pending_owner_report()
     if q.PENDING or q.project_running():
         return
@@ -209,7 +213,7 @@ def enqueue_evolution_task_if_needed() -> None:
     if block:
         q.pause_evolution_campaign("access_light")
         q.disable_evolution_projection()
-        q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_light_notice(),
+        q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_block_notice(),
                            role="system", system_type="evolution_notice")
         return
 
@@ -364,22 +368,35 @@ _LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and need Ac
                      "Choose a higher level in Settings › Permissions and checks and restart Ouroboros.")
 
 
-def evolution_light_notice() -> dict:
-    return fields("evolution_light_mode", template=_LIGHT_MODE_BLOCK)
+PACKAGED_BLOCK = ("Evolution changes Ouroboros's own code. This installation runs from a Python package. "
+                  "To use Evolution, run Ouroboros from a separate source checkout.")
+
+
+def evolution_block_notice() -> dict:
+    """The host notice of ``evolution_block_reason``'s answer."""
+    return (fields("evolution_packaged_body", template=PACKAGED_BLOCK) if packaged_body()
+            else fields("evolution_light_mode", template=_LIGHT_MODE_BLOCK))
 
 
 def evolution_block_reason() -> str:
-    """Refusal message when evolution may not run in the current runtime mode.
+    """Refusal message when evolution may not run in this installation or in its current runtime mode.
 
-    Evolution campaigns are self-modification work, so they require runtime
-    mode ``advanced`` or ``pro``. In ``light`` (conversation-only) mode they are
+    Evolution campaigns are self-modification work, so they require a checkout Ouroboros owns (an installed
+    package has none) and runtime mode ``advanced`` or ``pro``. In ``light`` (conversation-only) mode they are
     hard-blocked before any campaign state, queue entry, or expensive round.
     Consulted at the owner and post-task entry points and idle enqueue; ``worker_assignment`` repeats it.
     Returns ``""`` when evolution is allowed.
     """
     from ouroboros.config import get_runtime_mode
 
+    if packaged_body():
+        return f"🧬 {PACKAGED_BLOCK}"
     return f"🧬 {_LIGHT_MODE_BLOCK}" if get_runtime_mode() == "light" else ""
+
+
+def waits_for_checkout(task: Any) -> bool:
+    """An Evolution cycle in a Python package: no worker takes it here, so its checkout or a Stop ends the wait."""
+    return isinstance(task, dict) and str(task.get("type") or "") == "evolution" and packaged_body()
 
 
 def evolution_stop_notices(outcomes: Dict[str, list[str]]) -> tuple[list[tuple[str, dict]], bool]:
@@ -1447,6 +1464,33 @@ def write_pending_restart_marker(
         **({"evolution_claim": dict(evolution_claim)} if evolution_claim else {}),
     }, trailing_newline=True)
     return path
+
+
+PACKAGE_RESTART_FILE = pathlib.Path("state/package_restart.json")
+
+
+def note_package_restart(drive_root: pathlib.Path, reason: str) -> None:
+    """At the end of a successful drain only. A package has no checkout or change to verify."""
+    if packaged_body():
+        try:
+            atomic_write_json(pathlib.Path(drive_root) / PACKAGE_RESTART_FILE,
+                              {"ts": utc_now_iso(), "reason": reason}, trailing_newline=True)
+        except OSError:
+            log.warning("Could not save the package restart note for Main", exc_info=True)
+
+
+def take_package_restart(drive_root: pathlib.Path) -> Optional[bool]:
+    """None in a checkout. A package spends its own one-shot note even if this start cannot wake Main."""
+    if not packaged_body():
+        return None
+    try:
+        (pathlib.Path(drive_root) / PACKAGE_RESTART_FILE).unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        log.warning("Cannot consume the package restart note; skipping the turn", exc_info=True)
+        return False
+    return True
 
 
 def request_evolution_restart(drive_root: pathlib.Path, tx: Dict[str, Any], log: Any = None,

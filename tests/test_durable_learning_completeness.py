@@ -179,11 +179,11 @@ def test_wake_context_discloses_a_durable_dialogue_gap(tmp_path):
     assert "memory_read(node_id='legacy-b00-rlegacy')" in _story(context)
 
 
-def test_wake_context_lists_every_enabled_standing_schedule_and_discloses_an_omitted_count(tmp_path):
-    """Nine standing schedules all stand, past the bound the one-shots keep; the one-shot past it is counted."""
+def test_wake_context_lists_every_live_schedule(tmp_path):
+    """Nine recurring schedules and nine one-time ones all stand: no bound hides a promise that is still to come."""
     _write_schedules(tmp_path, 9, one_shots=9)
     context = _wake_context(tmp_path)
     runtime = json.loads(context.split("## Runtime context\n\n", 1)[1].split("\n\n## ", 1)[0])
     schedules = runtime["scheduled_tasks"]
     assert [entry["id"] for entry in schedules["standing"]] == [f"schedule-{idx}" for idx in range(9)]
-    assert len(schedules["one_shots"]) == 8 and schedules["omitted_count"] == 1
+    assert [entry["id"] for entry in schedules["one_shots"]] == [f"once-{idx}" for idx in range(9)]

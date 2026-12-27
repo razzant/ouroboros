@@ -11,9 +11,10 @@
  * it. The row keeps its result and Undo after that start; only its "applies when Ouroboros next starts Claudexor" goes.
  * The line also says when the Main model's saved route goes to this source, so a switch turned off does not strand it
  * unsaid. The words are the facts read, never a guess: a status or a list not read, an engine recovering, silent, not
- * running or not managed here is said as such. Before Claudexor is set up the sources read answers an empty list
- * without asking any engine (gateway/models.py), so an empty list counts as "does not offer" only from an engine the
- * status names running.
+ * running or not managed here is said as such; of a recovery the card says only what the switch waits for, as the
+ * page's status line says the recovery itself, and the step in Models, which has no such line, names it. Before
+ * Claudexor is set up the sources read answers an empty list without asking any engine (gateway/models.py), so an
+ * empty list counts as "does not offer" only from an engine the status names running.
  */
 import { fetchJson } from './api_client.js';
 import { interruptedRequestsSentence } from './claudexor_restart.js';
@@ -123,9 +124,13 @@ function engineLine({ desired, daemon, statusError, answer, reading = false, mai
             : fact?.given === false ? 'The running Claudexor was started without it.'
                 : offered === false && state === 'running' ? 'The running Claudexor does not offer it yet.' : '';
     if (phase === 'recovers') {
-        return without ? { tone: 'warn', text: `${without} It is still recovering: when it is ready, restart Claudexor ${above} `
-            + 'to apply it.' }
-            : { tone: 'muted', text: 'Claudexor is still recovering after its start. Its model sources are read here when it is ready.' };
+        if (without) {
+            // Beside each sentence of the status line: a restart applies the choice whenever it comes, and none is needed now.
+            return { tone: 'warn', text: `${without} Restart Claudexor ${above} to apply this choice; that can wait until it has recovered.` };
+        }
+        // The switch itself says how its write ended. Models has no status line, so its step names the recovery.
+        return { tone: 'muted', text: place ? 'Claudexor is still recovering after its start. What it offers is read here once it is ready.'
+            : 'What Claudexor offers is read here once it is ready.' };
     }
     // A restart also cuts off the engine's model requests, counted by the status (`daemon.admission`).
     const cut = place ? '' : interruptedRequestsSentence(daemon.admission?.active?.model, daemon.admission?.queued?.model);

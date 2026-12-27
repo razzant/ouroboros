@@ -358,9 +358,17 @@ class SendRefusals:
             logging.getLogger(__name__).debug("Could not read prepared refused sends", exc_info=True)
 
     def dispatch_observer(self, identity: Tuple[Any, ...], seen: set):
-        """Capture this send's attempt IDs and publish its dispatch facts in observation order."""
+        """Capture this send's attempt IDs and publish its dispatch facts in observation order. A helper's send inside
+        the call (the image caption of a reprepared route) goes with this tracker unbound: ``seen`` keeps its ID for
+        the call's resend decisions, and nothing else counts or publishes it as a send of Main's."""
+        from ouroboros.transcript_prefix import count_dispatch
+        from ouroboros.transport_custody import physical_attempt_tracker
+
         def observed(capture):
             seen.add(capture.attempt_id)
+            if physical_attempt_tracker() is not self:
+                return
+            count_dispatch(self.usage, capture)  # before event delivery: only a sole send measures a history change
             emit_main_call_state(self.event_queue, identity, "dispatched", capture=capture)
             self.dispatched(capture)
 
@@ -500,6 +508,7 @@ class SendRefusals:
     def close(self, error: Any, usage: Dict[str, Any], *, refused_body_ids=()) -> Optional[Dict[str, Any]]:
         """Close the receiver; yield only the comparison its existing event can own, and tell every observed one."""
         from ouroboros.context_view_facts import REFUSED_SENDS_KEY
+        from ouroboros.claudexor_model_source import REPLY_LOST
         from ouroboros.transport_custody import _capture_on_chain
 
         with self._lock:
@@ -509,6 +518,8 @@ class SendRefusals:
                 own = None
             refused, self._refused, self._closed = self._refused, {}, True
         final = refused.pop(own, None) if own else None
+        # A lost whole reply that was asked for again says nothing of its request's size; only one that ends the call does.
+        refused = {at: row for at, row in refused.items() if row.get("notes") != [REPLY_LOST]}
         for counts in refused.values():
             self._log(counts)
         if told := [*refused.values(), *([final] if final else [])]:

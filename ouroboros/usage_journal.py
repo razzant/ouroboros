@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from ouroboros._usage_money import LiteralFloat, amount, durable_literals
 from ouroboros._usage_rows import BINDING_KEYS, _BINDING_CAPS, valid_work_cap
+from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
 from ouroboros.usage_ledger import (
     ARCHIVE_SEGMENT_DIR_REL, LEDGER_REL, QUARANTINE_REL, UsageAccountingError, UsageLedgerCorrupt,
     _SHA256_RE, _number, is_one_shot_kind,
@@ -693,8 +694,8 @@ def legacy_candidates(snapshot: Tuple[list, Dict[str, Any], Dict[str, str]],
 _SETTLEMENT_FIELDS = frozenset({
     "settle_reason", "reason", "cost_usd", "cost_final", "prompt_tokens", "completion_tokens",
     "cached_tokens", "cache_write_tokens", "prompt_cache_ttl", "effort_resolution", "processing", "speed",
-    "service_tier", "cost_basis", "cost_evidence", "input_token_usage", "attempt_execution", "provider_token_receipt",
-    "credit_admissions", "credit_operation_id",
+    "service_tier", "cost_basis", "cost_evidence", "input_token_usage", "provider_token_receipt",
+    *HOST_USAGE_FIELDS,  # credit, native executions and the send facts: known only once the attempt was sent or refused
 })
 _DISPATCH_FIELDS = frozenset({
     "launch_state", "transport_outcome", "candidate_manifest_ref", "local_answer_owner_pid",

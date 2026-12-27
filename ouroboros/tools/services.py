@@ -26,8 +26,8 @@ from ouroboros.observability import read_blob_ref, redact_projection, write_blob
 from ouroboros.secret_masking import redact_known_values
 from ouroboros.platform_layer import (
     bootstrap_process_path,
+    end_held_now,
     kill_process_group_id,
-    kill_process_tree,
     process_group_id,
     request_process_tree_kill,
 )
@@ -65,6 +65,7 @@ from ouroboros.tools.kept_service_outputs import (
     KEPT_DECLARATION, KEPT_DIRECTORY, consume_own_declaration, declare_kept, executor_launch, retire_kept_declaration,
     retire_kept_declarations,
 )
+from ouroboros.workspace_admission import package_git_env
 from ouroboros.workspace_executor import executor_ref_from_ctx
 from ouroboros.workspace_executor import overlay_env, resolve_process_env, service_env
 from ouroboros.workspace_executor import kill_all_services as executor_kill_all_services
@@ -170,10 +171,11 @@ def _baseline_gap_note(outputs, before_outputs) -> str:
 
 
 def _working_tree_changes(cwd: str) -> set[str]:
-    """Git changes at stop, the fact run_command uses to accept a generated repo output."""
+    """What Git lists as changed at stop, the fact run_command uses to accept a generated repo output."""
     from ouroboros.tools.shell import _resolve_git_root, _status_snapshot
 
-    return set(_status_snapshot(_resolve_git_root(pathlib.Path(cwd))))
+    _status_snapshot(_resolve_git_root(pathlib.Path(cwd)), listed := set())  # an unread file or no list proves nothing
+    return listed
 
 
 def _executor_can_run_cwd(ctx: ToolContext, workdir: pathlib.Path) -> bool:
@@ -221,11 +223,15 @@ def _service_diagnostic(record: ServiceRecord, value: Any) -> Any:
 
 
 def _request_stop(record: ServiceRecord) -> None:
-    """Emergency Stop's settle step: one native kill of the recorded group, no table read and no wait."""
-    if record.pgid:
+    """Emergency Stop's settle step: one native kill of the recorded group, no table read and no wait. A held handle
+    answers for that group's number; one given up may be another program's. A Windows tree this does not see end stays
+    owed to the next stop (``windows_tree_owed``)."""
+    if "_ouroboros_group_held" in vars(record.proc):
+        request_process_tree_kill(record.proc)
+    elif record.pgid:
         kill_process_group_id(record.pgid)
-    elif record.proc.poll() is None:
-        kill_process_tree(record.proc)
+    else:
+        end_held_now(record.proc)
 
 
 def _stop_host_record(record: ServiceRecord, *, graceful: bool = True,
@@ -792,7 +798,7 @@ def _start_service(
     # Inside the bound candidate a failure to isolate refuses the start on either backend
     # (the registry types CandidateRefused); it never falls back to the serving environment.
     candidate_env = body_candidate.process_environment(ctx, workdir)
-    service_base_env = candidate_env if candidate_env is not None else _service_env()
+    service_base_env = candidate_env if candidate_env is not None else package_git_env(workdir, _service_env())
 
     log_path, log_fh = open_local_service_log(pathlib.Path(ctx.drive_root), task_id, service_name, scope_marker,
                                               keep_alive=keep_alive)
@@ -806,6 +812,7 @@ def _start_service(
         # session scope: they outlive their task on purpose, but a later server
         # generation still reaps them (no permanent orphans).
         from ouroboros.process_custody import spawn_supervised
+        from ouroboros.tools.shell_process import contained_popen
 
         proc = spawn_supervised(
             [str(part) for part in cmd],
@@ -824,7 +831,7 @@ def _start_service(
             env={**scoped_child_env(
                 overlay_env(apply_env_path_prepend(service_base_env, active_node_resolution(ctx)), env), scope_target),
                 scope_marker: SCOPE_VALUE},
-            scope_marker=scope_marker,
+            scope_marker=scope_marker, contain=contained_popen,
         )
         log_fh.close()
     except OwnerPauseRefused as exc:
@@ -1358,6 +1365,10 @@ def kill_all_services(
         stopped.extend(executor_kill_all_services(drive_root, wait=wait, durable=durable))
     except Exception:
         pass
+    if not wait:
+        from ouroboros.held_launches import note_asked_trees
+
+        note_asked_trees([(record.drive_root, record.proc) for record in records])
     if wait and drive_root is not None and stopped:
         try:
             append_jsonl(pathlib.Path(drive_root) / "logs" / "events.jsonl", {

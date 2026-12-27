@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import context_fit as cf, memory_floor as mf, memory_forms, memory_reading as reading, memory_view as mv
-from ouroboros.chat_chain import row_address
+from ouroboros.chat_chain import full_address, row_address
 from ouroboros.chronicle_import import row_lineage
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.held_notes import HeldNoteSection
@@ -93,7 +93,7 @@ def reached(ctx, line):
     """What the readers a count line prints lead to, each called as printed: a range, or the directory and the rooms it names."""
     found = set()
     for room, first, last in re.findall(r"memory_read\(room_id='([^']+)'(?:, rows=true, from='([^']+)', to='([^']+)')?\)", line):
-        rooms = {room: {"from": first, "to": last}} if first else {
+        rooms = {room: {"from": full_address(ctx.drive_root, first), "to": full_address(ctx.drive_root, last)}} if first else {
             each: {} for each in re.findall(r"memory_read\(room_id='(-?\d+)', rows=true\)", _memory_read(ctx, room_id=room))}
         for each, bounds in rooms.items():
             found |= rows_read(ctx, each, bounds)
@@ -105,14 +105,15 @@ def test_hundreds_of_standing_messages_end_no_start_and_each_is_read_by_the_line
     rooms = install(tmp_path)
     home, chats = {"this room": ("1", ["1"]), "other rooms": ("1", [rooms["alpha"], rooms["beta"]])}.get(
         where, (rooms["alpha"], [rooms["alpha"]]))
-    his, last = said(tmp_path, chats, 450, told=where.endswith("told them")), newest(tmp_path, home, "And today, please.")
+    many = 600 if where in ("this room", "a project") else 450  # a short answer beside its id is a short line
+    his, last = said(tmp_path, chats, many, told=where.endswith("told them")), newest(tmp_path, home, "And today, please.")
     snapshot, plan, text = start(tmp_path, home)
-    lines = [line for line in text.split("\\n") if re.search(r"(^|: )450 ", line)]
+    lines = [line for line in text.split("\\n") if re.search(rf"(^|: ){many} ", line)]
     assert len(lines) == 1, [line[:200] for line in lines]
     assert {_addr(row) for row in his} <= reached(ctx_for(tmp_path, "reader01"), lines[0])
-    assert last["text"] in text and str(row_address(last)["row_sha256"])[:12] in text  # after my last reply: whole
+    assert last["text"] in text and shared.short(tmp_path, last) in text  # after my last reply: whole
     note = text.split("### Physical floor", 1)[1]
-    assert re.search(r"1 lines/45\d sources", note) and "owner addresses" not in note  # the floor note counts them, once
+    assert re.search(rf"1 lines/{many // 10}\d sources", note) and "owner addresses" not in note  # the floor note counts them, once
 
 
 def test_the_one_line_counts_a_conversation_the_walk_had_left_standing_too(tmp_path):
@@ -125,7 +126,7 @@ def test_the_one_line_counts_a_conversation_the_walk_had_left_standing_too(tmp_p
     memory_forms.take_last_forms(table.last, taken, price(taken.level(memory_forms.LADDER)) - 1,
                                  lambda chosen: chosen.level(memory_forms.LADDER), price, set())
     text = mv.render_room(snapshot, taken.level(memory_forms.LADDER))
-    assert "40 messages of my human's I have not told, 2 rooms" in text and "(words, 500 chars" not in text
+    assert "40 messages of my human's I have not told, 2 rooms" in text and "(500 chars" not in text
 
 
 def test_a_count_no_shorter_than_the_words_it_replaces_is_given_back(tmp_path, monkeypatch):
@@ -222,7 +223,7 @@ def test_a_targets_number_never_counts_them(tmp_path):
     _snapshot, plan, text = start(tmp_path, "1", 1_000_000)
     level, stages = mf.kept_level(_snapshot, plan.projection(plan.initial_mode).memory_facts), mf._elements(_snapshot).stages
     assert plan.initial_mode == "nano" and "window_count" not in {stages[step, ident] for step, ids in level.addressed for ident in ids}
-    assert all(_addr(row) in text for row in his if row["chat_id"] != 1)
+    assert all(shared.short(tmp_path, row) in text for row in his if row["chat_id"] != 1)
 
 
 def test_what_stands_by_count_is_read_by_nobody_and_closes_nothing(tmp_path):
@@ -253,21 +254,21 @@ def test_a_held_note_steps_to_its_reader_before_any_message_goes_by_count(tmp_pa
     rooms = install(tmp_path)
     said(tmp_path, [rooms["alpha"], rooms["beta"]], 110)
     text = start(tmp_path, "1", notes=(held_note(10_000),))[2]
-    assert "Head omitted at the physical window's emergency floor" in text and text.count("(words, 500 chars)") == 36 and not by_count(text)
+    assert "Head omitted at the physical window's emergency floor" in text and text.count("(500 chars)") == 36 and not by_count(text)
 
 
 @pytest.mark.parametrize("density", [0.97, 1.02], ids=["it admits the addresses", "it refuses them"])
 def test_a_local_start_asks_its_servers_exact_count_before_any_message_goes_by_count(routes, monkeypatch, tmp_path, density):  # noqa: F811
     """The estimate refuses the view with its addresses by some hundred tokens (owner, 15.11 and 28.11)."""
     rooms = install(tmp_path)
-    said(tmp_path, [rooms["alpha"], rooms["beta"]], 360)
+    said(tmp_path, [rooms["alpha"], rooms["beta"]], 500)
     _instance(monkeypatch, _exact(_uniform(counted := [], density), window=80_000), window=80_000)
     core = core_for(tmp_path, MAIN_TASK)
     plan = _start(_env(core), core, MAIN_TASK, routes[0], tools=scale.tools())()
     shown, text = plan.projection("nano"), _flat(plan.messages_for("nano"))
     assert len(counted) == 1 and shown.user_content_json is None
-    assert (by_count(text), text.count("(words, 500 chars)"), "exact_view_tokens" in shown.memory_facts) == (
-        ([], 120, True) if density < 1 else ([360], 0, False))
+    assert (by_count(text), text.count("(500 chars)"), "exact_view_tokens" in shown.memory_facts) == (
+        ([], 166, True) if density < 1 else ([500], 0, False))
 
 
 @pytest.mark.parametrize("mode", ["nano", "max"])
@@ -315,14 +316,18 @@ def test_the_groups_go_one_after_another_and_only_until_the_start_fits(tmp_path)
         (shown := text(window)) and "60 messages by count" not in shown))]  # it holds every address
     shown = text(least - 300)
     assert "Head omitted" in shown and "60 messages by count" in shown and not by_count(shown)
-    assert shown.count("(words, 500 chars)") >= 66 and "yes, go" in shown.split("## This room", 1)[1]
+    assert shown.count("(500 chars)") >= 66 and "yes, go" in shown.split("## This room", 1)[1]
+
+
+WINDOWS = {250: 84_000, 450: 81_000}  # the smallest frames that hold so many addresses, to a few hundred tokens
 
 
 def turn(routes, monkeypatch, root, many, tokens, rows=(), answer=None, **change):  # noqa: F811
     """A turn of Main through the product's own loop on a local stub: ``(what its start showed, each request it sent)``.
     ``rows``: what stands after the start already; ``answer``: the stub's (``_served_task``)."""
     _one_notice(monkeypatch)
-    rooms, task, window = install(root), {**MAIN_TASK, "type": "task", "text": "Continue in this room."}, 88_000
+    rooms, task = install(root), {**MAIN_TASK, "type": "task", "text": "Continue in this room."}
+    window = WINDOWS[many]
     said(root, [rooms["alpha"], rooms["beta"]], many)
     env = SimpleNamespace(drive_root=root, repo_dir=root / "repo")
     env.repo_dir.mkdir()
@@ -343,7 +348,7 @@ def test_a_first_send_its_server_refuses_goes_out_again_with_the_count(routes, m
     density, plain = [], _uniform([], 1.0)
 
     def tokens(payload):
-        density[:] = density or [(88_000 - 8_192 + over) / plain(payload)]
+        density[:] = density or [(WINDOWS[250] - 8_192 + over) / plain(payload)]
         return round(plain(payload) * density[0])
     planned, [sent] = turn(routes, monkeypatch, tmp_path, 250, tokens)
     assert not by_count(planned) and by_count(sent) == [250]
@@ -375,13 +380,13 @@ def test_nanos_own_frame_pays_a_refusal_before_any_message_goes_by_count(tmp_pat
     """A work in Low that its server refused steps to Nano in its last step: the shorter tool list saves what was asked."""
     rooms = install(tmp_path)
     said(tmp_path, [rooms["alpha"], rooms["beta"]], 450)
-    _snapshot, plan, _text = start(tmp_path, "1", 142_000, mode="low")
+    _snapshot, plan, _text = start(tmp_path, "1", 138_000, mode="low")
     rows = [*plan.messages_for("low"), {"role": "assistant", "content": "Working."}, {"role": "user", "content": "x" * 230_000}]
     moved = plan.reproject_for_route(window_tokens=plan.window_tokens, known_window=True, admitted=True, ratio=1.0, start_mode="low",
         output_reserve=plan.output_reserve_tokens, tool_schemas=scale.tools(), nano_tools=scale.tools()[:1], current_messages=rows,
         refused_tokens=1_000, last_forms=True)
     text = _flat(moved.reproject_transcript(rows, moved.initial_mode))
-    assert (plan.initial_mode, moved.initial_mode, by_count(text), text.count("(words, 500 chars)")) == ("low", "nano", [], 150)
+    assert (plan.initial_mode, moved.initial_mode, by_count(text), text.count("(500 chars)")) == ("low", "nano", [], 150)
 
 
 @pytest.mark.parametrize("asked", [False, True], ids=["an output nobody asked a size for", "a passage I asked for"])
@@ -396,4 +401,4 @@ def test_a_result_the_window_cannot_hold_yields_and_no_message_goes_by_count(rou
     planned, sent = turn(routes, monkeypatch, tmp_path, 250, _uniform([], 1.0), **(
         {"answer": answer} if asked else {"rows": _tool(text=LINE * 500)}))  # the count could have held this one
     assert len(sent) == 1 + asked and LINE[:-1] not in sent[-1] and not by_count(sent[-1])
-    assert planned.count("(words, 500 chars)") == sent[-1].count("(words, 500 chars)") == 83
+    assert planned.count("(500 chars)") == sent[-1].count("(500 chars)") == 83

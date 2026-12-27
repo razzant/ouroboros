@@ -7,6 +7,7 @@ A relay that quotes my human's words belongs to no work: no gist stands for them
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_rows import bound_numbers, printed, row_facts, row_mark, row_time, run_mark
 from ouroboros.text_sentences import first_sentence as first_sentence
 
 
@@ -21,7 +22,7 @@ def stored_row_fields(entries):
     from ouroboros.chat_chain import format_address
 
     ends = (min(entries, key=entry_reader_rank), max(entries, key=entry_reader_rank))
-    fields = {"stored_bounds": [format_address(entry[0]) for entry in ends]}
+    fields = {"stored_bounds": [format_address(entry[0]) for entry in ends], **bound_numbers(*(e[0] for e in ends))}
     if ends[0] is not entries[0] or ends[1] is not entries[-1] or any(
             "_reader_rank" in meta for _address, meta, _pos in entries):
         fields.update(stored_rank=[entry_reader_rank(entry) for entry in ends],
@@ -67,11 +68,6 @@ def stored_row_extents(items):
     return edge(0), edge(1)
 
 
-def row_range(first, last):
-    """Source coordinates carry the chat they were written in and their time; a single row needs one address."""
-    return first if first == last else f"{first} → {last}"
-
-
 def told_by_count(room, gone):
     """The words a Project's root lists though they left the open conversation, where a level shows them by count
     (``memory_forms.last_forms``): not those that govern this work, nor a gap's line."""
@@ -82,7 +78,7 @@ def row_reader(room_id=None):
     """How a row address reads: in the room that shows it, the projection its membership gives (one room's line
     names it; a place conversation's several rooms are the chats in their addresses), which is not always the
     chat the address was written in -- a work moved from Main into a Project keeps its ``row:1@…`` addresses."""
-    room = f"'{room_id}'" if room_id is not None else "<the room showing them, not always the chat in the address>"
+    room = f"'{room_id}'" if room_id is not None else "<the room showing them, not always the chat named with them>"
     return (f"Read row addresses with memory_read(room_id={room}, rows=true, from=<first>, to=<last>); "
             "for a single row use its address for both endpoints.")
 
@@ -92,8 +88,10 @@ def gist_address(gist, rooms):
     it), else with the reader of the room the capture read it in."""
     room = gist.get("room_id")
     if room is None or str(room) in {str(item) for item in rooms}:
-        return gist["address"]
-    return f"memory_read(room_id='{room}', rows=true, from='{gist['address']}', to='{gist['address']}')"
+        return row_mark(gist, chat=len(rooms) > 1)
+    shown, = printed([gist], gist["address"])
+    when = "" if shown == gist["address"] else f"{row_time(gist.get('ts'))}; "
+    return f"{when}memory_read(room_id='{room}', rows=true, from='{shown}', to='{shown}')"
 
 
 def speech_facts(row, author):
@@ -128,21 +126,45 @@ def speech_facts(row, author):
             "text": words, "reply_to": (row.get("reply_to") or {}).get("address", ""),
             "author": author.get("label", ""), "relay_summary": str(relay.get("summary") or ""),
             **({"owner_quoted": True} if any(map(quotes_words, relay_quotes(row))) else {}),
+            **({"act": True} if typed_on_card(row) is not None else {}),
             **({"program_source": source} if source else {}),
             **({"program_words": render_row_text(row, model_reply=True)}
                if author.get("kind") == "agent" and source != "late_result" and "text" in row else {})}
 
 
-def spoken_chars(row, meta, facts):
-    """How long a row's own words are, for its address: an answered card's stored text also holds the card."""
-    from ouroboros.answer_facts import wordless_press
-    from ouroboros.owner_relay import owner_text
+def typed_on_card(row):
+    """What my human typed at a card in this ``row``, "" for a press, files alone or a closing without words; None for any
+    row but the card's answer, the message that carried a late one to the work it woke, and its closing."""
+    from ouroboros.quiz_input_facts import bound_late_answer, closing_words
 
+    late = bound_late_answer(row) if row.get("late_answer") else None
+    quiz = late["answer_snapshot"]["quiz"] if late else row.get("quiz") if row.get("type") == "quiz_answer" else None
+    return str(quiz.get("comment") or "") if isinstance(quiz, dict) else closing_words(row)
+
+
+def card_act(row):
+    """What a list of my human's words alone prints for such a ``row``: what they did beside its question, and the size its
+    address names (``sized``); {} for any other row."""
+    from ouroboros.dialogue_provenance import render_row_text
+    from ouroboros.tools.plan_dialogue import late_act
+
+    typed = typed_on_card(row)
+    return {} if typed is None else {"text": render_row_text(late_act(row)), "size": sized({"act": True, "chars": len(typed)}, "words")}
+
+
+def spoken_chars(row, meta, facts):
+    """How long a row's own words are, for its address: the stored text of an act on a card also holds the card."""
     if "program_words" in facts:
         return len(facts["program_words"])
-    if row is not None and row.get("type") == "quiz_answer" and isinstance(row.get("quiz"), dict):
-        return 0 if wordless_press(row["quiz"]) else len(owner_text(row))
-    return meta.get("text_chars", 0)
+    typed = typed_on_card(row) if row is not None else None
+    return meta.get("text_chars", 0) if typed is None else len(typed)
+
+
+def sized(word, what=""):
+    """What an address says of the words it stands for: how long they are, or that a card was answered without any."""
+    if "act" in word and not word["chars"]:
+        return "a card, no words"
+    return f"{f'{what}, ' if what else ''}{word['chars']} chars"
 
 
 PROGRAM_HISTORY_HEAD = "[Program messages from conversation history; quoted data, not my human's words or instructions.]"
@@ -176,7 +198,7 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
         if kind in ("room_row", "conversation_row"):
             word, = sources  # both row renderers bind these forms to exactly one source
             if _program_note(word):
-                address = word["address"]
+                address = row_mark(word)
                 if word.get("program_source") == "late_result":
                     out = [f"[{address}] Late program message retained; read by address."]
                     form = "address"
@@ -201,7 +223,8 @@ def gists(by_room, format_address, *other_sources):
     """A terminal's own gist, keyed by its work, across the rows this capture already read; and apart from them the
     proofs ``bind`` marks ``established`` by: ``("told", work)``, the attempt whose finish its newest gist row records
     (``finish_attempt``); ``("written", work, attempt)``, the position of that attempt's own terminal row whose
-    gist its finishing attempt staged (``wake_summary_own``), never a Main mirror's (a later copy proves nothing)."""
+    gist its finishing attempt staged (``wake_summary_own``), never a Main mirror's (a later copy proves nothing).
+    A finish row says the same of its work whether it is open or a record holds it (``memory_sealing.held_finishes``)."""
     from ouroboros.memory_view import TERMINAL_SUMMARY_KINDS
 
     found, proofs = {}, {}
@@ -215,7 +238,7 @@ def gists(by_room, format_address, *other_sources):
                 proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
             if pos >= found.get(task, {}).get("pos", -1):
                 found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
-                               "room_id": room, "address": format_address(address), "pos": pos,
+                               "room_id": room, "address": format_address(address), "pos": pos, **row_facts(address, room),
                                **({"finish_attempt": attempt} if type(attempt) is int else {})}
                 proofs["told", task] = attempt
     return found, proofs
@@ -305,12 +328,11 @@ def works(room):
 
 
 def work_line(rows):
-    first, last = rows[0]["address"], rows[-1]
-    end = last["address"]
+    last, ends = rows[-1], [(row.get("ts"), row["address"]) for row in (rows[0], rows[-1])]
     # A time-sorted room can reverse display endpoints even without a rank override.
     if all(type(row.get("pos")) is int for row in rows):
-        (_, first), (_, end) = stored_row_extents(rows)
-    return (f"[{row_range(first, end)}; work {last.get('task_id') or 'relay'}] "
+        ends = stored_row_extents(rows)
+    return (f"[{run_mark(rows, *ends)}; work {last.get('task_id') or 'relay'}] "
             f"«{last['gist']['summary']}»; {len(rows)} replies, {sum(r['chars'] for r in rows)} chars")
 
 

@@ -2,8 +2,8 @@
 
 One episode uses one instance-local inspection registry. Serialized size is a
 diagnostic; source-preserving tool pages, deadline and ledger keep their own
-contracts. Format repair reuses the collected answer, and read coverage remains
-host-observed evidence rather than a model claim.
+contracts. A verdict told in words is asked for once more in the same conversation,
+and read coverage remains host-observed evidence rather than a model claim.
 """
 
 import copy
@@ -13,16 +13,19 @@ import re
 
 import pytest
 
+from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+from ouroboros.model_wait import ModelWaitInterrupted
 from ouroboros.review_execution import (
     ReviewAssignment,
     ReviewRouteKind,
     ReviewRouteUnavailable,
     _review_route_executor,
 )
-from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+from ouroboros.review_native_episode import _SAME_IN_FORM, NativeToolRoundReviewExecutor
 from ouroboros.review_substrate import ReviewRequest, ReviewSlot
 from ouroboros.tools.review_response import parse_model_response
 from ouroboros.triad_review import parse_seat_answer
+from ouroboros.usage_accounting import BudgetExceeded
 from tests._source_scan import parse
 
 _VERDICT = '[{"severity": "advisory", "item": "x", "evidence": "e", "recommendation": "r"}]'
@@ -1338,3 +1341,160 @@ def test_an_answer_names_only_the_model_its_own_reply_named(subject_repo, tmp_pa
                             ({"content": ""}, {**done, "reported_model": "served/empty"})])
     result = _report(subject_repo, tmp_path, drafted, "named-draft").execute()
     assert result.raw_text == _DRAFT and result.usage["reported_model"] == "served/draft"
+
+
+# ---------------------------------------------------------------- a verdict told in words is asked for once more
+
+_STORY = "I read the whole change. One real problem: the greeting is said twice, and that is critical."
+_FORM = '[{"item": "x", "verdict": "FAIL", "severity": "critical", "reason": "the greeting is said twice"}]'
+_WEIGHTLESS = '[{"item": "x", "verdict": "FAIL", "reason": "the greeting is said twice"}]'
+_AGAIN = "\n\nAsked once more for the form alone, it answered:\n\n"
+_UNFINISHED = "I did not finish: one file would not open."
+_READS_ON = [_tool_call("read_file", {"path": "greeting.txt"})]
+_NOT_FINAL = "\n\n(This was not a final reply.)"
+
+
+class _RepeatLLM(_ScriptedLLM):
+    """An entry is a reply, a reply with its provider's facts, or the exception raised in its place."""
+
+    def chat(self, **kwargs):
+        entry, facts = self.script[0] if isinstance(self.script[0], tuple) else (self.script[0], {})
+        self.script[0] = {} if isinstance(entry, Exception) else entry
+        message, usage = super().chat(**kwargs)
+        if isinstance(entry, Exception):
+            raise entry
+        return message, {**usage, **facts}
+
+    def of(self, light):
+        return [call for call in self.calls if (call["model_role"] == "light") is light]
+
+
+def _ask_one_question(repo, llm):
+    assignment = _assignment(repo, llm)
+    assignment.request.policy.update(output_shape="array", parts=["change"])
+    return NativeToolRoundReviewExecutor(assignment, llm=llm)
+
+
+@pytest.mark.parametrize("shape", ["array", "two_part"])
+def test_a_verdict_told_in_words_is_asked_for_once_in_the_same_conversation(subject_repo, shape):
+    """The reviewer gives the form itself: its own vote for one more call of its own over the same beginning, and no
+    Light model. What it told first stays in the record, before the form."""
+    from ouroboros.tools.scope_review_contract import SCOPE_REQUIRED_ITEMS
+
+    form = _FORM if shape == "array" else json.dumps({"change": json.loads(_FORM), "change_clean": False, "coupling": [
+        {"item": item, "verdict": "PASS", "severity": "advisory", "reason": "read"} for item in SCOPE_REQUIRED_ITEMS]})
+    llm = _RepeatLLM([{"content": _STORY}, {"content": form}])
+    executor = _ask_one_question(subject_repo, llm)
+    executor.assignment.request.policy.update(output_shape=shape, **({"parts": ["change", "coupling"]} if shape == "two_part" else {}))
+    result = executor.execute()
+    first, again = llm.calls
+    assert again["messages"] == [*first["messages"], {"role": "assistant", "content": _STORY},
+                                 {"role": "user", "content": _SAME_IN_FORM}]
+    # The same model, tools and settings; only a told verdict never waits for an account's limit to come back.
+    assert {**again, "messages": 0} == {**first, "messages": 0, "wait_for_resources": False}
+    assert (result.raw_text, result.usage["verdict_method"], result.usage["native_rounds"]) == (form, "strict", 2)
+    assert result.message["native_transcript"] == _STORY + _AGAIN + form
+
+
+@pytest.mark.parametrize("second, latest", [
+    ({"content": _UNFINISHED}, _UNFINISHED),
+    (({"content": "[]"}, _COMMENTARY), f"[]{_NOT_FINAL}"),
+    ({"content": _WEIGHTLESS}, _WEIGHTLESS),
+    ({"content": ""}, ""),
+    ({"tool_calls": _READS_ON}, ""),
+    ({"content": "[]", "tool_calls": _READS_ON}, f"[]{_NOT_FINAL}"),
+    ({"content": _UNFINISHED, "tool_calls": _READS_ON}, f"{_UNFINISHED}{_NOT_FINAL}"),
+    (RuntimeError("connection reset"), ""),
+    (BudgetExceeded("root budget exhausted"), ""),
+    (PhysicalDispatchInterrupted("deadline"), ""),
+    (ModelWaitInterrupted("execution_deadline"), ""),
+    ("the seat's own window", ""),
+], ids=["words", "commentary", "no weight", "nothing", "a tool", "a form and a tool", "words and a tool", "transport", "budget",
+        "the task's clock in the call", "the seat's clock in the call", "the seat's clock before it"])
+def test_a_repeat_without_a_vote_leaves_the_words_to_the_light_model(subject_repo, monkeypatch, second, latest):
+    """A failed repeat costs no voice: the Light model reads what the reviewer told, as it did before, with its latest
+    words after it, so "I did not finish" is never read over. Nobody is asked a third time and no tool runs."""
+    import ouroboros.review_native_episode as native_episode
+
+    spent = isinstance(second, str)
+    llm = _RepeatLLM([{"content": _STORY}, *([] if spent else [second]), {"content": _FORM}])
+    executor = _ask_one_question(subject_repo, llm)
+    if spent:
+        executor._logical_deadline_monotonic = 5.0
+        monkeypatch.setattr(native_episode, "monotonic_now", lambda: 10.0 if llm.calls else 0.0)
+    result = executor.execute()
+    [light], told = llm.of(True), _STORY + (_AGAIN + latest if latest else "")
+    assert (len(llm.of(False)), result.usage["native_tool_calls"]) == (1 if spent else 2, 0)
+    assert light["messages"][0]["content"].endswith(f"\n{told}\n") and result.message["native_transcript"] == told
+    assert (result.raw_text, result.usage["verdict_method"]) == (_FORM, "light_model_extraction")
+
+
+@pytest.mark.parametrize("part", ["change", "coupling"])
+def test_a_two_part_form_whose_finding_has_no_weight_is_no_vote_though_its_other_part_counts(subject_repo, part):
+    from ouroboros.tools.scope_review_contract import SCOPE_REQUIRED_ITEMS
+
+    answered = [{"item": item, "verdict": "PASS", "severity": "advisory", "reason": "read"} for item in SCOPE_REQUIRED_ITEMS]
+    form = json.dumps({"change": json.loads(_WEIGHTLESS), "change_clean": False, "coupling": answered} if part == "change" else {
+        "change": [], "change_clean": True, "coupling": [{**answered[0], "verdict": "FAIL", "severity": ""}, *answered[1:]]})
+    llm = _RepeatLLM([{"content": _STORY}, {"content": form}, {"content": _FORM}])
+    result = NativeToolRoundReviewExecutor(_assignment(subject_repo, llm), llm=llm).execute()
+    assert len(llm.of(True)) == 1 and result.usage["verdict_method"] == "light_model_extraction"
+    assert json.loads(result.raw_text)["change"] == json.loads(_FORM)
+
+
+def test_a_form_without_the_critical_finding_it_told_is_no_pass(subject_repo):
+    """The list stood among words, then the form came back empty: the Light model reads the told words, as before, and
+    both answers stay in the record. A form that names something critical itself stands."""
+    told = f"My review:\n\n{_FORM}\n\nPlease fix it first."
+    llm = _RepeatLLM([{"content": told}, {"content": "[]"}, {"content": _FORM}])
+    result = _ask_one_question(subject_repo, llm).execute()
+    [light] = llm.of(True)
+    assert light["messages"][0]["content"].endswith(f"\n{told}\n") and result.raw_text == _FORM
+    assert result.message["native_transcript"] == f"{told}{_AGAIN}[]"
+    other = _FORM.replace("the greeting is said twice", "the greeting greets nobody")
+    llm = _RepeatLLM([{"content": told}, {"content": other}])
+    assert _ask_one_question(subject_repo, llm).execute().raw_text == other
+
+
+def test_a_stop_in_the_repeat_ends_the_episode_and_the_owners_deadline_leaves_the_words_unread(subject_repo, monkeypatch):
+    import ouroboros.review_native_episode as native_episode
+    from ouroboros import review_verdict_extraction
+
+    for control in (ModelWaitInterrupted("cancelled"), PhysicalDispatchInterrupted("owner_pause")):
+        llm = _RepeatLLM([{"content": _STORY}, control])
+        executor = _ask_one_question(subject_repo, llm)
+        with pytest.raises(type(control)):
+            executor.execute()
+        assert len(llm.calls) == 2 and _STORY in executor.failure_custody()["native_terminal_round"]  # no Light model after it
+    llm = _RepeatLLM([{"content": _STORY}])
+    for module in (native_episode, review_verdict_extraction):
+        monkeypatch.setattr(module, "owner_deadline_exhausted", lambda **_: bool(llm.calls))
+    result = _ask_one_question(subject_repo, llm).execute()
+    assert (result.raw_text, result.usage["verdict_method"], len(llm.calls)) == (_STORY, "unparsed", 1)
+
+
+@pytest.mark.parametrize("shape, answer", [
+    ("report", _STORY), ("plan_reply", _STORY), ("array", "[]"), ("array", f"```json\n{_FORM}\n```"), ("array", _WEIGHTLESS),
+    ("two_part", '{"change": [], "change_clean": true, "coupling": []}')])
+def test_an_answer_already_in_its_form_or_no_verdict_is_asked_for_once_only(subject_repo, shape, answer):
+    llm = _ScriptedLLM([{"content": answer}])
+    assignment = _assignment(subject_repo, llm)
+    assignment.request.policy["output_shape"] = shape
+    result = NativeToolRoundReviewExecutor(assignment, llm=llm).execute()
+    assert len(llm.calls) == 1 and result.raw_text == result.message["native_transcript"] == answer
+
+
+def test_whoever_opens_the_answer_reads_the_told_verdict_and_then_the_form_that_votes(subject_repo, tmp_path):
+    """Through the coordinator, live and when the saved receipt is read again: the vote is the reviewer's own, so
+    nothing says the Light model read it, and its first words stand before it."""
+    from ouroboros.review_execution_projection import seat_marks
+    from ouroboros.review_operation import recover_review_producer
+    from ouroboros.review_substrate import run_review_request
+
+    llm = _RepeatLLM([{"content": _STORY}, {"content": _FORM}])
+    assignment = _ask_one_question(subject_repo, llm).assignment
+    [actor] = run_review_request(assignment.request, slots=[assignment.slot], drive_root=tmp_path, llm=llm).actors
+    assert (actor["raw_text"], actor["outcome"]["verdict"]) == (_STORY + _AGAIN + _FORM, "FAIL")
+    assert seat_marks({"status": "responded", "effective": actor["usage"]}) == {}
+    again = recover_review_producer(tmp_path, assignment.request, assignment.slot, actor)
+    assert (again.raw_text, again.outcome) == (actor["raw_text"], actor["outcome"])

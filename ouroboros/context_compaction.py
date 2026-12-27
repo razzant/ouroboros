@@ -175,7 +175,7 @@ def _summary_projection(value: Any) -> Any:
             ).strip()
             if not descriptor:
                 raise _UnsafeVisual("image/base64 content has no safe textual descriptor")
-            return {"type": "image_descriptor", "text": descriptor}
+            return {"type": "image_descriptor", "text": descriptor, **({"original": path} if (path := value.get("_source_path")) else {})}
         projected: Dict[str, Any] = {}
         for key, item in value.items():
             if str(key) == "_context_capsule" or custody_private_key(key):
@@ -395,11 +395,15 @@ def _plain_text(content: Any) -> Optional[str]:
 
 def _is_dialogue_prose_row(message: Any) -> bool:
     """A completed single prose row whose source text shows words (``_visible_row``; a lane's display projection stands
-    for its bytes): the assistant's own reply or a host prose row. Never a row with tool protocol, native or non-text
-    blocks, or host-typed keys. ``role=user`` is not authorship: callers exclude owner words by typed provenance."""
+    for its bytes): the assistant's own reply, a host prose row, or pictures a tool attached, which their captions tell.
+    Never a row with tool protocol, native or other non-text blocks, or host-typed keys. ``role=user`` is not authorship:
+    callers exclude owner words by typed provenance."""
+    from ouroboros.context_renewal import _image_attachment
     from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY as ECHO  # host-only, never shown; raw_sha keeps it
     if not isinstance(message, Mapping) or message.get(HOST_CONTEXT_KIND_KEY) == PROGRAM_HISTORY_KIND:
         return False
+    if _image_attachment(message):
+        return True
     role = str(message.get("role") or "")
     allowed = {"assistant": _ASSISTANT_PROSE_KEYS | {DISPLAY_KEY, ECHO}, "user": _PLAIN_ROW_KEYS}.get(role, frozenset())
     if role == "user" and message.get(HOST_CONTEXT_KIND_KEY) == "ouroboros_context_facts":
@@ -586,14 +590,10 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]], *, canonical: bool = Fa
 
 
 def exposed_context_units(messages: list, physical_messages: list) -> Tuple[Dict[str, str], ...]:
-    """Exact canonical source identities whose complete contents reached the wire."""
-    return exposed_context_units_from_atoms(messages, _source_atoms(physical_messages))
-
-
-def exposed_context_units_from_atoms(messages: Sequence[Mapping[str, Any]], atoms: Mapping[str, int]) -> Tuple[Dict[str, str], ...]:
-    """Prove dialogue units by a send's unordered text, calls and results (``model_send_seal.prove_shown_units``)."""
+    """Exact canonical source identities whose complete contents reached the wire, proved by a send's unordered text,
+    calls and results (``model_send_seal.prove_shown_units``)."""
     from ouroboros.model_send_seal import prove_shown_units
-    return prove_shown_units(messages, atoms, {})
+    return prove_shown_units(messages, _source_atoms(physical_messages), {})
 
 
 def _part(source_id: str, text: str, start: int = 0) -> _Part:
@@ -813,11 +813,11 @@ def _authored_view(
     observed_tool_schemas: Optional[Sequence[Mapping[str, Any]]],
     tool_schemas: Sequence[Mapping[str, Any]], fit_candidate: Optional[Callable[[list, list], Mapping[str, Any]]],
     drive_root: pathlib.Path, task_id: str, trace_refs: Mapping[str, Any],
-    exposed_units: Optional[Sequence[Mapping[str, Any]]] = None, written_at: Optional[str] = None,
+    exposed_units: Optional[Sequence[Mapping[str, Any]]] = None, written_at: Optional[str] = None, rebound_sha256: str = "",
 ) -> Tuple[list, ContextReclaimReceipt]:
     """Checkpoint dialogue units (tool turns, capsules, own completed replies, host prose); typed human words stay whole.
     Earlier notes leave only by admissible name; host source views (restores and emergency records) follow the keep selection.
-    A new note's ``written_at`` is when the mind wrote it."""
+    A new note's ``written_at`` is when the mind wrote it; ``rebound_sha256``: ``tools/compact_context.rebound_view_sha256``."""
     restore_refs = []
     for ref in request.restore_unit_refs:
         checkpoint = ref.get("checkpoint_ref") if isinstance(ref, Mapping) else None
@@ -835,7 +835,8 @@ def _authored_view(
     facts = {"observed_view_revision": observed_sha, "view_revision": before_sha,
              "schema_names": request.schema_names, "restored_unit_refs": _unique_refs(request.restore_unit_refs)}
     if (not isinstance(request.working_note, str) or observed_messages is None or request.expected_view_revision != observed_sha
-            or _view_source_messages(messages[:len(observed)]) != _view_source_messages(observed)):
+            or ((prefix := _view_source_messages(messages[:len(observed)])) != _view_source_messages(observed)
+                and (not rebound_sha256 or context_reclaim_transcript_sha256(prefix) != rebound_sha256))):
         return messages, _receipt("binding_mismatch", before_sha=before_sha, **facts)
     if any(not isinstance(ref, Mapping) or not ref for ref in request.restore_unit_refs):
         return messages, _receipt("source_unavailable", before_sha=before_sha, **facts)
@@ -971,7 +972,7 @@ def compact_tool_history_llm(
     tool_schemas: Sequence[Mapping[str, Any]] = (),
     fit_candidate: Optional[Callable[[list, list], Mapping[str, Any]]] = None,
     exposed_units: Optional[Sequence[Mapping[str, Any]]] = None,
-    written_at: Optional[str] = None,
+    written_at: Optional[str] = None, rebound_sha256: str = "",
 ) -> Tuple[list, ContextReclaimReceipt]:
     """Materialize the mind's authored view: the candidate and its receipt; the caller owns
     atomic publication.
@@ -996,4 +997,4 @@ def compact_tool_history_llm(
                           observed_tool_schemas=observed_tool_schemas,
                           tool_schemas=tool_schemas, fit_candidate=fit_candidate, drive_root=root,
                           task_id=str(task_id or "context_compaction"), trace_refs=trace_refs_by_tool_call_id or {},
-                          exposed_units=exposed_units, written_at=written_at)
+                          exposed_units=exposed_units, written_at=written_at, rebound_sha256=rebound_sha256)

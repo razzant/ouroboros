@@ -744,6 +744,7 @@ def _retrieving_brief(
         subject_root=repo_dir if layer != "body" else None,
         review_words=words,
     )
+    from ouroboros import work_domain
     from ouroboros.tools.scope_required_sources import required_sources_ref, with_inline_sources
 
     tree_sha = str((brief.required_sources_ref or {}).get("staged_tree_sha") or "")
@@ -754,10 +755,10 @@ def _retrieving_brief(
         if row.get("coverage_basis") != "preimage_unavailable" or not row.get("preimage"):
             continue  # a row with no preimage address already says why none is read (``scope_required_sources``)
         try:
-            raw = subprocess.run(
+            raw = work_domain.run(
                 ["git", "show", str(row["preimage"])], cwd=repo_dir, check=True,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
-        except (OSError, subprocess.CalledProcessError) as exc:
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             row["reason"] = f"preimage not delivered: {type(exc).__name__} reading {row['preimage']}"
             continue
         source = _store_review_source(

@@ -41,6 +41,7 @@ from ouroboros.config import (
     adaptive_quorum, get_finalization_grace_sec, get_llm_transport_read_timeout_sec,
     get_runtime_mode, get_task_abs_ceiling_sec,
 )
+from ouroboros.launch_roots import packaged_body, packaged_commit
 from ouroboros.preflight_receipts import bind_execution_exhibit
 from ouroboros.review_body_fact import body_fact, layer_for
 from ouroboros.review_ledger import (
@@ -1006,13 +1007,14 @@ def _as_report(record: Any, drive: Any, text: str) -> None:
 
 def _system_tree(system: pathlib.Path) -> Tuple[str, str]:
     """The live system tree as the reviewer finds it (``worktree_snapshot_tree``: tracked
-    edits and untracked files over HEAD) and HEAD itself, ``""`` where git cannot say."""
+    edits and untracked files over HEAD) and HEAD itself, ``""`` where git cannot say.
+    Git reads no installed package: its head is the commit its installer recorded."""
     tree = ""
     with contextlib.suppress(Exception):
         from supervisor.update_candidate import worktree_snapshot_tree
 
         tree, _error = worktree_snapshot_tree("HEAD", cwd=str(system))
-    return str(tree or ""), _git_line(system, "rev-parse", "HEAD")
+    return str(tree or ""), packaged_commit(system) if packaged_body(system) else _git_line(system, "rev-parse", "HEAD")
 
 
 def system_seat_plan(row: Any) -> Dict[str, Any]:
@@ -1037,7 +1039,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     record. ``goal``, ``author_questions`` and ``reason`` are the call's own ask beside the standing
     questionnaire (``deep_self_review.SystemReviewAsk``): one typed object reaches the reviewer's brief
     and the record. The subject is the live tree snapshotted BEFORE the reviewer reads (a tree that
-    moved under the review is disclosed as a degraded reason). The report becomes
+    moved under the review, or that Git could not compare, is a degraded reason). The report becomes
     ``memory/deep_review.md`` unless the review failed. Returns the record's result plus ``report``
     and ``usage``; ``BudgetExceeded`` propagates."""
     from dataclasses import replace
@@ -1076,7 +1078,9 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     fact = body_fact(system, system_repo=system, data_dir=drive, treat_as_body=False)
     degraded = [f"system_review_failed: {usage.get('reason_code')}"] if failed and not refused else []
     after = _system_tree(system)
-    if after != (tree, head):
+    if not (tree and after[0]):
+        degraded.append("system_tree_comparison_unavailable: Git did not name the files' state both before and after the review")
+    if any(was and now and was != now for was, now in zip((tree, head), after)):
         degraded.append(f"system_tree_moved_during_review: tree {tree[:12]}->{after[0][:12]} head {head[:12]}->{after[1][:12]}")
     record = build_wave_record({
         "task_id": task_id, "root_task_id": str(getattr(ctx, "root_task_id", "") or task_id),
@@ -1092,7 +1096,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
             "slot_id": row.slot_id, "status": "error" if failed else "responded", "raw_text": "" if failed else report,
             "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost,
             "capability_delta": list(usage.get("capability_delta") or []),
-            "usage": {"review_source_delivery": _start_gap(usage)[0]},  # the start's gap code alone, as its report reads it
+            "usage": {"review_source_delivery": _start_gap(usage)[0]},
             # A failed /review keeps its reason on the row, before the report text can be pruned.
             **(review_failure_facts({"status": "error", "error": report,
                                      "failure_code": str(usage.get("reason_code") or "")}) if failed else {})}],
@@ -1101,6 +1105,8 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         "composition": "composed", "composition_reason": ask.reason, "chosen_by": "ouroboros" if reviewer else "owner",
     }, surface="system", record_id=record_id)
     _as_report(record, drive, "" if failed else report)
+    if record.rows and (address := usage.get("system_review_producer")):
+        record.rows[0]["system_review_producer"] = address
     # One row by the author's choice (decision 3A) is not a narrowed pool: the reason is
     # recorded as given and its absence is no ``reason_missing`` fact.
     record.panel = {**dict(record.panel or {}), "composition": "composed", "chosen_by": "ouroboros" if reviewer else "owner",

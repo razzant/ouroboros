@@ -16,6 +16,7 @@ from ouroboros.chat_chain import format_address, row_address
 from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.owner_mailbox import drain_owner_entries
 from ouroboros.owner_relay import retain_owner_message
+from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
 from ouroboros.projects_registry import bind_task_to_project, create_project, update_project
 from ouroboros.promotion_intent import claim_promotion_intent, prepare_promotion_intent, reconcile_promotion_intents, sender_name
 from ouroboros.task_results import load_task_result, write_task_result
@@ -1191,6 +1192,20 @@ def test_the_door_refuses_only_what_the_targets_own_record_already_says(desk, mo
     assert 'to "Old case" (ended), sent' in old and "that task is no longer running." in old and "get_task_result('ended')" in old
     assert "to never-heard-of, sent" in absent and "was not delivered: no work with this id is recorded." in absent
     assert "get_task_result" not in absent, "nothing is recorded there to read"
+
+
+def test_a_refused_note_of_the_turn_leaves_one_receipt_and_none_on_the_owners_message(desk):
+    desk.work(TELLER)
+    ctx = desk.teller(origin_message_ref={"chat_id": 1, "client_message_id": "owner-message"})
+    assert _tell_task(ctx, "never-heard-of", "Hello.").startswith("Queued for delivery to never-heard-of;")
+    [event] = desk.lane
+    desk.catch_up()
+    receipts = [json.loads(row) for row in (desk.root / "logs/chat_annotations.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(row["action"], row["target"], row["status"], row["reason"]) for row in receipts] == [
+        ("steer_task", "never-heard-of", "needs_manual_target", "target_unknown")]
+    # The note quotes nobody: its receipt carries this note's own id, which no chat row and no other note has.
+    assert (receipts[0]["client_message_id"], receipts[0]["routing_token"]) == (
+        AGENT_RECEIPT_ID_PREFIX + event["relay_id"], event["relay_id"])
 
 
 def test_a_place_is_answered_like_anyone_since_its_start_lists_these_works(desk):

@@ -538,7 +538,8 @@ def apply_context_role_window(evidence, route: dict, settings: dict):
 # run with the 1M window by default, with no [1m] suffix needed" (https://code.claude.com/docs/en/model-config#extended-context,
 # read 25 Dec 2026), and the provider names no larger one ("up to 1M tokens, depending on the model",
 # https://platform.claude.com/docs/en/build-with-claude/context-windows). This is a preparation bound, never the
-# login's capacity. It refuses nothing, is reported separately and gives way to any stated size. Some logins have
+# login's capacity. Before a refusal it stops nothing; after one it holds back what is far above it for the rest of the
+# round (``context_anchor.refused_limit``). It is reported separately and gives way to any stated size. Some logins have
 # 200K: a typed size refusal then costs a smaller attempt. Recheck when the documented maximum changes.
 CLAUDE_CODE_MAXIMUM = 1_000_000
 
@@ -722,13 +723,20 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     window_route.update(provider=provider, options=options)
     if target is not None:
         window_route["base_url"] = target["capability_route"]["base_url"]
-    catalog_window = None
+    catalog_window, from_reply, reply_limit = None, False, {}
     if provider == "claudexor":
         try:
             bound = ce._claudexor_metadata_evidence(model, window_route.get("base_url", ""), None, options, record=False)
             if not bound.stale and all((bound.credential_profile_id, bound.account_fingerprint, bound.provenance)):
                 options.update(credential_profile_id=bound.credential_profile_id, account_fingerprint=bound.account_fingerprint)
                 catalog_window = bound
+            elif not bound.stale and bound.window_tokens:
+                # Accepted by the evidence with no account (a sign-in's last reply): it sizes this reading, while the
+                # route, its saved numbers and its output fact stay as asked. Its reply maximum sizes only the reserve below.
+                fp = ce.route_fingerprint(provider=provider, model=model,
+                                          base_url=window_route.get("base_url", ""), options=options)
+                catalog_window = replace(bound, route_fp=fp, source_id="", credential_profile_id="", response_limit={})
+                from_reply, reply_limit = True, bound.response_limit
         except Exception:
             pass  # No capacity or output fact from a failed/mismatched catalog read.
     evidence = ce.probe(drive_root, **window_route, allow_fetch=False, target=target, catalog_window=catalog_window)
@@ -745,7 +753,8 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     evidence, inheritance = resolve_role_window(evidence, model=model, role=role, settings=settings,
         use_local=bool(route.get("use_local", route["provider"] == "local")),
         window=window, window_from=window_from, window_account=window_account, account_pin=account)
-    reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local")), evidence=evidence)
+    limit = response if int(response.get("max_output_tokens") or 0) else reply_limit or response
+    reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local")), evidence=replace(evidence, response_limit=limit))
     if role in {"light", "deep_review"}:
         from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
         from ouroboros.deep_self_review import _DEEP_MAX_OUTPUT_TOKENS
@@ -753,14 +762,17 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         if route.get("use_local"):
             from ouroboros.llm_local import local_context_limits
             reserve = local_context_limits(reserve)[1]
-        reserve = ResponseLimit(**response).ceiling(reserve)
+        reserve = ResponseLimit(**limit).ceiling(reserve)
     scope = route_observation_scope({**window_route, "use_local": bool(route.get("use_local"))}, settings, target=target)
     record = resolve_window(evidence, reserve, root=drive_root, observation_fp=scope, publish=False,
                             load=(target or {}).get("requested_load_window"))
     window_route.pop("use_local", None)
     window_ack = ce.stored_window_ack(data, evidence.route_fp, **window_route)
+    shown = window_projection(record, under_way=role == "main")
+    if from_reply and shown["source"] == ce.SOURCE_PROVIDER_METADATA:
+        shown["from_reply"] = True  # Settings names that reply's day beside the number
     return {"route": {**route, "provider": provider, "base_url": base_url, "options": options or None},
-            "response_limit": response, "response_ceiling": ceiling, "window": window_projection(record, under_way=role == "main"),
+            "response_limit": response, "response_ceiling": ceiling, "window": shown,
             "window_inheritance": inheritance,
             "window_route": {**window_route, "route_fp": evidence.route_fp},
             "window_ack": bool(window_ack), "route_notes": route_notes(

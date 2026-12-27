@@ -1,4 +1,7 @@
-"""Queue-owned lifecycle TRANSITIONS that are not cancellation custody.
+"""Closes a root to new helpers during review, resumes paused work, stops Evolution and deletes a Project: the changes
+of the queue that are not cancellation.
+
+Queue-owned lifecycle TRANSITIONS that are not cancellation custody.
 
 Each cluster here is a queue-owned transition or read-side view of a task's
 ADMISSION or QUIESCENCE state, driven entirely through the queue module:
@@ -534,6 +537,9 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             located = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
             if refusal := panic_resume_refusal(q, located, expected_panic_hold_id, selected_by):
                 return refusal
+        from supervisor.evolution_lifecycle import waits_for_checkout
+        if waits_for_checkout(located):  # before any grant: lifted here, its pause would leave it queued for good
+            return {"ok": False, "error": "evolution_packaged_body"}
         if located and located.get("_budget_pause_resume"):
             from supervisor.budget_resume import repark_after_active_start
             if refusal := repark_after_active_start(q, located):

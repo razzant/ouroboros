@@ -1,4 +1,6 @@
-"""The synchronous audio boundary shared by socket peers and the live turn.
+"""Mixes the microphones of a live call and sends the voice back to each participant.
+
+The synchronous audio boundary shared by socket peers and the live turn.
 
 Queues bound transport memory, not conversation length. Input applies backpressure;
 discarded input has counted causes; control overflow refuses the slow peer.

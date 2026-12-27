@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import logging
 import pathlib
-import subprocess
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
+from ouroboros import work_domain
 from ouroboros.utils import append_jsonl, read_json_dict, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -419,8 +419,8 @@ def landed_line_words(repo_dir: Any, data_dir: Any, *, base: str, target: str, r
     if not (landed and base and target):
         return "", {}
     try:
-        listed = subprocess.run(["git", "rev-list", str(target), f"^{base}"], cwd=str(repo_dir),
-                                capture_output=True, text=True, check=False, timeout=30)
+        listed = work_domain.run(["git", "rev-list", str(target), f"^{base}"], cwd=str(repo_dir),
+                                 capture_output=True, text=True, check=False, timeout=30)
     except Exception:
         log.debug("Commits landed over a review outcome cannot be named", exc_info=True)
         return "", {}

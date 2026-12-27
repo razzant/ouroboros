@@ -19,7 +19,7 @@ HOST_INSTRUCTIONS = (
     "captures changes against its recorded baseline and decides whether to integrate "
     "them. A private delegated snapshot can preserve committed changes in that diff, "
     "but a moved HEAD is disclosed as an instruction violation; it does not authorize "
-    "a commit or apply. A self_worktree capture separately requires an unchanged HEAD. "
+    "a commit or apply. A self_worktree capture fails if HEAD leaves the line of its baseline. "
     "Do not review or accept your own change, do not "
     "touch the host's runtime controls, or modify its memory or skills; unless your assignment "
     "restricts reads, you may read the memory files your session references name. If your environment "
@@ -195,7 +195,7 @@ def scratch_ancestry(granted: str) -> str:
 
 
 def disposable_state_instruction(evidence_root: str, *, investigation: bool = False, service: Any = None,
-                                 remote: bool = False, results: bool = False) -> str:
+                                 remote: bool = False, results: bool = False, ancestry: str = "") -> str:
     """Where a session's own checks put scratch and evidence (#2070).
 
     Work product stays in the private copy; disposable process state is the
@@ -210,9 +210,9 @@ def disposable_state_instruction(evidence_root: str, *, investigation: bool = Fa
     scratch goes; ``results``, a copy of a Project's prepared folder, also learns which of its files become the
     task's (``FOLDER_RESULTS``). Project-neutral: the body's
     own launcher is named in its environment facts. ``service`` is what the host made for the
-    run, or why it could not (``scratch_place``).
+    run, or why it could not (``scratch_place``); ``ancestry`` what is known of the folders above it (``scratch_ancestry``).
     """
-    scratch = scratch_place(service, remote=remote)
+    scratch = scratch_place(service, remote=remote) + ancestry
     if not evidence_root and investigation:
         return (f"This copy is itself your retained evidence, so keep {CHECK_BYPRODUCTS} out of it; disposable "
                 f"process state you keep outside this copy goes outside every Git working tree ({scratch})."
@@ -317,6 +317,14 @@ def execution_binding_fingerprint(execution_root: str, authority_root: str,
     return sha256(f"{binding_kind}\0{execution}\0{authority}".encode("utf-8")).hexdigest()
 
 
+# What a run must know of a linked worktree it writes in: its own copy, or its host task's.
+LINKED_COPY_INSTRUCTION = (
+    "This copy is a linked worktree of the author's repository: its branches, tags, stash and Git config "
+    "are the author's, so create no branch or tag, do not stash and change no Git config. Files Git "
+    "ignores here, and what Git repositories or submodules inside the copy hold, are not part of what is "
+    "captured: `git add -f` an ignored file you must deliver. ")
+
+
 def execution_binding_text(execution_root: str, authority_root: str,
                            binding_sha256: str = "", *, evidence_root: str | None = None,
                            service: Any = None, gateway: Any = None) -> str:
@@ -342,10 +350,7 @@ def execution_binding_text(execution_root: str, authority_root: str,
         f"work order remains byte-identical; sha256={digest}): "
         f"the private execution root for this run is {execution}: your work product — every file "
         "and patch change you make — goes only under it, by relative paths or absolute paths under it. "
-        + ("This copy is a linked worktree of the author's repository: its branches, tags, stash and Git config "
-           "are the author's, so create no branch or tag, do not stash and change no Git config. Files Git "
-           "ignores here, and what Git repositories or submodules inside the copy hold, are not part of what is "
-           "captured: `git add -f` an ignored file you must deliver. " if evidence_root is None else "")
+        + (LINKED_COPY_INSTRUCTION if evidence_root is None else "")
         + disposable_state_instruction(evidence, service=service,
                                        remote=bool(getattr(gateway, "stages_workspace", False)))
         + " The stable authority/project root "
@@ -398,19 +403,26 @@ def start_copy_binding(authority: Any, execution_root: str, authority_root: str,
                                                       gateway=gateway, results=bool((reference or {}).get("source_root")))
 
 
-def in_place_binding_instruction(root: str, service: Any = None) -> str:
+def in_place_binding_instruction(root: str, service: Any = None, *, own_copy: bool = False) -> str:
     """Tell an in-place Git writer that its host's own folder is its working tree. ``service`` is
     what ``subagent_work_order.session_service_directories`` made for it: its disposable scratch,
-    or the typed reason there is none."""
-    scratch = getattr(service, "scratch", "")
-    place = scratch_place(service) + (f"{scratch_ancestry(scratch)}, {DISPOSABLE_SCRATCH}" if scratch else "")
-    return (
-        "\n\nDELEGATED IN-PLACE BINDING (typed host fact): you work directly in "
-        f"{str(root or '').strip() or '(unknown)'}, your host task's own folder, as it chose. Every change lands "
-        "there as you make it and nothing is captured for a separate apply. Your host may be working there too: "
-        "change only what the assignment needs; never reset, clean, stash, check out or commit. Keep test "
-        "scratch, environments and caches outside every Git working tree, " + place + "."
-    )
+    or the typed reason there is none. ``own_copy``: the folder is the host task's private copy, captured
+    whole as that task's result, so the run hears what a run in a copy of its own hears (its environment
+    facts carry the scratch's declaration)."""
+    folder, scratch = str(root or "").strip() or "(unknown)", getattr(service, "scratch", "")
+    ancestry = scratch_ancestry(scratch) if scratch else ""
+    lead = f"\n\nDELEGATED IN-PLACE BINDING (typed host fact): you work directly in {folder}, your host task's own "
+    care = ("Your host may be working there too: change only what the assignment needs; never reset, clean, stash, "
+            "check out or commit. ")
+    if own_copy:
+        return (lead + "private copy. Every change lands there as you make it. Nothing is captured for this run alone: the "
+                "whole folder is captured as your host task's result. New files with an environment, cache or temporary "
+                "name (.env, .cache/, *.tmp, *.pid) are left out unless staged, and so, staged or not, is a lockfile "
+                "changed without its manifest. " + care + LINKED_COPY_INSTRUCTION
+                + disposable_state_instruction(os.path.join(folder, EVIDENCE_DIRNAME), service=service, ancestry=ancestry))
+    place = scratch_place(service) + (f"{ancestry}, {DISPOSABLE_SCRATCH}" if scratch else "")
+    return (lead + "folder. Every change lands there as you make it and nothing is captured for a separate apply. " + care
+            + "Keep test scratch, environments and caches outside every Git working tree, " + place + ".")
 
 
 def no_copy_binding_instruction(workdir: str) -> str:

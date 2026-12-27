@@ -3,6 +3,7 @@ import re
 
 import pytest
 from tests._governance_docs_shared import architecture_text
+from tests._wheel_layout import wheel_payload
 
 from ouroboros.tools.release_sync import (
     WINDOWS_SETUP_PROOF_ID,
@@ -429,9 +430,9 @@ def test_architecture_doc_describes_extension_staging_surface():
 
 
 def test_pyproject_includes_provider_svgs():
-    pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    marks = {f"web/providers/{path.name}" for path in (REPO / "web" / "providers").iterdir()}
 
-    assert '"providers/*.svg"' in pyproject
+    assert any(name.endswith(".svg") for name in marks) and marks <= wheel_payload()
 
 
 @pytest.mark.skipif(not (REPO / "Dockerfile").exists(), reason="Dockerfile not present in repo (bundle-only)")

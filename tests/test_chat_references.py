@@ -6,6 +6,7 @@ import pytest
 from ouroboros import dialogue_store
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chat_references import reference_from_row, resolve_reply
+from ouroboros.model_wait import TaskModelWait
 from supervisor import message_bus
 from tests import _dialogue as dialogue_test
 from tests._bindings import save_bindings
@@ -577,20 +578,17 @@ def test_only_the_accepted_exact_reply_gives_its_turn_a_physical_address(tmp_pat
     write_task_result(tmp_path, "web-turn", "running", chat_id=project["chat_id"])
     assert telegram_root_address(tmp_path, "web-turn") == {}
     # The line that a turn's reply waits for its model goes where it was asked and nowhere else, whatever the room is bound
-    # to by then; the turn's other progress keeps to the room.
+    # to by then (``ReplyWait.chat``); the turn's other progress keeps to the room.
     asked = build_owner_message_ref(chat_id=42, client_message_id="tg:123:42:51", ts=plain["ts"], text=plain["text"])
     write_task_result(tmp_path, "plain-turn", "running", chat_id=42, origin_message_ref=asked)
 
-    def carried(turn, **meta):
-        return live_transport(tmp_path, meta, dict, turn, role="system", system_type="host_progress", is_progress=True)
+    def asked_in(**task):
+        return TaskModelWait(task={"id": "turn", **task}, drive_root=tmp_path, event_queue=None, worker_slot_held=False).reply_wait.chat
 
-    assert carried("plain-turn", reply_wait="entered") == {**address, "host_address": "reply", "reply_wait": "entered"}
-    assert carried("plain-turn") == carried("web-turn", reply_wait="entered") == {}
-    # A continued work running now keeps that message in its metadata alone (``continuation_admission._successor_task``).
-    from supervisor import queue
-
-    monkeypatch.setattr(queue, "RUNNING", {"continued": {"task": {"id": "continued", "metadata": {"origin_message_ref": asked}}}})
-    assert carried("continued", reply_wait="recovered") == {**address, "host_address": "reply", "reply_wait": "recovered"}
+    assert live_transport(tmp_path, {}, dict, "plain-turn", role="system", system_type="host_progress", is_progress=True) == {}
+    # A continued work keeps that message in its metadata alone (``continuation_admission._successor_task``).
+    assert asked_in(origin_message_ref=asked) == asked_in(metadata={"origin_message_ref": asked}) == address
+    assert asked_in() == {}
     # A row accepted before the bridge sent its bot proves one only by its bot-qualified id, in exact agreement.
     before = {"kind": "telegram", "conversation_id": "42", "sender_label": "Telegram (Owner)"}
     for client_message_id, proven in (("tg:123:42:52", address), ("tg:42:53", {}), ("tg:123:43:54", {})):

@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import sys
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
@@ -48,6 +49,9 @@ BASIS_ENV = "OUROBOROS_WORK_ROOT_BASIS"
 BASIS_KEY = "work_root_basis"  # the witness field
 HOME_BASIS, APP_ROOT_BASIS, UNKNOWN_BASIS = "home", "app_root", "unknown"
 BASES = (HOME_BASIS, APP_ROOT_BASIS, UNKNOWN_BASIS)
+PACKAGE_FOLDER = "_ouroboros_body"  # the one folder a wheel installs (packaging/wheel/build_hook.py)
+PACKAGED_ESSENTIALS = ("BIBLE.md", "VERSION", "prompts/SYSTEM.md", "prompts/SAFETY.md", "docs/ARCHITECTURE.md",
+                       "skills/builtin.json", "web/index.html", "server.py")
 RESETTING = "resetting"  # Reset intent, not an initialization or cleanup receipt
 RESET_PROTECTION_KEY = "reset_launch_protection"
 RESET_PROTECTION_MODES = ("local", "local_password", "network_password")
@@ -87,6 +91,93 @@ def bind_caller_path(path: Path) -> Path:
     return path.absolute()
 
 
+def _program() -> Path:
+    """The folder this code runs from: a checkout, an image's ``/app``, or a package installer's body."""
+    return Path(__file__).resolve().parents[1]
+
+
+def _installed(folder: Path) -> bool:
+    """Did a wheel make this folder? It has the wheel's name and no ``packaging/``: every source holds those build
+    recipes, no wheel does. Damage only takes files away, so a broken package, or one whose folder is gone, is still its
+    installer's, while a checkout a person gave that name stays a checkout (#6067)."""
+    return folder.name == PACKAGE_FOLDER and not os.path.isdir(folder / "packaging")
+
+
+def packaged_body(place: Any = None) -> bool:
+    """Is the running program the body a package installer owns (``uv tool install``) and, when ``place`` is named, does
+    it lie in that body? The executing code answers, by the folder it lies in (``_installed``). A missing ``.git``, the
+    cwd and installed metadata prove nothing: an image runs its checkout beside an installed wheel."""
+    program = _program()
+    installed = _installed(program)
+    if place is None or not installed:
+        return installed
+    own = program / "ouroboros" / "launch_roots.py"  # not its folder: an installer may link each file to its cache
+    at = Path(os.path.realpath(os.fsdecode(place)))
+    return any(same_location(folder / "ouroboros" / own.name, own) for folder in (at, *at.parents))
+
+
+def own_folder() -> Path:
+    """Where this installation names its own files: the folder its code runs from (``_program``), unless its installer
+    linked each file into a cache (``uv --link-mode symlink``). Then it is the folder of links, beside which the
+    installer keeps its records. A script started there still imports this module from the cache, so the folder may be
+    known only as the entry its package put on ``sys.path``. ``REPO_DIR`` stays with the real files, where every path
+    check resolves."""
+    own = Path(os.path.abspath(__file__))
+    entries = (Path(entry) for entry in map(str, sys.path) if os.path.basename(entry) == PACKAGE_FOLDER)
+    for folder in (own.parents[1], *entries):
+        linked = folder / "ouroboros" / own.name
+        if _installed(folder) and linked.is_symlink() and same_location(linked, own):
+            return folder.resolve()
+    return _program()
+
+
+def packaged_source(root: Any) -> Tuple[str, str]:
+    """The Git address and the commit this packaged body was installed from, as its installer recorded them (PEP 610
+    ``direct_url.json`` in the metadata beside this installation, ``own_folder``: a cache its files are linked from has
+    another's or none); ``""`` for each it did not record (an index, a wheel file, a folder), never guessed. The address
+    may hold a credential: it is for comparing, never for showing."""
+    from importlib.metadata import distributions
+
+    beside = own_folder() if packaged_body(root) else root
+    try:
+        for found in distributions(name="ouroboros", path=[os.path.dirname(os.path.abspath(beside))]):
+            record = json.loads(found.read_text("direct_url.json") or "{}")
+            vcs = record.get("vcs_info", {})
+            url, commit = record.get("url") if vcs.get("vcs") == "git" else "", vcs.get("commit_id")
+            known = isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
+            return url if isinstance(url, str) else "", commit if known else ""
+    except (OSError, ValueError, AttributeError):
+        pass
+    return "", ""
+
+
+def packaged_commit(root: Any) -> str:
+    """The commit of ``packaged_source``, or ``""``."""
+    return packaged_source(root)[1]
+
+
+def package_git_answer(cmd: Any, cwd: Any) -> str:
+    """Git's words outside any repository: the answer to a Git command of the installed package's folder, which is never
+    started; "" for every other command. The library may lie inside a person's project, or beside a ``.git`` an earlier
+    release left there, and neither is Ouroboros's history. ``packaged_commit`` names what it was installed from."""
+    if cwd is None or not cmd or os.path.basename(str(cmd[0])) not in ("git", "git.exe") or not packaged_body(cwd):
+        return ""
+    return "fatal: not a git repository (or any of the parent directories): .git\n"
+
+
+def packaged_body_gaps(root: Any) -> Tuple[str, ...]:
+    """What an installed body needs to be itself and lacks, so a server refuses to start on it: a wheel built without
+    its texts once served an empty prompt (#6067), and a built-in skill whose folder is gone reads as one a release
+    removed, which uninstalls the person's copy (``skill_builtin.release_removed_builtins``)."""
+    index = "skills/builtin.json"
+    try:
+        skills = [f"skills/{row['name']}/SKILL.md" for row in json.loads(Path(root, index).read_bytes())["skills"]]
+    except (OSError, ValueError, LookupError, TypeError):
+        skills = []
+    gaps = tuple(rel for rel in (*PACKAGED_ESSENTIALS, *skills) if not os.path.isfile(os.path.join(root, rel)))
+    return gaps if skills or index in gaps else (*gaps, index)  # an index that names no skill is damaged
+
+
 def app_root(environ: Any = None) -> Path:
     env = os.environ if environ is None else environ
     return Path(env.get("OUROBOROS_APP_ROOT", home_parent()))
@@ -97,12 +188,27 @@ def data_dir(environ: Any = None) -> Path:
     return Path(env.get("OUROBOROS_DATA_DIR", app_root(env) / "data"))
 
 
+def _launch_repo(env: Any) -> Optional[Path]:
+    """The repository this launch names, None for the caller's default. An installed package serves itself, whatever
+    checkout the shell still names. No other program takes a package for its repository: a shell of an installed server
+    would hand it one, and a checkout's start initializes, resets or archives the folder it serves. A link to a package,
+    or another spelling of its folder, names it as well; a checkout keeps the spelling it was given."""
+    program, named = _program(), env.get("OUROBOROS_REPO_DIR")
+    if _installed(program):
+        return program
+    if named is None or _installed(Path(named)):
+        return None
+    real = Path(os.path.realpath(named))
+    package = real.parent / PACKAGE_FOLDER
+    return None if same_location(real, package) and _installed(package) else Path(named)
+
+
 def configured_roots(environ: Any = None) -> LaunchRoots:
     """The tuple ``config`` freezes and a launcher (desktop or packaged CLI) uses: each explicit
-    value, else derived from APP_ROOT; the repository is the managed checkout there."""
+    value, else derived from APP_ROOT; the repository (``_launch_repo``) is the managed checkout there."""
     env = os.environ if environ is None else environ
     root, data = app_root(env), data_dir(env)
-    return LaunchRoots(root, Path(env.get("OUROBOROS_REPO_DIR", root / "repo")), data,
+    return LaunchRoots(root, _launch_repo(env) or root / "repo", data,
                        Path(env.get("OUROBOROS_SETTINGS_PATH", data / "settings.json")),
                        Path(env.get("OUROBOROS_PID_FILE", root / "ouroboros.pid")),
                        Path(env.get("OUROBOROS_PORT_FILE", "").strip() or data / "state" / "server_port"))
@@ -326,7 +432,11 @@ def work_root_default(key: str, leaf: str) -> str:
 
 # --------------------------------------------------------------------------- direct entry
 
-class AmbiguousDataRoot(RuntimeError):
+class StartRefused(RuntimeError):
+    """Why a direct server does not start, in the person's words; nothing was opened or written."""
+
+
+class AmbiguousDataRoot(StartRefused):
     """A direct server given only APP_ROOT whose historical data root may hold memory."""
 
 
@@ -375,9 +485,14 @@ def direct_entry_environment(executing_repo: Any, environ: Any = None) -> Dict[s
     """What a direct server adds to its environment before its first project import: the
     executing checkout as the implicit repository, and a data root other than
     ``~/Ouroboros/data`` so config, the server and every child agree. Explicit values are
-    never replaced; an ambiguous one raises ``AmbiguousDataRoot``."""
+    never replaced, but an installed package names itself (``_launch_repo``). An ambiguous data
+    root, and a package without a file it needs to be itself, raise ``StartRefused``."""
     env = os.environ if environ is None else environ
-    added = {} if "OUROBOROS_REPO_DIR" in env else {"OUROBOROS_REPO_DIR": str(executing_repo)}
+    if packaged_body() and (missing := packaged_body_gaps(executing_repo)):
+        raise StartRefused(f"this package installation lacks {', '.join(missing)} in {executing_repo}. Reinstall it "
+                           "from its own source, for example with `uv tool upgrade --reinstall ouroboros`.")
+    named = _launch_repo(env)
+    added = {"OUROBOROS_REPO_DIR": str(named or executing_repo)} if packaged_body() or named is None else {}
     data = direct_data_dir(env)
     if "OUROBOROS_DATA_DIR" not in env and not same_location(data, home_parent() / "data"):
         added["OUROBOROS_DATA_DIR"] = str(data)
@@ -385,10 +500,54 @@ def direct_entry_environment(executing_repo: Any, environ: Any = None) -> Dict[s
 
 
 def enter_direct(executing_repo: Any) -> Dict[str, str]:
-    """``direct_entry_environment`` for an entry module, which applies it to ``os.environ``;
-    an ambiguous start says why and exits 2."""
+    """Return the settings for the entry module to export, or explain a refused start and exit 2. An installed server
+    drops the shell's repository selection (e.g. a hook's ``GIT_DIR``) before any worker can inherit it. A checkout
+    keeps it: ``git_selection.checkout_for_boot`` needs to see it to refuse automatic writes."""
     try:
-        return direct_entry_environment(executing_repo)
-    except AmbiguousDataRoot as refusal:
+        added = direct_entry_environment(executing_repo)
+    except StartRefused as refusal:
         print(f"Ouroboros server not started: {refusal}", file=sys.stderr, flush=True)
         raise SystemExit(2) from None
+    if packaged_body():
+        from ouroboros.git_selection import without_repository_overrides
+
+        for name in os.environ.keys() - without_repository_overrides(os.environ).keys():
+            del os.environ[name]
+    return added
+
+
+def own_server() -> Any:
+    """This installation's ``server`` module: the ``server.py`` in ``own_folder``, or nothing. That folder is the first
+    import root, as ``python server.py`` makes it, so neither the folder a command is called from nor another package's
+    ``server.py`` answers for it. A ``server`` already imported from another folder is dropped: it is another
+    program's, or the copy in the installer's cache."""
+    program = own_folder()
+    if not (program / "server.py").is_file():
+        enter_direct(program)  # an incomplete package names what it lacks and exits
+        raise ModuleNotFoundError(f"no server.py in {program}", name="server")
+    if sys.path[:1] != [str(program)]:
+        sys.path.insert(0, str(program))
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    loaded = os.path.abspath(getattr(sys.modules.get("server"), "__file__", None) or "")
+    if os.path.basename(loaded) == "server.py" and same_location(os.path.dirname(loaded), program):
+        return sys.modules["server"]
+    # Even on the first path entry, import server prefers a server/ package over our script.
+    spec = spec_from_file_location("server", program / "server.py")
+    server = module_from_spec(spec)
+    sys.modules["server"] = server
+    try:
+        spec.loader.exec_module(server)
+    except BaseException:
+        sys.modules.pop("server", None)
+        raise
+    return server
+
+
+def web_main() -> int:
+    """The ``ouroboros-web`` command: this installation's server with the command's own arguments."""
+    server = own_server()
+    if packaged_body():  # Restart and Reset replay the script itself, from any folder
+        sys.argv[0] = str(own_folder() / "server.py")
+        os.environ["OUROBOROS_SERVER_REEXEC_ARGV_JSON"] = json.dumps(sys.argv)
+    return server.executable_main()

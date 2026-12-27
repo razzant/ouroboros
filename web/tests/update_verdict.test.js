@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { updateRowAnswer, updateVerdict } from '../modules/updates.js';
-import { homeAnswers } from '../modules/settings_home.js';
+import { afterChannelSave, bodyOwner, updatesOffered } from '../modules/update_status.js';
+import { initUpdates, updateRowAnswer, updateVerdict } from '../modules/updates.js';
+import { forgetSettingRows } from '../modules/settings_controls.js';
+import { homeAnswers, searchSettings } from '../modules/settings_home.js';
+import { pendingMisses } from '../modules/i18n.js';
+import { orderedText, setup } from './dashboard_dom_fixture.js';
+import { ENGLISH, RUSSIAN, speak } from './helpers/overlay_page.js';
 
 
 test('a failed or never-run status read never fabricates "up to date" (R8)', () => {
@@ -51,6 +56,74 @@ test('a managed deployment is one verdict for its page and its row, before any c
         ['Managed by your organization', 'restart', 'Managed by your organization']);
     assert.deepEqual(updateRowAnswer(updateVerdict({ managed: true, ...never }, '')), { text: 'Not checked', owner: false });
 });
+
+test('a Python package names its installer\'s way on its page and its row, and keeps only a permitted restart', () => {
+    const how = 'Stop Ouroboros, run uv tool upgrade ouroboros in a terminal, then start it again.';
+    const status = (facts) => ({ managed: false, check_ok: null, warnings: [], packaged_installation: how, ...facts });
+    const { headline } = bodyOwner(status({}));
+    const others = [{ managed: false }, { managed: true, managed_by_deployment: 'org' }].map((facts) => updateVerdict(facts, '').headline);
+    assert.ok(headline && !others.includes(headline), 'neither a plain checkout nor an organization\'s install');
+    for (const facts of [{}, { check_ok: true, available: true, latest_version: '9.0.0' }]) {
+        const verdict = updateVerdict(status(facts), '');
+        assert.deepEqual([verdict.headline, verdict.hint, verdict.action, verdict.managed], [headline, how, null, true]);
+        const row = { text: headline, owner: false };
+        assert.deepEqual(updateRowAnswer(verdict), row);
+        assert.deepEqual(homeAnswers({ update: status(facts) }).updates, row);
+        assert.equal(updatesOffered(status(facts)), false);
+    }
+    assert.equal(updateVerdict(status({}), 'restart_needed').action.id, 'restart');
+    assert.equal(afterChannelSave(status({})).packaged_installation, how, 'a saved channel does not turn it into a checkout');
+    const managed = { managed: true, managed_by_deployment: 'org' };
+    assert.deepEqual(bodyOwner({ ...managed, packaged_installation: how }), bodyOwner(managed), 'the administrator decides first');
+    assert.equal(bodyOwner({ managed: true }), null);
+});
+
+// uv upgrades a package along the reference it was installed from: a channel chosen or named here would promise what nothing does.
+for (const packaged of [true, false]) {
+    test(`the real page and Settings search: ${packaged ? 'a Python package offers no update channel or Restore, its command is code' : 'a checkout keeps both'}`, async (t) => {
+        forgetSettingRows();
+        const { mount, ws, window, routes } = setup(t);
+        orderedText(t);
+        const how = 'To update, stop Ouroboros and upgrade the package. If you used uv, run uv tool upgrade ouroboros in a terminal. Then start Ouroboros again.';
+        const reply = (data) => () => ({ ok: true, status: 200, json: async () => structuredClone(data) });
+        routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'qa', _meta: { effects: {}, tokens: {}, policy_state: packaged ? { packaged_installation: how } : {} } }));
+        routes.set('/api/git/log', reply({ commits: [], tags: [] }));
+        routes.set('/api/update/status', reply({ current_version: '7.14.0', available: false, warnings: [], checked_at: '2026-12-06T12:00:00Z', update_tx: { active: false },
+            // The update a checkout applied in this data folder earlier.
+            update_progress: { operation_id: 'op-1', active: false, result: 'ok', outcome: 'applied', base_sha: 'a'.repeat(40), concluded_by: 'boot' },
+            ...(packaged ? { managed: false, update_channel: '', packaged_installation: how } : { managed: true, update_channel: 'qa' }) }));
+        initUpdates({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'updates' } });
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+        for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve));
+        const shown = (node) => (node.hidden ? '' : node.nodeType === 3 ? node.textContent : node.childNodes.map(shown).join(''));
+        const page = mount.querySelector('#page-updates');
+        const channels = page.querySelector('[data-updates-settings]');
+        const offered = shown(channels).trim() ? channels.querySelectorAll('[data-setting-value]').map((choice) => choice.dataset.settingValue) : [];
+        assert.deepEqual(offered, packaged ? [] : ['stable', 'qa', 'development']);
+        const card = shown(page.querySelector('#updates-status-card'));
+        assert.equal(/\bqa\b/i.test(card), !packaged, `the saved channel is named only where updates follow it: ${card}`);
+        assert.deepEqual(['release channel', 'start floor'].flatMap((words) => searchSettings(words).map((entry) => entry.row)),
+            packaged ? [] : ['OUROBOROS_UPDATE_CHANNEL', 'OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD']);
+        assert.equal(page.querySelector('#updates-attempt-restore').hidden, packaged);
+        const hint = page.querySelector('#updates-hint'), code = hint.querySelector('code');
+        assert.equal(code?.textContent, packaged ? 'uv tool upgrade ouroboros' : undefined);
+        ws.emit('update_progress_changed');
+        for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(hint.querySelector('code'), code, 'the same words are not written again over a selection');
+        if (!packaged) return;
+        // The server's own sentence: asked for as the server's, then shown translated with its command as it is typed.
+        t.after(() => speak(ENGLISH));
+        const inRussian = 'Остановите Ouroboros, выполните uv tool upgrade ouroboros и запустите снова.';
+        for (const entries of [{}, { [how]: { text: inRussian } }]) {
+            speak({ ...RUSSIAN, entries });
+            ws.emit('update_progress_changed');
+            for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(hint.textContent, entries[how]?.text ?? how);
+            assert.equal(hint.querySelector('code').textContent, 'uv tool upgrade ouroboros');
+            if (!entries[how]) assert.deepEqual([pendingMisses('server').includes(how), pendingMisses().includes(how)], [true, false]);
+        }
+    });
+}
 
 test('up to date is claimed only over a real check result, with its age', () => {
     const fresh = updateVerdict({ managed: true, check_ok: true, available: false, current_version: '1', current_short_sha: 'aaaa' }, '');

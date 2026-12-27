@@ -31,7 +31,9 @@ const LAUNCH = /from the launch environment.*saved here/i;
 const SAVED_WAIT = /saved.*next starts Claudexor/i;
 // Where Restart Claudexor stands for a reader of the card, and for one of the Main model in Models.
 const PLACE = '(above|in Settings › Accounts and keys › Claude Code)';
-const RECOVERY = /still recovering after its start.*model sources are read here when it is ready/i;
+// A recovery as the switch's card says it under the status line, and as the step in Models says it, which has none.
+const RECOVERY = new RegExp('^(What Claudexor offers is read here once it is ready\\.|'
+    + 'Claude Code is turned on\\. Claudexor is still recovering after its start\\. What it offers is read here once it is ready\\.)$');
 
 test('the row is one switch on the Claude Code page, asked before it turns on, saying when it applies', async () => {
     const row = rowById(CLAUDE_SOURCE_KEY);
@@ -181,7 +183,7 @@ test('an engine that recovers, is silent, not running, not ours or not read is s
     for (const [daemon, tone, words, extra] of [
         [recovering({ given: true }), 'muted', RECOVERY],
         [recovering({ given: true }), 'muted', RECOVERY, { answer: FAILED }],
-        [recovering({ given: false }), 'warn', new RegExp(`started without it\\. It is still recovering: when it is ready, restart Claudexor ${PLACE} to apply it\\.$`)],
+        [recovering({ given: false }), 'warn', new RegExp(`started without it\\. Restart Claudexor ${PLACE} to apply this choice; that can wait until it has recovered\\.$`)],
         [silent, 'muted', /is not answering\. Its model sources are read here once it does\.$/],
         [{ state: 'stale', last_error: 'daemon_recovery_only: late' }, 'muted', stopped],  // the state decides, never its words
         [{ state: 'foreign_daemon' }, 'muted', stopped],
@@ -201,7 +203,10 @@ test('an engine that recovers, is silent, not running, not ours or not read is s
     assert.equal(step, null);
     // Off: other clients can still use a recovering engine's source; the rest matters only where Main goes to it.
     const off = (daemon, mainUses = false) => claudeSourceLine({ desired: false, daemon, mainUses });
-    assert.match(off(recovering({ given: false })).text, RECOVERY);
+    assert.equal(off(recovering({ given: false })).text, 'What Claudexor offers is read here once it is ready.');
+    // A choice from the launch environment is not called saved.
+    assert.equal(claudeSourceLine({ desired: true, daemon: recovering({ given: true }), fromEnv: true }).text,
+        'On from the launch environment until saved here. What Claudexor offers is read here once it is ready.');
     for (const daemon of [silent, { state: 'stale' }]) assert.equal(off(daemon), null);
     assert.match(off(silent, true).text, /not answering/);
     const stranded = off({ state: 'stale' }, true);

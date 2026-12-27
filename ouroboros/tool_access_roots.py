@@ -6,6 +6,7 @@ targets retain the same bindings.
 
 from __future__ import annotations
 
+import os
 import pathlib
 
 from typing import TYPE_CHECKING
@@ -210,6 +211,14 @@ def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
     return room
 
 
+def in_installed_package(ctx: Any) -> bool:
+    """Does this context's program run from an installed package (``launch_roots.packaged_body``)?"""
+    from ouroboros.launch_roots import packaged_body
+
+    repo = getattr(ctx, "system_repo_dir", None) or getattr(ctx, "repo_dir", None)
+    return isinstance(repo, (str, os.PathLike)) and packaged_body(repo)
+
+
 def folderless_scratch_dir(ctx: Any, *, create: bool = True) -> Optional[pathlib.Path]:
     """Project work WITHOUT a folder: the task's OWN scratch is its default cwd (#1315).
 
@@ -218,8 +227,11 @@ def folderless_scratch_dir(ctx: Any, *, create: bool = True) -> Optional[pathlib
     default location only — never a workspace: no external-workspace or delegated
     write authority, no change to what the profile may reach (the system repo stays
     one explicit ``root``/``cwd`` away). Main self-work, Presence and an explicit
-    ``system_repo`` intent keep today's default. Admission can inspect the prospective
-    path without making the directory (``create=False``)."""
+    ``system_repo`` intent keep today's default, except where the program is an installed
+    package: its folder is a library nobody works in, so they get the scratch too (#6067).
+    A native inspection episode (``native_data_root``) keeps the frozen folder it was handed
+    in either case: there the package is only its ``system_repo``, or the subject itself.
+    Admission can inspect the prospective path without making the directory (``create=False``)."""
     if getattr(ctx, "workspace_root", None):
         return None
     meta = getattr(ctx, "task_metadata", None)
@@ -227,13 +239,14 @@ def folderless_scratch_dir(ctx: Any, *, create: bool = True) -> Optional[pathlib
     intent = meta.get("resource_intent") if isinstance(meta.get("resource_intent"), dict) else {}
     kind = str(intent.get("kind") or "")
     project = str(getattr(ctx, "project_id", "") or meta.get("project_id") or "").strip()
-    if (kind == "system_repo" or (not project and kind != "explicit_none")
-            or meta.get("_project_room_dir") or meta.get("_project_room_note")):
+    if meta.get("_project_room_dir") or meta.get("_project_room_note") or meta.get("native_data_root"):
         return None
-    from ouroboros.dialogue_provenance import presence_metadata_binding
+    if not in_installed_package(ctx):
+        from ouroboros.dialogue_provenance import presence_metadata_binding
 
-    if presence_metadata_binding(meta) is not None:
-        return None
+        if (kind == "system_repo" or (not project and kind != "explicit_none")
+                or presence_metadata_binding(meta) is not None):
+            return None
     scratch = resource_root_path(ctx, "task_drive")
     if create:
         scratch.mkdir(parents=True, exist_ok=True)

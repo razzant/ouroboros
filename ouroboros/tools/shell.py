@@ -81,6 +81,8 @@ from ouroboros.tools.shell_effects import (  # noqa: F401
     _shallow_listing,
     _status_snapshot,
     _tree_fingerprint,
+    _tree_may_have_changed,
+    UNLISTED_NOTE,
     _user_files_run_had_effect,
 )
 from ouroboros.tools.shell_outputs import (  # noqa: F401
@@ -388,13 +390,15 @@ def _run_one_command(
                                            f"{_format_process_output(res.stdout or '', '')}{executor_note}")
                 return _publish_process_result(ctx, "SHELL_NO_MATCH", text, exit_code=res.returncode, meta=process_meta)
             # The failure stays the failure; a declared output it demonstrably created or changed is its partial result.
+            _status_snapshot(repo_root, listed := set())
             artifact_note, _, artifact_registered = _register_process_outputs(
-                ctx, outputs, pathlib.Path(work_dir), cwd_root=cwd_root, changed_paths=set(_status_snapshot(repo_root) or []),
+                ctx, outputs, pathlib.Path(work_dir), cwd_root=cwd_root, changed_paths=listed,
                 before_outputs=before_outputs, binding=binding, output_context=output_context, changed_only=True)
             text = launch_note + f"⚠️ SHELL_EXIT_ERROR: command exited with {_describe_returncode(res.returncode, cwd=work_dir, binding=binding, lived_ms=_lived_ms, resolved_runtime=_active_resolved_runtime(ctx), memory_oom=getattr(res, 'memory_oom', None))}.\n\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{executor_note}"
             return _publish_process_result(ctx, "SHELL_EXIT_ERROR", text, exit_code=res.returncode, artifact_registered=artifact_registered, meta=process_meta)
-        after_changed = _status_snapshot(repo_root)
-        if after_changed != before_changed:
+        after_changed = _status_snapshot(repo_root, listed := set())
+        tree_moved = _tree_may_have_changed(before_changed, after_changed)
+        if tree_moved:
             # This resolved cwd may be outside the live-repo dispatcher snapshot.
             _invalidate_advisory(
                 ctx,
@@ -420,21 +424,21 @@ def _run_one_command(
             outputs,
             pathlib.Path(work_dir),
             cwd_root=cwd_root,
-            changed_paths=set(after_changed or []),
+            changed_paths=listed,
             before_outputs=before_outputs,
             binding=binding,
             output_context=output_context,
             facts=registration,
         )
-        if after_changed != before_changed:  # its repository lists other paths as changed: not a registration only
+        if tree_moved:  # its repository lists other paths as changed: not a registration only
             registration.pop("captured_as_found", None)
         process_meta = {**process_meta, **registration}  # a call that failed to save one output tells which it saved
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
-        audit_note = ""
+        audit_note = UNLISTED_NOTE if before_changed is None or after_changed is None else ""
         if cwd_root == "user_files" and not outputs and not undeclared_note:  # one note about one fact
             # Remove scratch effects without hiding a simultaneous real deliverable.
             _after_for_audit = after_changed
-            if scratch_abs and repo_root is not None:
+            if scratch_abs and repo_root is not None and after_changed is not None:
                 _repo = pathlib.Path(repo_root).resolve(strict=False)
                 _scratch_rel: set[str] = set()
                 for _sp in scratch_abs:
@@ -443,7 +447,7 @@ def _run_one_command(
                     except ValueError:
                         continue
                 if _scratch_rel:
-                    _after_for_audit = [p for p in (after_changed or []) if p not in _scratch_rel]
+                    _after_for_audit = [p for p in after_changed if p not in _scratch_rel]
             if _user_files_run_had_effect(before_changed, _after_for_audit, before_listing, pathlib.Path(work_dir)):
                 audit_note = (
                     "\n\n⚠️ ARTIFACT_AUDIT_GAP: files changed in this user_files cwd and no outputs=[...] "
@@ -464,6 +468,7 @@ def _run_one_command(
                 + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n"
                 + f"{_format_process_output(res.stdout or '', res.stderr or '')}"
                 + artifact_note
+                + audit_note
                 + scratch_note
                 + executor_note
             )

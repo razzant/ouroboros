@@ -120,7 +120,8 @@ def test_a_later_terminal_row_wins_the_status_while_the_preliminary_row_stays_as
         "terminal_root_projection", True, "canonical_task_result_after_finalization")
     assert "final=true; authority=canonical_task_result_after_finalization; stamp from terminal_root_projection" in (
         _stamp_line(late, 1))
-    assert _lane_two(tmp_path)["t-fail"].startswith(f"[{facts['ts']}; host; task t-fail] Stopped. Root task t-fail.")
+    when = facts["ts"][5:16].replace("T", " ")
+    assert _lane_two(tmp_path)["t-fail"].startswith(f"[{when}; host; task t-fail] Stopped. Root task t-fail.")
     history = Memory(drive_root=tmp_path).chat_history(count=10)
     assert render_row_text(facts) in history and PRELIMINARY in history  # the earlier row, unchanged
 

@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { apiClient } from '../modules/api_client.js';
-import { bindAutostartControl } from '../modules/settings_autostart.js';
+import { STATE_READ_LIFETIME_MS, apiClient } from '../modules/api_client.js';
+import { pendingMisses } from '../modules/i18n.js';
+import { initSettings } from '../modules/settings.js';
+import { bindAutostartControl, onAutostartRead, readAutostart } from '../modules/settings_autostart.js';
 import { ENGLISH, RUSSIAN, overlaid, speak } from './helpers/overlay_page.js';
+import { world } from './helpers/settings_dom.js';
+import { clock, observe } from './state_read_fixture.js';
 
 function fakeWindow() {
     const listeners = new Map();
@@ -15,18 +19,23 @@ function fakeWindow() {
     };
 }
 
-function fakeBlock() {
+function fakeBlock(kind = 'autostart') {
     let onChange = null;
+    let disabled = false;
     const box = {
         checked: false,
-        disabled: false,
+        taken: 0,  // how often it was disabled: a browser drops the focus from it then
+        get disabled() { return disabled; },
+        set disabled(value) { if (value && !disabled) box.taken += 1; disabled = value; },
         addEventListener: (type, fn) => { if (type === 'change') onChange = fn; },
         removeEventListener: (type, fn) => { if (onChange === fn) onChange = null; },
     };
     const status = { textContent: '', dataset: {} };
     const section = {
         hidden: true,
-        querySelector: (selector) => ({ '[data-autostart-toggle]': box, '[data-autostart-status]': status })[selector] || null,
+        querySelector: (selector) => ({
+            [`[data-${kind}-toggle]`]: box, [`[data-${kind}-status]`]: status, '[data-background-row]': section,
+        })[selector] || null,
     };
     const page = { querySelector: (selector) => (selector === '[data-autostart-settings]' ? section : null) };
     const click = (checked) => { box.checked = checked; return onChange?.(); };
@@ -50,6 +59,9 @@ function withApi(t, { read, write }) {
     const previousWindow = globalThis.window;
     globalThis.window = win;
     t.after(() => {
+        // The form leaves with its page, in its own window (the test may have made another), and hears no later test.
+        globalThis.window = win;
+        win.fire('pagehide', { persisted: false });
         apiClient.desktopAutostart = original.read;
         apiClient.setDesktopAutostart = original.write;
         globalThis.window = previousWindow;
@@ -230,16 +242,17 @@ function fakeSection() {
     const startupStatus = { textContent: '', dataset: {} };
     const backgroundStatus = { textContent: '', dataset: {} };
     const row = { hidden: true };
+    const startupRow = { hidden: false };  // as the page draws it
     const section = {
         hidden: true,
         querySelector: (selector) => ({
-            '[data-autostart-toggle]': startup, '[data-autostart-status]': startupStatus,
+            '[data-setting-row="computer:autostart"]': startupRow, '[data-autostart-toggle]': startup, '[data-autostart-status]': startupStatus,
             '[data-background-row]': row, '[data-background-toggle]': background, '[data-background-status]': backgroundStatus,
         })[selector] || null,
     };
     const page = { querySelector: (selector) => (selector === '[data-autostart-settings]' ? section : null) };
     const click = (box, name, checked) => { box.checked = checked; return handlers.get(name)?.(); };
-    return { page, section, row, startup, background, backgroundStatus, handlers, click };
+    return { page, section, row, startupRow, startup, background, startupStatus, backgroundStatus, handlers, click };
 }
 
 function withBothApis(t, { background, setBackground }) {
@@ -308,6 +321,57 @@ test('one showing of the page re-reads both host controls and one pagehide relea
     assert.equal(win.has('ouro:settings-page-shown'), false);
 });
 
+test('Settings opens the page and says that it is shown: one visit, each switch read once; shown again, both are read anew', async (t) => {
+    const { env, state, layers, showPage } = world(t);
+    const reads = [];
+    let server = 'off';
+    // The list beside the page asks for the startup entry too, under its own signal: that read is not the page's.
+    t.mock.method(apiClient, 'desktopAutostart', async (init) => { if (!init?.signal) reads.push('startup'); return { state: server }; });
+    t.mock.method(apiClient, 'desktopBackground', async () => { reads.push('background'); return { state: server }; });
+    const shell = initSettings({ state, layers, ws: env.ws, showPage });
+    await shell.open('computer');
+    await settle();
+    assert.deepEqual(reads, ['startup', 'background']);
+    const box = (name) => env.document.body.querySelector(`[data-${name}-toggle]`);
+    assert.deepEqual([box('autostart').checked, box('background').checked], [false, false]);
+    server = 'on';  // changed on the host while the owner was in Main
+    await showPage('chat');
+    await showPage('settings');
+    await settle();
+    assert.deepEqual(reads, ['startup', 'background', 'startup', 'background']);
+    assert.deepEqual([box('autostart').checked, box('background').checked], [true, true]);
+});
+
+for (const [first, second] of [['startup', 'background'], ['background', 'startup']]) {
+    test(`each switch is shown by its own answer, one still asked or in a state unknown here hides its own row alone: ${first} first`, async (t) => {
+        const asked = { startup: [], background: [] };
+        const ask = (name) => () => { asked[name].push(deferred()); return asked[name].at(-1).promise; };
+        const win = withHostReads(t, { startup: ask('startup'), background: ask('background') });
+        const block = fakeSection();
+        bindAutostartControl(block.page);
+        const rows = { startup: block.startupRow, background: block.row };
+        const shown = () => (block.section.hidden ? [] : [first, second].filter((name) => !rows[name].hidden));
+        const answer = async (name, state) => { asked[name].at(-1).resolve({ state }); await settle(); };
+        const again = () => win.fire('ouro:settings-page-shown', { detail: { path: 'computer' } });
+        await settle();
+        assert.deepEqual(shown(), []);
+        await answer(first, 'on');
+        assert.deepEqual([shown(), block[first].checked], [[first], true]);
+        await answer(second, 'something_newer');
+        assert.deepEqual(shown(), [first]);
+        again();
+        asked[second].at(-1).reject(new Error('offline'));
+        await settle();
+        assert.deepEqual(shown(), [first, second], 'a failed read is explained in its row');
+        assert.match(block[`${second}Status`].textContent, /^Could not read the .*: offline$/);
+        await answer(first, 'something_newer');
+        assert.deepEqual(shown(), [second]);
+        again();
+        await answer(second, 'something_newer');
+        assert.deepEqual(shown(), [], 'nothing to say about either: no empty group');
+    });
+}
+
 function sharedSection() {
     const block = fakeSection();
     const attrs = (box) => {
@@ -364,8 +428,8 @@ test('an environment fact is a plain note, and two rows that share it say it onc
     assert.equal(block.startupStatus.hidden, false);
 });
 
-test('what the operating system answered is a value of the line; the host’s own fact is a sentence to translate', async (t) => {
-    const replies = [new Error('/Users/quill/Library: denied'), { state: 'unavailable', reason: 'Available only when the host runs the packaged desktop app.' }];
+test('why the host refused is the server’s sentence inside the line; the host’s own fact is a sentence to translate', async (t) => {
+    const replies = [new Error('/Users/quill/Library: denied'), new Error('Host startup entry could not be read'), { state: 'unavailable', reason: 'Available only when the host runs the packaged desktop app.' }];
     let reply = null;
     withApi(t, { read: async () => { if (reply instanceof Error) throw reply; return reply; } });
     speak(RUSSIAN);
@@ -377,6 +441,404 @@ test('what the operating system answered is a value of the line; the host’s ow
         await settle();
         lines.push(block.status.textContent);
     }
-    assert.deepEqual(lines, ['Could not read the host startup entry: /Users/quill/Library: denied', replies[1].reason]);
-    assert.deepEqual(overlaid(() => lines.map((line) => `<p>${line}</p>`).join('')).asked, ['Could not read the {setting}: {reason}', 'host startup entry', replies[1].reason]);
+    const [denied, fixed, { reason }] = replies;
+    assert.deepEqual(lines, [`Could not read the host startup entry: ${denied.message}`, `Could not read the host startup entry: ${fixed.message}`, reason]);
+    assert.deepEqual(pendingMisses('server').filter((key) => key !== denied.message), [fixed.message], 'the page asks for it as the server’s');
+    assert.deepEqual(pendingMisses(), ['Could not read the {setting}: {reason}', 'host startup entry']);
+    assert.deepEqual(overlaid(() => lines.map((line) => `<p>${line}</p>`).join('')).asked, ['Could not read the {setting}: {reason}', 'host startup entry', reason]);
+});
+
+// The startup entry is one fact for the switch and for the row of Settings' list beside it (settings_home.js), which
+// hears the host's answers here and reads through the same door. Reads and changes the test answers itself, of whichever
+// switch its block holds.
+function heldHost(t) {
+    const host = { reads: [], writes: [], heard: [] };
+    const hold = (list) => (...args) => { list.push(Object.assign(deferred(), { args })); return list.at(-1).promise; };
+    const [read, write] = [hold(host.reads), hold(host.writes)];
+    host.window = withApi(t, { read, write });
+    t.mock.method(apiClient, 'desktopBackground', read);
+    t.mock.method(apiClient, 'setDesktopBackground', write);
+    t.after(onAutostartRead((snapshot) => host.heard.push(snapshot?.state ?? 'unknown')));
+    return host;
+}
+
+test('a change the host confirmed is heard at once, and a read asked before it never speaks over it', async (t) => {
+    const host = heldHost(t);
+    const block = fakeBlock();
+    bindAutostartControl(block.page);
+    host.reads[0].resolve({ state: 'off' });
+    await settle();
+    const list = readAutostart();  // the list's own read, still out when the owner presses
+    const pressed = block.click(true);
+    host.writes[0].resolve({ state: 'on' });
+    await pressed;
+    assert.deepEqual(host.heard, ['off', 'on']);
+    host.reads[1].resolve({ state: 'off' });  // what the host held when it was asked
+    await list;
+    assert.deepEqual([host.heard, block.box.checked], [['off', 'on'], true]);
+    assert.equal(host.reads.length, 2, 'nothing is read for a confirmed change');
+});
+
+test('a read that fails after a confirmed change lets no older one speak over that change; one asked after the change still does', async (t) => {
+    const host = heldHost(t);
+    const block = fakeBlock();
+    bindAutostartControl(block.page);
+    const pressed = block.click(true);  // the switch's own first read is still out
+    host.writes[0].resolve({ state: 'on' });
+    await pressed;
+    const after = readAutostart(), failed = readAutostart();
+    host.reads[2].reject(new Error('offline'));
+    await assert.rejects(failed, /offline/);
+    host.reads[0].resolve({ state: 'off' });  // what the host held before the change
+    await settle();
+    assert.deepEqual([host.heard, block.box.checked], [['on', 'unknown'], true]);
+    host.reads[1].resolve({ state: 'other_copy' });
+    await after;
+    assert.deepEqual([host.heard, block.box.checked], [['on', 'unknown', 'other_copy'], false]);
+});
+
+test('a form left before its answer came still tells it: the confirmed change, or what a refusal left in place', async (t) => {
+    const host = heldHost(t);
+    const leave = async (wanted) => {
+        const block = fakeBlock();
+        const dispose = bindAutostartControl(block.page);
+        host.reads.at(-1).resolve({ state: wanted ? 'off' : 'on' });
+        await settle();
+        const pressed = block.click(wanted);
+        dispose();
+        host.heard.length = 0;
+        return { block, pressed };
+    };
+    const confirmed = await leave(true);
+    host.writes[0].resolve({ state: 'on' });
+    await confirmed.pressed;
+    assert.deepEqual(host.heard, ['on']);
+    assert.equal(confirmed.block.box.disabled, true, 'the form that was left is not painted');
+
+    const refused = await leave(false);
+    host.writes[1].reject(new Error('access denied'));
+    await settle();
+    host.reads.at(-1).resolve({ state: 'on' });
+    await refused.pressed;
+    assert.deepEqual(host.heard, ['on'], 'read again after the refusal: the entry is still there');
+
+    const unreadable = await leave(false);
+    host.writes[2].reject(new Error('access denied'));
+    await settle();
+    host.reads.at(-1).reject(new Error('offline'));
+    await unreadable.pressed;
+    assert.deepEqual(host.heard, ['unknown'], 'and nobody knows it when that read fails too');
+});
+
+const LANDS = {
+    read: (host) => host.reads.at(-1).resolve({ state: 'off' }),  // asked before the host applied the change
+    failure: (host) => host.reads.at(-1).reject(new Error('offline')),
+    change: (host) => host.writes.at(-1).resolve({ state: 'on' }),
+};
+const ORDERS = [['read', 'then', 'change'], ['change', 'then', 'read'], ['change', 'then', 'failure'],
+    ['read', 'in one tick with', 'change'], ['failure', 'in one tick with', 'change']];
+for (const kind of ['autostart', 'background']) for (const [first, how, second] of ORDERS) {
+    test(`the page opened again takes the change its earlier form was still making, its switch never disabled: ${kind}, ${first} ${how} ${second}`, async (t) => {
+        const host = heldHost(t);
+        const left = fakeBlock(kind);
+        const dispose = bindAutostartControl(left.page);
+        LANDS.read(host);
+        await settle();
+        void left.click(true);
+        dispose();
+        const again = fakeBlock(kind);
+        bindAutostartControl(again.page);
+        LANDS[first](host);
+        if (how === 'then') {
+            await settle();
+            assert.equal(again.box.checked, first === 'change');
+        }
+        LANDS[second](host);
+        await settle();
+        assert.deepEqual([again.box.checked, again.box.taken, again.status.textContent], [true, 0, '']);
+    });
+}
+
+for (const kind of ['autostart', 'background']) for (const first of ['confirmed', 'refused']) {
+    test(`changes reach the host one at a time, in the order they were pressed, also by forms left since: ${kind}, the first ${first} late`, async (t) => {
+        const host = heldHost(t);
+        const press = async (wanted) => {  // the page is opened, its switch read and pressed
+            const block = fakeBlock(kind);
+            const dispose = bindAutostartControl(block.page);
+            host.reads.at(-1).resolve({ state: wanted ? 'off' : 'on' });
+            await settle();
+            void block.click(wanted);
+            await settle();
+            return { ...block, dispose };
+        };
+        (await press(true)).dispose();
+        (await press(false)).dispose();  // the host has applied On and not answered it yet
+        const { box, status } = await press(false);  // opened once more, the page still says On
+        const sent = () => host.writes.map(({ args }) => args[0]);
+        assert.deepEqual(sent(), [true], 'two at once the host may apply, and answer, in either order');
+        if (first === 'confirmed') host.writes[0].resolve({ state: 'on' });
+        else host.writes[0].reject(new Error('access denied'));
+        await settle();
+        assert.deepEqual([sent(), box.checked, box.disabled], [[true, false], false, true], 'the switch holds its own press, not the earlier answer');
+        host.writes[1].resolve({ state: 'off' });
+        await settle();
+        assert.deepEqual(sent(), [true, false, false]);
+        host.writes[2].resolve({ state: 'off' });
+        await settle();
+        if (first === 'refused') host.reads.at(-1).resolve({ state: 'on' });  // read back for the refusal, before the changes after it
+        await settle();
+        assert.deepEqual([box.checked, box.disabled, box.taken, status.textContent], [false, false, 1, ''], 'the last press stands');
+        if (kind === 'autostart') assert.equal(host.heard.at(-1), 'off', 'and the list\'s row says the same');
+    });
+}
+
+test('a failed read leaves the entry unknown and outranks no answer; one its own signal ended says nothing', async (t) => {
+    const host = heldHost(t);
+    const older = readAutostart(), newer = readAutostart();
+    host.reads[1].reject(new Error('offline'));
+    await assert.rejects(newer, /offline/);
+    host.reads[0].resolve({ state: 'on' });
+    await older;
+    assert.deepEqual(host.heard, ['unknown', 'on'], 'the answer asked before the failure stands when it comes');
+    const list = new AbortController();
+    const dropped = readAutostart({ signal: list.signal });
+    assert.equal(host.reads[2].args[0].signal, list.signal, 'the list ends its own read');
+    list.abort();
+    host.reads[2].reject(new DOMException('ended', 'AbortError'));
+    await assert.rejects(dropped, { name: 'AbortError' });
+    assert.deepEqual(host.heard, ['unknown', 'on']);
+});
+
+test('a switch that could not be read takes the next answer another reader is given; a refused change keeps its words over it', async (t) => {
+    const host = heldHost(t);
+    const block = fakeBlock();
+    bindAutostartControl(block.page);
+    host.reads[0].reject(new Error('offline'));
+    await settle();
+    assert.deepEqual([block.box.disabled, block.status.textContent], [true, 'Could not read the host startup entry: offline']);
+    const list = async (state) => { const read = readAutostart(); host.reads.at(-1).resolve({ state }); await read; };
+    await list('on');
+    assert.deepEqual([block.box.checked, block.box.disabled, block.status.textContent], [true, false, ''], 'the list read it: so does the switch');
+    const pressed = block.click(false);
+    await list('on');
+    assert.equal(block.box.disabled, true, 'a change on its way holds the switch over a read');
+    host.writes[0].reject(new Error('access denied'));
+    await settle();
+    host.reads.at(-1).resolve({ state: 'on' });  // read back for the refusal; the list is given a newer answer in the same tick
+    await Promise.all([list('off'), pressed]);
+    assert.equal(block.box.checked, false, 'the refusal stands over the newest answer');
+    await list('on');
+    assert.deepEqual([block.box.checked, block.box.disabled, block.status.textContent],
+        [true, false, 'Could not change the host startup entry: access denied'], 'a later answer moves the switch under them');
+    host.window.fire('ouro:settings-page-shown', { detail: { path: 'computer' } });
+    host.reads.at(-1).resolve({ state: 'on' });
+    await settle();
+    assert.equal(block.status.textContent, '', 'shown again, the page says what the host holds');
+});
+
+test('after a failed change that could not be read back, no read asked before it failed tells anything, one asked while it was out included; a fresh one gives the switch its state and leaves the refusal\'s words', async (t) => {
+    const host = heldHost(t);
+    const block = fakeBlock();
+    bindAutostartControl(block.page);
+    LANDS.read(host);
+    await settle();
+    const before = readAutostart();  // the list's own read, still out when the owner presses
+    const pressed = block.click(true);
+    const during = readAutostart();  // asked while the change is out, as another page or a reconnect does
+    host.writes[0].reject(new Error('access denied'));
+    await settle();
+    LANDS.failure(host);  // read back for the refusal
+    await pressed;
+    const says = () => [host.heard.at(-1), block.box.checked, block.box.disabled, block.status.textContent, block.status.dataset.tone];
+    const refusal = 'Could not change the host startup entry: access denied';
+    const unknown = ['unknown', false, true, `${refusal}. Current host state could not be read; open this page again to retry.`, 'danger'];
+    assert.deepEqual(says(), unknown);
+    for (const [at, read] of [[1, before], [2, during]]) {
+        host.reads[at].resolve({ state: 'off' });  // what the host held when it was asked: it may have applied the change since
+        await read;
+        assert.deepEqual(says(), unknown);
+    }
+    const failed = readAutostart();
+    LANDS.failure(host);
+    await assert.rejects(failed, /offline/);
+    assert.deepEqual(says(), unknown, 'another reader\'s failure leaves the refusal its words');
+    const fresh = readAutostart();
+    host.reads.at(-1).resolve({ state: 'on' });
+    await fresh;
+    assert.deepEqual(says(), ['on', true, false, refusal, 'danger']);
+});
+
+for (const [kind, noun] of [['autostart', 'host startup entry'], ['background', 'background setting']]) for (const lands of ['before', 'after']) {
+    test(`a page opened while a change was out does not keep the state it read then, once that change failed and could not be read back; a fresh read restores it: ${kind}, its own read landing ${lands} the two failures`, async (t) => {
+        const host = heldHost(t);
+        const left = fakeBlock(kind);
+        const dispose = bindAutostartControl(left.page);
+        LANDS.read(host);
+        await settle();
+        const pressed = left.click(true);
+        dispose();
+        const { page, section, box, status } = fakeBlock(kind);
+        bindAutostartControl(page);
+        const says = () => [section.hidden, box.checked, box.disabled, status.textContent];
+        const own = async () => { host.reads[1].resolve({ state: 'off' }); await settle(); };  // it reached the host before the change
+        if (lands === 'before') {
+            await own();
+            assert.deepEqual(says(), [false, false, false, '']);
+        }
+        host.writes[0].reject(new Error('connection lost'));
+        await settle();
+        LANDS.failure(host);  // read back by the form that was left
+        await pressed;
+        if (lands === 'after') await own();
+        assert.deepEqual(says(), [false, false, true, `Could not read the ${noun}: offline`]);
+        assert.equal(host.reads.length, 3, 'one read for each page and the read-back');
+        host.window.fire('ouro:settings-page-shown', { detail: { path: 'computer' } });
+        host.reads.at(-1).resolve({ state: 'on' });
+        await settle();
+        assert.deepEqual(says(), [false, true, false, '']);
+    });
+}
+
+test('a refusal is said in the language the page speaks when it is painted, also over each later answer', async (t) => {
+    const host = heldHost(t);
+    const block = fakeBlock();
+    bindAutostartControl(block.page);
+    LANDS.read(host);
+    await settle();
+    const russian = { ...RUSSIAN, entries: { 'Could not change the {setting}: {reason}': { text: 'Не удалось изменить {setting}: {reason}' },
+        'host startup entry': { text: 'автозапуск' }, 'Host startup entry could not be changed': { text: 'хост отказал' } } };
+    speak(russian);
+    t.after(() => speak(ENGLISH));
+    const pressed = block.click(true);
+    host.writes[0].reject(new Error('access denied'));
+    await settle();
+    speak(ENGLISH);  // chosen by another client while the state is read back
+    LANDS.read(host);
+    await pressed;
+    assert.equal(block.status.textContent, 'Could not change the host startup entry: access denied');
+    speak(russian);
+    const list = readAutostart();
+    LANDS.read(host);
+    await list;
+    assert.equal(block.status.textContent, 'Не удалось изменить автозапуск: access denied', 'a detail nobody translated stays as it came');
+    const again = block.click(true);
+    host.writes[1].reject(new Error('Host startup entry could not be changed'));
+    await settle();
+    LANDS.read(host);
+    await again;
+    assert.equal(block.status.textContent, 'Не удалось изменить автозапуск: хост отказал');
+});
+
+// The page over the app's real client: each request is held until the test answers it. A body that does not parse is
+// one the connection cut short.
+const CUT = Symbol('cut short');
+const CLIENT = Object.fromEntries(['desktopAutostart', 'setDesktopAutostart', 'desktopBackground', 'setDesktopBackground'].map((name) => [name, apiClient[name]]));
+function wire(t) {
+    for (const [name, call] of Object.entries(CLIENT)) t.mock.method(apiClient, name, call);
+    const net = { sent: [], window: fakeWindow() };
+    const previousWindow = globalThis.window;
+    globalThis.window = net.window;
+    t.mock.method(globalThis, 'fetch', (url, init = {}) => {
+        const request = Object.assign(deferred(), { method: init.method || 'GET', body: init.body, signal: init.signal });
+        net.sent.push(request);
+        return request.promise;
+    });
+    net.answer = async (body, at = -1) => {
+        net.sent.at(at).resolve({ ok: true, status: 200, json: async () => { if (body === CUT) throw new SyntaxError('Unexpected end of JSON input'); return body; } });
+        await settle();
+    };
+    net.posts = () => net.sent.filter(({ method }) => method === 'POST').map(({ body }) => JSON.parse(body).enabled);
+    t.after(() => { net.window.fire('pagehide', { persisted: false }); globalThis.window = previousWindow; });
+    return net;
+}
+const UNCONFIRMED = /did not confirm.*may still take effect/;
+
+for (const kind of ['autostart', 'background']) {
+    test(`a change the host never answers ends: its outcome is said to be unknown, the host's state is read and shown, and the next press goes out: ${kind}`, async (t) => {
+        const net = wire(t), advance = clock(t, STATE_READ_LIFETIME_MS);
+        const block = fakeBlock(kind);
+        bindAutostartControl(block.page);
+        await net.answer({ state: 'off' });
+        void block.click(true);
+        await settle();
+        const [, stalled] = net.sent;
+        await advance(STATE_READ_LIFETIME_MS);
+        assert.equal(stalled.signal?.aborted, true);
+        assert.deepEqual(net.sent.map(({ method }) => method), ['GET', 'POST', 'GET'], 'the change is not sent again; the host is asked what it holds');
+        await net.answer({ state: 'on' });
+        assert.deepEqual([block.box.checked, block.box.disabled], [true, false]);
+        assert.match(block.status.textContent, UNCONFIRMED);
+        void block.click(false);
+        await settle();
+        await net.answer({ state: 'off' });
+        assert.deepEqual([net.posts(), block.box.checked, block.box.disabled, block.status.textContent], [[true, false], false, false, '']);
+    });
+}
+
+test('a form opened again while a change of the one before it hangs is not held by it for good', async (t) => {
+    const net = wire(t), advance = clock(t, STATE_READ_LIFETIME_MS);
+    const left = fakeBlock();
+    const dispose = bindAutostartControl(left.page);
+    await net.answer({ state: 'off' });
+    void left.click(true);
+    dispose();
+    const { page, box, click } = fakeBlock();
+    bindAutostartControl(page);
+    await net.answer({ state: 'on' });
+    void click(false);
+    await settle();
+    assert.deepEqual(net.posts(), [true]);
+    await advance(STATE_READ_LIFETIME_MS);
+    assert.deepEqual(net.posts(), [true, false]);
+    await net.answer({ state: 'off' }, net.sent.findLastIndex(({ method }) => method === 'POST'));
+    assert.deepEqual([box.checked, box.disabled], [false, false]);
+});
+
+test('when the read after an unanswered change hangs too, the switch says that nothing is known and lets go of the press', async (t) => {
+    const net = wire(t), advance = clock(t, STATE_READ_LIFETIME_MS);
+    const { page, box, status, click } = fakeBlock();
+    bindAutostartControl(page);
+    await net.answer({ state: 'off' });
+    void click(true);
+    await advance(2 * STATE_READ_LIFETIME_MS);
+    assert.equal(box.disabled, true);
+    assert.match(status.textContent, UNCONFIRMED);
+    assert.match(status.textContent, /Current host state could not be read; open this page again to retry\./);
+    net.window.fire('ouro:settings-page-shown', { detail: { path: 'computer' } });
+    await net.answer({ state: 'on' });
+    assert.deepEqual([box.checked, box.disabled, status.textContent], [true, false, '']);
+});
+
+for (const [what, body] of [['cut short', CUT], ['that names no state', { error: 'proxy' }], ['of null', null]]) {
+    test(`a reply ${what} is no answer of the host: it takes no state away, leaves a change unconfirmed and is explained on a first read`, async (t) => {
+        const net = wire(t), heard = [];
+        t.after(onAutostartRead((snapshot) => heard.push(snapshot?.state ?? 'unknown')));
+        const { page, section, box, status, click } = fakeBlock();
+        bindAutostartControl(page);
+        await net.answer(body);
+        assert.deepEqual([section.hidden, box.disabled], [false, true]);
+        assert.match(status.textContent, /^Could not read the host startup entry: \w/);
+        net.window.fire('ouro:settings-page-shown', { detail: { path: 'computer' } });
+        await net.answer({ state: 'on' });
+        const list = observe(readAutostart());
+        await net.answer(body);
+        assert.ok(list.error, 'the reader is told that nothing was read');
+        assert.deepEqual([section.hidden, box.checked, box.disabled, status.textContent], [false, true, false, '']);
+        assert.deepEqual(heard, ['unknown', 'on', 'unknown']);
+        void click(false);
+        await settle();
+        await net.answer(body);
+        await net.answer({ state: 'off' });
+        assert.deepEqual([section.hidden, box.checked, box.disabled], [false, false, false]);
+        assert.match(status.textContent, UNCONFIRMED);
+    });
+}
+
+test('every state the host documents is an answer', async (t) => {
+    const net = wire(t);
+    for (const state of ['unavailable', 'off', 'on', 'other_copy', 'disabled_by_os']) {
+        const read = readAutostart();
+        await net.answer({ state });
+        await read;
+    }
 });

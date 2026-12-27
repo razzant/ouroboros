@@ -117,7 +117,7 @@ def test_my_answer_a_note_and_a_closing_sentence_each_move_the_point_and_time_or
     shared.append(tmp_path / "logs" / "chat.jsonl", retold)
     snapshot, text = _view(tmp_path, MAIN_TASK)
     assert _rank(snapshot, room, late) == 0 and _rank(snapshot, room, early) == 0  # its sentence retells them
-    assert "completed; «Answered the late question.»; rows 1; get_task_result(task_id='tb2')" in text
+    assert "; host; task tb2] completed; «Answered the late question.»; rows 1\n" in text
 
 
 def test_a_task_line_in_another_conversation_reads_the_cards_word_else_its_status(tmp_path):
@@ -134,7 +134,7 @@ def test_a_task_line_in_another_conversation_reads_the_cards_word_else_its_statu
     shared.append(tmp_path / "logs" / "chat.jsonl", delivered(28), *ended)
     text = _view(tmp_path, MAIN_TASK)[1]
     for task, word in (("tstop", "Stopped"), ("tdone", "Done"), ("tbare", "completed")):
-        assert f"; host; task {task}] {word}; rows 1; get_task_result(task_id='{task}')" in text, text
+        assert f"; host; task {task}] {word}; rows 1\n" in text, text
 
 
 def test_running_work_names_itself_in_its_conversation_and_its_completion_takes_the_line_away(tmp_path):
@@ -350,8 +350,8 @@ def test_repeated_words_keep_each_distinct_connectors_facts(tmp_path, owner, ori
     assert f'"{origins[0]}"' in words[_addr(first)] and f'"{names[0]}"' in words[_addr(first)]
     assert f'"{origins[1]}"' in words[_addr(second)] and f'"{names[1]}"' in words[_addr(second)]
     assert "delivered again" not in words[_addr(second)]
-    assert "delivered again" in words[_addr(third)] and _addr(second) in words[_addr(third)]
-    assert _addr(first) not in words[_addr(third)]
+    assert "delivered again" in words[_addr(third)] and shared.short(tmp_path, second) in words[_addr(third)]
+    assert shared.short(tmp_path, first) not in words[_addr(third)]
 
 
 def test_a_gap_holds_a_room_in_the_block_without_words_or_notes(tmp_path):
@@ -386,8 +386,8 @@ def test_a_finish_that_folds_what_it_read_stands_for_it_elsewhere_and_leaves_it_
     if fold:
         assert [f["count"] for f in item["folds"]] == [1] and _addr(rows[14]) in item["folds"][0]["to"]
         assert f"[{_addr(rows[14])}] «Read Beta's thread; nothing owed.»: 1 words read and folded" in beta_section
-        assert ("Read row addresses with memory_read(room_id=<the room showing them, not always the chat in the "
-                "address>, rows=true, from=<first>, to=<last>)") in text  # one reader for this block: the projection
+        assert ("Read row addresses with memory_read(room_id=<the room showing them, not always the chat named with "
+                "them>, rows=true, from=<first>, to=<last>)") in text  # one reader for this block: the projection
     else:
         assert not item["folds"] and "read and folded" not in text
     assert ChronicleStore(tmp_path).sealed_row_refs(beta) == set()  # a fold seals nothing
@@ -439,7 +439,7 @@ def test_my_accounts_arrival_considers_nothing_and_my_delivery_there_does(tmp_pa
     snapshot, _text = _view(tmp_path, MAIN_TASK)
     item = _room(snapshot, str(room))
     assert item["engaged"] and _rank(snapshot, str(room), asked) == 2  # my account's event is no answer of mine
-    assert any(word["head"].startswith("[the account I send as: ") for word in item["words"])
+    assert any(word["head"].startswith("[09-05 10:41; the account I send as: ") for word in item["words"])
     answer = shared.msg(_ts(42), "Looking.", chat_id=room, direction="out", type="presence_delivery", task_id="p1",
                         source="presence:github", transport={**base, "delivery": {"state": "delivered"}})
     shared.append(tmp_path / "logs" / "chat.jsonl", answer)
@@ -489,19 +489,17 @@ def test_a_later_delivery_of_the_same_words_is_one_line_naming_the_earlier_copy(
     snapshot, _text = _view(tmp_path, MAIN_TASK)
     words = {word["address"]: word["line"] for group in snapshot.conversations for item in group["rooms"]
              for word in item["words"]}
-    earlier = _addr(first)
-    assert words[_addr(again)].startswith(f"[author not recorded; {_addr(again)}] delivered again")  # its room line
+    assert words[_addr(again)] == (f"{shared.head(tmp_path, again, 'author not recorded')} delivered again: the same "
+                                   f"words as [2026-09-05 10:40Z; {shared.short(tmp_path, first)}]")  # its room line
     assert "rows via [provider=github; account=me; conversation=repo.1; thread=i1] unless" in _text  # states the rest
-    assert words[_addr(again)].endswith(f"] delivered again: the same words as {earlier}; memory_read(room_id="
-                                        f"'{room['i1']}', rows=true, from='{earlier}', to='{earlier}')")
     assert chat_chain.row_address(again)["row_sha256"] not in asked  # its text is never read
     for row in (first, edited, other, elsewhere, empty, empty_again, ship, ship_again, unknown, alice, bob, alice4,
                 bob4):  # each as it is: unknown → Alice → Bob keeps both people's words whole
         assert "delivered again" not in words[_addr(row)] and chat_chain.row_address(row)["row_sha256"] in asked
     assert "Keep the old parser" in words[_addr(first)] and "ship it" in words[_addr(ship_again)]
-    bob_first = _addr(bob4)  # Alice → Bob → Bob: Bob's second copy is his own first copy's, not Alice's
-    assert words[_addr(bob4_again)].endswith(f"] delivered again: the same words as {bob_first}; memory_read(room_id="
-                                             f"'{room['i4']}', rows=true, from='{bob_first}', to='{bob_first}')")
+    # Alice → Bob → Bob: Bob's second copy is his own first copy's, not Alice's.
+    assert words[_addr(bob4_again)].endswith("] delivered again: the same words as "
+                                             f"[2026-09-05 10:55Z; {shared.short(tmp_path, bob4)}]")
 
 
 def test_a_row_with_no_recorded_speaker_is_nobody_and_only_a_persons_word_waits_unconsidered(tmp_path):
@@ -575,8 +573,8 @@ def test_one_row_several_rooms_hold_is_whole_once_and_my_humans_copy_keeps_its_f
               for word in item["words"] if word["address"] == address}
     assert set(copies) == {"1", alpha}  # both memberships stay
     assert words in copies["1"]["line"] and not copies["1"].get("again")
-    assert copies[alpha]["line"] == (f"{copies[alpha]['head']} delivered again: the same row as in room 1: {address}; "
-                                     f"memory_read(room_id='1', rows=true, from='{address}', to='{address}')")
+    assert copies[alpha]["line"] == (f"{copies[alpha]['head']} delivered again: the same row as in room 1, "
+                                     f"[2026-09-05 10:40Z; {shared.short(tmp_path, origin)}]")
     assert copies[alpha]["owner_side"] and copies[alpha]["again"] == address  # the author stays my human
     from ouroboros.memory_form_facts import memory_composition
 
@@ -605,4 +603,5 @@ def test_one_row_several_rooms_hold_is_whole_once_and_my_humans_copy_keeps_its_f
         shown = conversations_text(snapshot.conversations, gone)
         assert shown.count(f"{words}") == 1 + len(second), gone  # once, besides the other row's own copies
     folded = conversations_text(snapshot.conversations, {"F7": [f"1:{address}"]})
-    assert folded.count(words) == len(second) and address in folded  # F7 alone turns it into its address
+    assert folded.count(words) == len(second)  # F7 alone turns it into its address
+    assert f"[{copies['1']['mark']}] ({len(words)} chars)" in folded

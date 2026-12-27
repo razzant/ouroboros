@@ -852,8 +852,9 @@ class _MessageShapingMixin:
         stands at the story's own, the head another work wrote still being read one position back.
 
         C is marked beside T. A size-refused retry with no room for another round (``loop_messages.seal_refused_retry``)
-        goes without both and keeps A and the shared boundary, whose entries other works read. A separate required
-        handbook takes the spare breakpoint: nothing moves then, and there is never a fifth.
+        omits both and keeps A and the shared boundary. If a breakpoint remains after reserving one for the tool list,
+        mark the story's end: the next request often repeats the story but drops the tail. A separate required handbook
+        uses that spare breakpoint instead. There is never a fifth.
 
         Called only by the direct and OpenRouter Anthropic builders on their payload, before TTL finalization; native
         replay receipts never pass another lane's metadata scrubber here. Returns the sent shape for
@@ -889,6 +890,8 @@ class _MessageShapingMixin:
             return {}
         first = len(content) - 2
         head, story = ({"type": "text", "text": text} for text in (memory[:at], memory[at:]))
+        if prefix.get("bare_retry") and len(cls._payload_cache_breakpoints(payload)) < cls._MAX_CACHE_BREAKPOINTS - 1:
+            story["cache_control"] = dict(mark)  # reserve one breakpoint for the tool list
         upto = common.get("chars") if isinstance(common, dict) and not shared.get("story_whole") else None
         if isinstance(upto, int) and 0 < upto < len(changing) and changing[:upto].strip() and changing[upto:].strip():
             opening = {"type": "text", "text": changing[:upto]}

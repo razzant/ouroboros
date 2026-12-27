@@ -104,7 +104,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
         "letter": letter,
         **status,
         **update_progress.boot_status(tx, progress),
-        **({"managed_by_deployment": _deployment_policy.BODY_STATUS} if _body_refusal() else {}),
+        **({owner: _deployment_policy.body_status()} if (owner := _deployment_policy.body_owner()) else {}),
     }
 
 
@@ -306,12 +306,10 @@ async def api_git_log(_request: Request) -> JSONResponse:
 
 
 def _body_refusal() -> dict:
-    """A managed deployment's typed refusal of a door that would replace the serving program, before any lock,
-    fetch, writer fence or restart (``deployment_policy.body_replacement_refusal``); ``{}`` unmanaged."""
-    from ouroboros.gateway.owner_settings import MANAGED_BY_DEPLOYMENT
-
+    """The typed refusal of a door that would replace a serving program another owner replaces, before any lock,
+    fetch, writer fence or restart (``deployment_policy.body_replacement_refusal``); ``{}`` for Ouroboros's own checkout."""
     refusal = _deployment_policy.body_replacement_refusal()
-    return {"error": refusal, "code": MANAGED_BY_DEPLOYMENT} if refusal else {}
+    return {"error": refusal, "code": _deployment_policy.body_owner()} if refusal else {}
 
 
 def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool],
@@ -676,9 +674,11 @@ def _stop_repo_writers(reason: str) -> list[str]:
         drain_repo_writers,
         kill_workers_for_update,
         open_repo_writer_admission,
+        repo_writer_gate_held,
     )
 
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
+    held = repo_writer_gate_held()  # an earlier refused stop still holds work: this one opens nothing it did not close
     close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
     blocked = [f"active:{label}" for label in drain_repo_writers()]
@@ -690,8 +690,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
     if blocked:
         open_repo_writer_admission()
         return blocked
-    from supervisor import workers as worker_state
-    from supervisor import restart_retention as returns
+    from supervisor import restart_retention as returns, workers as worker_state
 
     try:
         with worker_state._queue_lock:
@@ -739,6 +738,8 @@ def _stop_repo_writers(reason: str) -> list[str]:
         preserve_running_task_ids=preserve_running_task_ids,
     )
     if survivors:
+        if not held and survivors[0].startswith("services: "):
+            open_repo_writer_admission()  # refused before any work was asked to end: the gate stays as this stop found it
         return survivors
     update_returns["quiesced"] = True  # every author ended: its saved work may go back, whatever service does not end
     try:
@@ -815,7 +816,7 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
                  "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
                  "name what may still be running.")
     else:
-        error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
+        error = ("Nothing was applied: background maintenance, a handoff or a service's record had not settled. This attempt stopped "
                  f"no work.{files} Try again later.")
     return JSONResponse(
         {
@@ -1023,13 +1024,12 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
     from supervisor.update_recovery import stash_recovery_details
 
     result = restore_stash_with_marker(tx, context)
-    note = result.note
-    if result.complete:
-        cleared = clear_update_tx()
-        if cleared is None:
-            note = (note + "; " if note else "") + "the update transaction marker remains while another transition is active"
-        elif not cleared:
-            note = (note + "; " if note else "") + "the update transaction marker could not be cleared"
+    cleared = clear_update_tx() if result.complete else False
+    note = result.note if cleared is True else result.as_recorded(str(tx.get("stash_sha") or "")).note
+    if result.complete and cleared is not True:
+        reason = ("the update transaction marker remains while another transition is active" if cleared is None
+                  else "the update transaction marker could not be cleared")
+        note = "; ".join(filter(None, (note, reason)))
     return stash_recovery_details(tx, note)
 
 
@@ -1168,7 +1168,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
     if not ensure_assisted_resolver_ready(base_sha):
         blockers = kill_workers_for_update(
             result_reason="Assisted update resolver did not become ready.",
-            terminal_status="interrupted",
+            terminal_status="interrupted", goes_on=True,
         )
         if blockers:
             # Even with hung writers the tree itself was never touched: bring the

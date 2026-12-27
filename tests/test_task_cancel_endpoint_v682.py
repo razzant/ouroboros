@@ -69,14 +69,16 @@ def test_a_failing_teardown_is_reported_and_recorded_never_swallowed(tmp_path, m
     def _boom(task_id, **_kw):
         raise RuntimeError(f"teardown exploded with {key}")
 
+    published = []
     monkeypatch.setattr(queue, "cancel_task_by_id", _boom)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", lambda reason="": published.append(reason))
     with _client(tmp_path) as client:
         response = client.post("/api/tasks/root/cancel", json={"cascade": True})
     # The cascade is awaited, so a teardown that explodes is REPORTED (never an
     # ok:true cancellation that did not happen): the intent was recorded first,
     # so the answer is the typed pending Stop the watchdog finishes, and the
     # failure is also a durable owner-visible incident. The server does not crash.
-    assert response.status_code == 202
+    assert response.status_code == 202 and published == ["stop_answered"]  # a part of the tree may have ended
     assert response.json() == {
         "ok": True, "task_id": "root", "cancel_state": "pending", "stop_policy": "immediate",
         "request_id": response.json()["request_id"], "reason_code": "teardown_unconfirmed",

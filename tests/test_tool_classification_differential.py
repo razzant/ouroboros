@@ -34,6 +34,8 @@ from tests.tool_classification_corpus import (
     harvest_producers,
     typed_result,
 )
+from tests.body_candidate_support import make_ctx
+from tests.test_packaged_installation import package  # noqa: F401  (fixtures)
 from tests.test_skill_install_checks import registry_release  # noqa: F401  (fixtures)
 from tests.test_scratchpad_fold import install as scratchpad_install  # noqa: F401  (fixtures)
 
@@ -367,6 +369,8 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # workpad_write: a blind overwrite of a version this task did not write landed; its receipt rides LEGACY_WARNING (ok,
     # not OK), so a finishing turn reads it (memory_texts.write_text).
     "BLIND_OVERWRITE": (False, "ok"),
+    # run_command: Git could not list the folder's changed files, a note at the end of a result whose command did run.
+    "CHANGED_FILES_UNKNOWN": (False, "ok"),
     # check_safety: a flagged call returns before any effect with its own status (no failure of the tool); a call let
     # through without a new reading trails the tool's own result with a note, so the note alone reads ok.
     "SAFETY_RETURNED": (True, "safety_returned"),
@@ -742,6 +746,13 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # spec (tool_result.py) is the protected bucket CORE_PROTECTION_BLOCKED already reads as, in both forms.
     "MANAGED_BY_DEPLOYMENT": (True, "protected_blocked"),
     "native:MANAGED_BY_DEPLOYMENT:MANAGED_BY_DEPLOYMENT": (True, "protected_blocked"),
+    # #6067 an installed package refuses what would change its own program, before any Git and any effect. Four doors
+    # publish the code: preflight_review in its string ABI, the registry's repository-mutation gate
+    # (``serving_body_refusal``), a body candidate's typed refusal, and toggle_evolution, natively over Evolution's own
+    # markerless sentence (``test_every_door_of_a_package_refuses_under_one_current_contract``). The bucket is the one
+    # a deployment's refusal reads as.
+    "PACKAGED_INSTALLATION": (True, "protected_blocked"),
+    "native:PACKAGED_INSTALLATION:PACKAGED_INSTALLATION": (True, "protected_blocked"),
     # #3054 services `_stop_kept_service`: only a root task stops a service another task kept; refused before
     # any signal (native ACCESS_BLOCKED, completed_no_effect), the `_BLOCKED` family answer in both forms.
     "SERVICE_STOP_BLOCKED": (True, "blocked"),
@@ -1012,6 +1023,38 @@ def test_syntax_warning_suffix_keeps_the_applied_edit_successful(tool):
     text = (f"✅ {tool} applied 1 edit(s) across 1 file(s):\n"
             "⚠️ SYNTAX_WARNING: content is not valid JSON in a.json; the edit WAS applied.")
     assert _live_answer(Case("current:syntax-suffix:" + tool, "SYNTAX_WARNING", tool, text)) == (False, "ok")
+
+
+def test_an_unlisted_folder_keeps_the_successful_command_successful():
+    """The text adapter sees the warning after the successful command's output."""
+    from ouroboros.tools.process_facts import _format_process_output, describe_returncode
+    from ouroboros.tools.shell_effects import UNLISTED_NOTE
+
+    text = f"{describe_returncode(0)}\n{_format_process_output('all is written', '')}{UNLISTED_NOTE}"
+    assert _live_answer(Case("current:unlisted-suffix", "CHANGED_FILES_UNKNOWN", "run_command", text)) == (False, "ok")
+
+
+@pytest.mark.parametrize(("tool", "arguments", "marked"), [
+    ("preflight_review", {"deterministic_only": True}, True),
+    ("commit_reviewed", {"commit_message": "Say less"}, True),
+    ("write_file", {"root": "system_repo", "path": "ouroboros/cli.py", "content": "x"}, True),
+    ("toggle_evolution", {"enabled": True, "objective": "Say less"}, False),
+])
+def test_every_door_of_a_package_refuses_under_one_current_contract(package, monkeypatch, tool, arguments, marked):  # noqa: F811
+    """The real producers, through the registry: a refusal its text cannot name keeps its cause in the code."""
+    from ouroboros.tools.registry import ToolRegistry
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_kw: (True, ""))
+    registry, before = ToolRegistry(repo_dir=package.body, drive_root=package.data), package.tree()
+    ctx = make_ctx(package.body, package.data, "root-doors")
+    registry.set_context(ctx)
+    result = registry.execute_result(tool, arguments)
+    assert (result.status, result.code) == ("blocked", "PACKAGED_INSTALLATION"), result
+    assert result.text.startswith("⚠️ PACKAGED_INSTALLATION: ") is marked and "source checkout" in result.text, result.text
+    assert _published_answer(tool, result) == (
+        CURRENT_PRODUCER_CONTRACTS["native:PACKAGED_INSTALLATION:PACKAGED_INSTALLATION"])
+    assert not ctx.pending_events and package.tree() == before
 
 
 def test_single_classifier_matches_the_retired_pair_except_approved_deltas(classification_corpus) -> None:

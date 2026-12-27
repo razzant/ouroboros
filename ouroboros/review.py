@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Tuple
 
+from ouroboros import work_domain
 from ouroboros.tools.review_helpers import _VENDORED_NAMES, _VENDORED_PATHS, _VENDORED_SUFFIXES
 
 TARGET_MODULE_LINES = 1000
@@ -168,7 +169,7 @@ def candidate_repo_paths(repo_dir: pathlib.Path) -> tuple[str, ...]:
     """Return cached and nonignored untracked paths for a Git candidate tree."""
     root = pathlib.Path(repo_dir).resolve()
     try:
-        top_level = subprocess.run(
+        top_level = work_domain.run(
             ["git", "rev-parse", "--show-toplevel"],
             cwd=root,
             check=False,

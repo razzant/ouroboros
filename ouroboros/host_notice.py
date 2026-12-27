@@ -21,8 +21,8 @@ one typed ``notice`` beside it in the row's ``progress_meta`` (``fields``):
 The canonical dialogue keeps one-line notices; a Stop's separate receipt and pending send keep its lines so a prior
 host replays the same canonical row. History and live delivery project the lines, not a localized identity. The window
 can repaint it when translations arrive; Copy reads the displayed line. Older rows without a notice keep the prefix
-table in ``web/modules/host_notice_text.js``. Telegram takes ``notice_line`` and, since it has no Details, shows
-the ``instruction`` below that line and never the raw details (``with_instruction``). The mind
+table in ``web/modules/host_notice_text.js``. Telegram shows the ``instruction`` below ``notice_line`` without raw
+details; a rollback's command goes only to the paired private full mirror (``telegram_outbox._notice_text``). The mind
 reads the step and details beside the phrase (``mind_text``). This module owns shared steps, closed legacy outcomes
 and synthetic history templates, seeded by the existing language-event catalog. A producer can offer
 its explicit template or constant UI keys in the install's data root; a read never writes or wakes the generator.
@@ -69,13 +69,16 @@ STEPS: Dict[str, str] = {
                             "Otherwise, choose a model with a larger window."),
     "required_book": ("Start a new task without this requirement: it reads only the chapters it needs. Or choose a "
                       "route with a larger window, or change the Context mode."),
-    "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
+    "restore_kept_changes": ("Check that you still need the saved changes and resolve any clashes with your current files "
+                             "before running the Git command that comes with this message."),
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
     "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
                          "image, deploy a newer image."),
     "deploy_newer_ouroboros": "Ask the administrator of this deployment for a newer version of Ouroboros.",
-    "retry_self": "Ouroboros keeps trying by itself.",  # a schedule's watch, whose next check is already set
+    "upgrade_ouroboros_package": ("Stop Ouroboros and upgrade its package. If you used uv, run uv tool upgrade ouroboros in a "
+                                  "terminal. Then start Ouroboros again."),
+    "retry_self": "Ouroboros keeps trying by itself.",  # its next check is already set
     "restore_access": "Restore the existing access, for example by re-enabling the connection. Ouroboros keeps trying by itself.",
     "rebind_watch": "Ask Ouroboros to set up this subscription again with the connection or item you want to use.",
     "restore_saved_queue": ("With Ouroboros stopped, restore the task queue from a working backup and keep the current "
@@ -84,6 +87,9 @@ STEPS: Dict[str, str] = {
                              "(or your provider dashboard)."),
     "contact_org_admin_key": ("This key is managed by your organization; contact your administrator to check its "
                               "balance or permissions."),
+    "sign_in_again": "Sign in again from this work's card in the app; the reply then continues by itself.",
+    "sign_in_then_retry": "Sign in again from this work's card in the app, then press Try again there.",
+    "try_on_card": "Once access is back, press Try again on this work's card in the app; other choices are there too.",
 }
 _MISSES: Dict[Tuple[str, str], Tuple[int, set[str]]] = {}
 _MISSES_CAP = 2_000  # per dictionary revision; the generator's own queue is bounded too
@@ -385,9 +391,9 @@ def _localized_lines(lines: list, localized) -> str | None:
     return "\n".join(line if isinstance(line, str) else " ".join(line) for line in said)
 
 
-def composed(code: str, parts: list[dict]) -> Tuple[str, Dict[str, Any]]:
+def composed(code: str, parts: list[dict], *, step: str = "") -> Tuple[str, Dict[str, Any]]:
     """Several independent clauses in one English row and one structured notice."""
-    meta = fields(code, parts=parts)
+    meta = fields(code, parts=parts, step=step)
     return " ".join(_english_part(part) for part in meta["notice"].get("parts", ())), meta
 
 
@@ -577,6 +583,14 @@ def with_instruction(row: Mapping[str, Any], line: str) -> str:
     Details in the window)."""
     instruction = "" if _authored(row) else str(notice_of(row).get("instruction") or "").strip()
     return f"{line}\n\n{instruction}" if line and instruction else line
+
+
+def phrase_only(row: dict) -> dict:
+    """A delivery view without the typed notice (including its step, details and instruction)."""
+    if not (notice := notice_of(row)):
+        return row
+    return {**{key: value for key, value in row.items() if key != "notice"},
+            "text": str(notice.get("phrase") or row.get("text") or "")}
 
 
 def view(row: Mapping[str, Any], *, drive_root: Optional[pathlib.Path] = None, record_misses: bool = False,
@@ -769,6 +783,8 @@ def coalesce_room_host_items(
     accounting credits only the shown representative). ``positions`` keeps the occurrences' ordinals and
     ``stored_bounds`` encloses them by physical coordinate for a reader, irrespective of the display order.
     """
+    from ouroboros.memory_view_rows import row_mark
+
     groups: Dict[str, list[int]] = {}
     for idx, (row_sha, item) in enumerate(pairs):
         if item.get("kind") != "host" or item.get("again"):
@@ -799,12 +815,7 @@ def coalesce_room_host_items(
             first, last = min(members, key=rank), max(members, key=rank)
             positions = tuple(member["pos"] for member in members)
             a, b = (first, last) if reordered else (members[0], members[-1])
-            first_ts = str(a.get("ts") or "time not recorded")
-            last_ts = str(b.get("ts") or "time not recorded")
-            note = (
-                f"\n  [Repeated ×{len(members)}, {first_ts} → {last_ts}; "
-                f"first {a['address']} .. last {b['address']}; interleaved rows remain in place]"
-            )
+            note = f"\n  [Repeated ×{len(members)}, {row_mark(a, b)}; interleaved rows remain in place]"
             item = {
                 **item,
                 "line": item["line"] + note,
@@ -815,6 +826,7 @@ def coalesce_room_host_items(
                 "last_ts": str(last.get("ts") or ""),
                 "last_pos": max(positions),
                 "stored_bounds": (first["address"], last["address"]),
+                **({"stored_seqs": (first.get("seq"), last.get("seq"))} if "seq" in first or "seq" in last else {}),
                 **({"stored_rank": [rank(first), rank(last)]} if reordered else {}),
                 "positions": positions,
                 "occurrences": len(members),

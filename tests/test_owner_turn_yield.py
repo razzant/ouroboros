@@ -217,6 +217,7 @@ def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_a
             with ua.usage_scope(scope):
                 with openai.OpenAI(base_url=route["base_url"], api_key="local", max_retries=0,
                                    http_client=net_transport.local_http_client()) as client:
+                    net_transport.observe_sends(client)
                     reply = llm_attempt._execute_candidate(
                         request, mc.limit_physical_send(route, lambda: client.chat.completions.create(**create)),
                         None)
@@ -240,6 +241,10 @@ def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_a
     assert len(rows) == 3 and (rows[0]["settle_reason"], rows[0]["cost_usd"], bool(rows[0]["cost_final"])) == (
         "yielded_to_owner_turn", 0.0, True)
     assert all(row["state"] == "settled" for row in rows)
+    # The cut send keeps its own facts, and the end the host made is no network error; the resend has its own.
+    assert [(row["request_written"], row["response_started"], "network_error" in row) for row in rows] == [
+        (True, False, False), (True, True, False), (True, True, False)]
+    assert all(row["queue_ms"] >= 0 for row in rows)
     assert [event["physical_attempt_id"] for event in _events(tmp_path) if event["type"] == "llm_call_yielded"] == [
         rows[0]["attempt_id"]]
 
@@ -1239,3 +1244,6 @@ def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_an
     [cut] = [event for event in _events(tmp_path) if event["type"] == "llm_call_yielded"]
     assert cut["physical_attempt_id"] == rows[0]["attempt_id"]  # #5181 item 5: the cut send's own time, as its row's
     assert cut["duration_ms"] >= 0 and rows[0]["duration_ms"] == cut["duration_ms"]
+    # Only the chat request counts: the metadata reads beside each send, answered whole, are not in its facts.
+    assert [(row["request_written"], row["response_started"], "network_error" in row) for row in rows] == [
+        (True, False, False), (True, True, False), (True, True, False)]

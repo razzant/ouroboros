@@ -4,7 +4,6 @@ import argparse
 import csv
 import gzip
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -23,13 +22,10 @@ from unittest.mock import Mock, call
 import pytest
 import yaml
 
-REPO = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location(
-    "release_proof", REPO / "scripts" / "release_proof.py"
+from tests._release_proof import (
+    CATALOG, GIT_SOURCES, GREEN_GATES, REPO, SIGNER, WINDOWS_GIT_SOURCE_NAME, WINDOWS_GIT_SOURCES,
+    _assemble_windows, _digest, _fixture_release, _gate_env, _git_pin, _run_cli, _signed_zip, _verdict, release_proof,
 )
-assert SPEC and SPEC.loader
-release_proof = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(release_proof)
 
 
 def test_release_proof_remains_runnable_without_installed_package():
@@ -42,137 +38,6 @@ def test_release_proof_remains_runnable_without_installed_package():
     )
 
     assert result.returncode == 0, result.stderr
-
-
-def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-SIGNER = "0123456789ABCDEF0123456789ABCDEF01234567"  # synthetic SHA-1 thumbprint
-GREEN_GATES = [f"{name}=success" for name in release_proof.RELEASE_GATES]
-CATALOG = release_proof.WINDOWS_SIGNING_CATALOG
-
-
-def _signed_zip(path: Path) -> list[dict]:
-    """A final ZIP holding the catalogued executables, and the signing job's record of them."""
-    record = []
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("Ouroboros/_internal/other.dll", b"not catalogued")
-        for entry in CATALOG["files"]:
-            signed = b"signed " + entry["path"].encode()
-            archive.writestr(entry["path"], signed)
-            record.append({"path": entry["path"], "sha256": hashlib.sha256(signed).hexdigest(),
-                           "unsignedSha256": entry.get("upstreamSha256") or "e" * 64})
-    return record
-
-
-def _verdict(tmp_path: Path, *, flaky=(), accepted=(), failed=(), not_run=(), missing=(), earlier_attempts=()) -> Path:
-    """The `test-verdict` job's table where ci.yml's release step reads it."""
-    path = tmp_path / "release-verdict" / "test-verdict.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"flaky": list(flaky), "accepted": list(accepted), "failed": list(failed),
-                                "not_run": list(not_run), "missing": list(missing),
-                                "earlier_attempts": list(earlier_attempts)}), encoding="utf-8")
-    return path
-
-
-GIT_SOURCES = b"the corresponding source of the Git the desktop builds carry"
-WINDOWS_GIT_SOURCE_NAME = "git-sources-windows-9.9.windows.1.tar"
-WINDOWS_GIT_SOURCES = b"corresponding source packages for MinGit"
-
-
-def _git_pin(tmp_path: Path) -> Path:
-    """The fixture's Git pin, where the release step's default --git-pin finds it when it runs in tmp_path."""
-    return tmp_path / "scripts" / "git_standalone_pin.json"
-
-
-def _fixture_release(
-    tmp_path: Path, version: str = "6.87.5", signer: str = "", notarized: bool = False
-) -> tuple[Path, Path, Path]:
-    release_dir = tmp_path / "release"
-    release_dir.mkdir()
-    _git_pin(tmp_path).parent.mkdir()
-    _git_pin(tmp_path).write_text(json.dumps({"git_version": "9.9", "sources": {
-        "dugite": {"archive": "git-sources-macos-linux-9.9.tar", "label": "macOS and Linux", "release": True,
-                   "size_bytes": len(GIT_SOURCES), "sha256": hashlib.sha256(GIT_SOURCES).hexdigest()},
-        "mingit": {"archive": WINDOWS_GIT_SOURCE_NAME, "label": "Windows", "release": True,
-                   "size_bytes": len(WINDOWS_GIT_SOURCES),
-                   "sha256": hashlib.sha256(WINDOWS_GIT_SOURCES).hexdigest()}}}), encoding="utf-8")
-    (release_dir / "git-sources-macos-linux-9.9.tar").write_bytes(GIT_SOURCES)
-    (release_dir / WINDOWS_GIT_SOURCE_NAME).write_bytes(WINDOWS_GIT_SOURCES)
-    native = release_dir / f"native-sources-linux-{version}.tar.gz"
-    native.write_bytes(gzip.compress(b"matching GTK and WebKit source packages and build inputs"))
-    (release_dir / f"{native.name}.sha256").write_text(f"{_digest(native)}  {native.name}\n", encoding="utf-8")
-    version_file = tmp_path / "VERSION"
-    version_file.write_text(f"{version}\n", encoding="utf-8")
-    readme = tmp_path / "README.md"
-    readme.write_text(
-        "## Version History\n\n"
-        "| Version | Date | Description |\n"
-        "|---|---|---|\n"
-        f"| {version} | 2026-08-01 | **A clear release note.** |\n",
-        encoding="utf-8",
-    )
-    for proof_id, name_factory in release_proof.PROOF_IDS.items():
-        artifact = release_dir / name_factory(version)
-        artifact.write_bytes(f"archive:{proof_id}".encode())
-        receipt = {
-            "schemaVersion": 1,
-            "kind": "packaged_artifact_smoke",
-            "status": "passed",
-            "proofId": proof_id,
-            "artifact": artifact.name,
-            "sha256": _digest(artifact),
-            "sourceCommit": "a" * 40,
-            "releaseTag": f"v{version}",
-            "checks": sorted(release_proof.REQUIRED_SMOKE_CHECKS[proof_id]),
-        }
-        if proof_id == release_proof.AUTHENTICODE_PROOF_ID:
-            receipt["authenticode"] = {"status": "unsigned"}
-            if signer:
-                receipt["checks"] = sorted(
-                    {*receipt["checks"], *release_proof.AUTHENTICODE_SMOKE_CHECKS}
-                )
-                receipt["authenticode"] = {
-                    "status": "signed", "signerThumbprint": signer, "publisher": "Example Publisher",
-                    "files": _signed_zip(tmp_path / "signed-fixture.zip"),
-                    "pythonUpstream": CATALOG["pythonUpstream"],
-                }
-        if proof_id == release_proof.INSTALLER_AUTHENTICODE_PROOF_ID:
-            receipt["authenticode"] = {"status": "unsigned"}
-            if signer:
-                receipt["checks"] = sorted(
-                    {*receipt["checks"], *release_proof.INSTALLER_AUTHENTICODE_SMOKE_CHECKS}
-                )
-                receipt["authenticode"] = {
-                    "status": "signed", "signerThumbprint": signer, "publisher": "Example Publisher",
-                    "installer": {
-                        "name": artifact.name,
-                        "unsignedSha256": "d" * 64,
-                        "sha256": _digest(artifact),
-                    },
-                }
-        if proof_id == release_proof.NOTARIZATION_PROOF_ID:
-            receipt["notarization"] = {"status": "not_notarized"}
-            if notarized:
-                receipt["checks"] = sorted(
-                    {*receipt["checks"], *release_proof.NOTARIZATION_SMOKE_CHECKS}
-                )
-                receipt["notarization"] = {"status": "notarized"}
-        (release_dir / f"release-smoke-{proof_id}.json").write_text(
-            json.dumps(receipt), encoding="utf-8"
-        )
-        (release_dir / f"sbom-{proof_id}.cdx.json").write_text(
-            json.dumps(
-                {
-                    "bomFormat": "CycloneDX",
-                    "specVersion": "1.6",
-                    "serialNumber": f"urn:uuid:{proof_id}",
-                }
-            ),
-            encoding="utf-8",
-        )
-    return release_dir, version_file, readme
 
 
 def test_locate_artifact_requires_exactly_one_archive(tmp_path: Path):
@@ -207,7 +72,7 @@ def test_assemble_binds_every_asset_smoke_and_sbom(tmp_path: Path):
         repository="razzant/ouroboros",
         tag="v6.87.5",
         commit="a" * 40,
-        run_url="https://github.com/razzant/ouroboros/actions/runs/1",
+        run_url="https://github.com/razzant/ouroboros/actions/runs/1", event="push",
         previous_tag="v6.87.4",
         generated_at="2026-08-02T00:00:00+00:00",
         android_build_result="success",
@@ -265,7 +130,8 @@ def test_assemble_binds_every_asset_smoke_and_sbom(tmp_path: Path):
     assert evidence["workflow"]["gates"][:len(GREEN_GATES)] == [
         {"name": name, "status": "success"} for name in release_proof.RELEASE_GATES]
     assert evidence["workflow"]["testVerdict"] == {"flaky": [], "accepted": [], "missing": [], "earlier_attempts": []}
-    assert "passed the full test matrix" in notes_text and "Not every test job passed" not in notes_text
+    assert "Before publication the release workflow passed the full test suite" in notes_text
+    assert "Not every test job passed" not in notes_text
     commands = evidence["verification"]["attestationCommands"]
     assert len(commands) == 2
     assert all("--source-digest " + "a" * 40 in command for command in commands)
@@ -273,9 +139,9 @@ def test_assemble_binds_every_asset_smoke_and_sbom(tmp_path: Path):
     assert "--predicate-type https://cyclonedx.org/bom" in commands[1]
 
 
-def test_prerelease_notes_link_to_the_exact_prerelease_assets(tmp_path: Path):
+def test_an_official_prerelease_ships_unnotarized_and_links_to_its_own_assets(tmp_path: Path):
     version = "6.87.5-rc.1"
-    release_dir, version_file, readme = _fixture_release(tmp_path, version=version, signer=SIGNER)
+    release_dir, version_file, readme = _fixture_release(tmp_path, version=version, signer=SIGNER, notarized=False)
     notes = tmp_path / "notes.md"
     args = argparse.Namespace(
         test_verdict=_verdict(tmp_path), directory=release_dir,
@@ -284,7 +150,7 @@ def test_prerelease_notes_link_to_the_exact_prerelease_assets(tmp_path: Path):
         repository="razzant/ouroboros",
         tag=f"v{version}",
         commit="a" * 40,
-        run_url="https://github.com/razzant/ouroboros/actions/runs/1",
+        run_url="https://github.com/razzant/ouroboros/actions/runs/1", event="push",
         previous_tag="v6.87.4",
         generated_at="2026-08-02T00:00:00+00:00",
         android_build_result="success",
@@ -299,6 +165,7 @@ def test_prerelease_notes_link_to_the_exact_prerelease_assets(tmp_path: Path):
     text = notes.read_text(encoding="utf-8")
     assert f"/releases/download/v{version}/" in text
     assert "/releases/latest" not in text
+    assert "this DMG is not notarized by Apple" in text  # built unsigned by policy, and it says so
 
 
 def test_assemble_rejects_smoke_digest_drift(tmp_path: Path):
@@ -314,7 +181,7 @@ def test_assemble_rejects_smoke_digest_drift(tmp_path: Path):
         repository="razzant/ouroboros",
         tag="v6.87.5",
         commit="a" * 40,
-        run_url="https://example.test/run",
+        run_url="https://example.test/run", event="push",
         previous_tag=None,
         generated_at="2026-08-02T00:00:00+00:00",
         android_build_result="success",
@@ -353,7 +220,7 @@ def test_unavailable_android_pair_keeps_verified_desktop_release(tmp_path, failu
     args = argparse.Namespace(test_verdict=_verdict(tmp_path), directory=release_dir, version_file=version_file, readme=readme,
         git_pin=_git_pin(tmp_path),
         repository="razzant/ouroboros", tag="v6.87.5", commit="a" * 40,
-        run_url="https://example.test/failed-run", previous_tag=None, generated_at=None,
+        run_url="https://example.test/failed-run", event="push", previous_tag=None, generated_at=None,
         notes_output=notes, android_build_result=build_result,
         android_attestation_result=attestation_result,
         gate_result=GREEN_GATES, windows_signer_thumbprint=SIGNER, github_output=output)
@@ -408,7 +275,7 @@ def test_assemble_rejects_unbound_or_incomplete_smoke_receipt(
         repository="razzant/ouroboros",
         tag="v6.87.5",
         commit="a" * 40,
-        run_url="https://example.test/run",
+        run_url="https://example.test/run", event="push",
         previous_tag=None,
         generated_at="2026-08-02T00:00:00+00:00",
         android_build_result="success",
@@ -430,7 +297,7 @@ def test_assemble_rejects_tag_version_mismatch(tmp_path: Path):
         repository="razzant/ouboros",
         tag="v6.87.6",
         commit="a" * 40,
-        run_url="https://example.test/run",
+        run_url="https://example.test/run", event="push",
         previous_tag=None,
         generated_at=None,
         android_build_result="success",
@@ -449,7 +316,7 @@ def test_verify_uploaded_requires_exact_names_sizes_and_digests(tmp_path: Path):
         test_verdict=_verdict(tmp_path), directory=release_dir, version_file=version_file, readme=readme,
         git_pin=_git_pin(tmp_path),
         repository="razzant/ouroboros", tag="v6.87.5", commit="a" * 40,
-        run_url="https://example.test/run", previous_tag=None, generated_at=None,
+        run_url="https://example.test/run", event="push", previous_tag=None, generated_at=None,
         notes_output=tmp_path / "notes.md", android_build_result="success",
         android_attestation_result="success",
         gate_result=GREEN_GATES, windows_signer_thumbprint=SIGNER, github_output=None))
@@ -475,16 +342,20 @@ def test_verify_uploaded_requires_exact_names_sizes_and_digests(tmp_path: Path):
     metadata.write_text(original, encoding="utf-8")
     proof = release_dir / "release-evidence.json"
     original_proof = proof.read_bytes()
-    for change in ({"size": 1}, {"sha256": "0" * 64}):
-        evidence = json.loads(original_proof)
-        evidence["linuxNativeSource"].update(change)
-        proof.write_text(json.dumps(evidence), encoding="utf-8")
-        draft = json.loads(original)
-        row = next(item for item in draft["assets"] if item["name"] == proof.name)
-        row.update(size=proof.stat().st_size, digest="sha256:" + _digest(proof))
-        metadata.write_text(json.dumps(draft), encoding="utf-8")
-        with pytest.raises(ValueError, match="release evidence mismatch"):
-            release_proof.command_verify_uploaded(argparse.Namespace(directory=release_dir, metadata=metadata))
+    # Every file that the evidence describes by size and digest is the uploaded one, not the Linux sources alone.
+    recorded = json.loads(original_proof)
+    for name in (native, WINDOWS_GIT_SOURCE_NAME, *(row["name"] for row in recorded["artifacts"])):
+        for change in ({"size": 1}, {"sha256": "0" * 64}):
+            evidence = json.loads(original_proof)
+            next(row for row in (*evidence["artifacts"], *evidence["gitSources"], evidence["linuxNativeSource"])
+                 if row["name"] == name).update(change)
+            proof.write_text(json.dumps(evidence), encoding="utf-8")
+            draft = json.loads(original)
+            row = next(item for item in draft["assets"] if item["name"] == proof.name)
+            row.update(size=proof.stat().st_size, digest="sha256:" + _digest(proof))
+            metadata.write_text(json.dumps(draft), encoding="utf-8")
+            with pytest.raises(ValueError, match=f"release evidence mismatch for {re.escape(name)}"):
+                release_proof.command_verify_uploaded(argparse.Namespace(directory=release_dir, metadata=metadata))
     proof.write_bytes(original_proof)
     metadata.write_text(original, encoding="utf-8")
     installer = release_dir / release_proof.release_asset_name("macos-arm64", "6.87.5")
@@ -502,6 +373,130 @@ def test_verify_uploaded_requires_exact_names_sizes_and_digests(tmp_path: Path):
                                                if row["name"] != WINDOWS_GIT_SOURCE_NAME]}), encoding="utf-8")
     with pytest.raises(ValueError, match="uploaded asset set differs"):
         release_proof.command_verify_uploaded(argparse.Namespace(directory=release_dir, metadata=metadata))
+
+
+# GitHub as a rerun of `release` finds it, for the two steps that ask. Any other call of gh fails the step.
+GITHUB_WITH_A_RELEASE = """
+curl() {
+  while [ "$1" != --output ]; do shift; done
+  cp "$PUBLIC/release.json" "$2"
+  printf 200
+}
+gh() {
+  case "$1 $2" in
+    "release view") jq "${@: -1}" "$PUBLIC/release.json" ;;
+    "release download")
+      local dir="" none=1
+      shift 3
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --dir) dir="$2" ;;
+          --pattern) if [ -f "$PUBLIC/$2" ]; then cp "$PUBLIC/$2" "$dir/"; none=0; fi ;;
+          *) return 9 ;;
+        esac
+        shift 2
+      done
+      return "$none" ;;
+    *) return 9 ;;
+  esac
+}
+"""
+EVIDENCE, DMG = "release-evidence.json", "Ouroboros-6.87.5.dmg"
+
+
+def _edited(name, old, new):
+    """A change of one public file, for a release that is not quite the run's own."""
+    def change(files):
+        assert old in files[name]
+        files[name] = files[name].replace(old, new)
+    return change
+
+
+# `different` is None where the rerun does not take the release for its run's own. Otherwise the comparison of the
+# public files names it, or ends green over "".
+@pytest.mark.parametrize(("draft", "android", "change", "refused", "different"), [
+    pytest.param(False, "success", None, False, "", id="its-own-release"),
+    # The optional Android job turned green only in the rerun: its files stay out of the public release.
+    pytest.param(False, "failure", None, False, "", id="its-own-release-without-android"),
+    pytest.param(True, "success", None, False, None, id="a-draft"),
+    pytest.param(False, "success", _edited(EVIDENCE, b"a" * 40, b"b" * 40), True, None, id="another-commit"),
+    pytest.param(False, "success", _edited(EVIDENCE, b"/runs/123", b"/runs/122"), True, None, id="another-run"),
+    pytest.param(False, "success", _edited(EVIDENCE, b'"tag": "v6.87.5"', b'"tag": "v6.87.4"'), True, None,
+                 id="another-tag"),
+    pytest.param(False, "success", lambda files: files.pop(EVIDENCE), True, None, id="no-evidence"),
+    pytest.param(False, "success", lambda files: files.clear(), True, None, id="no-files"),
+    # Published by this run and changed since: nothing is written, and the difference is named.
+    pytest.param(False, "success", lambda files: files.update({DMG: b"another build"}), False,
+                 f"size mismatch for {DMG}", id="an-exchanged-file"),
+    pytest.param(False, "success", lambda files: files.pop(DMG), False, "asset set differs", id="a-removed-file"),
+    pytest.param(False, "success", _edited(EVIDENCE, hashlib.sha256(b"archive:macos-arm64").hexdigest().encode(),
+                                           b"0" * 64), False, f"evidence mismatch for {DMG}", id="other-evidence"),
+])
+def test_a_rerun_leaves_the_release_its_own_run_has_published_and_refuses_any_other(
+        tmp_path: Path, draft: bool, android: str, change, refused: bool, different: str | None):
+    """#5518: GitHub can publish the release while its answer is lost or the runner dies. The job is red then, and no
+    `macos-*` check starts. The rerun assembles a proof of its own, with a later time in it. It takes the published
+    one instead, compares every public file with the run's and ends green without a write."""
+    bash = shutil.which("bash")
+    if not bash or not shutil.which("jq"):
+        pytest.skip("workflow shell execution requires bash and jq")
+    jobs = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+    steps = {step["name"]: step for step in jobs["release"]["steps"] if "name" in step}
+    slot, unpublished = "Require an unpublished release slot", "${{ steps.slot.outputs.published != 'true' }}"
+    assert steps[slot]["id"] == "slot"
+    after = list(steps)[list(steps).index(slot) + 1:]
+    assert {name: steps[name]["if"] for name in after if "if" in steps[name]} == {
+        "Create draft GitHub Release": unpublished, "Publish verified GitHub Release": unpublished}
+
+    directory = _fixture_release(tmp_path, signer=SIGNER)[0].rename(tmp_path / "release-artifacts")
+    _verdict(tmp_path)
+    public, output = tmp_path / "public", tmp_path / "output"
+    for folder in (public, tmp_path / "runner"):
+        folder.mkdir()
+    env = dict(os.environ, GITHUB_OUTPUT=output.as_posix(), RUNNER_TEMP=(tmp_path / "runner").as_posix(),
+               PUBLIC=public.as_posix(), GH_TOKEN="unused", GITHUB_API_URL="https://api.example.test",
+               GITHUB_SERVER_URL="https://example.test", GITHUB_REPOSITORY="razzant/ouroboros", GITHUB_RUN_ID="123",
+               GITHUB_REF_NAME="v6.87.5", GITHUB_SHA="a" * 40, GITHUB_EVENT_NAME="push",
+               WINDOWS_SIGNER_THUMBPRINT=SIGNER, RELEASE_GATE_RESULTS=_gate_env(jobs))
+
+    def run_step(name, android="success"):
+        script = steps[name]["run"].replace("python scripts/release_proof.py", " ".join(map(shlex.quote, [
+            Path(sys.executable).as_posix(), (REPO / "scripts/release_proof.py").as_posix()])))
+        return subprocess.run(
+            [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", GITHUB_WITH_A_RELEASE + script], cwd=tmp_path,
+            env={**env, "ANDROID_BUILD_RESULT": android, "ANDROID_ATTESTATION_RESULT": android},
+            capture_output=True, text=True, encoding="utf-8")
+
+    # The first attempt assembles and publishes. Its uploads are the files that the draft step takes.
+    assemble = "Assemble release proof capsule and notes"
+    assembled = run_step(assemble, android)
+    assert assembled.returncode == 0, assembled.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    files = {Path(name).name: (tmp_path / name).read_bytes() for name in json.loads(outputs["files_json"]).splitlines()}
+    published = files[EVIDENCE]
+    if change:
+        change(files)
+    for name, data in files.items():
+        (public / name).write_bytes(data)
+    (public / "release.json").write_text(json.dumps({"draft": draft, "assets": [
+        {"name": name, "size": len(data), "digest": f"sha256:{hashlib.sha256(data).hexdigest()}", "state": "uploaded"}
+        for name, data in files.items()]}), encoding="utf-8")
+
+    output.unlink()
+    assembled = run_step(assemble)
+    assert assembled.returncode == 0, assembled.stderr
+    own = (directory / EVIDENCE).read_bytes()
+    assert own != published
+    found = run_step(slot)
+    assert (found.returncode != 0) is refused, found.stderr
+    assert ("published=true" in output.read_text(encoding="utf-8").splitlines()) is (different is not None)
+    if different is None:  # A draft is written anew from this attempt's own files, a foreign release not at all.
+        assert (directory / EVIDENCE).read_bytes() == own
+        assert ("Refusing to modify the published release" in found.stderr) is refused
+        return
+    compared = run_step("Verify uploaded draft")
+    assert (compared.returncode == 0) is (not different), compared.stderr
+    assert different in compared.stderr
 
 
 @pytest.mark.parametrize("fault", ["missing", "wrong_version", "no_digest", "wrong_name", "different_bytes", "empty"])
@@ -532,7 +527,7 @@ def test_release_publishes_the_pinned_git_sources_and_refuses_other_bytes(tmp_pa
     release_dir, version_file, readme = _fixture_release(tmp_path, signer=SIGNER)
     _, notes = _assemble_windows(tmp_path, release_dir, version_file, readme, signer=SIGNER)
     evidence = json.loads((release_dir / "release-evidence.json").read_text(encoding="utf-8"))
-    assert evidence["schemaVersion"] == 6 and evidence["gitSources"] == [{
+    assert evidence["schemaVersion"] == 7 and evidence["gitSources"] == [{
         "name": "git-sources-macos-linux-9.9.tar", "size": len(GIT_SOURCES), "layout": "dugite",
         "sha256": hashlib.sha256(GIT_SOURCES).hexdigest(), "label": "macOS and Linux", "gitVersion": "9.9"}, {
         "name": WINDOWS_GIT_SOURCE_NAME, "size": len(WINDOWS_GIT_SOURCES), "layout": "mingit",
@@ -1113,23 +1108,6 @@ def test_optional_android_does_not_waive_missing_desktop_asset(tmp_path):
                                   windows_signer_thumbprint="")
 
 
-def _assemble_windows(tmp_path: Path, release_dir: Path, version_file: Path, readme: Path,
-                      signer: str, *, repository: str = "razzant/ouroboros") -> tuple[dict, str]:
-    """Run the release consumer with one Windows signing configuration."""
-    notes = tmp_path / "notes.md"
-    release_proof.command_assemble(argparse.Namespace(
-        test_verdict=_verdict(tmp_path), directory=release_dir, version_file=version_file, readme=readme,
-        git_pin=_git_pin(tmp_path),
-        repository=repository, tag="v6.87.5", commit="a" * 40,
-        run_url="https://example.test/run", previous_tag=None, generated_at=None,
-        notes_output=notes, android_build_result="success",
-        android_attestation_result="success", gate_result=GREEN_GATES, windows_signer_thumbprint=signer,
-        github_output=None))
-    evidence = json.loads((release_dir / "release-evidence.json").read_text(encoding="utf-8"))
-    windows = next(row for row in evidence["artifacts"] if row["proofId"] == "windows-x64")
-    return windows, notes.read_text(encoding="utf-8")
-
-
 @pytest.mark.parametrize("repository", ["razzant/ouroboros", "Razzant/Ouroboros", "RAZZANT/OUROBOROS"])
 def test_official_repository_refuses_unsigned_windows_setup(tmp_path: Path, repository: str):
     release_dir, version_file, readme = _fixture_release(tmp_path)
@@ -1338,17 +1316,10 @@ def test_windows_installer_signing_state_must_match_configuration_and_artifact(
 def test_release_consumer_must_state_the_windows_signing_mode():
     parser = release_proof.build_parser()
     base = ["assemble", "--directory", "r", "--repository", "o/r", "--tag", "v1",
-            "--commit", "a" * 40, "--run-url", "u", "--notes-output", "n", "--test-verdict", "v"]
+            "--commit", "a" * 40, "--run-url", "u", "--event", "push", "--notes-output", "n", "--test-verdict", "v"]
     with pytest.raises(SystemExit):
         parser.parse_args(base)
     assert parser.parse_args([*base, "--windows-signer-thumbprint", ""]).windows_signer_thumbprint == ""
-
-
-def _run_cli(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, "-S", str(REPO / "scripts" / "release_proof.py"), *args],
-        cwd=REPO, capture_output=True, text=True, check=False,
-    )
 
 
 def test_handoff_archive_digest_is_checked_before_extraction(tmp_path: Path):
@@ -1512,6 +1483,7 @@ def test_workflow_shell_handoff_receipt_and_release_consumer(tmp_path: Path, ver
                SIGNED_INSTALLER=json.dumps(signed_installer) if signer else "",
                GITHUB_REF_NAME=f"v{version}", GITHUB_SHA="a" * 40, GITHUB_REPOSITORY="example/project",
                GITHUB_SERVER_URL="https://example.test", GITHUB_RUN_ID="123",
+               GITHUB_EVENT_NAME="push" if signer else "workflow_dispatch",
                ANDROID_BUILD_RESULT="skipped", ANDROID_ATTESTATION_RESULT="not_run",
                RELEASE_GATE_RESULTS=_gate_env(jobs))
 
@@ -1580,6 +1552,8 @@ def test_workflow_shell_handoff_receipt_and_release_consumer(tmp_path: Path, ver
     assert windows_setup["authenticode"] == ({"status": "signed", "signerThumbprint": signer,
                                               "publisher": "Example Publisher", "installer": signed_installer}
                                              if signer else {"status": "unsigned"})
+    # What started the run decides what the evidence says of macOS.
+    assert evidence["workflow"]["macosChecks"] == release_proof._MACOS["CHECKS_BY_EVENT"][env["GITHUB_EVENT_NAME"]]
     notes = (tmp_path / "release-notes.md").read_text()
     assert f"[Compare {previous_tag}...v{version}]" in notes
     assert ("timestamped Authenticode signature" if signer else "this installer and portable ZIP are unsigned") in notes
@@ -1591,14 +1565,6 @@ def test_workflow_shell_handoff_receipt_and_release_consumer(tmp_path: Path, ver
     (release_dir / setup.name).write_bytes(b"replaced Setup .exe")
     refused_setup_drift = run_step("release", "Assemble release proof capsule and notes")
     assert refused_setup_drift.returncode != 0 and "receipt is not bound" in refused_setup_drift.stderr
-
-
-def _gate_env(jobs, results=None):
-    """The release step's own RELEASE_GATE_RESULTS template with each job's result (default success)."""
-    step = next(step for step in jobs["release"]["steps"]
-                if step.get("name") == "Assemble release proof capsule and notes")
-    return re.sub(r"\$\{\{ needs\.([\w-]+)\.result \}\}",
-                  lambda match: (results or {}).get(match.group(1), "success"), step["env"]["RELEASE_GATE_RESULTS"])
 
 
 def test_linux_native_package_sbom_step_scans_each_package_not_portable_sbom(tmp_path: Path):

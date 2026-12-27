@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict
 
+from ouroboros.launch_roots import packaged_body
 from ouroboros.outcomes import normalize_outcome_axes
 from ouroboros.utils import utc_now_iso
 from supervisor.evolution_cleanup import carry_cleanup_fact
@@ -42,6 +43,9 @@ def _handle_evolution_task_done(
     rounds: Any,
 ) -> None:
     """Project one evolution terminal through the existing campaign authority."""
+    if packaged_body():  # Settle an owner's Stop, but leave the interrupted cycle to its checkout.
+        _events()._close_campaign_after_owner_stop(exclude_task_id=str(task_id or ""))
+        return
     from copy import deepcopy
     from functools import partial
     from ouroboros.server_restart import defer_evolution_restart, release_agent_restart

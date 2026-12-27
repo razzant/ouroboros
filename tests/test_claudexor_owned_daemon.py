@@ -4080,6 +4080,7 @@ def test_wake_endpoint_discloses_a_typed_refusal_instead_of_a_generic_error(monk
 
     assert response.status_code == 503
     assert "claudexord_not_installed" in json.loads(response.body)["error"]
+    assert json.loads(response.body)["code"] == "claudexord_not_installed"  # the page reads the code, not the words
 
 
 # ---------------------------------------------------------------------------

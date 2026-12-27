@@ -7,8 +7,10 @@ import inspect
 import logging
 import threading
 import uuid
+from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +26,23 @@ CHAT_CARD = "chat.card"
 SKILL_LIFECYCLE = "skill.lifecycle"
 VALID_TOPICS = frozenset({CHAT_OUTBOUND, CHAT_TYPING, CHAT_PHOTO, CHAT_VIDEO, CHAT_DOCUMENT, CHAT_LINKS,
                           CHAT_QUIZ, CHAT_QUIZ_STATE, CHAT_CARD, SKILL_LIFECYCLE})
+
+_restart = threading.local()  # the publishing thread's own: no other publisher and no handler's task inherits it
+
+
+@contextmanager
+def saving_for_restart(*, keep: bool = True,
+                       legacy_view: Optional[Callable[[dict], dict]] = None) -> Iterator[List[Future]]:
+    """Subscriptions offering a guarded ``save_for_restart`` keep these events for the next process when
+    ``keep`` is true, otherwise they handle them now. The yielded futures report True (saved), False (failed),
+    or None (sent nowhere). Other subscriptions run immediately with ``legacy_view`` if supplied, without a wait."""
+    saves: List[Future] = []
+    previous = getattr(_restart, "publication", None)
+    _restart.publication = (saves if keep else None, legacy_view)
+    try:
+        yield saves
+    finally:
+        _restart.publication = previous
 
 
 @dataclass
@@ -161,14 +180,23 @@ class EventBus:
             subscribers = [sub for sub in self._subscriptions.values() if sub.topic == topic]
         payload = dict(data or {})
         payload.setdefault("topic", topic)
+        saves, legacy_view = getattr(_restart, "publication", None) or (None, None)
         for sub in subscribers:
+            saver = getattr(sub.handler, "save_for_restart", None) if saves is not None or legacy_view else None
+            save = saver if saves is not None else None
             try:
-                result = sub.handler(payload)
+                event = legacy_view(payload) if saver is None and legacy_view is not None else payload
+                result = (save or sub.handler)(event)
                 if inspect.isawaitable(result):
                     if self._loop is not None and self._loop.is_running():
-                        asyncio.run_coroutine_threadsafe(result, self._loop)
+                        future = asyncio.run_coroutine_threadsafe(result, self._loop)
+                        if save is not None:
+                            saves.append(future)
                     else:
-                        log.debug("Dropping async event handler without running event loop for %s", topic)
+                        if inspect.iscoroutine(result):
+                            result.close()  # never awaited: closed, so no warning outlives the drop
+                        log.log(logging.WARNING if save is not None else logging.DEBUG,
+                                "Dropping async event handler without running event loop for %s", topic)
             except Exception as exc:
                 from ouroboros.deployment_extensions import discloses_failure, failure_words
 
@@ -246,4 +274,5 @@ __all__ = [
     "get_global_event_bus",
     "init_global_event_bus",
     "publish_event",
+    "saving_for_restart",
 ]

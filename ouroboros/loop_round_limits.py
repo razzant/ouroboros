@@ -680,6 +680,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             fit_candidate=fit_candidate, drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs).parent,
             task_id=ctx.task_id, trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),
             exposed_units=observed.get("exposed_units"), written_at=proposal.get("written_at"),
+            rebound_sha256=observed.get("rebound_view_sha256") or "",
         )
         from ouroboros.context_source_view import fold_note_position, retire_host_rows_after_fold
         candidate = retire_host_rows_after_fold(candidate, receipt, observed_messages=observed["messages"],

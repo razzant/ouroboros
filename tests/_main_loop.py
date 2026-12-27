@@ -37,8 +37,8 @@ def main_loop(tmp_path, monkeypatch):
                         inputs=[], progress=[], incoming=queue.Queue(), events=queue.Queue())
     f.messages = f.ctx.context_fit_plan.messages_for("max")
 
-    def run(responses, *, initial_effort=effort, first_projection=None, first_candidate=None):
-        replies = iter(responses)
+    def run(responses, *, initial_effort=effort, first_projection=None, first_candidate=None, usages=()):
+        replies, reported = iter(responses), iter(usages)  # ``usages``: each reply's own counts over the default ones
 
         class Provider:
             def default_model(self):
@@ -74,7 +74,7 @@ def main_loop(tmp_path, monkeypatch):
                     candidate_context_sha256=request.candidate_context_sha256,
                     candidate_context_size_bytes=request.candidate_context_size_bytes))
                 return message, {"prompt_tokens": 100, "completion_tokens": 10,
-                                 "cost": 0.0, "provider": "openai"}
+                                 "cost": 0.0, "provider": "openai", **next(reported, {})}
 
         return loop.run_llm_loop(
             messages=f.messages, tools=f.registry, llm=Provider(),

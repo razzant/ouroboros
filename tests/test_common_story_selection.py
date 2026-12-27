@@ -115,8 +115,9 @@ def test_a_saved_selection_whose_readback_fails_untyped_answers_saved_not_an_err
     monkeypatch.setattr(tools, "selection_facts", lambda *_a, **_k: (_ for _ in ()).throw(sqlite3.OperationalError("interrupted")))
     result = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="chosen")
     assert result["ok"] is True and result["receipt"] == f"Selection saved as {result['node_id']}; its readback could not be read."
-    assert result["effect"] == "\n".join([f"saved: selection {result['node_id']}; the rest of this receipt could not be "
-                                          "read back (OperationalError)", UNCONFIRMED])
+    assert result["effect"] == "\n".join([
+        f"saved: selection {result['node_id']}; the rest of this receipt could not be read back (OperationalError); "
+        f"memory_read(node_id='{result['node_id']}') prints what it recorded", UNCONFIRMED])
 
 
 def test_receipt_does_not_attribute_a_later_selection_to_this_write(tmp_path, monkeypatch):

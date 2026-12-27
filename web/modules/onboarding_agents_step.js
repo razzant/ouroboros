@@ -112,8 +112,12 @@ export function accessRowState({ connected = [], models = connected, sources = [
     };
 }
 
+/** Why Accounts cannot continue while the engine still recovers: a wait, no fault of the draft. */
+export const ENGINE_WAIT_REASON = 'Wait until Claudexor is ready, enter an API key, or choose a local model before continuing.';
+
 /** Why Accounts cannot continue while nothing connected can serve a model role, with the way forward. */
-export function mainSourceReason(connected = [], sources = [], { models = connected, snapshot, catalogKnown = false } = {}) {
+export function mainSourceReason(connected = [], sources = [], { models = connected, snapshot, catalogKnown = false, recovering = false } = {}) {
+    if (recovering) return ENGINE_WAIT_REASON;
     if (!connected.length) return 'Connect Codex, enter an API key, or choose a local model before continuing.';
     if (!agentsOnlyAccess(connected, sources, models)) {
         return 'Could not confirm that a connected account can run Ouroboros’s own model. '
@@ -383,6 +387,7 @@ export function completionFailureNotice(error) {
 export function agentsOutcomeText(connected = [], {
     accountsKnown = true,
     accountsUnsupported = false,
+    recovering = false,
     catalogKnown = false,
     skipPresets = false,
     snapshot,
@@ -394,6 +399,8 @@ export function agentsOutcomeText(connected = [], {
         return 'Subscriptions can’t be connected until a newer Claudexor runs. Your draft is kept; '
             + 'configure API access to continue.';
     }
+    // The note above says that the engine recovers, the reason beside Continue what to do meanwhile.
+    if (!accountsKnown && recovering) return 'Your draft is kept.';
     if (!accountsKnown) {
         return 'Accounts could not be checked. Your draft is kept; refresh the connection '
             + 'or configure API access to continue.';
@@ -618,6 +625,9 @@ export function createAgentsStep({
         return Boolean(store.accountsKnown);
     }
 
+    // One decision with the note above the list, which names the recovery once for the whole step.
+    const recovering = () => Boolean(store.unavailableNote('accounts')?.recovering);
+
     // FULL, not compact (phase 2 disclosed the gap): compact omits the paste-code entry and the
     // collapsed terminal fallback, so a Claude login whose localhost callback cannot complete —
     // exactly the remote/headless first run — would have no way to finish. Onboarding mounts the
@@ -788,7 +798,7 @@ export function createAgentsStep({
                 catalogKnown: Boolean(store.catalogKnown),
                 programLine: programs.line,
                 programMissing: programs.missing,
-                others: programs.others(),
+                others: programs.others({ waitSaid: recovering() }),
                 chosen: state.accountChoice,
                 modelFamilies: state.modelFamilies,
             });
@@ -809,6 +819,7 @@ export function createAgentsStep({
             outcome.textContent = agentsOutcomeText(state.connected, {
                 accountsKnown: known,
                 accountsUnsupported: unsupported,
+                recovering: recovering(),
                 catalogKnown: Boolean(store.catalogKnown),
                 skipPresets: state.skipPresets,
                 snapshot,
@@ -967,6 +978,7 @@ export function createAgentsStep({
         get snapshot() { return store?.snapshot || null; },
         get catalogKnown() { return Boolean(store?.catalogKnown); },
         get accountsKnown() { return accountsKnown(); },
+        get recovering() { return recovering(); },
         get reads() { return store.reads; },
         refreshStatus() { return store.refresh(); },
         adoptCatalog: subagents.adoptCatalog, refreshCatalogs: subagents.refreshCatalogs,

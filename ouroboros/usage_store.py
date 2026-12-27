@@ -56,7 +56,7 @@ from ouroboros.store_access import published_usage_reads
 from ouroboros.usage_ledger import (
     HTTP_REFUSED, LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
     UsageLedgerCorrupt, UsageLockUnavailable,
-    _named_lock, _number, is_one_shot_kind, known_model_outcome, late_receipt_eligible, validate_row_fields,
+    _named_lock, _number, corrected_revision, is_one_shot_kind, known_model_outcome, late_receipt_eligible, validate_row_fields,
     validate_transition,
 )
 from ouroboros.usage_period_reads import ATTEMPT_ROW as ATTEMPT_ROW, PeriodReads
@@ -451,7 +451,7 @@ class Txn(PeriodReads):
 
         ``priced`` asks every attempt of the seat for what its bill says: released unsent; settled with a
         final, non-partial sum (accounting can also book estimates, but these are not measurements);
-        or a subscription call settled without a sum, credit selection or explicit paid service basis.
+        or a subscription call settled without a sum, ``cost_unsettled``, credit selection or explicit paid service basis.
         Open attempts, abandoned settlements and missing required bills leave the seat unmeasured.
         Each attempt must yield 0 or 1: MIN would skip a NULL from a legacy row with no kind.
         ``usd`` is the known subtotal (zero for a non-abandoned settlement without a sum), not a
@@ -465,7 +465,7 @@ class Txn(PeriodReads):
             "MIN(CASE WHEN state='released' THEN 1 WHEN state IS NOT 'settled' OR settle_reason IS 'abandoned' THEN 0 "
             "WHEN cost_usd IS NULL THEN (kind IS 'subscription_session' OR provider IS 'claudexor') AND NOT EXISTS ("
             "SELECT 1 FROM attempts own WHERE own.attempt_id=attempts.attempt_id AND ("
-            "json_array_length(own.extra, '$.credit_admissions')>0 OR EXISTS ("
+            "json_extract(own.extra, '$.cost_unsettled') OR json_array_length(own.extra, '$.credit_admissions')>0 OR EXISTS ("
             "SELECT 1 FROM json_each(own.extra, '$.attempt_execution') e "
             "WHERE CASE WHEN e.type='object' THEN json_array_length(e.value, '$.creditAdmissions')>0 OR "
             "json_extract(e.value, '$.processingCostBasis.kind') IN ('cash', 'paid_credits') ELSE 0 END))) "
@@ -683,8 +683,9 @@ class Txn(PeriodReads):
         revision = int(previous["revision"]) + 1 if previous else 1
         materialized = durable_literals({**{key: value for key, value in row.items() if key != "revision"},
                                          "seq": seq, "ts": str(row.get("ts") or utc_now_iso())})
-        from ouroboros.usage_origin import stamp_root_cause
-        stamp_root_cause(self, materialized)
+        if previous is None or not is_one_shot_kind(str(previous.get("kind") or "")):  # a corrected one-shot keeps its own cause
+            from ouroboros.usage_origin import stamp_root_cause
+            stamp_root_cause(self, materialized)
         validate_row_fields(materialized, seq)
         validate_transition(materialized, None if previous is None else str(previous.get("state") or ""),
                             late_receipt_eligible(previous), seq, previous_row=previous)
@@ -1234,7 +1235,7 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
     revisions: Dict[str, int] = {}
     bindings = BindingIndex()
     causes = {}
-    header = None
+    header, corrected = None, set()
     for row in records:
         bindings.fold(row)
         if row.get("root_task_id") and row.get("consciousness_cause"):
@@ -1244,7 +1245,9 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
             header = row
             continue
         first.setdefault(attempt_id, int(row["seq"]))
-        revisions[attempt_id] = revisions.get(attempt_id, 0) + 1
+        if revision := corrected_revision(row):
+            corrected.update(filter(None, (row.get("task_id"), row.get("root_task_id"))))
+        revisions[attempt_id] = revision or revisions.get(attempt_id, 0) + 1
         if state in {"reserved", "dispatched"}:
             stamps.setdefault(attempt_id, {})[f"_ts_{state}"] = str(row.get("ts") or "")
         last[attempt_id] = row
@@ -1284,8 +1287,9 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
         # The visible one-time import also seeds stale completed projections.
         from ouroboros.terminal_cost_reconciliation import imported_projection_debt
 
-        owners = list(imported_projection_debt(tmp.parent.parent, buckets,
-                                               degraded=bool(provenance.get("quarantine_present"))))
+        # A corrected session stays owed: a result nested below a matching total may still state the old amount.
+        owners = list({*corrected, *imported_projection_debt(tmp.parent.parent, buckets,
+                                                             degraded=bool(provenance.get("quarantine_present")))})
         conn.executemany("INSERT INTO dirty_owners (owner_id, revision) VALUES (?, ?)",
                          [(owner, last_seq) for owner in owners])
         counts = {"attempts": len(last), "summaries": sum(1 for bucket in buckets.values() if bucket.rows),

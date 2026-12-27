@@ -6,6 +6,16 @@ from typing import Any, Mapping
 STATE_ANSWERED = "answered"
 PUBLICATION_WITNESSES = frozenset({"pre_exposure", "history"})
 _LATE_ANSWER_PREFIX = "quiz_late_answer:"
+OWNER_CLOSE_REASON = "Closed by the owner without an answer."  # the host's own sentence where my human typed none
+
+
+def closing_words(row: Any) -> str | None:
+    """What my human typed when they closed a card, ``""`` for nothing; None for any other row."""
+    quiz = row.get("quiz") if row.get("type") == "quiz_closed" else None
+    if not isinstance(quiz, dict) or quiz.get("closed_actor") != "owner":
+        return None
+    reason = str(quiz.get("closed_reason") or "")
+    return "" if quiz.get("secret_request") or reason.strip() == OWNER_CLOSE_REASON else reason
 
 
 def proven_publication(block: Any) -> int | None:

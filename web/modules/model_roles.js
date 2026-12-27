@@ -3,10 +3,10 @@
 // Catalog arrival only enriches choices. It never authors an assignment.
 import { apiClient, fetchJson } from './api_client.js';
 import { bindSourcePickers } from './source_picker.js';
-import { accountCatalogRefreshKey, createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from './settings_catalog.js';
+import { accountCatalogRefreshKey, catalogAwaitsEngine, createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadState, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from './settings_catalog.js';
 import { setButtonBusy } from './settings_controls.js';
-import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_status_store.js';
-import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
+import { accountRows, bindStatusSurface, claudexorStatus, enginePhase } from './claudexor_status_store.js';
+import { ENGINE_AWAITED, parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
     profileOptionsFor, routeChoiceGroups, selectHtml, optionsOf, mintStableId, unavailableConnectionState, sourceChoice,
     sourceFromChoice, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
     processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick,
@@ -498,7 +498,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const profiles = indexProfilesByHarness(store.snapshot);
         let asked = null;  // the one route whose own endpoints this pass asks for, once per model, after the paint
         const whole = Boolean(sources?.errors?.some(error => error.code === 'scoped_catalog_unsupported'));
-        const sourcesFailed = !whole && ['failed', 'transport'].includes(sources?.read_state);
+        // What the recovering engine refused is read again when it serves (settings_models.js): no press is offered for it.
+        const recovers = !store.error && enginePhase(store.snapshot) === 'recovers';
+        const held = (read) => recovers && catalogAwaitsEngine(read);
+        const sourcesFailed = !whole && !held(sources) && ['failed', 'transport'].includes(sources?.read_state);
         for (const row of rows) {
             const node = element.querySelector(`[data-model-role="${row.id}"]`);
             if (!node) continue;
@@ -533,12 +536,14 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 }
             }
             const rowCatalog = catalogs.get(catalogKey(row));
-            const read = rowCatalog || catalog;  // the read the line speaks of: the row's own, else the general one
+            const latest = rowCatalog || catalog;  // the read the line speaks of: the row's own, else the general one
+            // Only a recovery this client still sees is waited for: past it a read it refused is one that came short.
+            const read = catalogAwaitsEngine(latest) && !recovers ? { ...latest, errors: [] } : latest;
             const local = heldLocal(row);
             // Read again reads again what the line says failed, by the reader it came from (and the source list points to it when
             // it reads the sources): on a core that lists all models together the sources and a key's list are views of its one
             // general read (settings_catalog.js fetchScope), read again with the views it backs; a subscription's list is its own.
-            const failed = !local && !keyNote(row) && !remoteOf(row) && catalogReadRetryable(read), legacy = whole || !(supportsScopes?.(settings) ?? true);
+            const failed = !local && !keyNote(row) && !remoteOf(row) && !held(read) && catalogReadRetryable(read), legacy = whole || !(supportsScopes?.(settings) ?? true);
             const general = whole || (legacy && sourcesFailed) || (failed && (!rowCatalog || (legacy && !sourceId(row))));
             const ownSources = sourcesFailed && !legacy;
             row.reads = [failed && rowCatalog && !(legacy && general) && (() => refreshRow(row, { force: true })),
@@ -547,8 +552,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             node.querySelector('[data-model-role-retry]').hidden = local || !row.reads.length;
             const stepNode = node.querySelector('[data-model-claude-step]');
             // `catalogs.get` first drops a former engine's list, so the step never speaks from it.
-            const step = stepNode && !local ? claudeMainStep({ settings, daemon: store.snapshot?.daemon, statusError: store.error,
+            const said = stepNode && !local ? claudeMainStep({ settings, daemon: store.snapshot?.daemon, statusError: store.error,
                 sources: catalogs.get('view=sources')?.current }) : null;
+            const step = said?.tone === 'muted' && (held(sources) || held(read)) ? null : said;  // the row's own line says that wait
             if (stepNode) {
                 stepNode.hidden = !step;
                 writeText(stepNode, step?.text || '');
@@ -561,7 +567,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             }
             const source = node.querySelector('[data-model-role-source]');
             const options = optionsOf(selectHtml('', sourceGroupsFor(row, {
-                sourcesState: (sources ?? catalog).sources_read_state, sourcesComplete: (sources ?? catalog).current?.model_sources_complete,
+                sourcesState: held(sources ?? catalog) ? 'awaited' : (sources ?? catalog).sources_read_state, sourcesComplete: (sources ?? catalog).current?.model_sources_complete,
                 accountsKnown: store.accountsKnown,
                 hasConfiguredAccounts: accountRows(store.snapshot || {}).length > 0, retryHere: ownSources || (legacy && general),
             }), sourceChoice(row.source)));
@@ -613,9 +619,12 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             }
             const status = node.querySelector('[data-model-role-status]');
             // A source's own read is detailed on its page. Beside the other roles an API row keeps its price.
-            const note = catalogReadNote(read, { compact: !sourceId(row) && (!only || whole), retryHere: true });
-            const cause = only && !note && summarizeReadErrors(sources?.errors);
-            const sourceIssue = local ? '' : whole ? 'This core lists all models together.' : !sourcesFailed ? ''
+            const awaited = held(sources);
+            // A subscription's list not asked for yet waits with its source list: one sentence says both.
+            const note = awaited && sourceId(row) && catalogReadState(read) === 'not_read' ? ENGINE_AWAITED
+                : catalogReadNote(read, { compact: !sourceId(row) && (!only || whole), retryHere: true });
+            const cause = only && !note && !catalogAwaitsEngine(sources) && summarizeReadErrors(sources?.errors);
+            const sourceIssue = local ? '' : whole ? 'This core lists all models together.' : awaited ? (note === ENGINE_AWAITED ? '' : ENGINE_AWAITED) : !sourcesFailed ? ''
                 : cause ? fmt('Subscription sources could not be read: {cause}.', { cause }) : 'Subscription sources could not be read.';
             const choosing = !local && Boolean(choiceNote(row)) && keyNote(row) === choiceNote(row);
             const blocked = blockedNote(row, read, remote ? remoteProfiles(remoteEngines, remote.engine, remoteHarness) : profiles[credentialHarness], Boolean(step));
@@ -1076,8 +1085,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             updateCatalogViews();
         },
         /** A rejected pinned binding retires that scope's held evidence, not the saved assignment. A request
-         *  started before the refusal cannot put it back; the next visit to the scope reads it again. */
+         *  started before the refusal cannot put it back; the next visit to the scope reads it again. The sources are
+         *  read again too: a scope is accepted only for the engine they name. */
         invalidateAccountCatalog({ value, account }) {
+            void catalogs.read('view=sources', { force: true });
             const key = modelSlotCatalogQuery(parseModelSource(value).source, account);
             if (catalogs.invalidate(key)) {
                 const row = visibleRows().find(candidate => catalogKey(candidate) === key);

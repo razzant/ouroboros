@@ -243,6 +243,14 @@ class _Bridge:
         return sorted(path.name for path in root.iterdir()) if root.exists() else []
 
 
+def _bridge(data: Path, base: str, **settings) -> _Bridge:
+    """One load of the skill with its state where an installation keeps it: ``<data>/state/skills/telegram``."""
+    (data / "state" / "skills").mkdir(parents=True, exist_ok=True)
+    bridge = _Bridge(data / "state" / "skills" / "telegram", base, **settings)
+    bridge.api.get_runtime_info = lambda: {"data_dir": str(data)}
+    return bridge
+
+
 async def _until(condition, timeout: float = 10.0) -> None:
     deadline = time.monotonic() + timeout
     while not condition():

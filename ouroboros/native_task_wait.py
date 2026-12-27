@@ -36,6 +36,7 @@ owed. Settled is not success.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -454,7 +455,7 @@ def _child_facts(ids: List[str], rows: Mapping[str, Any],
     return facts
 
 
-def deliver_owed(limit_ctx: Any) -> bool:
+def deliver_owed(limit_ctx: Any, *, last: bool = False) -> bool:
     """Append the owed wait's result to the request about to be sent; ``False`` when none is owed.
 
     Called by the loop before an ordinary send (after its round-top mail drain) and by
@@ -462,7 +463,11 @@ def deliver_owed(limit_ctx: Any) -> bool:
     kept on the descriptor, so a held retry or a Pause that saves the continuation carries the very
     text the woken mind will read. A sleeping ``delegate_wait``'s result is its one published wake
     (``delegate_supervision.owed_wake``), delivered through ``deliver_wake``: its acknowledgement
-    follows only the whole delivered text, at the next saved state."""
+    follows only the whole delivered text, at the next saved state.
+
+    An ordinary request still adds its own rows after this result, so a result the window cuts leaves them room
+    (``send_tail`` prices the round after its caller's). The ``last``, forced one adds a prompt of its own instead and
+    has no tool that could read what a cut left out: its result gives up nothing for rows it never sends."""
     import functools
 
     from ouroboros import loop
@@ -489,7 +494,10 @@ def deliver_owed(limit_ctx: Any) -> bool:
     root, owner, usage = results._status_root(ctx), task_id_for_artifacts(ctx), limit_ctx.accumulated_usage
     source_id = ("run-wait-" if descriptor.get("tool") == "delegate_wait" else "task-wait-") + str(
         descriptor.get("sleep_id") or "owed")
-    fit = functools.partial(loop._measure_tool_result_batch, ctx, round_id=(
+    before = None if last else copy.copy(limit_ctx)
+    if before is not None:
+        before.round_idx -= 1
+    fit = functools.partial(loop._measure_tool_result_batch, ctx, next_send=before, trial_money={}, round_id=(
         f"{usage.setdefault('execution_id', new_execution_id())}:round:{limit_ctx.round_idx}"))
 
     run_wait = descriptor.get("tool") == "delegate_wait"

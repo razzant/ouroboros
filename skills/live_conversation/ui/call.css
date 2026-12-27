@@ -105,8 +105,8 @@
     line-height: var(--call-words-leading);
 }
 
-/* A live call's words: the state and its time on one line, what is happening under them. They take
-   only their own width, so the wave has the rest of the capsule. */
+/* A live call's words: the state and its time on one line, what is happening under them. The wave has
+   the rest of the capsule, after the longest words one answer passes through (`.call-hold`). */
 .chat-input-wrap:is([data-call-view="voice"], [data-call-view="big"]) .call-words {
     display: grid;
     flex: 0 1 auto;
@@ -114,9 +114,9 @@
     align-content: center;
 }
 
-.call-state { grid-area: 1 / 1; }
+.call-state, .call-hold-state { grid-area: 1 / 1; }
 .call-time { grid-area: 1 / 2; }
-.call-sub { grid-area: 2 / 1 / 3 / 4; }
+.call-sub, .call-hold-sub { grid-area: 2 / 1 / 3 / 4; }
 .call-small { grid-area: 3 / 1 / 4 / 4; }
 
 .call-time {
@@ -132,11 +132,25 @@
     margin: 0 0.4em;
 }
 
-.chat-input-wrap[data-call-view="sheet"] .call-time {
+.chat-input-wrap[data-call-view="sheet"] .call-time,
+.chat-input-wrap[data-call-view="sheet"] .call-hold {
     display: none;
 }
 
-.call-state {
+/* Unseen copies of those words, one over another in the real ones' cells (call_capsule.js `hold`): the
+   widest and the second line keep their place, so the clock and the wave stay where they are. */
+.call-hold {
+    display: grid;
+    min-width: 0;
+    visibility: hidden;
+}
+
+.call-hold > span {
+    grid-area: 1 / 1;
+}
+
+.call-state,
+.call-hold-state > span {
     font-size: var(--type-body);
     font-weight: 500;
     color: var(--text-primary);
@@ -146,6 +160,7 @@
 }
 
 .call-sub,
+.call-hold-sub > span,
 .call-small {
     font-size: var(--type-meta);
     color: var(--text-meta);
@@ -278,10 +293,9 @@
     font-size: var(--type-meta);
 }
 
-.chat-input-wrap[data-call-sharing="screen"] .call-sub::before,
-.chat-input-wrap[data-call-sharing="camera"] .call-sub::before {
+.chat-input-wrap:is([data-call-sharing="screen"], [data-call-sharing="camera"]) :is(.call-sub, .call-hold-sub > span)::before {
     content: '●';
-    color: var(--tone-crimson-ink);
+    color: var(--tone-crimson-word);
     margin-right: var(--space-1);
 }
 
@@ -323,9 +337,16 @@
     }
 }
 
-/* A phone's chip has room for the state word; the time waits in the big view. */
+/* A phone's chip has room for the state word; the time waits in the big view, and the copies that keep its place go. */
 @container call-row (max-width: 420px) {
-    .chat-input-wrap[data-call-view="voice"] .call-time {
+    .chat-input-wrap[data-call-view="voice"] :is(.call-time, .call-hold-state) {
+        display: none;
+    }
+}
+
+/* In a middle row the wave needs the room of the line at rest, the last copy: there that line moves it. */
+@container call-row (max-width: 720px) {
+    .chat-input-wrap[data-call-view="voice"] .call-hold-sub > :last-child {
         display: none;
     }
 }
@@ -340,6 +361,10 @@
 
     .chat-input-wrap[data-call-view="voice"] .call-words {
         grid-template-rows: auto calc(var(--type-meta) * var(--call-words-leading));
+    }
+
+    .chat-input-wrap[data-call-view="voice"] .call-hold-sub {
+        display: none;
     }
 
     .chat-input-wrap[data-call-view="voice"][data-call-line="wave"] .call-sub {
@@ -419,7 +444,7 @@
     row-gap: 2px;
 }
 
-.chat-input-wrap[data-call-view="big"] .call-state {
+.chat-input-wrap[data-call-view="big"] :is(.call-state, .call-hold-state > span) {
     font-size: var(--type-page);
     font-weight: 600;
     line-height: 1.15;
@@ -431,7 +456,7 @@
     padding-bottom: 2px;
 }
 
-.chat-input-wrap[data-call-view="big"] .call-sub {
+.chat-input-wrap[data-call-view="big"] :is(.call-sub, .call-hold-sub > span) {
     font-size: var(--type-body);
 }
 
@@ -698,7 +723,7 @@
 }
 
 .call-mark .call-entry-mark {
-    color: var(--tone-crimson-ink);
+    color: var(--tone-crimson-word);
 }
 
 .call-mark-room {

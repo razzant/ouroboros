@@ -1475,15 +1475,16 @@ def _unemptied_input(root, received: dict, *, receiving: bool = False):
 
 
 def auto_resume_after_restart() -> None:
-    """Consume boot doors only after their work stops and controls are durable: the owner restart consumed is the
-    one this start's queue restore applied (``owner_restart_held``), an old input it held unread as what this look
-    translated it to; one no restore here applied stays, and nothing resumes over it (#5136)."""
+    """Once controls and holds are durable, consume only the owner restart this queue restore applied, including a
+    legacy input translated here. An unapplied owner restart still holds every resume (#5136)."""
     try:
         from ouroboros.delegate_recovery import (consume_owner_restart, import_legacy_restart, owner_restart_held,
                                                  pending_owner_restart)
         from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, held_input, panic_input, panic_received
+        from supervisor.evolution_lifecycle import take_package_restart
         from supervisor.queue import publish_queue_snapshot
         root = _pool().DRIVE_ROOT
+        planned = take_package_restart(root)
         try:
             identity = panic_input(root)
         except OSError:  # never a receipt, an emptying or an automatic resume over an input it cannot read (#5015)
@@ -1563,9 +1564,9 @@ def auto_resume_after_restart() -> None:
                                    live=conversation_turn_live, gate=owner_conversation_gate_open):
             return  # a Fault boot: its one recovery turn, or the previous one still open, is the resume (owner 2A)
 
-        # The one real trigger: a planned restart's verify record. A launcher
-        # line in the log tail is not evidence of unfinished work (owner Batch4).
-        if not (_pool().DRIVE_ROOT / "state" / "pending_restart_verify.json").exists():
+        if planned is None:  # only a checkout verifies a change of its code
+            planned = (root / "state" / "pending_restart_verify.json").exists()
+        if not planned:
             return
 
         if not conversation_turn_live() and owner_conversation_gate_open():  # no one typed it: never saved as my human's

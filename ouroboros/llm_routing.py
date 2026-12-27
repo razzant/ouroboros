@@ -832,7 +832,7 @@ class _ProviderRoutingMixin:
             return cached
 
         from openai import OpenAI
-        from ouroboros.net_transport import local_http_client
+        from ouroboros.net_transport import local_http_client, observe_sends
 
         # Its sends can be cut (a background call gives the model to a turn the owner awaits). One strict send stops at
         # the first redirect, a received response that never authorizes a second model POST; an ordinary send follows
@@ -844,7 +844,7 @@ class _ProviderRoutingMixin:
             kwargs["http_client"] = http_client
         elif strict:
             raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free local client for this single send")
-        client = OpenAI(**kwargs)
+        client = observe_sends(OpenAI(**kwargs))
         self._local_clients[key] = client
         return client
 

@@ -211,7 +211,7 @@ def post_commit_failure_response(exc: BaseException, boundary: CommitBoundary) -
 
 def settings_write_refusal(exc: Exception) -> JSONResponse | None:
     """The same typed pre-commit refusals on generic and dedicated owner writers."""
-    from ouroboros.deployment_policy import DeploymentPolicyRefusal
+    from ouroboros.deployment_policy import PACKAGED_BODY, DeploymentPolicyRefusal, PackagedInstallationRefusal
     from ouroboros.remote_recipients import RecipientPreview, RecipientsUnconfirmed
     from ouroboros.settings_integrity import SettingsPublicationRefused
 
@@ -229,6 +229,7 @@ def settings_write_refusal(exc: Exception) -> JSONResponse | None:
         return unsaved_error(str(exc), 409, code="settings_changed_elsewhere", reason_code="settings_undo_unavailable")
 
     for error, status, code in (
+        (PackagedInstallationRefusal, 403, PACKAGED_BODY),
         (DeploymentPolicyRefusal, 403, MANAGED_BY_DEPLOYMENT),
         (BindingRefused, 400, "main_binding_invalid"),
         (SettingsLockUnavailable, 503, "settings_locked"),

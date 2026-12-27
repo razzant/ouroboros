@@ -793,7 +793,7 @@ def _measure_turns(meter: CostMeter, srv: Any, result: Dict[str, Any], root: pat
 
     def rows() -> Dict[str, Any]:
         grown = shapes.grow_rows(root, shapes.MORE_ROWS)
-        NEEDLES["T:main:rows"] = [grown["main_newest"]]
+        NEEDLES["T:main:rows"] = grown["main_newest"]
         return grown
 
     shape_steps = {"history": lambda: shapes.turn_history(root, k),

@@ -11,6 +11,22 @@ const SAFETY_LEVELS = rowById('OUROBOROS_SAFETY_MODE').control.options;
 /** What a managed deployment's policy file fixes, or null outside one. */
 export const deploymentOf = (meta) => meta?.policy_state?.deployment || null;
 
+/** Whether this install runs from a Python package (deployment_policy.packaged_body), as the settings read says. */
+export const installedPackage = (settings) => Boolean(settings?._meta?.policy_state?.packaged_installation);
+/** Where its pages send whoever wants to change that code: a separate source checkout. */
+export const SOURCE_GUIDE_HTML = '<a class="consciousness-inline-link ui-hit-area" href="https://github.com/razzant/ouroboros/blob/ouroboros/README.md#run-from-source" target="_blank" rel="noopener noreferrer">How to run from source</a>';
+
+/** What clearing a key here leaves in a checkout. Keep the host's paragraphs separate for translation, in the
+ *  question (line breaks) and the row (one line). The title of the result belongs to the page. */
+export function removalWords(lead, warning, gap = '\n\n') {
+    if (!warning) return { body: lead };
+    const paragraphs = warning.split(/\n{2,}/);
+    const bodyParams = { lead: { own: lead } };
+    paragraphs.forEach((own, i) => { bodyParams[`p${i}`] = { own, said: 'server' }; });
+    const beginning = gap === ' ' ? '{lead}. ' : `{lead}${gap}`;
+    return { body: beginning + paragraphs.map((_, i) => `{p${i}}`).join(gap), bodyParams };
+}
+
 const RANKS = { access: ['light', 'advanced', 'pro', 'cyber_pro'], coverage: ['off', 'light', 'full'] };
 
 /** The options of Access (a ceiling) or a Supervisor level (a floor) the deployment allows, in their order. */

@@ -17,6 +17,7 @@ from ouroboros.cost_projection import (
     with_cost_aliases,
 )
 from supervisor.state import reconstruct_task_cost
+from tests.test_session_cost_coverage import unknown_cash_reply
 from tests.test_review_operation_collection import (
     PASS, _collect, _ctx, _observe, _session_run, _started,
     forbid_effects as forbid_effects,  # noqa: F401
@@ -38,6 +39,7 @@ def _attempt(amount, knowledge="exact"):
     pytest.param("succeeded", True, [_attempt(2)], {"spendUsd": 99}, 2, False, False, id='succeeded-True-typed-exact-wins'),
     pytest.param("succeeded", True, [_attempt(True)], {"spendUsd": 99}, None, False, True, id='succeeded-True-invalid-cash'),
     pytest.param("succeeded", True, None, {"spendUsd": 2, "spendEstimated": True}, 2, True, False, id='succeeded-True-legacy-estimate'),
+    pytest.param("interrupted", False, None, {"spendUsd": None, "spendEstimated": True}, None, False, True, id='interrupted-False-engine-unknown'),
 ])
 def test_attach_only_cash_reaches_actor_persisted_event_and_live_frame_once(
     tmp_path, monkeypatch, forbid_effects, attempts, summary, amount, estimated, partial, state, output_failure, booked,
@@ -48,6 +50,8 @@ def test_attach_only_cash_reaches_actor_persisted_event_and_live_frame_once(
     monkeypatch.setattr("ouroboros.delegate_custody_usage._EMITTED_SESSION_USAGE", {})
     detail = {"summary": {"state": state, "runId": "run-cash", **summary},
               "primaryOutput": {"text": PASS, "truncated": False}}
+    if state == "interrupted":
+        detail["budget"] = unknown_cash_reply()["budget"]
     if attempts is not None:
         detail["attemptExecution"] = attempts
     calls = _observe(monkeypatch, detail)

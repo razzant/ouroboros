@@ -558,7 +558,9 @@ KEPT_NOTE = ('conflicting paths: "a.py"; the original local changes remain in st
 def test_only_a_kept_stash_sends_the_owner_to_its_git_command_and_the_window_line_stays_one_line():
     """RV4 15 and RVD4 15 (Q1=C): a kept stash carries the step and its exact command as the notice's typed one-line
     instruction (an interrupted apply's step asks a look at the current files first), the whole note as its details; a
-    restored, rolled-back or unfinished restore carries neither. The closed table still refuses a step nobody wrote,
+    restored stash, an unfinished restore or a rollback that reports no kept stash carries neither. A finished rollback
+    offers the command only for a stash just kept and fully checked, never from its saved record or after a partial
+    apply (``tests/test_update_stash_recovery.py``). The closed table still refuses a step nobody wrote,
     and the window's line holds no command and names no Details."""
     from supervisor.update_merge import boot_outcome_notice
 

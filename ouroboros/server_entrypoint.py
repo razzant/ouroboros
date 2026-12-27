@@ -18,6 +18,8 @@ import threading
 import time
 from typing import Callable, NamedTuple
 
+from ouroboros import platform_darwin_abi
+
 log = logging.getLogger(__name__)
 
 SERVER_LOCK_NAME = "server.lock"
@@ -505,6 +507,17 @@ def bound_service_socket(drive_root: pathlib.Path, service: str, host: str, port
                 clear_service_binding(drive_root, service, binding)
             except Exception:
                 log.warning("Could not retire %s service binding", service, exc_info=True)
+
+
+def tune_server_process() -> None:
+    """What the server asks of its interpreter and of the system for its threads, once, before it serves."""
+    shorten_switch_interval()
+    raise_gc_threshold()
+    before = platform_darwin_abi.go_before_ordinary_work()
+    if before:
+        log.info("The server goes before ordinary processes")
+    elif before is False:
+        log.warning("The server could not go before ordinary processes; it waits for the processor as they do")
 
 
 def shorten_switch_interval() -> None:

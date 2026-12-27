@@ -83,10 +83,10 @@ class ToolContext:
     pending_restart_request: Optional[Dict[str, Any]] = None
     last_push_succeeded: bool = False
     last_reviewed_commit_sha: str = ""
-    # The real binder accepts keyword facts (``narration=True`` for a tool that relays
-    # the model's own words); an unbound context must swallow them the same way. It answers
-    # False when it took nothing (``delegate_progress._hand_over`` keeps that frame pending);
-    # None is the legacy acceptance.
+    # A tool is promised one text and no answer (``contracts.tool_context``). The host's own
+    # callers may add keyword facts (``narration=True`` relays the model's own words) and read
+    # False: nothing was taken (``delegate_progress._hand_over`` keeps that frame pending).
+    # An unbound context swallows the facts the same way; None is the legacy acceptance.
     emit_progress_fn: Callable[..., Optional[bool]] = field(default=lambda _text, **_kw: None)
 
     # LLM-driven model/effort switch.

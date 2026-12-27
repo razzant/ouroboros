@@ -366,7 +366,9 @@ def test_saved_switch_with_missing_letter_survives_reload_and_exact_retry(subscr
             route.fulfill(status=response.status_code, content_type="application/json", body=response.content)
 
         queue.RUNNING["task-one"]["task"].update(chat_id=1, delegation_role="root", root_task_id="task-one")
-        held = pool.submit(owner.wait, client, refusal, {"model": MODEL, "model_role": "light"}, cancel)
+        call = {"model": MODEL, "model_role": "light",
+                "model_poll_control": lambda: "cancelled" if cancel.is_set() else None}
+        held = pool.submit(owner.wait, client, refusal, call)
         try:
             initial = events.get(timeout=10)
             assert entered.wait(10)
@@ -497,7 +499,7 @@ def test_saved_switch_with_missing_letter_survives_reload_and_exact_retry(subscr
                     consumer.set_viewport_size(viewport)
             assert path.read_bytes() == saved_bytes and path.stat().st_ino == inode
             release.set()
-            assert held.result(timeout=10) == {"model": "openai::replacement", "model_role": "light",
+            assert held.result(timeout=10) == {**call, "model": "openai::replacement",
                                               "use_local": False, "model_account_override": ""}
             assert owner.overrides == {"light": {"model": "openai::replacement", "use_local": False,
                                                 "model_account_override": ""}}

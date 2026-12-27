@@ -39,9 +39,11 @@ from ouroboros.consciousness_authority import apply_consciousness_authority, is_
 from ouroboros.contracts.task_contract import attach_task_contract, build_task_contract, normalize_allowed_resources  # noqa: F401
 from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS, schedule_slug  # noqa: F401
 from ouroboros.host_notice import fixed_source, with_notice
+from ouroboros.launch_roots import packaged_body
 from ouroboros.outcomes import terminal_outcome_axes
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso  # noqa: F401
 from supervisor.evolution_lifecycle import (  # noqa: F401 -- public queue API and lazy scheduler dependencies
+    PACKAGED_BLOCK,
     _deliver_pending_owner_report,
     _read_evolution_campaign,
     begin_evolution_transaction,
@@ -1399,7 +1401,9 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         and (bool(active_tx.get("restart_required")) or not bool(active_tx.get("restart_verified")))
     )
 
-    if not enabled_known:
+    if packaged_body():  # a campaign or switch in this data is a checkout's and goes on there
+        enabled_known, enabled, status, detail = True, False, "packaged_installation", PACKAGED_BLOCK
+    elif not enabled_known:
         status = "state_unknown"  # never read an unknown control as on or off (#1307)
         detail = "Evolution control is unknown: runtime state is unavailable or recovering from a backup."
     elif restart_blocked:

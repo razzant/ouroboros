@@ -21,6 +21,9 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import yaml
+
+from tests._ci_workflow import matrix_rows, workflow_value
 
 
 def _load_smoke():
@@ -561,7 +564,6 @@ def test_three_os_gate_installs_the_reviewed_runtime_instead_of_floating_npm():
         pathlib.Path(__file__).resolve().parents[1]
         / ".github" / "workflows" / "claudexor-platform-gate.yml"
     ).read_text(encoding="utf-8")
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in workflow
     assert workflow.count("--managed-runtime") == 2
     pin = json.loads((pathlib.Path(__file__).resolve().parents[1] / "ouroboros" / "claudexor_runtime_pin.json")
                      .read_text(encoding="utf-8"))["release"]
@@ -574,11 +576,8 @@ def test_three_os_gate_installs_the_reviewed_runtime_instead_of_floating_npm():
     assert "CLAUDEXOR_CODEX_BIN" in workflow
     assert "cygpath -w" in workflow
     assert "gpt-5.4-mini" not in workflow
-    assert "model: gpt-5.4" in workflow
-    assert "effort: medium" in workflow
-    assert '--effort "${{ matrix.effort }}"' in workflow
-    assert "- os: ubuntu-latest\n            harness: codex" in workflow
-    assert "- os: windows-latest\n            harness: codex" in workflow
+    assert "codex)  model=gpt-5.4 effort=medium secret_name=openai secret_env=OPENAI_API_KEY ;;" in workflow
+    assert '--model "$model"' in workflow and '--effort "$effort"' in workflow
     for dependency_surface in (
         ".github/actions/setup-python-env/**",
         "pyproject.toml",
@@ -586,6 +585,43 @@ def test_three_os_gate_installs_the_reviewed_runtime_instead_of_floating_npm():
         "requirements-runtime.lock",
     ):
         assert workflow.count(f"- '{dependency_surface}'") == 2
+
+
+SYSTEMS = ("macos-latest", "ubuntu-latest", "windows-latest")
+# (job, system, harness) of a whole run. Codex's live edit is macOS-only, the vendor install Windows-only.
+WHOLE_GATE = sorted(
+    [(job, system, "") for job in ("fixture", "lifecycle", "toolchain") for system in SYSTEMS]
+    + [("consumer", "windows-latest", "")]
+    + [("live", system, "claude") for system in SYSTEMS] + [("live", "macos-latest", "codex")])
+
+
+def _gate_rows(**facts):
+    """Every row GitHub starts for the event, as WHOLE_GATE names it."""
+    path = pathlib.Path(__file__).resolve().parents[1] / ".github" / "workflows" / "claudexor-platform-gate.yml"
+    jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+    return sorted((name, row["os"], row.get("harness", "")) for name, job in jobs.items()
+                  if workflow_value(job.get("if", ""), **facts) for row in matrix_rows(job, **facts))
+
+
+@pytest.mark.parametrize("facts,takes", [
+    ({"event": "push", "ref": "refs/tags/v7.15.0"}, lambda job, system: system != "macos-latest"),
+    ({"event": "push", "ref": "refs/tags/v7.15.0", "macos_after_release": True},
+     lambda job, system: system == "macos-latest"),
+    ({"event": "workflow_dispatch", "ref": "refs/tags/v7.15.0", "macos_after_release": True},
+     lambda job, system: system == "macos-latest"),
+    ({"event": "workflow_dispatch", "ref": "refs/tags/v7.15.0", "run_live_lane": True}, lambda job, system: True),
+    ({"event": "workflow_dispatch", "ref": "refs/tags/v7.15.0", "run_live_lane": False},
+     lambda job, system: job != "live"),
+    ({"event": "push", "ref": "refs/heads/ouroboros-stable"}, lambda job, system: True),
+    ({"event": "push", "ref": "refs/heads/ouroboros"}, lambda job, system: job != "live"),
+    ({"event": "pull_request", "ref": "refs/pull/42/merge"}, lambda job, system: job != "live"),
+], ids=["tag-push", "call-after-pushed-release", "call-after-release-by-hand", "manual-paid", "manual-free", "stable-push",
+        "branch-push", "pull-request"])
+def test_a_release_tag_leaves_only_its_macos_rows_to_the_call_after_publication(facts, takes):
+    """#5518: the tag's push takes no Mac, and ci.yml's call takes the Mac rows alone, whether a push or a run by hand
+    published. So the two make one whole run, and no row, a paid one above all, runs twice or is lost. Every other run
+    keeps the three systems."""
+    assert _gate_rows(**facts) == [row for row in WHOLE_GATE if takes(*row[:2])]
 
 
 # -- the request shape (needs the seam) ----------------------------------------

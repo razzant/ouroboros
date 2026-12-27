@@ -1,4 +1,5 @@
-"""Subagent lane, cap, and metadata helpers.
+"""Settles once, at a helper's start, its model, effort, rights and way of running, and records them beside what was
+asked.
 
 A parent declares the WORK: ``write_surface`` (what the child may DO) and the
 Available-subagents row (WHO runs it, ``subagent_id``); it may also ask for the
@@ -657,7 +658,7 @@ SUBAGENT_INTENT_FIELDS: tuple[str, ...] = (
     # policy remains that could land the child elsewhere.
     "required_model_lane",
     "requested_executor",
-    # A writer's explicit placement (``schedule_subagent(workspace="in_place")``, owner 25.10 Q2-A).
+    # A writer's named placement (``schedule_subagent(workspace=...)``, owner 25.10 Q2-A); absent, the start decides.
     "workspace",
     # A session child's selected task documents for its first start (DELEGATED_ADMISSION §3a):
     # the relpaths, reuse/new, and the one new-import intent saved when the parent chose new.

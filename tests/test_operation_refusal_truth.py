@@ -29,14 +29,17 @@ def test_text_refusal_roundtrip_keeps_execution_failure(code, status):
         assert _extract_result_metadata(tool, original.text, True)["status"] == status
 
 
-@pytest.mark.parametrize("tool, arguments, status, code", [
-    ("request_deep_self_review", {"reason": "look again"}, "unavailable", "CAPABILITY_UNAVAILABLE"),
-    ("toggle_evolution", {"enabled": True, "objective": "tidy"}, "blocked", "LIGHT_MODE_BLOCKED")])
-def test_a_control_that_asked_for_nothing_is_not_recorded_as_done(tmp_path, monkeypatch, tool, arguments, status, code):
-    from ouroboros import deep_self_review
+@pytest.mark.parametrize("tool, arguments, packaged, status, code", [
+    ("request_deep_self_review", {"reason": "look again"}, False, "unavailable", "CAPABILITY_UNAVAILABLE"),
+    ("toggle_evolution", {"enabled": True, "objective": "tidy"}, False, "blocked", "LIGHT_MODE_BLOCKED"),
+    ("toggle_evolution", {"enabled": True, "objective": "tidy"}, True, "blocked", "PACKAGED_INSTALLATION")])
+def test_a_control_that_asked_for_nothing_is_not_recorded_as_done(
+        tmp_path, monkeypatch, tool, arguments, packaged, status, code):
+    from ouroboros import deep_self_review, launch_roots
     from supervisor import evolution_lifecycle
 
     registry, _, _ = _registry(tmp_path, monkeypatch)
+    monkeypatch.setattr(launch_roots, "packaged_body", lambda *_a: packaged)
     monkeypatch.setattr(deep_self_review, "deep_review_route", lambda *_a: ("no credentials", None))
     monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "Evolution needs more access.")
     result = registry.execute_result(tool, arguments)

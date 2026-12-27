@@ -1,4 +1,4 @@
-"""Typed task/loop outcome helpers.
+"""Judges a task's ending on separate axes, among them execution, artifacts, review and objective.
 
 Lifecycle, execution health, artifacts, review, and objective evaluation are
 separate axes. Tool errors remain evidence without degrading a delivered answer.
@@ -889,7 +889,7 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
                 item_key: item_value
                 for item_key, item_value in value.items()
                 if item_key not in {"result_status", "compat_result_status"}
-                and (parent is not None or item_key not in {"swarm_fanouts", "swarm_fanout_basis", "swarm_fanout_rollup", "mermaid_repairs"})
+                and (parent is not None or item_key not in {"swarm_fanouts", "swarm_fanout_basis", "swarm_fanout_rollup", "mermaid_repairs", "reply_waits"})
                 and (parent is None or parent is not public.get("model_waits") or not item_key.startswith("_"))
             }
             if parent is None:

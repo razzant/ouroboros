@@ -96,6 +96,17 @@ def scoped_catalog_answer(url, catalog, harnesses):
     return catalog
 
 
+def recovery_refusal(path: str):
+    """What the gateway answers for a route the recovering engine refuses: it admits its status and its recovery alone
+    (Claudexor control-protocol.ts), and every other read or write is a 503 with this code."""
+    code, words = "daemon_recovery_only", ("daemon is serving recovery only; product routes are closed until journal "
+                                           "recovery completes")
+    if path.startswith("/api/claudexor/maintenance/"):  # harness_maintenance.py: the engine's problem as it came
+        return {"error": {"code": code, "message": words, "retryable": True, "context": {}, "fieldErrors": {},
+                          "requiredActions": ["retry after recovery completes"], "evidenceRefs": []}}
+    return {"error": words, "code": code, "required_actions": ["retry after recovery completes"]}
+
+
 @pytest.fixture
 def subscription_ui():
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
@@ -197,6 +208,12 @@ def subscription_ui():
         request = route.request
         path = urlparse(request.url).path
         reads.append(request.url)
+        if (fixture["status"].get("daemon", {}).get("servingMode") == "recovery_only"
+                and path.startswith(("/api/claudexor/maintenance/", "/api/claudexor/quota/refresh"))):
+            if request.method == "POST":
+                posts.append((path, request.post_data_json or {}))
+            route.fulfill(status=503, json=recovery_refusal(path))
+            return
         body = {}
         draft_catalog = path == "/api/onboarding/model-catalog"  # the wizard's catalog read: a POST answered below, as a GET's
         if request.method == "POST" and not draft_catalog:
@@ -268,7 +285,7 @@ def subscription_ui():
                 settings.update(payload.get("settings") or {})
                 body = {"ok": True}
         elif path == "/api/claudexor/maintenance/harnesses":
-            body = {"harnesses": []}  # the running engine's answer with no program of its own; a test serves its rows
+            body = {"harnesses": backend.get("programs", [])}  # the running engine's answer; none unless a test gives rows
         elif path == "/api/claudexor/status":
             body = fixture["status"]
             if parse_qs(urlparse(request.url).query).get("view") == ["quota"]:
@@ -401,8 +418,11 @@ def role_ui(subscription_ui):
     # This fixture serves saved maps except for the retained tier's launch inputs.
     tiers = MODEL_PROCESSING_PREFERENCES_KEY
     settings.update(USE_LOCAL_LIGHT=False, USE_LOCAL_FALLBACK=False)
-    for key in ("OUROBOROS_MODEL_LIGHT", "USE_LOCAL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK"):
-        meta["tokens"][key] = f"fixture-{key.lower()}"
+    # A real read has a token for every role's route and Local box; moving Main to another source holds its followers' too.
+    for slot in meta["setup_contract"]["modelSlots"]:
+        local = [f"USE_LOCAL_{slot['slot'].upper()}"] if slot.get("settingsToggleId") else []
+        for key in (slot["settingKey"], *local):
+            meta["tokens"][key] = f"fixture-{key.lower()}"
 
     def settings_route(route):
         if route.request.method == "POST":

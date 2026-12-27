@@ -35,7 +35,7 @@ from ouroboros._usage_response import (
     provider_tool_work, refusal_body_conflicts, refusal_conflicts, reply_upstream, reported_price,
     stream_attempt_receipt, stream_shows_work, text_token_counts, update_snapshot, usage_from_response,
 )
-from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS, OPERATION, raw_fields
+from ouroboros.credit_admission_evidence import OPERATION, drop_host_facts, raw_fields
 from ouroboros.manual_pricing import pinned, stream_tier
 from ouroboros.provider_models import aimlapi_reply_meta
 from ouroboros.zai_chat import interrupted_stream_bill, interrupted_usage, private_batch_diagnostic
@@ -855,7 +855,8 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
     """Normalize reported usage before the monetary transaction; no live pricing I/O."""
     normalized = dict(usage or {})
     credit = raw_fields(normalized, normalized.get(OPERATION)) if reservation.provider == "claudexor" else {}
-    for key in (*HOST_USAGE_FIELDS, "duration_ms", "ttft_ms"):
+    drop_host_facts(normalized)
+    for key in ("duration_ms", "ttft_ms"):
         normalized.pop(key, None)  # Host admission and measurement cannot come from provider usage.
     # Only this attempt's own host measurement (its reply or raised send) is timing; a usage dict's is no evidence.
     # Without a carrier there is nothing to bind, so the reservation's id is never read (as for a token witness).

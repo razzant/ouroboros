@@ -862,6 +862,26 @@ test('Updates: the channel is a card of three choices with their sentences; a pr
     mounted.dispose();
 });
 
+test('an installed package leaves the settings of its own evolution out, and Consciousness says it never runs', async (t) => {
+    const stored = { OUROBOROS_POST_TASK_EVOLUTION: true, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'llm',
+        OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD: 0, OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE: '' };
+    const server = settingsServer(t, stored);
+    const host = new NodeStub();
+    server.mount.appendChild(host);
+    const mounted = mountTabSettings(host, 'evolution', { state: { activePage: 'dashboard', dashboardActiveSubtab: 'evolution' }, custom: () => '',
+        cards: [{ label: 'Cycles after your tasks' }, { label: 'What to work on', solo: true, rows: ['OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'] }] });
+    const hidden = () => [...host.querySelectorAll('[data-setting-row]'), ...host.querySelectorAll('section')].map((node) => Boolean(node.hidden));
+    await settle();
+    assert.deepEqual(hidden(), Array(5).fill(false), 'a checkout keeps its three rows and both cards');
+    const packaged = { ...stored, _meta: { policy_state: { packaged_installation: 'how' } } };
+    server.routes.set('/api/settings', () => response(packaged));
+    shown(server.window, 'evolution');
+    await settle();
+    assert.deepEqual(hidden(), Array(5).fill(true));
+    assert.deepEqual([stored, packaged].map((settings) => cardWords(settings)['consciousness-evolution'].value), [[true, 'llm'], [false]].map(whenName));
+    mounted.dispose();
+});
+
 test('a card says what its rows add from the last read, and only then: captions and door values are spans made once', async (t) => {
     const server = settingsServer(t, { OUROBOROS_CONSCIOUSNESS_MAX_TASKS: 2 });
     const host = new NodeStub();
@@ -1263,6 +1283,53 @@ test('the Updates row keeps a selected version on its words when the words aroun
     assert.deepEqual([writes, selection.anchorOffset, selection.focusOffset], held, 'the same reading again writes nothing');
     dashboard.destroy();
 });
+
+for (const list of ['Dashboard', 'Settings']) {
+    test(`Which updates under ${list} is named by its row and described by the line and the result the row shows: reading, unread, read, saved, refused`, async (t) => {
+        const server = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+        const state = list === 'Dashboard' ? { activePage: 'dashboard', dashboardActiveSubtab: 'updates', settingsPath: '' }
+            : { activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: 'updates' };
+        const ordinary = server.routes.get('/api/settings');
+        const first = deferred();
+        server.routes.set('/api/settings', () => first.promise);
+        const panel = new NodeStub(), level = new NodeStub('section');
+        server.mount.append(panel, level);
+        initUpdates({ mount: panel, state, ws: server.ws });
+        if (list === 'Settings') { hostLivePage('updates', level); settingsShows('updates', 'opened'); }
+        await settle();
+        const row = rowNode(list === 'Settings' ? level : panel, 'OUROBOROS_UPDATE_CHANNEL');
+        const group = row.querySelector('[role="group"]');
+        const title = row.querySelector('.ui-row-title'), meta = row.querySelector('[data-setting-meta]'), line = row.querySelector('[data-setting-result]');
+        const reads = (name, parts) => {
+            const nodes = (group.getAttribute(name) || '').split(' ').map((id) => document.getElementById(id));
+            return nodes.length === parts.length && nodes.every((node, i) => node && node === parts[i]);
+        };
+        /** What stands under the choice now, once it is sure that it is read out with it. */
+        const heard = (when) => {
+            assert.deepEqual([reads('aria-labelledby', [title]), reads('aria-describedby', [meta, line])], [true, true], when);
+            return [meta.textContent, line.textContent];
+        };
+        const press = async (value) => {
+            await row.closest('[data-updates-settings]').fire('click', { target: group.querySelectorAll('[data-setting-value]').find((choice) => choice.dataset.settingValue === value) });
+            await settle();
+        };
+        const reading = heard('reading');
+        first.resolve(response({ error: 'offline' }, 500));
+        await settle();
+        const unread = heard('unread');
+        server.routes.set('/api/settings', ordinary);
+        await readSettings();
+        const known = heard('read');
+        assert.equal(new Set([reading, unread, known].map(([words]) => words)).size, 3, 'each state of the read says so');
+        assert.deepEqual([reading, unread, known].map(([, result]) => result), ['', '', '']);
+        await press('qa');
+        const saved = heard('saved');
+        assert.deepEqual([saved[0] === known[0], Boolean(saved[1])], [true, true], 'the result joins the row\'s own line');
+        server.routes.set('/api/settings', (url, init = {}) => (init.method === 'POST' ? response({ saved: false, error: 'Fixed by this deployment.' }, 403) : ordinary(url, init)));
+        await press('development');
+        assert.match(heard('refused')[1], /Fixed by this deployment\./);
+    });
+}
 
 test('a channel saved while the page and the version row have answers out: nothing of the channel left returns, on the page or its closed row, and the new selection\'s reading follows', async (t) => {
     const { mount, routes, window, ws, calls } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });

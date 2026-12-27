@@ -115,11 +115,11 @@ _TRANSPORT_NESTED = {
                      "chat_type", "channel_type", "is_im", "is_mpim", "is_private", "visibility",  # who reads it
                      "workspace_name"),
 }
-# Bumped when ``row_meta``'s facts change: a prefix of another version is another source, read live until the
-# maintenance job ``memory_tail`` refills it. 13: an agent's note keeps its size and comparison facts on its literal
-# body (``agent_note_text``), never the neutral receipt fact, and is no owner source (``declared_author``).
-# 15: a gist row's ``finish_attempt`` and ``wake_summary_own`` (``memory_view_work.gists``); a reply's author never.
-# 17: the API door a row came through and the first row a later version names, both said in its heading.
+# The version of what is stored of a row: raise it with any change of what ``row_meta`` or ``terminal_status`` answers for a
+# row an earlier body may have stored. A prefix of another version is another source, read live by every start until the job
+# ``memory_tail`` refills it: ten minutes of first answers on a long-lived install, so a fact joins only if something must
+# know it before the row is read (author, room, lane, repeat, terminal). What a shown row alone says comes from the row itself.
+# A missing key reads as "no", never as "unknown": no reader takes another version's facts (#6340; the stored-facts golden).
 _META_VERSION = 17
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
@@ -307,7 +307,7 @@ def view_capture_args(spec, *, heads=False) -> dict:
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 
     tail = ("all" if spec.other_conversations else
-            "terminal" if spec.story or spec.room_id is not None and spec.room_page else "none")
+            "terminal" if spec.story or spec.room_id is not None and (spec.room_page or spec.room_lanes) else "none")
     narrow = spec.room_id is not None and not spec.other_conversations and spec.role in DELEGATED_FOCUS_ROLES
     plan = tail_read_plan(str(spec.room_id) if narrow else None, legacy_seals=(spec.story or spec.room_page),
                           heads=heads and tail == "all")
@@ -640,7 +640,7 @@ def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_
                     missing.update(unknown_target_rooms(meta, facts.project_chat_ids, facts.rooms))
                 is_place = sealed is not None and row_provenance(meta) == "place"
                 is_quiet = quiet is not None and meta.get("quiet_finish") is True
-                for room in rooms:
+                for room in sorted(rooms):  # a set's own order differs from process to process
                     kept = opened.setdefault(room, [])  # first appearance orders even a room's later open rows
                     if room not in refs:
                         refs[room] = store.sealed_row_refs(room)

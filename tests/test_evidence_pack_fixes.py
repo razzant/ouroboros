@@ -4,7 +4,6 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import pathlib
 
 import pytest
 
@@ -100,18 +99,9 @@ def test_blob_byte_cap_bounds_loose_reads_and_refuses_oversize_pack_before_decod
 
 
 def test_unpacker_readme_is_in_wheel_package_data():
-    try:
-        import tomllib
-    except ImportError:
-        import tomli as tomllib
+    from tests._wheel_layout import wheel_payload
 
-    repo = pathlib.Path(__file__).resolve().parents[1]
-    readme = repo / "ouroboros" / "unpack_evidence.README.md"
-    assert readme.is_file()
-    with (repo / "pyproject.toml").open("rb") as config_file:
-        package_data = tomllib.load(config_file)["tool"]["setuptools"]["package-data"]
-    patterns = package_data["ouroboros"]
-    assert any(readme in readme.parent.glob(pattern) for pattern in patterns), (
+    assert "ouroboros/unpack_evidence.README.md" in wheel_payload(), (
         "a non-editable wheel must include ouroboros/unpack_evidence.README.md"
     )
 

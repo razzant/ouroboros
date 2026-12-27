@@ -418,15 +418,19 @@ def test_result_words_take_the_seats_share_of_the_window(repo, tmp_path, monkeyp
 
 
 def test_result_word_capture_failure_does_not_undo_attribution(repo, tmp_path, monkeypatch):
-    from ouroboros import mutation_attribution
-    from ouroboros.tools import review_result, review_subject
+    from ouroboros import mutation_attribution, tree_reading
+    from ouroboros.tools import review_result
 
     changed_repo(repo)
     snapshot = {"candidates": [PATH], "base_commit": git(repo, "rev-parse", "HEAD").strip()}
     monkeypatch.setattr(mutation_attribution, "attributed_git_candidates", lambda *a, **k: snapshot)
     ctx = SimpleNamespace(drive_root=tmp_path / "drive", repo_dir=repo, task_id="words", task_contract={})
     good = review_result.produced_material(ctx)
-    monkeypatch.setattr(review_subject, "_git_bytes", lambda *a, **k: (1, b"", "test capture failure"))
+
+    def no_answer(*_args, **_kwargs):
+        raise tree_reading.TreeUnlisted("test capture failure")
+
+    monkeypatch.setattr(tree_reading, "bounded_git", no_answer)
     failed = review_result.produced_material(ctx)
     assert failed["files"] == good["files"] and not failed["issues"]
     assert "Extraction unavailable" in failed["words_section"]

@@ -381,6 +381,49 @@ def test_inspect_reports_previous_request_not_accumulated_or_cache_added_input(t
     assert "free_tokens" not in facts and "current_input_tokens" not in facts
 
 
+def test_inspect_reports_the_asking_answers_own_cache_read_and_no_other_answers(tmp_path):
+    """``cached_prefix`` of a native inspect holds the provider's counts of the very answer that asked, read as Main
+    reads its own: never an earlier answer's, never the episode's sum. A reported zero stays a zero and a count the
+    provider left out is "unknown". Where the cached count is not known to lie inside the input (a route that reports
+    the two apart, a gateway row with the read added on top) both stand as given and no place is derived."""
+    route = {"provider": "openrouter"}
+    asked = [  # the asking answer's usage; the cached count it reported (None: neither known); the units that read missed
+        ({**route, "prompt_tokens": 30_000, "cached_tokens": 29_999}, 29_999, "newest"),
+        ({**route, "prompt_tokens": 40_000, "cached_tokens": 0}, 0, "all"),
+        ({**route, "prompt_tokens": 50_000}, None, None),
+        ({**route, "prompt_tokens": 60_000, "cached_tokens": 0, "reported_tokens": {"prompt_tokens": 60_000}}, None, None),
+        (None, None, None),
+        ({**route, "prompt_tokens": 70_000, "cached_tokens": 69_999}, 69_999, "newest"),
+        ({"provider": "gigachat", "prompt_tokens": 80_000, "cached_tokens": 10_000}, 10_000, "unknown"),
+        ({"provider": "claudexor", "prompt_tokens": 40_000, "cached_tokens": 30_000,  # a launch: its requests' sum
+          "_density_input_tokens": 9_000}, 30_000, "launch"),
+        ({**route, "prompt_tokens": 90_001, "cached_tokens": 45_000}, 45_000, "unknown"),
+    ]
+    llm = UsageReviewer([
+        {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]},
+        *({"tool_calls": [_tool_call("compact_context", {"inspect": True}, f"inspect-{n}")]} for n in range(len(asked))),
+        {"content": _VERDICT},
+    ], [{**route, "prompt_tokens": 20_000, "cached_tokens": 19_000}, *(usage for usage, *_ in asked), {}])
+    executor = _executor(tmp_path, llm)
+    executor.execute()
+    for n, (usage, cached, missed) in enumerate(asked):
+        page = json.loads(_tool_result(llm.calls[-1], f"inspect-{n}"))
+        read, units = page["cached_prefix"], [row["unit_id"] for row in page["units"]]
+        assert len(units) == page["total"] == n + 1  # every completed tool turn of the send that answer read
+        if cached is None:
+            assert read == "unknown", usage
+            continue
+        previous = page["context"]["previous_request"]
+        assert (read["round"], read["input_tokens"], read["cached_tokens"]) == (n + 2, usage["prompt_tokens"], cached)
+        assert (previous["round"], previous["prompt_tokens"]) == (read["round"], read["input_tokens"])
+        assert (read["first_uncached_unit"], read["uncached_units"]) == {
+            "newest": (units[-1], 1), "all": (units[0], len(units))}.get(missed, ("unknown", "unknown"))
+        assert read["part_of_input"] is (missed != "unknown")
+    # Counts only: what a physical capture proves (exposure, its source) is never claimed for this observation.
+    observed = executor._inspection_ctx._last_context_observation
+    assert not {"cache_read", "exposed_units", "exposure_version", "physical_source_status"} & set(observed)
+
+
 @pytest.mark.parametrize("usage", [{}, {"prompt_tokens": 12, "reported_tokens": {"prompt_tokens": None}}, {"prompt_tokens": True}])
 def test_missing_usage_and_unknown_window_are_unknown_not_zero(tmp_path, monkeypatch, usage):
     from ouroboros import reviewer_window

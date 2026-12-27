@@ -272,12 +272,15 @@ def _pre_synthesis_usage_snapshot(
     })
     try:
         from ouroboros.usage_accounting import usage_breakdown
-        from ouroboros.cost_projection import COST_SCOPE_ROOT_TREE, build_cost_presentation
+        from ouroboros.cost_projection import COST_SCOPE_ROOT_TREE, build_cost_presentation, honest_accounted_amount
 
         logical_root_id = str(task.get("root_task_id") or task_id)
         subtree = usage_breakdown(budget_root, root_task_id=logical_root_id, custody_root=env.drive_root, include_custody=True)
+        subtree_amount = honest_accounted_amount(subtree)
         snapshot.update({
-            "accounted_upper_bound_usd_with_children": round(float(subtree["accounted_usd"]), 6),
+            "accounted_upper_bound_usd_with_children": (
+                round(subtree_amount, 6) if subtree_amount is not None else None
+            ),
             "cost_presentation": build_cost_presentation(subtree, scope=COST_SCOPE_ROOT_TREE),
             "cost_custody": subtree.get("cost_custody"),
             "reserved_usd": round(float(subtree["reserved_usd"]), 6),

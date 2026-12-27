@@ -214,8 +214,10 @@ if (typeof globalThis.registerProcessor === 'function') {
             this.generation = 0;
             this.playback = new PlaybackBuffer(this.rate, message => this.port.postMessage(message));
             // Metering runs whether or not capture sends: playback keeps lighting a muted call.
-            this.meter = new LevelMeter(this.windowSamples, message => this.port.postMessage(message));
+            // A level names the playback epoch it was measured in: the page tells a cut answer's last sound from the next one's.
+            this.meter = new LevelMeter(this.windowSamples, message => this.port.postMessage({ ...message, epoch: this.playback.epoch }));
             this.port.onmessage = ({ data }) => {
+                const { epoch } = this.playback;
                 try {
                     if (data.type === 'audio') this.playback.push(data);
                     if (data.type === 'flush') this.playback.flush(data.epoch);
@@ -225,6 +227,7 @@ if (typeof globalThis.registerProcessor === 'function') {
                         this.offset = 0;
                     }
                 } catch (error) { this.port.postMessage({ type: 'error', reason: error.message }); }
+                if (this.playback.epoch !== epoch) this.meter.out = 0;  // the window under way will name the new epoch
             };
         }
 

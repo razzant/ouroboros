@@ -1437,7 +1437,7 @@ def test_memory_view_main_names_the_bound_room_and_the_project_task_sees_its_row
     _a, _b, proj_ctx, _cap = blocks(env, mem, {"id": "task-7", "chat_id": 1})  # bound: its room is the Project
     room = section(proj_ctx, f"## This room (Project Promoted [chat_id={pchat}])")
     # A pre-lineage outgoing row is a host fact of its task, with its address one read away.
-    assert "; host; task task-7] " in room and "get_task_result(task_id='task-7')" in room
+    assert "; host; task task-7] " in room and "get_task_result(task_id=<task>)" in room and " in chat 1\n" in room
     assert "plain-main" not in room and "] plain-main" in section(proj_ctx, "## Other conversations")  # Main's, there
     history = _memory_read(reader, room_id=str(pchat), rows=True)
     assert "bound-task-row" in history and "plain-main" not in history

@@ -1306,7 +1306,6 @@ def _live_message_meta(bridge_of, chat_id, task_id, meta, *, role, system_type, 
                 DATA_DIR, meta, lambda: bridge_of().chat_transport(chat_id), task_id,
                 role=role, system_type=system_type, is_progress=is_progress)):
             meta["transport"] = carried  # live only: a room's binding stays its own
-    meta.pop("reply_wait", None)  # the address above carries it to the connector that took the question
     return local_only
 
 
@@ -1476,7 +1475,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 "role": str(role or "") or "assistant",
                 "system_type": str(system_type or ""),
             }
-            progress_record.update({k: v for k, v in meta.items() if k != "convertible_to_project"})
+            progress_record.update({k: v for k, v in meta.items()  # an address is the live frame's alone
+                                    if k not in ("convertible_to_project", "transport")})
             if progress_record.get("notice"):
                 from ouroboros.host_notice import stored as stored_notice
 

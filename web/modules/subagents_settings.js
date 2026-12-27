@@ -20,7 +20,7 @@ import {
     encodeRouteChoice, indexProfilesByHarness, mintStableId, profileOptionsFor,
     routeChoiceGroups, selectHtml, serializeRouteSpec, sessionModelOptions, subagentHandle, updateRouteControlOptions,
     PROCESSING_CHOICES, processingDetailsHtml, processingIntentLabel, accountScopedModelCatalog,
-    splitSessionTarget, tierPriced, withoutPrice } from './route_editor_primitives.js';
+    splitSessionTarget, tierPriced, withoutPrice, ENGINE_AWAITED } from './route_editor_primitives.js';
 import { catalogPrograms } from './model_program.js';
 import { modelChooserHtml, bindModelChoosers } from './model_chooser.js';
 import { createAgentModelCatalog, legacySessionAnswered } from './agent_model_catalog.js';
@@ -28,7 +28,7 @@ import {
     bindReasoningFacets, contextDraftError, contextFieldHtml, editContextModel, effortFieldHtml, modelPicked, shownModel as shownSessionModel, syncReasoningFacets,
 } from './agent_reasoning_facets.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
-import { mergeModelCatalog, catalogReadNote, mergeHarnessModelCatalog, watchAccountModelCatalog } from './settings_catalog.js';
+import { mergeModelCatalog, catalogReadNote, mergeHarnessModelCatalog, sourcesReadProblem, watchAccountModelCatalog } from './settings_catalog.js';
 import { bindSourcePickers } from './source_picker.js';
 import {
     harnessMap, lastReviewRunText, modelTariffText, reviewCostText, reviewMoneyLine, reviewTwinAllowed, rowIdentity, rowMeta, rowStatus, rowStatusReason, rowTaskRun,
@@ -539,6 +539,7 @@ function subagentFormParts(row, state, index) {
         catalogKnown: state.catalogKnown && !(session && state.workHarness?.(split.harness)), accountsKnown: state.accountsKnown,
         sourcesKnown: there ? there.sources !== null : state.sourcesKnown, sourcesComplete: there ? there.sources !== null : state.sourcesComplete,
         hasConfiguredAccounts: accountRows(state.snapshot || {}).length > 0,
+        sourcesState: !there && state.sourceProblem === ENGINE_AWAITED ? 'awaited' : undefined,
     });
     // Work catalog IDs do not join the owned Accounts roster, even when their spellings match.
     const work = state.cursorCatalog?.(row), pin = row.route.credential_profile_id || '';
@@ -702,7 +703,7 @@ export function createAvailableSubagentsEditor({
         state.sourcesComplete = (data.current ?? data).model_sources_complete;
         state.modelSources = data.model_sources || [];
         state.sourceDescriptors = data.sourceDescriptors;
-        state.sourceProblem = ['failed', 'transport'].includes(data.sources_read_state) ? 'Subscription sources could not be read.' : '';
+        state.sourceProblem = sourcesReadProblem(data);
         state.signature = ''; paint({ discoveryOnly: true });
     }
     const hasScopes = () => supportsScopes?.() ?? Boolean(state.supportsScopes);
@@ -1077,7 +1078,8 @@ export function createAvailableSubagentsEditor({
         const readProblem = [state.statusError && !managed
             ? 'Live agent availability could not be read. Saved rows remain unchanged.' : '',
             state.sourceProblem,
-            managed ? '' : ordinary ? catalogReadNote(ordinary) : state.modelCatalogNote].filter(Boolean).join(' ');
+            managed ? '' : ordinary ? catalogReadNote(ordinary) : state.modelCatalogNote]
+            .filter((said, index, all) => said && all.indexOf(said) === index).join(' ');
         const pool = reviewPoolSummary(state, Boolean(page));
         const intent = editorIntent(state);
         const items = state.setting.items;

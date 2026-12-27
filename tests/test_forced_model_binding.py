@@ -499,7 +499,7 @@ def _sent_images_then_eviction(acting, with_reasoning):
         ctx.messages.append({"role": "assistant", "content": "Prior response", "reasoning_details": [signed("thought")]})
     before = deepcopy(ctx.messages)
     record_context_view(slot, before, ctx.tool_schemas)
-    transcript_prefix.observe_send(slot, before, tools=ctx.tool_schemas, round_idx=1)
+    transcript_prefix.count_accepted_send(slot, before, ctx.tool_schemas, round_idx=1, usage=ctx.accumulated_usage)
     _append_or_merge_user_content(ctx.messages, [deepcopy(image)], slot=slot)
     assert getattr(slot, transcript_prefix.SANCTION_ATTR) == "image_eviction"
     return ctx, slot
@@ -511,8 +511,13 @@ def test_the_forced_final_counts_a_change_once_with_or_without_signed_reasoning(
     from ouroboros.preflight_receipts import canonical_data_root
 
     ctx, slot = _sent_images_then_eviction(acting, with_reasoning)
+    # The round's ordinary request was answered before the change: its counts are not the change's measure.
+    ctx.accumulated_usage["_last_round_cache_usage"] = {"round": ctx.round_idx, "provider": "claudexor", "model": MODEL,
+                                                        "prompt_tokens": 700_000, "cached_tokens": 422_000}
     assert forced._call_forced_model_once(ctx) and len(acting.gateway.creates) == 1
     assert ctx.accumulated_usage.get("prompt_prefix_breaks", 0) == 1
+    assert transcript_prefix.rewrite_tally_fact(ctx.accumulated_usage) == (  # the forced final's own 20 less 12 cached
+        "history changes this task: image_eviction 1 (requests carrying 1 of them read 8 uncached)")
     record = json.loads(transcript_prefix.history_changes_path(canonical_data_root(slot)).read_text())
     assert record["origins"]["image_eviction"]["count"] == 1
 
@@ -530,20 +535,47 @@ def test_a_forced_final_that_never_dispatched_counts_nothing(acting):
     assert ctx.accumulated_usage.get("prompt_prefix_breaks", 0) == 0
 
 
-@pytest.mark.parametrize("stage", ["before_prepare", "after_prepare", "after_forced_send"])
-def test_a_resumed_task_keeps_one_change_and_its_origin(acting, stage):
+def _answered_after_resume(acting, messages, usage, round_idx):
+    """The resumed request's own answer through the real call: 1,000 of its 701,000 input tokens were read uncached."""
+    answer = result()
+    answer["usage"].update(input_tokens=701_000, cached_input_tokens=700_000)
+    acting.gateway.results[len(acting.gateway.accepted_operations)] = answer
+    role, pin = task_model_binding({"task_metadata": acting.tools._ctx.task_metadata})
+    reply, _ = call_llm_with_retry(acting.client, deepcopy(messages), MODEL, [], "high", 1, acting.ctx.drive_logs,
+                                   "task-one", round_idx, None, usage, model_role=role, model_account_override=pin)
+    assert reply is not None
+
+
+@pytest.mark.parametrize("stage, figure", [
+    ("before_prepare", "1,000"),  # the resumed request is the first to carry the change
+    ("after_prepare", "1,000"),  # counted before a request that never went out: the resumed one carries it
+    ("after_forced_send", "8"),  # the forced final carried it and was answered before the save
+    ("older_unsent", None),  # an older body kept no number of sends: whether that request went out is unknown
+    ("older_waiting", None),  # its forced final was answered, the change still waited for a later count
+    ("older_credited", None),  # its figure could be a later request's count
+])
+def test_a_resumed_task_keeps_one_change_and_its_origin(acting, stage, figure):
     """Pause, quit and Resume carry the send observer's state: a change made before the
     checkpoint is neither counted again nor left unnamed after the restore, though the
-    resumed request goes out a round later (a parked tool tail runs first)."""
+    resumed request goes out a round later (a parked tool tail runs first). An older
+    body's state keeps the count and proves no figure."""
     from ouroboros import loop, owner_wait, transcript_prefix
     from ouroboros.loop_messages import _append_or_merge_user_content
     from ouroboros.preflight_receipts import canonical_data_root
 
-    ctx, slot = _sent_images_then_eviction(acting, with_reasoning=stage != "before_prepare")
-    if stage == "after_prepare":
+    unsent = stage in ("after_prepare", "older_unsent")
+    carried = stage in ("after_forced_send", "older_waiting", "older_credited")
+    ctx, slot = _sent_images_then_eviction(acting, with_reasoning=unsent or stage == "after_forced_send")
+    if unsent:
         assert transcript_prefix.retire_main_reasoning(ctx) and ctx.accumulated_usage["prompt_prefix_breaks"] == 1
-    elif stage == "after_forced_send":
+    elif carried:
         assert forced._call_forced_model_once(ctx) and ctx.accumulated_usage["prompt_prefix_breaks"] == 1
+    if stage.startswith("older_"):  # the same usage as the body before this one saved it
+        credited = stage == "older_credited"
+        del ctx.accumulated_usage["_rewrite_sends"]
+        ctx.accumulated_usage.update(
+            _rewrite_tally={"image_eviction": {"count": 1, "measured": int(credited), "uncached": 1_000 * credited}},
+            _rewrite_pending=[] if credited else [[ctx.round_idx, "image_eviction"]])
     state = json.loads(json.dumps(owner_wait.continuation_state(
         slot, ctx.messages, {}, ctx.accumulated_usage, ctx.round_idx, ctx.tool_schemas, set())))
     root = canonical_data_root(slot)
@@ -555,13 +587,16 @@ def test_a_resumed_task_keeps_one_change_and_its_origin(acting, stage):
     _append_or_merge_user_content(messages, "Continue after restart", slot=restored)  # the resumed request only appends
     assert transcript_prefix.prepare_reasoning_for_send(restored, messages, ctx.tool_schemas,
                                                         round_idx=resumed, usage=usage) is None
+    _answered_after_resume(acting, messages, usage, resumed)
     loop._record_transcript_prefix(restored, messages, resumed, usage, None, ctx.task_id,
                                    slot.drive_root / "logs", ctx.tool_schemas)
     record = json.loads(transcript_prefix.history_changes_path(root).read_text())
     assert usage["prompt_prefix_breaks"] == 1
     assert {origin: row["count"] for origin, row in record["origins"].items()} == {"image_eviction": 1}
+    assert transcript_prefix.rewrite_tally_fact(usage) == "history changes this task: image_eviction 1" + (
+        f" (requests carrying 1 of them read {figure} uncached)" if figure else "")
     # The facts line names the change beside the request that carried it.
-    carrier = ctx.round_idx if stage == "after_forced_send" else resumed
+    carrier = ctx.round_idx if carried else resumed
     assert "(image_eviction)" in transcript_prefix.history_change_text(usage["_recent_prefix_breaks"], carrier)
     # The carried identity is spent: a later change of the same message by the same origin still counts.
     transcript_prefix.sanction_rewrite(restored, "image_eviction")

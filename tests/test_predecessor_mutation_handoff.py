@@ -106,9 +106,9 @@ def test_unrelated_landed_change_does_not_block_handoff(tmp_path):
 
 
 def test_deletion_is_retained_but_size_only_fingerprints_are_not_exact_content(tmp_path, monkeypatch):
-    from ouroboros import mutation_attribution
+    from ouroboros import tree_reading
 
-    monkeypatch.setattr(mutation_attribution, "_FINGERPRINT_MAX_BYTES", 2)
+    monkeypatch.setattr(tree_reading, "_FINGERPRINT_MAX_BYTES", 2)
     root, data = _previous(tmp_path)
     (root / "clean.txt").unlink()
     record_terminal_mutation_candidates(data, "previous")

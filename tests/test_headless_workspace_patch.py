@@ -894,14 +894,41 @@ def test_workspace_patch_uses_acting_base_sha_without_preflight_metadata(tmp_pat
     assert any(item["kind"] == "workspace_patch" for item in artifacts)
 
 
-def test_workspace_patch_fails_when_acting_base_sha_head_changed(tmp_path):
+@pytest.mark.parametrize("moved", ["committed", "merged", "behind", "sibling", "unborn"])
+def test_an_acting_copy_keeps_what_was_committed_on_its_base_and_fails_off_that_line(tmp_path, moved):
+    """The patch is measured from the recorded base, so a commit on top of it is in the patch and is disclosed, and so is
+    a merge with what it brought. A HEAD behind the base, on another line or unreadable proves no such history: the capture
+    fails as it always did."""
     repo = tmp_path / "repo"
     _init_repo_with_file(repo)
-    base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-    (repo / "tracked.txt").write_text("committed by child\n", encoding="utf-8")
-    subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-m", "child commit"], cwd=repo, check=True, capture_output=True)
-    moved_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=T", *args], cwd=repo,
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    first = git("rev-parse", "HEAD")
+    git("commit", "--allow-empty", "-m", "the recorded base")
+    base_head = git("rev-parse", "HEAD")
+    if moved == "sibling":
+        git("reset", "--soft", first)
+    if moved == "merged":
+        git("checkout", "-q", "-b", "other")
+        (repo / "other.txt").write_text("other work\n", encoding="utf-8")
+        git("add", "other.txt")
+        git("commit", "-m", "other work")
+        git("checkout", "-q", "-")
+    if moved in ("committed", "merged", "sibling"):
+        (repo / "tracked.txt").write_text("committed by child\n", encoding="utf-8")
+        git("add", "tracked.txt")
+        git("commit", "-m", "child commit")
+        if moved == "merged":
+            git("merge", "-q", "--no-edit", "other")
+    elif moved == "behind":
+        git("reset", "--soft", first)
+    else:
+        git("symbolic-ref", "HEAD", "refs/heads/none")
+    (repo / "later.txt").write_text("not committed\n", encoding="utf-8")
+    moved_head = "" if moved == "unborn" else git("rev-parse", "HEAD")
     task = {
         "task_constraint": {
             "mode": "acting_subagent",
@@ -912,9 +939,15 @@ def test_workspace_patch_fails_when_acting_base_sha_head_changed(tmp_path):
 
     artifacts, manifest = write_workspace_patch_artifacts(repo, tmp_path / "artifacts", task=task)
 
-    assert manifest["status"] == ARTIFACT_STATUS_FAILED
-    assert manifest["base_ref"] == base_head
-    assert manifest["errors"][-1]["type"] == "workspace_head_changed"
+    assert manifest["base_ref"] == base_head and manifest["current_head"] == moved_head
+    if moved in ("committed", "merged"):
+        assert manifest["status"] == ARTIFACT_STATUS_READY_WITH_CHANGES and manifest["errors"] == []
+        assert (manifest["head_moved"]["baseline"], manifest["head_moved"]["current"]) == (base_head, moved_head)
+        patch = (tmp_path / "artifacts" / "workspace.patch").read_text(encoding="utf-8")
+        assert "+committed by child" in patch and "+not committed" in patch and ("+other work" in patch) is (moved == "merged")
+        return
+    assert manifest["status"] == ARTIFACT_STATUS_FAILED and "head_moved" not in manifest
+    assert manifest["errors"][-1]["type"] == ("workspace_head_unverified" if moved == "unborn" else "workspace_head_changed")
     assert manifest["errors"][-1]["expected_head"] == base_head
     assert manifest["errors"][-1]["current_head"] == moved_head
     assert not any(item["kind"] == "workspace_patch" for item in artifacts)

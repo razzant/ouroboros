@@ -11,6 +11,7 @@ import { registerSettingsPage } from './settings_pages.js';
 import { bindMainMemoryMeter, mainMemoryDisclosure } from './settings_main_memory.js';
 import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
 import { MODEL_RULES_CARD, bindModelRulesCard } from './settings_model_rules.js';
+import { READ_STATE, bindReadState } from './settings_read_state.js';
 import { setResult } from './ui_primitives.js';
 import { parseModelSource, apiConnections, configuredApiProviders, MODEL_ACCOUNTS_KEY, routeKeyProblem,
     keyProblemLine, apiProviderLabel } from './route_editor_primitives.js';
@@ -69,31 +70,6 @@ const hostReason = (text) => { const [setting] = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)
 const followedWords = ([model, ...facts]) => saidMetaParts([/^(?:Local|Main) model$/.test(model) ? model : { raw: model },
     ...facts.map((fact) => (fact.startsWith('account ') ? fmt('account {name}', { name: fact.slice('account '.length) }) : fact))]);
 const MAIN_SCOPE = 'Main model is the default. A pick in the Main chat changes that chat’s choice. Consciousness keeps its own model if set.';
-
-const READ_STATE = `<div class="ui-action-row" data-models-reading hidden>
-    <span class="ui-result" role="status" aria-live="polite"></span><button type="button" class="btn btn-default btn-sm" hidden>Retry</button></div>`;
-
-function bindReadState(container, path, read, needsRead = () => false, pendingWrite = () => false) {
-    const row = container.querySelector('[data-models-reading]'), [line, retry] = row.children;
-    let shown;
-    const paint = () => {
-        const message = settingsReadMessage(needsRead(), pendingWrite());
-        if (message === shown) return;
-        shown = message;
-        const failed = message === 'Could not be read';
-        row.hidden = !message;
-        retry.hidden = !failed;
-        setResult(line, { text: message, tone: failed ? 'danger' : 'neutral' });
-    };
-    const off = paintWithRow(`read:${path}`, paint);
-    const offRead = onSettingsRead(paint, paint);
-    const retryRead = () => { void read({ fresh: true }); paint(); };
-    retry.addEventListener('click', retryRead);
-    globalThis.window?.addEventListener('ouro:settings-updated', paint);
-    paint();
-    return () => { off(); offRead(); retry.removeEventListener('click', retryRead);
-        globalThis.window?.removeEventListener('ouro:settings-updated', paint); };
-}
 
 function bindSaveNotice(container, ctx, path, name) {
     // A late notice can outlive its form. The toast stack owns its lifetime; a return to the same path can retire it.

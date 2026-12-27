@@ -277,6 +277,59 @@ After retiring the old app, you can delete `state/python-userbase/lib/python3.10
 (whole lock, hundreds of MB). Ordinary sweeps reclaim aged earlier CPython bytecode (e.g. 3.10 on 3.12).
 Deleting `state/pycache.noindex` only costs recompilation.
 
+## Python Package Installed with uv
+
+`uv tool install` ([README](../README.md#headless-cli-with-uv)) puts one private folder,
+`_ouroboros_body`, into its tool environment. It has the layout of a source checkout: code,
+Constitution, prompts, books, built-in skills and interface, without Git history, tests or
+development tools. The package installer owns these files; Ouroboros only reads them. Both
+commands, Restart and Reset start the server from that folder, whichever directory they are
+called from and whatever `OUROBOROS_REPO_DIR` the shell carries.
+
+A start first looks for `server.py`, `BIBLE.md`, `VERSION`, `prompts/SYSTEM.md`, `prompts/SAFETY.md`,
+`docs/ARCHITECTURE.md`, `web/index.html`, a readable `skills/builtin.json` and the `SKILL.md`
+of every built-in skill it lists. If one is missing, the server names it and does not start.
+No other file is checked: a loss elsewhere fails where that file is used.
+`uv tool upgrade --reinstall ouroboros` puts the whole package back from the source it was
+installed from.
+
+* **Update.** Dashboard → Updates offers no check, update or channel here: an upgrade follows
+  the reference the package was installed from. An upgrade or a reinstall replaces the
+  program's files: first copy edits made there, and a `.git` an earlier release left in
+  `site-packages`, perhaps their only record, to a folder outside the tool environment. Then
+  stop Ouroboros, run `uv tool upgrade ouroboros` and start it again: a running server loads
+  parts of itself later and could meet files of two versions. A package installed with pip or
+  pipx is upgraded with that tool. Restart alone starts what the folder holds. For another
+  branch or tag, install the package again with that reference.
+* **Changes to Ouroboros itself.** Evolution, body candidates, reviewed commits, edits of the
+  program and a GitHub copy of its code refuse before any Git command. Work in a
+  [source checkout](../README.md#run-from-source) and run the server from it. Once the
+  installed server has stopped, a checkout of the same or a newer compatible version can
+  use the same data folder; resume its unfinished changes there. Removing a GitHub token in
+  the packaged server leaves any copy in the checkout's Git credentials in place. To stop
+  its use, revoke it on GitHub.
+* **Where work happens.** A chat or a place without a folder of its own works in its task's
+  scratch folder. Git and the GitHub CLI there ignore the repository around the data folder.
+  They still find repositories created in scratch. A project you open keeps its own folder.
+* **Git and pip.** Start installs no Python packages. Ouroboros runs no Git in the library's
+  folder, so a project whose virtual environment holds the library is neither taken for
+  Ouroboros's history nor changed; a `.git` an earlier release left there is ignored too.
+  Browser tools and the local model runtime still install their optional packages into that
+  environment when asked. Every `uv tool upgrade` removes them: the next browser call brings its
+  package back, the runtime is installed again in Settings.
+* **Version.** `/api/state` names the commit uv recorded for an installation from Git, else
+  none.
+* **Going back.** Stop Ouroboros and back up its data before a downgrade. `uv` replaces only
+  the program; Restore in a checkout first exports data an older version cannot read. An
+  older complete version can replace unchanged built-ins with older copies or uninstall
+  ones it does not ship.
+* **Recovering built-ins.** An earlier wheel without `skills/` could uninstall unchanged
+  built-ins and record the removals like your own uninstalls. In a complete compatible
+  version, install the missing built-ins you want from Extensions › Browse and check their
+  settings: grants survive, but other saved state may be gone. An edited copy may remain as
+  a user-managed skill. To return to the built-in copy, save `skills/native/<name>` outside
+  the data folder, choose **Uninstall** in Extensions › Skills, then install from Browse.
+
 ## Containers
 
 Two images, one recipe file: [`packaging/docker/compose.yaml`](../packaging/docker/compose.yaml)
@@ -294,18 +347,21 @@ the same data.
 | Entry | `python server.py` | the common launcher, `--no-ui` |
 | Volumes | data, work, `HOME` | one parent volume, or body/data/work/home |
 
+Start each image through its own entry: `ouroboros server` inside it runs the image's Python
+package instead of `/app` or the checkout on the volume.
+
 **Interpreter.** The image's Python is python-build-standalone release 20261009:
 CPython 3.12.15 and SQLite 3.53.1, the same assets
 `scripts/download_python_standalone.sh` and `scripts/download_python_standalone.ps1`
 pin for the desktop packages. It is not a Debian `python:*-slim` image.
-Desktop installs receive that interpreter only by installing the app again.
-Dashboard → Updates replaces the repository and its packages; it does not replace
-the bundled interpreter. A managed container keeps its runtime venv on a volume,
-named for the image's Python minor (`/ouroboros/body/venv-3.12`): a volume prepared
-by an image with another Python keeps that venv untouched beside the new one, so the
-old image still starts on it. A venv passed with `--runtime-venv` whose interpreter
-no longer matches this image is left untouched, and the log names the recovery
-step: stop, move that directory aside or pass another path, start again. Code and
+Dashboard → Updates replaces the repository and its packages, never the bundled
+interpreter: desktop installs receive it only by installing the app again. A managed
+container keeps its runtime venv on a volume, named for the image's Python minor
+(`/ouroboros/body/venv-3.12`): a volume prepared by an image with another Python
+keeps that venv untouched beside the new one, so the old image still starts on it. A
+venv passed with `--runtime-venv` whose interpreter no longer matches this image is
+refused untouched, and the log names the recovery step: stop, move that directory
+aside or pass another path, start again; that start prepares a fresh one. Code and
 data stay; packages that lived only in the old venv do not.
 
 **Exposure.** Both images bind `0.0.0.0` and set no `OUROBOROS_NETWORK_PASSWORD`:
@@ -348,10 +404,8 @@ moves nothing. At exit 42, changed launcher helpers imported from `/app` hand of
 checkout, as at cold start; server-only changes keep the shell. A new image supplies
 the startup shell and seed for future first boots. New Python or system dependencies
 require a new image; WebKit follows the image too. The managed body's Chromium pin
-can instead be downloaded into `/ms-playwright` on first use. A venv created by
-another Python is refused untouched with the recovery step
-(move it aside; the next start prepares a fresh one). Git rollback restores code
-and its lock, not data or the exact package set.
+can instead be downloaded into `/ms-playwright` on first use. Git rollback restores
+code and its lock, not data or the exact package set.
 
 **Restart policy and Panic.** Use `restart: on-failure` with automatic intent
 (both recipes): after Panic the automatic entry exits 0, leaving the stop marker

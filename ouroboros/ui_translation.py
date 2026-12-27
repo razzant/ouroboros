@@ -157,6 +157,7 @@ def catalog_entries() -> Dict[str, Dict[str, Any]]:
     from ouroboros.gateway.owner_settings import settings_notice_catalog
     from ouroboros.gateway.ws import WS_NOTICE_TEMPLATES
     from ouroboros.host_notice import HISTORY_TEMPLATES, legacy_fixed_sources
+    from ouroboros.reply_wait import REPLY_WAIT_NOTICE_TEMPLATES
     from ouroboros.server_liveness import BOOT_NOTICE_TEMPLATES, HELD_WORDS
 
     out = {memory.key_text(text): {"text": text, "context": {"table": prefix, "role": "host-text", "note": note}}
@@ -165,13 +166,12 @@ def catalog_entries() -> Dict[str, Dict[str, Any]]:
                ("notice.fixed", sorted(legacy_fixed_sources()), "Fixed System notices"),
                ("notice.ws", (*WS_NOTICE_TEMPLATES.values(), *MODEL_CHOICE_NOTICE_TEMPLATES.values()), "Chat connection and composer notices"),
                ("notice.boot", (*BOOT_NOTICE_TEMPLATES.values(), *HELD_WORDS.values()), "Startup and recovery notices"),
+               ("notice.reply_wait", REPLY_WAIT_NOTICE_TEMPLATES.values(), "Telegram messages about a reply that waits for its model"),
                ("notice.reconnect", ("Restart complete",), "First chat connection after an update"),
            ) for text in templates}
     out.update({key: {"text": text, "context": {"table": "notice.settings", "role": "host-text", "note": note}}
                 for key, (text, note) in settings_notice_catalog().items()})
-    tables: Dict[str, Tuple[Any, str]] = dict(_core_catalogs())
-    for prefix, (table, note) in _EXTRA_CATALOGS.items():
-        tables[prefix] = (table, note)
+    tables: Dict[str, Tuple[Any, str]] = {**_core_catalogs(), **_EXTRA_CATALOGS}
     for prefix, (table, note) in tables.items():
         rows = table() if callable(table) else table
         for key, text in dict(rows or {}).items():

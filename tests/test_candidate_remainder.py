@@ -68,7 +68,7 @@ def test_clean_saved_commit_is_not_reported_as_uncommitted(tmp_path):
 
 def test_unreadable_git_is_unknown_not_zero(tmp_path, monkeypatch):
     _repo_path, data = _start(tmp_path)
-    monkeypatch.setattr(attribution, "_git_status_paths", lambda _: (_ for _ in ()).throw(OSError("unreadable")))
+    monkeypatch.setattr(attribution, "_observe", lambda *_: (_ for _ in ()).throw(OSError("unreadable")))
     fact = _fact(data)
     assert fact["state"] == "unknown" and fact["count"] is None
     record = {"status": "completed", "outcome_axes": {"execution": {"mutation_attribution": {"uncommitted_remainder": fact}}}}

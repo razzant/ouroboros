@@ -507,8 +507,6 @@ def test_a_view_without_the_story_reads_its_own_rooms_pages_alone(tmp_path, monk
     ([None], [], ("F5", "F7"), AttributeError, "has no attribute 'get'"),
 ])
 def test_saved_story_quotes_and_fixes_are_read_in_form_order(quotes, fixes, steps, error, match):
-    from ouroboros.memory_form_facts import holding_room
-
     page, = syn.placed_pages(1, 100)
     page.update(quotes=quotes, fixes=fixes)
     snapshot = mv.snapshot_from_json(mv.snapshot_json(syn.snapshot(story=[page])))
@@ -517,7 +515,6 @@ def test_saved_story_quotes_and_fixes_are_read_in_form_order(quotes, fixes, step
     if error is None:
         story = mv.render_story(snapshot, level)
         assert ident in story and "- quote (" not in story
-        assert holding_room(snapshot, level)["tokens"]["pages without part"] > 0
         assert mv.story_chars(snapshot, level) == mv.json_chars(story)
         # The no-quote run may be cached, but revealing the broken quote must fail on every attempt.
         for _ in range(2):
@@ -525,7 +522,7 @@ def test_saved_story_quotes_and_fixes_are_read_in_form_order(quotes, fixes, step
                 mv.story_chars(snapshot)
             assert mv.story_chars(snapshot, level) == mv.json_chars(story)
     else:
-        for read in (mv.render_story, mv.story_chars, holding_room):
+        for read in (mv.render_story, mv.story_chars):
             with pytest.raises(error, match=match):
                 read(snapshot, level)
 
@@ -541,14 +538,13 @@ def test_a_grouped_story_record_without_kind_still_fails_without_told_members():
 
 
 def test_a_whole_story_record_reads_its_body_before_quotes_and_fixes():
-    from ouroboros.memory_form_facts import holding_room
     from ouroboros.memory_floor import story_measure
 
     page, = syn.placed_pages(1, 100)
     del page["text"]
     page.update(quotes=[None], fixes=[{}])
     snapshot = syn.snapshot(story=[page])
-    for read in (mv.render_story, mv.story_chars, holding_room):
+    for read in (mv.render_story, mv.story_chars):
         with pytest.raises(KeyError) as exc:
             read(snapshot, mv.FULL_VIEW)
         assert exc.value.args == ("text",), read.__name__

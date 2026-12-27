@@ -102,12 +102,12 @@ test('a carrier\'s result is kept until another one names a different one; one t
 
 test('a model the server could not check is named in the owner\'s words by what was sent; another refusal keeps its own', () => {
     const changes = { policy: POLICY, toolModels: { notes: { model: LOCAL, use_local: true } } };
-    const refusal = (text) => Object.assign(new Error(text), { status: 400, body: { code: 'model_routing_invalid' } });
+    const refusal = (text) => Object.assign(new Error(text), { status: 400, body: { code: 'model_routing_invalid', error: text } });
     const unchecked = 'could not be checked now: its connection or engine does not answer, or it has no saved key.';
     assert.equal(refusedWords(refusal('lead kimi: the model recipient is unavailable or unverified.'), changes), `kimi-k3 · OpenRouter ${unchecked}`);
     assert.equal(refusedWords(refusal('router skill:router: the model recipient is unavailable or unverified.'), changes), `kimi-k3 · OpenRouter ${unchecked}`);
     assert.equal(refusedWords(refusal('plugin_tool notes: the model recipient is unavailable or unverified.'), changes), `qwen3-8b · on this computer ${unchecked}`);
-    assert.equal(refusedWords(refusal('policy rules must not be empty.'), changes), 'policy rules must not be empty.');
+    assert.deepEqual(refusedWords(refusal('policy rules must not be empty.'), changes), { own: 'Policy rules must not be empty.', said: 'server' });
     assert.equal(isStale(Object.assign(new Error('x'), { status: 409, body: { code: 'settings_changed_elsewhere' } })), true);
     assert.equal(isStale(Object.assign(new Error('x'), { status: 409, body: { code: 'remote_recipient_unconfirmed' } })), false);
 });

@@ -27,6 +27,9 @@ ANDROID_DOWNLOAD_IDS = _RELEASE_SYNC["ANDROID_DOWNLOAD_IDS"]
 WINDOWS_SETUP_PROOF_ID = _RELEASE_SYNC["WINDOWS_SETUP_PROOF_ID"]
 release_asset_download_url = _RELEASE_SYNC["release_asset_download_url"]
 release_asset_name = _RELEASE_SYNC["release_asset_name"]
+# What the macOS build must prove, shared the same way with promote_stable.py.
+_MACOS = runpy.run_path(Path(__file__).resolve().parent / "release_proof_macos.py")
+NOTARIZATION_PROOF_ID = _MACOS["NOTARIZATION_PROOF_ID"]
 
 
 # One build job produces exactly one platform archive, so ``locate`` defaults
@@ -52,7 +55,8 @@ DOWNLOAD_LABELS = {
 }
 # The release job's needs apart from the optional Android build. The proof
 # records each job's actual GitHub conclusion; a missing one is an error,
-# never a pass.
+# never a pass. In a pushed tag's run `full-test` and `skill-smoke` answer for Linux
+# and Windows: their macOS runs follow publication and are no gate.
 RELEASE_GATES = (
     "full-test",
     "integration-test",
@@ -161,13 +165,6 @@ INSTALLER_AUTHENTICODE_SMOKE_CHECKS = frozenset(
 )
 WINDOWS_SIGNING_CATALOG = json.loads(
     (Path(__file__).resolve().parent / "windows_signing_catalog.json").read_text(encoding="utf-8")
-)
-# Like Windows signing, configuration selects the macOS state: a signed stable
-# build must prove both stapled tickets and Gatekeeper acceptance of the
-# copied-out app or the release stops; every other build is not_notarized.
-NOTARIZATION_PROOF_ID = "macos-arm64"
-NOTARIZATION_SMOKE_CHECKS = frozenset(
-    {"stapled_app", "stapled_dmg", "gatekeeper_app", "gatekeeper_dmg"}
 )
 
 
@@ -342,8 +339,16 @@ def command_record_smoke(args: argparse.Namespace) -> None:
             }
         elif installer_arg:
             raise ValueError("signed Windows installer hashes need the verified signer")
+    app_checks = getattr(args, "macos_app_checks", None)
     if args.proof_id == NOTARIZATION_PROOF_ID:
         receipt["notarization"] = {"status": args.macos_notarization or "not_notarized"}
+        if app_checks is None:
+            raise ValueError("the macos-arm64 receipt needs the installed app's results: --macos-app-checks")
+        receipt["appChecks"] = _MACOS["app_checks_from_report"](
+            _load_json(app_checks), commit=args.commit, tag=args.tag, sha256=receipt["sha256"]
+        )
+    elif app_checks is not None:
+        raise ValueError(f"--macos-app-checks does not belong to {args.proof_id}")
     _write_json(args.output, receipt)
 
 
@@ -452,19 +457,6 @@ def _installer_authenticode_state(
     return {**header, "installer": installer}
 
 
-def _notarization_state(smoke: dict, checks: list) -> dict:
-    state = smoke.get("notarization")
-    claimed = NOTARIZATION_SMOKE_CHECKS & set(checks)
-    if state == {"status": "notarized"} and claimed == NOTARIZATION_SMOKE_CHECKS:
-        return state
-    if state == {"status": "not_notarized"} and not claimed:
-        return state
-    raise ValueError(
-        "macos-arm64 receipt does not record a consistent notarization state: a notarized "
-        f"DMG needs the checks {sorted(NOTARIZATION_SMOKE_CHECKS)}, an unnotarized one claims none"
-    )
-
-
 def _proof_files(
     directory: Path,
     version: str,
@@ -561,7 +553,8 @@ def _proof_files(
                     artifact_sha256=digest,
                 )
             if proof_id == NOTARIZATION_PROOF_ID:
-                record["notarization"] = _notarization_state(smoke, checks)
+                record["notarization"] = _MACOS["notarization_state"](smoke, checks)
+                record["appChecks"] = _MACOS["app_checks_state"](smoke, smoke_path.name)
             records.append(record)
         except (OSError, ValueError) as exc:
             if proof_id not in ANDROID_DOWNLOAD_IDS:
@@ -651,6 +644,7 @@ def _release_notes(
     records: Iterable[dict],
     android: dict,
     run_url: str,
+    macos_checks: dict,
     verdict: dict[str, list],
     git_sources: list[dict],
     linux_source: str,
@@ -717,13 +711,7 @@ def _release_notes(
             "code-signing certificate, so Windows reports an unknown publisher; check the "
             "downloads against `SHA256SUMS` and their attestations below.",
         ])
-    lines.append("")
-    if records_by_id[NOTARIZATION_PROOF_ID]["notarization"]["status"] == "notarized":
-        lines.append("macOS: Apple notarized both the app and the DMG, each carries its stapled "
-                     "ticket, and Gatekeeper accepted the app copied out of the DMG before publication.")
-    else:
-        lines.append("macOS: this DMG is not notarized by Apple, so on macOS 15 and later open the "
-                     "app once, then choose Open Anyway in System Settings → Privacy & Security.")
+    lines.extend(["", _MACOS["download_note"](records_by_id[NOTARIZATION_PROOF_ID]["notarization"])])
     if android["status"] != "verified":
         lines.extend([
             "",
@@ -754,9 +742,11 @@ def _release_notes(
         "",
         f"This release was built from [`{short_commit}`](https://github.com/{repository}/commit/{commit}) "
         f"by [this workflow run]({run_url}).",
-        "The release workflow passed the full test matrix, required provider integration, "
-        "system E2E, UI and Docker smoke tests, skill smoke tests, and packaged artifact "
-        "smoke tests before publication.",
+        "Before publication the release workflow passed the full test suite and the skill smoke tests on "
+        f"{'Linux, macOS' if 'full-test' in macos_checks['beforePublication'] else 'Linux'} and Windows, required "
+        "provider integration, system E2E, UI and Docker smoke tests, and packaged artifact smoke tests.",
+        "",
+        *_MACOS["proof_note"](macos_checks, run_url),
         *_verdict_lines(verdict, repository),
         "",
         "- `SHA256SUMS` covers the Linux native source archive and each installer, SBOM and smoke receipt."
@@ -789,7 +779,8 @@ def command_assemble(args: argparse.Namespace) -> None:
         r"[0-9A-Fa-f]{40}", args.windows_signer_thumbprint
     ):
         raise ValueError("ESIGNER_CERT_SHA1 is set but is not a 40-hex SHA-1 thumbprint")
-    if not args.windows_signer_thumbprint and args.repository.strip().lower() == "razzant/ouroboros":
+    official = args.repository.strip().lower() == "razzant/ouroboros"
+    if official and not args.windows_signer_thumbprint:
         raise ValueError(
             "official razzant/ouroboros releases require a signed Windows Setup installer "
             "(ESIGNER_CERT_SHA1 must be configured; unsigned Windows Setup is allowed only on forks)"
@@ -805,6 +796,8 @@ def command_assemble(args: argparse.Namespace) -> None:
         android_attestation_result=args.android_attestation_result,
         windows_signer_thumbprint=args.windows_signer_thumbprint,
     )
+    if official and _RELEASE_SYNC["_PLAIN_VERSION_RE"].match(version):
+        _MACOS["require_notarized"](next(row for row in records if row["proofId"] == NOTARIZATION_PROOF_ID))
     git_sources = _git_sources(args.directory, args.git_pin)
     linux_source = _linux_native_source(args.directory, version)
     sources = {args.directory / row["name"]: row["sha256"] for row in [*git_sources, linux_source]}
@@ -815,12 +808,15 @@ def command_assemble(args: argparse.Namespace) -> None:
     (args.directory / "SHA256SUMS").write_text(checksums, encoding="utf-8")
 
     generated_at = args.generated_at or dt.datetime.now(dt.timezone.utc).isoformat()
+    macos_checks = _MACOS["CHECKS_BY_EVENT"][args.event]
     evidence = {
         # 3: gates carry actual job conclusions; the run's FLAKY and ACCEPTED tests are recorded.
         # 4: the Git source archives the release carries.
         # 5: the native Linux source archive produced by this build.
         # 6: verdict coverage: missing passes and reports kept from earlier attempts.
-        "schemaVersion": 6,
+        # 7: the macOS artifact's checks of the installed app and of the tagged code; the run's macOS
+        #    jobs by name, those that passed before publication and those still to start after it.
+        "schemaVersion": 7,
         "kind": "build_time_release_proof",
         "product": "Ouroboros",
         "version": version,
@@ -838,6 +834,7 @@ def command_assemble(args: argparse.Namespace) -> None:
                 {"name": "packaged-artifact-smoke", "status": "passed"},
                 {"name": "android-build", "status": args.android_build_result},
             ],
+            "macosChecks": macos_checks,
             "testVerdict": verdict,
         },
         "experimentalAndroid": android,
@@ -874,6 +871,7 @@ def command_assemble(args: argparse.Namespace) -> None:
             records=records,
             android=android,
             run_url=args.run_url,
+            macos_checks=macos_checks,
             verdict=verdict,
             git_sources=git_sources,
             linux_source=linux_source["name"],
@@ -901,13 +899,12 @@ def command_verify_uploaded(args: argparse.Namespace) -> None:
     records = evidence.get("artifacts")
     if not isinstance(records, list):
         raise ValueError("release evidence has no proof-accepted artifact list")
-    local_names = {path.name for path in _checksum_targets(args.directory, records)}
-    local_names.update(row["name"] for row in evidence.get("gitSources") or [])
     native = evidence.get("linuxNativeSource")
     if not isinstance(native, dict) or native.get("name") != f"native-sources-linux-{evidence['version']}.tar.gz":
         raise ValueError("release evidence lacks the matching native Linux source archive")
-    local_names.add(native["name"])
-    local_names.update({"SHA256SUMS", "release-evidence.json"})
+    recorded = {row["name"]: row for row in [*records, *(evidence.get("gitSources") or []), native]}
+    local_names = {path.name for path in _checksum_targets(args.directory, records)}
+    local_names.update(recorded, {"SHA256SUMS", "release-evidence.json"})
     if set(remote) != local_names:
         raise ValueError(
             "uploaded asset set differs from the local allowlist: "
@@ -920,9 +917,8 @@ def command_verify_uploaded(args: argparse.Namespace) -> None:
             raise ValueError(f"uploaded size mismatch for {name}")
         if row.get("digest") != f"sha256:{sha256_file(path)}":
             raise ValueError(f"uploaded digest mismatch for {name}")
-        if name == native["name"] and (
-            native.get("size") != row["size"] or f"sha256:{native.get('sha256')}" != row["digest"]
-        ):
+        proof = recorded.get(name)
+        if proof and (proof.get("size"), f"sha256:{proof.get('sha256')}") != (row["size"], row["digest"]):
             raise ValueError(f"release evidence mismatch for {name}")
 
 
@@ -951,6 +947,8 @@ def build_parser() -> argparse.ArgumentParser:
     # The windows-sign job's signed_installer output: JSON object of name, unsignedSha256, sha256.
     smoke.add_argument("--authenticode-installer", default="")
     smoke.add_argument("--macos-notarization", choices=("notarized", "not_notarized"))
+    # The report of scripts/macos_release_smoke.py: sourceCommit, releaseTag, sha256 and checks.
+    smoke.add_argument("--macos-app-checks", type=Path, help="required for macos-arm64, refused for any other")
     smoke.set_defaults(func=command_record_smoke)
 
     assemble = commands.add_parser("assemble", help="assemble the release proof capsule")
@@ -963,6 +961,8 @@ def build_parser() -> argparse.ArgumentParser:
     assemble.add_argument("--tag", required=True)
     assemble.add_argument("--commit", required=True)
     assemble.add_argument("--run-url", required=True)
+    # What started the run decides which macOS jobs came before publication and which follow it.
+    assemble.add_argument("--event", choices=tuple(_MACOS["CHECKS_BY_EVENT"]), required=True)
     assemble.add_argument("--previous-tag")
     assemble.add_argument("--generated-at")
     assemble.add_argument("--notes-output", type=Path, required=True)
@@ -978,7 +978,7 @@ def build_parser() -> argparse.ArgumentParser:
     assemble.set_defaults(func=command_assemble)
 
     verify = commands.add_parser(
-        "verify-uploaded", help="verify a draft release against the local allowlist"
+        "verify-uploaded", help="verify a release's uploaded files against the local allowlist"
     )
     verify.add_argument("--directory", type=Path, required=True)
     verify.add_argument("--metadata", type=Path, required=True)

@@ -99,7 +99,7 @@ def test_runtime_views_keep_the_schedule_digest_whole_and_count_candidates_and_t
     inactive = {**standing[0], "id": "inactive", "enabled": False}
     schedules = digest([*standing, held, inactive, *once], dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc))
     assert all(schedules[group] for group in ("standing", "attention", "one_shots"))
-    assert schedules["omitted_count"] and schedules["inactive_standing_count"] and schedules["pointer"]
+    assert schedules["switched_off_count"] and schedules["pointer"]
     data = {"runtime_mode": "advanced", "git_head": "abc123",
             "task_contract": {"objective": "Exact owner words", "grants": ["read every source"]},
             "capabilities": {"filesystem": {"writable_roots": ["task_drive", "user_files"], "profile": "full"},

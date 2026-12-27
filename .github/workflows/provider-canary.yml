@@ -1,6 +1,6 @@
 # The ONE provider-canary definition: real requests to model providers, called by
 #   - .github/workflows/ci.yml → manual runs and `v*` tags, where
-#     `release-preflight` requires this job's result
+#     `release` requires this job's result
 #   - .github/workflows/provider-canary-push.yml → standalone manual runs
 # Never wired to `pull_request` or `schedule`: the lane spends provider credit
 # and reads repository secrets.

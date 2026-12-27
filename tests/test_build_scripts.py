@@ -1105,6 +1105,88 @@ class TestMacOSSigning:
             "it does not try to delete a keychain that was never created"
         )
 
+    def _build_steps(self) -> dict:
+        import yaml
+
+        steps = yaml.safe_load(_read(self._CI_PATH))["jobs"]["build"]["steps"]
+        return {step.get("name", step.get("uses")): step for step in steps}
+
+    @pytest.mark.skipif(os.name == "nt", reason="the step runs on the macOS build alone")
+    def test_ci_cleanup_removes_the_signing_material_or_stops_the_release(self, tmp_path):
+        """The app runs in the same job afterwards: the real step answers for both files, whatever `security` says."""
+        cleanup = self._build_steps()["Cleanup keychain"]
+        assert "continue-on-error" not in cleanup
+        for case, (keychain, security, clean) in enumerate((
+                (True, 'rm "$2"', True),
+                (False, "exit 2", True),  # An import that stopped early created no keychain: nothing to delete.
+                (True, "exit 1", False),
+                (True, "exit 0", False))):  # Success claimed over a keychain still there.
+            temp = tmp_path / f"case-{case}"
+            (temp / "bin").mkdir(parents=True)
+            fake = temp / "bin" / "security"
+            fake.write_text(f'#!/bin/sh\n[ "$1" = delete-keychain ] || exit 3\n{security}\n', encoding="utf-8")
+            fake.chmod(0o755)
+            material = [temp / "build_certificate.p12", temp / "app-signing.keychain-db"]
+            for path in material if keychain else material[:1]:
+                path.write_text("private", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-e", "-c", cleanup["run"]], capture_output=True, text=True, timeout=30,
+                env={**os.environ, "RUNNER_TEMP": str(temp), "PATH": f"{temp / 'bin'}{os.pathsep}{os.environ['PATH']}"})
+            assert (result.returncode == 0) is clean, (case, result.stderr)
+            assert not material[0].exists() and material[1].exists() is not clean, case
+
+    @pytest.mark.skipif(os.name == "nt", reason="the step runs on the macOS build alone")
+    def test_ci_runs_the_built_app_and_its_tests_without_the_jobs_credentials(self, tmp_path):
+        """The one Mac a release waits for signs the app and may attest it: the app starts after the signing material is
+        gone, and the real step hands it neither the checkout's token nor the runner's identity-token request."""
+        steps = self._build_steps()
+        order = [list(steps).index(name) for name in (
+            "Ensure annotated tag object is fetched", "Cleanup keychain", "Smoke final macOS DMG",
+            "Check the installed macOS app", "Record packaged artifact smoke", "Attest build provenance")]
+        assert order == sorted(order)
+        # The token is removed for good: no later step of the job asks the remote for anything.
+        assert not [name for name in list(steps)[order[3]:] if re.search(
+            r"\bgit (?:fetch|pull|push|ls-remote|clone)\b", steps[name].get("run", ""))]
+        check = steps["Check the installed macOS app"]
+        assert check["if"] == "matrix.os == 'macos-latest'" and check["timeout-minutes"] == 45
+        assert not {"env", "continue-on-error"} & set(check)
+        assert "secrets." not in check["run"] and "github.token" not in check["run"]
+
+        dmg, commit = "dist/Ouroboros-7.15.0.dmg", "a" * 40
+        script = check["run"].replace("${{ steps.release_asset.outputs.path }}", dmg)
+        assert "${{" not in script
+        token = "AUTHORIZATION: basic c3ludGhldGlj"
+        for case, (server, runs) in enumerate((("https://github.com", True), ("https://github.example", False))):
+            temp = tmp_path / f"case-{case}"
+            (temp / "bin").mkdir(parents=True)
+            python = temp / "bin" / "python"
+            python.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/argv"\n'
+                'test "${ACTIONS_ID_TOKEN_REQUEST_URL+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}" = ""\n',
+                encoding="utf-8",
+            )
+            python.chmod(0o755)
+            git = shutil.which("git")
+            assert git
+            env = {"HOME": str(temp), "RUNNER_TEMP": str(temp),
+                   "PATH": os.pathsep.join((str(temp / 'bin'), os.path.dirname(git), os.defpath)),
+                   "GITHUB_SERVER_URL": "https://github.com", "GITHUB_SHA": commit, "GITHUB_REF_NAME": "v7.15.0",
+                   "ACTIONS_ID_TOKEN_REQUEST_URL": "https://identity.example", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": token,
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            for command in (["init", "-q", "repo"], ["-C", "repo", "config", f"http.{server}/.extraheader", token]):
+                subprocess.run(["git", *command], cwd=temp, env=env, check=True, timeout=30)
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                    cwd=temp / "repo", env=env, capture_output=True, text=True, timeout=30)
+            assert (result.returncode == 0) is runs and (temp / "argv").exists() is runs, result.stderr
+            if not runs:  # A token kept under another address stops the step before anything starts.
+                assert "::error::Git may still hold the checkout's token" in result.stdout
+                continue
+            assert (temp / "argv").read_text(encoding="utf-8").splitlines() == [
+                "scripts/macos_release_smoke.py", "--app", f"{temp}/ouroboros-sbom-payload/Ouroboros.app",
+                "--dmg", dmg, "--commit", commit, "--tag", "v7.15.0", "--output", f"{temp}/mac-app-checks.json"]
+            assert (REPO_ROOT / "scripts/macos_release_smoke.py").is_file()
+            assert token not in (temp / "repo/.git/config").read_text(encoding="utf-8")
+
     def test_build_sh_signing_identity_env_override(self):
         """build.sh must allow the signing identity to be overridden via env
         AND auto-detect from the keychain when env is unset/empty.
@@ -1786,7 +1868,7 @@ def test_ci_build_job_exports_release_tag_and_fetches_full_history():
 
 def test_ci_job_level_env_avoids_step_only_runner_context():
     workflow = _ci_workflow()
-    job_env_blocks = re.findall(r"(?m)^    env:\n((?:      .*\n)*)", workflow)
+    job_env_blocks = re.findall(r"(?m)^    env:(?: &\w+)?\n((?:      .*\n)*)", workflow)
     assert job_env_blocks
     assert not [block for block in job_env_blocks if re.search(r"\brunner(?:\.|\[)", block)]
 

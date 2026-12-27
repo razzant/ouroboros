@@ -859,7 +859,7 @@ def test_each_stamped_fold_keeps_its_sentence_and_sealing_its_finish_keeps_its_r
     # Drawn as the newest fold's line and one count line for the earlier ones, with their reader.
     assert "«The second question settled.»: 1 words read and folded" in text
     assert "«The first question settled.»: 1 words" not in text and text.count("words read and folded") == 2
-    assert "1 earlier folds of 1 words read and folded; memory_read(room_id=" in text
+    assert re.search(r"1 earlier folds of 1 words read and folded, \d{4}-\d\d-\d\d \d\d:\d\dZ; memory_read\(room_id=", text)
     from tests.test_memory_room_liveness import seal
     seal(tmp_path, room, fold_one)
     assert [(f["sentence"], f["count"]) for f in _room(_view(tmp_path, MAIN_TASK)[0], room)["folds"]] == expected

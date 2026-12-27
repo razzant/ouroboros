@@ -17,6 +17,7 @@ from starlette.responses import JSONResponse, Response
 
 from ouroboros import get_version
 from ouroboros.gateway._helpers import json_exception, request_drive_root
+from ouroboros.launch_roots import packaged_body, packaged_commit
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open, post_task_synthesis_is_terminal
 
 log = logging.getLogger(__name__)
@@ -35,7 +36,10 @@ def _git_checkout_identity(repo_dir: Any) -> tuple:
     """(branch|None, sha) of the git checkout at ``repo_dir`` by stdlib file reads, no ``git`` subprocess on the poll
     path: a worktree pointer, loose then packed refs (a per-worktree name in the worktree's own directory, where Git
     keeps it), bounded symbolic links by name under ``refs/``.
-    A detached HEAD has no branch; anything but a whole object name, or an unreadable layout, is ``""``, never invented."""
+    A detached HEAD has no branch; anything but a whole object name, or an unreadable layout, is ``""``, never invented.
+    An installed package has no checkout: the commit its installer recorded, if any."""
+    if packaged_body(repo_dir):
+        return None, packaged_commit(repo_dir)
     try:
         gitpath = pathlib.Path(repo_dir) / ".git"
         if gitpath.is_file():
@@ -84,11 +88,12 @@ def _stored_ref(gitdir: pathlib.Path, ref: str) -> str:
 def _runtime_repo_identity(st: Dict[str, Any], checkout: Optional[tuple] = None) -> tuple:
     """(branch, sha) for ``/api/state``: the commit on disk in the core checkout (``REPO_DIR``; detached: no branch).
     The supervisor's recorded pair can lag a moved checkout (an unmanaged start never re-stamps it), so it is served
-    only when the checkout names no whole commit, and then whole: never one field from each; nothing is invented."""
+    only when the checkout names no whole commit, and then whole: never one field from each; nothing is invented.
+    A pair recorded by a checkout that used this data before never names an installed package."""
     from ouroboros.config import REPO_DIR
 
     checkout_branch, checkout_sha = checkout or _git_checkout_identity(REPO_DIR)
-    if checkout_sha or not st.get("current_sha"):
+    if checkout_sha or not st.get("current_sha") or packaged_body(REPO_DIR):
         return checkout_branch, checkout_sha
     return st.get("current_branch") or None, str(st["current_sha"])
 
@@ -684,7 +689,10 @@ def _raw_work_facts(row: dict, *, pending: bool = False, view: dict | None = Non
         facts["archive_root_actor"] = True  # the first classifier already checked the retry chain
     if pending:
         from ouroboros.work_stop import hold_fact, panic_hold_id, record_policy
+        from supervisor.evolution_lifecycle import waits_for_checkout
 
+        if waits_for_checkout(row):
+            facts["checkout_wait"] = True
         if (hold := hold_fact(row)) and record_policy(hold)["cause"] == "panic":
             facts["panic_hold_id"] = panic_hold_id(row)  # empty identity is a coverage gap
     edges = {key: continuation[key] for key in ("predecessor_task_id", "work_id", "work_name") if continuation.get(key)}

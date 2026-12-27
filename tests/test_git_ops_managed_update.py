@@ -522,7 +522,7 @@ def test_a_kept_checkout_drops_a_stale_stamped_identity_and_nothing_else(source_
     if keeper == "managed_checkout_disabled":
         monkeypatch.setenv("OUROBOROS_DISABLE_MANAGED_UPDATES", "1")
     if keeper == "managed_by_deployment":
-        monkeypatch.setattr(git_ops_reset, "body_replacement_refusal", lambda: "the administrator's program")
+        monkeypatch.setattr(git_ops_reset, "body_owner", lambda: "managed_by_deployment")
     receipt, watermarks = git_ops_reset._bootstrap_receipt_path(), git_ops.DRIVE_ROOT / "state" / "migrations.json"
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.write_text(json.dumps({"schema_version": 1, "head": scene.first}), encoding="utf-8")

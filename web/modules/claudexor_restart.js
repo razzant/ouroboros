@@ -122,8 +122,9 @@ export function restartConfirmCopy(preview, { changed = false } = {}) {
     };
 }
 
-// The phases of a start still on its way, by the engine's typed facts.
-const UNDER_WAY = { recovers: 'It is still recovering and takes no new work yet.', silent: 'It does not answer yet.' };
+// The phases of a start still on its way, by the engine's typed facts, and what the note adds for each: of a recovery
+// nothing, as the status line says it.
+const UNDER_WAY = { recovers: '', silent: ' It does not answer yet.' };
 
 /** What the panel says after the restart answered: the stop and the start are separate facts. The server waits a few
  *  seconds for an engine that takes work, so `serving: false` alone is no failed start: `status`, read after the
@@ -147,7 +148,7 @@ export function restartOutcomeNote(receipt, status = null) {
     }
     const started = !again ? 'Claudexor was not running. It is started now.'
         : ended ? `Claudexor restarted. ${runs(ended)} ended.` : 'Claudexor restarted.';
-    return UNDER_WAY[phase] ? { tone: 'muted', text: `${started} ${UNDER_WAY[phase]}` } : { tone: 'ok', text: started };
+    return phase in UNDER_WAY ? { tone: 'muted', text: `${started}${UNDER_WAY[phase]}` } : { tone: 'ok', text: started };
 }
 
 async function readPreview(fetchImpl) {
@@ -238,7 +239,7 @@ export function createRestartController({ store, render = () => {}, onStart = ()
         view.note = phase === 'stopped' && tone === 'muted'  // the start this note already told of
             ? { tone: 'error', text: 'Claudexor started, then stopped before it was ready. Its status is above.' }
             : restartOutcomeNote(receipt, payload);
-        if (UNDER_WAY[phase]) view.note.receipt = receipt;
+        if (phase in UNDER_WAY) view.note.receipt = receipt;
     }
     function paint(button, payload, blocked = false) {
         follow(payload);

@@ -903,12 +903,9 @@ def test_what_followed_and_reached_the_work_itself_is_not_repeated(tmp_path, wor
 
 
 def test_a_short_row_id_opens_the_same_row_at_every_door(tmp_path, work):
-    """#5907 prints a row by a short id and expands it through a table of arguments. Once both are in, the id my memory view shows
-    must open my human's word here too: this fails until that table names these arguments and ``owner_evidence`` expands it."""
+    """The id by which my memory view shows a row opens my human's word here too, in every argument that takes one and
+    beside a call as ``owner_evidence``."""
     from ouroboros import chat_chain
-
-    if not hasattr(chat_chain, "short_address"):
-        pytest.skip("a row has one form of address until #5907")
     from ouroboros.tools.arg_feedback import full_row_arguments
 
     address = _said(tmp_path)

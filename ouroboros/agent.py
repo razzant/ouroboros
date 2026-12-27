@@ -808,9 +808,9 @@ class OuroborosAgent:
         ctx.task_attempt = task.get("_attempt")
         from ouroboros.model_wait import current_model_wait
 
-        ctx.model_wait_context = current_model_wait()
-        if ctx.model_wait_context is not None:
-            ctx.model_wait_context.tool_context = ctx
+        ctx.model_wait_context = waiter = current_model_wait()
+        if waiter is not None:
+            waiter.tool_context, waiter.reply_wait.emit_progress = ctx, self._bind_task_progress_for_task(task)
         ctx.task_started_at = self._task_started_ts
         ctx.owner_wait_callback = getattr(self, "owner_wait_callback", None)
         ctx.review_wait_callback = getattr(self, "review_wait_callback", None)  # Presence review park (#1536)

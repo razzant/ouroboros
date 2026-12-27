@@ -418,7 +418,7 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
         # M: the tellings were refused too, so the last pass took the Body Map to its parts and memory's rest with it.
         assert scenario != "maps" or (a1[2]["parts"] and a1[2]["leads"] == 0 and a1[2]["raw"] < a1[1]["raw"]), a1
         # M: one accepted send. My human's Max at its tellings still stood above the refused Max a parts send
-        # followed, so A2 starts Low, temporarily, for the window: the Map at its parts, every telling, A1's tools.
+        # followed, so A2 starts Low for this window: the Map at its parts, every telling, A1's tools.
         assert [row["status"] for row in a2] == [200], (a1, a2)
     lowered = scenario != "enough"  # E's fold gets under its refusal (no parts send followed): Max, the Map whole
     if lowered:  # every room at its telling, smaller than every size this wire refused

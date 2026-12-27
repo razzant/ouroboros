@@ -1791,14 +1791,17 @@ def test_held_boot_sends_only_owed_remote_stops_and_never_treats_a_group_as_comp
 def test_a_newer_queue_under_a_pending_update_names_a_step_its_owner_can_take(monkeypatch):
     """Update refuses while its transaction is active, and only this boot's restore would finish it: the newer
     queue's Main row then names restoring a compatible queue. A deployment its administrator replaces asks that
-    administrator, as the engine floor does (R4-21); a failed read keeps the step already said (#5136)."""
+    administrator, as the engine floor does (R4-21), and an installed package names its upgrade (#6067); a failed read
+    keeps the step already said (#5136)."""
     from ouroboros import deployment_policy, server_boot
     from supervisor import update_merge
 
-    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
+    monkeypatch.setattr(deployment_policy, "body_owner", lambda: "")
     monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
     assert server_boot._owner_step("newer") == "update_ouroboros"
-    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "Managed by your organization.")
+    monkeypatch.setattr(deployment_policy, "body_owner", lambda: "packaged_installation")
+    assert server_boot._owner_step("newer") == "upgrade_ouroboros_package"
+    monkeypatch.setattr(deployment_policy, "body_owner", lambda: "managed_by_deployment")
     assert server_boot._owner_step("newer") == "deploy_newer_ouroboros"
     monkeypatch.setattr(update_merge, "active_update_tx", lambda: {"phase": "pending_boot_smoke"})
     assert server_boot._owner_step("newer") == "restore_saved_queue"
@@ -1827,7 +1830,7 @@ def test_a_newer_queues_step_is_asked_at_each_look_and_a_changed_one_is_said_aga
         (code, kw.get("step"), kw.get("ts"))) or True)
     monkeypatch.setattr(server_boot, "_held_boot_stops", lambda root, holding: None)
     monkeypatch.setattr(server_boot, "_defer_update_for_saved_queue", lambda stopping, **_: None)
-    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
+    monkeypatch.setattr(deployment_policy, "body_owner", lambda: "")
 
     def active_update_tx():
         if isinstance(marker[0], Exception):

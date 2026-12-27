@@ -117,6 +117,12 @@ test('earlier capture members keep distinct exact addresses under one folder dis
     assert.match(html, /captures\/second\/report\.txt<\/a> · earlier capture, checked on download/);
     assert.match(html, /captures\/before&amp;after\/manifest\.json<\/a> · earlier capture, unverified/);
     assert.doesNotMatch(html, /href="[^"]*\/(current|missing|released|pending|invalid)\.txt/);
+    // Each file is named in one list: the folder's own row opens only what the list with the links does not hold.
+    assert.match(html, /<\/summary><div><span class="md-li">• captures\/current\/current\.txt<\/span><\/div><\/details>/);
+    assert.equal(html.split('captures/first/report.txt').length, 2);
+    const onlyEarlier = render(projectResultArtifacts(TASK, history.slice(0, 2)));
+    assert.match(onlyEarlier, /<span class="md-li">• captures\/ · folder · 2 files<\/span><details class="ui-disclosure md-li"><summary>Files from earlier captures</);
+    assert.equal(onlyEarlier.split('<details').length, 2, 'nothing to open twice');
 });
 
 test('the row bounds its length, escapes names and lists at most twenty files of a folder', () => {

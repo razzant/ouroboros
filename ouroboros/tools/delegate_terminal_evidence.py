@@ -348,7 +348,7 @@ def _terminal_payload(run_id: str, detail: Dict[str, Any],
         "failure": summary.get("failure"),
         "last_seq": int(detail.get("lastSeq") or 0),
         "cost": (_reported_peer_cost(detail) if peer
-                 else _reported_cost(summary, attempt_execution=detail.get("attemptExecution"))),
+                 else _reported_cost(summary, attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"))),
         # The ACCESS half of the same honesty, on EVERY terminal payload — see
         # `_access_evidence`. Both lanes: `readonly` staying `readonly` is the profile
         # that matters most, while `containment` is asked only of marker-carrying runs.
@@ -524,25 +524,26 @@ def _reported_peer_cost(detail: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _reported_cost(summary: Dict[str, Any], *, attempt_execution: Any = None) -> Dict[str, Any]:
+def _reported_cost(summary: Dict[str, Any], *, attempt_execution: Any = None, budget: Any = None,
+                   booked: Any = None) -> Dict[str, Any]:
     """What this run cost, as the AGENT will read it.
 
-    This is the payload the nanny relays to its parent, so it must tell the same story
-    the ledger does. It used to hardcode `$0.00 / final` — the exact shape the settlement
-    fix was written to eliminate — so a run that really charged money settled honestly in
-    the ledger and then told the reasoning path the work was free.
+    The nanny relays this payload to its parent, so it must tell the same story the ledger does and never
+    call charged work free. ``booked`` is that ledger row itself.
     """
     from ouroboros.delegate_custody_usage import disclosed_cost
-    cash = disclosed_cost(summary, attempt_execution=attempt_execution)
+    cash = booked or disclosed_cost(summary, attempt_execution=attempt_execution, budget=budget)
     spend, estimated = cash["cost_usd"], cash["cost_estimated"]
     if cash["cost_partial"] and spend is not None:
-        return {**cash, "note": "Tracked spend is a known subtotal; some attempts have no price. "
-                "The total cost is unknown, and the subtotal is not an upper bound."}
+        return {**cash, "note": "Tracked spend is a known subtotal, not an upper bound; the rest of the cost is unknown."}
     if spend is None:
         return {
             "cost_usd": None,
             "cost_final": False,
-            "note": "the harness disclosed no spend for this run; treat the cost as UNKNOWN, not zero",
+            "note": ("the ledger entry of this run could not be read now" if "cost_unread" in cash else
+                     "the engine does not know this run's cash, and a list-price estimate is not a charge"
+                     if "cost_unsettled" in cash else "the harness disclosed no spend for this run")
+                    + "; treat the cost as UNKNOWN, not zero",
         }
     if estimated:
         # The amount is the best fact anyone has, so it rides; the FINALITY does not. An
@@ -694,6 +695,7 @@ def _delivered_terminal_payload(ctx: ToolContext, run_id: str, detail: Dict[str,
 
     full, full_ok, full_note = resolved_terminal_payload(run_id, detail, authority, entry, gateway,
                                                          timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+    state_booked_cost(_delegate().custody.custody_root(ctx), entry, full)
     budget = _delegate().tool_result_limit("delegate_wait")
     text = json.dumps(full, ensure_ascii=False, indent=2)
     if len(text) <= budget - _delegate()._PAYLOAD_ENVELOPE_HEADROOM:
@@ -841,6 +843,7 @@ def collect_and_deliver_terminal(ctx, rid, detail, authority, entry, gateway, *,
     else:
         payload = _delivered_terminal_payload(ctx, rid, detail, authority, entry, gateway, output_retention=retained)
     payload["settlement"] = _settlement_projection(entry, collection.get("settlement"))
+    state_booked_cost(root, entry, payload, kept=True)
     # Both copies of the capture this delivery shows address the same files for this reader.
     payload["collection"] = {key: capture_readers(value, entry, reader) if key == "workspace_capture" else value
                              for key, value in collection.items() if key != "output_retention"}
@@ -860,6 +863,18 @@ def _settlement_projection(entry, result=None):
             "ledger_recorded": False if peer else entry.ledger_recorded,
             **({"peer_billed": True} if peer else {}),
             **entry.registration_settlement()}
+
+
+def state_booked_cost(root, entry, payload, *, kept=False):
+    """A run's cost is its ledger row wherever one exists, even if a crash lost custody's mark of it; the engine's own
+    figures stay in the attempt evidence. A ``kept`` answer stays as its receipt names it; a row that says otherwise
+    stands beside it as ``current_cost``. A peer letter is booked by its receiver, never here."""
+    from ouroboros.delegate_custody_usage import stated_session_costs
+
+    if (entry is not None and "cost" in payload and payload["cost"].get("billed_by") != "peer"
+            and (booked := stated_session_costs(root, [entry]).get(entry.run_id))
+            and (cost := _reported_cost({}, booked=booked)) != payload["cost"]):
+        payload["current_cost" if kept else "cost"] = cost
 
 
 def _record_terminal_delivery(ctx, entry, payload):
@@ -942,6 +957,7 @@ def retained_terminal_result(ctx, run_id, *, complete_only=True, retry_money=Fal
         pending = collection_pending(entry, root)
         payload["current_observation"] = {"status": "retained", "basis": "retained_terminal_source"}
         payload["settlement"] = _settlement_projection(entry)
+        state_booked_cost(root, entry, payload, kept=True)
         payload["collection"] = {"status": "pending" if pending else "retained"}
         capture = capture_projection(root, entry, reader_task_id=reader)
         if capture is not None:

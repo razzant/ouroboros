@@ -37,6 +37,7 @@ import stat
 import subprocess
 from typing import Any, NamedTuple, Optional
 
+from ouroboros.git_selection import without_repository_overrides
 from ouroboros.platform_layer import bootstrap_process_path
 
 log = logging.getLogger(__name__)
@@ -54,16 +55,75 @@ class WorkspaceRootError(ValueError):
         self.overlap, self.git_root, self.git_root_holds = overlap, git_root, git_root_holds
 
 
+def package_git_ceiling(folder: Any) -> str:
+    """The folder above which Git started in ``folder`` looks for no repository, else "". Only an installed package sets
+    one: the library that holds its body, and its data folder. Both may lie inside a person's project, whose repository
+    no task there chose (#6067). A repository or worktree in the data, a task's own among them, and a project's folder
+    are found as ever. Git compares the entry with the spelling its volume keeps (``kept_path``)."""
+    from ouroboros.launch_roots import data_dir, packaged_body
+
+    if not packaged_body():
+        return ""
+    place, data = (kept_path(pathlib.Path(os.path.realpath(path))) for path in (folder, data_dir()))
+    if packaged_body(place):
+        return str(next(above for above in place.parents if not packaged_body(above)))
+    return str(data if data in place.parents else data.parent) if place.is_relative_to(data) else ""
+
+
+def package_git_env(folder: Any, env: Any = None) -> Any:
+    """``env`` (None: this process's own) for a command in ``folder`` that may start Git: ``package_git_ceiling`` ahead
+    of the ceilings it already has, and the very same ``env`` where there is none. Git follows a repository it is named
+    past every ceiling, so one named to this program's own start (``GIT_DIR`` and its like) is dropped; what the caller
+    names for its command, a private index for one, stays. A path that holds the separator of Git's list cannot stand in
+    it. There Git started outside a repository (``_repository_below``) reads the folder it runs in and searches none
+    (``GIT_DIR=.git``, as Git itself starts one in a submodule)."""
+    ceiling = package_git_ceiling(folder) if folder is not None else ""
+    if not ceiling:
+        return env
+    given = os.environ if env is None else env
+    kept = without_repository_overrides(given)
+    env = {name: value for name, value in given.items() if name in kept or os.environ.get(name) != value}
+    if os.pathsep not in ceiling:
+        env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(filter(None, (ceiling, env.get("GIT_CEILING_DIRECTORIES"))))
+    elif "GIT_DIR" not in env and not _repository_below(folder, pathlib.Path(ceiling), env):
+        env["GIT_DIR"] = ".git"
+    return env
+
+
+def _repository_below(folder: Any, ceiling: pathlib.Path, env: dict) -> bool:
+    """Whether Git's own search from ``folder`` ends below ``ceiling``. Git passes over a ``.git`` that is no repository
+    (an empty folder, one half made) and searches on above, so a marker (``has_git_metadata``) proves nothing here: Git
+    is asked about each by its path, which starts no search. One it does not confirm counts as none."""
+    start = kept_path(pathlib.Path(os.path.realpath(folder)))
+    for place in (start, *start.parents):
+        if place == ceiling or not place.is_relative_to(ceiling):
+            break
+        if os.path.lexists(place / ".git"):
+            try:
+                subprocess.run(["git", "rev-parse", "--resolve-git-dir", str(place / ".git")], cwd=start, check=True,
+                               capture_output=True, timeout=5, env={**env, "GIT_DIR": ".git"})
+                return True
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return False
+
+
 def has_git_metadata(root: pathlib.Path, *, mount_boundary: Optional[pathlib.Path] = None) -> bool:
     """Match Git's ancestor search. ``GIT_CEILING_DIRECTORIES`` reads as Git's setup.c
     (``canonicalize_ceiling_entry``) does: only absolute entries count; an entry before an empty
     one is resolved (dropped if it cannot be), one after it is compared literally in Git's own
     ``/`` spelling. A ceiling is excluded with its ancestors and only as a strict ancestor of
-    ``root``. A ``mount_boundary`` Git reported stops the search separately, at the strict ancestor
+    ``root``. A ``mount_boundary`` Git reported and an installed package's own ceiling
+    (``package_git_ceiling``) stop the search separately, at the strict ancestor
     that is the same physical directory (``workspace_copies.same_directory``): Git names that folder
-    physically, so another spelling of it (a case alias) stops the search too."""
+    physically, so another spelling of it (a case alias) stops the search too. An installed package's
+    folder has none, whatever lies above the library: ``launch_roots.package_git_answer``."""
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.workspace_copies import same_directory
 
+    if packaged_body(root):
+        return False
+    stops = [stop for stop in (mount_boundary, package_git_ceiling(root)) if stop]
     resolved: set = set()
     literal: set = set()
     after_empty = False
@@ -80,8 +140,8 @@ def has_git_metadata(root: pathlib.Path, *, mount_boundary: Optional[pathlib.Pat
             except (OSError, RuntimeError):
                 continue
     for parent in (root, *root.parents):
-        if parent != root and (parent in resolved or parent.as_posix() in literal or (
-                mount_boundary is not None and same_directory(parent, mount_boundary))):
+        if parent != root and (parent in resolved or parent.as_posix() in literal
+                               or any(same_directory(parent, stop) for stop in stops)):
             break
         if (parent / ".git").exists() or (parent / ".git").is_symlink():
             return True
@@ -289,7 +349,7 @@ def inspect_workspace_root(
             # Set the locale in the executor even if the service already uses C.
             res = _run_work_probe(["env", "LC_ALL=C", *argv], root)
         else:
-            res = subprocess.run(argv, cwd=str(root), capture_output=True, timeout=5)
+            res = subprocess.run(argv, cwd=str(root), capture_output=True, timeout=5, env=package_git_env(root))
         # Keep the previous diagnostic text behavior. The reported path stays in bytes until parsed below.
         res.stderr = (res.stderr or b"").decode("utf-8", "strict" if in_work else "replace").replace(
             "\r\n", "\n").replace("\r", "\n")

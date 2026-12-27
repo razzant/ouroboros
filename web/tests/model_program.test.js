@@ -445,6 +445,22 @@ test('the wizard with Claudexor stopped says once that Connect installs, and its
     assert.deepEqual(calls, ['wake']);
     assert.match(programs.others(), /Could not start the agent daemon: claudexor_unavailable: The engine could not start\./);
     assert.match(programs.others(), /data-program-action="find">Show programs to install/, 'a refused start leaves the press');
+    woke = {ok: false, recovering: true, error: 'daemon_recovery_only: still recovering'};
+    press(); await flush();
+    assert.doesNotMatch(programs.others(), /Could not start|daemon_recovery_only/, 'a recovering engine has started');
+    calls.length = 1;
+    // The recovering engine answers, and refuses these reads: it is asked nothing, and no press starts it again.
+    store.snapshot = {daemon: {state: 'running', servingMode: 'recovery_only', runtime: {state: 'ready'}}};
+    programs.observe(); await flush();
+    assert.match(programs.others(), /^<div class="agent-other-programs" data-programs-unknown><span>Programs to install are read here once Claudexor is ready\.<\/span><\/div>/);
+    assert.match(programs.others({ waitSaid: true }), /^<div class="agent-other-programs"><span>More programs:/, 'a surface that has said the wait keeps the owner\'s own rows alone');
+    assert.doesNotMatch(programs.others(), /data-program-action="find"/);
+    assert.deepEqual(calls, ['wake']);
+    store.snapshot = {daemon: {state: 'running', servingMode: 'normal', runtime: {state: 'ready'}}};
+    programs.observe(); await flush();
+    assert.deepEqual(calls.slice(1), [{harness: '', fresh: true, checkLatest: false}], 'its end reads the programs');
+    calls.length = 1;
+    store.snapshot = {daemon: {state: 'stale', runtime: {state: 'ready'}}};
 
     woke = {ok: true, error: ''};
     press(); await flush();

@@ -301,12 +301,12 @@ def test_colab_landed_update_waits_for_the_document_and_counts_confirmed_boot_fa
             assert len(observed) == 1 and rollback == ["post_boot_smoke_failed"] and _stable(repo) == first
 
 
-@pytest.mark.parametrize("entry", ["module", "module_url", "script", "web", "stale_script", "worker"])
+@pytest.mark.parametrize("entry", ["module", "module_url", "script", "web", "old_web", "stale_script", "worker"])
 def test_colab_server_attests_before_other_body_imports(colab_boot, monkeypatch, tmp_path, entry):
     """Real interpreter entries, inert CLI/server. A local ref moves in the very first imported body module.
 
-    ``server.py`` and ``ouroboros-web`` compile ``server.py`` before the package: that loaded code must be the
-    witnessed commit's ``server.py``, or there is no witness."""
+    ``server.py``, like an ``ouroboros-web`` script an earlier install wrote, compiles ``server.py`` before the
+    package: that loaded code must be the witnessed commit's ``server.py``, or there is no witness."""
     import ouroboros
     from ouroboros import server_process
 
@@ -326,12 +326,13 @@ def test_colab_server_attests_before_other_body_imports(colab_boot, monkeypatch,
         f"subprocess.run(['git', 'update-ref', 'HEAD', '{after}', '{before}'], check=True)\n"
         "def get_version(): return 'fixture'\n", encoding="utf-8")
     (package / "cli.py").write_text("import server\n", encoding="utf-8")
-    web = tmp_path / "bin" / "ouroboros-web"  # the console script pip writes for server:executable_main
-    web.parent.mkdir()
-    web.write_text("import server\n", encoding="utf-8")
+    web, old_web = (tmp_path / folder / "ouroboros-web" for folder in ("bin", "old"))
+    for console, module in ((web, "ouroboros.cli"), (old_web, "server")):  # today's entry loads the package first
+        console.parent.mkdir()
+        console.write_text(f"import {module}\n", encoding="utf-8")
     args = {"module": ["-m", "ouroboros.cli", "server", "--no-ui"],
             "module_url": ["-m", "ouroboros.cli", "--url", "http://127.0.0.1:1", "server"],
-            "script": [str(script)], "stale_script": [str(script)], "web": [str(web)],
+            "script": [str(script)], "stale_script": [str(script)], "web": [str(web)], "old_web": [str(old_web)],
             "worker": ["-c", "import runpy,sys; sys.argv=['server.py']; runpy.run_path('server.py')"]}[entry]
     fact = json.loads(subprocess.check_output([sys.executable, "-S", *args], cwd=repo,
                       env={**os.environ, "PYTHONPATH": str(repo), "PYTHONDONTWRITEBYTECODE": "1"}, text=True))

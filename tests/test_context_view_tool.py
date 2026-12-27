@@ -363,15 +363,16 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
             offset = pages[-1].get("next_offset")
     page, capsules = pages[0], {row["unit_id"]: row for seen in pages for row in seen["units"] if row["kind"] == "capsule"}
     listed = page["notes"]["listed"]
-    assert len(capsules) == 3 and [set(row) for row in listed] == [{"unit_id", "tokens", "written"}] * 2
-    assert [row["unit_id"] for row in listed] == [unit_id for unit_id, row in capsules.items() if "written" in row]
-    assert not {row["unit_id"] for row in listed} <= {row["unit_id"] for row in page["units"]}, "a note of a later page"
+    named = {row["note_id"]: row for row in capsules.values() if "written" in row}  # a unit row joins the two names
+    assert len(capsules) == 3 and [set(row) for row in listed] == [{"note_id", "tokens", "written"}] * 2
+    assert [row["note_id"] for row in listed] == list(named) and all(name.startswith("view:") for name in named)
+    assert not set(named) <= {row.get("note_id") for row in page["units"]}, "a note of a later page"
     assert page["notes"]["count"] == 2 and page["notes"]["tokens"] == sum(row["tokens"] for row in listed) > 0
-    assert all(row["tokens"] == capsules[row["unit_id"]]["tokens"] and row["written"].endswith("UTC") for row in listed)
+    assert all(row["tokens"] == named[row["note_id"]]["tokens"] and row["written"].endswith("UTC") for row in listed)
     assert page["cached_prefix"] == "unknown" and all("notes" not in later and "cached_prefix" not in later
                                                       for later in pages[1:])
     assert "requested" in _compact_context(ctx, working_note="Both notes, merged.", keep_last_n=1,
-                                           replace_note_ids=[row["unit_id"] for row in listed])
+                                           replace_note_ids=[row["note_id"] for row in listed])
     merged = _run_round_compaction(copy.deepcopy(messages), _context(tmp_path, ctx, [], monkeypatch))
     assert ctx._context_view_receipt["status"] == "applied" and older not in merged and newer not in merged
 
@@ -380,10 +381,10 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
     units = [row["unit_id"] for seen in pages for row in seen["units"]]
     assert len(units) == page["total"] == 6
 
-    def placed(cached, *, total=sum(sizes), round_id="x:round:7", provider="openai"):
+    def placed(cached, *, total=sum(sizes), round_id="x:round:7", provider="openai", **launch):
         usage = {"_last_llm_call_meta": {"usable_solve_response": True, "round_id": "x:round:7"},
                  "_last_round_cache_usage": {"round": 7, "prompt_tokens": total, "cached_tokens": cached,
-                                             **({"provider": provider} if provider else {})}}
+                                             **({"provider": provider} if provider else {}), **launch}}
         seen = SimpleNamespace(active_context_mode="low", _accumulated_usage=usage)
         record_context_view(seen, messages, [], physical_capture=SimpleNamespace(
             physical_context=SimpleNamespace(round_id=round_id), provider="openai", attempt_id="a"))
@@ -416,6 +417,12 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
                      placed(sum(sizes), total=2 * sum(sizes) + 1)):  # a gateway that added the read on top
         assert (unplaced["first_uncached_unit"], unplaced["uncached_units"]) == ("unknown", "unknown")
         assert unplaced["part_of_input"] is False and whole["part_of_input"] is True
+    # A Claude Code launch reports the sum of its requests: it held one only where its first one's input is that sum.
+    unknown = ("unknown", "unknown")
+    for first, place in ((sizes[0], unknown), (None, unknown), (sum(sizes), (units[-1], 1))):
+        launch = placed(sum(sizes) - sizes[-1] - sizes[-2], provider="claudexor", density_input_tokens=first)
+        assert (launch["first_uncached_unit"], launch["uncached_units"]) == place, first
+        assert (launch["part_of_input"], launch["one_request"]) == (True, place != unknown)
 
 
 def test_keeping_and_replacing_one_note_or_naming_a_non_note_is_an_argument_error(tmp_path, monkeypatch):
@@ -458,6 +465,33 @@ def test_a_note_is_replaced_by_the_id_its_own_receipt_gave(tmp_path, monkeypatch
     merged = _fold(tmp_path, monkeypatch, ctx, view, "fold-2", keep_last_n=1, replace_note_ids=[receipt_id, unit_id])
     assert [row["unit_id"] for row in ctx._context_view_receipt["replaced_notes"]["notes"]] == [unit_id]
     assert "Note written by fold-1." not in json.dumps(merged[:-3]) and "Note written by fold-2." in json.dumps(merged)
+
+
+def test_a_note_keeps_the_name_its_lists_print_while_later_folds_move_it(tmp_path, monkeypatch):
+    """The name a fold's receipt and an arrival line print for an earlier note still replaces it after a later fold moved
+    its place; a note without a name of its own (an older release wrote it) is listed by the unit id it has now."""
+    from ouroboros.arrival_notes import notes_line
+    from ouroboros.tools.compact_context import view_notes
+
+    ctx = SimpleNamespace(active_context_mode="low", _active_builtin_tool_result=None)
+    read, note = _long_read("one"), _fold(tmp_path, monkeypatch, ctx, _source(), "fold-1", keep_last_n=0)
+    first = [*note[:1], *read, *note[1:], *_long_read("two")]
+    record_context_view(ctx, first, [])
+    place, = _inspected(ctx, "capsule")
+    named, arrival = view_notes(first), notes_line(first)
+    second = _fold(tmp_path, monkeypatch, ctx, first, "fold-2", keep_unit_ids=[place])
+    kept, = [each for each in view_notes(second) if each["first_line"] == "Note written by fold-1."]
+    record_context_view(ctx, second, [])
+    assert place not in _inspected(ctx, "capsule") and [kept] == named and kept["id"] in arrival
+    third = _fold(tmp_path, monkeypatch, ctx, second, "fold-3", keep_last_n=9, replace_note_ids=[named[0]["id"]])
+    assert "Note written by fold-1." not in [each["first_line"] for each in view_notes(third)]
+
+    unnamed = copy.deepcopy(note)
+    capsule = next(block["_context_capsule"] for row in unnamed if isinstance(row.get("content"), list)
+                   for block in row["content"] if "_context_capsule" in block)
+    capsule["unit_id"] = "unit:0:1:0123456789abcdef"  # what its source was: no name of the note's own
+    record_context_view(ctx, unnamed, [])
+    assert [each["id"] for each in view_notes(unnamed)] == _inspected(ctx, "capsule")
 
 
 def test_a_unit_id_names_the_note_and_never_the_copy_restored_beside_it(tmp_path, monkeypatch):
@@ -621,9 +655,8 @@ def test_a_fold_receipt_counts_its_notes_and_bodies_and_keeps_their_lists_at_its
     assert not {"bodies_removed", "notes_kept", "restore_checkpoint"} & set(notice)
     assert notice["sample"] == [f"{context_units(messages, scope='dialogue')[0].unit_id}: read_file×1"]
     stored = json.loads(read_actor_source_bytes(tmp_path, "view-task", notice["receipt_source"]))["receipt"]
-    capsule_ids = [unit.unit_id for unit in context_units(view) if unit.start >= 2]
     assert [set(note) for note in stored["notes_kept"]] == [{"id", "written", "first_line"}] * 2
-    assert [note["id"] for note in stored["notes_kept"]] == capsule_ids
+    assert stored["notes_kept"][0]["id"] == notice["note"] and stored["notes_kept"][1]["id"].startswith("view:")
     assert [note["first_line"] for note in stored["notes_kept"]] == ["The read confirms the goal.",
                                                                      "Goal: keep the owner's exact wording."]
     assert stored["notes_kept"][1]["written"] == "not recorded" and stored["notes_kept"][0]["written"].endswith(" UTC")

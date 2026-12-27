@@ -297,7 +297,7 @@ def test_a_top_level_rows_lane_is_the_root_its_tools_bind_whatever_the_mode_stri
 
 
 def test_explicit_system_repo_roots_wait_for_the_checkout_only_where_body_work_edits_it_in_place(tmp_path, monkeypatch):
-    """On an install with no Git body (a wheel or an image) two roots admitted with an explicit ``system_repo``
+    """On an install with no Git body (an image without it) two roots admitted with an explicit ``system_repo``
     intent write one serving checkout, so the second waits and names the first; on a Git install each authors a
     task-owned candidate and both start. The fact is read once per process; an unknown probe is not in place."""
     from ouroboros import body_candidate, project_lease

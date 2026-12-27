@@ -1,4 +1,4 @@
-"""One start allowance and a distance-ordered walk over an immutable memory snapshot.
+"""Takes the shorter forms of the mind's memory in order until it fits the request, and decides whether Max holds.
 
 A replacement is my telling of that source in the same block beside its address,
 a host fact, or a recorded window/mode emergency. ``memory_forms.STAGES`` starts
@@ -7,7 +7,7 @@ remote untold words, this room's final replies, remote last-gist counts and stor
 physical forms follow, with owner words last. The clean-start guard excludes emergencies
 when ordinary forms fit the same complete frame with the work room.
 After the start, automatic fitting narrows selected forms only for a physical deficit.
-This room's uncovered owner words may spend the work room.
+This room's uncovered owner words, and my replies they answer, may spend the work room.
 """
 from __future__ import annotations
 
@@ -27,10 +27,9 @@ from ouroboros import memory_view as mv
 from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
-                                    form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
-                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
-                                    take_last_forms)
-from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
+                                    form_counts, NormalizedLevels, Selection, supersedes, WorkPrices, restore, ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
+                                    take_last_forms, work_room_replies, idle_addresses, price_without)
+from ouroboros.memory_form_facts import forms_text, talk_since
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
@@ -310,7 +309,7 @@ def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, governan
 def max_room_lost(fact: Mapping[str, Any]) -> bool:
     """Max does not hold here (BIBLE P1): the Body Map, my memory even in its shortest telling of the whole horizon
     (``telling_level``) and the work's room do not fit the window (``telling_need``; ``need`` before it existed).
-    That work runs in Low, temporarily, for the window (``TEMPORARY_LOW``)."""
+    That work runs in Low for this window (``WINDOW_LOW``)."""
     return fact.get("telling_need", fact["need"]) > fact["window"]
 
 
@@ -343,13 +342,13 @@ def crowded_by_memory(fact: Optional[Mapping[str, Any]]) -> bool:
 
 
 REQUIRED_BOOK_WHOLE = " (this task's directly required handbook stays whole)"
-# An owner's Max that cannot hold the Body Map, my shortest tellings and the work's room runs in Low, temporarily, for
-# the window, and is named Low wherever its mode is shown, while my human's choice stays Max (owner 21.11.2026; the
-# books left that gate on 25.11.2026 and nothing else did). There the Map is whole while that frame holds my tellings
+# An owner's Max that cannot hold the Body Map, my shortest tellings and the work's room runs in Low for this window,
+# and is named Low wherever its mode is shown, while my human's choice stays Max (owner 21.11.2026; the books left that
+# gate on 25.11.2026 and nothing else did). It lasts while its cause does, so no text of mine calls it temporary. There the Map is whole while that frame holds my tellings
 # beside it and takes its parts and addresses before any of my memory goes below a telling, and only the window cuts
 # my memory. Its rendered key is ``low`` and its profile ``task_local_low``; the owner's own Low has
 # ``preferred_mode`` low.
-TEMPORARY_LOW = "Low, temporarily, for the window"
+WINDOW_LOW = "Low for this window"
 # What the owner's Low target may take (``render_view_for_mode``, owner 15.11.2026, 3A): other conversations and my
 # story down to my telling; this room and my human's words not at all. The rest only the window's own start bound takes.
 TARGET_FLOOR, TARGET_KEEPS = TELLING_STAGES, ROOM_STEPS
@@ -508,7 +507,7 @@ def lowered_line(mode: str, lowered_from: str, fact: Optional[Mapping[str, Any]]
     if mode != "low":
         return (f"The {bound} cannot hold {lowered_from.capitalize()} with even the shortest view of my memory; "
                 f"this task runs in {mode.capitalize()}.")
-    head = f"{TEMPORARY_LOW}; my human's mode is {lowered_from.capitalize()}."
+    head = f"{WINDOW_LOW}; my human's mode is {lowered_from.capitalize()}."
     if fact and fact.get("cause") == FIRST_CONTACT_ROOM["cause"]:
         return (f"{head} An earlier, larger request was refused on this connection and the refusal stated no window: "
                 "this first send carries the body map at its parts and addresses and my memory as that mode holds it.")
@@ -622,7 +621,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
             continue  # the window's bound is judged on the priced view
         if step in (*_LIST_FORMS, "F8") or step == "F6a" and (ident == "unread" or not counted_groups):
             extra = [pair] + ([("F8", i) for i in table.ids.get("F8", ()) if ("F8", i) not in taken] if step == "F8a" else [])
-            before = measure(level(taken))
+            before = price_without(idle_addresses(snapshot, taken, old) if step == "F7a" else (), taken, lambda: measure(level(taken)))
             for added_pair in extra:
                 taken.add(added_pair)
             actual = measure(level(taken))
@@ -656,6 +655,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
+    if physical is not None and not saving and not (budget and floor is None):  # the work's room alone never takes the reply "send this" needs
+        current = restore(snapshot, table, taken, added, physical, current, level, measure, view_tokens, work_room_replies(snapshot, table))
     # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
     # Sealed project words render separately; a range newly selected by the window may still grow.
     room = snapshot.room or {}
@@ -692,6 +693,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                         forced.discard(form)
     if final is not None and physical is not None:
         take_last_forms(table.last, taken, min(physical, measure(kept) - final), level, measure, forced)
+    for pair in idle_addresses(snapshot, taken, old) if form not in taken else ():  # no range came: the row itself is shorter
+        taken.discard(pair)
     return level(taken)
 
 
@@ -1051,11 +1054,12 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     route states no window."""
     names = None if tool_names is None else tuple(tool_names)
     counts = dict(level.steps)
-    asked = set(counts) - set(_COLLAPSING)
     own, forms = floor_forms(snapshot, level) if snapshot else (level, {})  # my walk's cuts, never my parent's level
-    holding = snapshot and (telling_emergency(snapshot, own) or lowered_from and crowded_by_memory(max_room))
+    # Collapsed lines alone are no cut to name, except where a task's line was all that told its work.
+    quiet = set() if "sole task gists" in forms.get("emergency", {}) else set(_COLLAPSING)
+    asked = set(counts) - quiet
     path = memory_read_path(names) if mode == "nano" else ""
-    if not asked and not lowered_from and not holding:
+    if not asked and not lowered_from:
         return f"### Memory check\nAddresses this view shows read with memory_read.\n{path}" if path else ""
     lines, name = ["### Physical floor"], mode.capitalize()  # a Low the window took from Max is Low (21.11)
     if asked:
@@ -1063,17 +1067,16 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
             step: count - sum(kind == step for kind, _ident in inherited_pairs(snapshot)) for step, count in preference.items()}
         frame = f"the window ({window_tokens} tokens)" if limit_tokens is None else f"the {PREPARATION_LIMIT} of {limit_tokens} tokens"
         bounds = ([PARENT_LEVEL] if "sent" in forms else []) + ([frame] if (window_tokens, limit_tokens) != (None, None)
-                  and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
+                  and {s for s, n in took.items() if n > 0} - quiet else []) + (
             [f"the {(budget_mode or mode).capitalize()} mode budget ({target_tokens} tokens)"] if level.by_budget else []) + (
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
         subject = " and ".join(bounds)
         shown = forms_text(forms) if forms else addressed_text(counts)
-        lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
+        lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read."
+                     + (" What holds the room: compact_context(inspect=true)." if forms.get("emergency") else ""))
         if forms.get("window"):
             lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
-    if holding:
-        lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, own, mode)))
     if lowered_from:
         lines.append(lowered_line(mode, lowered_from, max_room))
     return "\n".join(lines + [path] if path else lines)
@@ -1086,7 +1089,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
 
     ``runs`` are each step's addressed elements as index runs in its element order, which ``element_order``
     fingerprints, of the forms ``forms_version`` names (``kept_level``); ``newest_addressed_row`` is the newest row of
-    this room that F1, F2 or F7 shows only by address; ``pointer_records`` the records F4 and F5 show by a pointer.
+    this room that F1, F2 or F7 shows only by address; ``talk_since`` says since when its talk stands whole; ``pointer_records`` the records F4 and F5 show by a pointer.
     ``forms`` counts the visible lines and sources; a child's ``note_forms`` is ``floor_forms``. No list of rows.
     """
     gone = {step: set(ids) for step, ids in level.addressed}
@@ -1107,9 +1110,9 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
                       "allowance_tokens": allowances.get("margin"), "physical_allowance_tokens": allowances.get("physical"),
                       "target_tokens": target_tokens, "budget_allowance_tokens": allowances.get("budget"),
                       "by_budget": level.by_budget, "mode_switch": {"from": lowered_from, "to": mode} if lowered_from else None,
-                      "forms": form_counts(snapshot, level), "holding": holding_room(snapshot, level),
+                      "forms": form_counts(snapshot, level),
                       **({"note_forms": noted} if "sent" in noted else {}),  # a child's, as its floor note counts
-                      "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
+                      "newest_addressed_row": parse_address(max(rows)[1]) if rows else None, "talk_since": talk_since(room, gone),
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),
                       "pointer_records": [ident for step, ids in level.addressed if step in ("F4", "F5l", "F5") for ident in ids]},
             "story_status": {"folded": status.get("folded", 0), "total": status.get("total", 0)}}
@@ -1170,8 +1173,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                     if telling_floor or mode == "max" and (kept is None or start_work) else (None, frozenset()))
     size = lambda shown: tokens_of(mv.story_chars(snapshot, shown)) + tokens_of(mv.room_chars(snapshot, shown))
     room_bound = allowances["window"] if binds else allowances["margin"]  # a target's miss is its own fact, below
-    uncovered = uncovered_owner_rows(snapshot)
-    owned = {("F7", ident) for _step, ident, *_ in uncovered}  # level_with of every uncovered row, owner_note given
+    owned = {("F7", e[1]) for e in uncovered_owner_rows(snapshot)} | work_room_replies(snapshot, _elements(snapshot))  # what may spend the work room
     def total(level, note):  # the whole request with this view and its receipt, as the target counts it
         return math.ceil((non_memory_tokens + measure_text(mv.story_chars(snapshot, level),
                                                            mv.room_chars(snapshot, level, floor_note=note))) * ratio) + (0 if binds else reserve)
@@ -1200,13 +1202,13 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                      f"about {need:,}{telling}, "
                      f"{math.ceil(non_memory_tokens * ratio) + (0 if binds else reserve):,} with no memory at all.")
         if room_bound is not None and once(("size", id(snapshot), level), lambda: size(level)) > room_bound:
-            shown = set(dict(level.addressed).get("F7", ()))  # every uncovered owner row is an F7 element
-            held = [f"F7:{ident}" for _step, ident, *_ in uncovered if ident not in shown]
+            shown = {(step, ident) for step, ids in level.addressed for ident in ids}
+            held = [f"{step}:{ident}" for step, ident in sorted(owned - shown)]
             owners = held and once(("owners", id(snapshot), level), lambda: size(
                 level_with(snapshot, level, held, owner_note=True) if prices is None else once(  # from the last level's
                     ("owner levels", id(snapshot)), lambda: NormalizedLevels(_elements(snapshot), owned))(level))) <= room_bound
             note += "\nStart room is smaller than requested: " + (
-                "uncovered owner words remain in view; only physical pressure can turn their oldest rows into named addresses."
+                "uncovered owner words remain in view, and my replies they answer; only physical pressure can shorten them."
                 if owners else "what my memory shows even in its shortest forms exceeds it.")
         return note
     # The request owner measures JSON separators and rounding in the actual envelope, beside these two texts' characters.

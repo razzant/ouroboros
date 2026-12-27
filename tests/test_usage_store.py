@@ -722,6 +722,9 @@ def test_the_marker_continues_the_journal_and_never_goes_lower(root):
 
 # ---- the downgrade export ----------------------------------------------------
 
+_SEND_FACTS = {"queue_ms": 7, "request_written": True, "response_started": True, "network_error": "ECONNRESET"}
+
+
 def _varied_store(root):
     """Imported aggregates and journal rows, then live writes of every shape."""
     write_compacted_journal(root, [
@@ -730,12 +733,14 @@ def _varied_store(root):
          "root_limit_usd": "20", "reservation_upper_bound_usd": "2"}], _journal_rows())
     settled = ua.reserve_attempt(request(root, root_task_id="r", root_limit_usd=20.0))
     ua.mark_dispatched(settled)
+    settled.send_facts.update(_SEND_FACTS)
     ua.settle_attempt(settled, {"prompt_tokens": 5}, cost_usd=0.125, cost_final=True)
     abandoned = ua.reserve_attempt(request(root, root_task_id="r2", reservation_usd=0.75))
     ua.mark_dispatched(abandoned)
     ua.mark_unresolved(abandoned, "lost")
     ua.terminalize_abandoned_attempt(abandoned, reason="owner ended")
     released = ua.reserve_attempt(request(root))
+    released.send_facts.update(queue_ms=9)
     ua.release_attempt(released)
     dispatched = ua.reserve_attempt(request(root, task_id="open-d"))
     ua.mark_dispatched(dispatched)
@@ -755,6 +760,9 @@ def test_the_export_passes_the_journal_era_validator_and_reimports_identically(r
     journal = (root / ledger.LEDGER_REL).read_text(encoding="utf-8")
     rows = [json.loads(line, parse_float=legacy_validator.LiteralFloat) for line in journal.splitlines()]
     legacy_validator._validate_records(rows)  # the journal-era validator, frozen at 84febbdd3
+    # How far a send got is said by the row that ended it, never by the rows made up for the time before it.
+    assert [(row["state"], facts) for row in rows if (facts := {key: row[key] for key in _SEND_FACTS if key in row})] == [
+        ("settled", _SEND_FACTS), ("released", {"queue_ms": 9})]
     assert json.loads(state.read_text(encoding="utf-8"))["usage_ledger_high_water_seq"] == report["marker"]
     with pytest.raises(ua.UsageAccountingError, match="refusing to overwrite"):
         usage_store.export_journal(root)

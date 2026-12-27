@@ -22,6 +22,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
+from ouroboros.credit_admission_evidence import drop_host_facts
 from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, DISPLAY_KEY, NOTE_ROWS_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns, note_rows,
     normalize_replayed_tool_call_arguments, project_local_system_prefix, strip_empty_sdk_fields, system_spans,
@@ -788,6 +789,7 @@ class _LocalLaneMixin:
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})
+        drop_host_facts(usage)
         for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout",
                          "reported_model", "_density_route_confirmed"):
             usage.pop(host_key, None)  # host-owned facts (the choice's own finish below), never a usage extension

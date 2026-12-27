@@ -23,7 +23,7 @@ import {
     FACET_SUBJECT,
     READ_FAILED,
     READ_INDETERMINATE,
-    READ_OK,
+    READ_NOT_READ, READ_OK,
     READ_TRANSPORT,
     READ_UNREAD,
     STATUS_FACETS,
@@ -41,7 +41,7 @@ import {
     nextUpAccount,
     quotaConstraintFact,
     readsFor,
-    refusalOutdates,
+    refusalOutdates, enginePhase,
 } from './claudexor_status_store.js';
 import { createRestartController } from './claudexor_restart.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -323,17 +323,39 @@ export function refreshActionLabel(payload) {
         : 'Check accounts (starts the agent daemon)';
 }
 
+const mib = (bytes) => (bytes / 2 ** 20).toFixed(1);
 const capitalize = (text) => (text ? `${text.charAt(0).toUpperCase()}${text.slice(1)}` : text);
 
-function facetGapNames(reads) {
+const RECOVERING = 'Claudexor is recovering after its start and takes no new work until it is ready. This page updates by itself.';
+const IMPORT_FAILED = 'Claudexor could not move its saved data to a new format and takes no new work. Restart Claudexor, on a provider’s page under Subscriptions, tries again. If it fails again, look in daemon/claudexord.log in its home folder.';
+const storeFault = (store) => store?.integrity === 'failed' || store?.flusher?.state === 'down';
+// A stop from before a recovery that is no reason of it: the owner's Restart came after it, or it was a clean end of a
+// serving engine, which was asked for (another process's Restart is recorded so).
+const pastStop = (exit) => Boolean(exit.before_restart) || (exit.phase === 'serving' && exit.exit_code === 0);
+// The recovery in one sentence. A slow one and a stuck one read alike here (the engine keeps most causes to its own log),
+// so it advises neither for nor against a restart. Only an import that moves while nothing else is wrong (`calm`) asks to
+// be left alone; a failed one is run again by the engine's next start.
+function recoverySentence({ store }, calm) {
+    const { phase, completedPartitions: done, totalPartitions: all, processedBytes: read, totalBytes: size } = store?.migration || {};
+    if (phase === 'failed') return IMPORT_FAILED;
+    if (!phase) return RECOVERING;
+    const doing = phase === 'verifying' ? 'is checking the saved data it moved to a new format' : 'is moving its saved data to a new format after its start';
+    const far = [done, all, read, size].every(Number.isFinite) ? ': {done} of {all} parts, {read} of {size} MiB' : '';
+    return fmt(`Claudexor ${doing}${far}. It takes no new work until it is ready. ${calm ? 'No need to restart it; this' : 'This'} page updates by itself.`,
+        { done, all, read: mib(read), size: mib(size) });
+}
+// A read the recovering engine refuses by its own code is that recovery, which the line says once; no other gap is.
+const awaitsRecovery = (payload, reads, facet) => enginePhase(payload) === 'recovers'
+    && reads[facet] === READ_FAILED && payload.facets?.[facet]?.error === 'daemon_recovery_only';
+
+function facetGapNames(reads, facets) {
     // The unread facets a sentence may NAME, in the store's own subjects.
     // `indeterminate` is excluded on the store's rule — it is not a verdict
     // ABOUT a facet, so naming subjects under it would invent the per-facet
     // accusation the coarse state exists to avoid — and `unread` is just this
     // client's first read still in flight.
-    const named = STATUS_FACETS
-        .filter((facet) => reads[facet] !== READ_OK
-            && reads[facet] !== READ_INDETERMINATE && reads[facet] !== READ_UNREAD)
+    const named = facets
+        .filter((facet) => reads[facet] !== READ_INDETERMINATE && reads[facet] !== READ_UNREAD)
         .map((facet) => FACET_SUBJECT[facet] || facet);
     return joinSubjects(named);
 }
@@ -347,24 +369,28 @@ export function daemonStatusLine(payload, { checking = false, reads = null } = {
 // owner can do stays on the line (recovery admits no product work, its import
 // progress, explicit store failures, a stop while not serving); measurements (home, heap,
 // loop, store, jobs, caps) are the banner's Diagnostics, opened on demand.
-function withEngineFacts(line, payload, note) {
+function withEngineFacts(line, payload, { note = null, lost = false, programProblem = null } = {}) {
     if (!line) return line;
-    const { visible, diagnostics, storeWarning, caRefused } = engineFacts(payload);
+    const { visible, diagnostics, healthWarning, recovering } = engineFacts(payload);
     // A startup CA warning supplements the chosen status; it does not decide which read to report.
     const chosen = note ? faultOutranksReassurance(line, note) : line;
-    const healthWarning = storeWarning || caRefused;
+    const warns = healthWarning || Boolean(programProblem);
+    const tone = warns && TONE_RANK[chosen.tone] < TONE_RANK.warn ? 'warn' : chosen.tone;
     const shown = visible.filter((fact) => !chosen.text.includes(fact));
     const known = new Set((chosen.facts || []).map(([label]) => label));
-    const text = healthWarning && chosen.text === 'Claudexor ready' ? 'Claudexor running' : chosen.text;
-    return { ...chosen, tone: healthWarning && TONE_RANK[chosen.tone] < TONE_RANK.warn ? 'warn' : chosen.tone,
-        text: [text, ...shown].join(' · '),
-        facts: [...(chosen.facts || []), ...diagnostics.filter(([label]) => !known.has(label))] };
+    // Serving, but with a fault beside it: the recovery's own sentence is written last, by what stands before it.
+    const text = warns && chosen.text === 'Claudexor ready' ? 'Claudexor running' : chosen.text === RECOVERING ? '' : chosen.text;
+    // A lost connection leaves the held phase unknown: nothing says that the engine still recovers.
+    const recovery = recovering && !lost ? recoverySentence(payload.daemon, TONE_RANK[tone] < TONE_RANK.warn) : '';
+    return { ...chosen, tone, text: [text, ...shown, programProblem ? MISSING_EXECUTABLE_NOTICE : '', recovery].filter(Boolean).join(' · '),
+        facts: [...(programProblem ? missingExecutableFacts(programProblem) : []), ...(chosen.facts || []), ...diagnostics.filter(([label]) => !known.has(label))] };
 }
 
 function engineFacts(payload) {
     const daemon = payload?.daemon || {};
     // The engine's own state, not the line's tone: a refused quota read beside a serving engine is no stop.
-    const serving = daemon.state === 'running' && daemon.servingMode !== 'recovery_only';
+    const recovering = enginePhase(payload) === 'recovers';
+    const serving = daemon.state === 'running' && !recovering;
     const visible = [];
     const diagnostics = [];
     if (daemon.ownership_problem) return { visible, diagnostics };
@@ -383,9 +409,9 @@ function engineFacts(payload) {
         const seen = typeof exit.observed_at === 'string' && exit.observed_at.length >= 16
             ? `, seen ${exit.observed_at.slice(0, 16).replace('T', ' ')}${/(Z|[+-]00:?00)$/.test(exit.observed_at) ? ' UTC' : ''}` : '';
         const when = exit.engine_version || seen ? ` · engine ${exit.engine_version || 'unknown'}${seen}` : '';
-        // A stop the serving engine has recovered from is history; while it is not serving it is the reason.
+        // A stop the serving engine has recovered from is history; else it is the reason, but for a past one.
         const stop = `${cause}${phase}${ending}${when}`;
-        if (serving) diagnostics.push(['Last stop', stop]);
+        if (serving || (recovering && pastStop(exit))) diagnostics.push(['Last stop', stop]);
         else visible.push(`Last stop: ${stop}`);
     }
     const memory = daemon.memory;
@@ -396,7 +422,6 @@ function engineFacts(payload) {
             ? `${gib(memory.heapUsedBytes)} of ${gib(memory.heapLimitBytes)} GiB; headroom ${gib(memory.heapLimitBytes - memory.heapUsedBytes)} GiB`
             : `limit ${gib(memory.heapLimitBytes)} GiB; use unknown`]);
     }
-    if (daemon.servingMode === 'recovery_only') visible.push('Recovery only; product work is not admitted');
     const value = (number, unit = '') => measured(number) ? `${number}${unit}` : 'unknown';
     const loop = daemon.loop;
     if (loop) {
@@ -405,17 +430,16 @@ function engineFacts(payload) {
         diagnostics.push(['Loop', `p99 ${value(loop.delay?.p99Ms, ' ms')}, max ${value(loop.delay?.maxMs, ' ms')}, busy ${busy} (${value(loop.windowMs, ' ms')} window)`]);
     }
     const store = daemon.store;
-    const storeWarning = store?.integrity === 'failed' || store?.flusher?.state === 'down';
     if (store) {
         // Only explicit engine verdicts, not thresholds or absent measurements, are exceptions to folding.
         if (store.integrity === 'failed') visible.push('Store integrity failed');
         if (store.flusher?.state === 'down') visible.push('Store flusher down');
-        const wal = measured(store.wal_bytes) ? `${(store.wal_bytes / 2 ** 20).toFixed(1)} MiB` : 'unknown';
+        const wal = measured(store.wal_bytes) ? `${mib(store.wal_bytes)} MiB` : 'unknown';
         diagnostics.push(['Store', `integrity ${store.integrity || 'unknown'}, flusher ${store.flusher?.state || 'unknown'}, flush lag ${value(store.flush_lag_ms, ' ms')}, WAL ${wal}, obligations ${value(store.obligations_open)}`]);
         const migration = store.migration;
         if (migration) {
-            const bytes = (number) => measured(number) ? (number / 2 ** 20).toFixed(1) : '?';
-            visible.push(fmt('Import {phase}: {done}/{all} partitions, {read}/{size} MiB{partition}', { phase: migration.phase || 'unknown', done: value(migration.completedPartitions), all: value(migration.totalPartitions), read: bytes(migration.processedBytes), size: bytes(migration.totalBytes), partition: migration.currentPartition ? ` (${migration.currentPartition})` : '' }));
+            const bytes = (number) => measured(number) ? mib(number) : '?';
+            diagnostics.push(['Import', `${migration.phase || 'unknown'}, ${value(migration.completedPartitions)}/${value(migration.totalPartitions)} partitions, ${bytes(migration.processedBytes)}/${bytes(migration.totalBytes)} MiB${migration.currentPartition ? ` (${migration.currentPartition})` : ''}`]);
         }
     }
     const admission = daemon.admission;
@@ -431,7 +455,9 @@ function engineFacts(payload) {
         };
         diagnostics.push(['Effective caps', `total ${cap('maxConcurrent', 'max_concurrent')}, model ${cap('maxConcurrentModelOperations', 'max_concurrent_model_operations')}, other ${cap('maxConcurrentNonModelJobs', 'max_concurrent_non_model_jobs')}`]);
     }
-    return { visible, diagnostics, storeWarning, caRefused };
+    // A recovery or its import by itself is calm; a failed import, or a stop nobody asked for, is a fault.
+    return { visible, diagnostics, recovering, healthWarning: storeFault(store) || caRefused
+        || (recovering && (store?.migration?.phase === 'failed' || Boolean(exit && !pastStop(exit)))) };
 }
 
 function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) {
@@ -455,7 +481,8 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     // in green above a row saying the accounts had not been checked.
     const facetReads = reads || readsFor(payload);
     const unread = STATUS_FACETS.filter((facet) => facetReads[facet] !== READ_OK);
-    const gapNames = facetGapNames(facetReads);
+    const gaps = unread.filter((facet) => !awaitsRecovery(payload, facetReads, facet));
+    const gapNames = facetGapNames(facetReads, gaps);
     const unreadTail = gapNames ? ` ${capitalize(gapNames)} were not read.` : '';
     const failure = daemon.last_error ? `: ${daemon.last_error}` : '';  // the engine's own words, only ever a value of `fmt`
     // Below the release that served this data, the server's one sentence of where the engine stands (`engine_standing`)
@@ -477,7 +504,7 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     // answered nothing, printed over a button offering to START it.
     if (runtimeState === 'update_staged') {
         const target = runtime.staged_version || runtime.target_version || '?';
-        if (!unread.length) {
+        if (!gaps.length) {
             const current = daemon.engine_version || runtime.version || '?';
             return { tone: 'warn', text: `Claudexor ${target} is ready and will activate after the daemon next restarts. Engine ${current} keeps running until then.` };
         }
@@ -495,7 +522,7 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         }
         const gap = tx(gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete');
         const pinNote = tx(`Last observed engine ${daemon.engine_version || '?'}. ${standing || capitalize(pins)}`);
-        return { tone: 'warn', pinNote, text: fmt('{gap}{failure}. {note}', { gap, failure, note: pinNote }) };
+        return { tone: 'warn', pinNote, text: gaps.length ? fmt('{gap}{failure}. {note}', { gap, failure, note: pinNote }) : pinNote };
     }
     if (status === 'running') {
         // A REAL refusal (a read that was made and did not land) demotes the
@@ -503,17 +530,17 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         // that is merely `not_read` keeps the ready line — the daemon itself
         // is proven up, and the tab's banner note (the store's own sentence)
         // explains a read nobody made.
-        const refused = unread.filter((facet) =>
+        const refused = gaps.filter((facet) =>
             facetReads[facet] === READ_FAILED || facetReads[facet] === READ_TRANSPORT);
         if (refused.length) {
             const names = tx(joinSubjects(refused.map((facet) => FACET_SUBJECT[facet] || facet)));
             const detail = [...new Set(refused.map((facet) => payload?.facets?.[facet]?.error).filter(Boolean))].join('; ');
             return { tone: 'warn', text: fmt('Claudexor is running, but {names} were not read{failure}. What those cover is unknown.', { names, failure: detail ? `: ${detail}` : failure }) };
         }
-        const recovering = daemon.servingMode === 'recovery_only';
+        const verdict = enginePhase(payload) === 'recovers'
+            ? { tone: 'muted', explainsUnread: true, text: RECOVERING } : { tone: 'ok', text: 'Claudexor ready' };
         // The engine version is a quiet fact beside the verdict; its home is a diagnostic.
-        return { tone: recovering ? 'warn' : 'ok', text: `Claudexor ${recovering ? 'running' : 'ready'}`,
-            version: `engine ${daemon.engine_version || '?'}` };
+        return { ...verdict, version: `engine ${daemon.engine_version || '?'}` };
     }
     const version = runtime.version ? ` ${runtime.version}` : '';
     if (status === 'not_provisioned') {
@@ -688,13 +715,14 @@ export function accountGroups(payload, {
     }
     for (const row of rows) if (!order.includes(row.harness)) order.push(row.harness);
     for (const id of BOOTSTRAP_HARNESSES) if (!order.includes(id)) order.push(id);
+    const unasked = awaitsRecovery(payload, { accounts: accountsRead }, FACET_ACCOUNTS) ? READ_NOT_READ : accountsRead;  // a family without rows
     return order.map((id) => {
         const own = rows.filter((row) => row.harness === id);
         return {
             harness: id,
             label: familyLabel(id, payload, { catalogKnown }),
             rows: own,
-            status: familyStatus(own, { accountsRead, accountsUnsupported }),
+            status: familyStatus(own, { accountsRead: own.length ? accountsRead : unasked, accountsUnsupported }),
         };
     });
 }
@@ -809,24 +837,13 @@ const MISSING_EXECUTABLE_NOTICE = 'The executable reported by the last program i
     + 'Versions below are last known. If the app was moved or replaced, Restart Claudexor in Accounts may help; '
     + 'it ends every run on the engine, and success is not guaranteed.';
 
-function withMissingExecutable(line, problem) {
-    const context = problem.context;
+function missingExecutableFacts({ context, code, message }) {
     const engine = [context.engineVersion, context.engineBuildSha].filter(Boolean).join(' · ');
-    return { ...line, tone: TONE_RANK[line.tone] < TONE_RANK.warn ? 'warn' : line.tone,
-        // Serving, but it could not start the child that inspection needs.
-        text: `${line.text.replace(/^Claudexor ready/, 'Claudexor running')} · ${MISSING_EXECUTABLE_NOTICE}`,
-        facts: [['Last program inspection', [absoluteTime(context.observedAt), `${problem.code}: ${problem.message}`].filter(Boolean).join(' · '), true],
-            ...(engine ? [['Inspected by engine', engine, true]] : []), ...(line.facts || [])] };
+    return [['Last program inspection', [absoluteTime(context.observedAt), `${code}: ${message}`].filter(Boolean).join(' · '), true],
+        ...(engine ? [['Inspected by engine', engine, true]] : [])];
 }
 
-export function serviceBannerLine(store, options = {}) {
-    const line = serviceReadLine(store, options);
-    // A wake the owner just pressed, and its refusal, lead outright.
-    return options.programProblem && !options.wakeBusy && !options.wakeError
-        ? withMissingExecutable(line, options.programProblem) : line;
-}
-
-function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
+export function serviceBannerLine(store, { wakeError = '', wakeBusy = false, programProblem = null } = {}) {
     if (wakeBusy) {
         return { tone: 'muted', text: 'Starting the agent daemon…' };
     }
@@ -840,13 +857,6 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // the coarse all-indeterminate rendering remains only for a legacy payload
     // without the block.
     //
-    // Deliberately NOT built on the store's `facetGapClause`, which exists for a
-    // surface that LEADS with one facet and must still name the others (the
-    // Delegation note does exactly that for its model select). This line leads
-    // with none: it enumerates every facet it lost, in that facet's own state,
-    // so the shared clause would add a second "could not be read" about facets
-    // the sentence above it has already named. Same authority, one phrasing.
-    //
     // A WAKE ERROR leads outright: the owner PRESSED the button and it did not
     // work — silence there is the same class of dishonesty this banner exists
     // to remove (a typed 503 from a missing binary or foreign home, a 404 from
@@ -858,32 +868,26 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
         return { tone: 'error', text: fmt('Could not start the agent daemon: {error}', { error: wakeError }) };
     }
     const reads = store.reads || {};
+    const payload = store.snapshot || {};
     const facets = [FACET_CATALOG, FACET_ACCOUNTS, FACET_QUOTA];
     // An engine on the retired account model ANSWERED: its accounts are no read
     // gap, so they lead in the store's own sentence and never join another
     // facet's group (whose sentence would claim they could not be read).
     const unsupported = Boolean(store.accountsUnsupported);
     const bad = facets.filter((facet) => reads[facet] !== READ_OK
-        && !(unsupported && facet === FACET_ACCOUNTS));
-    if (!bad.length && !unsupported) {
-        return daemonStatusLine(store.snapshot || {}, {
-            checking: store.loading && !store.everSettled,
-            reads,
-        });
-    }
+        && !(unsupported && facet === FACET_ACCOUNTS) && !awaitsRecovery(payload, reads, facet));
     // NOTHING READ YET is not a gap to report — it is the first read in flight,
     // and what the owner needs then is its COST: the daemon re-probes every
     // agent CLI, so first paint is tens of seconds and a silent panel reads as
     // broken rather than as loading (owner report, 2026-08-08). A bare
     // "Reading…" would have thrown that sentence away.
-    if (!store.everSettled) {
-        return daemonStatusLine(store.snapshot || {}, { checking: store.loading, reads });
+    if (!store.everSettled || (!bad.length && !unsupported)) {
+        return withEngineFacts(daemonBaseStatusLine(payload, { checking: store.loading && !store.everSettled, reads }), payload, { programProblem });
     }
     // The service line asks the FACETS too (invariant: facets outrank both the
     // aggregate and the runtime branches), so when it wins below it already
     // names the unread facets and gates its own positive claims ("keeps
     // running", "ready") on a reading that actually saw them.
-    const payload = store.snapshot || {};
     const service = daemonBaseStatusLine(payload, { reads });
     // All three unread in the same way: ONE sentence about the service, from
     // the shared vocabulary, with the subject widened to the whole tab —
@@ -898,13 +902,8 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // directly printed "could not be read" and dropped it.
     const states = new Set(bad.map((facet) => reads[facet]));
     if (bad.length === 3 && states.size === 1) {
-        if (!store.error && payload.daemon?.state === 'running' && !payload.daemon.ownership_problem
-                && payload.daemon.servingMode === 'recovery_only'
-                && bad.every(key => reads[key] === 'failed' && payload.facets?.[key]?.error === 'daemon_recovery_only')) {
-            return withEngineFacts(service, payload, { tone: 'warn', text: 'Agents, accounts and limits await recovery.' });
-        }
-        return withEngineFacts(service, payload,
-            store.unavailableNote(bad[0], { subject: 'agents, accounts and limits' }));
+        return withEngineFacts(service, payload, { programProblem, lost: states.has(READ_TRANSPORT),
+            note: store.unavailableNote(bad[0], { subject: 'agents, accounts and limits' }) });
     }
     const unsupportedNote = unsupported ? store.unavailableNote(FACET_ACCOUNTS) : null;
     // A PARTIAL gap: name EVERY facet that could not be read — one sentence per
@@ -925,7 +924,7 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
         sentences.push(tx(note.text));
         if (TONE_RANK[note.tone] > TONE_RANK[tone]) tone = note.tone;
     }
-    if (!sentences.length) return withEngineFacts(service, payload);
+    if (!sentences.length) return withEngineFacts(service, payload, { programProblem });
     const readOk = facets
         .filter((facet) => reads[facet] === READ_OK)
         .map((facet) => FACET_SUBJECT[facet] || facet);
@@ -936,7 +935,8 @@ function serviceReadLine(store, { wakeError = '', wakeBusy = false } = {}) {
     // an ordinary state — and a muted "some facets were never asked · the rest
     // read normally" must not swallow a runtime that needs repair.
     const [first, ...rest] = sentences;  // each said for itself: the line they make is no words of its own
-    return withEngineFacts(service, payload, { tone, text: rest.length ? fmt('{first} {rest}', { first, rest: rest.join(' ') }) : first });
+    return withEngineFacts(service, payload, { programProblem, lost: states.has(READ_TRANSPORT),
+        note: { tone, text: rest.length ? fmt('{first} {rest}', { first, rest: rest.join(' ') }) : first } });
 }
 
 export function removeAccountConfirmBody(name, family) {
@@ -1061,12 +1061,12 @@ export function accountRowFacts(row, payload,
     if (action.resourceRead) quotaRead = READ_OK;
     if (action.activity === 'refresh' && action.error) quotaRead = READ_FAILED;
     const metaParts = accountMetaParts(row, payload, { quotaRead, nowMs, action });
+    const limitsRead = resourceReadGap(action) ? READ_FAILED : quotaRead;
     return {
         badge: verificationBadge(row, { known: accountsRead === READ_OK }),
         quota: quotaSummary(payload?.quota || [], row.harness, row.profile_id,
-            { quotaRead: resourceReadGap(action) ? READ_FAILED : quotaRead,
-              nowMs, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope, account: row }),
-        name: accountName(row), meta: metaParts.map((part) => part.text).join(' · '), metaParts,
+            { quotaRead: limitsRead, nowMs, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope, account: row }),
+        name: accountName(row), meta: metaParts.map((part) => part.text).join(' · '), metaParts, limitsRead,
     };
 }
 
@@ -1076,7 +1076,7 @@ export const needsSignIn = (row, known = true) => row.enabled !== false && verif
 
 function rowHtml(row, payload, facets = {}) {
     const action = facets.store?.resourceAction?.(targetFor(row)) || {};
-    const { badge, quota, name, metaParts } = accountRowFacts(row, payload, { ...facets, action });
+    const { badge, quota, name, metaParts, limitsRead } = accountRowFacts(row, payload, { ...facets, action });
     const loginAction = rowLoginAction(row, payload);
     const pending = facets.store?.profileAction?.(row.harness, row.profile_id);
     const on = pending?.busy ? pending.requestedEnabled : row.enabled !== false;
@@ -1094,7 +1094,7 @@ function rowHtml(row, payload, facets = {}) {
     const login = withheld ? '' : `<button type="button" class="btn btn-default btn-sm" data-login-command="${loginAction.refresh ? 'refresh' : 'login'}" data-harness-login${rare ? ' data-rare' : ''}>${escapeHtml(loginAction.label)}</button>`;
     return `
         <div class="ui-row harness-account-row${quota.exhausted ? ' harness-exhausted' : ''}" data-harness="${escapeHtml(row.harness)}" data-profile="${escapeHtml(row.profile_id)}" data-kind="${escapeHtml(row.kind)}"${on && badge.tone === 'error' ? ' data-tone="warn"' : ''}>
-            <span class="harness-account-mark" aria-hidden="true">${facets.mark?.({ row, badge, quota }) || ''}</span>
+            <span class="harness-account-mark" aria-hidden="true">${facets.mark?.({ row, badge, quota, limitsRead }) || ''}</span>
             <div class="harness-account-main">
                 <strong data-i18n-authored>${escapeHtml(name)}</strong>
                 ${badge.tone === 'ok' ? '' : `<span class="ui-status" data-tone="${badge.tone}">${escapeHtml(badge.label)}</span>`}
@@ -1216,7 +1216,8 @@ function paintRows(host, control) {
     const accountsRead = state.store.facet(FACET_ACCOUNTS);
     const quotaRead = state.store.facet(FACET_QUOTA);
     const accountsUnsupported = Boolean(state.store.accountsUnsupported);
-    state.paintOverview?.(payload, { accountsRead, quotaRead, accountsUnsupported });
+    state.paintOverview?.(payload, { accountsRead, quotaRead, accountsUnsupported,
+        limitsReadOf: (row) => accountRowFacts(row, payload, { quotaRead, action: state.store.resourceAction?.(targetFor(row)) }).limitsRead });
     const groups = accountGroups(payload, {
         accountsRead,
         catalogKnown: state.store.catalogKnown,
@@ -1362,7 +1363,7 @@ export async function wakeDaemon() {
         state.wakeBusy = false;
     }
     if (!result?.ok) {
-        state.wakeError = daemonAnswered(state.store.snapshot)
+        state.wakeError = result?.recovering || daemonAnswered(state.store.snapshot)
             ? ''
             : String(result?.error || 'request failed');
     }
@@ -1483,15 +1484,10 @@ async function refreshHarnessStatusOnActivation() {
  * Mount the section. The exported destroy seam is an honest local detach, so
  * remount never waits on or invents daemon release proof.
  */
-export function initHarnessAccounts({ store = claudexorStatus, restartDeps = {}, family = '', path = '', mark = null, paintOverview = null, onScreen } = {}) {
-    return _init(store, restartDeps, { family, path, mark, paintOverview, onScreen });
-}
-
-async function _init(store, restartDeps, page) {
-    _destroy();
-    Object.assign(state, { store, family: String(page.family || ''), mark: page.mark, paintOverview: page.paintOverview,
-        path: String(page.path || `accounts/${page.family || ''}`) });
-    state.resources = createAccountResourcesController({ store, onScreen: page.onScreen });
+export async function initHarnessAccounts({ store = claudexorStatus, restartDeps = {}, family = '', path = `accounts/${family}`, mark = null, paintOverview = null, onScreen } = {}) {
+    destroyHarnessAccounts();
+    Object.assign(state, { store, family, path, mark, paintOverview });
+    state.resources = createAccountResourcesController({ store, onScreen });
     clearNotices();
     state.wakeError = '';
     state.wakeBusy = false;
@@ -1499,7 +1495,7 @@ async function _init(store, restartDeps, page) {
     state.restart = createRestartController({ store, render: renderRows,
         onStart: () => { state.removeError = state.removeNotice = ''; },
         onSettled: () => { void state.maintenance?.refresh({ fresh: true }); } });
-    state.maintenance = createHarnessMaintenanceController({
+    state.maintenance = createHarnessMaintenanceController({ store,
         host: () => document.getElementById('harness-accounts-groups'),
         onInventory: renderRows,
         // A local request or receipt can change retry eligibility without a new inventory. Paint only the card:
@@ -1566,7 +1562,7 @@ async function refreshAllAccounts() {
     clearNotices();
     const result = await state.store.refreshResources();
     if (!result) state.removeError = state.store.resourceAction(null).error || 'Account refresh did not complete';
-    else void (state.store.observe?.({ afterCurrent: true }) || state.store.refresh());
+    else if (!result.recovering) void (state.store.observe?.({ afterCurrent: true }) || state.store.refresh());
     renderRows();
 }
 
@@ -1577,10 +1573,6 @@ async function refreshAllAccounts() {
  * ordinary SPA navigation and never calls this as a leave hook.
  */
 export function destroyHarnessAccounts() {
-    return _destroy();
-}
-
-function _destroy() {
     for (const dispose of state.disposers.splice(0)) {
         try { dispose(); } catch (err) { /* a broken disposer must not block the rest */ }
     }

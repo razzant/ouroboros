@@ -3803,10 +3803,10 @@ def test_forced_work_reply_safety_stop_disabled_single_encoding_and_audience_gat
         assert open_work_reply_ids(reg6) == ()
 
 
-@pytest.mark.parametrize("came", ["room", "relay"])
+@pytest.mark.parametrize("came", ["room", "marked", "relay"])
 @pytest.mark.parametrize("spoken", [False, True], ids=["typed", "spoken-in-a-call"])
 def test_a_room_row_in_the_starting_words_addressed_later_is_told_once_whoever_wrote_it_down(tmp_path, spoken, came):
-    """A room's row stands in a work's starting words as context, typed or as speech a program recognized. When it is
+    """A room's row, or one a mark brought, stands in a work's starting words as context, typed or as speech a program recognized. When it is
     addressed to the work later, the host says so; its words are not printed a second time. A row that reached the work
     as addressed is not told again."""
     from ouroboros import owner_words
@@ -3817,15 +3817,15 @@ def test_a_room_row_in_the_starting_words_addressed_later_is_told_once_whoever_w
     dialogue_store.append(tmp_path, "chat", row)
     address = owner_row_address(row)
     said = owner_words._chat_words(row, key=address, carrier=came, root=tmp_path,
-                                   source="room_message" if came == "room" else "owner_mailbox")
+                                   source={"room": "room_message", "marked": "marked_message", "relay": "owner_mailbox"}[came])
     work = _helper(tmp_path)
     work.task_metadata = {}  # a root or a peer work: its starting words are told by their stamps
     messages = [{"role": "user", "content": owner_words.render_owner_words(said, audience="child")}]
     assert _carried_entry(tmp_path, tmp_path, "helper", owner_quote(tmp_path, row, address=address))[1]
     controls = _drain_incoming_messages(messages, queue.Queue(), tmp_path, "helper", None, set(), owner_ctx=work)
     told = f"[Host fact: the row {address} in your starting words was addressed to this work]"
-    assert (controls.get("owner_carried_addressed") or []) == ([address] if came == "room" else [])
-    assert (told in str(messages[1:])) is (came == "room"), messages[1:]
+    assert (controls.get("owner_carried_addressed") or []) == ([address] if came != "relay" else [])
+    assert (told in str(messages[1:])) is (came != "relay"), messages[1:]
     assert str(messages).count(row["text"]) == 1
 
 

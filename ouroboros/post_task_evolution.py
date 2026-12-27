@@ -17,6 +17,8 @@ Invariants (red-team guards — keep intact):
 - A promoted item that requires plan review carries that obligation into the
   objective (R4.1 advisory->reviewed boundary).
 - Default OFF; only the owner enables the envelope.
+- An installed package has no code of its own to evolve: it counts, asks and pays for nothing, and what a
+  checkout left in this data (its counter, its request) waits for that checkout.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ from typing import Any, Dict, Optional
 
 from ouroboros.consciousness_authority import consciousness_origin_metadata, task_disabled_tools
 from ouroboros.evolution_fingerprint import _PLAN_REVIEW_SUFFIX
+from ouroboros.launch_roots import packaged_body
 
 log = logging.getLogger(__name__)
 
@@ -399,7 +402,7 @@ def maybe_promote(env: Any, task: Dict[str, Any], sealed_final: Optional[Dict[st
         get_runtime_mode,
     )
 
-    if not get_post_task_evolution_enabled():
+    if packaged_body() or not get_post_task_evolution_enabled():
         return None
     if get_runtime_mode() == "light":
         return None
@@ -444,7 +447,7 @@ def apply_pending_request(drive_root: Any) -> bool:
     try:
         from ouroboros.config import get_post_task_evolution_enabled
 
-        if not get_post_task_evolution_enabled():
+        if packaged_body() or not get_post_task_evolution_enabled():
             return False
         path = pathlib.Path(str(drive_root)) / _REQUEST_REL
         if not path.exists():

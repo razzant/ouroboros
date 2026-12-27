@@ -34,7 +34,7 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
     from openai import OpenAI
     from ouroboros.local_model_server import LOCAL_WIRE_API_KEY
     from ouroboros.model_concurrency import built_in_route, limit_physical_send, owner_action_calls
-    from ouroboros.net_transport import local_http_client
+    from ouroboros.net_transport import local_http_client, observe_sends
     from ouroboros.usage_accounting import (
         AttemptRequest,
         UsageAccountingError,
@@ -44,12 +44,12 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
         usage_scope,
     )
 
-    client = OpenAI(
+    client = observe_sends(OpenAI(
         base_url=f"http://127.0.0.1:{port}/v1",
         api_key=LOCAL_WIRE_API_KEY,
         max_retries=0,
         http_client=local_http_client(extra_ca=False),  # as the lane's own client: no proxy is asked for this computer
-    )
+    ))
     # The queue this server's generations and its own count share, at the endpoint the client below reaches.
     route = built_in_route(port)
 

@@ -364,10 +364,11 @@ def test_main_observable_automatic_wait_is_quiet_until_manual_action_required(wa
                         "budget_drive_root": str(server.data_root)}, drive_root=oracle.task_drive(task_id).data_root,
                         event_queue=events, worker_slot_held=True)
                     arguments = {"model": "claudexor::codex=fixture-auto", "model_role": "main",
-                                 "model_account_override": "fixture-profile"}
+                                 "model_account_override": "fixture-profile",
+                                 "model_poll_control": lambda: "cancelled" if cancelled.is_set() else None}
                     refusal = ClaudexorSubscriptionWindowExhausted("Fixture automatic quota", reset_at="2099-01-01T00:00:00Z")
                     with ThreadPoolExecutor(max_workers=1) as pool:
-                        future = pool.submit(controller.wait, adapter, refusal, arguments, cancelled)
+                        future = pool.submit(controller.wait, adapter, refusal, arguments)
                         try:
                             assert wait_until(lambda: daemon.calls("GET", "/v2/model-sources/codex/models"), 30)
                             waiting = facts["automatic_wait"] = _wait(oracle, task_id)

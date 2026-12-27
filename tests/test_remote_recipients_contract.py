@@ -779,7 +779,7 @@ def test_an_ordinary_switch_sends_in_the_role_it_was_judged_in_and_requests_no_r
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **kw: rebinds.append(kw) or (
         types.SimpleNamespace(model_role=kw.get("model_role") or plan.model_role), "max"))  # its role rule, inert
     ctx = types.SimpleNamespace(primary_route={"model": HERE, "use_local": False, "role": "main"}, model_wait_context=None,
-                                active_model_override=None, active_use_local_override=None, active_effort_override=None)
+                                task_metadata={}, active_model_override=None, active_use_local_override=None, active_effort_override=None)
     held = types.SimpleNamespace(model_role="fallback:0")  # the plan a walk left: it answered on a fallback
 
     def next_send(**switch):

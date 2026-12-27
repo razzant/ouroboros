@@ -728,6 +728,19 @@ test('an agent\'s page names its source from a descriptor that arrives late, and
     assert.equal(claudexorStatus.subscriberCount, subscribers, 'unmount releases the page\'s status subscriptions');
 });
 
+test('sources a recovering engine refuses are awaited on an agent\'s page as in Models, with no press asked for', async (t) => {
+    const meta = { setup_contract: { scopedModelCatalogs: true }, connections: [] };
+    for (const [code, said, silent] of [['daemon_recovery_only', /Subscription models are read here once Claudexor is ready\./, /press Read again in Models/],
+        ['daemon_unreachable', /press Read again in Models/, /once Claudexor is ready/]]) {
+        const page = await open(t, 'agents/one', { items: [api('one', 'openrouter::m')], meta, catalog: async () => response({ read_state: 'failed', items: [],
+            model_sources: [], errors: [{ provider_id: 'claudexor', source_id: '', code, error: 'refused' }] }) });
+        const options = page.container.querySelector('[data-subagent-field="route"]').innerHTML;
+        assert.match(options, said, code);
+        assert.doesNotMatch(options, silent, code);
+        page.handle.unmount();
+    }
+});
+
 test('a legacy core takes the source descriptors from the one catalogue read: the program\'s own mark, with no second read', async (t) => {
     const asked = [];
     const items = [api('sub', 'claudexor::agy-models=claude-x')];

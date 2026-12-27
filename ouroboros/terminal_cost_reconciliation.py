@@ -1,4 +1,6 @@
-"""Terminal maintenance reads open attempts and revisioned projection debt.
+"""Settles model calls that an ended task left open and adds late costs to its totals.
+
+Terminal maintenance reads open attempts and revisioned projection debt.
 
 Recovery custody is separate from money. Dirty owners are acknowledged only
 through the revision whose cost was projected; a later receipt retains debt.
@@ -305,6 +307,7 @@ def _refresh_costs(root: pathlib.Path, reads) -> None:
     from ouroboros.task_results import validate_task_id
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
+    from ouroboros.session_cost_correction import restate_stored_session_costs
     from supervisor.events_task_done import _refresh_terminal_task_cost
     from supervisor.queue import task_has_live_ownership
 
@@ -382,6 +385,7 @@ def _refresh_costs(root: pathlib.Path, reads) -> None:
             projection_targets = list(targets(task_id, current))
             if all(not task_has_live_ownership(tid, ownership=reads)
                    and _refresh_terminal_task_cost(root, tid, current=row)
+                   and restate_stored_session_costs(root, tid, row)
                    for tid, row in projection_targets):
                 acknowledged.append((owner, revision))
                 pending.discard(task_id)

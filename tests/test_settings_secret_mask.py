@@ -210,6 +210,32 @@ def test_explicit_clear_removes_the_key(settings_client):
     assert on_disk["OPENAI_COMPATIBLE_API_KEY"] == ""
 
 
+def test_a_removed_own_key_leaves_its_name_free(settings_client, monkeypatch):
+    """New key refuses, as built-in, a name GET shows outside ``custom_secret_keys``. Remove stores a blank, so GET
+    leaves a blank own key out, however old; a built-in blank and a name the organization fixed stay shown (#3469)."""
+    import server as srv
+
+    client, on_disk, _saved = settings_client
+    on_disk.update({"OLD_HOOK_TOKEN": "", "TEAM_HOOK_TOKEN": "fixture-first", "DEEPSEEK_API_KEY": "", "ORG_DSN": ""})
+    monkeypatch.setattr("ouroboros.deployment_policy.fixed_settings", lambda: {"ORG_DSN": "fixture-extension"})
+    monkeypatch.setattr(srv._gateway_settings, "settings_read_view", lambda **_: (
+        {"MCP_SERVERS": [], **on_disk, "ORG_DSN": "fixture-organization"}, dict(on_disk)))
+
+    def team_hook(**save):
+        if save:
+            assert client.post("/api/settings", json=save).status_code == 200
+        shown = client.get("/api/settings").json()
+        assert "OLD_HOOK_TOKEN" not in shown
+        assert (shown["DEEPSEEK_API_KEY"], shown["ORG_DSN"]) == ("", "***set***")
+        return shown.get("TEAM_HOOK_TOKEN", "absent"), shown["_meta"]["custom_secret_keys"]
+
+    assert team_hook() == ("fixture-...", ["ORG_DSN", "TEAM_HOOK_TOKEN"])
+    assert team_hook(TEAM_HOOK_TOKEN="") == ("absent", ["ORG_DSN"])
+    assert on_disk["TEAM_HOOK_TOKEN"] == on_disk["OLD_HOOK_TOKEN"] == ""  # the file keeps what Remove wrote
+    assert team_hook(TEAM_HOOK_TOKEN="fixture-second") == ("fixture-...", ["ORG_DSN", "TEAM_HOOK_TOKEN"])
+    assert on_disk["TEAM_HOOK_TOKEN"] == "fixture-second"
+
+
 def test_absent_key_keeps_the_stored_secret(settings_client):
     client, on_disk, saved = settings_client
 

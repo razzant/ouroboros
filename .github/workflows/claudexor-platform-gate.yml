@@ -65,6 +65,14 @@
 # the owned daemon. An engine without the new contract fails, never skips. No login,
 # OAuth, account or model task is attempted.
 #
+# A RELEASE TAG IS CHECKED IN TWO PARTS. Its push runs the Linux and Windows rows here.
+# The run of ci.yml that publishes the release, a push or one by hand, then calls this
+# file with `macos_after_release` for the five macOS rows on the same commit: earlier they
+# would compete for a GitHub Mac with the build that the release waits for (#5518; owner,
+# 2026-12-24). Publication waits for neither part. A tag whose release was not published
+# gets no macOS row by itself. A manual run of this file on the tag takes all three
+# systems, as does every other run.
+#
 # WHAT MAKES IT RED, ON PURPOSE. There is no "harness unavailable, skipping" branch
 # anywhere below. An absent seam, an engine below the delegated-marker floor, an
 # unreachable daemon, a run that never terminates, a primary artifact that cannot
@@ -186,16 +194,31 @@ on:
         type: string
         required: false
         default: ''
+  # ci.yml's call after it published a release. `github` is then the event of that run, a push or a dispatch,
+  # and carries none of the inputs above: only this input names the call.
+  workflow_call:
+    inputs:
+      macos_after_release:
+        description: 'Run only the macOS rows, which the push of a release tag leaves out'
+        type: boolean
+        required: true
+    secrets:
+      # Optional, as in provider-canary.yml: without its key the live lane is red by itself.
+      ANTHROPIC_API_KEY:
+        required: false
+      OPENAI_API_KEY:
+        required: false
 
 permissions:
   contents: read
 
-# A dispatched run is its own request: it neither waits for an automatic run of its ref nor cuts one, and
-# nothing cuts it. Pushes to one ref keep one run going and the newest waiting, as post-merge.yml does; only
-# in a pull request does a newer run replace the one going. This group's name is new: a run of an older copy
-# of this file (a tag, a re-run) cancels in the group it knew, "claudexor-gate-<ref>".
+# A dispatched run and ci.yml's call after a release are requests of their own (`run_id` is ci.yml's in the
+# call): neither waits for an automatic run of its ref nor cuts one, and nothing cuts it. Pushes to one ref keep
+# one run going and the newest waiting, as post-merge.yml does; only in a pull request does a newer run replace
+# the one going. This group's name is new: a run of an older copy of this file (a tag, a re-run) cancels in the
+# group it knew, "claudexor-gate-<ref>".
 concurrency:
-  group: claudexor-platform-gate-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  group: claudexor-platform-gate-${{ (github.event_name == 'workflow_dispatch' || inputs.macos_after_release) && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -221,7 +244,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # The same three cases in every matrix below: ci.yml's call after a release, the push of a release tag,
+        # and any other run.
+        os: >-
+          ${{ fromJSON(inputs.macos_after_release && '["macos-latest"]'
+          || github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && '["ubuntu-latest", "windows-latest"]'
+          || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -256,7 +284,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: >-
+          ${{ fromJSON(inputs.macos_after_release && '["macos-latest"]'
+          || github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && '["ubuntu-latest", "windows-latest"]'
+          || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -343,7 +374,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: >-
+          ${{ fromJSON(inputs.macos_after_release && '["macos-latest"]'
+          || github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && '["ubuntu-latest", "windows-latest"]'
+          || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -361,6 +395,8 @@ jobs:
   # ────────────────────────────────────────────────────────────────────────────
   consumer:
     name: consumer · windows-latest · real vendor Codex maintenance + doctor, no login, no model task
+    # The push of the tag has already run it when ci.yml calls for the macOS rows.
+    if: ${{ !inputs.macos_after_release }}
     runs-on: windows-latest
     # Bounds vendor network reads beyond the production install timeout the witness applies.
     timeout-minutes: 30
@@ -382,43 +418,29 @@ jobs:
   # ────────────────────────────────────────────────────────────────────────────
   live:
     name: live · ${{ matrix.os }} · ${{ matrix.harness }} · API key only, subscription NOT covered
-    # A manual run pays only for a ticked box, whatever branch or tag it runs on.
+    # A manual run pays only for a ticked box, whatever branch or tag it runs on; a published release pays always.
     if: |
-      (github.event_name == 'workflow_dispatch' && inputs.run_live_lane)
+      inputs.macos_after_release
+      || (github.event_name == 'workflow_dispatch' && inputs.run_live_lane)
       || (github.event_name == 'push'
           && (github.ref == 'refs/heads/ouroboros-stable' || startsWith(github.ref, 'refs/tags/v')))
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: >-
+          ${{ fromJSON(inputs.macos_after_release && '["macos-latest"]'
+          || github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && '["ubuntu-latest", "windows-latest"]'
+          || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
         # Claude runs on all three hosts. Codex workspace-write is currently
         # vendor-broken on native Windows (effectively read-only) and Ubuntu
         # 24.04 GitHub runners (vendored bwrap/AppArmor RTM_NEWADDR refusal),
         # so Codex's honest live mutation proof remains macOS-only. The fixture
         # lane still proves the managed runtime on all three platforms.
-        # `harness` MUST be an axis rather than an `include`-only key: an include whose
-        # keys are absent from the base matrix is merged into every combination, so two
-        # such entries would collapse into one harness (the last one) instead of
-        # crossing. Being an axis, each include below matches the combinations that
-        # already carry that harness and only attaches the model to them.
+        # No `include` row may attach a harness's model here: the push of a release tag has
+        # no macOS and so no Codex combination, and GitHub turns an include row that fits no
+        # combination into a job of its own, with no system to run on. The step that drives
+        # the live task picks the model, effort and key by harness instead.
         harness: [claude, codex]
-        include:
-          # Weak model + low effort, per the owner's test rule (plan §4.10, answer 84).
-          - harness: claude
-            model: claude-haiku-4-5
-            effort: low
-            secret_name: anthropic
-            secret_env: ANTHROPIC_API_KEY
-          - harness: codex
-            # The mini lane twice returned a clean successful answer without
-            # performing the one-word edit, even after the bounded retry.
-            # Use the full tool-capable model for a strict mutation gate.
-            model: gpt-5.4
-            # Two successful low-effort runs returned prose without the edit;
-            # medium is still cheap but reliable enough for a strict tool gate.
-            effort: medium
-            secret_name: openai
-            secret_env: OPENAI_API_KEY
         exclude:
           - os: ubuntu-latest
             harness: codex
@@ -497,14 +519,22 @@ jobs:
           ANTHROPIC_API_KEY: ${{ matrix.harness == 'claude' && secrets.ANTHROPIC_API_KEY || '' }}
           OPENAI_API_KEY: ${{ matrix.harness == 'codex' && secrets.OPENAI_API_KEY || '' }}
         run: |
+          case "${{ matrix.harness }}" in
+            # Weak model + low effort, per the owner's test rule (plan §4.10, answer 84).
+            claude) model=claude-haiku-4-5 effort=low secret_name=anthropic secret_env=ANTHROPIC_API_KEY ;;
+            # The mini lane twice returned a clean successful answer without performing the one-word edit, even
+            # after the bounded retry: a strict mutation gate needs the full tool-capable model. Two successful
+            # low-effort runs returned prose without the edit; medium is still cheap but reliable enough.
+            codex)  model=gpt-5.4 effort=medium secret_name=openai secret_env=OPENAI_API_KEY ;;
+          esac
           python scripts/claudexor_platform_smoke.py \
             --managed-runtime \
             --lane live \
             --harness "${{ matrix.harness }}" \
-            --model "${{ matrix.model }}" \
-            --effort "${{ matrix.effort }}" \
-            --secret-name "${{ matrix.secret_name }}" \
-            --secret-env "${{ matrix.secret_env }}" \
+            --model "$model" \
+            --effort "$effort" \
+            --secret-name "$secret_name" \
+            --secret-env "$secret_env" \
             --max-seconds 900
       - name: Daemon log on failure
         if: failure()

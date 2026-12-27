@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests._ci_workflow import desktop_plan, workflow_value as _value
+from scripts.release_proof_macos import CHECKS_BY_EVENT
+from tests._ci_workflow import desktop_plan, job_needs, job_results, matrix_rows, workflow_value as _value
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,13 +20,21 @@ ENGINE_GATE = yaml.safe_load((ROOT / ".github/workflows/claudexor-platform-gate.
 
 
 THREE_SYSTEMS = ["ubuntu-latest", "macos-latest", "windows-latest"]
+WITHOUT_MACOS = ["ubuntu-latest", "windows-latest"]
 # The jobs a `scope=tests` dispatch runs: the operators' battery before a PR's review freeze. `ci-durations`
 # is not among them: a run without macOS and the UI lane must not replace the complete table of the last
 # release run, which the next release run's `shard-plan` packs by.
 # (owner 6A/7A, 2026-11-05). Every other job keeps the release graph a tag or a plain dispatch runs.
 BATTERY = ("shard-plan", "lint", "full-test-runs", "journal-persist", "full-test", "test-verdict")
-DISPATCH_ONLY = ("sqlite-floor", "betterleaks-platform-smoke")
-TAG_ONLY = ("android-build", "release-preflight", "build", "windows-proof", "vendor-package-smoke", "release")
+DISPATCH_ONLY = {"sqlite-floor", "betterleaks-platform-smoke", "e2e-live"}
+TAG_ONLY = {"android-build", "release-preflight", "build", "windows-sign", "windows-proof", "vendor-package-smoke",
+            "release"}
+# The macOS checks that start once `release` has published (owner, 2026-12-24), each named after the job it completes.
+AFTER_RELEASE = {"macos-full-test-runs", "macos-journal-persist", "macos-full-test", "macos-verdict",
+                 "macos-skill-smoke", "macos-claudexor-platform-gate"}
+# The one of them that a release published by hand leaves for later too: no other job runs the engine's macOS rows.
+AFTER_ANY_RELEASE = {"macos-claudexor-platform-gate"}
+SIGNER = "c" * 40  # The certificate without which the official repository publishes nothing.
 
 
 def _triggered(workflow, event, ref):
@@ -65,69 +74,182 @@ def test_ordinary_ci_triggers_only_on_request_or_release(name, event, ref):
     assert _triggered(workflow, event, ref) is expected
 
 
-@pytest.mark.parametrize("event,ref,base,scope,macos,quick,platforms", [
-    ("pull_request", "refs/pull/42/merge", "ouroboros", "", "", False, []),
-    ("pull_request", "refs/pull/42/merge", "main", "", "", False, []),
+@pytest.mark.parametrize("event,ref,base,scope,macos,quick,platforms,after_release", [
+    ("pull_request", "refs/pull/42/merge", "ouroboros", "", "", False, [], []),
+    ("pull_request", "refs/pull/42/merge", "main", "", "", False, [], []),
     # Retained job predicates cannot bypass the removed workflow triggers.
-    ("push", "refs/heads/ouroboros", "", "", "", False, []),
-    ("push", "refs/heads/main", "", "", "", False, []),
-    ("push", "refs/heads/ouroboros-stable", "", "", "", False, []),
+    ("push", "refs/heads/ouroboros", "", "", "", False, [], []),
+    ("push", "refs/heads/main", "", "", "", False, [], []),
+    ("push", "refs/heads/ouroboros-stable", "", "", "", False, [], []),
     # quick-test runs on tags too: apps up to 7.11.0 update on Python 3.10 (owner 2026-11-17).
-    ("push", "refs/tags/v7.0.0", "", "", "", True, THREE_SYSTEMS),
-    ("workflow_dispatch", "refs/heads/candidate", "", "release", "false", True, THREE_SYSTEMS),
+    # The macOS legs of a pushed tag wait for its release (owner, 2026-12-24).
+    ("push", "refs/tags/v7.0.0", "", "", "", True, WITHOUT_MACOS, ["macos-latest"]),
+    ("workflow_dispatch", "refs/tags/v7.0.0", "", "release", "false", True, THREE_SYSTEMS, []),
+    ("workflow_dispatch", "refs/heads/candidate", "", "release", "false", True, THREE_SYSTEMS, []),
     # The operators' battery: Ubuntu + Windows (their post-merge red lists are disjoint), macOS on request.
-    ("workflow_dispatch", "refs/heads/candidate", "", "tests", "false", False, ["ubuntu-latest", "windows-latest"]),
-    ("workflow_dispatch", "refs/heads/candidate", "", "tests", "true", False, THREE_SYSTEMS),
-    ("schedule", "refs/heads/main", "", "", "", False, []),
+    ("workflow_dispatch", "refs/heads/candidate", "", "tests", "false", False, WITHOUT_MACOS, []),
+    ("workflow_dispatch", "refs/heads/candidate", "", "tests", "true", False, THREE_SYSTEMS, []),
+    # On a tag it publishes nothing either, so the macOS it asks for has no release to wait for.
+    ("workflow_dispatch", "refs/tags/v7.0.0", "", "tests", "false", False, WITHOUT_MACOS, []),
+    ("workflow_dispatch", "refs/tags/v7.0.0", "", "tests", "true", False, THREE_SYSTEMS, []),
+    ("schedule", "refs/heads/main", "", "", "", False, [], []),
 ])
 def test_ordinary_matrix_requires_admitted_manual_or_tag_event(monkeypatch, tmp_path, event, ref, base, scope, macos,
-                                                               quick, platforms):
+                                                               quick, platforms, after_release):
     facts = {"event": event, "ref": ref, "base": base, "scope": scope, "macos": macos == "true"}
     triggered = _triggered(WORKFLOW, event, ref)
     assert (triggered and bool(_value(WORKFLOW["jobs"]["quick-test"]["if"], **facts))) is quick
-    job = WORKFLOW["jobs"]["full-test-runs"]
-    admitted = triggered and _value(job["if"], **facts)
-    # The matrix, the PERSIST legs and the reconciliation read the legs `shard-plan` named for the run.
-    assert job["needs"] == "shard-plan"
-    assert job["strategy"]["matrix"] == {"include": "${{ fromJSON(needs.shard-plan.outputs.legs) }}"}
-    assert WORKFLOW["jobs"]["journal-persist"]["needs"] == "shard-plan"
-    assert WORKFLOW["jobs"]["journal-persist"]["strategy"]["matrix"] == {"os": "${{ fromJSON(needs.shard-plan.outputs.persist) }}"}
-    assert "shard-plan" in WORKFLOW["jobs"]["full-test"]["needs"]
-    rows, systems, persist = (desktop_plan(WORKFLOW, monkeypatch, tmp_path, scope=scope, macos=macos)
-                              if admitted else ([], "", []))
-    actual = [row["os"] for row in rows]
-    assert sorted(set(actual)) == sorted(platforms)
-    # Every OS runs whole-file duration shards 1..N; macOS stays within the free plan's five slots.
-    shards = {"ubuntu-latest": 4, "macos-latest": 4, "windows-latest": 8}
-    for os, count in shards.items():
-        assert actual.count(os) == (count if os in platforms else 0)
-        mine = [row for row in rows if row["os"] == os]
-        assert sorted(row["shard"] for row in mine) == (list(range(1, count + 1)) if os in platforms else [])
-        assert {row["shards"] for row in mine} == ({count} if os in platforms else set())
-    names = {"ubuntu-latest": "Linux", "macos-latest": "macOS", "windows-latest": "Windows"}
-    assert systems == " ".join(f"{names[os]}:{shards[os]}" for os in THREE_SYSTEMS if os in platforms)
-    # The PERSIST legs: every system of a release run, Ubuntu alone in the battery.
-    assert persist == (["ubuntu-latest"] if scope == "tests" else [os for os in THREE_SYSTEMS if os in platforms])
-    assert job["strategy"]["fail-fast"] is False
-    assert job["runs-on"] == "$" + "{{ matrix.os }}"
+    admitted = triggered and _value(WORKFLOW["jobs"]["full-test-runs"]["if"], **facts)
+    for wave, part, platforms in (("", "", platforms), ("macos-", "mac_", after_release)):
+        # The matrix, the PERSIST legs and the reconciliation read the legs `shard-plan` named for the run.
+        job, journal, reconciliation = (
+            WORKFLOW["jobs"][wave + name] for name in ("full-test-runs", "journal-persist", "full-test"))
+        assert all("shard-plan" in job_needs(reader) for reader in (job, journal, reconciliation))
+        assert job["strategy"]["matrix"] == {"include": f"${{{{ fromJSON(needs.shard-plan.outputs.{part}legs) }}}}"}
+        assert journal["strategy"]["matrix"] == {"os": f"${{{{ fromJSON(needs.shard-plan.outputs.{part}persist) }}}}"}
+        assert reconciliation["env"]["SYSTEMS"] == f"${{{{ needs.shard-plan.outputs.{part}systems }}}}"
+        rows, systems, persist = (desktop_plan(WORKFLOW, monkeypatch, tmp_path, scope=scope, macos=macos,
+                                               late=bool(wave)) if admitted else ([], "", []))
+        actual = [row["os"] for row in rows]
+        assert sorted(set(actual)) == sorted(platforms)
+        # Every OS runs whole-file duration shards 1..N; macOS stays within the free plan's five slots.
+        shards = {"ubuntu-latest": 4, "macos-latest": 4, "windows-latest": 8}
+        for os, count in shards.items():
+            assert actual.count(os) == (count if os in platforms else 0)
+            mine = [row for row in rows if row["os"] == os]
+            assert sorted(row["shard"] for row in mine) == (list(range(1, count + 1)) if os in platforms else [])
+            assert {row["shards"] for row in mine} == ({count} if os in platforms else set())
+        names = {"ubuntu-latest": "Linux", "macos-latest": "macOS", "windows-latest": "Windows"}
+        assert systems == " ".join(f"{names[os]}:{shards[os]}" for os in THREE_SYSTEMS if os in platforms)
+        # The PERSIST legs: every system of a release run, Ubuntu alone in the battery.
+        proving = ["ubuntu-latest"] if scope == "tests" else THREE_SYSTEMS
+        assert persist == [os for os in proving if os in platforms]
+        assert job["strategy"]["fail-fast"] is False
+        assert job["runs-on"] == "$" + "{{ matrix.os }}"
 
 
 @pytest.mark.parametrize("event,ref,scope,macos,expected", [
     ("workflow_dispatch", "refs/heads/candidate", "tests", False, set(BATTERY)),
     ("workflow_dispatch", "refs/heads/candidate", "tests", True, set(BATTERY)),  # macOS adds legs, never jobs
-    # The release graph of a plain dispatch (here with the paid stand's opt-in) and of a tag is unchanged:
-    # the emulator smoke needs an Android change, `windows-sign` configured signing, `e2e-live` a dispatch.
+    # On a tag the battery also builds that tag, and still publishes nothing.
+    ("workflow_dispatch", "refs/tags/v7.7.0", "tests", True, {*BATTERY, *TAG_ONLY} - {"android-build", "release"}),
+    # The release graph of a plain dispatch (here with the paid stand's opt-in): on a branch nothing is published,
+    # and the emulator smoke needs an Android change. After a publication come the macOS checks it did not wait for.
     ("workflow_dispatch", "refs/heads/candidate", "release", False,
-     set(WORKFLOW["jobs"]) - set(TAG_ONLY) - {"windows-sign", "android-emulator-smoke"}),
-    ("push", "refs/tags/v7.7.0", "", False, set(WORKFLOW["jobs"]) - set(DISPATCH_ONLY) - {"windows-sign", "e2e-live"}),
+     {*WORKFLOW["jobs"]} - TAG_ONLY - AFTER_RELEASE - {"android-emulator-smoke"}),
+    ("workflow_dispatch", "refs/tags/v7.7.0", "release", False,
+     {*WORKFLOW["jobs"]} - (AFTER_RELEASE - AFTER_ANY_RELEASE)),
+    ("push", "refs/tags/v7.7.0", "", False, {*WORKFLOW["jobs"]} - DISPATCH_ONLY),
 ])
 def test_the_tests_scope_runs_the_battery_and_nothing_else(event, ref, scope, macos, expected):
     """`scope=tests` runs the default battery and `lint`: no provider, skill, smoke, docker, Android or release
     job, not even the paid stand its dispatch opts into; every other run keeps the whole graph."""
     assert _triggered(WORKFLOW, event, ref)
-    admitted = {name for name, job in WORKFLOW["jobs"].items()
-                if _value(job["if"], event=event, ref=ref, scope=scope, macos=macos, e2e_live="true")}
-    assert admitted == expected
+    results = job_results(WORKFLOW, event=event, ref=ref, scope=scope, macos=macos, e2e_live="true", signer=SIGNER)
+    assert {name for name, result in results.items() if result != "skipped"} == expected
+
+
+@pytest.mark.parametrize("event,scope,following", [
+    ("push", "", AFTER_RELEASE), ("workflow_dispatch", "release", AFTER_ANY_RELEASE)])
+def test_only_a_publication_starts_the_remaining_macos_checks_and_none_of_them_undoes_it(event, scope, following):
+    """#5518: whatever keeps `release` from publishing keeps them all from starting, an optional red job keeps none,
+    and their own end, `cancelled` for a Mac GitHub never provided included, changes no job of the release."""
+    def run(cancelled=False, **ended):
+        return job_results(WORKFLOW, ended=ended, event=event, ref="refs/tags/v7.7.0", scope=scope, signer=SIGNER,
+                           cancelled=cancelled)
+
+    def started(results):
+        return {name for name in AFTER_RELEASE if results[name] != "skipped"}
+
+    green = run()
+    assert green["release"] == "success" and started(green) == following
+    assert started(run(cancelled=True)) == set()
+    for name in {job for job, result in green.items() if result == "success"} - AFTER_RELEASE - {"ci-durations"}:
+        for end in ("failure", "cancelled"):
+            results = run(**{name: end})
+            assert started(results) == (started(green) if results["release"] == "success" else set()), (name, end)
+            assert results["ci-durations"] == "success", "a finished run records its durations"
+    for gate in set(job_needs(WORKFLOW["jobs"]["release"])) - {"android-build"}:
+        assert run(**{gate: "failure"})["release"] == "skipped", gate
+    assert started(run(**{"android-build": "failure"})) == started(green)
+    for name in started(green):
+        for end in ("failure", "cancelled"):
+            results = run(**{name: end})
+            assert {job: result for job, result in results.items() if job not in AFTER_RELEASE} == {
+                job: result for job, result in green.items() if job not in AFTER_RELEASE}, (name, end)
+            # The red shards are reconciled and tabled like the green ones.
+            assert started(results) == started(green), (name, end)
+    # `release` is green only after its last step. That one publishes, unless this run's release is public already:
+    # test_release_proof.py runs the step that finds out.
+    publish = WORKFLOW["jobs"]["release"]["steps"][-1]
+    assert "--draft=false" in publish["run"] and "continue-on-error" not in publish
+    assert publish.get("if") == "${{ steps.slot.outputs.published != 'true' }}"
+
+
+def test_a_release_waits_for_one_mac_and_loses_no_macos_check(monkeypatch, tmp_path):
+    """#5518: GitHub held five macOS jobs of 7.14.7 for sixteen hours. A pushed tag waits for the build's Mac alone and
+    runs the macOS rows of a run by hand after publication, each once. A run by hand takes them all at once. What the
+    evidence and the notes of a release say about its macOS checks (scripts/release_proof_macos.py) is this same plan."""
+    def rows(event, ref, scope=""):
+        plan = {}
+        for late, part in ((False, ""), (True, "mac_")):
+            legs, _, persist = desktop_plan(WORKFLOW, monkeypatch, tmp_path, scope=scope, late=late)
+            plan |= {f"{part}legs": json.dumps(legs), f"{part}persist": json.dumps(persist)}
+        facts = {"event": event, "ref": ref, "scope": scope, "signer": SIGNER, "outputs": {"shard-plan": plan}}
+        results = job_results(WORKFLOW, **facts)
+        return [(name, json.dumps({"os": job["runs-on"], **row}, sort_keys=True)) for name, job in
+                WORKFLOW["jobs"].items() if results[name] != "skipped" and "uses" not in job
+                for row in matrix_rows(job, **facts)]
+
+    whole = rows("workflow_dispatch", "refs/heads/candidate", "release")
+    assert {name for name, row in whole if "macos" in row} == {
+        "full-test-runs", "journal-persist", "skill-smoke", "betterleaks-platform-smoke"}
+    pushed, manual = rows("push", "refs/tags/v7.7.0"), rows("workflow_dispatch", "refs/tags/v7.7.0", "release")
+    assert [name for name, row in pushed if "macos" in row and name not in AFTER_RELEASE] == ["build"]
+    same = {name for name, _ in whole} & {name for name, _ in pushed}
+    assert sorted((name.removeprefix("macos-"), row) for name, row in pushed
+                  if name.removeprefix("macos-") in same and name not in ("macos-full-test", "macos-verdict")
+                  ) == sorted(row for row in whole if row[0] in same)
+    assert {*whole} <= {*manual} and AFTER_RELEASE.isdisjoint(name for name, _ in manual)
+    assert {name for name, _ in manual} - {name for name, _ in pushed} == DISPATCH_ONLY - {"e2e-live"}
+
+    # `full-test` judges the shards and the journal legs. The calls of the engine gate have no rows here.
+    judge = {wave + name: f"{wave}full-test" for wave in ("", "macos-") for name in ("full-test-runs", "journal-persist")}
+    for event, started, following in (
+            ("push", pushed, AFTER_RELEASE), ("workflow_dispatch", manual, AFTER_ANY_RELEASE)):
+        checks = {judge.get(name, name) for name, row in started if "macos" in row}
+        assert {when: set(names) for when, names in CHECKS_BY_EVENT[event].items()} == {
+            "beforePublication": checks & set(job_needs(WORKFLOW["jobs"]["release"])),
+            "afterPublication": checks & following | AFTER_ANY_RELEASE}
+
+
+def test_each_check_after_a_release_is_its_namesakes_on_the_released_commit():
+    """The late jobs share their namesakes' steps, environment, permissions and limits by one anchor each. None names
+    a ref, so each checks out the run's own commit, and the called gate gets its two keys by name."""
+    jobs = WORKFLOW["jobs"]
+    for name in ("macos-full-test-runs", "macos-journal-persist", "macos-full-test", "macos-skill-smoke"):
+        late, early = jobs[name], jobs[name.removeprefix("macos-")]
+        assert late["steps"] == early["steps"] and late.get("permissions") == early.get("permissions"), name
+        if name != "macos-full-test":  # Its three results are the late jobs': tests/test_ci_windows_shards.py.
+            assert late.get("env") == early.get("env"), name
+        if name != "macos-skill-smoke":  # Its early limit differs by lane: tests/test_skill_smoke_ci_lane.py.
+            assert late.get("timeout-minutes") == early.get("timeout-minutes"), name
+    for name in AFTER_RELEASE:
+        assert "release" in job_needs(jobs[name]), name
+        assert not [step for step in jobs[name].get("steps", [])
+                    if step.get("uses", "").startswith("actions/checkout@") and "ref" in step.get("with", {})], name
+    call, gate = jobs["macos-claudexor-platform-gate"], ENGINE_GATE.get("on", ENGINE_GATE.get(True))["workflow_call"]
+    assert call["uses"] == "./.github/workflows/claudexor-platform-gate.yml"
+    assert call["with"] == {"macos_after_release": True} and set(gate["inputs"]) == {"macos_after_release"}
+    assert call["secrets"] == {key: f"${{{{ secrets.{key} }}}}" for key in gate["secrets"]}
+    assert set(gate["secrets"]) == {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"}
+    assert call["permissions"] == ENGINE_GATE["permissions"] == {"contents": "read"}
+
+
+def test_every_job_waits_for_the_jobs_it_reads():
+    """GitHub renders an undeclared `needs.<job>` as empty text, and the condition or step over it goes on."""
+    for name, job in WORKFLOW["jobs"].items():
+        assert set(re.findall(r"\bneeds\.([\w-]+)\.", json.dumps(job))) <= set(job_needs(job)), name
 
 
 @pytest.mark.parametrize("name", ["sqlite-floor", "betterleaks-platform-smoke"])
@@ -252,18 +374,22 @@ def test_the_paid_engine_lane_obeys_the_tick_of_a_manual_run_and_the_ref_of_a_pu
     assert not _value(paid, event="pull_request", ref="refs/pull/42/merge", base="ouroboros")
 
 
-@pytest.mark.parametrize("event,ref,group,replaced", [
-    ("workflow_dispatch", "refs/heads/ouroboros", "77", False),
-    ("workflow_dispatch", "refs/tags/v7.7.0", "77", False),
-    ("push", "refs/heads/ouroboros", "refs/heads/ouroboros", False),
-    ("pull_request", "refs/pull/42/merge", "refs/pull/42/merge", True),
+@pytest.mark.parametrize("event,ref,called,group,replaced", [
+    ("workflow_dispatch", "refs/heads/ouroboros", False, "77", False),
+    ("workflow_dispatch", "refs/tags/v7.7.0", False, "77", False),
+    ("push", "refs/heads/ouroboros", False, "refs/heads/ouroboros", False),
+    ("push", "refs/tags/v7.7.0", False, "refs/tags/v7.7.0", False),
+    ("push", "refs/tags/v7.7.0", True, "77", False),
+    ("workflow_dispatch", "refs/tags/v7.7.0", True, "77", False),
+    ("pull_request", "refs/pull/42/merge", False, "refs/pull/42/merge", True),
 ])
-def test_a_started_engine_check_is_cut_only_by_a_newer_run_of_its_pull_request(event, ref, group, replaced):
-    """A manual run has a group of its own, so no push and no other manual run meets it. Older copies of the workflow
-    cancel in the group they knew, so the name differs from theirs."""
+def test_a_started_engine_check_is_cut_only_by_a_newer_run_of_its_pull_request(event, ref, called, group, replaced):
+    """A manual run and ci.yml's call after a release have a group of their own, so no push and no other manual run
+    meets them. Older copies of the workflow cancel in the group they knew, so the name differs from theirs."""
+    facts = {"event": event, "ref": ref, "macos_after_release": called}
     prefix, own = ENGINE_GATE["concurrency"]["group"].split("$", 1)
-    assert prefix not in ("", "claudexor-gate-") and str(_value("$" + own, event=event, ref=ref)) == group
-    assert _value(ENGINE_GATE["concurrency"]["cancel-in-progress"], event=event, ref=ref) is replaced
+    assert prefix not in ("", "claudexor-gate-") and str(_value("$" + own, **facts)) == group
+    assert _value(ENGINE_GATE["concurrency"]["cancel-in-progress"], **facts) is replaced
 
 
 def test_manual_and_tag_desktop_matrix_remains_available_to_forks():

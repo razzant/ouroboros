@@ -145,6 +145,13 @@ def observe_run(root, entry, detail: dict) -> bool | None:
         source = _retain(root, fresh, detail, "terminal")
         if source.get("sha256") == fresh.terminal_source.get("sha256"):
             return False  # Retained revisions are immutable; changed source earns new bytes.
+        if (fresh.review_owned and fresh.terminal_source and state == "succeeded"
+                and fresh.request_event.get("surface") != "plan_review"):
+            # A Plan takes its engine's latest reply. A verdict's unstamped final needs the terminal it came from:
+            # another completion must not replace that witness. A temporarily unreadable source raises; a lost one yields.
+            from ouroboros.delegate_output import kept_terminal_identity, terminal_answer_identity
+            if kept_terminal_identity(root, fresh.run_id, "") not in ("", terminal_answer_identity(detail, fresh.run_id)):
+                return False
         return c.emit(root, c.TERMINAL_OBSERVED, {
             "run_id": fresh.run_id, "task_id": fresh.task_id, "root_task_id": fresh.root_task_id,
             "parent_task_id": fresh.parent_task_id, "invocation_id": fresh.invocation_id,
@@ -237,14 +244,14 @@ def retry_retained_review_bills(root, runs, *, on_settlement):
 
 def _retry_retained_review_money(root, entry) -> dict | None:
     """Retry only a held review run's money, without collecting or acknowledging its answer."""
-    if not (entry.review_owned and not entry.settled and entry.terminal_source):
+    if not ((entry.review_owned or entry.source == "deep_self_review") and not entry.settled and entry.terminal_source):
         return None
     from ouroboros.remote_stops import owed
 
     if owed(entry):  # never take a persisted Stop's place in the orphan pass
         return None
     fresh = current.run(root, entry.run_id)
-    if (fresh is None or not fresh.review_owned or fresh.task_id != entry.task_id
+    if (fresh is None or fresh.source != entry.source or fresh.task_id != entry.task_id
             or fresh.invocation_id != entry.invocation_id or not fresh.terminal_source):
         return None
     if fresh.settled:
@@ -323,9 +330,8 @@ def record_terminal_money(root, entry, detail: dict, *, failures=None) -> dict:
             entry.ledger_recorded = True
             entry.engine_locator = engine_locator(detail)
         return {"settled": entry.settled, "ledger_recorded": False, "peer_billed": True, "retried": True}
-    from ouroboros.delegate_custody_usage import disclosed_cost
-    cash = disclosed_cost(summary, attempt_execution=detail.get("attemptExecution"))
-    spend, estimated = cash["cost_usd"], cash["cost_estimated"]
+    from ouroboros.delegate_custody_usage import disclosed_cost, recorded_session_cost
+    cash = disclosed_cost(summary, attempt_execution=detail.get("attemptExecution"), budget=detail.get("budget"))
     profile, access = observed.get("profile_id", ""), str(summary.get("effectiveAccess") or "")
     if not entry.ledger_recorded:
         try:
@@ -340,22 +346,33 @@ def record_terminal_money(root, entry, detail: dict, *, failures=None) -> dict:
                 completion_tokens=c.disclosed_tokens(summary.get("outputTokens")),
                 cached_tokens=c.disclosed_tokens(summary.get("cachedInputTokens")),
                 input_token_usage=summary.get("inputTokenUsage"), attempt_execution=detail.get("attemptExecution"),
-                effort_resolution=observed.get("effort_resolution"), spend_usd=spend, spend_estimated=estimated,
-                credential_profile_id=profile, access_profile=access,
+                effort_resolution=observed.get("effort_resolution"),
+                spend_usd=summary.get("spendUsd"), spend_estimated=summary.get("spendEstimated") is True,
+                budget=detail.get("budget"), credential_profile_id=profile, access_profile=access,
                 **{key: getattr(entry, key) for key in REVIEW_ATTRIBUTION_KEYS})
         except Exception as exc:
             if _collection_failure(entry, "money", exc, failures):
                 c.emit(root, c.SETTLE_FAILED, {"run_id": entry.run_id, "task_id": entry.task_id,
                                              "route": entry.route_id, "step": "ledger_write"})
         else:
-            if failures is not None:
-                failures.pop("money", None)
             entry.ledger_recorded = True
             c.emit(root, c.LEDGER_RECORDED, {"run_id": entry.run_id, "task_id": entry.task_id,
                 "root_task_id": entry.root_task_id, "parent_task_id": entry.parent_task_id, "route": entry.route_id})
             if not entry.review_owned:
                 _emit_session_usage(root, entry, summary, observed, attempt_id)
     if entry.ledger_recorded:
+        # A row booked from an earlier reading stands: this one final receipt repeats it, never a later amount, so a
+        # row that cannot be read now leaves the receipt owed. The answer is retained and delivered without it.
+        try:
+            cash = recorded_session_cost(root, entry, allow_stale=False) or cash
+        except Exception as exc:
+            if _collection_failure(entry, "money", exc, failures):
+                c.emit(root, c.SETTLE_FAILED, {"run_id": entry.run_id, "task_id": entry.task_id,
+                                             "route": entry.route_id, "step": "ledger_read"})
+            return {"settled": False, "ledger_recorded": True, "retried": True}
+        if failures is not None:
+            failures.pop("money", None)
+        spend = cash["cost_usd"]
         failure = summary.get("failure") if isinstance(summary.get("failure"), dict) else {}
         facts = summary.get("outcomeFacts") if isinstance(summary.get("outcomeFacts"), dict) else {}
         failed = {} if str(summary.get("state") or "") in c.SUCCEEDED_STATES else {
@@ -368,7 +385,7 @@ def record_terminal_money(root, entry, detail: dict, *, failures=None) -> dict:
             "observed_attempt": observed, "state": str(summary.get("state") or ""), **failed,
             "preserve_containment": True,
             "cost_usd": spend, "cost_final": cash["cost_final"],
-            "spend_disclosed": spend is not None, "spend_estimated": estimated, "cost_partial": cash["cost_partial"],
+            "spend_disclosed": spend is not None, "spend_estimated": cash["cost_estimated"], "cost_partial": cash["cost_partial"],
             "credential_profile_id": profile, "access_profile": access, "engine_locator": engine_locator(detail)})
         if entry.settled:
             entry.engine_locator = engine_locator(detail)
@@ -427,7 +444,7 @@ def _retain_output(root, entry, detail, gateway, staging_task_id="", output_auth
     from ouroboros.delegate_output import refresh_terminal_primary, retain_terminal_bytes
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
     from ouroboros.store import StoreError
-    from ouroboros.tools.delegate_terminal_evidence import resolved_terminal_payload
+    from ouroboros.tools.delegate_terminal_evidence import resolved_terminal_payload, state_booked_cost
 
     full = retained if retained is not None else retained_payload(root, entry, require_complete=False)
     if full is None or full.get("content_withheld") or _content_withheld(detail):
@@ -462,6 +479,7 @@ def _retain_output(root, entry, detail, gateway, staging_task_id="", output_auth
         fresh = entry
     if fresh is not None and fresh.superseded_by:
         full["superseded_by"] = fresh.superseded_by
+    state_booked_cost(root, entry, full)  # a row an earlier reading booked: these bytes outlive this delivery
     # An earlier read still owed leaves the final complete. No reader can use the
     # updated primary until its artifact and publication have both been confirmed.
     text = json.dumps(full, ensure_ascii=False, indent=2)

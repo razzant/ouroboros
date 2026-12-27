@@ -949,7 +949,7 @@ async def api_claudexor_wake(request: Request) -> JSONResponse:
     except ClaudexorUnavailable as exc:
         # Typed refusal (missing binary, foreign home, a daemon that never
         # published a descriptor): the panel keeps its rows and says why.
-        return json_error(f"{exc.code}: {exc}", 503)
+        return json_error(f"{exc.code}: {exc}", 503, code=exc.code)
     except Exception as exc:
         log.exception("api_claudexor_wake failed")
         return json_error(f"{type(exc).__name__}: Claudexor wake failed")

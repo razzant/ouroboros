@@ -576,15 +576,17 @@ def test_addressed_read_recovers_only_the_recorded_choice_and_comment(tmp_path, 
     address = addr(row)
 
     exact = _memory_read(ctx, rows=True, **{"from": address, "to": address})
+    whose = "the host's" if host_card else "my"
     assert f"[Owner; {address}] [answer {quiz_id}] The owner pressed option 2" in exact
     assert ("the program's text" if host_card else f"the text of task {task_id}") in exact
     assert exact.count(detail) == exact.count(comment) == 1
     assert exact.count("[Private to the owner") == 1 and 'source_event_id "event-1"' in exact
-    assert all(hidden not in exact for hidden in ("Unchosen term", "Other card context", "reference-name.pdf",
+    assert exact.count(f"\n[{whose} question] Other card context") == 1
+    assert all(hidden not in exact for hidden in ("Unchosen term", "reference-name.pdf",
                                                   "answer-name.pdf", "Stored host frame", "synthetic-offer-fingerprint"))
     assert quote_parts(row) == (comment,)  # a read never turns card terms into the owner's quotation
     ordinary = _memory_read(ctx, rows=True)
-    assert f'[answer {quiz_id}] chose (2) Proceed — "{comment}"' in ordinary and detail not in ordinary
+    assert f'[answer to {whose} question «Other card context»] chose (2) Proceed — "{comment}"' in ordinary and detail not in ordinary
 
 
 @pytest.mark.parametrize("index,details", [(True, ["First term", "Second term"]), (2, ["First term", "Second term"]),
@@ -618,7 +620,7 @@ def test_addressed_read_late_answer_keeps_the_selected_terms_without_reading_the
     quiz = {"quiz_id": "q-late", "options": ["Wait", "Proceed"], "option_details": ["Unchosen term", detail],
             "answered_index": 1, "comment": comment, "state": "answered", "answered_at": ts(1),
             "answered_after_terminal": True, "publication_chat_id": 1, "publication_evidence": "pre_exposure",
-            "question": "Unrelated card question", "materials": [{"name": "reference-name.pdf"}],
+            "question": "The card's question", "materials": [{"name": "reference-name.pdf"}],
             "attachments": [{"name": "answer-name.pdf", "path": "uploads/answer-name.pdf"}]}
     if host_card:
         quiz["computer_offer"] = "synthetic-offer-fingerprint"
@@ -632,7 +634,9 @@ def test_addressed_read_late_answer_keeps_the_selected_terms_without_reading_the
     assert f"{address}] [answer q-late] The owner pressed option 2" in exact
     assert ("the program's text" if host_card else "the text of task asker001") in exact
     assert exact.count(detail) == 1
-    assert all(hidden not in exact for hidden in ("Unchosen term", "Unrelated card question", "reference-name.pdf",
+    whose = "the host's" if host_card else "my"
+    assert exact.count(f"\n[{whose} question] The card's question") == 1
+    assert all(hidden not in exact for hidden in ("Unchosen term", "reference-name.pdf",
                                                   "answer-name.pdf", "synthetic-offer-fingerprint"))
     if with_comment:
         assert exact.count(comment) == 1 and "wrote: " + comment in exact
@@ -640,7 +644,8 @@ def test_addressed_read_late_answer_keeps_the_selected_terms_without_reading_the
         assert "wrote no words" in exact
     assert quote_parts(row) == (comment,)  # neither the label nor its detail becomes a quotable field
     ordinary = _memory_read(ctx, rows=True, **{"from": address, "to": addr(follower)})
-    assert f"{address}] {row['text']}" in ordinary and detail not in ordinary and "[answer q-late]" not in ordinary
+    said = f"[answer to {whose} question «The card's question»] chose (2) Proceed" + (f' — "{comment}"' if comment else "")
+    assert f"{address}] {said}" in ordinary and detail not in ordinary
 
 
 @pytest.mark.parametrize("case", ["legacy", "wrong-quiz", "wrong-task", "wrong-acceptance", "wrong-room", "wrong-body", "secret"])
@@ -670,7 +675,7 @@ def test_addressed_read_late_answer_does_not_guess_terms(tmp_path, case):
 
     address = addr(row)
     exact = _memory_read(ctx_for(tmp_path), rows=True, **{"from": address, "to": address})
-    assert exact.endswith(f"{address}] Physical words.")
+    assert exact.endswith(f"{address}] [an answer to a card; its question is not proved from this row] Physical words.")
     assert all(hidden not in exact for hidden in ("Recorded label", "Unproved selected terms", "Unrelated answer.",
                                                   "synthetic-secret", "secret_filled"))
 
@@ -1756,7 +1761,8 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
     with calls.invocation_scope({"chronicle_lead_rule": 1} if marked else {}):
         reply = write(ctx, kind=kind, **args)
     fact = [UNMARKED] if kind in ("page", "part", "account") and not marked else []  # the committed record's own fact survives
-    assert reply["ok"] and reply["effect"] == "\n".join([f"saved: {kind} {reply['node_id']}; the rest of this receipt "
-                                                          "could not be read back (OSError)", *fact, CLOSE])
+    assert reply["ok"] and reply["effect"] == "\n".join([
+        f"saved: {kind} {reply['node_id']}; the rest of this receipt could not be read back (OSError); "
+        f"memory_read(node_id='{reply['node_id']}') prints what it recorded", *fact, CLOSE])
     monkeypatch.undo()
     assert ChronicleStore(tmp_path).get(reply["node_id"])["kind"] == kind

@@ -1141,15 +1141,15 @@ def _integrate_subagent_patch(
 
     status = str(manifest.get("status") or "")
     if status != ARTIFACT_STATUS_READY_WITH_CHANGES:
-        excluded = _format_patch_exclusions(manifest)
+        excluded = _format_patch_exclusions({**manifest, "head_moved": None})  # a moved HEAD leaves nothing out
         if status in {"ready", "ready_no_changes"}:
             # An older manifest's ``ready`` does not say that nothing changed; it may even carry a patch.
             if excluded or status == "ready" or not manifest.get("manifest_verified"):
                 return f"⚠️ INTEGRATE_NO_CHANGES: child {child_task_id} has no changes; nothing to apply.{excluded}"
             verdict_path, recorded = decided("no_changes", "integrated", "the child result has no changes to apply")
             return _publish_tool_result(ctx, ToolResult(  # no file effect: the checks this task already ran still stand
-                "ok", "OK", f"OK: child {child_task_id} has no changes to apply. Verdict: {verdict_path}.{recorded}{note}",
-                {"target_files_changed": False}))
+                "ok", "OK", f"OK: child {child_task_id} has no changes to apply. Verdict: {verdict_path}.{recorded}{note}"
+                + _format_patch_exclusions(manifest), {"target_files_changed": False}))
         prefix = {"INTEGRATE_FILE_OUTPUTS_UNAVAILABLE": "⚠️ INTEGRATE_FILE_OUTPUTS_UNAVAILABLE",
                   "INTEGRATE_PATCH_CORRUPT": "⚠️ INTEGRATE_PATCH_CORRUPT"}.get(
                       manifest.get("capture_error_code"), "⚠️ INTEGRATE_CAPTURE_FAILED")

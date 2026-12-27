@@ -151,6 +151,7 @@ def list_changed_paths_from_git_status(
     include_sources_for_renames: bool = False,
 ) -> list[str]:
     """Return changed paths using NUL-delimited porcelain output."""
+    from ouroboros import work_domain
     from ouroboros.git_observation import host_git_env
 
     path_args = (["--"] + list(paths)) if paths else []
@@ -159,7 +160,7 @@ def list_changed_paths_from_git_status(
     # protected-path gate among them), and the default dir-collapsing renders
     # an untracked directory as "dir/" — hiding the individual files a
     # protected-path judgment needs to see.
-    result = subprocess.run(
+    result = work_domain.run(
         ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"] + path_args,
         cwd=repo_dir,
         capture_output=True,
@@ -419,9 +420,12 @@ def build_touched_file_pack(
 
 def _git_blob_text(repo_dir: Path, spec: str) -> str:
     """``git show <spec>`` as text, or ``""`` (missing blob, timeout, error)."""
+    from ouroboros import work_domain
+    from ouroboros.git_observation import host_git_env
+
     try:
-        result = subprocess.run(
-            ["git", "show", spec], cwd=str(repo_dir), capture_output=True, timeout=10,
+        result = work_domain.run(
+            ["git", "show", spec], cwd=str(repo_dir), capture_output=True, timeout=10, env=host_git_env(),
         )
     except Exception:
         return ""
@@ -589,7 +593,9 @@ def _raw_bytes_binary(sample: bytes) -> bool:
 
 def list_git_tracked_paths(repo_dir: Path) -> list[str]:
     """Tracked paths under Git's exact names, decoded as the changed names are (``review_subject.name_status_rows``)."""
-    result = subprocess.run(["git", "ls-files", "-z"], cwd=repo_dir, capture_output=True, timeout=10)
+    from ouroboros import work_domain
+
+    result = work_domain.run(["git", "ls-files", "-z"], cwd=repo_dir, capture_output=True, timeout=10)
     if result.returncode != 0:
         err = result.stderr.decode("utf-8", "replace").strip()[:200] or "unknown error"
         raise RuntimeError(

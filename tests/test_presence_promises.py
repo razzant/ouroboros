@@ -171,8 +171,8 @@ def test_the_place_sees_its_pending_promises_in_its_focus_and_digest(table):
     env = SimpleNamespace(drive_root=root)
     scoped = context_module._scheduled_tasks_digest(env, task)
     names = [entry["id"] for group in ("standing", "attention", "one_shots") for entry in scoped[group]]
-    assert set(names) == {asked, withdrawn} and foreign not in names and binding
-    assert not scoped["standing"] and scoped["inactive_standing_count"] == 0
+    assert names == [asked] and binding
+    assert not scoped["standing"] and scoped["switched_off_count"] == 1  # the promise it took back
     owner = context_module._scheduled_tasks_digest(env, {"id": "owner-turn", "metadata": {}})
     assert foreign in [entry["id"] for group in ("standing", "attention", "one_shots") for entry in owner[group]]
     assert [entry["id"] for entry in owner["standing"]] == ["owner-cron"]

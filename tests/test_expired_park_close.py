@@ -438,7 +438,8 @@ def test_close_answers_name_terminal_and_pending_outcomes_separately(env, monkey
 
     token = "a" * 64
     monkeypatch.setattr(epc, "request_close", lambda *_a, **_k: {"ok": True, "request_id": "ci_x"})
-    answers = {}
+    answers, published = {}, []
+    monkeypatch.setattr(env.q, "publish_queue_snapshot", lambda reason="": published.append(reason))
     close_row = {"request_id": "ci_x", "source": ci.PARKED_CLOSE_SOURCE, "task_id": "t"}
     stop_row = {**close_row, "source": "http_single"}  # ``_close_replaced`` keeps the request id on the Stop
     for case, driven, record, intent in (
@@ -457,6 +458,7 @@ def test_close_answers_name_terminal_and_pending_outcomes_separately(env, monkey
         monkeypatch.setattr(ci, "active_intent", lambda *_a, intent=intent, **_k: intent)
         response = task_close.close_expired_response("t", token)
         answers[case] = (response.status_code, json.loads(response.body))
+    assert published == ["close_answered"] * len(answers)  # before every answer: a member may have ended whatever it says
     kept = (200, {"ok": True, "task_id": "t", "request_id": "ci_x", "reason_code": "result_kept"})
     assert answers["kept-alone"] == kept and answers["late-kept-read"] == kept
     assert answers["closed"] == answers["closed-read"] == (200, {"ok": True, "task_id": "t", "request_id": "ci_x"})
@@ -467,6 +469,22 @@ def test_close_answers_name_terminal_and_pending_outcomes_separately(env, monkey
         assert "made no change" not in body["error"]
     for case in ("cancelled-elsewhere", "status-unread"):  # this driver found it ended by another hand
         assert answers[case][0] == 409 and answers[case][1]["reason_code"] == epc.CHANGED, answers[case]
+
+
+def test_a_close_is_answered_once_the_saved_queue_has_lost_the_row(env, monkeypatch):
+    """Activity reads the saved queue once, on that answer, and the tick writes it only later: the closed row stayed
+    in its list until the page was opened again (a Stop's answer: ``test_cancel_queue_integration``)."""
+    from ouroboros.gateway import task_close
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import queue_publication
+
+    def listed():
+        return [row["id"] for row in load_queue_document(env.root)["pending"]]
+
+    token = _offer(env, _helper(env))["close_expired"]
+    assert env.q.persist_queue_snapshot(reason="a_parked_helper") is True and listed() == [CHILD]
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda publisher=None: True)  # a running loop
+    assert task_close.close_expired_response(CHILD, token).status_code == 200 and listed() == []
 
 
 def test_an_unread_close_outcome_answers_retry_never_closed_or_nothing_closed(env, monkeypatch):

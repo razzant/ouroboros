@@ -205,17 +205,14 @@ TEST_SECONDS = 120
 
 def test_session(name: str, harness: str, *, store: str = "", principal: str = "",
                  wait_sec: float = TEST_SECONDS + 30) -> Dict[str, Any]:
-    """Add engine's "Run a test session": one tiny read-only session of ``harness`` on that engine through the
-    ordinary remote start (its engine must keep a deadline; the owner's trust is this request's own, bound to the
-    ``store`` and ``principal`` its check proved: another identity refuses, ``remote_engines.admit_new_work``), a short
-    deadline, then its answer or why there is none. It spends that account's quota, recorded like any start's. No
-    queue task is made: it is its own non-task operation named by its invocation, and its start intent, phases,
-    binding and settlement are the installation's own custody, where the orphan sweep reads, settles and, after Panic,
-    stops its run; only its one-file copy lives apart (``state/remote_engines/<name>/test-session``). A start whose
-    answer is lost stays pending, watched on its store; one accepted whose end is not read here stays an open run
-    there, read, settled and, after Panic, stopped by that sweep; its permission ends only once its end is known. Its
-    one-file copy goes here; a claimed start's proven refusal leaves its permission and staged copy to ordinary
-    maintenance. ``host_copy`` names a confirmed removal or where a copy may remain."""
+    """Run one short, read-only session and return its answer or why there is none. The ordinary remote start
+    requires a deadline and spends and records quota. Trust covers only this request and the checked ``store``
+    and ``principal`` (``remote_engines.admit_new_work``). The invocation owns the operation without a queue task.
+    Only its one-file copy lives apart (``state/remote_engines/<name>/test-session``). This installation keeps the
+    intent, phases, binding and settlement: the orphan sweep watches unanswered starts on their store, settles open
+    runs and stops them after Panic. Permission lasts until the end is known. A proved refusal of a claimed start
+    leaves permission and copy to maintenance. ``host_copy`` names a confirmed removal or where a copy may remain."""
+    import os
     import pathlib
     import shutil
     import subprocess
@@ -227,8 +224,10 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     from ouroboros.delegate_custody import TERMINAL_STATES  # the engine's own terminal words
     from ouroboros.delegate_engine_claims import armed, start_claim_policy
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.git_selection import without_repository_overrides
     from ouroboros.owner_pause import OwnerPauseRefused, run_operation
     from ouroboros.usage_accounting import UsageScope, usage_scope
+    from ouroboros.workspace_admission import package_git_env
 
     invocation = f"test-{uuid.uuid4().hex[:12]}"
     data = pathlib.Path(config.DATA_DIR)  # the installation's one custody root: intent, phases, binding, settlement
@@ -238,10 +237,11 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     try:
         copy.mkdir(parents=True, exist_ok=True)
         (copy / "README.md").write_text("Ouroboros connection test.\n", encoding="utf-8")
+        env = package_git_env(copy, without_repository_overrides(os.environ))  # this copy's repository, no inherited one
         for argv in (["git", "init", "-q"], ["git", "add", "-A"],
                      ["git", "-c", "user.name=Ouroboros", "-c", "user.email=ouroboros@localhost", "commit", "-q",
                       "-m", "Connection test"]):
-            subprocess.run(argv, cwd=copy, check=True, capture_output=True, timeout=30)
+            subprocess.run(argv, cwd=copy, env=env, check=True, capture_output=True, timeout=30)
         client = remote_engines.gateway(name, new_work=False)
     except (OSError, subprocess.SubprocessError) as exc:
         shutil.rmtree(copy, ignore_errors=True)

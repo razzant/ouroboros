@@ -15,9 +15,11 @@ engine offers both (``with_cache_options``, ``cache_choices``).
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
-from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, MutableMapping, NamedTuple, Optional
 
 log = logging.getLogger(__name__)
 KEY = "OUROBOROS_CLAUDE_MODEL_SOURCE"
@@ -28,6 +30,7 @@ _PREFIX, _LIFETIME = _CACHE_OPTIONS = ("cachePrefixMessages", "promptCacheTtl") 
 CACHE_OPTIONS_KEY = "cache_options"  # on a call's target: the ones its engine offers for its model
 _MARKED_ROWS_KEY = "_marked_rows"  # the round's scratch there: the wire rows its last ``cachePrefixMessages`` counted
 _ASK_AGAIN_SEC, _ASK_TIMEOUT_SEC = 300.0, 30.0
+_REACH_BLOCKS = 19  # how many content blocks back from a boundary the provider still finds an earlier entry
 _OFFERED: Dict[str, tuple] = {}  # connection -> (engine build, when it was asked, {model id: its cache options})
 
 
@@ -239,10 +242,10 @@ def cache_choices(target: MutableMapping[str, Any], prepared: List[Dict[str, Any
 
     ``cachePrefixMessages`` counts the rows as they go out, system ones included, up to the last one that closes a
     marked prefix, so it is read before the send copy loses its marks. The round's facts, clock and answer follow that
-    row and change with every step. Rows without a mark name no prefix: a retry that must not buy an entry has none
-    (``loop_messages.seal_refused_retry``). Only a copy rebuilt from the round's own stripped rows (a substitution's
-    re-request) keeps the count while it repeats them. ``promptCacheTtl`` is the owner's setting, prefix or no prefix;
-    its ``default`` sends nothing."""
+    row and change with every step. Rows without a mark name no prefix; the program then still writes an entry, at the
+    end of its request, which no later request can read. Only a copy rebuilt from the round's own stripped rows (a
+    substitution's re-request) keeps the count while it repeats them. ``promptCacheTtl`` is the owner's setting, prefix
+    or no prefix; its ``default`` sends nothing."""
     offered, choices = target.get(CACHE_OPTIONS_KEY) or (), {}
     if _PREFIX in offered:
         kept = target.get(_MARKED_ROWS_KEY) or []
@@ -258,6 +261,40 @@ def cache_choices(target: MutableMapping[str, Any], prepared: List[Dict[str, Any
     return choices
 
 
+def _rows_digest(rows: List[Dict[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def keep_within_reach(slot: Any, payload: Mapping[str, Any]) -> None:
+    """Move this request's boundary back to where the provider still finds the entry of the last answered one.
+
+    From a boundary it looks back over ``_REACH_BLOCKS`` content blocks and no further: a round of many tool results
+    put the next boundary past them, and the whole history was written again. A row is one block and each picture in it
+    adds two (the engine's ``recordBlocks``). The rows behind the boundary are written once more by each request until a
+    later boundary, which moves on from here, takes them in. A row that alone is longer than the reach, a rewritten
+    history and a caller without a slot leave the boundary at the newest row."""
+    options, rows = payload["options"], payload["messages"]
+    end, (at, digest) = options.get(_PREFIX) or 0, getattr(slot, "boundary", None) or (0, "")
+    start, room = at, _REACH_BLOCKS
+    while at < end:
+        content = rows[at].get("content")
+        room -= 1 + 2 * sum(isinstance(part, dict) and part.get("type") in ("image_url", "input_image")
+                            for part in (content if isinstance(content, list) else ()))
+        if room < 0:
+            break
+        at += 1
+    if start < at < end and _rows_digest(rows[:start]) == digest:
+        options[_PREFIX] = at
+
+
+def remember_boundary(slot: Any, payload: Mapping[str, Any], result: Mapping[str, Any]) -> None:
+    """An answered request left an entry at its boundary: ``slot`` holds the place and a digest of the rows up to it,
+    through rounds on another model and a kept cold sleep (``start_lease``)."""
+    end = payload["options"].get(_PREFIX)
+    if slot is not None and end and result.get("outcome") == "completed":
+        slot.boundary = (end, _rows_digest(payload["messages"][:end]))
+
+
 def refused_by_size(result: Mapping[str, Any]) -> bool:
     """Whether a started Claude Code step without a reply is its typed ``context_overflow`` (outcome ``incomplete``):
     its CLI compacted a conversation that did not fit and answered the shortened one, which the adapter withholds, or a
@@ -269,6 +306,54 @@ def refused_by_size(result: Mapping[str, Any]) -> bool:
     return (result.get("outcome") == "incomplete" and result.get("message") is None
             and isinstance(route, dict) and route.get("source") == SOURCE_ID
             and isinstance(failure, dict) and failure.get("cause") == "context_overflow")
+
+
+class BegunReply(NamedTuple):
+    """What Claude Code counted as the input of the one reply a refused launch showed, what that reply had grown to, and the
+    window and the longest reply it stated beside them (0: none)."""
+    input: int
+    wrote: int
+    window: int
+    longest: int = 0
+
+
+def begun_reply(result: Mapping[str, Any]) -> Optional[BegunReply]:
+    """The one reading of a size refusal after a reply had begun: the retry, its size and the facts row all use it.
+
+    A launch can hold several provider replies. Its input and its output are then sums, and nothing says which reply a
+    part of them belongs to. So both counts stand only where the whole input is that of the first reply, of the model
+    that answered, and the engine told of no other reply and no repeated request: it writes ``providerResponses`` beside
+    the problem only when there was one, and an engine that never does states no first input either. Else nothing is
+    known of the reply, and the refusal goes the ordinary way."""
+    from ouroboros.claudexor_model_recovery import stated_limits
+
+    limits, usage, route = stated_limits(result), result.get("usage"), result.get("route")
+    if (limits is None or not isinstance(usage, dict) or not refused_by_size(result)
+            or "providerResponses" in result["problem"]["context"]):
+        return None
+    counted, wrote = limits.get("firstInputTokens"), usage.get("output_tokens")
+    answered = str(route.get("model") or limits["model"]).removesuffix("[1m]")
+    if (result.get("modelMismatch") or answered != limits["model"].removesuffix("[1m]") or counted is None
+            or counted != usage.get("input_tokens") or type(wrote) is not int or wrote <= 0):
+        return None
+    return BegunReply(counted, wrote, limits["contextWindow"] or 0, limits["maxOutputTokens"] or 0)
+
+
+REPLY_CUT, REPLY_LOST = "its reply was cut off where the window ended", "its whole reply was lost"
+LOST_REPLY_WORDS = ("The model's whole reply was lost: its input of {0.input:,} tokens and the {0.wrote:,} it wrote fit the "
+                    "stated window of {0.window:,} together.")
+
+
+def reply_end(begun: Any) -> str:
+    """How that reply ended, by its two counts and the window stated beside them; "" where one is missing. A reply that ran
+    out of room fills that window. One that fits it had room to end, so what was refused is a further request of the same
+    launch: most likely the model had answered in plain text and was asked for the structured call. One as long as the
+    model writes at most (``longest``) may have stopped there, before a refused request to go on: nothing says how it ended."""
+    if begun is None or not begun.window:
+        return ""
+    if begun.input + begun.wrote >= begun.window:
+        return REPLY_CUT
+    return "" if 0 < begun.longest <= begun.wrote else REPLY_LOST
 
 
 def replied_row(source: str, rows: Any) -> Mapping[str, Any] | None:

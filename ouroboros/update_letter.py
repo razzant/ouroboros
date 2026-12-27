@@ -1491,13 +1491,19 @@ def official_update_projection(
     ``head_sha`` is the HEAD the caller already resolved for its own repository; a
     child worktree that committed reads ``moved_since_check`` for its own tree, which
     is a true statement about that tree, not about the canonical body.
+    An installed package takes no in-app update: who replaces it (``deployment_policy.body_owner``) with ``how``,
+    never an offer a checkout saved in this data before.
     """
     try:
         from ouroboros import get_version
         from ouroboros.config import DATA_DIR
+        from ouroboros.deployment_policy import body_owner, body_status
+        from ouroboros.launch_roots import packaged_body
         from ouroboros.update_qualification import runtime_letter  # the full record: query_data kind update_letter
 
         head = str(head_sha or "")
+        if packaged_body():
+            return {"status": body_owner(), "how": body_status(), "running": {"version": get_version(), "sha": head}}
         if not head or head == "unknown":
             # context.py's own sentinel for a git it could not read. Comparing it with real
             # SHAs would report "moved since check" about a body that has not moved at all.

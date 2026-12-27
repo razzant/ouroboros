@@ -455,7 +455,7 @@ def test_local_basename_identity_uses_resolution_and_never_guesses_a_subfolder(m
 
 @pytest.mark.parametrize('in_worker', [False, True])
 def test_the_serving_artifact_is_the_live_launch_not_the_saved_settings(monkeypatch, in_worker):
-    from ouroboros import local_model, platform_layer, server_process
+    from ouroboros import local_model, local_model_launch, platform_layer, server_process
 
     manager = local_model.LocalModelManager()
     actual = {'model_path': '/models/a b.gguf', 'port': 8766}
@@ -466,7 +466,8 @@ def test_the_serving_artifact_is_the_live_launch_not_the_saved_settings(monkeypa
     monkeypatch.setattr(server_process, 'read_service_bindings', lambda root: published)
     monkeypatch.setattr(server_process, 'service_binding_is_live', lambda binding: binding['pid'] == 42)
     monkeypatch.setattr(platform_layer, 'process_command', lambda pid: (
-        'python -m ouroboros.local_model_server --model /models/a b.gguf --port 8766 --n_gpu_layers 0 --n_ctx 4096'))
+        f'python {local_model_launch.RUN_OWN_MODULE} ouroboros.local_model_server'
+        ' --model /models/a b.gguf --port 8766 --n_gpu_layers 0 --n_ctx 4096'))
     assert manager.serving_artifact() == {}
     manager._proc, manager._status = SimpleNamespace(poll=lambda: None, pid=42), 'ready'
     manager._model_path = actual['model_path']

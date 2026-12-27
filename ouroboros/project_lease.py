@@ -45,8 +45,9 @@ _FILE_IDS = "_folder_file_ids"  # in memory only; not a queue/restore authority
 
 def note_serving_body(repo_dir: Any) -> str:
     """The folder body work in place shares, read once per process outside the queue lock: the serving checkout
-    ``repo_dir``, spelled as admission spells a folder, when Git reads it as no working tree at all (a wheel or
-    image install edits it in place), else ``""`` (a Git body: its roots author task-owned candidates). A refused or
+    ``repo_dir``, spelled as admission spells a folder, when Git reads it as no working tree at all (an image without
+    Git edits it in place), else ``""`` (a Git body: its roots author task-owned candidates; an installed package: no
+    one edits it). A refused or
     failed probe is unknown, so not in place. The supervisor reads it where it learns its checkout (``workers.init``);
     a worker at its first lane read (``native_task_wait.tree_folder_waits``). Later calls keep the first reading."""
     if _SERVING_BODY[0] is None and repo_dir:

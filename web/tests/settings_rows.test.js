@@ -937,6 +937,19 @@ test('a row says when its meta line has no words, drawn so and after every write
     bound.dispose();
 });
 
+test('a repeated Remove still shows the server’s warning about a copy outside Settings', async (t) => {
+    const { server, view } = await start(t, [SECRET], { values: { T_SECRET: '***' } });
+    t.after(() => view.bound.dispose());
+    const message = 'A checkout still has a copy.';
+    server.values.T_SECRET = '';
+    server.answers.push(() => response({ status: 'saved', no_changes: true, changes: {}, warnings: [message] }));
+    const outcome = await commitSetting(SECRET, '', { confirmed: true });
+    const line = outcomeLine(SECRET, outcome);
+    assert.deepEqual(server.posts, [{ T_SECRET: '' }]);
+    assert.deepEqual([line.tone, line.note, line.undo], ['warn', message, false]);
+    assert.equal(outcomeLine(SECRET, { state: 'unchanged' }), null);
+});
+
 test('a write that waits for a restart says why its line is yellow, with a receipt or without one', () => {
     assert.deepEqual(outcomeLine(ACCESS, { state: 'saved', effect: 'restart' }), { text: 'Saved · applies after restart', tone: 'warn', undo: false, note: '', details: '' });
     assert.deepEqual(outcomeLine(ACCESS, { state: 'saved', effect: 'restart', old: 'light' }).text, 'Saved · applies after restart');

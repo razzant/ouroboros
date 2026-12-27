@@ -1170,6 +1170,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     checked_target_sha: str
     from_cache: bool
     managed_by_deployment: str  # its administrator replaces the serving program: why in-app updates refuse
+    packaged_installation: str  # its package installer does (``uv tool upgrade``), outside Ouroboros: the same
 
 
 class CommandRequest(TypedDict):

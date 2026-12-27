@@ -18,6 +18,7 @@ from ouroboros.shell_parse import VERIFY_RUN_KINDS, verify_run_kind
 
 from ouroboros.tools.arg_feedback import (
     arg_name_hints,
+    full_row_arguments,
     missing_public_params,
     shown_arg_name,
 )
@@ -532,6 +533,8 @@ def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ct
         inspect.signature(entry.handler).bind(object(), **args)
     except TypeError:
         return _format_bind_failure(entry, args, registry)
+    if (refusal := full_row_arguments(ctx, entry.name, args)) is not None:
+        return refusal
     if entry.name == "verify_and_record":
         from ouroboros.tools.verify import verify_command_argument_error
 
@@ -612,6 +615,11 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
         repository = str(args.get("repository") or ".")
         selected = _one(repository)
         repo = selected.target_path
+        from ouroboros.launch_roots import packaged_body
+
+        if packaged_body(repo):  # Git there would answer for whatever repository the library lies in
+            raise ValueError("this installation runs Ouroboros from a Python package, which has no Git history: read its "
+                             "files with read_file(root='system_repo'); history needs a source checkout.")
         if not repo.is_dir() or (args.get("repository") and not (repo / ".git").exists()):
             seen = ("there is no such folder" if not repo.exists() else "that is not a folder" if not repo.is_dir() else
                     "that folder holds no .git of its own; status, diff, log and show take such a folder as path")
@@ -672,23 +680,33 @@ def _binding_set_targets_system_repo(ctx: Any, binding: Any) -> bool:
     return bool(items) and any(_registry().binding_targets_system_repo(ctx, item) for item in items)
 
 
-def serving_body_refusal(ctx: Any, binding: Any, *, intrinsic: bool) -> str:
-    """A managed deployment's refusal of a repository mutation that lands in the serving checkout itself
-    (``deployment_policy.body_replacement_refusal``): an edit there or a moved HEAD reaches the program at its next
-    restart. A bound body candidate, an isolated child's worktree and every other workspace answer "", as does an
-    unmanaged install. ``intrinsic`` tools act on the context's own body root (the candidate, when one is bound)."""
+def serving_body_refusal(ctx: Any, binding: Any, name: str, *, intrinsic: bool) -> tuple[str, ...]:
+    """``(code, words)`` of the body owner's refusal (a managed deployment, an installed package) of the repository
+    mutation ``name`` that lands in the serving checkout itself (``deployment_policy.body_replacement_refusal``): an edit
+    there or a moved HEAD reaches the program at its next restart. A bound body candidate, an isolated child's worktree
+    and every other workspace answer ``()``, as does an install that owns its checkout. ``intrinsic`` tools act on the
+    context's own body root (the candidate, when one is bound)."""
     from ouroboros.body_candidate import serving_repo_dir_for
-    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.deployment_policy import PACKAGED_BODY, body_owner, body_replacement_refusal
+    from ouroboros.launch_roots import packaged_body
     from ouroboros.tool_access import path_is_relative_to
 
     refusal = body_replacement_refusal()
     if not refusal:
-        return ""
+        return ()
     serving = serving_repo_dir_for(ctx).resolve(strict=False)
     items = () if intrinsic else _binding_items(binding)
     targets = [item.repository_path or item.target_path for item in items] or [system_repo_dir_for(ctx)]
-    return refusal if any(path_is_relative_to(pathlib.Path(target).resolve(strict=False), serving)
-                          for target in targets) else ""
+    if not any(path_is_relative_to(pathlib.Path(target).resolve(strict=False), serving) for target in targets):
+        return ()
+    if body_owner() == PACKAGED_BODY:
+        return "PACKAGED_INSTALLATION", f"{name!r} would change the installed program. {refusal}"
+    # An administrator's package is a library too: no body candidate is made of it (``body_candidate``).
+    changed, elsewhere = (("installed program", "a separate source checkout") if packaged_body() else
+                          ("serving checkout", "a body candidate or another workspace"))
+    return "MANAGED_BY_DEPLOYMENT", (
+        f"{name!r} would change the {changed}. {refusal} Author the change in {elsewhere}; it reaches this "
+        "installation only through its administrator.")
 
 
 def required_extension_refusal(binding: Any) -> str:

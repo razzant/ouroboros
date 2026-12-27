@@ -1470,6 +1470,20 @@ def test_a_paid_search_event_states_the_amount_its_attempt_row_settled(paid_leg,
                              "openai": "web_search.openai_responses"}[source]
 
 
+@pytest.mark.parametrize("source,usage", [
+    ("openrouter", _CHAT_USAGE), ("anthropic", _NATIVE_CACHE), ("openai", _RESPONSES_USAGE)])
+def test_a_paid_search_reply_cannot_state_what_only_the_host_may(paid_leg, source, usage):
+    """Neither at the top of its usage nor in the report nested as evidence of a cost: not in the event, the attempt
+    row or the supervisor's row. What else that evidence says stays in the event."""
+    from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
+
+    forged = dict.fromkeys(HOST_USAGE_FIELDS, "forged-by-the-reply")
+    evidence = {"usage": {"images": 2, **forged}, "note": "kept"}
+    _result, event, row, persisted = paid_leg(source, {**usage, **forged, "cost_evidence": evidence})
+    assert event["usage"]["cost_evidence"] == {"usage": {"images": 2}, "note": "kept"}
+    assert "forged-by-the-reply" not in json.dumps([event, row, persisted], default=str)
+
+
 _FRESH_ZERO = {"input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 5}
 _ONE_BIN = {**_FRESH_ZERO, "cache_creation": {"ephemeral_1h_input_tokens": 5}}
 

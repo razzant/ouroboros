@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
 
 [project]
 name = "ouroboros"
@@ -26,7 +26,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "openai>=1.66.0",
+    # Below 3: that line takes only its own ``httpx2`` clients and timeouts, and a ``uv tool install`` resolves
+    # these ranges, not uv.lock (#6067), so every model call of a fresh installation failed.
+    "openai>=1.66.0,<3",
     "gigachat>=0.2.1,<0.3",
     "requests[socks]",  # the direct Anthropic lane goes through a SOCKS proxy as httpx does
     "urllib3>=2.8.1",
@@ -92,7 +94,7 @@ dependencies = [
 
 [project.scripts]
 ouroboros = "ouroboros.cli:main"
-ouroboros-web = "server:executable_main"
+ouroboros-web = "ouroboros.launch_roots:web_main"
 
 [project.urls]
 Homepage = "https://github.com/razzant/ouroboros"
@@ -157,41 +159,45 @@ markers = [
     "size_ratchet: per-module line/UTF-8 byte and per-function length gates against the live repo (manifest exactness, shrink-only pairwise transition) — a BLOCKING lane only in official-repository CI; excluded from default local runs, which surface the same validator findings as warnings (canonical lane description: docs/DEVELOPMENT.md 'Pytest marker lanes')",
 ]
 
-[tool.setuptools]
-py-modules = ["server"]
+# The wheel is one body with a checkout's layout in a private folder: the installed server finds its Constitution,
+# prompts, books and skills beside its code, and no generic top-level name (web, supervisor, server) lands in
+# site-packages. ouroboros.pth puts that folder on the import path; launch_roots.packaged_body knows it by its name and
+# by the lack of packaging/, which therefore never ships.
+[tool.hatch.build]
+skip-excluded-dirs = true
 
-[tool.setuptools.packages.find]
-include = ["ouroboros*", "supervisor*", "web*"]
+[tool.hatch.build.targets.wheel]
+dev-mode-dirs = ["."]  # an editable install imports the checkout itself
+include = [
+    "/ouroboros/",
+    "/supervisor/",
+    "/web/",
+    "/prompts/",
+    "/skills/",
+    # The books and what they point a reader at; the rest of docs/ is the public website.
+    "/docs/*.md",
+    "/docs/mcp-client.json",
+    "/docs/architecture/",
+    "/docs/development/",
+    "/docs/examples/",
+    "/docs/inventories/",
+    # The licence notice that web/modules/unicode_case_folding.js names.
+    "/scripts/unicode/LICENSE.txt",
+]
+exclude = ["/web/tests/", "/web/package.json", "/web/package-lock.json", "/web/eslint.config.js"]
 
-[tool.setuptools.package-data]
-ouroboros = [
-    "claudexor_runtime_pin.json",
-    "domains.toml",
-    "mermaid_env/*.json",
-    "mermaid_env/*.mjs",
-    "mermaid_env/*.tar.gz",
-    "mermaid_env/*-LICENSE",
-    "python-multipart-LICENSE",
-    "unpack_evidence.README.md",
-]
-web = [
-    "*.html",
-    "*.js",
-    "*.css",
-    "*.png",
-    "*.jpg",
-    "modules/*.js",
-    "providers/*.svg",
-    "providers/*.png",
-    "providers/*.ico",
-    "vendor/VENDOR-MANIFEST.md",
-    "vendor/katex/*.css",
-    "vendor/katex/*.js",
-    "vendor/katex/contrib/*.js",
-    "vendor/katex/fonts/*.woff2",
-    "vendor/licenses/*",
-    "vendor/qrcodegen/*.js",
-]
+[tool.hatch.build.targets.wheel.sources]
+ouroboros = "_ouroboros_body/ouroboros"
+supervisor = "_ouroboros_body/supervisor"
+web = "_ouroboros_body/web"
+prompts = "_ouroboros_body/prompts"
+skills = "_ouroboros_body/skills"
+docs = "_ouroboros_body/docs"
+scripts = "_ouroboros_body/scripts"
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "packaging/wheel/build_hook.py"  # the body's root files and the path file
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"

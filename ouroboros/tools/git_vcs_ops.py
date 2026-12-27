@@ -913,8 +913,8 @@ def _revert_commit(
         full_sha = _git().run_cmd(
             ["git", "rev-parse", "--verify", sha], cwd=repo_dir,
         ).strip()
-    except Exception:
-        return _vcs_result(f"⚠️ REVERT_ERROR: Commit '{sha}' not found.", binding)
+    except Exception as e:
+        return _vcs_result(f"⚠️ REVERT_ERROR: Commit '{sha}' not found. {_sanitize_git_error(str(e))}", binding)
     try:
         parents = _git().run_cmd(
             ["git", "rev-list", "--parents", "-1", full_sha], cwd=repo_dir,

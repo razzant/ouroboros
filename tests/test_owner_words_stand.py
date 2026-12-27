@@ -298,6 +298,24 @@ def test_a_telling_over_their_words_alone_stands_beside_them_and_a_page_says_why
     assert not ChronicleStore(tmp_path).publish_telling(room_id="1", text="x", author=shared.MIND).ok
 
 
+def test_a_telling_that_takes_nothing_says_so_and_names_what_holds_the_rest(tmp_path):
+    """A telling took a stretch and left a message of my human's open in it. The same stretch told once more has nothing
+    left to take and stands beside that message alone. Whether it tells a new matter or the told one again is mine to
+    judge, so it is written; its receipt says that it takes the place of nothing and names the telling over the rest."""
+    _install(tmp_path)
+    rows = [say(tmp_path, 30, "the hull is on the stocks", direction="out", task_id="boat0001", root_task_id="boat0001"),
+            say(tmp_path, 31, "paint it red"), say(tmp_path, 32, "painted", direction="out", task_id="boat0001",
+                                                   root_task_id="boat0001")]
+    ctx, over = ctx_for(tmp_path, "close001"), [span(rows[0], rows[2])]
+    read_rows(ctx, 1, rows[0], rows[2])
+    first, again = tell(ctx, text="The hull is painted.", over=over), tell(ctx, text="The hull, told once more.", over=over)
+    assert (first["rows"], again["rows"]) == (2, 0) and sha(rows[1]) in open_in(tmp_path)
+    assert "it takes the place of nothing" not in first["effect"]
+    said = again["effect"].split("\n")
+    assert said[0].endswith("; 0 records by room: none; it takes the place of nothing")
+    assert f"2 rows of room 1 under 1 record: {first['node_id']}; every run of them: " in said[1]
+
+
 def shared_message(root, alpha):
     """One message of my human's in Main that opened work of Project alpha, so it stands in both rooms."""
     from ouroboros.project_dialogue import build_owner_message_ref
@@ -649,7 +667,8 @@ def test_a_whole_quote_is_kept_wherever_its_message_still_looks_open(tmp_path, w
         assert sha(his) not in open_in(tmp_path, alpha)
     read(ctx, call_id="lower", node_id=lower)
     top = tell(ctx, text="All of it.", over=[lower], **taking)["node_id"]
-    assert f"- kept quote (human, {_addr(his)}): {words}" in block(story_of(tmp_path)[1], top)
+    asked = "; to my question «Publish it?»" if where == "moved to a project" else ""  # an answer on a card says to what
+    assert f"- kept quote (human, {_addr(his)}{asked}): {words}" in block(story_of(tmp_path)[1], top)
 
 
 @pytest.mark.parametrize("stands", [True, False])
@@ -715,8 +734,8 @@ def test_nothing_closed_before_the_rule_comes_back_through_a_record_without_it(t
 
 # --- what a start asks for -------------------------------------------------------------------------------------------
 
-def test_a_room_of_their_words_alone_owes_no_page_and_the_floor_says_how_they_leave(tmp_path):
-    from ouroboros import memory_form_facts as facts, memory_view_conversation_forms as forms
+def test_a_room_of_their_words_alone_owes_no_page(tmp_path):
+    from ouroboros import memory_view_conversation_forms as forms
 
     rooms, _rows = _install(tmp_path)
     alpha = rooms["alpha"]
@@ -735,8 +754,6 @@ def test_a_room_of_their_words_alone_owes_no_page_and_the_floor_says_how_they_le
     read(ctx, call_id="all", room_id=str(alpha), rows=True, **{"from": format_address(first), "to": _addr(mine)})
     assert tell(ctx, text="The hull is dry.", room_id=str(alpha), over=[{"room_id": str(alpha), "to": _addr(mine)}])["ok"]
     assert owes() == ([], [[], []])  # theirs alone: nothing a page could take
-    held = {"tokens": {"owner words in other rooms": 9}, "without_lead": {}, "counts": {}, "largest": []}
-    assert "each whole until I quote it whole or name it as told" in facts.holding_lines(held)[0]
 
 
 def test_a_rebuilt_index_holds_the_same_open_rows_and_the_same_story(tmp_path):

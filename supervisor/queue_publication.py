@@ -1,4 +1,4 @@
-"""Queue publication by revision: transitions under Q, documents outside it.
+"""Writes the queue of tasks to state/queue_snapshot.json, state/queue_dispatch.json and state/queue.alive.
 
 Every queue transition marks the publication dirty under Q (``persist_queue_snapshot``: one revision bump,
 no bytes). ONE publisher, the supervisor tick (``publish_queue_changes``), captures the rows under Q when the

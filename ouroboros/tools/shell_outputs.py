@@ -117,7 +117,7 @@ def _protected_output_source_reason(
         if is_protected_runtime_path(rel):
             return f"protected repo output {rel} is not a deliverable artifact"
         if judge_changes and label in {"active_workspace", "system_repo"} and not _changed_path_covers(rel, changed_paths):
-            return f"unchanged repo output {rel} is not a generated deliverable"
+            return f"repo output {rel} is not a generated deliverable: Git did not list it as changed"
 
     try:
         drive = pathlib.Path(getattr(ctx, "drive_root")).resolve(strict=False)
