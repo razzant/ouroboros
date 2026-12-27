@@ -1462,7 +1462,7 @@ export function createChatInstance({
         });
     }
 
-    let returned = false, cardHide = 0;
+    let returned = false, cardHide = 0, whole = isMain;
     // A card read paints within the visit that asked, while the room shows; before the page's first open, initial
     // hydration paints as it lands (hidden, it parks for the show).
     function captureCardVisit() {
@@ -1481,8 +1481,8 @@ export function createChatInstance({
         reading.shown();
         const opened = held.replay(() => withHistoryRoomUpdate(() => {
             const replayed = chatMedia.replayCards(captureCardVisit(),
-                () => ws.release?.(back && (!isMain || !coverageCurrent()), draw => replayTimelines(draw, noteHistoryActivity), toolGaps.mark),
-                { refresh: isMain && back });
+                () => ws.release?.(back && (!whole || !coverageCurrent()), draw => replayTimelines(draw, noteHistoryActivity), toolGaps.mark),
+                { refresh: whole && back });
             drawOwedTimelines();
             return replayed;
         }), back, showEvent);
@@ -3303,32 +3303,34 @@ export function createChatInstance({
         archiveOpen: () => archive?.active,
         // An unfinished send or draft keeps the room even if its project goes away (room_retire.js).
         hasPendingWork: () => composer.hasPendingWork() || unconfirmed.count > 0,
-        // Cover closes transient views. Replacement pauses playback. Keep staged files.
-        closeTransient: (pause) => { archive?.close(); roomWork?.leave(); keepPlace(); chatMedia.closeTransient(pause); closeWindowPreviews(liveCardRecords);
+        // Under a place what lies over the app closes; under a room, all transient views. Replacement pauses playback.
+        closeOver: () => { archive?.close(); chatMedia.closeTransient(); },
+        closeTransient: (pause) => { archive?.close(); if (!leaving) roomWork?.leave(); keepPlace(); chatMedia.closeTransient(pause); closeWindowPreviews(liveCardRecords);
             historyControls.hideNotice(); taskMaps.closeLists(); },
-        // Main keeps its live frames; a Project keeps only pending rows and their save receipts while away.
-        keeps: isMain ? held : held.pending,
+        // Away: the `whole` stream if only covered, else a Project's `pending` rows.
+        keeps: held,
         back: (showEvent) => { if (ws.holding) { returned = true; if (!document.hidden) present(showEvent); } },
-        leave: () => {
-            if (leaving) return;
+        leave: (under) => {
+            if (leaving) return void (under || (roomReturn.left(whole = false), rowSleep.destroy(), replies.search.close()));
             rowReceipts.suspend();
             modelWaits.roomSnapshot(null);
             roomProfile.left();  // copies shown on the core's word leave the feed, kept (chat_preview.js)
-            roomReturn.left(isMain);
+            roomReturn.left(whole = isMain || Boolean(under));
             // Leaving during an outage can miss the readiness reset. Keep the boot read before the first open.
             if (!wsUp() && ws.previouslyConnected?.()) hostStart.forget();
-            roomWork?.leave(); keepPlace(); leaving = true; looks.wake(); held.owed(); chatDecision.look(true); looks.reset(); visit += 1; historyControls.hideNotice();
-            closeWindowPreviews(liveCardRecords);
+            if (under !== 'place') roomWork?.leave();
+            keepPlace(); leaving = true; looks.wake(); held.owed(); chatDecision.look(true); looks.reset(); visit += 1; historyControls.hideNotice();
             readReceipt.cancel(); historyReadAbort?.abort(); historyResyncScheduler.cancel();
             if (historyPager.suspend() || historySyncPromise) asked ||= { reason: 'resume' };
-            if (isMain) rowSleep.suspend(); else rowSleep.destroy();
-            chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close(); taskMaps.closeLists();
+            if (whole) rowSleep.suspend(); else rowSleep.destroy();
+            chatResizeObserver?.disconnect(); reviewHydrator.suspend(); taskMaps.closeLists();
+            if (under !== 'place') { closeWindowPreviews(liveCardRecords); replies.search.close(); }
             reading.suspend();
         },
         stay: () => {
             if (!leaving || destroyed) return;
             leaving = false;
-            if (isMain) rowSleep.resume(); else rowSleep = createRowSleep({ feed: messagesDiv, onRestyle: () => reading.reflow() });
+            if (whole) rowSleep.resume(); else rowSleep = createRowSleep({ feed: messagesDiv, onRestyle: () => reading.reflow() });
             installChatResizeObservers();
             if (!ws.holding && !document.hidden) { reviewHydrator.resume(); drawOwedTimelines(); }
             if (outageAway) { const doubted = outageAway; outageAway = null; showOutage(doubted); }

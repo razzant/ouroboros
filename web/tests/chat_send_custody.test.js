@@ -182,7 +182,8 @@ function makeRoom(t, { chatId = 2, asPanel = true, initialOnline = true, afterCu
         setDefault: (body) => { defaultBody = body; },
         disconnect() { connected = false; rawWs.ws.readyState = 3; rawWs.emit('close'); },
         reconnect() { connected = true; opened = true; rawWs.ws.readyState = 1; rawWs.emit('open', { previouslyConnected: true }); },
-        hide() { globalThis.document.hidden = true; rooms.suspend(instance, true); },
+        // The room hears nothing meanwhile: left, not only covered (room_retire.js `leave`).
+        hide() { globalThis.document.hidden = true; rooms.suspend(instance, ''); },
         show() { globalThis.document.hidden = false; rooms.restore(instance); },
     };
 }

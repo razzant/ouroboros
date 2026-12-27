@@ -43,10 +43,11 @@ function pageSocket() {
 }
 
 function fixture({ detail = null, chatId = 7, observeDocument = false } = {}) {
-    const reads = [];
+    const reads = [], asked = [];
     let history = { messages: [], window: { complete: true } };
     const env = installDom(async (url) => {
         const path = String(url);
+        if (path.startsWith('/api/chat/history')) asked.push(path);
         if (path.startsWith('/api/tasks/') && detail) return new Promise((resolve) => reads.push(resolve));
         return { ok: true, json: async () => (path.startsWith('/api/chat/history')
             ? { profile_scope: PREVIEW_SCOPE, ...await history }
@@ -78,7 +79,7 @@ function fixture({ detail = null, chatId = 7, observeDocument = false } = {}) {
     const actions = (node) => (node?.querySelectorAll('.msg-pending') || [])
         .flatMap((note) => note.children.filter((child) => child.tagName === 'BUTTON')).map((button) => button.textContent);
     return {
-        instance, socket, rooms, messages, bubbleOf, actions, reads,
+        instance, socket, rooms, messages, bubbleOf, actions, reads, asked,
         async send(text) {
             document.byId.get('chat-input').value = text;
             for (const fn of document.byId.get('chat-send').listeners.get('click')) fn();
@@ -86,6 +87,9 @@ function fixture({ detail = null, chatId = 7, observeDocument = false } = {}) {
             return socket.sent.at(-1).frame.client_message_id;
         },
         away() { rooms.putAway('p1'); },
+        // Under a phone's open place the room stays in its place on screen (app.js): only covered, then uncovered.
+        cover() { rooms.suspend(instance, 'place'); },
+        async uncover() { rooms.restore(instance); await settle(); },
         async back() { instance.page.hidden = false; rooms.show('p1'); await settle(); },
         close() { instance.destroy(); restoreDom(env.prior); },
     };
@@ -215,6 +219,46 @@ test('a room away draws no status when another room\'s send is written; back, it
 
 const speech = (chatId, n, content, extra = {}) => ({ role: 'assistant', chat_id: chatId,
     content, ts: TS, row_address: `row:${chatId}@${TS}#${String(n).padStart(12, '0')}`, ...extra });
+
+// A place opens over the room that stays under it: a Project resting so keeps every delivery, as Main does, and draws them
+// the moment it is uncovered with no read of its history; one another room replaced reads what it missed, also when it
+// rested under a place until then.
+test('a Project only covered draws nothing meanwhile and all of it back, unread from the server; one left reads its history', async () => {
+    for (const [leave, back, kept] of [[['cover'], 'uncover', true], [['away'], 'back', false], [['cover', 'away'], 'back', false]]) {
+        const f = fixture(), how = `${leave.join(', ')}, then ${back}`;
+        try {
+            await f.instance.refreshHistory({ revision: 1 }); await settle();
+            const drawn = () => f.messages.children.filter((node) => /while it was away/.test(node.innerHTML)).length;
+            for (const [n, step] of leave.entries()) {
+                f[step]();
+                if (!n) { f.asked.length = 0; f.socket.fire('chat', speech(7, 1, 'first while it was away')); }
+            }
+            f.socket.fire('chat', speech(7, 2, 'second while it was away'));
+            await settle();
+            assert.deepEqual([f.instance.ws.paused, drawn(), f.asked.length], [true, 0, 0], `${how}: still`);
+            await f[back]();
+            assert.deepEqual([f.instance.ws.paused, f.asked.length > 0], [false, !kept], how);
+            if (kept) assert.equal(drawn(), 2, how);
+        } finally { f.close(); }
+    }
+});
+
+// What the owner had open in a room stands as he left it once the place over it has closed; only what lies over the whole
+// app closes, and a room really left ends its search as before.
+test('Find stays open with its words under a place, resting or not, and closes when the room is really left', async () => {
+    for (const [steps, back, stays] of [[['closeOver'], null, true], [['closeOver', 'cover'], 'uncover', true], [['cover', 'away'], 'back', false], [['away'], 'back', false]]) {
+        const f = fixture(), how = steps.join(', ');
+        try {
+            await f.instance.refreshHistory({ revision: 1 }); await settle();
+            f.instance.search.open();
+            const search = f.instance.search.cover();
+            assert.ok(search, 'the search is open');
+            for (const step of steps) if (step === 'closeOver') f.instance.closeOver(); else f[step]();
+            if (back) await f[back]();
+            assert.equal(f.instance.search.cover(), stays ? search : null, how);
+        } finally { f.close(); }
+    }
+});
 
 // Main's actual shell listener (app.js) beside the room's own (chat.js), as one window change dispatches both.
 function mainVisibility(f) {
