@@ -353,7 +353,7 @@ def test_the_full_breakdown_keeps_all_time_beside_its_own_total(install, monkeyp
 
 def test_every_sentence_names_the_limit_that_can_be_raised(install):
     """Without a monthly sum each is today's text to the letter; with one nobody is sent to the total."""
-    from ouroboros import budget_pause, consciousness_hold, host_notice, task_pacing, work_stop
+    from ouroboros import budget_pause, consciousness_hold, host_notice, pause_notices, task_pacing, work_stop
     from ouroboros.tools.review_helpers import review_wave_binding_fence
 
     ceiling = task_pacing.CostCeiling(state=task_pacing.COST_CEILING_DISABLED)
@@ -366,6 +366,7 @@ def test_every_sentence_names_the_limit_that_can_be_raised(install):
             "resume": work_stop.resume_outcome({"ok": False, "error": "budget_still_exhausted"})["message"],
             "tariff": work_stop.resume_outcome({"ok": False, "error": "tariff_reading"})["message"],
             "held": consciousness_hold.held_sentence({"cause": "total_budget"}),
+            "stopped": pause_notices.notice_text({"reason": "budget"}),
             "wrapup": task_pacing.wrapup_last_fit_text(1.0, ceiling, 0.5),
             "beside": task_pacing.wrapup_last_fit_text(1.0, task_pacing.CostCeiling(state="active", root_cap_usd=2.0), 9.0),
             "review": review_wave_binding_fence(wave),
@@ -383,6 +384,7 @@ def test_every_sentence_names_the_limit_that_can_be_raised(install):
                   "Resume again in a moment.",
         "held": ("Its own wake-up stopped when the total budget was spent.",
                  "Raising Total budget alone resumes nothing. Stop now ends it and frees the clock for its next check."),
+        "stopped": "The task paused because of its budget limit. Its work is retained. Use Resume on the task when available.",
         "wrapup": "The shared Total budget is nearly used up: $0.50 left across all tasks. This task's tree spent $1.00. One "
                   "wrap-up call still fits and another work call of this size would not, so the task is finishing now with its "
                   "best current answer. Raise Total budget in Dashboard → Costs.",
@@ -397,10 +399,16 @@ def test_every_sentence_names_the_limit_that_can_be_raised(install):
     assert month["turn"] == "The monthly limit is reached, so this turn did not start. Raise the limit for each month in Dashboard → Costs."
     assert month["notice"] == {"code": "budget_exhausted", "step": "raise_monthly_limit",
                                "details": "setting: OUROBOROS_MONTHLY_BUDGET_USD"}
-    assert month["resume"] == "Resume refused: the monthly limit is reached; raise it, then press Resume."
+    assert month["resume"] == "Resume refused: the monthly limit is reached; raise it in Costs first."
     # The total may have stopped it before the month was set, so the past stop names neither.
     assert month["held"] == ("Its own wake-up stopped when the spending limit was reached.", "Raising the monthly limit alone "
                              "resumes nothing. Stop now ends it and frees the clock for its next check.")
+    # A wake the limit stopped after it was set goes on by itself; without a month the same fact changes nothing.
+    assert consciousness_hold.held_sentence({"cause": "total_budget", "returns_on": "2026-12-31T21:00:00+00:00"}) == (
+        "Its own wake-up stopped when the monthly limit was reached.", "It goes on by itself when the month starts over or you "
+        "raise that limit. Stop now ends it and frees the clock for its next check.")
+    # The chat keeps this row while the card moves on, and a task's own cap leaves the same one: it sends to the card.
+    assert month["stopped"] == "The task paused at a spending limit. Its work is saved, and its card says how it goes on."
     assert month["review"] == ("global budget OUROBOROS_MONTHLY_BUDGET_USD $20.000000, known spend $20.000000 across every task",
                                "raise OUROBOROS_MONTHLY_BUDGET_USD")
     assert "total budget" not in json.dumps(month).lower() and "TOTAL_BUDGET" not in json.dumps(month)
@@ -427,7 +435,9 @@ def test_the_note_under_the_limits_explains_the_one_in_force(install):
     save_limits(install, month=20)
     (note,) = notes()
     assert "The limit for each month covers all work: once the known spend of the month reaches it, new paid calls are" in note
-    assert "Total Budget" not in note and note.endswith(contract._BUDGET_NOTE[-300:])
+    assert "Total Budget" not in note
+    assert note.endswith(contract._BUDGET_NOTE[-300:] + " A task the monthly limit stopped goes on by itself when the month "
+                         "starts over or you raise that limit.")
 
 
 def test_new_sentences_are_known_words_and_the_old_ones_keep_their_place():

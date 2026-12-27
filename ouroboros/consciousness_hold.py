@@ -37,6 +37,9 @@ HELD_WORDS = {
     # The same cause while a monthly sum is the limit (``held_sentence``); the total may have stopped it before that.
     "monthly_limit": ("Its own wake-up stopped when the spending limit was reached.",
                       f"Raising the monthly limit alone resumes nothing. {_FREES}"),
+    # A wake that limit stopped after it was set (the hold's ``returns_on``) needs nobody's press.
+    "monthly_limit_returns": ("Its own wake-up stopped when the monthly limit was reached.",
+                              f"It goes on by itself when the month starts over or you raise that limit. {_FREES}"),
     "per_task_fence": ("Its own wake-up is paused at a spending limit of its own work; its card shows which.",
                        f"Resume once that limit has room. {_FREES}"),
     "sleep": ("Its own wake-up sleeps until what it waits for happens, then goes on by itself; its card shows what.",
@@ -73,7 +76,9 @@ def held_sentence(hold: Any) -> tuple:
         return f"Its own wake-up stopped at its allowance{limit}.", f"{room} {_FREES}"
     from ouroboros.settings_setup_contract import budget_month
 
-    detail, note = HELD_WORDS.get("monthly_limit" if cause == "total_budget" and budget_month() else cause) or HELD_WORDS[""]
+    if cause == "total_budget" and budget_month():
+        cause = "monthly_limit_returns" if hold.get("returns_on") else "monthly_limit"
+    detail, note = HELD_WORDS.get(cause) or HELD_WORDS[""]
     return detail.format(limit=limit), note
 
 
