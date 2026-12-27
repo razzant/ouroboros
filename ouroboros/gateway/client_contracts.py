@@ -180,6 +180,9 @@ class SetupLocalPreset(TypedDict):
     filename: str
     contextLength: int
     chatFormat: str
+    fileGb: float  # the download
+    memoryGb: Optional[float]  # held by a running server as measured at memoryContextLength; null: not measured
+    memoryContextLength: Optional[int]
 
 
 class RetainedTier(TypedDict):
@@ -232,14 +235,27 @@ class SetupInitialState(TypedDict):
 
 
 class SetupConsciousnessOffer(TypedDict):
-    """``setup_bootstrap.consciousness_offer``: the setup's Consciousness step (its words: ``first_run_words``)."""
+    """``setup_bootstrap.consciousness_offer``: the setup's Consciousness switch (its words: ``first_run_words``)."""
 
-    offered: bool  # the next boot mints a first state and setup never completed here; else no step (``stepOrder``)
-    enabled: Optional[bool]  # the control as a state shows it; null on an offered step (the switch starts on) or unknown
+    offered: bool  # the next boot mints a first state and setup never completed here; else no switch
+    enabled: Optional[bool]  # the control as a state shows it; null where offered (the switch starts on) or unknown
     autonomy: Literal["observe", "act", "full"]
-    dailyUsd: float  # rolling-24h recorded-spend allowance; subscription quota is separate
+    dailyUsd: float  # rolling-24h recorded-spend allowance; subscription quota is separate. The Limits step's number starts here; moved, it is sent as OUROBOROS_CONSCIOUSNESS_DAILY_USD, zero included
     maxTasks: int  # how many of its own tasks may run at once; 0 = it starts none
     words: Dict[str, str]  # gloss, off, on, lead, offAway, onAway, subscriptionCost, door, summaryLead (meaning, choice: older pages)
+
+
+class SetupSpendingLimit(TypedDict):
+    """``setup_bootstrap.spending_limit``: the one limit that rules here, for the setup's Limits step."""
+
+    settingKey: str  # the sum goes to Preview and Start under this key
+    period: Literal["month", "total"]
+    value: Optional[float]  # null: no limit rules
+    default: float
+    min: str
+    step: str
+    zone: str  # the zone a ruling month turns in; empty before a month is saved, which takes the saving page's
+    sendUntouched: bool  # a new install: send ``value`` even unedited; elsewhere only an edit is sent
 
 
 class SetupBootstrap(TypedDict):
@@ -256,6 +272,7 @@ class SetupBootstrap(TypedDict):
     contract: SetupContract
     initialState: SetupInitialState
     consciousnessOffer: SetupConsciousnessOffer  # display; the switch's position rides the completion request
+    spendingLimit: SetupSpendingLimit
     deployment: Optional["SettingsDeploymentPolicy"]  # Settings' ``_meta.policy_state.deployment``; null unmanaged
 
 
@@ -1197,7 +1214,7 @@ __all__ = [
     "SetupStep", "SetupProviderField", "SetupKimiEffortProfile", "SetupKimiEffort", "SetupProviderProfile",
     "SetupModelSlot", "SetupModeChoice",
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
-    "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
+    "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupSpendingLimit", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
     "SettingsReadResponse", "MainMemoryBudgetResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",

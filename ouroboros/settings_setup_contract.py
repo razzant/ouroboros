@@ -38,6 +38,7 @@ MONTHLY_BUDGET_KEY = "OUROBOROS_MONTHLY_BUDGET_USD"
 BUDGET_TIMEZONE_KEY = "OUROBOROS_BUDGET_TIMEZONE"
 MONTHLY_BUDGET_SINCE_KEY = "OUROBOROS_MONTHLY_BUDGET_SINCE"
 MONTHLY_BUDGET_RAISED_AT_KEY = "OUROBOROS_MONTHLY_BUDGET_RAISED_AT"
+CONSCIOUSNESS_DAILY_KEY = "OUROBOROS_CONSCIOUSNESS_DAILY_USD"
 MONTHLY_BUDGET_FACTS = (BUDGET_TIMEZONE_KEY, MONTHLY_BUDGET_SINCE_KEY, MONTHLY_BUDGET_RAISED_AT_KEY)
 
 
@@ -245,15 +246,13 @@ for _profile_defaults in _MODEL_DEFAULTS.values():
     _profile_defaults.setdefault("vision", "")
     _profile_defaults.setdefault("safety", "")
 
-# ``railTitle`` names a step in the rail (one short word, so seven fit one line); ``title`` heads the step itself.
+# ``railTitle`` names a step in the rail (one line for all four); ``title`` heads the step itself. Models, their tiers
+# and the agents have no step: setup proposes them, and Settings changes them.
 _STEPS = _rows(("id", "title", "railTitle", "railCopy", "copy", "footer"), (
-    ("accounts", "Connect your accounts", "Accounts", "Subscriptions + API", "Connect Codex to start without an API key, or add an API key or local model. The same account can serve models and agents.", "Add more subscriptions or API access later in Settings → Accounts and keys."),
-    ("models", "Choose models", "Models", "model slots", "Review the visible model defaults derived from your current setup, then edit anything you want before launch.", "Each slot names its source. OpenRouter stays the source for ids such as openai/gpt-5.6-terra; a provider's own key routes that slot straight to the provider."),
-    ("review_mode", "Choose access", "Access", "Reach", "Choose how much access Ouroboros gets.", ""),
-    ("consciousness", "Consciousness", "Consciousness", "When it acts", "", ""),
-    ("skills", "Skills", "Skills", "What it can do", "Ouroboros starts with the ticked skills; clear any you do not want.", "Add or remove skills any time in Extensions."),
-    ("budget", "Review limits", "Limits", "Quota + API budget", "Review subscription quotas and API spending limits.", ""),
-    ("summary", "Review before launch", "Review", "Final check", "Check your choices. Start Ouroboros saves them.", "The same onboarding values remain editable later in Settings."),
+    ("accounts", "Sign in", "Sign in", "", "One plan, one API key or a local model is enough to start.", ""),
+    ("skills", "What I start with", "Skills", "", "Connect your phone, and untick what you don't need.", "Add or remove skills any time in Extensions."),
+    ("budget", "How much may I do?", "Limits", "", "Already set. Change anything, now or later.", ""),
+    ("summary", "This is how I'll work.", "Review", "", "Change any line, or start.", ""),
 ))
 _STEP_ORDER = [step["id"] for step in _STEPS]
 
@@ -460,6 +459,17 @@ def parse_monthly_budget(raw_value: Any) -> Any:
     return amount
 
 
+def parse_consciousness_daily(raw_value: Any) -> Tuple[float | None, str | None]:
+    """What Consciousness may spend in 24 hours. Zero is an answer: it does not wake on its own."""
+    try:
+        value = math.nan if isinstance(raw_value, bool) else float(raw_value)
+    except (TypeError, ValueError, OverflowError):
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        return None, "The daily limit of Consciousness must be a sum in dollars, zero or more."
+    return value, None
+
+
 def secret_provider_setting_keys() -> frozenset:
     """Provider fields whose stored value must never leave the server verbatim.
 
@@ -527,6 +537,26 @@ def local_routing_flags(mode: str, has_local: bool, settings: Mapping[str, Any])
         if item["value"] == mode:
             return tuple(bool(flag) for flag in item["flags"])  # type: ignore[return-value]
     return (False, False, False, False)
+
+
+_LOCAL_MODEL_KEYS = ("LOCAL_MODEL_SOURCE", "LOCAL_MODEL_FILENAME", "LOCAL_MODEL_CHAT_FORMAT")
+
+
+def draft_routing_mode(data: Mapping[str, Any]) -> str:
+    """Which roles a setup draft runs on the local model. One that names neither a routing, nor a local model, nor a Main
+    keeps them where they run; a Main sent without a routing runs on the network, as it always did."""
+    return _string(data.get("LOCAL_ROUTING_MODE")) or (
+        "cloud" if data.get("OUROBOROS_MODEL") or "LOCAL_MODEL_SOURCE" in data else _SAVED_LOCAL_MIX)
+
+
+def draft_local_model(data: Mapping[str, Any], current_settings: Mapping[str, Any]) -> Tuple[Dict[str, str], tuple[bool, ...]]:
+    """``(source, file name and chat format, the roles on it)`` of a setup draft. A draft that does not name the source
+    keeps the saved model; an empty source takes it away."""
+    held = data if "LOCAL_MODEL_SOURCE" in data else {**current_settings, **data}
+    local = {key: _string(held.get(key)) for key in _LOCAL_MODEL_KEYS}
+    if not local["LOCAL_MODEL_SOURCE"]:
+        local = dict.fromkeys(_LOCAL_MODEL_KEYS, "")
+    return local, local_routing_flags(draft_routing_mode(data), bool(local["LOCAL_MODEL_SOURCE"]), current_settings)
 
 
 def model_defaults_for_profile(profile: str) -> dict:
@@ -676,6 +706,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
 
 def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: list | None = None) -> Tuple[dict, str | None]:
     """The fields the wizard authors (the flat provider fields it names, every role), apart from the read it builds on.
+    A field the draft leaves out is kept as saved: a role stays out of the answer, a limit keeps its saved sum, zero too.
 
     Requires a remote key or URL, a local model source, or an agent subscription (a pending connection or
     a selected Claudexor model); a local-only setup must route at least one active
@@ -698,10 +729,8 @@ def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: li
     connections, keys, _typed, error = draft_access(data, current_settings, posted_out=posted_out)
     if error:
         return {}, error
-    local_source = _string(data.get("LOCAL_MODEL_SOURCE"))
-    local_filename = _string(data.get("LOCAL_MODEL_FILENAME"))
-    local_chat_format = _string(data.get("LOCAL_MODEL_CHAT_FORMAT"))
-    local_routing_mode = _string(data.get("LOCAL_ROUTING_MODE")) or "cloud"
+    local, local_roles = draft_local_model(data, current_settings)
+    local_source, local_filename = local["LOCAL_MODEL_SOURCE"], local["LOCAL_MODEL_FILENAME"]
     raw_runtime_mode = _string(data.get("OUROBOROS_RUNTIME_MODE"))
     runtime_mode = raw_runtime_mode.lower() if raw_runtime_mode else _string(current_settings.get("OUROBOROS_RUNTIME_MODE")) or str(SETTINGS_DEFAULTS["OUROBOROS_RUNTIME_MODE"])
 
@@ -714,7 +743,7 @@ def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: li
     has_remote = has_remote or bool(configured_connections({**keys, "OUROBOROS_CONNECTIONS": connections}))
     has_local = bool(local_source)
     if not has_remote and not has_local and not (pending_subscription or selected_subscription):
-        return {}, "Connect Codex, an API provider, or a local model before continuing."
+        return {}, "Connect ChatGPT, an API provider, or a local model before continuing."
     minimax_region = keys.get("MINIMAX_REGION", "").lower()
     if minimax_region and minimax_region not in MINIMAX_REGION_ENDPOINTS:
         return {}, "MiniMax Region must be global_en or cn_zh."
@@ -731,31 +760,39 @@ def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: li
     if runtime_mode not in VALID_RUNTIME_MODES:
         return {}, f"Choose a runtime mode from {sorted(VALID_RUNTIME_MODES)}."
 
-    models = {slot["settingKey"]: _string(data.get(slot["settingKey"])) for slot in _MODEL_SLOTS}
+    models = {slot["settingKey"]: _string(data[slot["settingKey"]]) for slot in _MODEL_SLOTS if slot["settingKey"] in data}
     # Role-model (v6.39): only Main is required. Light/Consciousness fall back to
     # Main when empty, and Fallbacks carries a resilience default (empty = no cross-model
     # fallback) — so the owner is not forced to fill every slot. Mirrors the relaxed
     # onboarding-wizard validateModelsStep.
-    if not models.get("OUROBOROS_MODEL") and not pending_subscription:
+    if not models.get("OUROBOROS_MODEL", _string(current_settings.get("OUROBOROS_MODEL"))) and not pending_subscription:
         return {}, "Confirm the Main model before starting Ouroboros."
     from ouroboros.remote_placement import save_route_error  # where a route may name another computer, as in Settings
 
-    use_local = dict(zip(_ACTIVE_LOCAL_KEYS, local_routing_flags(local_routing_mode, has_local, current_settings)))
+    use_local = dict(zip(_ACTIVE_LOCAL_KEYS, local_roles))
     judged = {**models, **use_local}
     if data.get("OUROBOROS_SUBAGENTS"):
         judged["OUROBOROS_SUBAGENTS"] = data["OUROBOROS_SUBAGENTS"]
     if route_error := save_route_error(judged, current_settings):
         return {}, route_error
 
-    parsed_budget: dict[str, float] = {}
-    for field in _BUDGET_FIELDS:
-        key = field["settingKey"]
-        value, error = parse_budget_setting(key, data.get(key, current_settings.get(key)), use_default_for_blank=True)
-        if error and key not in data:  # a saved limit setup cannot show (0 is none) stood there as the default: that is what was seen
-            value, error = field["default"], None
+    limits: dict[str, Any] = {}
+    for key, field in _BUDGET_FIELDS_BY_KEY.items():
+        if key in data:
+            limits[key], error = parse_budget_setting(key, data[key], use_default_for_blank=True)
+            if error:
+                return {}, error
+        else:  # zero, "no limit", is as saved as any sum
+            limits[key] = field["default"] if current_settings.get(key) in (None, "") else current_settings[key]
+    if MONTHLY_BUDGET_KEY in data:
+        try:
+            limits[MONTHLY_BUDGET_KEY] = parse_monthly_budget(data[MONTHLY_BUDGET_KEY])
+        except ValueError as exc:
+            return {}, str(exc)
+    if CONSCIOUSNESS_DAILY_KEY in data:
+        limits[CONSCIOUSNESS_DAILY_KEY], error = parse_consciousness_daily(data[CONSCIOUSNESS_DAILY_KEY])
         if error:
             return {}, error
-        parsed_budget[key] = float(value)
 
     def _in_force(key: str) -> Any:  # an omitted number keeps the saved one; only an install without one: the default
         saved = current_settings.get(key)  # (owner, 29.11.2026, «Только новое умолчание»; Astra r6 A1)
@@ -769,7 +806,7 @@ def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: li
     except (TypeError, ValueError):
         return {}, "Local model context length and GPU layers must be integers."
 
-    if has_local and not has_remote and not any(use_local.values()):
+    if has_local and not has_remote and not selected_subscription and not any(use_local.values()):
         return {}, "Local-only setups must route at least one model to the local runtime."
 
     prepared = {key: value for key, value in keys.items() if key in data or not value and _string(current_settings.get(key))}
@@ -796,13 +833,11 @@ def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: li
         prepared["OPENAI_API_SURFACE"] = effective["OPENAI_API_SURFACE"]
     if "OUROBOROS_CONNECTIONS" in prepared:
         prepared["OUROBOROS_CONNECTIONS"] = effective["OUROBOROS_CONNECTIONS"]
-    prepared.update(parsed_budget)
+    prepared.update(limits)
     prepared.update({
         "OUROBOROS_RUNTIME_MODE": runtime_mode,
         "OUROBOROS_SKILLS_REPO_PATH": _string(data.get("OUROBOROS_SKILLS_REPO_PATH", current_settings.get("OUROBOROS_SKILLS_REPO_PATH"))),
-        "LOCAL_MODEL_SOURCE": local_source if has_local else "",
-        "LOCAL_MODEL_FILENAME": local_filename if has_local else "",
-        "LOCAL_MODEL_CHAT_FORMAT": local_chat_format if has_local else "",
+        **local,
         **use_local,
     })
     if has_local:  # without a local model its saved window and GPU layers stay as they are (owner, 29.11.2026)

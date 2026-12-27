@@ -3,6 +3,7 @@ saved document, written nowhere. What a finished setup may save is ``settings_se
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Mapping, Optional
 
 from ouroboros.config import SETTINGS_DEFAULTS, retained_tier_fact
@@ -16,8 +17,8 @@ from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
 from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 from ouroboros.settings_integrity import operator_variables, skill_environ
 from ouroboros.settings_setup_contract import (
-    CONNECTIONS_READ_FIELD, ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, _BUDGET_FIELDS,
-    _COMPATIBLE_CONSENT, _MODEL_DEFAULTS, _MODEL_SLOTS, _PROVIDER_FIELDS, _SAVED_LOCAL_MIX, _STEP_ORDER,
+    CONNECTIONS_READ_FIELD, MONTHLY_BUDGET_KEY, ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, _BUDGET_FIELDS,
+    _COMPATIBLE_CONSENT, _MODEL_DEFAULTS, _MODEL_SLOTS, _PROVIDER_FIELDS, _SAVED_LOCAL_MIX, _STEP_ORDER, _monthly_of,
     _saved_local_flags, _string, build_setup_contract, derive_local_routing_mode, derive_provider_profile,
     model_defaults_for_profile, parse_budget_setting, secret_provider_setting_keys, setup_tier_read_token,
 )
@@ -26,12 +27,16 @@ from ouroboros.settings_setup_contract import (
 # layer of four, so a long window costs little memory. Each opens at 80,000 (owner, 29.11.2026): a fresh install's
 # first turn needs about 34K tokens of input beside the reply's room, and the memory guard keeps 20,000 for memory.
 # Measured memory: a Qwen3.5-9B server held 12.7 GB at 80,000 against 12.3 GB at 65,536 (29.11.2026); Qwen3.8-27B
-# held 19.45 GB resident at 65,536; the 35B-A3B is not measured. Their GGUF files need a llama-cpp-python runtime
+# held 19.45 GB resident at 65,536; the 35B-A3B is not measured (``memoryGb`` null). Their GGUF files need a llama-cpp-python runtime
 # from mid-2026 or later (0.3.36 loads the 27B).
 _LOCAL_PRESETS: Dict[str, Dict[str, Any]] = {
-    "qwen35-9b": {"label": "Qwen3.5-9B Q4_K_M (5.7 GB file)", "source": "unsloth/Qwen3.5-9B-GGUF", "filename": "Qwen3.5-9B-Q4_K_M.gguf", "contextLength": 80000, "chatFormat": ""},
-    "qwen38-27b": {"label": "Qwen3.8-27B Q4_K_M (16.6 GB file)", "source": "unsloth/Qwen3.8-27B-GGUF", "filename": "Qwen3.8-27B-UD-Q4_K_M.gguf", "contextLength": 80000, "chatFormat": ""},
-    "qwen36-35b-a3b": {"label": "Qwen3.6-35B-A3B Q4_K_M (22 GB file)", "source": "unsloth/Qwen3.6-35B-A3B-GGUF", "filename": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "contextLength": 80000, "chatFormat": ""},
+    preset_id: {"label": f"{name} Q4_K_M ({file_gb:g} GB file)", "source": source, "filename": filename, "contextLength": 80000,
+                "chatFormat": "", "fileGb": file_gb, "memoryGb": memory_gb, "memoryContextLength": measured_at}
+    for preset_id, name, source, filename, file_gb, memory_gb, measured_at in (
+        ("qwen35-9b", "Qwen3.5-9B", "unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M.gguf", 5.7, 12.7, 80000),
+        ("qwen38-27b", "Qwen3.8-27B", "unsloth/Qwen3.8-27B-GGUF", "Qwen3.8-27B-UD-Q4_K_M.gguf", 16.6, 19.45, 65536),
+        ("qwen36-35b-a3b", "Qwen3.6-35B-A3B", "unsloth/Qwen3.6-35B-A3B-GGUF", "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", 22.0, None, None),
+    )
 }
 
 
@@ -150,10 +155,10 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
 
 
 def consciousness_offer(settings: dict, *, enabled: Optional[bool] = None, first_state: bool = True) -> dict:
-    """The setup's Consciousness step. It is offered only while the next boot mints a first state (``first_state``:
-    ``state_initialization.first_state_pending``) and setup has never completed here; where any state exists the step
-    is absent, whatever the state says, and Dashboard › Consciousness changes it. ``enabled`` is the control as the
-    state shows it, ``None`` on an offered step (no state yet: the switch starts on) and when unknown. The limits are
+    """The setup's Consciousness switch, on its Limits step. It is offered only while the next boot mints a first state
+    (``first_state``: ``state_initialization.first_state_pending``) and setup has never completed here; where any state
+    exists the switch is absent, whatever the state says, and Dashboard › Consciousness changes it. ``enabled`` is the control as the
+    state shows it, ``None`` where it is offered (no state yet: the switch starts on) and when unknown. The limits are
     the ones consciousness runs under now, as the runtime's own readers report them; the words are the host's
     (``first_run_words``)."""
     from ouroboros.runtime_limits import (
@@ -169,16 +174,38 @@ def consciousness_offer(settings: dict, *, enabled: Optional[bool] = None, first
             "maxTasks": get_consciousness_max_tasks(), "words": first_run_words(get_consciousness_autonomy())}
 
 
+def spending_limit(settings: Mapping[str, Any], document: Optional[Mapping[str, Any]] = None, *,
+                   fresh_install: bool = False) -> dict:
+    """The one limit the setup's Limits step shows: the setting its sum is saved under, and the sum that rules there now
+    (``null``: none does). A new install starts with a sum for each month that nobody has saved yet, so its page sends
+    that sum even untouched (``sendUntouched``), unless the launch already limits it; on any other install only an edit
+    is sent, and what rules stays the kind it is."""
+    total = float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
+    row = {"settingKey": MONTHLY_BUDGET_KEY, "period": "month", "value": total, "default": total,
+           "min": "0.01", "step": "any", "zone": "", "sendUntouched": True}
+    if monthly := _monthly_of(settings if document is None else document):
+        return {**row, "value": monthly.limit_usd, "zone": monthly.zone, "sendUntouched": False}
+    if fresh_install and not _string(skill_environ().get("TOTAL_BUDGET")):
+        return row
+    try:
+        value = float(settings.get("TOTAL_BUDGET", total))
+    except (TypeError, ValueError):
+        value = total
+    if not math.isfinite(value):
+        value = total
+    return {**row, "settingKey": "TOTAL_BUDGET", "period": "total", "value": value if value > 0 else None,
+            "sendUntouched": False}
+
+
 def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_install: bool = False,
                           consciousness_enabled: Optional[bool] = None, consciousness_first_state: bool = True,
                           document: Optional[dict] = None, starter_choice: bool = True) -> dict:
     """The wizard's bootstrap. ``starter_choice``: completion honors the starter ticks here
-    (``skill_starter.starter_choice_open``); without it the Skills step is absent, as Consciousness is without its offer."""
+    (``skill_starter.starter_choice_open``); without it the Skills step is absent."""
     from ouroboros.deployment_policy import policy_state
 
     normalized_host = "web" if host_mode == "web" else "desktop"
     offer = consciousness_offer(settings, enabled=consciousness_enabled, first_state=consciousness_first_state)
-    optional = {"consciousness": offer["offered"], "skills": starter_choice}
     contract, state = build_setup_contract(normalized_host), build_initial_setup_state(settings, normalized_host, document)
     if state["localRoutingMode"] == _SAVED_LOCAL_MIX:
         contract["localRoutingModes"].append({"value": _SAVED_LOCAL_MIX, "buttonLabel": "As in Settings",
@@ -189,7 +216,7 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
         # Unknown/legacy callers preserve existing model choices conservatively.
         "freshInstall": fresh_install,
         "supportsLocalRuntimeControls": normalized_host == "web",
-        "stepOrder": [step for step in _STEP_ORDER if optional.get(step, True)],
+        "stepOrder": [step for step in _STEP_ORDER if starter_choice or step != "skills"],
         "modelDefaults": {key: dict(value) for key, value in _MODEL_DEFAULTS.items()},
         "localPresets": {key: dict(value) for key, value in _LOCAL_PRESETS.items()},
         "modelSuggestions": list(_MODEL_SUGGESTIONS),
@@ -199,5 +226,6 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
         "contract": contract,
         "initialState": state,
         "consciousnessOffer": offer,
+        "spendingLimit": spending_limit(settings, document, fresh_install=fresh_install),
         "deployment": policy_state(),
     }
