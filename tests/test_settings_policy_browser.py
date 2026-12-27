@@ -96,7 +96,8 @@ def test_mobile_onboarding_keeps_all_four_access_choices_usable(direct_server_wi
             choices = page.locator("[data-runtime-mode]")
             choices.last.wait_for(state="visible")
             assert choices.count() == 4
-            page.wait_for_function("() => document.getAnimations().every((move) => move.playState !== 'running')")  # the step slides in
+            page.wait_for_function("""() => [...document.querySelectorAll('[data-runtime-mode]')].every((node) => {
+                const box = node.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth; })""")  # the step slides in
             geometry = choices.evaluate_all("nodes => nodes.map(n => {const r=n.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width};})")
             assert all(row["x"] >= 0 and row["x"] + row["w"] <= 390 and row["w"] > 150 for row in geometry), geometry
             page.locator('[data-runtime-mode="cyber_pro"]').click()
