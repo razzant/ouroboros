@@ -1114,11 +1114,10 @@ export function createChatInstance({
             else if (!row.task_terminal_status && !activity && !isPortal(record)) setHistoricalUnconfirmed(record);
             if (isPortal(record)) portals.present(record);
             else if (activity) syncParkedPhase(record, activity.phase, activity);
-            // It can be all this page tells of a helper: no other row names or paints its card.
+            // It can be all this page tells of a helper: no other row names or paints its card, unless its ending does below.
             if (record.isSubagent && _syncPass1Active) {
                 tellQuietHelper(record, row, replayOrder);
-                syncCardHeadline(record);
-                renderLiveCardMeta(record);
+                if (!historyEndings.get(row.task_id)) { syncCardHeadline(record); renderLiveCardMeta(record); }
             }
             syncCancelRunButton(record);
             return true;

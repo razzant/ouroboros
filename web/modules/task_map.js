@@ -397,7 +397,7 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
             if (k) n.tail = (n.name = fmt('{name} ({n})', { name: own, n: k })).slice(own.length);
         }
         // A member gone takes the reader to the nearest one still standing above it; a list's owner gone, to the root's.
-        if (!T.size.has(I.sel)) I.sel = I.selParent && T.size.has(I.selParent) ? I.selParent : I.rootId;
+        if (!T.reached.has(I.sel)) I.sel = I.selParent && T.reached.has(I.selParent) ? I.selParent : I.rootId;
         const lostTeam = I.view === 'team' && !I.whole && !T.kids(I.owner).length;
         const widenList = lostTeam && I.listed === `${I.owner}|0`;
         if (lostTeam) Object.assign(I, { owner: I.rootId, whole: true });

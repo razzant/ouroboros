@@ -34,18 +34,16 @@ export function mapTree(list, rootName = 'Root', teamOf = () => []) {
         named.set(k, seen);
         if (seen > 1) twin.set(n.id, seen);
     }
-    const size = new Map(), busy = new Map(), order = [];
+    const reached = new Set(), busy = new Map(), order = [];
     const walk = (n, depth) => {
-        size.set(n.id, 0);
+        reached.add(n.id);
         order.push(n);
-        let s = 0, b = n.view?.shape === 'moving' ? 3 : n.live ? 2 : 0;
+        let b = n.view?.shape === 'moving' ? 3 : n.live ? 2 : 0;
         for (const k of kids.get(n.id)) {
-            if (size.has(k.id) || depth > 64) continue;
+            if (reached.has(k.id) || depth > 64) continue;
             walk(k, depth + 1);
-            s += 1 + size.get(k.id);
             b = Math.max(b, busy.get(k.id));
         }
-        size.set(n.id, s);
         busy.set(n.id, b);
     };
     walk(root, 0);
@@ -65,7 +63,7 @@ export function mapTree(list, rootName = 'Root', teamOf = () => []) {
         }
         return seen.size;
     };
-    return { root, by, rootName, nodes: list.filter((n) => size.has(n.id)), kids: (id) => kids.get(id) || [], up, path, size, count,
+    return { root, by, rootName, nodes: list.filter((n) => reached.has(n.id)), kids: (id) => kids.get(id) || [], up, path, reached, count,
         twin: (id) => twin.get(id) || 0, busy: (id) => busy.get(id) || 0, below: (id) => (id === root.id ? order.slice(1) : order.filter((n) => n !== by.get(id)
             && path(n).some((q) => q.id === id))) };
 }
