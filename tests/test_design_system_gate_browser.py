@@ -356,6 +356,7 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
         if len(facts['sidebar']) != 1:
             failures['sidebar'] = facts['sidebar']
         # Also audit the open drawer, including its controls and overflow.
+        assert page.locator('#primary-sidebar button').evaluate_all(f'nodes => nodes.some({SHOWN})'), 'the list is free to be measured'
         facts['sidebar-controls'] = page.evaluate(MEASURE, '#primary-sidebar')
         if any(facts['sidebar-controls'].values()):
             failures['sidebar-controls'] = facts['sidebar-controls']
