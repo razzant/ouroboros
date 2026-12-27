@@ -343,6 +343,7 @@ class DirectActivityRegistry:
         self._activities: Dict[str, DirectActivityEntry] = {}
         # Every running turn execution, from its thread's first fact (before registration) to its end.
         self._executions: Dict[str, TurnExecution] = {}
+        self.begun = 0  # turns ever registered in this process
 
     def begin_execution(self, chat_id: int, *, client_message_id: str = "") -> TurnExecution:
         """The calling thread starts one direct turn (``accepted``), before admission decides it."""
@@ -416,6 +417,7 @@ class DirectActivityRegistry:
             ended = self._drop(replaced.execution) if replaced is not None else None
             if begun is None:
                 execution.census = {"direct_turns_at_entry": len(self._executions)}
+            self.begun += 1
             self._activities[aid] = entry
             self._executions[execution.execution_id] = execution
         _undispatched_receipt(ended)

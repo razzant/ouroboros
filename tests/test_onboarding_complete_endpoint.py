@@ -1948,64 +1948,105 @@ def test_running_process_keeps_its_boot_runtime_mode(onboarding):
     assert onboarding.calls["env"][0]["OUROBOROS_RUNTIME_MODE"] == get_runtime_mode()
 
 
-def _first_access(onboarding, *, mode="pro", consumer=True):
-    """Finish setup with ``mode`` over a real door: ``(ask, restarts)``, where ``ask()`` is what the readiness probe
-    names and what the restart door answers."""
+@pytest.fixture
+def idle(monkeypatch, tmp_path):
+    """A process that has done no work yet, whatever this one ran before: its queue and its registry of turns."""
+    from supervisor import active_activity, queue, workers
+
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(queue, "QUEUE_SEQ_COUNTER_REF", {"value": 0})
+    for name, value in (("PENDING", []), ("RUNNING", {})):
+        monkeypatch.setattr(queue, name, value)
+        monkeypatch.setattr(workers, name, value)
+    monkeypatch.setattr(active_activity, "_DIRECT_ACTIVITY_REGISTRY", active_activity.DirectActivityRegistry())
+    return queue, active_activity
+
+
+def _first_restart(onboarding, *, mode="pro", consumer=True):
+    """Finish setup with ``mode`` over a real door: ``(named, door, restarts)``. ``named()`` is what the completion's
+    own answer, the read of its attempt and the readiness probe offer; ``door(method)`` is the door's answer."""
     from types import SimpleNamespace
 
-    from ouroboros.gateway.onboarding_host import FIRST_ACCESS_HEADER, api_onboarding_restart
-    from ouroboros.gateway.settings import api_onboarding
+    from ouroboros.gateway.onboarding_host import FIRST_ACCESS_HEADER, api_onboarding_attempt, api_onboarding_restart
+    from ouroboros.gateway.settings import api_onboarding, api_owner_runtime_mode
 
-    app, restarts = onboarding.client.app, []
-    app.router.routes += [Route("/api/onboarding", endpoint=api_onboarding),
-                          Route("/api/onboarding/restart", endpoint=api_onboarding_restart, methods=["POST"])]
-    app.state.request_restart = lambda owner=False: restarts.append(owner)
-    app.state.restart_consumer = SimpleNamespace(is_alive=lambda: consumer)
-    response = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, "OUROBOROS_RUNTIME_MODE": mode})
-    assert response.status_code == 200, response.text
+    client, restarts, attempt = onboarding.client, [], "a" * 32
+    client.app.router.routes += [
+        Route("/api/onboarding", endpoint=api_onboarding), Route("/attempt", endpoint=api_onboarding_attempt),
+        Route("/api/onboarding/restart", endpoint=api_onboarding_restart, methods=["POST", "DELETE"]),
+        Route("/api/owner/runtime-mode", endpoint=api_owner_runtime_mode, methods=["POST"])]
+    client.app.state.request_restart = lambda owner=False: restarts.append(owner)
+    client.app.state.restart_consumer = SimpleNamespace(is_alive=lambda: consumer)
+    done = client.post("/api/onboarding/complete",
+                       json={**WIZARD_PAYLOAD, "OUROBOROS_RUNTIME_MODE": mode, "attempt_id": attempt})
+    assert done.status_code == 200, done.text
+    assert set(done.json()) == {"ok", "status", "runtime_mode", "restart_required", "preset"}, "the body keeps its shape"
 
-    def ask():
-        probe = onboarding.client.get("/api/onboarding")
-        assert probe.status_code == 204
-        door = onboarding.client.post("/api/onboarding/restart")
-        return probe.headers.get(FIRST_ACCESS_HEADER), door.status_code, door.json().get("reason_code", "")
+    def named():
+        probe, read = client.get("/api/onboarding"), client.get("/attempt", params={"attempt": attempt})
+        assert (probe.status_code, read.json()["saved"]) == (204, True)
+        return [answer.headers.get(FIRST_ACCESS_HEADER) for answer in (probe, read)]
 
-    return ask, restarts
+    def door(method="POST"):
+        answer = client.request(method, "/api/onboarding/restart")
+        return answer.status_code if answer.status_code == 204 else (answer.status_code, answer.json()["reason_code"])
 
-
-def test_a_first_setup_restarts_into_the_access_it_chose(onboarding):
-    """The probe names the Access and the door asks the owner's restart, which reads Access from the settings."""
-    ask, restarts = _first_access(onboarding)
-    assert ask() == ("pro", 200, "")
-    assert restarts == [True]
+    named.at_once = done.headers.get(FIRST_ACCESS_HEADER)
+    return named, door, restarts
 
 
-@pytest.mark.parametrize("case", ["same access", "used install", "chosen again", "work runs", "own interface"])
-def test_nothing_else_restarts_by_itself(onboarding, monkeypatch, case):
-    """An install that is not new, an Access already in force or chosen again in Settings, work a restart would stop and
-    an interface of the owner's own keep what they have: the restart card or nothing, never this door."""
+NOT_DUE = (409, "setup_restart_not_due")
+
+
+def test_a_first_setup_is_offered_one_restart_into_the_access_it_chose(onboarding, idle):
+    """The answer of Start itself names it, and so does the probe for a page opened anew; used once, it is gone."""
+    named, door, restarts = _first_restart(onboarding)
+    assert (named.at_once, named()) == ("pro", ["pro", "pro"])
+    assert (door(), named(), door(), restarts) == (204, [None, None], NOT_DUE, [True])
+
+
+@pytest.mark.parametrize("case", ["same access", "used install", "own interface"])
+def test_no_other_setup_is_offered_a_restart(onboarding, idle, case):
+    """An install that is not new, an Access already in force and an interface of the owner's own keep what they have."""
     from types import SimpleNamespace
 
     from ouroboros.config import get_runtime_mode
-    from ouroboros.gateway import settings as gw_settings
 
     if case == "used install":
         onboarding.settings_path.write_text(json.dumps({"OUROBOROS_MODEL": "openai/gpt-5.6-luna"}), encoding="utf-8")
-    ask, restarts = _first_access(onboarding, mode=get_runtime_mode() if case == "same access" else "pro")
-    if case == "chosen again":
-        onboarding.settings_path.write_text(json.dumps({**onboarding.saved(), "OUROBOROS_RUNTIME_MODE": "light"}), encoding="utf-8")
-    if case == "work runs":
-        monkeypatch.setattr(gw_settings, "_has_started_agent_tasks", lambda: True)
     if case == "own interface":
         onboarding.client.app.state.served_ui = SimpleNamespace(selection=SimpleNamespace(source="directory"))
-    assert ask() == (None, 409, "setup_restart_not_due")
-    assert restarts == []
+    named, door, restarts = _first_restart(onboarding, mode=get_runtime_mode() if case == "same access" else "pro")
+    assert (named.at_once, named(), door(), restarts) == (None, [None, None], NOT_DUE, [])
 
 
-def test_a_server_without_a_live_restart_coordinator_refuses(onboarding):
-    ask, restarts = _first_access(onboarding, consumer=False)
-    assert ask() == ("pro", 409, "setup_restart_unavailable")
-    assert restarts == []
+@pytest.mark.parametrize("ends", ["opened without it", "access saved away and back", "a task queued", "a task finished",
+                                  "a turn finished"])
+def test_the_offer_is_gone_for_good_with_the_first_thing_that_happens(onboarding, idle, ends):
+    """It is one act of the first minutes, not a standing fact: no page of a later hour may stop somebody's work."""
+    queue, activity = idle
+    named, door, restarts = _first_restart(onboarding)
+    assert named() == ["pro", "pro"]
+    if ends == "opened without it":
+        assert door("DELETE") == 204
+    elif ends == "access saved away and back":
+        for mode in ("light", "pro"):
+            assert onboarding.client.post("/api/owner/runtime-mode", json={"mode": mode}).status_code == 200
+        assert onboarding.saved()["OUROBOROS_RUNTIME_MODE"] == "pro"
+    elif ends.startswith("a task"):
+        queue.enqueue_task({"id": "t1", "type": "task", "chat_id": 1, "text": "work"})
+        assert queue.PENDING
+        if ends == "a task finished":
+            queue.PENDING.clear()
+    else:
+        with activity.track_direct_activity("turn-1", 1):
+            pass
+    assert (named(), door(), restarts) == ([None, None], NOT_DUE, [])
+
+
+def test_a_server_without_a_live_restart_coordinator_refuses_and_the_offer_stands(onboarding, idle):
+    named, door, restarts = _first_restart(onboarding, consumer=False)
+    assert (door(), named(), restarts) == ((409, "setup_restart_unavailable"), ["pro", "pro"], [])
 
 
 # ---------------------------------------------------------------------------

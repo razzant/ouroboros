@@ -33,7 +33,6 @@ import { accountRowFacts } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { createStarterSkillsStep, starterDraftHasKey } from './onboarding_starter_skills.js';
 import { createConsciousnessStep } from './onboarding_consciousness.js';
-import { mainPageRestarts } from './setup_restart.js';
 import { createSummaryStep, subscriptionQuotaNote } from './onboarding_summary.js';
 import { connectionRows, createConnectionsEditor } from './settings_connections.js';
 import { KIMI, KIMI_CODE } from './kimi_code_preset.js';
@@ -1357,6 +1356,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 restart_required: restartRequired,
                 runtime_mode: runtimeMode,
                 runtime_label: runtimeModeLabel(runtimeMode),
+                restart_offered: Boolean(result?.offeredAccess),
             }, targetOrigin);
             return;
         }
@@ -1371,17 +1371,13 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             });
             return;
         }
-        // PLAIN BROWSER TAB. The main page restarts a first setup by itself
-        // (onboarding_overlay.js). On any other install a receipt that says a restart
-        // is required cannot be discharged by navigating: the owner would land in an
-        // app running another Access than the one just chose, with nothing saying so.
-        if (restartRequired) {
-            void mainPageRestarts().then((restarts) => {
-                if (disposed) return;
-                if (restarts) return window.location.replace('/');
-                Object.assign(state, { saving: false, completedRestartMode: runtimeMode });
-                render();
-            });
+        // PLAIN BROWSER TAB. The main page carries out the restart a first setup is
+        // offered (onboarding_overlay.js). Without the offer navigating cannot discharge
+        // it: the owner would land in an app running another Access than the one just
+        // chose, with nothing saying so.
+        if (restartRequired && !result.offeredAccess) {
+            Object.assign(state, { saving: false, completedRestartMode: runtimeMode });
+            render();
             return;
         }
         window.location.replace('/');

@@ -26,9 +26,9 @@ already passes it. The settings document names the attempt its completion write
 came from, and this process remembers how the runs it served ended
 (``recorded_attempt``, around the writer's own commit boundary).
 
-``POST /api/onboarding/restart`` is the one restart setup asks for by itself: a FIRST setup chose another Access than
-this process runs. ``GET /api/onboarding`` names that Access beside its 204 (``FIRST_ACCESS_HEADER``), so a page closed
-in the middle and opened again still carries the restart out; a used install is never offered it.
+``/api/onboarding/restart`` is the one restart setup asks for by itself: a FIRST setup chose another Access than this
+process runs. The completion offers it in its answer (``FIRST_ACCESS_HEADER``), and the readiness probe repeats the
+offer beside its 204 for a page closed in the middle; it is one act, and gone for good once used or passed by.
 """
 
 from __future__ import annotations
@@ -109,34 +109,35 @@ def _due_setup(request: Request) -> Optional[dict]:
     return None if has_startup_ready_provider(settings) else bootstrap
 
 
-def first_access_waits(request: Request) -> str:
-    """The Access this install's first setup chose while this process still runs another, else ``""``.
-
-    ``app.state.first_setup_access`` is written by the completion that found the install new, and lives as long as this
-    process. Nothing is offered once Settings chose again or while work runs that a restart would stop, nor on an
-    install that serves an interface of its own at ``/``: its page keeps the restart card it knows."""
-    from ouroboros.config import get_runtime_mode, normalize_runtime_mode
-    from ouroboros.gateway.settings import _has_started_agent_tasks
-
-    state = getattr(getattr(request, "app", None), "state", None)
-    chosen = str(getattr(state, "first_setup_access", "") or "")
-    served_ui = getattr(state, "served_ui", None)
-    if not chosen or chosen == get_runtime_mode() or (served_ui is not None and served_ui.selection.source != "builtin"):
-        return ""
-    saved = normalize_runtime_mode(_owner_settings_document().get("OUROBOROS_RUNTIME_MODE"))
-    return chosen if saved == chosen and not _has_started_agent_tasks() else ""
+def offer_first_restart(request: Request, access: str = "") -> Dict[str, str]:
+    """A finished setup's word on its restart: into ``access`` when it was the FIRST and chose another Access than runs,
+    ``""`` for any other. An interface of the owner's own at ``/`` keeps the restart card it knows."""
+    served_ui = getattr(request.app.state, "served_ui", None)
+    request.app.state.first_restart = access if served_ui is None or served_ui.selection.source == "builtin" else ""
+    return first_restart_header(request)
 
 
-async def api_onboarding_restart(request: Request) -> JSONResponse:
-    """``OnboardingRestartResponse``: restart into the Access the first setup chose, through the door Reset uses. The
-    answer says that the restart was asked for; a changed ``boot.since`` in ``/api/health`` proves it."""
+def first_restart_header(request: Request) -> Dict[str, str]:
+    """The offer as a header, ``{}`` once it is gone: it was used, the person opened the app without it (``DELETE``),
+    Access was saved again, or any work was ever queued or begun in this process."""
+    from ouroboros.gateway.settings import _work_has_begun
+
+    access = getattr(getattr(getattr(request, "app", None), "state", None), "first_restart", "")
+    return {FIRST_ACCESS_HEADER: access} if access and not _work_has_begun() else {}
+
+
+async def api_onboarding_restart(request: Request) -> Response:
+    """``POST``: the offered restart, through the door Reset uses. ``204`` says that it was asked for; a changed
+    ``boot.since`` in ``/api/health`` proves it. ``DELETE`` gives the offer up."""
     from ouroboros.server_control import request_owner_restart
 
-    if not first_access_waits(request):
-        return json_error("No first setup is waiting for a restart.", 409, reason_code="setup_restart_not_due")
-    if not request_owner_restart(request.app.state, require_consumer=True):
-        return json_error("This server cannot restart itself.", 409, reason_code="setup_restart_unavailable")
-    return JSONResponse({"restarting": True})
+    if request.method == "POST":
+        if not first_restart_header(request):
+            return json_error("No first setup is waiting for a restart.", 409, reason_code="setup_restart_not_due")
+        if not request_owner_restart(request.app.state, require_consumer=True):
+            return json_error("This server cannot restart itself.", 409, reason_code="setup_restart_unavailable")
+    request.app.state.first_restart = ""
+    return Response(status_code=204)
 
 
 def _reset_interrupted_response(request: Any = None, *, settings_write: bool = False) -> Optional[JSONResponse]:
@@ -259,8 +260,9 @@ async def api_onboarding_attempt(request: Request) -> JSONResponse:
         answer = {"saved": True, "receipt": envelope}
     else:  # stored; a post-commit step failed, is still running, or ran in an earlier process
         answer = {"saved": True, **(failure if committed else {})}
-    return JSONResponse(answer, headers=_NO_STORE)
+    offer = first_restart_header(request) if "receipt" in answer else {}
+    return JSONResponse(answer, headers={**_NO_STORE, **offer})
 
 
 __all__ = ["FIRST_ACCESS_HEADER", "api_onboarding_attempt", "api_onboarding_bootstrap", "api_onboarding_restart",
-           "first_access_waits", "onboarding_page", "recorded_attempt"]
+           "first_restart_header", "offer_first_restart", "onboarding_page", "recorded_attempt"]

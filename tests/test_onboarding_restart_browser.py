@@ -10,14 +10,17 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import threading
 import time
 
 import pytest
 
+from tests import fixtures_mock_llm
 from tests._wizard_walk import step_order
 from tests.test_onboarding_attempt_browser import _start
 from tests.test_onboarding_consciousness_browser import (  # noqa: F401 - setup_server is a fixture
-    OFFLINE, STEP, _browser, _fresh_accounts_and_models, _get, _meetings, _next, _record, setup_server,
+    OFFLINE, STEP, _browser, _fresh_accounts_and_models, _get, _meetings, _next, _record,
+    _wait_supervisor_ready, setup_server,
 )
 
 pytestmark = [pytest.mark.ui_browser]
@@ -75,6 +78,21 @@ def _doors(page) -> list:
     return doors
 
 
+def _refuse(page) -> list:
+    """The door answers as a server without a coordinator would; its methods, as they come."""
+    refused = []
+
+    def answer(route):
+        if route.request.method != "POST":
+            return route.continue_()
+        refused.append(route.request.method)
+        route.fulfill(status=409, json={"error": "This server cannot restart itself.",
+                                        "reason_code": "setup_restart_unavailable"})
+
+    page.route("**/api/onboarding/restart", answer)
+    return refused
+
+
 def _out(tmp_path) -> pathlib.Path:
     out = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR") or tmp_path / "ui-evidence") / "setup-restart"
     out.mkdir(parents=True, exist_ok=True)
@@ -117,7 +135,7 @@ def test_the_chosen_access_runs_before_the_first_words(setup_server, tmp_path, a
 
 def test_a_refused_restart_says_so_and_a_page_opened_again_carries_it_out(setup_server, tmp_path):  # noqa: F811
     """Setup in a plain tab on a phone. The restart is refused: one sentence with Try again. The page is closed there and
-    opened again: the server still names the Access it owes, so the new page restarts once and the chat opens."""
+    opened again: the server still offers it, so the new page restarts once and the chat opens."""
     from playwright.sync_api import expect, sync_playwright
 
     srv, out = setup_server, _out(tmp_path)
@@ -128,14 +146,7 @@ def test_a_refused_restart_says_so_and_a_page_opened_again_carries_it_out(setup_
             seen = _record(page)
             page.goto(srv.url + "/onboarding", wait_until="domcontentloaded", timeout=60_000)
             _to_start(page, srv.llm_url, "pro")
-            refused = []
-
-            def refuse(route):
-                refused.append(route.request.method)
-                route.fulfill(status=409, json={"error": "This server cannot restart itself.",
-                                                "reason_code": "setup_restart_unavailable"})
-
-            page.route("**/api/onboarding/restart", refuse)
+            refused = _refuse(page)
             _start(page, seen["completions"])
             card = page.locator(CARD)
             expect(card).to_contain_text("Setup is saved. I could not restart to apply Pro access.", timeout=120_000)
@@ -158,3 +169,55 @@ def test_a_refused_restart_says_so_and_a_page_opened_again_carries_it_out(setup_
     effective, waits, boot = _running(srv)
     assert (effective, waits, boot != born) == ("pro", False, True)
     assert _admitted_by(srv, boot), _meetings(srv.data_dir)
+
+
+@pytest.mark.parametrize("then", ["work stands in the queue", "opened without it"])
+def test_nothing_restarts_once_the_moment_has_passed(setup_server, tmp_path, monkeypatch, then):  # noqa: F811
+    """The restart is refused. Then tasks are given, or the person opens the app as it runs: every page opened after
+    that shows the chat, asks for nothing, and the same process goes on."""
+    from playwright.sync_api import expect, sync_playwright
+
+    srv, out = setup_server, _out(tmp_path)
+    released = threading.Event()
+    monkeypatch.setattr(fixtures_mock_llm, "HOLD_RELEASE", released)
+    monkeypatch.setattr(fixtures_mock_llm, "HOLD_SECONDS", 600)
+    srv.env["OUROBOROS_MAX_WORKERS"] = "1"  # the first task runs, held in its model call; the second stands in the queue
+    born = _empty_server(srv)
+    with sync_playwright() as pw:
+        browser, page = _browser(pw, "chromium", size=(1440, 900))
+        try:
+            seen = _record(page)
+            _refuse(page)
+            page.goto(srv.url + "/", wait_until="domcontentloaded", timeout=60_000)
+            page.wait_for_selector(".onboarding-frame", timeout=60_000)
+            _to_start(page.locator(".onboarding-frame").element_handle().content_frame(), srv.llm_url, "pro")
+            _start(page.locator(".onboarding-frame").element_handle().content_frame(), seen["completions"])
+            card = page.locator(CARD)
+            expect(card).to_contain_text("I could not restart to apply Pro access.", timeout=120_000)
+            doors = _doors(page)
+            chat = "() => document.getElementById('chat-input') && !document.getElementById('onboarding-overlay')"
+            if then == "opened without it":
+                card.get_by_role("button", name="Open Ouroboros now").click()
+                page.wait_for_function(chat, timeout=120_000)
+                assert doors == ["DELETE"]
+                doors.clear()
+                page.wait_for_timeout(3000)
+                page.screenshot(path=str(out / "opened-without-it-1440.png"))
+            else:
+                _wait_supervisor_ready(srv.url, timeout_sec=120)
+                for number in range(2):
+                    page.request.post(srv.url + "/api/tasks", data={"description": f"Say OK {number}."})
+                queue = _get(srv.url, "/api/tasks?queue_only=1")["queue"]
+                assert queue["pending_count"] and queue["running_count"], queue
+            other = page.context.new_page()
+            also = _doors(other)
+            other.goto(srv.url + "/", wait_until="domcontentloaded", timeout=60_000)
+            other.wait_for_function(chat, timeout=120_000)
+            other.wait_for_timeout(3000)
+            assert (doors, also) == ([], [])
+            asked = other.request.post(srv.url + "/api/onboarding/restart")
+            assert (asked.status, asked.json()["reason_code"]) == (409, "setup_restart_not_due")
+        finally:
+            released.set()
+            browser.close()
+    assert _running(srv) == ("advanced", True, born)

@@ -269,12 +269,6 @@ class OnboardingBootstrapResponse(TypedDict):
     bootstrap: SetupBootstrap
 
 
-class OnboardingRestartResponse(TypedDict):
-    """``POST /api/onboarding/restart``: the restart into the Access a first setup chose was asked for."""
-
-    restarting: bool
-
-
 class SettingsSaveRequest(TypedDict, total=False):
     """Open partial settings; control fields, including the owner's consent to send to an engine, are never stored.
     ``undo`` presents a change receipt's proof when Undo restores a stored value no new save may write."""
@@ -1202,7 +1196,7 @@ __all__ = [
     "SetupStep", "SetupProviderField", "SetupKimiEffortProfile", "SetupKimiEffort", "SetupProviderProfile",
     "SetupModelSlot", "SetupModeChoice",
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
-    "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse", "OnboardingRestartResponse",
+    "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
     "SettingsReadResponse", "MainMemoryBudgetResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
