@@ -26,6 +26,13 @@ from tests.test_acceptance_fence import _isolated_queue
 WAIT_SEC = 0.4
 
 
+@pytest.fixture(autouse=True)
+def _no_inherited_worker_env(monkeypatch):
+    """A worker process inherits OUROBOROS_IN_WORKER=1; the transport invariant
+    must be judged from a clean start, not from the runner's own process."""
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+
+
 def _pooled_agent(tmp_path, events, task_id="root-1", *, running=None, attempt=1):
     """A pooled worker agent. ``running`` (the test's monkeypatch) also registers it as the
     CURRENT RUNNING attempt on a live worker, which a pooled begin must be (#1183)."""

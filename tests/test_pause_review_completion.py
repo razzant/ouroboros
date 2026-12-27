@@ -24,6 +24,31 @@ from tests._usage_store_testing import attempt_rows_in_start_order
 from tests._review_change_fixtures import LANDING_DECISION, returned_reference
 
 
+@pytest.fixture(autouse=True)
+def _join_ui_translation_worker():
+    """The review substrate can wake the ui-translation worker; a test must not
+    hand a live thread back to the suite. stop_background signals and joins it."""
+    yield
+    try:
+        import time
+
+        from ouroboros import ui_translation
+
+        # stop_background's 2 s join can expire while _drain is mid-batch;
+        # poll until the thread is really gone, then forget it so the next
+        # schedule() starts clean instead of reviving a stopped worker.
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            ui_translation.stop_background(timeout=2.0)
+            worker = ui_translation._WORKER
+            if worker.thread is None or not worker.thread.is_alive():
+                worker.thread = None
+                break
+            time.sleep(0.1)
+    except Exception:
+        pass
+
+
 
 def _extract(_response):
     return {"prompt_tokens": 3, "completion_tokens": 2}, .01, True
