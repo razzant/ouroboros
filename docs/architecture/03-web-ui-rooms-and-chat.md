@@ -127,7 +127,9 @@ Each helper has its own card inside its parent's card, and its answer stays ther
 
 A card keeps apart what was requested and what really ran. Before there is evidence it says `requested …`; at the end `execution_evidence` with `actual_substrate` proves whether an outside agent worked, while `executor_observation` only reports progress. If a helper could not start with its agent, the card says `blocked`.
 
-Code: `task_map.js`, `task_map_layout.js`, `task_map_rows.js`, `task_map_roster.js`, `child_lineage.js`, `helper_words.js`, `gateway/history_lineage.py`, `chat_activity.js`, `executor_card_facts.js`, `delegated_activity.js`.
+While a helper is unfinished, `GET /api/state` says what its own card may offer, Wrap up and Stop, and what it has spent itself. An outside agent's session is counted only after its end, so until then the price is a tracked part and no tokens are named.
+
+Code: `task_map.js`, `task_map_layout.js`, `task_map_rows.js`, `task_map_roster.js`, `child_lineage.js`, `helper_words.js`, `gateway/history_lineage.py`, `gateway/member_usage.py`, `chat_activity.js`, `executor_card_facts.js`, `delegated_activity.js`.
 
 ### Reviews projection
 

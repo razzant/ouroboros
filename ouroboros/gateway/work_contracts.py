@@ -13,6 +13,8 @@ try:  # Python 3.11+
 except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import NotRequired, TypedDict  # type: ignore[assignment]
 
+from ouroboros.cost_projection import CostPresentation
+
 
 class ChatModelRoute(TypedDict):
     """A model route shared by room choices, Main and owner recents."""
@@ -543,6 +545,15 @@ class WorkEpisode(TypedDict):
     live: bool
 
 
+class WorkMemberUsage(TypedDict):
+    """What one unfinished helper has spent itself, without its own helpers."""
+
+    cost_presentation: CostPresentation  # scope ``own``: the same carrier and words as every card's
+    # Its settled calls' prompt and completion tokens. Absent, never 0, while a session of an outside agent is open or
+    # its bill has not come, when a settled call did not report its count, and before its first settled call.
+    total_tokens: NotRequired[int]
+
+
 class WorkMemberState(TypedDict):
     """One task's own activity. Concurrent execution is reported separately in its addressed tails."""
 
@@ -567,6 +578,10 @@ class WorkMemberState(TypedDict):
     last_line: NotRequired[str]  # its newest words, or those of the run it watches: at most 240 characters
     last_line_at: NotRequired[str]
     started_at: NotRequired[float]  # when its running attempt began, epoch seconds; absent while no worker holds it
+    # Also a helper's only: what its own card may offer (wrap_up, stop), said while this read confirms it, and what it
+    # has spent, absent when the ledger could not be read. An ended helper is no member: its stored result has both.
+    controls: NotRequired[List[WorkControl]]
+    usage: NotRequired[WorkMemberUsage]
 
 
 class WorkMembers(TypedDict):

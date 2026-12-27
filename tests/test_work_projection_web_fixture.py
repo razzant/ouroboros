@@ -297,6 +297,10 @@ FENCES = {"o": {"by": {"actor": "owner", "text": "", "at": _PRESSED}, "requested
              for task in ("pr", "wa", "so", "mh", "rr", "re", "tree-pause", "tree-lost")}}
 # The runs whose stop a task's live Pause could not confirm (its pause row's ``external_runs``).
 STOPS = {"so": ["run-s"]}
+# What two helpers have spent themselves (``gateway/member_usage.py``): one whole, one whose agent's session is open.
+_SPENT = {"scope": "own", "tracked_final": True, "has_rows": True}
+USAGE = {"h": {"total_tokens": 1_200_000, "cost_presentation": {**_SPENT, "tracked_amount": 4.1, "has_unpriced": False, "accounting_open": False}},
+         "sn-c": {"cost_presentation": {**_SPENT, "tracked_amount": 0.04, "has_unpriced": True, "accounting_open": True}}}
 # The latest Resume attempt each stored record keeps (``work_stop.attempt_record``), as its door wrote it: bound to
 # the control it answered about (``work_stop.control_identity``), the door's whole answer kept.
 _REFUSED_AT = "2026-10-17T15:05:00Z"
@@ -335,7 +339,7 @@ def project(name):
     return work_fields(owners, raw, results=stored, fences={k: {"state": "paused", **v} for k, v in FENCES.items()},
                        held=held, stops=STOPS, activities={("so", "run-q", "inv-q"): False},
                        models={"mh": [{"kind": "model_handoff", "attempt_id": "attempt-mh", "task_id": "mh"}]},
-                       attempts=ATTEMPTS)
+                       attempts=ATTEMPTS, usage=USAGE)
 
 
 def reason_sentences():

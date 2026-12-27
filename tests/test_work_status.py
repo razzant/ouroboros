@@ -120,6 +120,35 @@ def test_a_helper_says_its_last_words_and_when_its_attempt_began(tmp_path, phase
     assert {key: state[key] for key in ("last_line", "last_line_at", "started_at") if key in state} == expected
 
 
+SLEEPS = {"owner_wait": {"state": "waiting", "reason": "sleep", "task_attempt": 1, "sleep": {"mode": "warm"}}}
+WAITS = {"w1": {"state": "waiting", "task_attempt": 1, "requires_owner_action": True}}
+
+
+@pytest.mark.parametrize("phase, raw, extra, actions", [
+    ("working", {"running": True}, {}, ["wrap_up", "stop"]),
+    ("finalizing", {"running": True}, {}, ["wrap_up", "stop"]),
+    ("working", {"running": True, **SLEEPS}, {}, ["wrap_up", "stop"]),
+    ("working", {"running": True, "connection_wait": "connection_wait"}, {}, ["wrap_up", "stop"]),
+    ("working", {"running": True}, {"model_waits": WAITS}, ["stop"]),
+    ("queued", {}, {}, ["stop"]),
+    ("budget_paused", {}, {"pause_cause": "owner"}, ["stop"]),
+    ("budget_pausing", {"running": True}, {"pause_cause": "owner"}, ["stop"]),
+    ("working", {"running": True, "nothing_to_stop": True}, {}, []),
+    ("unknown", {"running": True}, {}, None),
+    ("working", {"running": True}, {"required_question_unavailable": True}, None),
+    ("working", {"running": True}, {"parent_task_id": ""}, None),
+    ("working", {"running": True}, {"parent_task_id": "", "kind": "presence", "cancelable": False}, None),
+], ids=["works", "finalizes", "sleeps-warm", "redials", "waits-for-access", "queued", "paused", "pausing",
+        "nothing-to-stop", "unknown", "unread-question", "a-root", "a-presence-turn"])
+def test_a_helper_names_the_doors_that_take_it(tmp_path, phase, raw, extra, actions):
+    """Stop for every confirmed unfinished one, Wrap up while it can answer; never Hurry or Pause, which refuse it."""
+    member = row("kid", phase, **{"parent_task_id": "lead", "root_task_id": "root", **extra})
+    works = wp.works_snapshot(tmp_path, [row("root"), member], {"kid": raw})["works"]
+    [state] = [state for work in works for task_id, state in work["members"]["states"].items() if task_id == "kid"]
+    expected = {"wrap_up": {"action": "wrap_up", "target": "kid"}, "stop": {"action": "stop", "target": "kid", "scope": "cascade"}}
+    assert state.get("controls") == (None if actions is None else [expected[action] for action in actions])
+
+
 def test_a_long_line_is_cut_as_the_page_cuts_it_with_no_mark_left_open():
     def line(words):
         helper = row("kid", parent_task_id="root", last_line=words, last_line_at=SAID_AT)

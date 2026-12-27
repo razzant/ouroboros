@@ -693,6 +693,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/gateway/main_decisions.py" = "D11"  # addressed canonical Main questions and human recovery controls
 "ouroboros/gateway/work_status.py" = "D11"  # one work, one status: pure classification read by every surface and the mind
 "ouroboros/gateway/work_projection.py" = "D11"  # server observations for the work projection
+"ouroboros/gateway/member_usage.py" = "D11"  # what each unfinished helper spent, for its own card
 "ouroboros/gateway/completion_gist.py" = "D11"  # completion openings at the browser boundary
 "ouroboros/gateway/work_contracts.py" = "D11"
 "ouroboros/gateway/project_folder_contracts.py" = "D11"
