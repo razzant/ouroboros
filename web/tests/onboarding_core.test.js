@@ -277,15 +277,30 @@ test('Start waits for the helpers\' list of this draft and offers the way withou
     await shown.press('skip-btn');
     Object.assign(shown.agents, { generatedPreviewReady: false, previewPending: true });
     await shown.press('next-btn');
-    assert.match(shown.said(), /still updating/);
+    assert.deepEqual([shown.said(), shown.button('next-btn').disabled, shown.posted.length], ['Getting ready to start…', true, 0]);
     Object.assign(shown.agents, { previewPending: false, previewError: 'The engine did not answer.', previewSaid: { raw: 'The engine did not answer.' } });
-    await shown.press('next-btn');
+    shown.agents.previewSettled();
+    await settle();
     assert.deepEqual([shown.said(), shown.posted.length], ['The engine did not answer.', 0]);
     assert.ok(shown.shown().includes('skip-presets-btn'));
     Object.assign(shown.agents, { previewError: '', generatedPreviewReady: true });
     await shown.press('skip-presets-btn');
     await shown.press('next-btn');
     assert.deepEqual([shown.posted.length, shown.posted[0].skipSubscriptionPresets], [1, true]);
+});
+
+test('a Start pressed while the helpers are still asked for goes on by itself; Back takes it back', async (t) => {
+    const shown = await page(t, () => signedIn());
+    await shown.press('skip-btn');
+    for (const back of [true, false]) {
+        shown.agents.previewPending = true;
+        await shown.press('next-btn');
+        if (back) { await shown.press('back-btn'); await shown.press('next-btn'); }
+        shown.agents.previewPending = false;
+        shown.agents.previewSettled();
+        await settle();
+        assert.equal(shown.posted.length, back ? 0 : 1);
+    }
 });
 
 test('Review\'s ways out are sent with the next Start: no reviewers on purpose, Main at the default speed', async (t) => {

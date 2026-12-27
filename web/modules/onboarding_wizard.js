@@ -313,7 +313,10 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             previewPayload: previewDraft, heldPreview, setupContract: contract,
             onSubagentsChange(setting) { state.availableSubagents = setting; },
             onSetupPreview: adoptPreview,
-            onPreviewStatus: sync,
+            onPreviewStatus() {
+                sync();
+                if (owed && !agents()?.previewPending) { owed = false; void saveWizard(); }
+            },
         },
     };
     signin = bodies.signin(env);
@@ -367,7 +370,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const face = here().face?.() || {}, forward = face.forward ?? !face.hero;
         const reached = !blocked(ORDER[1]);
         const busy = state.saving || state.preparingRecovery, unknown = last && Boolean(state.saveAttempt);
-        const awaited = signin.waiting?.() || '', waits = Boolean(awaited);
+        const awaited = signin.waiting?.() || (owed ? fmt('Getting ready to start…') : ''), waits = Boolean(awaited);
         const text = state.error || (unknown ? 'The last save did not return a confirmed result.' : awaited);
         const foot = state.completedRestartMode ? {} : {
             back: (index > 0 || face.back) && { disabled: busy },
@@ -427,6 +430,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
 
     function navigate(id) {
         if (id === state.currentStep) return;
+        owed = false;
         const back = ORDER.indexOf(id) < ORDER.indexOf(state.currentStep);
         scrolled.set(state.currentStep, sheet.body.scrollTop);
         Object.assign(state, { currentStep: id, error: '' });
@@ -452,6 +456,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     function edited() {
         if (!sheet) return;
         Object.assign(state, { error: '', failure: null });
+        owed = false;
         each('edited');
         // A key's own choice (which OpenAI API) moves the models it proposes; Main typed or picked stays.
         if (state.way?.kind === 'key' && !state.way.model && ours('mainModel')) {
@@ -584,12 +589,11 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         say(ready ? '' : agents()?.previewSaid || 'Reviewer assignments could not be prepared. Retry before saving.');
     }
 
-    const waitingForPreview = 'Available subagents are still updating. Try Start again when the list is ready.';
+    let owed = false;  // Start was pressed while the helpers were still being asked for: it goes on once they answered
     function previewHold() {
         const step = agents();
         if (state.skipSubscriptionPresets && !state.recoveryPrepared) return 'Press Skip agent defaults to prepare the reviewer assignments before saving.';
         if (!step || !proposing() || step.generatedPreviewReady) return step?.validateSubagents?.()?.[0] || '';
-        if (step.previewPending) return waitingForPreview;
         return step.previewSaid || 'Available subagents could not be refreshed from your latest setup choices.';
     }
 
@@ -599,6 +603,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         if (stop) { navigate(stop.id); return say(stop.why); }
         if (signin.waits?.(saveWizard)) return sync();
         agents()?.noteSaveAttempt?.();
+        if (proposing() && agents()?.previewPending) { owed = true; return sync(); }
         const hold = previewHold();
         if (hold) return say(hold);
         // This save supersedes an earlier unknown one, so a late answer to that never confirms this one,

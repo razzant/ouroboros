@@ -69,7 +69,8 @@ export function createSigninStep(env) {
     let held = null;          // the way that thought before the last change, with what it had typed: the way back to it
     let menu = null;
     // What is typed on this step and not used yet, by the draft's own names; the key form opens on what was saved.
-    const form = { provider: PROVIDERS[0]?.kind || '', plan: KIMI_CODE.profile, kimiKey: '', kimiModel: '', url: '', serverKey: '', serverModel: '', consent: false,
+    const form = { provider: PROVIDERS[0]?.kind || '', plan: KIMI_CODE.profile, kimiKey: '', kimiModel: '',
+        url: connectionRows(state.connections || []).find((row) => row.kind === SERVER && !row.profile)?.base_url || '', serverKey: '', serverModel: '', consent: false,
         ...Object.fromEntries(PROVIDERS.flatMap(({ fields }) => fields.map(({ stateKey }) => [stateKey, state[stateKey] ?? '']))),
         ...Object.fromEntries(LOCAL_KEYS.map((key) => [key, state[key] ?? ''])) };
     // A server that was asked: what it said, for which address, and the models it lists.
@@ -211,7 +212,7 @@ export function createSigninStep(env) {
         const start = hello(fmt('Use an API key'), plan ? fmt('Kimi has two plans, each with a key of its own.') : fmt('You pay the provider for what I use.'));
         if (plan) {
             return `${start}<div class="sheet-act signin-form"><div class="signin-key">${pill}
-                <input class="ui-control" type="password" data-form="kimiKey" data-first aria-label="${escapeHtml(fmt('{provider} key', { provider: title }))}" placeholder="Paste your key" value="${escapeHtml(form.kimiKey)}" autocomplete="off" spellcheck="false"></div>
+                <input class="ui-control" type="password" data-form="kimiKey" data-first aria-label="${escapeHtml(fmt('{provider} key', { provider: title }))}" placeholder="${savedKimi(plan) ? 'Saved. Paste another to replace it' : 'Paste your key'}" value="${escapeHtml(form.kimiKey)}" autocomplete="off" spellcheck="false"></div>
                 <div class="signin-fields">${kimiPlanHtml(plan, { id: 'signin-kimi-plan' })}${modelHtml('kimiModel')}</div>${serverSaidHtml()}${press('Use this key', 'data-use="server"', { primary: true })}</div>`;
         }
         const { key } = entry, fixed = (field) => checkerReads(bootstrap.deployment, field.settingKey);
@@ -249,11 +250,13 @@ export function createSigninStep(env) {
             ${inputHtml('serverKey', 'Key', 'password', form.serverKey, { placeholder: 'Only if it asks for one' })}${modelHtml('serverModel')}</div>
         ${serverSaidHtml()}${press('Use this server', 'data-use="server"', { primary: true })}</div>`;
 
-    // The connection the open form describes. An address the install already holds keeps its name and its saved key.
+    // The connection the open form describes. An address the install already holds keeps its name and its saved key, and a
+    // Kimi key it holds serves while no other is typed.
+    const savedKimi = (plan) => connectionRows(state.connections || []).find((row) => row.kind === SERVER && row.profile === plan.profile && row.api_key);
     function serverRow() {
         const plan = kimi(), rows = connectionRows(state.connections || []);
         const url = plan ? plan.baseUrl : trim(form.url).replace(/\/+$/, ''), key = trim(plan ? form.kimiKey : form.serverKey);
-        const known = !plan && rows.find((row) => row.kind === SERVER && !row.profile && trim(row.base_url).replace(/\/+$/, '') === url);
+        const known = plan ? !key && savedKimi(plan) : rows.find((row) => row.kind === SERVER && !row.profile && trim(row.base_url).replace(/\/+$/, '') === url);
         let host = '';
         try { host = new URL(url).host; } catch { /* `serverProblem` says it */ }
         const label = plan ? plan.label : host;
@@ -337,7 +340,7 @@ export function createSigninStep(env) {
         const consent = root.querySelector('[data-server-consent]');
         if (consent) consent.hidden = !server.offersConsent;
         if (use) {
-            use.disabled = server.busy || Boolean(kimi() && !trim(form.kimiKey));
+            use.disabled = server.busy || Boolean(kimi() && !serverRow().api_key);
             use.firstElementChild.textContent = server.asked && said && !said.ok && !said.wait && !serverProblem() ? fmt('Use it anyway') : kimi() ? fmt('Use this key') : fmt('Use this server');
         }
     }
@@ -612,7 +615,7 @@ export function createSigninStep(env) {
         el('agents-login-host')?.addEventListener('click', openedPage, true);
         if (face === 'local' || env.thinking()?.kind === 'local') local.watch();
         agents.mount();
-        if ((face === 'server' || kimi()) && trim(kimi() ? form.kimiKey : form.url)) void listModels();
+        if ((face === 'server' || kimi()) && trim(kimi() ? serverRow().api_key : form.url)) void listModels();
         paintServer();
     }
     function write(name, value) {

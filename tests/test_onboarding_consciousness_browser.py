@@ -191,24 +191,20 @@ def _record(page) -> dict:
     return seen
 
 
-def _fresh_accounts_and_models(page, llm_url: str) -> None:
-    """Sign in on a providerless first setup with the compatible endpoint, Main and Light on its model."""
-    from playwright.sync_api import expect
-
-    page.locator('details[data-collapse="api-access"] > summary').click()
-    card = page.locator('[data-provider-card="compatible"]')
-    toggle = card.locator('[data-provider-toggle]')
-    if toggle.get_attribute("aria-expanded") != "true":
-        toggle.click()
-    row = card.locator('[data-connection-row][data-builtin="1"]')
-    row.locator('[data-connection-field="base_url"]').fill(llm_url)
-    row.locator('[data-connection-field="api_key"]').fill("ui-smoke-key")
-    page.locator("#next-btn:not([disabled])").click(timeout=30_000)
-    expect(page.locator('[data-model-role="main"]')).to_be_visible(timeout=30_000)
-    for role in ("main", "light"):
-        slot = page.locator(f'[data-model-role="{role}"]')
-        slot.locator("[data-model-role-source]").select_option("api:openai-compatible")
-        slot.locator("[data-model-role-model]").fill("mock-model")
+def _sign_in_by_server(page, llm_url: str) -> None:
+    """The first step of a providerless first setup, by a server of the person's own. The scripted one lists no models and
+    answers a test as it can: one that says nothing useful may still be used by the same button."""
+    page.click('[data-turn="local"]')
+    page.click('[data-turn="server"]')
+    page.fill('[data-form="url"]', llm_url)
+    page.fill('[data-form="serverKey"]', "ui-smoke-key")
+    page.fill('[data-form="serverModel"]', "mock-model")
+    use, arrived = page.locator('[data-use="server"]'), page.locator('.step-title:text-is("You\u2019re in.")')
+    use.click()
+    arrived.or_(page.locator('[data-use="server"]:has-text("Use it anyway")')).first.wait_for(timeout=60_000)
+    if not arrived.is_visible():
+        use.click()
+    arrived.wait_for(timeout=30_000)
 
 
 def _meetings(data_dir: pathlib.Path) -> list:
@@ -260,7 +256,7 @@ def test_a_first_setup_is_born_on_with_no_command_and_main_holds_no_system_row(s
         try:
             seen = _record(page)
             page.goto(srv.url + "/onboarding", wait_until="networkidle", timeout=60_000)
-            _fresh_accounts_and_models(page, srv.llm_url)
+            _sign_in_by_server(page, srv.llm_url)
             press_step(page, "budget")
             assert page.locator(SWITCH).is_checked(), "on, unless the person turns it off"
             assert "While you\u2019re away I find work myself." in _text(page, ROW)

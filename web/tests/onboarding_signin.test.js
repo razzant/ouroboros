@@ -288,6 +288,25 @@ test('Kimi stands among the keys: a fixed address, a key and the model by name',
     assert.match(page.one('[data-who]').textContent, /on your membership.*Key works/s);
 });
 
+test('what the install already holds and no model names yet is used as it stands: a Kimi key, a server\'s address', async (t) => {
+    const kimi = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code', base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixt***' };
+    const lab = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.test/v1', api_key: 'fixl***' };
+    const at = host({ listed: ['kimi-one'] }), page = await open(t, at, { state: { connections: [kimi, lab], mainModel: '' } });
+    assert.equal(page.title(), 'Hi, I’m Ouroboros.');
+    await page.click('[data-turn="key"]');
+    await page.click('[data-provider]');
+    page.doc.body.querySelectorAll('[role="menuitemradio"]').find((item) => item.textContent === 'Kimi').click();
+    await settle();
+    assert.equal(page.one('[data-form="kimiKey"]').getAttribute('placeholder'), 'Saved. Paste another to replace it');
+    await page.click('[data-use="server"]');
+    assert.deepEqual([page.title(), page.env.draft().OUROBOROS_MODEL], ['You’re in.', 'openai-compatible@kimi-code::kimi-one']);
+    assert.deepEqual(page.env.draft().OUROBOROS_CONNECTIONS, [kimi, lab], 'no second key');
+    await page.click('[data-turn="home"]');
+    await page.click('[data-turn="local"]');
+    await page.click('[data-turn="server"]');
+    assert.equal(page.one('[data-form="url"]').getAttribute('value'), 'http://lab.test/v1');
+});
+
 test('a local model: Get installs what is missing, says how far it is, keeps the steps open and Start waiting', async (t) => {
     const at = host({ local: { status: 'offline', runtime_status: 'missing', runtime_install: 'offered' } }), page = await open(t, at);
     await page.click('[data-turn="local"]');

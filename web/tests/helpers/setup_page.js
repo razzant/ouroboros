@@ -30,6 +30,7 @@ export function agentsDouble(options, more = {}) {
             options.onSetupPreview(answer);
             return true;
         },
+        previewSettled: () => options.onPreviewStatus(),
         connect: (harnesses, models = harnesses) => options.onChange(harnesses, models),
         invalidateGeneratedPreview() {}, adoptSources() {}, noteSaveAttempt() {}, validateSubagents: () => [],
         async setSkipPresets() { return true; }, async reloadSavedAgents() { return true; }, async disposeForCompletion() { agents.disposed = true; },
