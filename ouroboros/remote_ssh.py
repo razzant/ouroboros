@@ -358,7 +358,7 @@ def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Option
         if not attachment_allowed(admitted) or _panicked():
             return None
         held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=step(),
-                                           stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
+                                           stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8, recover_released=True)
         now = published(name) if held is not None else None
         if not _serves(now, row) or not now.get("host_key") or not attachment_allowed(admitted):
             return None

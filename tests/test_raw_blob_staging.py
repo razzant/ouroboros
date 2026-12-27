@@ -24,6 +24,7 @@ from ouroboros import review_checking as rc
 from ouroboros.subagent_worktrees import RawStagingIncomplete, isolated_git_env, stage_raw_payload_inventory
 from ouroboros.unindexed import COPIES
 from tests._workspace_git import git_repository
+from tests._writable_review_shared import author  # noqa: F401
 from tests.group_run import run_in_group
 from tests.test_delegated_skill_payload import (  # noqa: F401
     _owned_gateway_uses_each_test_transport,
@@ -31,7 +32,7 @@ from tests.test_delegated_skill_payload import (  # noqa: F401
     _payload_entry,
     _seed_skill,
 )
-from tests.test_review_checking import _git, author  # noqa: F401
+from tests.test_review_checking import _git  # noqa: F401
 
 POSIX = os.name != "nt"
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -385,9 +386,9 @@ def test_reviewer_capture_of_a_large_tree_keeps_raw_bytes_with_one_writer(author
     files = _bulk(area, 1500, "bulk")
     (area / "f.txt").write_bytes(b"edited\r\n\xff")
     files["f.txt"] = b"edited\r\n\xff"
-    recorder = _Recorder(monkeypatch)
-
-    evidence = rc.capture_seat_evidence(data, "task", "bulk")
+    with monkeypatch.context() as recorded:  # the capture alone: a copy's own writer keeps its measured process tree
+        recorder = _Recorder(recorded)
+        evidence = rc.capture_seat_evidence(data, "task", "bulk")
 
     assert evidence["status"] == "retained", evidence
     assert recorder.git("fast-import") == 1 and recorder.git("hash-object") == 0

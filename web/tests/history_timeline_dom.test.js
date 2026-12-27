@@ -12,6 +12,7 @@ import { readLineFull } from '../modules/settled_card.js';
 import { notifyRetainedSelectionReleased } from '../modules/selection_lifecycle.js';
 import { createTaskMaps } from '../modules/task_map.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { drawn } from './helpers/shared_parts.js';
 
 // A real tree (including text nodes), with explicit removal effects on focus.
 // The injected renderer builds JSON trees so this fixture needs no HTML parser.
@@ -152,7 +153,7 @@ test(`a live ${kind} retains its physical page and exact row through canonical a
         card.matches = () => false;
         card.getBoundingClientRect = () => box(-messages.scrollTop, 1200);
         card.getClientRects = () => [card.getBoundingClientRect()];
-        card.querySelectorAll = () => f.record.timelineEl.children;
+        card.querySelectorAll = selector => (String(selector).split(',').some(s => s.trim() === '.chat-live-line') ? f.record.timelineEl.children : []);
         f.record.timelineEl.querySelectorAll = selector => selector === '.chat-live-line' ? f.record.timelineEl.children : [];
         card.parentElement = messages;
         f.record.timelineEl.parentElement = card;
@@ -732,8 +733,11 @@ test('timeline markup uses a selectable accessible header and exact history attr
     globalThis.document = { createElement: () => ({ textContent: '', get innerHTML() { return this.textContent; } }) };
     t.after(() => { globalThis.document = prior; });
     const html = buildTimelineItemHtml({ lineKey: 'one', historyId: 'source"1', phase: 'working', headline: '## Title\nNarration', fullHeadline: 'Full title', body: '## Body\nDetails' }, { expandedLineKeys: new Set(), groupId: 'task' });
-    assert.match(html, /<div\s+role="button" tabindex="0"/);
-    assert.doesNotMatch(html, /<button/);
+    const row = drawn(html);
+    const toggle = row.querySelector('[data-live-line-toggle]');
+    assert.ok(toggle?.matches('div[role="button"][tabindex="0"]'));
+    assert.equal(row.querySelector('button'), null);
+    assert.equal(row.querySelector('[data-live-line-read]'), null);
     assert.match(html, /data-history-id="source&quot;1"/);
     assert.match(html, /aria-controls="chat-live-line-body-task-one"/);
     assert.match(html, /Title<\/strong><br>/);
@@ -873,32 +877,57 @@ test('selection crossing a header is protected even with both endpoints outside'
     assert.equal(selectionInside(el, { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ intersectsNode: (node) => node === el }) }), true);
 });
 
-test('delegated header activation respects selection, nested controls and one keyboard activation', () => {
-    const handlers = {};
-    let selection = null, calls = 0, stopped = 0, prevented = 0;
-    const line = { dataset: { liveLineKey: 'one' }, contains: (node) => node === inside };
-    const inside = {};
-    const header = { matches: () => true, dataset: { liveLineToggle: 'one' } };
-    const target = {
-        closest: (selector) => selector === '.chat-live-line.expandable' ? line
-            : selector === '[data-live-line-toggle]' ? header : header,
+test('delegated header activation respects selection, nested controls and one keyboard activation', (t) => {
+    const prior = globalThis.document;
+    globalThis.document = {
+        createElement: () => ({
+            textContent: '', value: '',
+            get innerHTML() { return this.textContent; },
+            set innerHTML(value) { this.value = String(value ?? ''); },
+        }),
     };
-    const owner = { contains: (node) => node === header, ownerDocument: { getSelection: () => selection }, addEventListener: (name, fn) => { handlers[name] = fn; } };
-    bindLiveCardTimeline(owner, (key) => { assert.equal(key, 'one'); calls += 1; });
-    const event = { target, stopPropagation: () => { stopped += 1; }, preventDefault: () => { prevented += 1; } };
-    selection = { isCollapsed: false, anchorNode: inside };
-    handlers.click(event);
-    assert.equal(calls, 0);
-    selection = null;
-    handlers.click(event);
-    handlers.keydown({ ...event, key: 'Enter' });
-    handlers.keydown({ ...event, key: ' ' });
-    handlers.keydown({ ...event, key: ' ', repeat: true });
-    assert.deepEqual([calls, stopped, prevented], [3, 4, 3]);
-    const link = { closest: (selector) => selector === '.chat-live-line.expandable' ? line : selector === '[data-live-line-toggle]' ? header : { matches: () => false, dataset: {} } };
-    handlers.click({ ...event, target: link });
-    handlers.keydown({ ...event, target: link, key: 'Enter' });
-    assert.equal(calls, 3);
+    t.after(() => { globalThis.document = prior; });
+    const html = buildTimelineItemHtml({
+        lineKey: 'one', phase: 'working', headline: 'See [ref](#ref)', body: 'Details', fullBody: 'Full details',
+        truncated: true, fullRef: 'helper', report: { result: 'Cut', resultCut: true },
+    }, { expandedLineKeys: new Set(['one']), groupId: 'task' });
+    const owner = drawn(html);
+    const doc = owner.ownerDocument;
+    const line = owner.querySelector('.chat-live-line.expandable');
+    const header = line.querySelector('[data-live-line-toggle="one"]');
+    const words = header.querySelector('.chat-live-line-expand-label');
+    const link = header.querySelector('a');
+    assert.ok(link);
+    const copyBtn = line.appendChild(doc.createElement('button'));
+    copyBtn.setAttribute('data-live-line-copy', 'one');
+    const copyWords = copyBtn.appendChild(doc.createElement('span'));
+    const readBtn = line.querySelector('[data-live-line-read="one"]');
+    const seen = [];
+    bindLiveCardTimeline(owner, (key, _event, read) => seen.push([key, Boolean(read)]));
+    let stopped = 0, prevented = 0;
+    const makeEvent = (extra = {}) => ({
+        ...extra,
+        stopPropagation() { stopped += 1; this.stopped = true; },
+        preventDefault() { prevented += 1; this.defaultPrevented = true; },
+    });
+    doc.selection = { isCollapsed: false, anchorNode: words };
+    words.emit('click', makeEvent());
+    assert.equal(seen.length, 0);
+    doc.selection = null;
+    words.emit('click', makeEvent());
+    header.emit('keydown', makeEvent({ key: 'Enter' }));
+    header.emit('keydown', makeEvent({ key: ' ' }));
+    header.emit('keydown', makeEvent({ key: ' ', repeat: true }));
+    assert.deepEqual(seen, [['one', false], ['one', false], ['one', false]]);
+    assert.deepEqual([stopped, prevented], [4, 3]);
+    link.emit('click', makeEvent());
+    link.emit('keydown', makeEvent({ key: 'Enter' }));
+    copyWords.emit('click', makeEvent());
+    assert.equal(seen.length, 3);
+    assert.deepEqual([stopped, prevented], [4, 3]);
+    readBtn.emit('click', makeEvent());
+    assert.deepEqual(seen.at(-1), ['one', true]);
+    assert.deepEqual([stopped, prevented], [5, 3]);
 });
 
 test('a line disclosure or late full output keeps a pinned timeline where it is; a new newest line is followed', () => {

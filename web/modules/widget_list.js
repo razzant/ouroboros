@@ -15,7 +15,7 @@ export function widgetKey(tab) {
 
 // JSON with sorted object keys, so two snapshots of one declaration compare
 // equal regardless of the serializer's key order.
-function stableStringify(value) {
+export function stableStringify(value) {
     if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
     if (value && typeof value === 'object') {
         const body = Object.keys(value).sort()

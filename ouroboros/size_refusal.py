@@ -180,6 +180,7 @@ class SizeRefusal:
     # The direct error states this whole-request fact; looser evidence still sizes the round (``_read_numbers``).
     own: bool = False
 
+    launch_window: int = 0  # the window of the login that began this reply and lost it, as Claude Code stated it beside its count
     nominal_window: Optional[int] = None  # native runner: zero means its unpadded window is unknown
     ollama_scope: str = ""
     ollama_read_sequence: Optional[int] = None  # the load statement at dispatch, not at refusal publication
@@ -209,6 +210,8 @@ class SizeRefusal:
 
     def to_json(self) -> Dict[str, Any]:
         row = asdict(self)
+        if not self.launch_window:
+            row.pop("launch_window")
         if self.nominal_window is None:
             row.pop("nominal_window")
         if not self.ollama_scope:
@@ -442,6 +445,8 @@ def _exception_numbers(exc: Any):
     if fact and (nominal := getattr(exc, "nominal_context_window", None)) is not None:
         scope, sequence = getattr(exc, "ollama_load_statement", ("", None))
         fact = replace(fact, nominal_window=nominal, ollama_scope=scope, ollama_read_sequence=sequence)
+    if begun := getattr(exc, "begun_reply", None):  # ``claudexor_model_source.begun_reply``: that input fitted
+        fact = replace(fact or SizeRefusal(source="typed"), requested=begun.input, reply=begun.wrote, launch_window=begun.window)
     return excluded, fact
 
 
@@ -710,14 +715,19 @@ def response_counts(capture: Any, payload: dict) -> Optional[Dict[str, Any]]:
         from ouroboros.llm_claudexor import ClaudexorModelError
         from ouroboros.loop_llm_call import classify_llm_exception
 
-        if not isinstance(problem := payload.get("problem"), dict):
-            return None
+        if (not isinstance(problem := payload.get("problem"), dict)
+                or getattr(payload, "model_observation", ("", {}))[1].get("outcome") == "unknown"):
+            return None  # its operation was cancelled: the body the engine still holds names no refusal
         if payload.get("outcome") != "failed":
-            from ouroboros.claudexor_model_source import refused_by_size
+            from ouroboros.claudexor_model_source import begun_reply, refused_by_size, reply_end
             from ouroboros.llm_substitution import substitution_fact
 
-            # This exact incomplete terminal names a size refusal, not the provider's original input count or limit.
-            return counts(capture, SizeRefusal(source="typed")) if refused_by_size(payload) and not substitution_fact(payload) else None
+            if not refused_by_size(payload) or substitution_fact(payload):
+                return None
+            # This exact incomplete terminal names a size refusal and no limit; a begun reply adds its counts and its end.
+            begun = begun_reply(payload)
+            return counts(capture, SizeRefusal(source="typed", requested=begun.input, reply=begun.wrote) if begun else
+                          SizeRefusal(source="typed"), (end,) if (end := reply_end(begun)) else ())
         error = ClaudexorModelError(problem)
         return send_counts(capture, error) if classify_llm_exception(error).basis == "typed" else None
     if error := provider_body_error(payload):

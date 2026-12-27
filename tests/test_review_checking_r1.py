@@ -9,7 +9,9 @@ import stat
 import pytest
 
 from ouroboros import review_checking as rc
-from tests.test_review_checking import _author_state, _git, author  # noqa: F401 — shared real-Git fixture
+from ouroboros.review_checking_prune import prune_review_checkouts
+from tests._writable_review_shared import author  # noqa: F401 — shared real-Git fixture
+from tests.test_review_checking import _author_state, _git
 from tests.test_review_thread_checking import _run, fake_route, thread_gateway  # noqa: F401 — offline transport
 
 
@@ -47,7 +49,8 @@ def _windows_readonly_unlink(monkeypatch, target):
     return events
 
 
-def test_interrupted_materialization_retries_after_readonly_cleanup(author, tmp_path, monkeypatch):  # noqa: F811
+def test_an_interrupted_write_is_never_adopted_or_waited_for_and_a_pass_removes_its_readonly_files(
+        author, tmp_path, monkeypatch):  # noqa: F811
     data = tmp_path / "data"
     source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
     before = _author_state(author)
@@ -55,8 +58,8 @@ def test_interrupted_materialization_retries_after_readonly_cleanup(author, tmp_
     materialize = rc._materialize_git
     targets = []
 
-    def interrupted(area, frozen):
-        materialize(area, frozen)
+    def interrupted(area, frozen, *watch):
+        materialize(area, frozen, *watch)
         targets.append(_readonly_git_object(area))
         raise OSError("interrupted after materialization, before marker")
 
@@ -65,11 +68,15 @@ def test_interrupted_materialization_retries_after_readonly_cleanup(author, tmp_
         rc.prepare_seat_area(data, "task", "interrupted-readonly", source)
     # The marker is written first and names the copy as unfinished, so it is never adopted.
     assert json.loads((home / "checking.json").read_text(encoding="utf8"))["materializing"] is True
+    unfinished, area = targets[0].parent, home / "area.noindex"
+    assert unfinished.name.startswith(".next-") and unfinished.parent == home.parent and not area.exists()
     monkeypatch.setattr(rc, "_materialize_git", materialize)
     events = _windows_readonly_unlink(monkeypatch, targets[0])
-    area = pathlib.Path(rc.prepare_seat_area(data, "task", "interrupted-readonly", source))
-    assert events == ["denied", "chmod", "retried"]
-    assert area == home / "area.noindex"
+    assert rc.prepare_seat_area(data, "task", "interrupted-readonly", source) == str(area)
+    assert events == [] and unfinished.is_dir()
+    monkeypatch.setattr(rc, "_worktree", lambda *_a: False)  # Git no longer lists it: the host removes it by hand
+    assert prune_review_checkouts(data, {"task"})["errors"] == []
+    assert events == ["denied", "chmod", "retried"] and not unfinished.exists() and area.is_dir()
     assert "materializing" not in json.loads((home / "checking.json").read_text(encoding="utf8"))
     assert _git(area, "write-tree") == source["tree"] and not (area / "readonly-probe.txt").exists()
     assert _author_state(author) == before

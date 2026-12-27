@@ -611,6 +611,55 @@ test('wake bounds keep refused and queued edits, but validate a clean bound agai
     rows.dispose();
 });
 
+test('a wake bound taken back with Escape leaves no draft behind: the row reads again in the unit its saved pair calls for', async (t) => {
+    const [MIN, MAX] = ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], range = rowById('OUROBOROS_BG_WAKEUP');
+    const server = settingsServer(t, { [MIN]: 300, [MAX]: 600 }), host = new NodeStub();
+    server.mount.appendChild(host);
+    host.innerHTML = settingsRow(range);
+    const rows = bindSettingRows(host);
+    await readSettings();
+    const [shortest, longest] = host.querySelectorAll('[data-setting-control]');
+    const shown = () => [shortest.value, longest.value, host.querySelector('[data-setting-unit]').textContent, result(host, range.id)];
+    shortest.focus();
+    shortest.value = '15';
+    await host.fire('input', { target: shortest });
+    await host.fire('change', { target: shortest });
+    await settle();
+    assert.match(shown().at(-1), /^Not saved\. .*shortest wait is above/);
+    let spent = 0;
+    await host.fire('keydown', { target: shortest, key: 'Escape', preventDefault: () => { spent += 1; } });
+    assert.deepEqual([spent, shown(), server.posts], [1, ['5', '10', 'min', ''], []]);
+    Object.assign(server.stored, { [MIN]: 90 });
+    await readSettings();
+    document.activeElement = document.body;
+    await host.fire('focusout', { target: shortest, relatedTarget: null });
+    await settle();
+    assert.deepEqual([shown(), server.posts], [['90', '600', 's', ''], []]);
+
+    // Both bounds refused, one taken back: the other would be taken by now, but only an edit sends it.
+    Object.assign(server.stored, { [MIN]: 300 });
+    await readSettings();
+    const enter = async (input, text) => {
+        input.focus();
+        input.value = text;
+        await host.fire('input', { target: input });
+        await host.fire('change', { target: input });
+        await settle();
+    };
+    await enter(shortest, '15');
+    await enter(longest, '9');
+    shortest.focus();
+    await host.fire('keydown', { target: shortest, key: 'Escape', preventDefault() {} });
+    document.activeElement = document.body;
+    await host.fire('focusout', { target: shortest, relatedTarget: null });
+    await settle();
+    assert.deepEqual([shown().slice(0, 3), server.posts], [['5', '9', 'min'], []]);
+    assert.match(shown().at(-1), /^Not saved\. /);
+    await enter(longest, '8');
+    assert.deepEqual([server.posts.length, server.stored[MIN], server.stored[MAX]], [1, 300, 480]);
+    rows.dispose();
+});
+
 test('Undo of the evolution choice restores a key that was absent by unsetting it', async (t) => {
     const [ON, CADENCE] = ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE'];
     const server = settingsServer(t, { [ON]: false });
@@ -920,10 +969,8 @@ test('one writer: these tabs post nothing to /api/settings themselves and read n
         const text = code(name);
         assert.doesNotMatch(text, /\/api\/settings/, `${name} reaches settings only through settings_controls.js`);
         assert.doesNotMatch(text, /\b(immediate_changed|next_task_changed|saveSettings|jsonPost)\b/, name);
-        // Updates reads restart_required of the update's own answers, never of a settings save.
-        const restart = [...text.matchAll(/^.*\brestart_required\b.*$/gm)].map(([line]) => line);
-        assert.deepEqual(restart.filter((line) => !/(progress|data|err\?\.body)\??\.restart_required|'restart_required'/.test(line)), [], name);
-        if (name !== 'updates.js') assert.deepEqual(restart, [], name);
+        // Updates also gets restart_required from Apply. Its channel save is checked below on the receipt itself.
+        if (name !== 'updates.js') assert.doesNotMatch(text, /\brestart_required\b/, name);
     }
     // The links into the old Settings tabs are gone.
     assert.doesNotMatch(source('consciousness_dashboard.js'), /openSettingsTab|data-cx-act="settings"|settings-consciousness/);
@@ -1058,7 +1105,8 @@ test('the Dashboard owns only its list level; a jump keeps its return while its 
     saved.restore();
     assert.equal(state.dashboardActiveSubtab, 'logs');
     const panel = dashboard.page.querySelector('#dashboard-panel-costs');
-    panel.innerHTML = '<details><summary>More</summary><div data-setting-row="rounds"><input data-setting-control></div></details>';
+    // An act the row's line holds stands before its control and never takes the landing (Costs' "Remove the monthly limit").
+    panel.innerHTML = '<details><summary>More</summary><div data-setting-row="rounds"><button>Lift it</button><input data-setting-control></div></details>';
     let view;
     panel.querySelector('[data-setting-row]').scrollIntoView = () => { view = dashboard.page.dataset.sectionView; };
     dashboard.activateTab('costs', { row: 'rounds' });
@@ -1322,8 +1370,16 @@ for (const list of ['Dashboard', 'Settings']) {
         const known = heard('read');
         assert.equal(new Set([reading, unread, known].map(([words]) => words)).size, 3, 'each state of the read says so');
         assert.deepEqual([reading, unread, known].map(([, result]) => result), ['', '', '']);
+        // A restart pending for another setting can appear on this save too.
+        const restart = t.mock.fn(() => true);
+        server.routes.set('/api/settings', (url, init) => {
+            const reply = ordinary(url, init);
+            if (init?.method !== 'POST') return reply;
+            return { ...reply, json: async () => Object.defineProperty(await reply.json(), 'restart_required', { get: restart }) };
+        });
         await press('qa');
         const saved = heard('saved');
+        assert.equal(restart.mock.callCount(), 0, 'Updates never reads restart_required from a settings save');
         assert.deepEqual([saved[0] === known[0], Boolean(saved[1])], [true, true], 'the result joins the row\'s own line');
         server.routes.set('/api/settings', (url, init = {}) => (init.method === 'POST' ? response({ saved: false, error: 'Fixed by this deployment.' }, 403) : ordinary(url, init)));
         await press('development');
@@ -1845,7 +1901,6 @@ test('an accepted channel save redraws without losing the local Restart now acti
     shown(window, 'updates');
     await settle();
     dashboard.noteUpdateStatus({ ...stable, checked_at: '2026-12-05T12:01:00Z' });
-    dashboard.activateTab('costs');
     const replace = mount.querySelector('#btn-update-replace');
     const replacing = replace.fire('click');
     await settle();
@@ -1861,10 +1916,11 @@ test('an accepted channel save redraws without losing the local Restart now acti
     const action = () => mount.querySelector('#btn-update-primary').dataset.action;
     const statusReads = () => calls.filter((url) => url === '/api/update/status').length;
     assert.equal(action(), 'restart', 'the Apply reply, before any status receipt, offers Restart');
-    assert.match(tab.querySelector('[data-dashboard-answer]').textContent, /needs a restart/);
     const before = statusReads();
     await saved.fire('click', { target: qa });
+    dashboard.activateTab('costs');
     await settle();
+    assert.match(tab.querySelector('[data-dashboard-answer]').textContent, /needs a restart/);
     const pending = [action(), statusReads() - before, mount.querySelector('#updates-meta').textContent.includes('stable')];
     read.resolve(response({ update_channel: 'qa', check_ok: null, warnings: ['official_status_requires_check'],
         update_progress: { operation_id: 'update-1', result: 'restart_required' } }));

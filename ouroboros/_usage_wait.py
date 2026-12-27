@@ -1,4 +1,4 @@
-"""Caller-owned pre-send accounting waits; no provider retry or task policy below.
+"""Caller-owned pre-send admission waits; no provider retry or task policy below.
 
 Only positive lock contention can keep the same stack alive. Controls come
 from the existing model-operation owner. Cleanup and post-response accounting
@@ -57,8 +57,8 @@ class _PresendWait:
         self.owner = current_model_wait()
         self.owned = self.owner is not None or dispatch_deadline_remaining_sec() is not None
         self.started = time.monotonic()
-        self.episode_id = uuid.uuid4().hex
-        self.entered = False
+        self.kind = None
+        self.admitted_at = None
 
     def _check_wait_controls(self):
         from ouroboros.store import StoreBusy, admission_acquisition
@@ -92,15 +92,24 @@ class _PresendWait:
         self._check_wait_controls()
         if not self.owned and time.monotonic() - self.started >= USAGE_LOCK_TIMEOUT_SEC:
             raise error
-        if not self.entered:
-            self.entered = True
-            _note_presend_wait()
-            _hold(self.owner, "entered", self.started, self.episode_id)
+        kind = (error.wait_kind if isinstance(error, LaunchBusy) else
+                "control_store_wait" if isinstance(error, StoreBusy) else "usage_lock_wait")
+        if kind != self.kind:
+            # Each cause gets a pair. The caller's clock and preparation generation span the whole wait.
+            now = time.monotonic()
+            if self.kind is None:
+                _note_presend_wait()
+            else:
+                self.close(now)
+            self.episode_started = now
+            self.kind = kind
+            self.episode_id = uuid.uuid4().hex
+            _hold(self.owner, "entered", self.episode_started, self.episode_id, kind)
         return ACQUISITION_SLICE_SEC
 
     def close(self, ended_at=None):
-        if self.entered:
-            _hold(self.owner, "ended", self.started, self.episode_id, **({} if ended_at is None else {"ended_at": ended_at}))
+        if self.kind:
+            _hold(self.owner, "ended", self.episode_started, self.episode_id, self.kind, ended_at)
 
 
 def retry_presend(function, *, check=True, before_task_start=False, controls=None, defer_wait_close=None):
@@ -118,17 +127,21 @@ def retry_presend(function, *, check=True, before_task_start=False, controls=Non
     ``defer_wait_close`` is the caller's effect-boundary ExitStack: capture elapsed wait here, but publish its paired
     end after the caller leaves that boundary. A synchronous diagnostic append cannot delay an admitted effect.
     """
+    episode = _PresendWait(check, before_task_start=before_task_start, controls=controls)
+    return _retry_presend(function, episode, defer_wait_close)
+
+
+def _retry_presend(function, episode, defer_wait_close=None):
     from ouroboros.store import admission_acquisition
     from ouroboros import queue_observation
 
-    episode = _PresendWait(check, before_task_start=before_task_start, controls=controls)
     try:
         while True:
             try:
                 with admission_acquisition():
-                    if check:
+                    if episode.check:
                         _check()
-                    elif before_task_start and episode.entered and episode.owner is not None:
+                    elif episode.before_task_start and episode.kind and episode.owner is not None:
                         from ouroboros.model_wait import dispatch_control_reason
                         from ouroboros.llm_attempt import PhysicalDispatchInterrupted
                         if reason := dispatch_control_reason(episode.owner, before_task_start=True):
@@ -137,10 +150,10 @@ def retry_presend(function, *, check=True, before_task_start=False, controls=Non
             except Exception as exc:
                 queue_observation._sleep(episode.delay(exc))  # transaction/launch lock have exited
     finally:
-        if defer_wait_close is not None and episode.entered:
+        if defer_wait_close is not None and episode.kind:
             defer_wait_close.callback(episode.close, time.monotonic())
         else:
-            episode.close()
+            episode.close(episode.admitted_at)
 
 
 def _check() -> None:
@@ -149,22 +162,23 @@ def _check() -> None:
     require_physical_dispatch_window()
 
 
-def _hold(owner, phase: str, started: float, episode_id: str, *, ended_at=None) -> None:
+def _hold(owner, phase: str, started: float, episode_id: str, kind: str, ended_at=None) -> None:
     if owner is None:
         return
     try:
+        from ouroboros.checkpoint_waits import WAIT_LABELS
         from ouroboros.loop_messages import _emit_checkpoint_event
 
-        detail = "Waiting for accounting access" if phase == "entered" else "Accounting wait ended"
+        detail = WAIT_LABELS[kind][0 if phase == "entered" else 1]
         _emit_checkpoint_event(owner.event_queue, owner.task_id, pathlib.Path(owner.drive_root) / "logs", {
-            "checkpoint_kind": "usage_lock_wait", "owner_visible": True,
+            "checkpoint_kind": kind, "owner_visible": True,
             "phase": phase, "episode_id": episode_id,
             "elapsed_sec": (time.monotonic() if ended_at is None else ended_at) - started,
             "detail": detail, "content": detail, "text": detail, "role": "system", "system_type": "task_checkpoint",
             **({"chat_id": owner.task["chat_id"]} if "chat_id" in owner.task else {}),
         })
     except Exception:
-        log.debug("Could not disclose accounting wait", exc_info=True)
+        log.debug("Could not disclose admission wait", exc_info=True)
 
 
 def send_acquisition(check=None):
@@ -299,10 +313,17 @@ def model_send(reservation, send, *, settle_late=None):
             handover["confirmed_send"] = settle_late(result=result)
         return result
 
+    episode = _PresendWait()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-send")
+
+    def submit(*args):
+        # Capture admission under the lock; report only after release, excluding any slow unlink.
+        episode.admitted_at = time.monotonic()
+        return executor.submit(*args)
+
     abandoned = False
     try:
-        future = retry_presend(lambda: submit_model(reservation, executor.submit, owned if abandonable else send))
+        future = _retry_presend(lambda: submit_model(reservation, submit, owned if abandonable else send), episode)
         if not abandonable:
             return future.result()
         while True:

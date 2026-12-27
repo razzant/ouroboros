@@ -228,6 +228,75 @@ def test_the_skills_page_continues_its_own_stopped_seat_on_the_reviewed_bytes_an
     assert json.loads(json.dumps(continued))["record_id"] == again["record_id"]
 
 
+@pytest.mark.parametrize("fault", ["before-start", "recorded-start-refused"])
+def test_unlimited_skill_offer_survives_retirement_while_its_successor_has_not_started(
+        skill_door, monkeypatch, tmp_path, fault):
+    from ouroboros import review_continuation
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+    from ouroboros.gateways import claudexor
+    from tests._bound_registration import enable_start_registry
+    from tests._review_session_route_shared import FakeGateway
+
+    door = skill_door
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
+    posts = _engine(tmp_path, monkeypatch)
+    enable_start_registry(monkeypatch, FakeGateway)
+    monkeypatch.setattr(FakeGateway, "project_unregistered", True)
+    engine = claudexor.ClaudexorGateway()
+    engine.canonical_root = None
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda **kw: engine)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **kw: engine)
+    post = engine.start_run
+
+    def still_on_original(request, **kw):
+        assert not request.get("continueFrom") or engine.canonical_root is not None, "the engine archived the stopped run"
+        return {**post(request, **kw), "storeId": engine.store_identity}
+
+    engine.start_run = still_on_original
+    first = door.client.post(URL, json={}).json()
+    [origin] = posts
+    assert first["status"] != "clean" and not origin[0].get("maxSeconds") and not engine.removals, first
+    ref = {key: first[key] for key in ("record_id", "content_hash")}
+    [offer] = _card_row(door, ref["record_id"])["continuable_seats"]
+
+    def send_offered(row):
+        return door.client.post(URL, json={"review_reference": ref,
+            "continue_seats": [{key: row[key] for key in ("seat_id", "operation_id")}]}).json()
+
+    with monkeypatch.context() as cut:
+        prepare = review_continuation._start_requested
+
+        def crash_before_dispatch(*args, **kwargs):
+            if fault == "recorded-start-refused":
+                prepare(*args, **kwargs)
+            raise OSError("isolated test: process died before carrying the next START")
+
+        cut.setattr(review_continuation, "_start_requested", crash_before_dispatch)
+        interrupted = send_offered(offer)
+    saved = review_ledger.load_record(door.drive, ref["record_id"])["rows"][0]
+    assert saved["continuations"] and len(posts) == 1, interrupted
+    retire_registrations(door.drive, lambda: (set(), ()), gateway_factory=lambda: engine)
+    assert not engine.removals and engine.canonical_root is not None
+    if fault == "recorded-start-refused":
+        not_sent = send_offered(offer)  # settle the uncarried START as a definite non-send
+        assert len(posts) == 1 and not_sent["status"] != "clean", not_sent
+        [choice] = _card_row(door, ref["record_id"])["continuable_seats"]
+        assert not choice["run_id"] and choice["continues_run"] == offer["run_id"] == "run-1"
+        retire_registrations(door.drive, lambda: (set(), ()), gateway_factory=lambda: engine)
+        assert not engine.removals
+    else:
+        from ouroboros.delegate_invocation import invocation_state
+
+        assert review_ledger.seat_open(saved) and saved["operation_state"] in {"in_flight", "pending_dispatch"}
+        assert invocation_state(door.drive, saved["continuations"][-1]["invocation_id"]) is None
+        choice = offer  # same choice repairs the one already-written continuation
+    finished = send_offered(choice)
+    assert finished["record_id"] == ref["record_id"] and finished["status"] == "clean", finished
+    assert len(posts) == 2 and posts[-1][0]["continueFrom"] == "run-1"
+    retire_registrations(door.drive, lambda: (set(), ()), gateway_factory=lambda: engine)
+    assert engine.removals == ["proj-new"]
+
+
 def test_the_skill_review_tool_answer_alone_lets_its_author_continue_the_stopped_seat(skill_door, monkeypatch, tmp_path):
     """The task-owned path (the Skills page lists only its own reviews): the author reads the sole offered tuple and the
     reference from the tool's own text, sends them back through the same tool, and gets one successor in the same wave."""

@@ -231,7 +231,7 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
                     retire()
         elif step == "review-copy-retirement":  # ended tasks' review copies, a crashed process's orphans
             _prune_review_checkouts(stop_event=stop_event)
-        elif step == "registration-retirement":  # reads each owned registration's history: nobody waits for it (#5845)
+        elif step == "registration-retirement":  # one engine request per registration it lets go: nobody waits (#5845)
             from ouroboros.delegate_custody_reconcile import delegate_wait_custody, retire_registrations
 
             def look():  # the carriers before the live set, as the reconcile reads them: a task handed off between is seen

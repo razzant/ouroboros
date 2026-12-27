@@ -31,8 +31,8 @@ transport/discovery failures, other daemon 5xx and untyped poll/cancel conflicts
 collapse to this proxy's honest 503.
 
 Login shapes ("красота-сначала", D30): a structural link/device-code card
-wherever the engine can host the flow itself — codex device-code today, and
-other harnesses according to the engine's per-harness, host-effective
+wherever the engine can host the flow itself — codex by its page or a device
+code, and other harnesses according to the engine's per-harness, host-effective
 ``setupLogin`` fact: the job snapshot's transient overlay carries the sign-in
 link and supported input. Only a legacy row that truly omits that field may
 consult the old engine-global operations catalog. Explicit null delegates
@@ -502,7 +502,7 @@ def _engine_time(value: Any) -> Optional[str]:
 
 def _read_status_payload(include_models: bool) -> Dict[str, Any]:
     """One uncached status fan-out; a facet's refusal rides ``_facet_errors``, never the daemon state."""
-    from ouroboros.claudexor_daemon import get_owned_daemon, owned_config_dir
+    from ouroboros.claudexor_daemon import get_owned_daemon, owned_config_dir, timed_out
     from ouroboros.gateways.claudexor import (
         ClaudexorGateway,
         ClaudexorUnavailable,
@@ -737,8 +737,7 @@ def _read_status_payload(include_models: bool) -> Dict[str, Any]:
             if "availability_scope" in quota:
                 payload["availability_scope"] = quota["availability_scope"]
     except ClaudexorUnavailable as exc:
-        payload["daemon"]["state"] = "unreachable"
-        payload["daemon"]["last_error"] = f"{exc.code}: {exc}"
+        payload["daemon"].update(state="unreachable", silent=timed_out(exc), last_error=f"{exc.code}: {exc}")
         # A failure BEFORE the fan-out (discovery, handshake) leaves every facet
         # at its `not_read` default, each carrying the error that kept it unasked.
         payload["_facet_errors"] = {facet: exc.code for facet in payload["reads"]}

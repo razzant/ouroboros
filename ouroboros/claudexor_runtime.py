@@ -665,7 +665,7 @@ class ClaudexorRuntimeManager:
         staged_version = ""
         last_error = self._last_error or self._pin_error or override_error
         newer_serving = running and release_below(target_version, engine_version)
-        if self._install_in_progress() and not target_meta:
+        if not target_meta and self._install_in_progress():
             state = "installing"
         elif explicit or external:
             state = "ready"
@@ -1342,7 +1342,7 @@ class ClaudexorRuntimeManager:
             metadata=f"pid={os.getpid()} version={pin.version} build_sha={pin.build_sha}\n")
         lock_fd = take(timeout_sec=_INSTALL_LOCK_WAIT_SEC, owner_aware_stale=True)  # a dead owner's is free at once
         if lock_fd is None:  # its PID may be another program's by now: past an install's longest time its age frees it
-            lock_fd = take(timeout_sec=0)
+            lock_fd = take(timeout_sec=0, recover_released=True)
         if lock_fd is None:
             command = ((self._resolve_node_toolchain(pin) if require_npm else self._resolve_node(pin, bundled=False))
                        if node_only else self._managed_cli_command() if require_npm else self._managed_command())
@@ -1558,13 +1558,13 @@ class ClaudexorRuntimeManager:
             ) from exc
 
     def _install_in_progress(self) -> bool:
-        from ouroboros.platform_layer import pid_is_alive
+        from ouroboros.platform_layer import lock_owner_may_hold
 
         lock = managed_runtime_root() / _INSTALL_LOCK_FILENAME
-        try:  # a dead process's lock is no install, whatever its age
-            stamp = re.match(rb"pid=(\d+)", lock.read_bytes())
-            return self._installing or ((not stamp or pid_is_alive(int(stamp[1])))
-                                        and time.time() - lock.stat().st_mtime < _INSTALL_LOCK_STALE_SEC)
+        try:
+            with lock.open("rb") as file:
+                return self._installing or (time.time() - os.fstat(file.fileno()).st_mtime < _INSTALL_LOCK_STALE_SEC
+                                            and lock_owner_may_hold(lock, file.fileno()))
         except OSError:
             return self._installing
 

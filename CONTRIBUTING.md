@@ -144,7 +144,7 @@ forwards a focused run. Inside Ouroboros a reviewed commit (`commit_reviewed` /
 `vcs_commit_reviewed`) runs a selected set in its hermetic gate unless `skip_tests`
 is set: the Python floor, changed tests, direct importers of changed code, a
 changed `web/` file's static tests, a changed book's named witnesses and your
-`extra_tests`, with the six-file Node floor (all web tests after a `web/` or
+`extra_tests`, with the Node floor (all web tests after a `web/` or
 other Node-input change). A test that is red the same way without your change is
 named and does not count against it; what your change broke stops it. Verifier
 changes and `full_tests` run the whole battery (a selected pass is not);
@@ -245,6 +245,10 @@ then the same runtime operation Ouroboros uses to review a change,
 packet. It uses the review pool actually configured on the machine — the
 catalog rows marked Reviewer in Settings → Agents (`review_eligible` rows of
 `OUROBOROS_SUBAGENTS`): API routes, agent sessions, or a mixture.
+With operator-only `--no-isolated-checkout`, a fresh local session keeps the
+same checkout but uses a separate engine scope (Claudexor 6.7.0 or newer).
+Older engines require an isolated checkout. An addressed rejoin keeps the
+scope the engine already received.
 
 Treat this command as **maintainer tooling**, not the default contributor
 path. What a retrieving reviewer is owed in full is change-relative: the touched

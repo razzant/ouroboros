@@ -47,7 +47,9 @@ export function clientSurfaceSnapshot() {
     }
 }
 
-function sendingTimeZone() {
+/** This device's IANA zone, or '' when the engine names none: a message carries it, and so does the first monthly sum
+ *  (costs.js), whose months then turn at its midnight. */
+export function sendingTimeZone() {
     try {
         const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
         return typeof zone === 'string' ? zone : '';

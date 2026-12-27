@@ -101,6 +101,8 @@ _ADDED_OWNERS = {
     "OWNER_CAP_LEGACY": settings_scales,
     "OWNER_CAP_FORMAT_KEY": settings_scales,
     "document_optional_value": settings_scales,
+    # The one reading of the sum for each month: the money gates', the loader's and the save's.
+    "monthly_sum": settings_scales,
     # The owner's optional number of one root's acting subagents (owner, 21.11.2026), and the table of such numbers.
     "SUBAGENT_CAP_KEY": settings_scales,
     "SUBAGENT_CAP_LEGACY": settings_scales,
@@ -217,7 +219,10 @@ _ADDED_OWNERS = {
     "reviewer_model_role": model_slots,
     "_CATALOG_MAIN_REVIEW_ROLE": model_slots,
     "acting_model_role": model_slots,
+    "_acting_task_role": model_slots,
+    "task_model_role": model_slots,
     "task_model_binding": model_slots,
+    "prepared_model_binding": model_slots,
     "route_binding": model_slots,
     "kept_route_binding": model_slots,
     "send_binding_options": model_slots,

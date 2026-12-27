@@ -757,7 +757,8 @@ export const apiClient = {
      * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::ProviderTestRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::ProviderTestResponse`.
      */
-    providerTest: (payload) => jsonPost('/api/providers/test', payload),
+    providerTest: (payload, { signal } = {}) => fetchJson('/api/providers/test',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal }),
     /** Saved remote engines with this installation's last observation of each; no host contact, no token. `runs`: the
      *  run ids a room's cards show, each answered by id with where its recorded run runs and its own session. */
     engineConnections: ({ runs = [], signal = null } = {}) => fetchJson(`/api/engine-connections${runs.length
@@ -961,6 +962,11 @@ export const apiClient = {
         expected_base_sha: String(plan.base_sha || ''),
         expected_target_sha: String(plan.target_sha || ''),
         ...(confirmRecovery ? { confirm_recovery: true } : {}),
+    }, { requireBody: true, rejectOkFalse: true }).then(body => {
+        if (body?.status === 'manual' && strategy === 'manual') return body;
+        if (body?.status === 'restart_required' || (body?.status === 'ok' && body.restarting === true)) return body;
+        if (body?.status === 'assisted_started' && strategy !== 'replace') return body;
+        throw Object.assign(new Error('No usable update outcome in the response'), { unreadable: true });
     }),
 };
 

@@ -145,6 +145,13 @@ def observe_run(root, entry, detail: dict) -> bool | None:
         source = _retain(root, fresh, detail, "terminal")
         if source.get("sha256") == fresh.terminal_source.get("sha256"):
             return False  # Retained revisions are immutable; changed source earns new bytes.
+        if (fresh.review_owned and fresh.terminal_source and state == "succeeded"
+                and fresh.request_event.get("surface") != "plan_review"):
+            # A Plan takes its engine's latest reply. A verdict's unstamped final needs the terminal it came from:
+            # another completion must not replace that witness. A temporarily unreadable source raises; a lost one yields.
+            from ouroboros.delegate_output import kept_terminal_identity, terminal_answer_identity
+            if kept_terminal_identity(root, fresh.run_id, "") not in ("", terminal_answer_identity(detail, fresh.run_id)):
+                return False
         return c.emit(root, c.TERMINAL_OBSERVED, {
             "run_id": fresh.run_id, "task_id": fresh.task_id, "root_task_id": fresh.root_task_id,
             "parent_task_id": fresh.parent_task_id, "invocation_id": fresh.invocation_id,
@@ -237,14 +244,14 @@ def retry_retained_review_bills(root, runs, *, on_settlement):
 
 def _retry_retained_review_money(root, entry) -> dict | None:
     """Retry only a held review run's money, without collecting or acknowledging its answer."""
-    if not (entry.review_owned and not entry.settled and entry.terminal_source):
+    if not ((entry.review_owned or entry.source == "deep_self_review") and not entry.settled and entry.terminal_source):
         return None
     from ouroboros.remote_stops import owed
 
     if owed(entry):  # never take a persisted Stop's place in the orphan pass
         return None
     fresh = current.run(root, entry.run_id)
-    if (fresh is None or not fresh.review_owned or fresh.task_id != entry.task_id
+    if (fresh is None or fresh.source != entry.source or fresh.task_id != entry.task_id
             or fresh.invocation_id != entry.invocation_id or not fresh.terminal_source):
         return None
     if fresh.settled:
@@ -551,7 +558,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     if fd is None:  # only contention is another collector; any other refusal keeps the platform's cause
         return ({"status": "pending", "reason": "collection_in_progress"} if held.get("reason") == "contention"
                 else {"status": "pending", "reason": "collection_lock_unavailable", "lock_outcome": dict(held)})
-    capture, accepted, transient = None, False, False
+    capture, accepted, transient, gone = None, False, False, False
     retention = {}
     errors = []
     owned_gateway = earlier_gateway = None
@@ -606,6 +613,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             try:
                 observe_run(root, entry, output_gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC))
             except Exception as exc:
+                gone = getattr(exc, "status_code", 0) == 404 and entry.daemon_store_id in ("", c.answering_store_id(exc))
                 _collection_failure(entry, "observation", exc, failures)
             entry = read_run(root, run_id)
         try:
@@ -614,6 +622,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             _collection_failure(entry, "terminal_source", exc, failures)
             if due:
                 record_attempt(root, entry, generation=generation, retry=failure_retry(exc),
+                               output={} if gone else None,  # the run is gone too: no earlier read is worth a wait
                                errors=[f"terminal_source:{type(exc).__name__}"])
             return {"status": "pending", "reason": "terminal_source_unavailable"}
         if retry_output and output_gateway is not None and _content_withheld(detail):

@@ -11,6 +11,8 @@ marker). When it has answered with each, when a 404 speaks for the route or when
 number may be the reason, all of them go. Success keeps that memory for the rest of the
 task, never on disk; failure keeps both errors and learns nothing. Auth, quota, rate
 limits, policy, context overflow, deadlines and unknown outcomes never earn it.
+An attached original an earlier answer read changes none of this, but what a refusal
+beside it teaches holds only for requests that carry an original too.
 A VLM or caption refusal is remembered the same way without a retry, and a route that
 refused an image is not offered it again; the mind may still ask it about one image alone
 when the refusal was not certainly that image's own.
@@ -37,6 +39,8 @@ from ouroboros.llm import LLMClient, ProviderPolicyRefusal
 from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
 from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY
 from ouroboros.tools.registry import ToolRegistry
+from tests._openrouter_wire import isolated as isolated  # noqa: F401 - fixture
+from tests._vision_media_fixtures import chat as chat  # noqa: F401 - fixture
 
 MAIN = "openai::acme-vision-1"
 CAPTIONER = "openai::acme-captioner-1"
@@ -136,6 +140,15 @@ def _messages(*urls):
                                          *({"type": "image_url", "image_url": {"url": url}} for url in urls)]}]
 
 
+READ_PDF = {"type": "file", "file": {"filename": "scan.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjc="}}
+
+
+def _beside_a_read_pdf(*urls):
+    """``_messages`` whose question also carries a PDF that is not new: nothing leaves it out of a retry."""
+    system, user = _messages(*urls)
+    return [system, {**user, "content": [*user["content"], READ_PDF]}]
+
+
 def _round(root, provider, *, messages=None, usage=None, round_idx=1, progress=None, plan=None):
     tools = ToolRegistry(repo_dir=root.parent, drive_root=root)
     tools._ctx.task_id = "t-img"
@@ -194,8 +207,8 @@ def test_a_final_candidate_records_the_images_it_carries_in_every_wire_shape(roo
 # The trigger: a completed structural refusal of a request that carried images
 # ---------------------------------------------------------------------------
 
-def _capture(status, *, images=True, state="unresolved"):
-    payload = {"model": "m", "messages": _messages(IMAGE_A) if images else _messages(), "max_tokens": 8}
+def _capture(status, *, images=True, state="unresolved", messages=_messages):
+    payload = {"model": "m", "messages": messages(IMAGE_A) if images else messages(), "max_tokens": 8}
     request = _attempt_request(LLMClient()._resolve_remote_target(MAIN), payload)
     return ua.PhysicalAttemptCapture(
         attempt_id="refused", model=request.model, provider=request.provider, state=state,
@@ -225,6 +238,25 @@ def test_the_trigger_needs_images_in_the_physical_candidate_not_the_money_state(
     # A completed 400 is "unresolved" in the ledger too; the money state says nothing about the outcome.
     assert vr.image_refusal(usage, _capture(400, state="unresolved")) is not None
     assert vr.image_refusal(usage, _capture(400, state="settled")) is not None
+
+
+@pytest.mark.parametrize("kind,status", [
+    ("bad_request", 400),
+    ("bad_request", 422),
+    ("provider_error", 404),
+    ("provider_error", 415),
+    ("provider_transient", 503),
+])
+def test_a_completed_refusal_beside_a_read_original_counts_and_is_marked_so(root, kind, status):
+    """Each refusal that earns the retry for the image alone earns it beside a read original too."""
+    usage = {"_last_llm_error_kind": kind, "_last_llm_provider_message": WORDS,
+             RETRY_WALL_EXHAUSTED_KEY: True, RETRY_ATTEMPTS_SPENT_KEY: True}
+    alone, refused = vr.image_refusal(usage, _capture(status)), _capture(status, messages=_beside_a_read_pdf)
+    assert alone["digests"] == {DIGEST_A} and "beside_original" not in alone
+    assert vr.image_refusal(usage, refused) == {**alone, "beside_original": True}
+    assert vr.image_refusal({**usage, "_pending_transport_outcome": {"attempt_id": "refused"}}, refused) is None
+    if kind == "provider_transient":  # a series that did not spend its attempts is no refusal beside it either
+        assert vr.image_refusal({**usage, RETRY_ATTEMPTS_SPENT_KEY: False}, refused) is None
 
 
 def test_the_retry_wall_tells_a_spent_attempt_budget_from_a_deadline_stop(root, tmp_path, monkeypatch):
@@ -328,6 +360,47 @@ def test_inline_retries_with_a_marker_and_starts_no_caption_call(root, monkeypat
     assert "Inline mode keeps this image out of this route" in provider.texts[1]
     assert 'HTTP 404: \\"No endpoints found that support image input\\"' in provider.texts[1]
     assert "No endpoints found that support image input" in progress[0]
+
+
+@pytest.mark.parametrize("error,retried", [
+    (lambda: _ProviderError(400), True),
+    (lambda: _ProviderError(422), True),
+    (lambda: _ProviderError(404, "No endpoints found that support image input", "404"), True),
+    (lambda: _ProviderError(415, "This media type is not accepted here", "media_type"), True),
+    (lambda: _ProviderError(500, "image input is not supported", "server_error"), True),
+    (_died, False),
+], ids=["400", "422", "404", "415", "spent-5xx", "unknown-outcome"])
+def test_a_completed_refusal_beside_a_read_original_retries_with_it_and_holds_only_beside_one(
+        root, monkeypatch, error, retried):
+    monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "inline")
+    provider = _Provider(root, _refuse_images(error))
+    ctx = _round(root, provider, messages=_beside_a_read_pdf(IMAGE_A))
+    msg, _cost, _mode = loop._call_round_model(ctx)
+    assert provider.texts and all("JVBERi0xLjc=" in text for text in provider.texts)
+    if not retried:
+        assert msg is None and all(images == {DIGEST_A} for images in provider.sent)
+        assert _events(root, "image_refusal_retry") == [] and vr.REFUSED_IMAGES_KEY not in ctx.accumulated_usage
+        return
+    *series, last = provider.sent  # the refused attempt (for a 5xx, its spent series), then the retry
+    assert msg is not None and series and all(images == {DIGEST_A} for images in series) and last == frozenset()
+    assert (len(series) > 1) is (error().status_code == 500)
+    assert [row["outcome"] for row in _events(root, "image_refusal_retry")] == ["answered"]
+    provider.answer = lambda _n, _images: "ok"
+    del provider.sent[:]
+    ctx.messages += [msg, {"role": "user", "content": "And now?"}]
+    ctx.round_idx = 2
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent == [frozenset()]
+    ctx.messages, ctx.round_idx = _messages(IMAGE_A), 3  # the same image, no original beside it
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent == [frozenset(), {DIGEST_A}]
+
+
+def test_auto_may_caption_on_the_same_route_an_image_it_refused_only_beside_an_original(root):
+    provider = _Provider(root, _refuse_images())
+    msg, _cost, _mode = loop._call_round_model(_round(root, provider, messages=_beside_a_read_pdf(IMAGE_A)))
+    assert msg is not None and provider.sent == [{DIGEST_A}, frozenset()]
+    assert provider.captions == [MAIN]  # the pair was refused there, not the picture
+    assert "beside an attached file earlier in the task" in provider.texts[1] and "JVBERi0xLjc=" in provider.texts[1]
+    assert "a caption replaces it] [image caption: a red square]" in provider.texts[1]
 
 
 def test_a_retry_refused_too_keeps_both_errors_and_learns_nothing(root):
@@ -463,18 +536,19 @@ def test_image_retry_size_failure_reaches_recovery_but_unknown_never_repeats(roo
 # Several images: the route's own answers tell which of them pass
 # ---------------------------------------------------------------------------
 
-def _answered_with(root, *urls, progress=None):
+def _answered_with(root, *urls, progress=None, messages=_messages):
     """A task whose first round this route answered with ``urls``; its second round is next."""
     provider = _Provider(root, lambda _n, _images: "ok")
-    ctx = _round(root, provider, messages=_messages(*urls), progress=progress)
+    ctx = _round(root, provider, messages=messages(*urls), progress=progress)
     assert loop._call_round_model(ctx)[0] is not None and provider.sent == [frozenset(map(vr._url_digest, urls))]
     provider.sent.clear()
     ctx.round_idx = 2
     return provider, ctx
 
 
-def _left_out(ctx, model=MAIN):
-    return set((ctx.accumulated_usage.get(vr.REFUSED_IMAGES_KEY) or {}).get(vr.image_route_key(model)) or {})
+def _left_out(ctx, model=MAIN, beside=False):
+    route = vr.image_route_key(model) + (vr._BESIDE_ORIGINAL if beside else "")
+    return set((ctx.accumulated_usage.get(vr.REFUSED_IMAGES_KEY) or {}).get(route) or {})
 
 
 @pytest.mark.parametrize("mode", ["auto", "inline"])
@@ -572,10 +646,14 @@ def test_the_mind_may_ask_about_one_image_of_a_refused_group_alone(root, monkeyp
     assert ask(IMAGE_A, model="")[0] == [CAPTIONER]  # a route that has refused nothing goes first
     # A caption is Main's own choice of a route: it never sends the image back to the one that refused the group.
     assert vr.refusal_check(usage, [DIGEST_A])(MAIN) and not vr.refusal_check(usage, [DIGEST_A], alone=True)(MAIN)
+    # A picture cut from the owner's file has one recipient: that route is asked about it under the same rule.
+    assert vision._route_refused(_vlm_ctx(_accumulated_usage=usage), MAIN, [{"url": IMAGE_A}]) == ""
     # Asked alone and refused: now it is this image's own refusal, and only this image's.
     assert ask(IMAGE_A, error=_child_image_refusal(MAIN))[0] == [MAIN]
     calls, said = ask(IMAGE_A)
     assert calls == [] and "this route refused this image earlier in the task (HTTP 404" in said
+    assert "this route refused this image" in vision._route_refused(
+        _vlm_ctx(_accumulated_usage=usage), MAIN, [{"url": IMAGE_A}])
     assert ask(IMAGE_B)[0] == [MAIN]
 
 
@@ -629,6 +707,97 @@ def test_an_image_refused_again_in_the_retry_is_no_longer_known_to_pass(root, re
     assert _left_out(ctx) == set()
     provider.answer, ctx.round_idx = _refuse_images(only=DIGEST_C), 3
     assert loop._call_round_model(ctx)[0] is not None and _left_out(ctx) == then_left_out
+
+
+@pytest.mark.parametrize("mode", ["auto", "inline"])
+def test_beside_a_read_original_only_the_new_image_goes_and_the_file_stays(root, monkeypatch, mode):
+    """What the route answered with beside a file names the image that passes there. The refusal of a new one beside it
+    holds for requests that carry a file: without one the same image goes to that route again."""
+    monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", mode)
+    progress: list = []
+    provider, ctx = _answered_with(root, IMAGE_A, progress=progress, messages=_beside_a_read_pdf)
+    provider.answer, ctx.messages = _refuse_images(only=DIGEST_C), _beside_a_read_pdf(IMAGE_A, IMAGE_C)
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent == [{DIGEST_A, DIGEST_C}, {DIGEST_A}]
+    assert all("JVBERi0xLjc=" in text for text in provider.texts)
+    assert _left_out(ctx) == set() and _left_out(ctx, beside=True) == {DIGEST_C}
+    assert ("refused a request with 2 images beside an attached file; this one was new since its last answer (HTTP 400"
+            in provider.texts[-1])
+    [event] = _events(root, "image_refusal_retry")
+    assert (event["request_images"], event["left_out_images"], event["new_since_last_answer"]) == (2, 1, True)
+    assert "requests that carry an attached file for the rest of the task" in progress[0]
+    ctx.messages, ctx.round_idx = _messages(IMAGE_A, IMAGE_C), 3
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent[2:] == [{DIGEST_A, DIGEST_C}, {DIGEST_A}]
+    assert _left_out(ctx) == {DIGEST_C}
+
+
+def test_a_refusal_beside_an_original_hides_no_image_from_the_retry_of_a_request_without_one(root, monkeypatch):
+    """What passed alone stays known: the pair refused later says nothing of the image by itself."""
+    monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "inline")
+    provider, ctx = _answered_with(root, IMAGE_A)
+    provider.answer = lambda _n, images: _ProviderError(400) if images and (
+        DIGEST_C in images or "JVBERi0xLjc=" in provider.texts[-1]) else "ok"
+    ctx.messages = _beside_a_read_pdf(IMAGE_A)
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent == [{DIGEST_A}, frozenset()]
+    assert _left_out(ctx) == set() and _left_out(ctx, beside=True) == {DIGEST_A}
+    ctx.messages, ctx.round_idx = _messages(IMAGE_A, IMAGE_C), 3
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent[2:] == [{DIGEST_A, DIGEST_C}, {DIGEST_A}]
+    assert _left_out(ctx) == {DIGEST_C}
+
+
+@pytest.mark.parametrize("retry_error,still_known", [(lambda: _ProviderError(400), False), (_died, True)],
+                         ids=["refused", "unknown-outcome"])
+def test_a_second_refusal_beside_an_original_unlearns_only_what_passed_beside_one(root, retry_error, still_known):
+    """Two refusals beside a file say nothing of the image alone; an unknown outcome teaches nothing, nor is it repeated."""
+    provider, ctx = _answered_with(root, IMAGE_A, messages=_beside_a_read_pdf)
+    alone, beside = vr.image_route_key(MAIN), vr.image_route_key(MAIN) + vr._BESIDE_ORIGINAL
+    assert ctx.accumulated_usage[vr.ANSWERED_IMAGES_KEY] == {alone: [DIGEST_A], beside: [DIGEST_A]}
+    provider.answer = lambda _n, images: _ProviderError(400) if DIGEST_C in images else retry_error() if images else "ok"
+    ctx.messages = _beside_a_read_pdf(IMAGE_A, IMAGE_C)
+    assert loop._call_round_model(ctx)[0] is None and provider.sent == [{DIGEST_A, DIGEST_C}, {DIGEST_A}]
+    assert vr.REFUSED_IMAGES_KEY not in ctx.accumulated_usage
+    assert ctx.accumulated_usage[vr.ANSWERED_IMAGES_KEY] == {
+        alone: [DIGEST_A], **({beside: [DIGEST_A]} if still_known else {})}
+    if not still_known:  # the next round leaves out both at once instead of buying a second refusal again
+        ctx.round_idx = 3
+        assert loop._call_round_model(ctx)[0] is not None and provider.sent[2:] == [{DIGEST_A, DIGEST_C}, frozenset()]
+        assert _left_out(ctx) == set() and _left_out(ctx, beside=True) == {DIGEST_A, DIGEST_C}
+
+
+def test_a_cut_frame_an_answer_read_stays_when_a_new_picture_beside_a_new_file_is_refused(chat, tmp_path, monkeypatch):
+    """Over the real Chat wire: first the unread PDF goes, then only the picture no answer saw. The frame cut from the
+    owner's clip is in every request, and the PDF is back in the last one."""
+    from ouroboros.tools.vision_media import settle_media_seen
+    from tests._openai_sse import streamed_reply
+    from tests._vision_media_fixtures import GEMINI, PDF, PNG, _carried, _media_parts, originals, viewed
+    from tests.test_vision_media_fit import _checkpoints, _main_round
+
+    monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "inline")
+    monkeypatch.setenv("OUROBOROS_MODEL", GEMINI)
+    [frame], view = viewed(tmp_path, GEMINI, {"owner": True})
+
+    def carried(request):
+        body = json.loads(request.content)
+        return originals(body), {_carried(part) for part in _media_parts(body) if part["type"] == "image_url"}
+
+    def answer(request):
+        if PNG in carried(request)[1]:
+            return httpx.Response(400, json={"error": {"message": "Cannot read this picture", "code": "bad_part"}})
+        return streamed_reply()
+
+    ctx = _main_round(chat, monkeypatch, [{"role": "user", "content": "Look at the clip."}, *view], answer)
+    assert loop._call_round_model(ctx)[0] is not None
+    settle_media_seen(ctx.accumulated_usage, None, ctx.messages)  # as the loop does at an answer
+    ctx.messages += [{"role": "assistant", "content": "A turquoise frame."},
+                     {"role": "user", "content": chat.message(("dot.png", PNG), ("scan.pdf", PDF))}]
+    ctx.round_idx = 2
+    assert loop._call_round_model(ctx)[0] is not None
+    assert list(map(carried, chat.sent)) == [
+        ([], {frame}), ([PDF], {frame, PNG}), ([], {frame, PNG}), ([PDF], {frame})]
+    files, images = _checkpoints(chat, "media_refusal_retry", "image_refusal_retry")
+    assert (files["checkpoint_kind"], files["outcome"]) == ("media_refusal_retry", "failed")
+    assert (images["checkpoint_kind"], images["outcome"]) == ("image_refusal_retry", "answered")
+    assert (images["request_images"], images["left_out_images"], images["new_since_last_answer"]) == (2, 1, True)
+    assert len(_left_out(ctx, GEMINI)) == 1 and not _left_out(ctx, GEMINI, beside=True)
 
 
 # What the version before this memory left in a task after one request with IMAGE_A and IMAGE_B, as that version itself

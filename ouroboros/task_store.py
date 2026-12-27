@@ -33,6 +33,54 @@ def _newest(column: str) -> Callable[[Dict[str, Any]], tuple]:
     return lambda record: (record[column] is not None, record[column] or "", record["task_id"])
 
 
+def _control_revisions(root: Any, task_ids: Iterable[str]) -> tuple:
+    """The binding generation and task stamps at one SQLite snapshot, including a newly bound Main task."""
+    from ouroboros import store_bindings
+
+    with open_store(root, write=False) as txn:
+        return store_bindings._state(txn), signatures(root, task_ids, txn=txn)
+
+
+def check_revisions(root: Any, check: Callable[[dict], Any]) -> Any:
+    """Validate a read-only decision at the final read transaction. The control files are atomically
+    replaced. A replacement, even a Stop arriving and retiring to the task body, invalidates the read.
+    Keep all file IO and decision work outside both transactions. Never retry an effect."""
+    import time
+    from ouroboros.cancel_intents import _intents_path_read
+    from ouroboros.launch_roots import witness_path
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.store_access import acquisition_until
+    from ouroboros.utils import file_identity
+
+    paths = _intents_path_read(root), registry_path(root), witness_path(root)
+
+    def identity(path):
+        try:
+            return file_identity(path.stat())
+        except FileNotFoundError:
+            return None
+
+    until = time.monotonic() + store.bounded_wait(store.STORE_WAIT_SEC)
+    with acquisition_until(until):
+        while True:
+            before = tuple(map(identity, paths))
+            bindings, _ = _control_revisions(root, ())
+            stamps = {}
+            result = check(stamps)
+            if stamps and _control_revisions(root, stamps) == (bindings, stamps) and tuple(map(identity, paths)) == before:
+                return result
+            if time.monotonic() >= until:
+                raise store.StoreBusy("task revisions did not settle")
+
+
+def signed_body(root: Any, task_id: str) -> tuple:
+    """For control decisions only. No operation history or card fields are part of task authority."""
+    with open_store(root, write=False) as txn:
+        stamp = signature(root, task_id, txn=txn)
+        body = txn.body_text(task_id)
+    return (json.loads(body) if body is not None else None), stamp
+
+
 def read_document(root: Any, task_id: str, *, txn: Optional[Txn] = None, signed: bool = False) -> Any:
     """One coherent document; implicit reads decode only after releasing the store.
 

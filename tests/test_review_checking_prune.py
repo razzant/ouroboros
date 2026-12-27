@@ -8,6 +8,7 @@ copies, and an ended task's copy goes once its only save reads back.
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import errno
 import json
 import os
@@ -216,19 +217,183 @@ def test_a_run_found_late_proves_only_the_copy_it_worked_in(tmp_path, monkeypatc
     assert area.exists() is not goes
 
 
-@pytest.mark.parametrize("found, goes", [("op-before", False), ("op-holder", True)])
-def test_a_one_shot_copy_handed_to_a_continuation_goes_by_its_holders_run(tmp_path, monkeypatch, found, goes):
-    """Such a copy keeps the operation it was made for and names its holder apart. Made again after both starts were asked
-    for, it is ended by the holder's run, found late, and not by the one it was handed on from."""
+@pytest.mark.parametrize("found, asked_after_copy, goes", [
+    ("op-before", False, False), ("op-before", True, False), ("", True, False), ("op-holder", False, True),
+], ids=["earlier_start", "start_in_original_copy", "unknown_operation", "holder"])
+def test_a_one_shot_copy_handed_to_a_continuation_goes_by_its_holders_run(tmp_path, monkeypatch, found, asked_after_copy, goes):
+    """A one-shot handover keeps the original birth timestamp: a late-found run needs the holder's identity,
+    not just a start after the copy was made."""
     root, source = _frozen(tmp_path)
     area = _seat(root, source, "op-before")
     rc.terminal_seat_evidence(root, TASK, "op-before", {"summary": {"id": "run", "state": "interrupted"}}, hold=True)
     review_continuation.transfer_checking_copy(root, TASK, "op-before", "op-holder")
     _custody(monkeypatch, settled=[area])
     for run in current.task_snapshot(root, TASK)["runs"].values():
-        run.window_started_at, run.request_event = "", {"operation_id": found, "ts": "2026-01-01T00:00:00+00:00"}
+        run.window_started_at, run.request_event = "", {
+            "operation_id": found, "ts": utc_now_iso() if asked_after_copy else "2026-01-01T00:00:00+00:00"}
     rp.prune_review_checkouts(root, set())
     assert area.exists() is not goes
+
+
+def test_a_handed_on_copy_waits_for_its_holders_own_run(tmp_path):
+    """A predecessor's ordinary terminal STARTED row cannot prove the new holder has finished."""
+    from ouroboros import delegate_custody as custody
+
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-before")
+
+    def start(operation):
+        token = f"inv-{operation}"
+        assert custody.record_start_requested(root, run_id="", task_id=TASK, root_task_id=TASK,
+            invocation_id=token, idempotency_key=token, operation_id=operation, surface="scope_review",
+            slot_id="scope_slot_1", execution_root=str(area), route="test")
+        run = custody.RunCustody(run_id=f"run-{operation}", task_id=TASK, root_task_id=TASK,
+            invocation_id=token, idempotency_key=token, execution_root=str(area), route_id="test")
+        assert custody.record_started(root, run)
+        return run.run_id
+
+    def settle(run_id, state):
+        assert custody.emit(root, custody.SETTLED, {"run_id": run_id, "task_id": TASK, "state": state})
+
+    predecessor = start("op-before")
+    settle(predecessor, "interrupted")
+    rc.terminal_seat_evidence(root, TASK, "op-before",
+                              {"summary": {"id": predecessor, "state": "interrupted"}}, hold=True)
+    review_continuation.transfer_checking_copy(root, TASK, "op-before", "op-holder")
+    assert current.task_snapshot(root, TASK)["runs"][predecessor].request_event["operation_id"] == "op-before"
+
+    report = rp.prune_review_checkouts(root, {TASK})
+    assert report["released"] == 0 and (area / "check.py").read_bytes() == EDIT
+    assert rc._receipt(root, TASK, "op-holder") == {}
+
+    successor = start("op-holder")
+    assert rp.prune_review_checkouts(root, {TASK})["released"] == 0 and area.is_dir()
+    (area / "check.py").write_bytes(b"# continued work\n")
+    settle(successor, "succeeded")
+    assert rp.prune_review_checkouts(root, {TASK})["released"] == 1 and not area.exists()
+    receipt = rc._receipt(root, TASK, "op-holder")
+    assert (Path(receipt["evidence_dir"]) / "files" / "check.py").read_bytes() == b"# continued work\n"
+
+
+@pytest.mark.parametrize("layout", ["git", "folder"])
+@pytest.mark.parametrize("successor_attempt", ["never_recorded", "retired_unsent"])
+def test_a_handed_on_copy_whose_holder_never_starts_is_captured_when_its_task_ends(
+        tmp_path, layout, successor_attempt):
+    """If the continued reviewer never starts (never recorded, or recorded and then retired as unsent), its handed-on copy stays
+    while the task lives and within retention, then is captured under the holder and removed once the task ends."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_engine_claims import retire_reserved_start
+    from ouroboros.delegate_invocation import HANDOFF_UNSENT
+
+    root, source = _candidate(tmp_path) if layout == "git" else _frozen(tmp_path)
+    area = _seat(root, source, "op-before")
+    if layout == "git":
+        (area / "committed.txt").write_bytes(b"committed work\n")
+        _git(area, "add", "committed.txt")
+        _git(area, "commit", "-qm", "the reviewer's commit")
+        (area / "f.txt").write_bytes(b"edited\n")
+        (area / "note.txt").write_bytes(b"a new file\n")
+        (area / "run.log").write_bytes(b"an ignored output\n")
+    tip = _git(area, "rev-parse", "HEAD") if layout == "git" else ""
+
+    pre_tok = "inv-op-before"
+    assert custody.record_start_requested(
+        root, run_id="", task_id=TASK, root_task_id=TASK, invocation_id=pre_tok, idempotency_key=pre_tok,
+        operation_id="op-before", surface="scope_review", slot_id="scope_slot_1", execution_root=str(area),
+        route="test", request={"prompt": "check", "access": "workspace_write"})
+    predecessor = "run-op-before"
+    assert custody.record_started(root, custody.RunCustody(
+        run_id=predecessor, task_id=TASK, root_task_id=TASK, invocation_id=pre_tok, idempotency_key=pre_tok,
+        execution_root=str(area), route_id="test"))
+    assert custody.emit(root, custody.SETTLED, {"run_id": predecessor, "task_id": TASK, "state": "interrupted"})
+    prior_receipt = rc.terminal_seat_evidence(
+        root, TASK, "op-before", {"summary": {"id": predecessor, "state": "interrupted"}}, hold=True)
+    assert prior_receipt["status"] == "retained" and area.is_dir()
+    review_continuation.transfer_checking_copy(root, TASK, "op-before", "op-holder")
+    assert current.task_snapshot(root, TASK)["runs"][predecessor].request_event["operation_id"] == "op-before"
+
+    if successor_attempt == "retired_unsent":
+        hold_tok = "inv-op-holder"
+        req = {"invocation_id": hold_tok, "task_id": TASK, "slot_id": "scope_slot_1", "operation_id": "op-holder"}
+        assert custody.record_start_requested(
+            root, run_id="", root_task_id=TASK, idempotency_key=hold_tok, surface="scope_review",
+            execution_root=str(area), route="test", handoff=HANDOFF_UNSENT,
+            request={"prompt": "check", "access": "workspace_write"}, **req)
+        pending = rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)
+        assert (pending["released"], _held(pending)) == (0, ["run_open"]) and area.is_dir()
+        assert retire_reserved_start(root, req)
+        assert custody.invocation_record(root, hold_tok)["state"] == "failed_definite"
+
+    live = rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)
+    assert (live["released"], _held(live)) == (0, ["capture_unproven"]) and area.is_dir()
+    assert rc._receipt(root, TASK, "op-holder") == {}
+
+    seed_result(root, TASK, {"status": "completed"})
+    young = rp.prune_review_checkouts(root, set())
+    assert (young["released"], _held(young)) == (0, ["younger_than_retention"]) and area.is_dir()
+    assert rc._receipt(root, TASK, "op-holder") == {}
+
+    done = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (done["released"], done["errors"]) == (1, []) and not area.exists()
+    receipt = rc._receipt(root, TASK, "op-holder")
+    assert receipt["status"] == "retained"
+    if layout == "git":
+        assert receipt.get("auto_captured") is True
+        files, ignored, bundle = _saved(root, receipt)
+        assert files["f.txt"] == b"edited\n" and files["note.txt"] == b"a new file\n"
+        assert files["check.py"] == EDIT and files[f"{rc.EVIDENCE_DIRNAME}/out.log"] == LOG
+        assert ignored == ["run.log"]
+        elsewhere = tmp_path / "elsewhere"
+        _git(tmp_path, "clone", "-q", "--no-local", str(tmp_path / "author"), str(elsewhere))
+        (tmp_path / "commits.bundle").write_bytes(bundle)
+        _git(elsewhere, "fetch", "-q", str(tmp_path / "commits.bundle"), "HEAD")
+        assert _git(elsewhere, "rev-parse", "FETCH_HEAD") == tip
+        assert _git(elsewhere, "show", "FETCH_HEAD:committed.txt") == "committed work"
+    else:
+        assert "auto_captured" not in receipt
+        kept = Path(receipt["evidence_dir"]) / "files"
+        assert (kept / "check.py").read_bytes() == EDIT
+        assert (kept / rc.EVIDENCE_DIRNAME / "out.log").read_bytes() == LOG
+    assert rc._receipt(root, TASK, "op-before") == prior_receipt
+    assert review_continuation.checking_copy_holder(root, TASK, "op-holder")[0] is False
+
+
+def test_a_handed_on_copy_keeps_its_predecessors_continuation_deadline(tmp_path, monkeypatch):
+    """When a handed-on copy runs and stops again, its continuation window keeps the earlier expiry."""
+    from ouroboros import delegate_custody as custody
+
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-before")
+    base = time.time() + 5
+    pre_ts = datetime.fromtimestamp(base, timezone.utc).isoformat()
+    hold_ts = datetime.fromtimestamp(base + 200, timezone.utc).isoformat()
+    within = datetime.fromtimestamp(base + 590, timezone.utc)
+    past_pre = datetime.fromtimestamp(base + 610, timezone.utc)
+
+    for op, ts, cap in (("op-before", pre_ts, 600), ("op-holder", hold_ts, 420)):
+        tok = f"inv-{op}"
+        assert custody.record_start_requested(
+            root, run_id="", task_id=TASK, root_task_id=TASK, invocation_id=tok, idempotency_key=tok,
+            operation_id=op, surface="scope_review", slot_id="scope_slot_1", execution_root=str(area),
+            route="test", request={"prompt": "check", "access": "workspace_write", "max_seconds": cap})
+        assert custody.record_started(root, custody.RunCustody(
+            run_id=f"run-{op}", task_id=TASK, root_task_id=TASK, invocation_id=tok, idempotency_key=tok,
+            execution_root=str(area), route_id="test", started_ts=ts, window_started_at=ts, max_seconds=cap),
+            shape={"max_seconds": cap})
+        assert custody.emit(root, custody.SETTLED, {"run_id": f"run-{op}", "task_id": TASK, "state": "interrupted"})
+        assert rc.terminal_seat_evidence(
+            root, TASK, op, {"summary": {"id": f"run-{op}", "state": "interrupted"}}, hold=True)["status"] == "retained"
+        if op == "op-before":
+            review_continuation.transfer_checking_copy(root, TASK, "op-before", "op-holder")
+
+    now = [within]
+    monkeypatch.setattr("ouroboros.deadline_utils.utc_now", lambda: now[0])
+    held = rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)
+    assert (held["released"], _held(held)) == (0, ["task_live"]) and area.is_dir()
+
+    now[0] = past_pre
+    report = rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)
+    assert (report["released"], report["holds"]) == (1, []) and not area.exists()
 
 
 def test_views_used_since_the_process_began_are_kept(tmp_path, monkeypatch):
@@ -431,6 +596,50 @@ def test_a_refresh_staging_left_behind_goes_in_the_periodic_pass(tmp_path, monke
     assert staging.is_dir()
     rp.prune_review_checkouts(root, {TASK})
     assert not staging.exists() and area.is_dir()
+
+
+@pytest.mark.parametrize("form", [".next-0a1b2c3d.{home}.noindex", ".next-{home}.0a1b2c3d", ".next-{home}"])
+def test_an_unfinished_copy_goes_first_and_outside_its_seats_lock(tmp_path, monkeypatch, form):
+    """A pass that has time for one copy still removes it, a reviewer's next start never waits for the removal, and a
+    removal that failed is finished by the next pass, whether or not Git still lists the copy."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-done")
+    staging = area.parent.parent / form.format(home=area.parent.name)
+    staging.mkdir()
+    (staging / "big.bin").write_bytes(b"x" * 4096)
+    _custody(monkeypatch, settled=[area])
+    release, order, broken = rp._release_area, [], [True]
+
+    def observed(path, *args, **kwargs):
+        with rc._seat_locked(area.parent, wait=False) as free:
+            order.append((path.name, free))
+        if path == staging and broken:
+            return {"cleanup_error": f"{path}: still there"}
+        return release(path, *args, **kwargs)
+    monkeypatch.setattr(rp, "_release_area", observed)
+    with rc._seat_locked(area.parent):  # its writer is still at it
+        rp.prune_review_checkouts(root, set())
+    assert order == [] and staging.is_dir()
+    report = rp.prune_review_checkouts(root, set(), enough=lambda: True)
+    assert order[0] == (staging.name, True) and f"{staging}: still there" in report["errors"]
+    assert staging.is_dir() and not area.exists()  # its failure holds no other copy up
+    broken.clear()
+    rp.prune_review_checkouts(root, set(), stop=lambda: True)
+    assert staging.is_dir()
+    assert rp.prune_review_checkouts(root, set())["errors"] == [] and not staging.exists()
+
+
+def test_an_unfinished_copy_whose_seat_is_gone_goes_and_makes_no_seat(tmp_path, monkeypatch):
+    """Its writer makes the seat's home first, so nobody writes it; an empty home would be held as unreadable for good."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-done")
+    staging = area.parent.parent / ".next-0a1b2c3d.gone.noindex"
+    staging.mkdir()
+    _custody(monkeypatch, settled=[area])
+    for _pass in range(2):
+        report = rp.prune_review_checkouts(root, set())
+        assert report["errors"] == [] and report["holds"] == [], report
+    assert not staging.exists() and not (staging.parent / "gone").exists()
 
 
 def test_a_second_concurrent_pass_skips(tmp_path, monkeypatch):
@@ -908,6 +1117,8 @@ def test_a_finished_seat_whose_receipt_lives_under_another_operation_goes_with_a
         review_continuation.transfer_checking_copy(root, TASK, "turn-a", operation)
     tip = _own_repository(area / rc.EVIDENCE_DIRNAME / "comparison")
     _custody(monkeypatch, settled=[area])
+    for run in current.task_snapshot(root, TASK)["runs"].values():
+        run.request_event["operation_id"] = operation
     if layout == "thread":
         assert rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})["status"] == "retained"
         assert rp.prune_review_checkouts(root, {TASK})["kept"] == 1 and area.is_dir()  # its task lives: the thread stays
@@ -1099,6 +1310,9 @@ def _over(monkeypatch, root, area, proof):
     if proof == "own_run":
         monkeypatch.setattr(rc, "_git_delta", _boom)
         _custody(monkeypatch, settled=[area])
+        marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
+        for run in current.task_snapshot(root, TASK)["runs"].values():
+            run.request_event["operation_id"] = marker.get("holder_operation_id") or marker["operation_id"]
     else:
         seed_result(root, TASK, {"status": "completed"})
         _custody(monkeypatch)
@@ -1792,15 +2006,15 @@ def test_the_listing_reads_one_marker_more_only_for_a_home_whose_copy_is_kept_el
 
 
 def _broken_off(tmp_path, monkeypatch, kind):
-    """``(root, source, copy)``: its real maker stopped after some of the files (Git ran into its limit, a full volume)."""
+    """``(root, source, copy)``: an older release wrote directly in place and stopped after a few files."""
     root, source = _candidate(tmp_path) if kind == "git_tree" else _frozen(tmp_path)
-    git = rc._git
+    git = rc.copy_git
 
-    def out_of_time(cwd, *args, **kwargs):
-        if args[0] != "read-tree":
-            return git(cwd, *args, **kwargs)
+    def out_of_time(cmd, *, cwd, **kwargs):
+        if "read-tree" not in cmd:
+            return git(cmd, cwd=cwd, **kwargs)
         (Path(cwd) / "f.txt").write_bytes(b"v")
-        raise subprocess.TimeoutExpired(["git", *args], 600)
+        raise subprocess.TimeoutExpired(cmd, 600)
 
     def full_volume(_view, area):
         area.mkdir()
@@ -1808,7 +2022,8 @@ def _broken_off(tmp_path, monkeypatch, kind):
         raise OSError(errno.ENOSPC, "No space left on device")
 
     with monkeypatch.context() as broken:
-        broken.setattr(rc, "_git", out_of_time)
+        broken.setattr(rc, "_next_area", lambda home: rc.unindexed(home, "area"))  # pre-staging layout
+        broken.setattr(rc, "copy_git", out_of_time)
         broken.setattr(rc, "_copy_folder", full_volume)
         with pytest.raises(rc.CheckingAreaUnavailable, match="could not be created"):
             rc.prepare_seat_area(root, TASK, "op-1", source)

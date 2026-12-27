@@ -6,12 +6,15 @@ The consolidated run root is $SWEBENCH_RUNS/pro_e1_full/ (default OBOCACHE/swebe
   python3 pro/build_predictions.py --start 1 --end 60 [--out runs.jsonl]
   SWEBENCH_RUNS=/path python3 pro/build_predictions.py --start 1 --end 60
 """
-import argparse, csv, json, os, pathlib, sys
+import argparse, csv, os, pathlib, sys
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[4]))
 
 from devtools.benchmarks.common.run_roots import ensure_file_output_outside_repo
+from devtools.benchmarks.swe_bench_pro.run_records import (
+    LEDGER, ResultsFromAnotherRun, duplicate_assignments, norm, read_ledger, recorded_predictions, write_rows,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
@@ -25,8 +28,7 @@ def main() -> int:
     ap.add_argument("--start", type=int, default=1)
     ap.add_argument("--end", type=int, default=60)
     ap.add_argument("--out", default=None)
-    ap.add_argument("--model-name", default="ouroboros-e1-pro-sonnet-4.5",
-                    help="model_name_or_path written into each prediction row (leaderboard-shaped).")
+    ap.add_argument("--model-name", help="optional assertion of the recorded model label")
     a = ap.parse_args()
     if not FULL.is_dir():
         print(f"[build] MISSING {FULL} - is OBOCACHE mounted? (mount | grep OBOCACHE)")
@@ -39,17 +41,24 @@ def main() -> int:
         pathlib.Path(a.out) if a.out else FULL / f"predictions_{a.start}_{a.end}.jsonl",
         REPO_ROOT,
     )
-    n_ok = 0
-    with out.open("w", encoding="utf-8") as f:
-        for r in sel:
-            p = FULL / r["instance_id"] / "patch.diff"
-            patch = p.read_text(errors="replace") if (p.is_file() and p.stat().st_size > 0) else ""
-            if patch.strip(): n_ok += 1
-            else: print(f"  empty: idx{r['idx']} {r['instance_id'][:46]}")
-            f.write(json.dumps({"instance_id": r["instance_id"],
-                                "model_name_or_path": a.model_name,
-                                "model_patch": patch}) + "\n")
-    print(f"[build] {len(sel)} predictions ({n_ok} non-empty) -> {out}")
+    ledger_out = out.with_name(out.name + ".ledger.jsonl")
+    try:
+        ledger = read_ledger(FULL / LEDGER) or {}
+        ids = [row["instance_id"] for row in sel]
+        if twice := duplicate_assignments(ids):
+            raise ValueError(f"duplicate assignment: {twice[0]}")
+        by_identity = {norm(iid): iid for iid in ledger}
+        selected = [by_identity[norm(iid)] for iid in ids]
+        assigned = {iid: ledger[iid] for iid in selected}
+        predictions = recorded_predictions(FULL, assigned, model_name=a.model_name)
+        if out.exists() or ledger_out.exists():
+            raise ValueError("the requested output or its ledger already exists; name a new output")
+    except (KeyError, ValueError, ResultsFromAnotherRun) as exc:
+        print(f"[build] refused: {exc}", file=sys.stderr)
+        return 2
+    write_rows(ledger_out, assigned.values())
+    write_rows(out, predictions)
+    print(f"[build] {len(predictions)} predictions for {len(assigned)} assigned tasks -> {out}")
     return 0
 
 

@@ -1,7 +1,7 @@
 """Durable advisory/review state with full compact atomic encoding.
 Shallow mappings retain raw evidence and normalization. Conditional saves strictly
 load and prepare under lock; only equal payloads skip replacement. Acquisition
-failures retain platform causes without changing timeout or stale-lock policy.
+keeps the platform cause on failure. Only proven kernel release shortens the stale age.
 """
 
 from __future__ import annotations
@@ -357,7 +357,7 @@ def acquire_review_state_lock(
     lock_path = drive_root / _LOCK_RELPATH
     started = time.monotonic()
     lock_fd = acquire_exclusive_file_lock(
-        lock_path, timeout_sec=timeout_sec, stale_sec=stale_sec,
+        lock_path, timeout_sec=timeout_sec, stale_sec=stale_sec, recover_released=True,
         metadata=f"pid={os.getpid()} ts={_utc_now()}\n", outcome=outcome,
     )
     if outcome is not None:

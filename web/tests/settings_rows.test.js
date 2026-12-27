@@ -101,6 +101,21 @@ function draw(rows, ctx = {}) {
             await settle();
         },
         async press(target) { await container.fire('click', { target }); await settle(); },
+        /** Words typed and not left yet. */
+        async write(input, text) { input.focus(); input.value = text; await container.fire('input', { target: input }); },
+        /** One press of Escape in a field; true: the row spent it, so nothing behind the row hears it (layers.js). */
+        async escape(input) {
+            let spent = false;
+            await container.fire('keydown', { target: input, key: 'Escape', preventDefault: () => { spent = true; } });
+            return spent;
+        },
+        /** The field is left for good. An engine may take the text put back for a change and say so first. */
+        async leave(input, { change = true } = {}) {
+            if (change) await container.fire('change', { target: input });
+            globalThis.document.activeElement = globalThis.document.body;
+            await container.fire('focusout', { target: input, relatedTarget: null });
+            await settle();
+        },
     };
 }
 
@@ -356,6 +371,115 @@ test('a refusal keeps the typed text and says the server\'s sentence; a value re
     assert.equal(sinceWords({ state: 'refused', message: 'quill refused it' }, true).text, 'Не сохранено. quill refused it. Новое ещё не сохранено.');
 });
 
+test('Escape puts the saved value back into the field being changed and sends nothing; the next Escape is the page’s', async (t) => {
+    const { server, view } = await start(t, [TOTAL, ROUNDS, CHECKER, SECRET]);
+    for (const [row, typed, saved] of [[TOTAL, '2500', '200'], [ROUNDS, '15', ''], [CHECKER, 'model-b', 'model-a'], [SECRET, 'sk-new', '']]) {
+        const input = view.field(row);
+        input.focus();
+        assert.equal(await view.escape(input), false, `${row.id}: a field nobody typed in leaves the press to the page`);
+        await view.write(input, typed);
+        assert.equal(await view.escape(input), true, row.id);
+        assert.deepEqual([input.value, input.dataset.settingDirty, view.line(row)], [saved, undefined, ''], row.id);
+        assert.equal(await view.escape(input), false, `${row.id}: spent once`);
+        await view.leave(input);
+        assert.deepEqual([input.value, view.line(row)], [saved, ''], `${row.id}: left as it stood`);
+    }
+    assert.equal(view.container.querySelector('[data-setting-no-limit]').getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(server.posts, []);
+    // A better value typed after it is saved on leaving, as ever; and what a save said is nothing to take back.
+    const total = view.field(TOTAL);
+    await view.write(total, '2500');
+    await view.escape(total);
+    await view.write(total, '250');
+    await view.leave(total);
+    assert.equal(await view.escape(total), false);
+    assert.deepEqual([server.posts, view.line(TOTAL)], [[{ TOTAL_BUDGET: 250 }], 'Saved · was 200 · Undo']);
+    await view.write(total, '2500');
+    await view.write(total, '250');
+    assert.equal(await view.escape(total), false, 'typed back by hand, nothing is left to take back');
+    // A word an input method is still composing is that method's Escape.
+    await view.write(total, '260');
+    await view.container.fire('keydown', { target: total, key: 'Escape', isComposing: true, preventDefault: () => assert.fail('spent') });
+    assert.equal(total.value, '260');
+    // The field left, a value filled in at once (a password manager says no more than `change`) is a change again.
+    await view.escape(total);
+    await view.leave(total);
+    total.value = '300';
+    await view.container.fire('change', { target: total });
+    await settle();
+    assert.deepEqual(server.posts.slice(1), [{ TOTAL_BUDGET: 300 }]);
+});
+
+test('Escape takes a refused text back with its reason, typed over or not', async (t) => {
+    let paints = 0;
+    const { server, view } = await start(t, [TOTAL], { ctx: { onPaint: () => { paints += 1; } } });
+    const input = view.field(TOTAL);
+    for (const over of [null, 'abcd']) {
+        await view.type(TOTAL, 'abc');
+        assert.deepEqual([input.value, view.line(TOTAL)], ['abc', 'Not saved. Enter a number, 0.01 or more.']);
+        if (over) await view.write(input, over);
+        paints = 0;
+        assert.equal(await view.escape(input), true);
+        assert.deepEqual([input.value, view.line(TOTAL), paints], ['200', '', 1], 'the saved value, never the text refused before; the row is painted once');
+        await view.leave(input);
+    }
+    await view.type(TOTAL, 'abc');
+    await view.escape(input);
+    view.bound.dispose();
+    const again = draw([TOTAL]);
+    assert.deepEqual([again.field(TOTAL).value, again.line(TOTAL), server.posts], ['200', '', []], 'nothing of it comes back with the page');
+});
+
+test('a text whose save got no answer may be saved: Escape leaves it and its words alone until it is typed over', async (t) => {
+    const { server, view } = await start(t, [TOTAL]);
+    const input = view.field(TOTAL);
+    server.answers.push(() => response({ error: 'The save did not answer in time.', saved: null }, 503));
+    await view.type(TOTAL, '250');
+    assert.deepEqual([await view.escape(input), input.value, view.line(TOTAL)], [false, '250', 'Not confirmed yet']);
+    await view.write(input, '2500');
+    assert.deepEqual([await view.escape(input), input.value, server.posts.length], [true, '200', 1], 'what the last read shows');
+});
+
+test('Escape in one bound of a pair keeps the other: its text and its reason, which nothing sends again, and its write on the way', async (t) => {
+    const { server, view } = await start(t, [WAKE]);
+    const [shortest, longest] = view.container.querySelectorAll('[data-setting-control]');
+    const shown = () => [shortest.value, longest.value, view.line(WAKE)];
+    const commit = async (input, text) => { await view.write(input, text); await view.container.fire('change', { target: input }); await settle(); };
+    await view.write(longest, '4000');
+    assert.equal(await view.escape(longest), true);
+    await view.leave(longest);
+    assert.deepEqual([shown(), server.posts], [['1800', '3600', ''], []]);
+
+    const above = () => response({ error: 'The shortest wait is above the longest.', saved: false }, 400);
+    server.answers.push(above);
+    await commit(shortest, '5000');
+    const refused = ['5000', '3600', 'Not saved. The shortest wait is above the longest.'];
+    longest.focus();
+    assert.deepEqual([await view.escape(longest), shown()], [false, refused], 'the refused text is not in this field');
+    await view.write(longest, '6000');
+    assert.equal(await view.escape(longest), true);
+    assert.deepEqual(shown(), refused, 'the refused bound says again why it is not saved');
+    assert.equal(await view.escape(longest), false, 'this field holds nothing more');
+    await view.leave(longest, { change: false });
+    assert.deepEqual([shown(), server.posts.length], [refused, 1], 'and leaving the row sends nothing');
+    shortest.focus();
+    assert.equal(await view.escape(shortest), true);
+    await view.leave(shortest);
+    assert.deepEqual([shown(), server.posts.length], [['1800', '3600', ''], 1], 'and is taken back in its own field');
+
+    const gate = deferred();
+    server.answers.push((body) => gate.promise.then(() => server.save(body)));
+    await commit(shortest, '2400');
+    await view.write(longest, '9');
+    await view.escape(longest);
+    await view.write(shortest, '24000');
+    assert.equal(await view.escape(shortest), true);
+    assert.deepEqual(shown().slice(0, 2), ['2400', '3600'], 'what is on its way to the server is no draft');
+    gate.resolve();
+    await view.leave(shortest);
+    assert.deepEqual([server.posts.at(-1), server.posts.length, shown().slice(0, 2)], [{ [WAKE_MIN]: 2400 }, 2, ['2400', '3600']]);
+});
+
 test('the model concurrency row refuses a fraction and accepts zero, negative and positive whole numbers, and a blank', async (t) => {
     const row = rowById('OUROBOROS_MODEL_MAX_CONCURRENCY');
     const { server, view } = await start(t, [row, TOTAL], { values: { [row.id]: 3 } });
@@ -410,6 +534,37 @@ test('"No limit" is its own choice beside the number', async (t) => {
         assert.equal(btn.getAttribute('aria-pressed'), 'true');
         assert.equal(field.value, '');
     }
+});
+
+test('a limit lifted by its row\'s own words is an act: there while there is one to lift, never a pressed state', async (t) => {
+    const SUM = testRow('T_SUM', { kind: 'number', unit: '$', min: 0.01, noLimit: 'Lift it', empty: 'none' });
+    const { server, view } = await start(t, [SUM, ROUNDS], { values: { T_SUM: 'unlimited' }, ctx: { rows: [SUM] } });
+    const [lift, none] = view.container.querySelectorAll('[data-setting-no-limit]');
+    assert.deepEqual([lift.textContent, lift.hidden, lift.getAttribute('aria-pressed'), view.field(SUM).value], ['Lift it', true, null, '']);
+    assert.deepEqual([SUM, ROUNDS].map((row) => view.field(row).getAttribute('placeholder')), ['None', null], 'with no button to say it, the empty field does');
+    assert.deepEqual([none.textContent, none.hidden, none.getAttribute('aria-pressed')], ['No limit', false, 'true'], 'a state beside its number stays one');
+    // Dollars are typed on the decimal keypad whether or not their limit can be lifted; a count is whole.
+    assert.deepEqual([SUM, ROUNDS].map((row) => view.field(row).getAttribute('inputmode')), ['decimal', 'numeric']);
+    await view.type(SUM, '0');
+    assert.deepEqual([server.posts, view.line(SUM)], [[], 'Not saved. Enter a number, 0.01 or more.']);
+    await view.type(SUM, '12.50');
+    assert.deepEqual([server.posts, view.line(SUM), lift.hidden, lift.disabled], [[{ T_SUM: 12.5 }], 'Saved · applies to new tasks · was no limit · Undo', false, false]);
+    await view.press(lift);
+    assert.deepEqual([server.posts[1], view.field(SUM).value, view.line(SUM), lift.hidden], [{ T_SUM: 'unlimited' }, '', 'Saved · applies to new tasks · was 12.5 · Undo', true]);
+    await view.press(view.undo());
+    assert.deepEqual([server.posts[2], view.field(SUM).value, lift.hidden], [{ T_SUM: 12.5, if_unchanged: { T_SUM: 'T_SUM@2' } }, '12.5', false]);
+});
+
+test('a page may hold its own row for a moment: the row says why and takes nothing until the page lets it go', async (t) => {
+    const SUM = testRow('T_SUM', { kind: 'number', unit: '$', noLimit: 'Lift it' }, { locked: true, meta: 'Counting…' });
+    const { view } = await start(t, [SUM, TOTAL], { values: { T_SUM: 40 }, ctx: { rows: [SUM] } });
+    const lift = view.container.querySelector('[data-setting-no-limit]');
+    assert.deepEqual([view.meta(SUM), view.field(SUM).disabled, lift.disabled, view.field(TOTAL).disabled], ['Counting…', true, true, false]);
+    await readSettings();
+    assert.equal(view.field(SUM).disabled, true, 'a fresh read does not let it go');
+    Object.assign(SUM, { locked: false, meta: 'Forty of it.' });
+    view.bound.paint();
+    assert.deepEqual([view.meta(SUM), view.field(SUM).disabled, lift.disabled, view.field(SUM).value], ['Forty of it.', false, false, '40']);
 });
 
 test('an unknown outcome says "Not confirmed yet", reads again before anything else is sent, then says what happened', async (t) => {
@@ -820,7 +975,7 @@ test('the rows are data: they survive JSON, ids are unique, and every key has ex
         assert.ok(Array.isArray(row.aliases), row.id);
     }
     assert.deepEqual(rowsOf('costs', { fold: false }).map((row) => row.id),
-        ['TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD']);
+        ['TOTAL_BUDGET', 'OUROBOROS_MONTHLY_BUDGET_USD', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD']);
     assert.deepEqual(rowsOf('costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
     assert.deepEqual(ROWS.filter((row) => isDoorId(row.page)).map((row) => row.id), [], 'a row\'s home is a page Settings opens, never a door out of it');
     assert.equal(rowById('TOTAL_BUDGET').control.from, 'setup:totalBudget', 'the setup contract describes the budget fields');

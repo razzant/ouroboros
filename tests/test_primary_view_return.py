@@ -193,6 +193,7 @@ def test_the_deferred_fallback_owns_its_view_and_schema_facts_only_when_it_answe
         waiter.overrides.clear()
         tools = _registry(tmp_path)
         tools._ctx.route_wait_on_primary = True
+        tools._ctx._answer_binding = "the primary's own"
         messages = plan.messages_for("max")
         original = deepcopy(messages)
         # No provider: the seam dispatches the chosen plan and schemas, then a fake transport settles it.
@@ -214,6 +215,8 @@ def test_the_deferred_fallback_owns_its_view_and_schema_facts_only_when_it_answe
 
         def round_model(call):
             calls.append((call.active_model, call.active_context_mode))
+            assert call.tools._ctx._answer_binding == "the primary's own"  # a discarded candidate leaves its own nowhere
+            call.tools._ctx._answer_binding = call.active_model
             if len(calls) == 1:
                 assert call.defer_resource_wait and call.model_role == "fallback:0"
                 deferred = model_wait.ResourceDeferral(call.model_role)
@@ -244,6 +247,7 @@ def test_the_deferred_fallback_owns_its_view_and_schema_facts_only_when_it_answe
         assert owner == [True] and [lane for lane, _mode in calls] == [reserve, "alternate", resumed]
         assert calls[0][1] != "max"
         assert (reply is not None) == (outcome == "reply")
+        assert tools._ctx._answer_binding == ("the primary's own" if outcome == "transport_unavailable" else resumed)
         if outcome == "transport_unavailable":
             assert (model, mode, selected) == ("primary", "max", plan)
             assert messages == original and schemas == before_schemas

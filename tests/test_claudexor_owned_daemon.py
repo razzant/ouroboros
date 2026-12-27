@@ -7,6 +7,7 @@ phase acceptance run, not by unit tests.
 import json
 import pathlib
 import shlex
+import threading
 
 import pytest
 
@@ -3165,6 +3166,118 @@ def test_foreign_responder_on_stale_port_is_disclosed_not_killed(monkeypatch, tm
         assert manager.stop() is False
     finally:
         foreign.shutdown()
+
+
+@pytest.mark.parametrize("cause, silent", [
+    ("ReadTimeout", True), ("ConnectTimeout", True), ("PoolTimeout", False), ("ConnectError", False), ("RemoteProtocolError", False)])
+def test_an_engine_another_process_started_is_silent_past_the_time_limit_and_gone_when_refused(
+        monkeypatch, tmp_path, cause, silent):
+    """An engine that outlived a restart has no child of this process to prove it alive. Its check past the time limit says
+    that it did not answer; a refused connection says that nobody listens. Both keep the liveness state ``stale``."""
+    import httpx
+
+    data_dir = tmp_path / "data"
+    config_dir = data_dir / "claudexor"
+    _point_owned_home(monkeypatch, config_dir, data_dir)
+    _stale_home(config_dir, marker_data_dir=str(data_dir.resolve()))
+    client = httpx.Client
+
+    def fail(request):
+        raise getattr(httpx, cause)("simulated", request=request)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(**{**kwargs, "transport": httpx.MockTransport(fail)}))
+    manager = owned.OwnedClaudexorDaemon()
+    status = manager.status_dict()
+    assert (status["state"], status["self_started"], status["silent"]) == ("stale", False, silent)
+    (config_dir / "daemon" / "control-api.json").unlink()
+    assert manager.status_dict()["silent"] is False  # the last check's fact alone
+
+
+@pytest.mark.parametrize("cause, silent", [("ReadTimeout", True), ("ConnectError", False)])
+def test_each_status_reports_the_time_limit_of_its_own_check(monkeypatch, tmp_path, cause, silent):
+    """An engine another process started answers the liveness check and then not the status read's own handshake: past the
+    time limit that one says ``silent`` as the first does, a refused connection does not. Between a check and its report
+    another thread's check may end the other way: neither overwrites the other's outcome."""
+    import httpx
+
+    from ouroboros.gateway.claudexor_accounts import _read_status_payload
+    from ouroboros.gateways import claudexor as gateways
+
+    data_dir = tmp_path / "data"
+    config_dir = data_dir / "claudexor"
+    _point_owned_home(monkeypatch, config_dir, data_dir)
+    _stale_home(config_dir, marker_data_dir=str(data_dir.resolve()))
+    client, other = httpx.Client, "ConnectError" if silent else "ReadTimeout"
+    answers = [None, cause]
+
+    def answer(request):
+        if not request.url.path.endswith("/handshake"):
+            return httpx.Response(503, json={})
+        if (failure := answers.pop(0)) is not None:
+            raise getattr(httpx, failure)("simulated", request=request)
+        return httpx.Response(200, json={"compatible": True, "protocolMajor": gateways.CLAUDEXOR_PROTOCOL_MAJOR,
+                                         "engine": {"version": gateways.CLAUDEXOR_MIN_VERSION, "sha": "a" * 40}})
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(**{**kwargs, "transport": httpx.MockTransport(answer)}))
+    manager = owned.OwnedClaudexorDaemon()
+    monkeypatch.setattr(owned, "get_owned_daemon", lambda: manager)
+    daemon = _read_status_payload(include_models=False)["daemon"]
+    assert (daemon["state"], daemon["self_started"], daemon["silent"]) == ("unreachable", False, silent) and not answers
+
+    answers[:] = [cause, other]
+    check, reports = manager._classify_liveness, []
+
+    def then_another_thread_checks(**kwargs):
+        outcome = check(**kwargs)
+        if len(answers) == 1:
+            thread = threading.Thread(target=lambda: reports.append(manager.status_dict()["silent"]))
+            thread.start()
+            thread.join(30)
+        return outcome
+
+    monkeypatch.setattr(manager, "_classify_liveness", then_another_thread_checks)
+    assert manager.status_dict()["silent"] is silent and reports == [not silent]
+
+
+@pytest.mark.parametrize("status_code, cause, expected_silent", [
+    (401, "ReadTimeout", False),
+    (403, "ReadTimeout", False),
+    (0, "PoolTimeout", False),
+    (0, "ReadTimeout", True),
+])
+def test_second_handshake_http_refusal_body_timeout_and_pool_timeout_are_not_silent(
+        monkeypatch, tmp_path, status_code, cause, expected_silent):
+    """A 401/403 whose body read times out and a local httpx.PoolTimeout are never marked silent."""
+    import httpx
+
+    from ouroboros.gateway.claudexor_accounts import _read_status_payload
+    from ouroboros.gateways import claudexor as gateways
+
+    data_dir = tmp_path / "data"
+    config_dir = data_dir / "claudexor"
+    _point_owned_home(monkeypatch, config_dir, data_dir)
+    _stale_home(config_dir, marker_data_dir=str(data_dir.resolve()))
+    client = httpx.Client
+    calls = {"n": 0}
+
+    class _SlowErrorStream(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadTimeout("body timed out")
+
+    def answer(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": gateways.CLAUDEXOR_PROTOCOL_MAJOR,
+                                             "engine": {"version": gateways.CLAUDEXOR_MIN_VERSION, "sha": "a" * 40}})
+        if status_code:
+            return httpx.Response(status_code, stream=_SlowErrorStream(), request=request)
+        raise getattr(httpx, cause)("simulated", request=request)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(**{**kwargs, "transport": httpx.MockTransport(answer)}))
+    manager = owned.OwnedClaudexorDaemon()
+    monkeypatch.setattr(owned, "get_owned_daemon", lambda: manager)
+    daemon = _read_status_payload(include_models=False)["daemon"]
+    assert daemon["state"] == "unreachable" and daemon["silent"] is expected_silent
 
 
 def _exact_runtime_pin(runtime_mod):

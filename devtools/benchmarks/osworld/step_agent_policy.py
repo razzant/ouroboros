@@ -266,7 +266,7 @@ Accessibility tree (may be empty/truncated):
         env = os.environ.copy()
         env.pop("OUROBOROS_MODEL_HEAVY", None)
         env.pop("USE_LOCAL_HEAVY", None)
-        # NB: `ouroboros run --url` submits over the gateway, so these env vars
+        # NB: `ouroboros --url URL run` submits over the gateway, so these env vars
         # configure only the CLI subprocess, NOT the executing server — the
         # disclosed scaffold defaults are ENFORCED by the preflight check of the
         # target server's /api/settings (see _preflight). Kept here so any
@@ -290,9 +290,9 @@ Accessibility tree (may be empty/truncated):
 
         cmd = [
             self.ouroboros_bin,
-            "run",
             "--url",
             self.ouroboros_url,
+            "run",
             "--memory-mode",
             "empty",
             "--quiet",

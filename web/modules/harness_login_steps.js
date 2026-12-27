@@ -1,9 +1,11 @@
 // The steps a sign-in card shows for finishing a sign-in, as markup: the account name a family asks for first, the
-// engine's disclosed link and one-time code, the optional paste-code entry, and the copy-paste command for the
-// owner's own terminal, shown directly for an external-terminal sign-in or collapsed under Advanced as the fallback.
+// engine's disclosed link and one-time code, the press to ChatGPT's other way, the optional paste-code entry, and the
+// copy-paste command for the owner's own terminal, shown directly for an external-terminal sign-in or collapsed under
+// Advanced as the fallback.
 // harness_login_cards.js decides which steps a job offers and owns the card around them; pure, so node tests read
 // every step without a DOM.
 
+import { linkComesBack, loginByCode } from './harness_login_facts.js';
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml, safeExternalHrefAttr } from './utils.js';
 
@@ -29,15 +31,17 @@ export function profileNameEntryHtml(note) {
 /**
  * The disclosed sign-in link, opened only through the house helper (http/https, escaped by the helper itself; anything
  * else renders no link at all), with an explicit Copy. `code` is the device flow's one-time code as markup (escaped
- * text, or the card's volatile-slot mask), shown big and selectable with its own Copy, never auto-copied.
+ * text, or the card's volatile-slot mask), shown big and selectable with its own Copy, never auto-copied. A link that ends
+ * on the computer where Ouroboros runs says so outside the desktop app, where nothing tells that this page is open there.
  */
-export function signInLinkHtml(url, code) {
-    const href = safeExternalHrefAttr(url);
+export function signInLinkHtml(disclosure, code, inApp = false) {
+    const href = safeExternalHrefAttr(disclosure.url);
     const link = href ? `
         <div class="harness-signin-actions">
             <a class="btn btn-primary" data-open-signin href="${href}" target="_blank" rel="noopener">Open sign-in link</a>
             <button type="button" class="btn btn-default" data-copy-signin-link>Copy link</button>
-        </div>` : `
+        </div>${linkComesBack(disclosure) && !inApp ? `
+        <div class="settings-inline-note" data-login-elsewhere>Open the link on the computer where Ouroboros runs; in Docker this way does not work.</div>` : ''}` : `
         <div class="settings-inline-note" data-tone="error" data-unsafe-signin-link>
             The engine disclosed a sign-in link this app will not open (only http and https links are opened).
         </div>`;
@@ -47,6 +51,20 @@ export function signInLinkHtml(url, code) {
             <div class="harness-code" data-device-code data-i18n-skip>${code}</div>
             <button type="button" class="btn btn-default" data-copy-device-code>Copy code</button>
         </div>` : '');
+}
+
+/**
+ * ChatGPT's two ways stand one press apart: the one this sign-in does not go and, beside its failure, the same one once more.
+ * The press ends the sign-in on the card, so where the page may not come back the press itself says where it works.
+ */
+export function loginWaysHtml(active, inApp = false) {
+    const byCode = loginByCode(active);
+    return `
+        <div class="harness-signin-actions">
+            ${active.verdict ? '<button type="button" class="btn btn-primary" data-login-retry>Try again</button>' : ''}
+            <button type="button" class="btn btn-default" data-login-other-way>${byCode ? 'Sign in without a code' : 'Sign in with a code'}</button>
+        </div>${byCode && !inApp ? `
+        <div class="settings-inline-note" data-login-other-way-where>Without a code, signing in works only in a browser on the computer where Ouroboros runs, not in Docker.</div>` : ''}`;
 }
 
 /** The paste-code entry: optional by design, so its label carries both the "if" and the "otherwise". */

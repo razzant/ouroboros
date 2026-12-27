@@ -1878,6 +1878,7 @@
             "compatibleBaseUrl": "",
             "compatibleContinueUnconfirmed": "",
             "connections": [],
+            "connections_if_unchanged": "9fd8c27343a66b3b6a4178e3",
             "consciousnessModel": "",
             "deepseekKey": "",
             "fallbackModel": "openai/gpt-6.1-terra",
@@ -1905,6 +1906,7 @@
             "openaiApiSurface": "",
             "openaiKey": "",
             "openrouterKey": "",
+            "ownAddressKinds": [],
             "perTaskCostUsd": 50.0,
             "providerProfile": "openrouter",
             "role_tiers_if_unchanged": "7a8ffe3f52c4d642c6894f97",
@@ -2222,6 +2224,7 @@
             "compatibleBaseUrl": "https://llm.example.test/v1",
             "compatibleContinueUnconfirmed": "",
             "connections": [],
+            "connections_if_unchanged": "9fd8c27343a66b3b6a4178e3",
             "consciousnessModel": "",
             "deepseekKey": "",
             "fallbackModel": "",
@@ -2249,6 +2252,9 @@
             "openaiApiSurface": "",
             "openaiKey": "",
             "openrouterKey": "",
+            "ownAddressKinds": [
+              "openai-compatible"
+            ],
             "perTaskCostUsd": 50.0,
             "providerProfile": "openai-compatible",
             "role_tiers_if_unchanged": "7a8ffe3f52c4d642c6894f97",

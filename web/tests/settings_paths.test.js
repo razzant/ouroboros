@@ -930,6 +930,18 @@ test('a direct child address keeps its named parent and row; a first-level addre
     assert.equal(shown.at(-1)[1].row, '', 'an unnamed forward landing still starts at the top');
 });
 
+test('a page opened for a row gives the focus to that row\'s own control, whatever its line holds before it', async (t) => {
+    const { env, state, showPage, layers } = world(t);
+    const drawn = (inside) => (container) => { container.innerHTML = `<div data-setting-row="T_ROW"><button data-act>Lift it</button>${inside}</div>`; };
+    registerSettingsPage('test-row', { title: 'Row', mount: drawn('<input data-setting-control>') });
+    registerSettingsPage('test-row-act', { title: 'Act', mount: drawn('') });
+    const controls = initSettings({ state, layers, ws: { on() {} }, showPage });
+    await controls.open('test-row', { row: 'T_ROW' }); await settle();
+    assert.equal(env.document.activeElement.hasAttribute('data-setting-control'), true);
+    await controls.open('test-row-act', { row: 'T_ROW' }); await settle();
+    assert.equal(env.document.activeElement.hasAttribute('data-act'), true, 'a row with nothing else to press is its button');
+});
+
 test('a root font that moves the two panes\' 40rem repaints Settings: the pane and the list are watched beside the shell', async (t) => {
     const { env, content, state, showPage, layers } = world(t);
     env.document.createElement = (tag) => new DescendantStub(tag);

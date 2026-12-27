@@ -8,7 +8,7 @@ import pytest
 
 from ouroboros import review_checking as rc
 from tests._review_session_route_shared import fake_route  # noqa: F401
-from tests.test_review_checking import author  # noqa: F401
+from tests._writable_review_shared import author  # noqa: F401
 from tests.test_review_thread_checking import _run, thread_gateway  # noqa: F401
 
 

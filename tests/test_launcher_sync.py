@@ -855,7 +855,6 @@ def test_exit_42_hands_over_only_when_a_module_the_launcher_loaded_changed(tmp_p
     monkeypatch.setattr(bootstrap_module.os, 'execve', execve)
     monkeypatch.setattr(bootstrap_module, 'source_launcher_importable', lambda *a, **kw: True)
     launcher._shutdown_event.clear()
-    launcher._agent_restart_requested.clear()
     try:
         with pytest.raises(Handover if changed == 'helper' else NextGeneration):
             launcher.agent_lifecycle_loop()

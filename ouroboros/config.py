@@ -46,7 +46,7 @@ from ouroboros.settings_defaults import (
 )
 from ouroboros.settings_scales import (
     EFFORT_SCALE, EFFORT_RANGE_KEYS, EFFORT_FORMAT_KEY, normalize_effort_document, OPTIONAL_BOUND_LEGACY, UNLIMITED,  # noqa: F401
-    PROMPT_CACHE_TTL_SCALE, defaults_for_settings_document, optional_bound_value, OPTIONAL_VALUE_KEYS, document_optional_value, unchosen_saved_document,  # noqa: F401
+    PROMPT_CACHE_TTL_SCALE, defaults_for_settings_document, monthly_sum, optional_bound_value, OPTIONAL_VALUE_KEYS, document_optional_value, unchosen_saved_document,  # noqa: F401
     REVIEW_POOL_DEFAULT_EFFORT,  # noqa: F401
     VALID_RUNTIME_MODES, VALID_SUBAGENTS_MODES, mode_word, normalize_subagents_mode, normalize_task_review_mode,  # noqa: F401
     VALID_SAFETY_MODES,  # noqa: F401
@@ -766,8 +766,8 @@ def _acquire_settings_lock(timeout: float = 2.0) -> Optional[int]:
     lock_path = _settings_lock_path()
     if _settings_integrity.expected_settings_sha256() or not os.access(lock_path.parent, os.W_OK | os.X_OK):
         return None  # nor in a folder that is missing or takes no new file: every try would be refused until the timeout
-    # A living holder keeps it however long it takes, a dead one frees it at once. ``stale_sec`` judges only an earlier
-    # version's lock, an empty file that names nobody: that version's own ten seconds.
+    # An active holder keeps the lock. Empty files from earlier versions or a cleared owner
+    # stamp retain the original ten-second grace.
     with contextlib.suppress(OSError):  # the folder went away in between
         return acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=10.0, poll_sec=0.01, owner_aware_stale=True)
     return None
@@ -808,6 +808,8 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
     if key in OPTIONAL_VALUE_KEYS:  # a number, else "unlimited" or blank; a typo is finite
         value = document_optional_value(key, value)
         return max(60, value) if clamp_wake_bounds and key == "OUROBOROS_BG_WAKEUP_MAX" and value != "" else value
+    if key == "OUROBOROS_MONTHLY_BUDGET_USD":  # a sum, else no month
+        return monthly_sum(value) or UNLIMITED
     # Trim so whitespace-only config is not treated as a configured skills repo.
     if key == "OUROBOROS_SKILLS_REPO_PATH":
         return str(value or "").strip()

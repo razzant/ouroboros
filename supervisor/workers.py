@@ -100,6 +100,7 @@ class Worker:
     quiescence_token: str = ""
     quiescence_confirmed: bool = False
     retiring: bool = False  # intentional, charged until observed dead; never crash recovery
+    tree_unproven: bool = False  # what this worker started was not seen to end (``kill_workers_for_update``)
     # The pool slots this worker serves: ``project`` (queued work, admitted by memory and the owner's
     # cap, fenced by readiness exhaustion) or ``conversation`` (the lane that carries
     # owner turns, wakes and Presence bodies; outside every project fence and count).
@@ -1446,7 +1447,7 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
             # A dead worker's number may be a stranger's by now. Windows gives it to nobody while its handle is
             # held here, and there it still leads to what that worker left.
             if IS_WINDOWS or w.proc.is_alive():
-                kill_worker_tree(w.proc.pid)
+                w.tree_unproven = kill_worker_tree(w.proc.pid, proc=w.proc) is False
         elif w.proc.is_alive():
             w.proc.terminate()
     for w in doomed:
@@ -1454,7 +1455,9 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
     _kill_survivors(doomed)
     from supervisor.worker_process import close_worker_stop_channel
     for w in doomed:
-        close_worker_stop_channel(w.proc)
+        # A closed channel ends a worker by itself, beside whatever it started: an update has to name it instead.
+        if not (_WORKER_POOL_DISABLED_REASON == "managed_update" and w.proc.is_alive()):
+            close_worker_stop_channel(w.proc)
 
 
 def _confirm_dead_slots(doomed: List[Worker]) -> tuple:
@@ -1492,6 +1495,7 @@ def kill_workers(
     stop_source: str = "",  # a stop door's typed cause (``_write_failure_result``)
     retain_saved_work: bool = False,  # an application stop: saved work survives it (#1563)
     lanes: Optional[frozenset] = None,  # the slot lanes this stop owns; None = every slot (Panic, update)
+    launches_named: bool = False,  # the update named them itself and refused what it could not (``remember_launch_groups``)
 ) -> bool:
     """Stop the pool's workers and settle the rows they carried.
 
@@ -1523,8 +1527,9 @@ def kill_workers(
                 log.error("Worker shutdown blocked: disable fence was not durable")
                 return False
         doomed = _partition_slots_for_stop(lanes, startup=startup)
-    # Kill and join OUTSIDE the queue lock: the lifecycle serializer still
-    # excludes pool starts and kills, and ingress/stop doors are not held.
+    # OUTSIDE the queue lock: the lifecycle serializer still excludes pool starts and kills; no ingress/stop door waits.
+    if not launches_named:
+        remember_launch_groups(doomed, startup=startup)
     _tear_down_slots(doomed)
     with events_budget._parking_lock() as revoked:
         # The spared rows are chosen under THIS hold, the one the terminalization below runs under:
@@ -2149,7 +2154,7 @@ from supervisor.worker_pool_lifecycle import (  # noqa: E402, F401 -- intentiona
     _write_failure_result,
     events_log_cursor,
     kill_worker_tree,
-    kill_workers_for_update,
+    kill_workers_for_update, remember_launch_groups,
     respawn_worker,
 )
 from supervisor.worker_process import (  # noqa: E402, F401 -- intentional public re-exports

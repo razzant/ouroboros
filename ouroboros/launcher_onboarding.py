@@ -1,11 +1,9 @@
 """First-run onboarding as the desktop launcher presents it.
 
-Extracted from ``launcher.py`` (which stays the process/window orchestrator)
-because the wizard is no longer a detached pre-server document: the gateway
-starts first and this module only opens a window onto its ``/onboarding`` page.
-That core can be older than this launcher (a preserved checkout): one without
-the page keeps its setup in its own main page, and one
-serving neither page gets a readable notice, never its 404.
+Setup has no window of its own: the gateway starts first, then the one main window opens on the page that
+shows setup (``first_run_page``). That core can be older than this launcher (a preserved checkout): one without
+``/onboarding`` keeps its setup in its own main page, and one serving neither page gets a readable notice, never
+its 404.
 """
 
 from __future__ import annotations
@@ -15,15 +13,15 @@ import logging
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 
 from ouroboros import config as _config
 from ouroboros.config import (
     apply_settings_to_env as _apply_settings_to_env,
     load_settings,
 )
-from ouroboros.desktop_renderer import Face
-from ouroboros.launcher_appearance import NativeAppearance
-from ouroboros.launcher_window_chrome import fit_to_work_area, paint_room
+from ouroboros.desktop_renderer import MAIN_FACE, Face
+from ouroboros.launcher_window_chrome import paint_room
 from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider, start_settings
 from ouroboros.standalone_page import window_page
 
@@ -42,8 +40,7 @@ _NO_SETUP = ("Setup cannot open", "The local Ouroboros server answered, but neit
              "page was found.", "Before reopening Ouroboros, check that its repository contains web/index.html. "
              "See logs/launcher.log in the Ouroboros data directory for details. Keep the repository and data "
              "directory in place.")
-_SETUP_FACE = Face("This window cannot show setup", "Closing this window continues starting Ouroboros.",
-                   path="/onboarding")
+SETUP_FACE = replace(MAIN_FACE, path="/onboarding")  # the main window, opened on the setup page itself
 
 
 def _answer(port: int, method: str, path: str) -> int | None:
@@ -184,7 +181,7 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
 
     Runs BEFORE the managed server starts, because the answer decides what the
     launcher shows once it is healthy. The onboarding SURFACE is not rendered
-    here: the live server serves it (``present_first_run_onboarding``).
+    here: the live server serves it (``first_run_page``).
     """
     saved, unread = start_settings(load_settings)
     settings, _provider_defaults_changed, _provider_default_keys = apply_runtime_provider_defaults(saved)
@@ -205,159 +202,81 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
     return settings, reset_status(_config.DATA_DIR).get("status") != "interrupted"
 
 
-def present_first_run_onboarding(
-    settings: dict, port: int, *, open_external_url: Callable[[str], dict],
-    headless: bool = False, read_endpoint: _SetupEndpointReader | None = None, attach: Callable | None = None,
+def first_setup_due() -> bool:
+    """Whether this install is still new and waits for its first setup, asked again at every close of the window.
+    A saved document ends it, whoever wrote it; before one exists the read is defaults and environment alone."""
+    if _config.SETTINGS_PATH.exists():
+        return False
+    from supervisor.state_initialization import reset_status
+
+    settings, _changed, _keys = apply_runtime_provider_defaults(load_settings())
+    return not has_startup_ready_provider(settings) and reset_status(_config.DATA_DIR).get("status") != "interrupted"
+
+
+def first_run_page(
+    settings: dict, port: int, *, headless: bool = False, attach: Callable | None = None,
     stopping: Callable[[], bool] = lambda: False, renderer=None, crash_fuse=None, background=None,
-) -> dict | None:
-    """Show first-run onboarding served by the ALREADY-RUNNING managed gateway.
+) -> Face | None:
+    """Where the main window opens while first-run setup is due, as the ``Face`` that names its path.
 
-    D-8: one wizard on every host. The setup window loads the same live
-    ``/onboarding`` page a browser owner sees and can reach ``/api/*`` while the
-    owner is still setting up — which is what makes connecting an agent
-    subscription during first-run possible at all. A gateway without a
-    supervisor is a supported runtime state (ARCHITECTURE §2), so nothing new
-    is started to make this work.
+    ``MAIN_FACE`` is the ordinary start: the main page frames setup over itself. ``SETUP_FACE`` is a desktop whose
+    selected interface replaces that page (``OUROBOROS_UI_DIR``: a directory of one's own, or ``none``) and so need
+    not show setup: there the window opens the live ``/onboarding`` page itself, which leads to ``/`` when it is
+    done. A directory the core refuses leaves its own main page in place, and setup finishes from either.
 
-    Returns ``{"saved": bool, "restart_required": bool}`` — reported BY the page
-    through the lifecycle bridge, not written here: this module persists
-    nothing. Closing the window without saving stays non-fatal: startup
-    continues and the main window's blocking overlay still offers the wizard.
-    An older core's own main page offers its setup. If neither page exists,
-    the two-404 notice has no bridge and its dismissal returns ``None`` to end startup.
-
-    ``settings`` is the already-normalized snapshot, unused here: completion
-    reloads and validates for itself. A stop latched while probing creates no window. The fuse can close
-    either live Setup window through ``background``'s native close; only that close replaces the notice
-    with the stopped page. Desktop fuse handoff requires that native close owner.
+    ``None`` means one thing: neither page exists and the owner dismissed the notice that says so, which ends
+    startup. A stop, an inconclusive probe or a notice the fuse replaced with its stopped page never answers it.
+    The notice has no bridge; its fuse handoff needs ``background``'s native close.
     """
-    outcome = {"saved": False, "restart_required": False}
-
     if headless:
-        # Browser mode (#56): no GUI backend for a setup window, so the
-        # ESTABLISHED web-onboarding flow (/api/onboarding probe + blocking
-        # overlay + hot supervisor start after save) is the first-run surface —
-        # the same path Docker/browser installs already use.
-        log.info(
-            "First-run setup window skipped: no GUI backend; onboarding is "
-            "served in the browser."
-        )
-        print(
-            "No GUI backend (GTK/QT) for the setup window; onboarding is "
-            "served in the browser at the URL below.",
-            flush=True,
-        )
-        return outcome
+        # Browser mode (#56): no GUI backend, so setup is served in the browser, the same path Docker uses.
+        log.info("First-run setup opens no window: no GUI backend; onboarding is served in the browser.")
+        print("No GUI backend (GTK/QT) for a window; onboarding is served in the browser at the URL below.", flush=True)
+        return MAIN_FACE
     if crash_fuse is not None and background is None:
         raise ValueError("Setup crash-fuse handoff needs the desktop background owner")
     if stopping() or (crash_fuse is not None and crash_fuse.failure is not None):
-        return outcome
-    unrouted = _setup_page_status(port) == 404
+        return MAIN_FACE
+    if _setup_page_status(port) != 404:
+        return SETUP_FACE if str(settings.get("OUROBOROS_UI_DIR") or "").strip() else MAIN_FACE
     if stopping():
-        return outcome
-    if unrouted:
-        missing_main = _main_page_status(port) == 404
-        if stopping():
-            return outcome
-        if not missing_main:
-            log.info("The core on port %d has no /onboarding page; its own setup opens in the main window.", port)
-            return outcome
+        return MAIN_FACE
+    if _main_page_status(port) != 404:
+        log.info("The core on port %d has no /onboarding page; its own setup opens in the main window.", port)
+        return MAIN_FACE
 
     import webview
 
-    window = close = None
+    log.warning("The core on port %d answers 404 for /onboarding and for its main page (its checkout may lack "
+                "web/index.html); a window says why setup cannot open.", port)
+    heading, message, hint = _NO_SETUP
+    page = window_page("Ouroboros — Setup", f'<h2>{heading}</h2><p>{message}</p><p class="muted">{hint}</p>')
+    face, replaced = Face(heading, f"{message} {hint}"), False
+    if stopping():
+        return MAIN_FACE
 
-    def show(create, face, *, appearance=None, handed_off=None):
-        nonlocal window, close
-        scope = (nullcontext((create(), None)) if background is None
-                 else background.pre_main_window(create, webview.windows))
-        with scope as (window, close):
-            if window is None:
-                return False
-            if appearance is not None:
-                fit_to_work_area(window)  # Windows: the requested size may exceed a laptop's screen
-                appearance.attach(window)
-            if attach is not None:
-                attach(window)  # app-level Quit, not a change to the window's own close policy
-            if crash_fuse is not None:
-                crash_fuse.attach(window, background, renderer, face=face,
-                                  handoff=lambda active: close(active, handed_off=handed_off))
-            elif renderer is not None:
-                renderer.watch(window, face)
-            paint_room(window)  # the room colour until the page paints its saved choice
-            if appearance is None:
-                webview.start(private_mode=False)  # no recovery menu on a terminal explanation
-            else:
-                # Share cookies and website data with the same-origin main window, not just appearance.
-                webview.start(private_mode=False, menu=setup_recovery_menu(window, read_endpoint) if read_endpoint else [])
-            return True
+    def create_notice():
+        return webview.create_window("Ouroboros — Setup", html=page, width=520, height=300)
 
-    if unrouted:
-        log.warning("The core on port %d answers 404 for /onboarding and for its main page (its checkout may lack "
-                    "web/index.html); the setup window says why setup cannot open.", port)
-        heading, message, hint = _NO_SETUP
-        page = window_page("Ouroboros — Setup", f'<h2>{heading}</h2><p>{message}</p><p class="muted">{hint}</p>')
-        if stopping():
-            return outcome
+    def handed_off():
+        nonlocal replaced
+        replaced = True
 
-        def create_notice():
-            return webview.create_window("Ouroboros — Setup", html=page, width=520, height=300)
-
-        replaced = False
-
-        def handed_off():
-            nonlocal replaced
-            replaced = True
-
-        shown = show(create_notice, Face(heading, f"{message} {hint}"), handed_off=handed_off)
-        return None if shown and not replaced else outcome
-
-    appearance = NativeAppearance()  # this window's own caption tint (the main window keeps its own)
-
-    def active() -> bool:
-        return window in webview.windows and not stopping() and (
-            crash_fuse is None or (crash_fuse.failure is None and not window.events.closing.is_set()))
-
-    class OnboardingHostApi:
-        """Window lifecycle, caption tint and external-link bridge for desktop setup.
-
-        NOT a settings authority, and no longer even capable of being one. The
-        page completes through ``POST /api/onboarding/complete`` exactly as a
-        browser owner does, and the server gives a fresh install its ``light``
-        safety coverage on its OWN proof that no settings file exists — what a
-        desktop-only save path once existed for. A bridge method that
-        can write ``settings.json`` while nothing calls it is not dead code but
-        a live authority nobody audits, so it is gone. External links use the
-        same launcher-owned handoff as the main window, without settings writes.
-        """
-
-        def open_external_url(self, url: str) -> dict:
-            return open_external_url(url)
-
-        def set_native_appearance(self, theme: str = "", page: float | None = None, sequence: int | None = None) -> dict:
-            return appearance.request(theme, page, sequence)
-
-        def onboarding_finished(self, result: dict | None = None) -> str:
-            payload = result if isinstance(result, dict) else {}
-            if payload.get("ok") is not True or not active():
-                return "ignored"
-            outcome.update(saved=True, restart_required=payload.get("restart_required") is True)
-            if close is None:
-                window.destroy()
-            else:
-                close(active)
-            return "ok"
-
-    def create_wizard():
-        return webview.create_window("Ouroboros — Setup", url=f"http://127.0.0.1:{port}/onboarding",
-                                     js_api=OnboardingHostApi(), width=980, height=780, min_size=(840, 640))
-
-    if not show(create_wizard, _SETUP_FACE, appearance=appearance):
-        return outcome
-    if not outcome["saved"] and not stopping() and (crash_fuse is None or crash_fuse.failure is None):
-        log.info("Setup was closed without saving. Launching anyway "
-                 "(the blocking onboarding overlay and Settings remain available).")
-    return outcome
+    scope = (nullcontext((create_notice(), None)) if background is None
+             else background.pre_main_window(create_notice, webview.windows))
+    with scope as (window, close):
+        if window is None:
+            return MAIN_FACE
+        if attach is not None:
+            attach(window)  # app-level Quit, not a change to the window's own close policy
+        if crash_fuse is not None:
+            crash_fuse.attach(window, background, renderer, face=face,
+                              handoff=lambda active: close(active, handed_off=handed_off))
+        elif renderer is not None:
+            renderer.watch(window, face)
+        paint_room(window)
+        webview.start(private_mode=False)  # no recovery menu on a terminal explanation
+    return MAIN_FACE if replaced else None
 
 
-__all__ = ["prepare_first_run_settings", "present_first_run_onboarding", "setup_recovery_menu"]
+__all__ = ["SETUP_FACE", "first_run_page", "first_setup_due", "prepare_first_run_settings", "setup_recovery_menu"]

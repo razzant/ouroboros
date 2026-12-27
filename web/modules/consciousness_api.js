@@ -23,7 +23,9 @@ const text = (value) => (value === null || value === undefined ? '' : String(val
 const MODEL_LAYERS = ['place', 'circle', 'consciousness'];
 const list = (value) => (Array.isArray(value) ? value : []);
 const object = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
-const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values) ? value : null;
+// A day in the host's sentence is a word of the page, as the date on the card beside it is; its other values are shown as they are.
+const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values)
+    ? { ...value, values: { ...value.values, ...(value.values.day ? { day: { own: value.values.day } } : {}) } } : null;
 const count = (value) => (Number.isInteger(Number(value)) && value !== null && value !== '' ? Number(value) : null);
 const amount = (value) => {
     if (value === null || value === undefined || value === '') return null;
@@ -268,6 +270,8 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         // its own start as its pause record keeps it (ISO; '' when none is recorded): its block names it in this clock.
         holdCause: text(object(bg.live_wake_hold)?.cause),
         liveWakeStartedAt: text(object(bg.live_wake_hold)?.started_at),
+        // When a wake the month's money stopped goes on by itself ('' while it waits for a person).
+        holdReturnsOn: text(object(bg.live_wake_hold)?.returns_on),
         holdCeilingUsd: amount(object(bg.live_wake_hold)?.ceiling_usd),
         // What an explicit Resume of a wake held at its daily share may add now (an estimate until the press): a number,
         // null when the host cannot tell, undefined when it does not say. The

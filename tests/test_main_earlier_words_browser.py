@@ -31,7 +31,7 @@ def _word(minute: int, part: int, task_id: str, text: str, **fields) -> dict:
 
 def _ending(minute: int, part: int, task_id: str, text: str, **fields) -> dict:
     return _row(minute, part, role="system", system_type="project_completion_summary", markdown=True, task_id=task_id,
-                text=text, status="completed", outcome_phase="done", outcome_final=True, completion_answer=True,
+                text=text, status="completed", outcome_phase="done", outcome_final=True, completion_answer=text,
                 row_address=f"row:chat:{minute}{part}", **fields)
 
 

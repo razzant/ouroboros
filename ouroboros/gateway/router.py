@@ -98,14 +98,14 @@ def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
 def _setup_routes() -> list[BaseRoute]:
     """What the setup wizard asks before and at its Finish: the preview of its draft and the draft's own model
     catalog (neither saves), a connection card's token check (writes nothing), the one atomic owner-scoped completion
-    (D-8: it replaced the wizard's old POST /api/settings + POST /api/owner/runtime-mode pair) and the read-back of
-    one completion attempt."""
+    (D-8: it replaced the wizard's old POST /api/settings + POST /api/owner/runtime-mode pair), the read-back of
+    one completion attempt and the restart a first setup offers."""
     from ouroboros.gateway.onboarding import (
         api_onboarding_complete,
         api_onboarding_model_catalog,
         api_onboarding_subagents_preview,
     )
-    from ouroboros.gateway.onboarding_host import api_onboarding_attempt
+    from ouroboros.gateway.onboarding_host import api_onboarding_attempt, api_onboarding_restart
     from ouroboros.onboarding_connections import api_connection_identity, guard_completion
 
     return [
@@ -115,6 +115,7 @@ def _setup_routes() -> list[BaseRoute]:
         # A connection card's code names an account's owner: never from the Telegram Mini App (onboarding_connections).
         Route("/api/onboarding/complete", endpoint=guard_completion(api_onboarding_complete), methods=["POST"]),
         Route("/api/onboarding/complete", endpoint=api_onboarding_attempt, methods=["GET"]),
+        Route("/api/onboarding/restart", endpoint=api_onboarding_restart, methods=["POST", "DELETE"]),
     ]
 
 
@@ -228,12 +229,11 @@ def collect_routes(
         owner_tree_control_routes,
     )
     from ouroboros.gateway import desktop_autostart as desktop_host
-    from ouroboros.gateway.onboarding_host import api_onboarding_bootstrap, onboarding_page
+    from ouroboros.gateway.onboarding_host import api_onboarding, api_onboarding_bootstrap, onboarding_page
     from ouroboros.gateway.owner_effort import owner_composer_routes
     from ouroboros.gateway.safety_settings import api_owner_safety_rules, api_owner_safety_model, api_owner_safety_mode
     from ouroboros.gateway.settings import (
         api_acknowledge_capability,
-        api_onboarding,
         api_owner_auto_grant,
         api_owner_runtime_mode,
         api_settings_get,
@@ -248,7 +248,6 @@ def collect_routes(
     settings_handlers = settings_handlers or {}
     settings_get = settings_handlers.get("api_settings_get", api_settings_get)
     settings_post = settings_handlers.get("api_settings_post", api_settings_post)
-    onboarding = settings_handlers.get("api_onboarding", api_onboarding)
 
     routes: list[BaseRoute] = [
         *call_routes(),
@@ -300,7 +299,7 @@ def collect_routes(
         # The onboarding wizard PAGE (one host for desktop/browser/overlay); the
         # /api/onboarding sibling below stays the readiness probe + legacy body.
         Route("/onboarding", endpoint=onboarding_page, methods=["GET"]),
-        Route("/api/onboarding", endpoint=onboarding),
+        Route("/api/onboarding", endpoint=api_onboarding),
         # The same wizard bootstrap as JSON, for a client that renders its own setup.
         Route("/api/onboarding/bootstrap", endpoint=api_onboarding_bootstrap, methods=["GET"]),
         *_setup_routes(),

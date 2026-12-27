@@ -852,7 +852,7 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
                     drive_root, name, expected_digest=digest, replaced_update=replaced_update,
                     expected_update=pending_update))
 
-    return start_review_delivery(f"skill-install-review-{name}", _run)
+    return start_review_delivery(f"skill-install-review-{name}", _run, task_id=str(getattr(ctx, "task_id", "") or ""))
 
 
 def settle_pending_updates_at_startup(drive_root: pathlib.Path) -> None:

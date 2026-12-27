@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 from ouroboros import budget_pause
 from ouroboros import task_pacing
 from ouroboros.context_timing import measured_sections, section_spans, timed
+from ouroboros.delivery_facts import release_candidate
 from ouroboros.loop_transport import TransportWaitEpisode, park_transport_wait
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE, set_terminal_host_notice
 from ouroboros.tools.registry import ToolRegistry
@@ -65,7 +66,7 @@ def _next_round_pays(ctx: Any) -> bool:
 
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     route = (str(ctx.active_model or ""), bool(ctx.active_use_local),
-             str(task_pacing.wrapup_model_options(ctx).get("processing_preference") or ""),
+             str(task_pacing.priced_wrapup_options(ctx).get("processing_preference") or ""),
              bool(getattr(ctx, "tool_schemas", None)) and _server_web_allowed_by_task(tool_ctx))
     root = getattr(tool_ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
     try:
@@ -115,19 +116,18 @@ def _check_budget_limits(
 
     if budget_remaining_usd is not None and budget_remaining_usd <= 0 and _next_round_pays(ctx):
         from ouroboros.consciousness_hold import own_clock_spending_stop
-        from ouroboros.host_notice import STEPS, fields, fixed_source
+        from ouroboros.host_notice import budget_spent, limit_word
 
         tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
         own_stop = own_clock_spending_stop(tool_ctx, budget_pause.RAIL_GLOBAL_EXHAUSTED, "global")
-        phrase = fixed_source("budget_exhausted", 2 if own_stop else 1)
-        finish_reason = f"{phrase} {STEPS['raise_total_budget']}"
+        spent = budget_spent(2 if own_stop else 1)
+        finish_reason = spent["record"]
         accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
         accumulated_usage["reason_code"] = "budget_exhausted"
         if own_stop:
             accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
         if ctx.round_idx <= 1 and not accumulated_usage.get("rounds") and not lost:
-            accumulated_usage["host_notice_row"] = {"text": phrase, "record": finish_reason, **fields(
-                "budget_exhausted", step="raise_total_budget", details="setting: TOTAL_BUDGET")}
+            accumulated_usage["host_notice_row"] = spent
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             suffix = _loop()._plan_gate_disclosure(tool_ctx, trace, forced_reason="budget_exhausted") if tool_ctx is not None else ""
             _loop()._record_forced_finalization(ctx, trace, reason_code="budget_exhausted",
@@ -141,7 +141,7 @@ def _check_budget_limits(
             return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback",
                                   **({"host_words": True} if own_stop else {}))
         return _loop()._forced_final_answer(
-            ctx, prompt=("[BUDGET LIMIT] Total budget exhausted. Produce your best final answer NOW "
+            ctx, prompt=(f"[BUDGET LIMIT] {limit_word().capitalize()} exhausted. Produce your best final answer NOW "
                          "from the verified work so far; clearly mark anything unverified or incomplete. "
                          "An honest best-effort result is the expected outcome here."),
             fallback_text=finish_reason, reason_code="budget_exhausted")
@@ -200,7 +200,7 @@ def _check_budget_limits(
         forced_prompt = f"[BUDGET LIMIT] {finish_reason} {_loop()._FORCED_BEST_EFFORT_TAIL}"
         request_args = dict(model=ctx.active_model, llm=ctx.llm, prompt_tokens=prompt_estimate,
                             use_local=ctx.active_use_local, screen=True,
-                            processing_preference=task_pacing.wrapup_model_options(ctx)["processing_preference"])
+                            processing_preference=task_pacing.priced_wrapup_options(ctx)["processing_preference"])
         balances = dict(root_cap_usd=cost_ceiling.root_cap_usd, deciding_usd=deciding,
                         global_remaining_usd=global_remaining)
         wrapup_args = dict(**request_args, **balances)
@@ -342,7 +342,7 @@ def _exact_reservations(ctx: "_RoundLimitContext", probe_messages: list, balance
             llm=ctx.llm, messages=probe_messages, model=ctx.active_model, task_id=ctx.task_id,
             reasoning_effort=ctx.active_effort, tools=ctx.tool_schemas,
             allow_server_web_search=server_web, prompt_tokens=prompt_estimate,
-            use_local=ctx.active_use_local, **task_pacing.wrapup_model_options(ctx),
+            use_local=ctx.active_use_local, **task_pacing.priced_wrapup_options(ctx),
         )
     wrapup_args = dict(request=probe, **balances, allow_ordinary_lookup=True)
     fits = task_pacing.wrapup_reservation_fits(**wrapup_args)
@@ -757,8 +757,7 @@ def _cleanup_loop_resources(
     # hash/revision projection remains in llm_trace after this cleanup. Clear
     # it after the idempotent teardown safety net so cleanup cannot erase the
     # only complete answer before service evidence lands.
-    ctx.tools._ctx._delivery_candidate = None
-    ctx.tools._ctx._delivery_control_required = False
+    release_candidate(ctx.tools._ctx)
     if ctx.drive_root is None or not ctx.task_id:
         return
     if getattr(ctx.tools._ctx, "_budget_pausing", False):

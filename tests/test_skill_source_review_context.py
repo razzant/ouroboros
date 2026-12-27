@@ -4,8 +4,9 @@ import queue
 
 import pytest
 
-from ouroboros import model_wait, review_ledger
+from ouroboros import model_sleep, model_wait, review_ledger
 import ouroboros.review_substrate as substrate
+from ouroboros.skill_lifecycle_queue import task_review_deliveries
 from tests.test_review_skill import harness  # noqa: F401 -- shared offline review fixture
 
 
@@ -34,12 +35,13 @@ def test_source_tool_review_keeps_the_real_caller_after_the_tool_returns(harness
     token = scope.set("original-host-scope")
     entered, release = threading.Event(), threading.Event()
     observed, payloads = [], []
-    physical_scopes, physical_waits = [], []
+    physical_scopes, physical_waits, kept_at_send = [], [], []
     physical = substrate.ReviewCoordinator._run_slot
 
     def observe_physical(self, *args, **kwargs):
         physical_scopes.append(current_usage_scope())
         physical_waits.append(model_wait.current_model_wait())
+        kept_at_send.extend(blocker["kind"] for blocker in model_sleep.cold_blockers(h.ctx))
         return physical(self, *args, **kwargs)
 
     h.monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", observe_physical)
@@ -75,6 +77,9 @@ def test_source_tool_review_keeps_the_real_caller_after_the_tool_returns(harness
             assert entered.wait(15)
             [thread] = [t for t in threading.enumerate() if t.name == "skill-install-review-weather"]
             assert thread.is_alive() and not payloads, "the tool returned while its review still runs"
+            # No reviewer is registered yet, so the review itself keeps its author from a cold sleep, and only it (#6605).
+            assert model_sleep.cold_blockers(h.ctx) == [{"kind": "skill_review", "name": thread.name}]
+            assert not task_review_deliveries("another-task")
             while not h.ctx.event_queue.empty():
                 h.ctx.event_queue.get_nowait()  # The source tool's own synchronous wait already ended.
             if author_ended:
@@ -92,6 +97,8 @@ def test_source_tool_review_keeps_the_real_caller_after_the_tool_returns(harness
         scope.reset(token)
         _reset_queue()
     [payload] = payloads
+    assert kept_at_send == ["skill_review", "review_unsettled"], "the review ends only after its reviewer took over"
+    assert model_sleep.cold_blockers(h.ctx) == []
     captured, host_scope, metadata, source = observed[0]
     assert captured is not h.ctx and captured.event_queue is h.ctx.event_queue
     assert captured.task_id == h.ctx.task_id and captured.current_chat_id == 218403133

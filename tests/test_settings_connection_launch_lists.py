@@ -171,6 +171,55 @@ def test_adding_hopscotch_keeps_a_whitespace_key_launch_row_inherited(document, 
     assert json.loads(si.runtime_setting(API)) == [cleared, added]
 
 
+def test_an_old_page_echoes_only_the_secret_it_saw(document, monkeypatch):
+    from ouroboros.secret_masking import configured_secret_values, installation_secret_bytes
+
+    key, real = " \r\nABCDE-old-key ", " Bonjour..."
+    echo = " ABCDE..."  # the old eight characters after a single-line field drops CR/LF
+    server = dict(_mcp("fixture-header"), auth_token=key)
+    document.write_text(json.dumps({"OPENAI_API_KEY": key, API: [_api(key), _api(real, name="other")],
+                                    MCP: [server], "MY_OLD_TOKEN": "different-value"}))
+    client = _client(monkeypatch, document)
+    assert b'"api_key": " Bonjour..."' in installation_secret_bytes()
+    assert "Bonjour..." in configured_secret_values()
+    view = _read(client)
+    kept, other = view[API]
+    reply = _saved(client, {"OPENAI_API_KEY": echo, API: [dict(kept, api_key=echo), dict(other, enabled=False)],
+                            MCP: [dict(view[MCP][0], auth_token=echo)], "MY_NEW_TOKEN": real, "MY_OLD_TOKEN": real})
+    assert reply["ignored_keys"] == dict.fromkeys(["OPENAI_API_KEY", f"{API}[0].api_key"], "POST /api/settings")
+    stored = _stored(document)
+    assert stored["OPENAI_API_KEY"] == stored[API][0]["api_key"] == stored[MCP][0]["auth_token"] == key
+    assert stored["MY_NEW_TOKEN"] == stored["MY_OLD_TOKEN"] == stored[API][1]["api_key"] == real
+    assert stored[API][1]["enabled"] is False
+    reply = _saved(client, {"OPENAI_API_KEY": real, API: [_api(real)], MCP: [dict(server, auth_token=real)]})
+    assert not reply.get("ignored_keys")
+    stored = _stored(document)
+    assert stored["OPENAI_API_KEY"] == stored[API][0]["api_key"] == real.strip()
+    assert stored[MCP][0]["auth_token"] == real
+
+
+@pytest.mark.parametrize("older_page", [False, True])
+def test_a_launch_key_with_a_space_before_it_stays_inherited_beside_a_neighbours_edit(document, monkeypatch, older_page):
+    from ouroboros import config
+    from ouroboros import settings_integrity as si
+
+    monkeypatch.setenv(si.PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.setenv(API, json.dumps([_api(f" {KEY_A}")]))
+    config.apply_settings_to_env(config.load_settings())
+    client = _client(monkeypatch, document, project=True)
+    view = _read(client)
+    assert view[API][0]["api_key"] == KEY_A[:8] + "..."
+    if older_page:
+        view[API][0]["api_key"] = " " + KEY_A[:7] + "..."
+    added = _api("fixture-added-key", name="added")
+    _saved(client, _posted(API, view, [*view[API], added]))
+    assert _stored(document)[API] == [added] and KEY_A not in document.read_text()
+
+    rotated = _api(f" {KEY_B}")
+    monkeypatch.setenv(API, json.dumps([rotated]))
+    assert json.loads(si.runtime_setting(API)) == [rotated, added]
+
+
 @pytest.mark.parametrize("key,entry", [(API, _api), (MCP, _mcp)])
 def test_a_launch_row_can_be_switched_both_ways_without_a_ghost_or_copy(key, entry, document, monkeypatch):
     from ouroboros import config
@@ -566,19 +615,43 @@ def test_a_stale_masked_list_cannot_save_or_imply_full_replacement(key, entry, d
 
 
 @pytest.mark.parametrize("key,entry,field", [(API, _api_binding, "base_url"), (MCP, _mcp, "url")])
+@pytest.mark.parametrize("older_page", [False, True])
 def test_a_moved_binding_cannot_carry_a_launch_secret_but_a_literal_full_save_can_replace_it(
-        key, entry, field, document, monkeypatch):
-    monkeypatch.setenv(key, json.dumps([entry(KEY_A)]))
+        key, entry, field, document, monkeypatch, older_page):
+    secret = "api_key" if key == API else "auth_token"
+    row = entry(KEY_A)
+    if older_page:
+        row[secret] = " " + KEY_A
+    monkeypatch.setenv(key, json.dumps([row]))
     client = _client(monkeypatch, document)
     address = "https://different.example.invalid/api/v1"
     view = _read(client)
+    if older_page:
+        view[key][0][secret] = " " + KEY_A[:7] + "..."
     rejected = _save(client, _posted(key, view, [{**view[key][0], field: address}]))
-    assert rejected.status_code == 409 and rejected.json()["code"] == "launch_rows_changed"
+    expected = "MCP_HEADER_REENTER" if older_page and key == MCP else "launch_rows_changed"
+    assert rejected.status_code == 409 and rejected.json()["code"] == expected
     assert not document.exists()
     deliberate = {**entry(KEY_B), field: address}
     _saved(client, {key: [deliberate]})
     assert _stored(document)[key] == [deliberate]
     assert _in_force([key], {key: json.dumps([entry(KEY_A)])})[key] == [deliberate]
+
+
+def test_gigachat_launch_blank_password_survives_a_neighbour_save(document, monkeypatch):
+    row = {"kind": "gigachat", "name": "work", "credentials": KEY_A, "password": "   "}
+    monkeypatch.setenv(API, json.dumps([row]))
+    client = _client(monkeypatch, document)
+    view = _read(client)
+    assert view[API][0]["password"] == ""
+    _saved(client, _posted(API, view, [*view[API], _api(KEY_B)]))
+    assert _stored(document)[API] == [_api(KEY_B)]
+    renewed = dict(row, password=" padded ")
+    monkeypatch.setenv(API, json.dumps([renewed]))
+    view = _read(client)
+    assert view[API][0]["password"] == "***set***"
+    refused = _save(client, _posted(API, view, [dict(view[API][0], password=""), view[API][1]]))
+    assert refused.status_code == 409 and refused.json()["code"] == "launch_rows_changed"
 
 
 @pytest.mark.parametrize("verify", [True, False])

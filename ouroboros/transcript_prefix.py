@@ -845,8 +845,9 @@ def _previous_call_money(previous: Mapping[str, Any]) -> str:
 
 
 def previous_cache_fact(usage: Mapping[str, Any]) -> str:
-    """The previous request's cache share as its provider reported it, the cache TTL its send stamped, its own
-    money, the effort it was asked and sent at when they differ, and a change of sent history before it."""
+    """The previous request's cache share as its provider reported it, the cache TTL its send stamped or
+    its engine confirmed, its own money, the effort it was asked and sent at when they differ, and a change of sent
+    history before it."""
     from ouroboros.effort_evidence import asked_and_sent_effort_words
     from ouroboros.event_usage import event_token_counts
     from ouroboros.llm_attempt import cache_ttl_seconds
@@ -861,8 +862,10 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     if (own := answer_cache_read(previous, None)) and not own["one_request"]:
         cache += " summed over the launch"  # it can hold several requests
     # Only an explicitly stamped tier names a TTL; a bare marker's is unknown.
-    ttl = str(usage.get("_last_prompt_cache_ttl") or "").strip()
+    ttl = str(previous.get("confirmed_cache_ttl") or usage.get("_last_prompt_cache_ttl") or "").strip()
     stamped = f", cache TTL {ttl}" if cache_ttl_seconds(ttl) is not None else ""
+    if not stamped and previous.get("requested_cache_ttl"):
+        stamped = f", cache TTL {previous['requested_cache_ttl']} requested, not confirmed"
     if previous:
         kind = "account" if previous.get("served_account") else "upstream"  # an engine's account, else an API upstream
         name, moved = previous.get(f"served_{kind}"), previous.get(f"previous_served_{kind}")

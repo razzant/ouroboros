@@ -216,7 +216,9 @@ def loaded_load(slots: Iterable[Any], running: Dict[str, Any]) -> Tuple[Optional
     ``typical_size``'s answer marked a lower bound; and, for each live worker acting on a task without a loaded size,
     the bytes it already holds by a resident beat of that row's own handoff (0 for a lifetime ``peak``,
     another task's or another handoff's beat, or none, so its whole growth is charged). Booting slots count as
-    starting, reaping ones are ending; idle spares and holders waiting on their process are not acting."""
+    starting, reaping ones are ending; idle spares and holders waiting on their process are not acting. A process that
+    has just started looks small on macOS, so its size counts only after its first model call: it would let dozens of
+    workers start at once."""
     from supervisor.worker_pool_lifecycle import is_worker_slot
 
     now, live = time.time(), [slot for slot in slots if is_worker_slot(slot) and slot.proc.is_alive()]

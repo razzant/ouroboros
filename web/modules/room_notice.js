@@ -10,6 +10,40 @@ import { tr } from './i18n.js';
 export const roomNotice = (text, kind) => showToast(text, kind === 'failed' ? 'danger' : 'info',
     { haptic: false, dismissLabel: tr('toast.dismiss', 'Dismiss notice') });
 
+const mediaSharingNotices = new WeakMap();
+let sheetRoom = null;  // the room the desktop's open Model sheet hangs in (one sheet in the window)
+
+/** One current media acknowledgement in the room, shared by the composer and work cards. */
+export function showMediaSharingSaved(anchor, notify = showToast) {
+    const host = anchor.closest('#page-chat.active, .chat-instance-panel:not([hidden])');
+    if (!host?.isConnected || host.closest('[inert], [data-leaving]')) return;
+    mediaSharingNotices.set(host, notify('Media sharing updated.', 'ok', { host, replace: mediaSharingNotices.get(host) }));
+    if (host === sheetRoom) setWaiting(host, true);
+}
+
+// Hidden, its time does not run; shown again, it starts afresh (toast.js).
+function setWaiting(room, waits) {
+    const notice = mediaSharingNotices.get(room);
+    if (!notice) return;
+    notice.hidden = waits;
+    notice.rearm?.();
+}
+
+/** The desktop's Model sheet is not modal, so toast.js holds nothing behind it, yet it hangs where its room's
+ *  acknowledgement stands: that one alone, shown already or still to come, waits until the returned call. */
+export function holdMediaSharingNotice(anchor) {
+    const room = anchor?.closest?.('#page-chat, .chat-instance-panel') || null;
+    sheetRoom = room;
+    setWaiting(room, true);
+    return () => { sheetRoom = null; setWaiting(room, false); };
+}
+
+export function clearMediaSharingNotice(feed) {
+    const room = feed.closest?.('#page-chat, .chat-instance-panel');
+    mediaSharingNotices.get(room)?.dispose();
+    mediaSharingNotices.delete(room);
+}
+
 /** Whether the room is covered: `host` carries the open work list's marker, `bar` the open consciousness sheet's or
  *  search's (Main's bar is its host). */
 export const roomCovered = (host, bar) => () => Boolean(host?.matches?.('[data-rw-open], [data-cx-shade]')

@@ -67,8 +67,8 @@ from ouroboros.tools.review_change_custody import (
 from ouroboros.tools.review_helpers import checklist_fingerprint
 from ouroboros.tools.git_plumbing import COMMIT_REVIEW_CALL_FIELDS
 from ouroboros.tools.review_subject import (
-    ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, legacy_index_reuse, reuse_or_none,
-    review_retry_key, review_reuse_key, review_round_sha,
+    ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, legacy_index_reuse,
+    preparation_ended, reuse_or_none, review_retry_key, review_reuse_key, review_round_sha,
 )
 from ouroboros.utils import run_cmd, utc_now_iso
 
@@ -1096,7 +1096,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
             "slot_id": row.slot_id, "status": "error" if failed else "responded", "raw_text": "" if failed else report,
             "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost,
             "capability_delta": list(usage.get("capability_delta") or []),
-            "usage": {"review_source_delivery": _start_gap(usage)[0]},  # the start's gap code alone, as its report reads it
+            "usage": {"review_source_delivery": _start_gap(usage)[0]},
             # A failed /review keeps its reason on the row, before the report text can be pruned.
             **(review_failure_facts({"status": "error", "error": report,
                                      "failure_code": str(usage.get("reason_code") or "")}) if failed else {})}],
@@ -1105,6 +1105,8 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         "composition": "composed", "composition_reason": ask.reason, "chosen_by": "ouroboros" if reviewer else "owner",
     }, surface="system", record_id=record_id)
     _as_report(record, drive, "" if failed else report)
+    if record.rows and (address := usage.get("system_review_producer")):
+        record.rows[0]["system_review_producer"] = address
     # One row by the author's choice (decision 3A) is not a narrowed pool: the reason is
     # recorded as given and its absence is no ``reason_missing`` fact.
     record.panel = {**dict(record.panel or {}), "composition": "composed", "chosen_by": "ouroboros" if reviewer else "owner",
@@ -1339,6 +1341,8 @@ def _read_subject(ctx, spec, retention, unfrozen, identity, round_key, rejoin):
         with contextlib.ExitStack() as stack:
             try:
                 frozen = stack.enter_context(isolated())
+            except preparation_ended():
+                raise
             except Exception as exc:
                 unfrozen.append(f"receptive_wait_unavailable: the reviewed subject could not be frozen "
                                 f"({type(exc).__name__}: {exc}); this wave kept the synchronous wait on the live index")

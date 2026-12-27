@@ -275,7 +275,7 @@ def test_modern_source_view_uses_negotiated_facade_only(monkeypatch):
     calls = []
     gateway = SimpleNamespace(operations=lambda: ["fixture"], close=lambda: calls.append("close"),
         list_model_sources=lambda **kwargs: calls.append(kwargs) or {"sources": []})
-    monkeypatch.setattr(cx, "read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr("ouroboros.llm_capability_policy.read_owned_gateway", lambda: gateway)
     monkeypatch.setattr(facade, "account_catalog_supported", lambda operations, path:
         operations == ["fixture"] and path == "/v2/model-sources", raising=False)
     _MODEL_SOURCES(processing_view=True)
@@ -300,7 +300,7 @@ def test_old_facade_does_not_send_new_query_parameter(monkeypatch):
     calls = []
     gateway = SimpleNamespace(close=lambda: calls.append("close"),
         list_model_sources=lambda: calls.append("legacy") or {"sources": []})
-    monkeypatch.setattr(cx, "read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr("ouroboros.llm_capability_policy.read_owned_gateway", lambda: gateway)
     monkeypatch.delattr(facade, "account_catalog_supported", raising=False)
     _MODEL_SOURCES(processing_view=True)
     assert calls == ["legacy", "close"]
@@ -318,7 +318,7 @@ def test_an_unread_operation_catalog_keeps_the_legacy_processing_list(tmp_path, 
     connect, asked, closed = real_engine(tmp_path, monkeypatch, {
         "operations": [{"operations": [None]}, 503],
         "/v2/model-sources": lambda _request: httpx.Response(200, json=listed)})
-    monkeypatch.setattr(cx, "read_owned_gateway", connect)
+    monkeypatch.setattr("ouroboros.llm_capability_policy.read_owned_gateway", connect)
     monkeypatch.setattr(cx, "model_sources", _MODEL_SOURCES)
     monkeypatch.setattr(cx, "_PROCESSING_PREFERENCES", {})
     monkeypatch.setattr(claudexor_metadata, "serving_build", lambda _connection: None)  # nothing is kept for a later call

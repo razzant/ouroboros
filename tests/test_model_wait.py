@@ -13,7 +13,8 @@ from ouroboros import dialogue_store, model_wait
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._native_model_testing import MODEL, live_wait as live_wait, main_call as main_call, result, setup as setup
-from tests.test_llm_claudexor import ledger
+from tests._usage_store_testing import attempt_rows_in_start_order, ledger_rows as ledger
+from tests._native_model_testing import ANOTHER_MODEL, substituted
 from ouroboros.store import StoreError
 from tests._store_shared import result_signature, seed_result, unreadable_result
 from tests import _dialogue as dialogue_test
@@ -74,6 +75,70 @@ def test_direct_presence_and_bounded_returns_never_open_account_selection(tmp_pa
         assert control.waits_allowed is False
         assert model_wait.owner_wait_allowed(control, "quota") is False
         assert model_wait.owner_wait_allowed(control, "auth") is False
+
+
+@pytest.mark.parametrize("redos, chosen", [
+    pytest.param(2, (MODEL, MODEL), id="for the same model"),
+    pytest.param(1, (ANOTHER_MODEL, MODEL), id="with another model in between"),
+])
+def test_a_call_without_a_turn_keeps_its_redos_over_its_waits(live_wait, monkeypatch, redos, chosen):
+    """Twice a redo finds the quota spent and the call waits. The answers of other models discarded before a wait stay
+    counted after it, for each model alone: the call buys no more of them than without the waits."""
+    from ouroboros import config
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    root, transport, client, controller, _events, _decide = live_wait
+    monkeypatch.setattr(config, "get_model_substitution_redos", lambda: redos)
+    spent = result(outcome="failed", route={}, problem={
+        "code": "credential_pool_exhausted", "message": "Every compatible account is at its limit.", "retryable": False,
+        "context": {"source": "codex", "poolCause": "quota"}})
+    first, second, third = (substituted({**result()["route"], "credentialProfileId": name, "accountFingerprint": name})
+                            for name in ("account-a", "account-b", "account-c"))
+    transport.results = [first, spent, second, spent, third, result()]
+    transport.dispatch = ["response_received", "not_started"] * 3
+    models = iter(chosen)
+    monkeypatch.setattr(controller, "wait", lambda _client, _error, values: {**values, "model": next(models)})
+    with pytest.raises(ClaudexorModelError) as raised:
+        client.chat([{"role": "user", "content": "go"}], MODEL, model_role="light")
+    context = raised.value.problem["context"]
+    assert (raised.value.code, context["reason"], context["redos"]) == ("model_substituted", "redos_exhausted", redos)
+    rows = attempt_rows_in_start_order(root)
+    assert [row["state"] for row in rows] == ["settled", "released", "settled", "released", "settled"]
+    assert raised.value.ledger_attempt_ids == [row["attempt_id"] for row in rows]
+    assert model_wait.WAITED_CALL.get() is None  # nothing of it is left to the next call
+
+
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_a_call_names_each_attempt_once_over_its_waits_and_an_abandoned_one_only_its_own(live_wait, monkeypatch, abandoned):
+    """An attempt only its capture names counts too. An abandoned call names only what may still run."""
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
+
+    _root, _transport, _client, controller, _events, _decide = live_wait
+    names, told = iter("abcde"), []
+
+    class Receiver:
+        @model_wait.model_waitable
+        def chat(self, model, model_role, model_poll_control=None):
+            own = next(names)
+            if own == "e":
+                error = RuntimeError("ended")
+                error.receiver_abandoned = abandoned
+            else:
+                error = ClaudexorModelNotDispatched({"code": "subscription_window_exhausted", "message": "quota"})
+                error.physical_attempt_capture = SimpleNamespace(attempt_id=own, state="released")
+            if own != "d":
+                error.ledger_attempt_ids = [own]
+            raise error
+
+    def waited(_receiver, error, values):
+        told.append("".join(error.ledger_attempt_ids))
+        return values
+
+    monkeypatch.setattr(controller, "wait", waited)
+    with pytest.raises(RuntimeError, match="ended") as raised:
+        Receiver().chat(MODEL, "light")
+    assert told == ["a", "ab", "abc", "abc"]  # the last one is named by its capture beside them
+    assert raised.value.ledger_attempt_ids == (["e"] if abandoned else [*"abcde"])
 
 
 class _WaitReached(Exception):
@@ -1400,7 +1465,7 @@ def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, c
 
 def test_declining_resource_wait_still_honors_owner_control(live_wait, monkeypatch):
     _root, transport, client, controller, events, _decide = live_wait
-    monkeypatch.setattr(controller, "control_reason", lambda: "finalize_requested")
+    monkeypatch.setattr(controller, "control_reason", lambda *, strict_current=False: "finalize_requested")
     with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
         args = ([{"role": "user", "content": "Respect Stop"}], MODEL)
         client.chat(*args, model_role="light", wait_for_resources=False)

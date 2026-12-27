@@ -330,6 +330,141 @@ def test_a_running_sign_in_is_followed_until_cancelled_and_then_the_account_is_a
     _assert_way_forward(_facts(page))
 
 
+# ChatGPT's two ways (docs/DESIGN.md §7). The desktop app's bridge is a script of the page here, and every sign-in request
+# is answered by the page's own route as the gateway would answer it: no engine, no account. Fictitious.
+APP_BRIDGE = """window.pywebview = {api: {open_external_url: async (url) => {
+    (window.openedLinks ||= []).push(url); return {ok: true}; }}};"""
+ORDINARY_PAGE = {"flow": "chatgpt", "verificationUrl": "https://auth.example/authorize", "userCode": ""}
+REFUSED = "codex login command failed. If the sign-in page rejected your one-time code, enable \"Allow device code login\"."
+OTHER_WAY, LOGIN_HOST = "[data-login-other-way]", "#agents-login-host"
+
+
+def serve_ways(page, refused=False):
+    """The sign-in requests as (method, way or job); `refused`: the first sign-in ends, at its second poll, as one whose code
+    ChatGPT did not accept. As at the gateway, the create answers with the bare job, and a poll brings the link or the code."""
+    asked, ways, shown = [], {}, set()
+
+    def answer(route):
+        request = route.request
+        if request.method == "POST":
+            job = f"setup-fixture-{len(ways) + 1}"
+            ways[job] = request.post_data_json["login_flow"]
+            asked.append(("POST", ways[job]))
+        else:
+            job = urlsplit(request.url).path.rsplit("/", 1)[1]
+            if request.method == "DELETE":
+                asked.append(("DELETE", job))
+        body = {"jobId": job, "harness": "codex", "action": "login", "transport": "daemon", "profileId": None}
+        if request.method == "DELETE":
+            answered = {"job": {**body, "state": "cancelled", "outcome": {"reason": "cancelled_by_user"}}}
+        elif refused and job in shown and job == "setup-fixture-1":
+            answered = {"job": {**body, "state": "failed", "phase": "completed", "outcome": {"reason": "command_failed"}, "message": REFUSED}}
+        else:
+            answered = {"job": {**body, "state": "waiting_for_input", "phase": "awaiting_user"}, "sequence": 1, "cursor": "fixture"}
+            if request.method == "GET":
+                shown.add(job)
+                answered["deviceCode"] = LOGIN["codex"] if ways[job] == "device_auth" else ORDINARY_PAGE
+        route.fulfill(json={"job_id": job, **answered})
+    page.route("**/api/claudexor/login**", answer)
+    return asked
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_the_app_opens_chatgpts_page_without_a_code_and_the_code_is_one_press_away(wizard, theme, tmp_path):
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "chatgpt-ways", publish=True)
+    page = wizard["page"]
+    page.add_init_script(APP_BRIDGE)
+    asked = serve_ways(page)
+    page = _open(wizard, SETUP_WINDOW, theme)
+    page.click('[data-agent-connect="codex"]')
+    card = page.locator(f"{LOGIN_HOST} [data-login-card]")
+    expect(card.locator("[data-open-signin]")).to_be_visible(timeout=20_000)
+    expect(card.locator("[data-device-code]")).to_have_count(0)
+    expect(card.locator("[data-login-elsewhere]")).to_have_count(0)
+    expect(card.locator(OTHER_WAY)).to_have_text("Sign in with a code")
+    page.screenshot(path=str(evidence / f"app-page-{theme}.png"), animations="disabled")
+    card.locator("[data-open-signin]").click()
+    page.wait_for_function("() => window.openedLinks?.length === 1")
+    assert page.evaluate("() => window.openedLinks") == [ORDINARY_PAGE["verificationUrl"]], "the computer's own browser"
+    assert len(page.context.pages) == 1
+    card.locator(OTHER_WAY).click()
+    expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"], timeout=20_000)
+    expect(card.locator(OTHER_WAY)).to_have_text("Sign in without a code")
+    expect(card.locator("[data-login-other-way-where]")).to_have_count(0)
+    assert asked == [("POST", "browser_callback"), ("DELETE", "setup-fixture-1"), ("POST", "device_auth")]
+    card.locator(OTHER_WAY).scroll_into_view_if_needed()
+    page.wait_for_function(CLEAR, arg=[f"{LOGIN_HOST} {OTHER_WAY}"])
+    page.screenshot(path=str(evidence / f"app-code-{theme}.png"), animations="disabled")
+    _assert_way_forward(_facts(page))
+
+
+@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["setup-window", "phone"])
+def test_a_browser_starts_with_the_code_and_a_refused_one_says_why_with_both_ways_on(wizard, size, tmp_path):
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "chatgpt-ways", publish=True)
+    asked = serve_ways(wizard["page"], refused=True)
+    page = _open(wizard, size)
+    page.click('[data-agent-connect="codex"]')
+    card = page.locator(f"{LOGIN_HOST} [data-login-card]")
+    expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"], timeout=20_000)
+    expect(card.locator("[data-login-other-way-where]")).to_contain_text("only in a browser on the computer where Ouroboros runs")
+    page.screenshot(path=str(evidence / f"browser-code-{size[0]}.png"), animations="disabled")
+    expect(card.locator("[data-login-verdict]")).to_have_text(
+        "Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on under Security in ChatGPT’s settings.",
+        timeout=20_000)
+    expect(card.get_by_text(REFUSED)).to_be_hidden()
+    card.locator(OTHER_WAY).scroll_into_view_if_needed()
+    page.wait_for_function(CLEAR, arg=[f"{LOGIN_HOST} [data-login-retry]", f"{LOGIN_HOST} {OTHER_WAY}"])
+    page.screenshot(path=str(evidence / f"refused-{size[0]}.png"), animations="disabled")
+    card.locator("[data-login-engine-toggle]").click()
+    expect(card.get_by_text(REFUSED)).to_be_visible()
+    card.locator("[data-login-retry]").click()
+    expect(card.locator("[data-device-code]")).to_be_visible(timeout=20_000)
+    card.locator(OTHER_WAY).click()
+    note = card.locator("[data-login-elsewhere]")
+    expect(note).to_have_text("Open the link on the computer where Ouroboros runs; in Docker this way does not work.", timeout=20_000)
+    note.scroll_into_view_if_needed()
+    page.screenshot(path=str(evidence / f"browser-page-{size[0]}.png"), animations="disabled")
+    assert asked == [("POST", "device_auth"), ("POST", "device_auth"), ("DELETE", "setup-fixture-2"), ("POST", "browser_callback")], (
+        "an ended sign-in is not cancelled, a running one is")
+    _assert_way_forward(_facts(page))
+
+
+def test_accounts_that_could_not_be_read_are_said_once_with_try_again(wizard, tmp_path):
+    """A failed read says so in the note above the rows, with Try again in reach on a phone too; a first launch, whose engine
+    nobody has started, reports no failed check. Fictitious values."""
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "unread-accounts", publish=True)
+    page, status = wizard["page"], wizard["fixture"]["status"]
+    answered = dict(status["reads"])
+    status["reads"] = dict.fromkeys(answered, "not_read")
+    status["daemon"] = {"state": "not_provisioned", "runtime": {"state": "missing"}}
+    page = _open(wizard, SETUP_WINDOW)
+    note, again = page.locator("#agents-status-note"), page.locator("#agents-retry")
+    expect(note).to_contain_text("were not read for this view")
+    expect(again).to_be_hidden()
+    assert "could not be" not in page.locator("#agents-accounts").inner_text()
+    page.screenshot(path=str(evidence / "first-launch.png"), animations="disabled")
+    status["daemon"] = {"state": "running", "engine_version": "fixture", "runtime": {"state": "ready"}}
+    status["reads"] = {**answered, "accounts": "failed"}
+    status["facets"] = {"accounts": {"observed_at": None, "stale": False, "error": "daemon_unreachable"}}
+    page.reload()
+    expect(note).to_contain_text("could not be read (daemon_unreachable)")
+    expect(again).to_be_visible()
+    for size in (SETUP_WINDOW, PHONE):
+        page.set_viewport_size(dict(zip(("width", "height"), size)))
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_function(CLEAR, arg=["#agents-retry"])
+        assert page.locator("#agents-accounts").inner_text().count("could not be") == 1
+        page.screenshot(path=str(evidence / f"unread-{size[0]}.png"), animations="disabled")
+    status["reads"] = answered
+    status.pop("facets")
+    again.click()
+    expect(page.locator('[data-agent-family="codex"] .agent-family-status')).to_have_text("No account connected")
+    expect(page.locator("#agents-status-row")).to_be_hidden()
+
+
 def test_login_steps_copy_codes_without_reporting_private_i18n_keys(wizard, tmp_path):
     from playwright.sync_api import expect
 

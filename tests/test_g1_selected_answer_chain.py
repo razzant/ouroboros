@@ -86,7 +86,7 @@ def test_selected_answer_survives_store_gateway_cli_and_inspect(full_loop, tmp_p
                 return response.json()
         monkeypatch.setattr(cli, '_client', lambda *a, **kw: Client())
         def invoke(argv, **kw):
-            assert argv[1:3] == ['-m', 'ouroboros.cli']
+            assert argv[1:3] == ['-u', solver.observed_run.__file__]
             status = cli.main([*argv[3:], '--no-stream'])
             return SimpleNamespace(returncode=status, stdout='', stderr='')
         monkeypatch.setattr(solver.subprocess, 'run', invoke)

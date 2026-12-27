@@ -41,7 +41,8 @@ export function foldHides(words, row) {
 export function appendProjectRow(addMessage, msg, text, opts) {
     const a = msg.completion_answer;
     return addMessage(a || text, a ? 'assistant' : 'system', !!(a || msg.markdown), msg.ts || null, false, {
-        ...opts, systemType: msg.system_type, narration: msg.narration, projectId: msg.project_id || '',
+        ...opts, ...(a && msg.attachment_access ? { reply: { ...opts?.reply, attachment_access: msg.attachment_access } } : {}),
+        systemType: msg.system_type, narration: msg.narration, projectId: msg.project_id || '',
         projectName: msg.project_name || '', taskName: msg.task_name || '', handoffId: msg.handoff_id || '', terminalTime: msg.terminal_time || null,
         taskId: msg.task_id || opts?.taskId || '', completionLimitation: msg.completion_reason || '', deliveryId: msg.delivery_id || '',
         completionNotice: msg.completion_notice || null, projectRowAddress: msg.project_row_address || '',

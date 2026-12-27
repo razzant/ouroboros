@@ -281,12 +281,12 @@ export const DAEMON_STATES_STOPPED = ['stale', 'not_provisioned', 'foreign_daemo
 const STOPPED = new Set(DAEMON_STATES_STOPPED);
 
 /** The engine's phase by a status's typed facts alone, for a surface that waits for a start: it 'serves', it 'recovers'
- *  (answers, takes no new work yet), it is 'silent' (the process this Ouroboros started is alive and does not answer) or
- *  'stopped'; '' where the status does not say. */
+ *  (answers, takes no new work yet), it is 'silent' (the process this Ouroboros started is alive and does not answer, or the
+ *  connection check of an engine anyone started ran into its time limit) or 'stopped'; '' where the status does not say. */
 export function enginePhase(status) {
     const verdict = lifecycleVerdict(status), daemon = status?.daemon;
     if (verdict !== 'down') return verdict;
-    return daemon?.self_started ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
+    return daemon?.self_started || daemon?.silent ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
 }
 
 // The typed refusals of a preview the engine did not answer (`ouroboros/gateway/onboarding.py`
@@ -1356,7 +1356,9 @@ export function createClaudexorStatusStore({
             // read's failure to another read's subject is the misattribution
             // this whole derivation exists to prevent.
             // Deliberately NOT attached to `not_read`: the stopped-daemon line
-            // stays calm on purpose (a crashed daemon also lands in `stale`).
+            // stays calm on purpose (a crashed daemon also lands in `stale`). A
+            // `not_read` with an error of its own was no such calm: the engine ran
+            // and its handshake failed, so that read failed.
             //
             // `subject` widens the noun for a caller that speaks for SEVERAL
             // facets at once (the Agents tab's single banner). It rides through
@@ -1367,12 +1369,12 @@ export function createClaudexorStatusStore({
             // A failed facet's own typed error (`facets.<name>.error`) is the exact detail;
             // a backend without it leaves the daemon's last_error as before. The
             // retired account model is no read failure and says why in its own words.
-            const state = facet(name);
+            const own = String(inner.snapshot?.facets?.[name]?.error || '');
+            const state = facet(name) === READ_NOT_READ && own ? READ_FAILED : facet(name);
             if (name === FACET_ACCOUNTS && state === READ_FAILED && accountModelUnsupported(inner.snapshot)) {
                 return { tone: 'warn', text: accountModelUnsupportedText(inner.snapshot) };
             }
             const daemonError = String(inner.snapshot?.daemon?.last_error || '');
-            const own = String(inner.snapshot?.facets?.[name]?.error || '');
             const detail = (state === READ_TRANSPORT ? inner.error : '')
                 || (state === READ_FAILED ? own || daemonError : state === READ_INDETERMINATE ? daemonError : '');
             return statusUnavailableNote(state, { error: detail, facet: name, subject });
@@ -1511,13 +1513,14 @@ export function claudexorPreparationLine(payload, { installing = '' } = {}, form
         return runtime.target_version ? format('Installing Claudexor {version}…', { version: runtime.target_version })
             : format('Installing Claudexor…');
     }
-    if (state === 'ready' && String(daemon.state || '') === 'stale') {
+    if (state === 'ready' && String(daemon.state || '') === 'stale' && (daemon.self_started || !daemon.silent)) {
         // POSITIVE knowledge only: 'stale' is the producer's own "installed,
         // engine idle, starts automatically" verdict. A partially failed
         // fan-out rewrites a LIVE daemon's aggregate to 'unreachable' while
         // preserving the runtime projection, so anything but 'stale' falls to
         // the generic — never a "Starting…" claim about an engine that may
-        // already be serving.
+        // already be serving, as one that another process started and that
+        // answers too late (`silent`).
         return format('Starting the Claudexor daemon…');
     }
     // A sign-in whose program was read absent may install it first, on the engine's own host (its control is

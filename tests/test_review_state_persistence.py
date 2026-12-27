@@ -228,8 +228,30 @@ def test_acquisition_refusal_preserves_platform_cause_and_timeout_compatibility(
     assert error.lock_outcome["reason"] == reason and error.lock_outcome["errno"] == number
     assert error.lock_outcome["elapsed_sec"] >= 0 and error.lock_outcome["timeout_sec"] == 4.0
     assert json.loads(error.reported_cause) == error.lock_outcome
-    assert options[0]["stale_sec"] == 90.0 and "owner_aware_stale" not in options[0]
+    assert options[0]["stale_sec"] == 90.0 and options[0]["recover_released"] is True
+    assert not options[0].get("owner_aware_stale")
     assert _path(tmp_path).read_bytes() == before
+
+
+def test_fresh_review_write_keeps_the_name_even_if_its_pid_looks_dead(tmp_path, monkeypatch):
+    """Without kernel exclusion, another PID namespace can see a writer as absent."""
+    from ouroboros import platform_layer
+
+    monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda path: False)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: True)
+
+    def second(state):
+        state.attempts.append(_attempt(task_id="second"))
+
+    def first(state):
+        with pytest.raises(store.ReviewStateLockError) as busy:
+            store.update_state(tmp_path, second, lock_timeout_sec=0)
+        assert busy.value.lock_outcome["reason"] == "contention"
+        state.attempts.append(_attempt(task_id="first"))
+
+    store.update_state(tmp_path, first)
+    store.update_state(tmp_path, second)
+    assert [attempt.task_id for attempt in store.load_state(tmp_path).attempts] == ["first", "second"]
 
 
 @pytest.mark.parametrize("value", [None, 0, "read result"])

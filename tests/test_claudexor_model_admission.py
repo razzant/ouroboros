@@ -159,7 +159,7 @@ def test_a_503_malformed_refusal_propagates_from_the_model_sources_view(tmp_path
     connect, asked, closed = real_engine(tmp_path, monkeypatch, {
         "operations": [_refused_as_malformed(), {"operations": [None]}],
         "/v2/model-sources": lambda _request: httpx.Response(200, json=listed)})
-    monkeypatch.setattr(transport, "read_owned_gateway", connect)
+    monkeypatch.setattr(metadata, "read_owned_gateway", connect)
     with pytest.raises(ClaudexorUnavailable) as refused:
         transport.model_sources(processing_view=True)
     assert (refused.value.code, refused.value.status_code) == ("malformed_response", 503)

@@ -23,10 +23,9 @@ from tests._review_session_route_shared import (  # noqa: F401 - transport fixtu
     _owned_gateway_uses_each_test_transport,
     fake_route,
 )
-from tests.test_review_checking import author  # noqa: F401
+from tests._writable_review_shared import author, writable_engine  # noqa: F401
 from tests.test_review_checking_completion import run_one_shot
 from tests.test_review_directory_capture import _run as run_directory, _source, _subject
-from tests.test_review_session_rights import writable_engine  # noqa: F401
 
 LARGE = 2 << 20  # well past a pipe buffer; a size no bound reaches
 

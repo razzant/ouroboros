@@ -558,7 +558,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                                                                   resource_ref, payload=authority_source == "skill_payload", service=service,
                                                                   gateway=gateway) or (binding_fingerprint, run_binding)
             instructions += run_binding  # and the same text in a continuation's prompt, which a resumed session reads (#2513)
-            # The one workspace fact its preparation, claim, retry and readers share: the body's execution folder, else
+            # The one workspace fact its claim records and a retry repeats: the body's execution folder, else
             # the recorded execution root, else its thread's folder: a continued thread's own record, a new plan's
             # in-place scope root (body, access and route unchanged).
             thread_folder = ((continuation.folder or "") if continuation.custody.get("thread_id") else scope_root) if sticky else ""
@@ -571,8 +571,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 drive, gateway, scope_root, execution_root, authority.access,
                 minted=bool(readonly_root) or minted_root(scope_root, drive), thread=sticky,
                 persistent=bool(directory_options or is_in_place_run({"resource_ref": resource_ref})),
-                task_id=str(getattr(ctx, "task_id", "") or ""), invocation_id=invocation_id, preparation=registry_preparation,
-                used_workspace=used_workspace)
+                task_id=str(getattr(ctx, "task_id", "") or ""), invocation_id=invocation_id, preparation=registry_preparation)
             if authority.access == "full":  # a delegated run's own temporary scope is read, never granted
                 start_full_access(gateway, drive, continuation, authority, scope_root, readonly_root, root if snapshot else "")
             documents = attach_selected_documents(ctx, gateway, route.route_id, attachment_paths, _document_intent, _document_first_start)
@@ -597,8 +596,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if not continuation.facts:
                 prepare_start_prompt(ctx, request_body, gateway, selection=memory, bindings=linked_sources)
             if sticky:  # typed checks under the project lock, released before the thread creation below
-                confirm_registration(drive, gateway, {"project_id": project_id, "request": request_body, "invocation_id": invocation_id,
-                                                      "registration_workspace": used_workspace}, registration_resolution)
+                confirm_registration(drive, gateway, {"project_id": project_id, "request": request_body, "invocation_id": invocation_id},
+                                     registration_resolution)
             # Once thread creation can be in flight, a lost reply keeps its cleanup with the sweep.
             project_persistent = project_persistent or sticky
             continuation = bind_start(gateway, request_body, route, invocation_id, continuation, authority,
@@ -836,7 +835,7 @@ def _retire_orphaned_registration(ctx: ToolContext, gateway: Any, project_id: st
     continuation rejected pre-admission settles separately via
     ``settle_pre_admission_continuation_rejection``, retaining snapshots and owing any owned
     registration rather than treating sent as unsent). Any other answer to an entered POST (a 4xx
-    too), a failure once it connected or a 2xx handle with no run id means the POST's fate is unknown,
+    or a 2xx handle with no run id too) or failure of it means the POST's fate is unknown,
     and a run may well be live against this very registration. An unverified outcome is never
     grounds for destroying state — the durable row names the id either way, which is what
     the old code lacked. The caller supplies the verdict, so every failing start reaches
@@ -850,9 +849,13 @@ def _retire_orphaned_registration(ctx: ToolContext, gateway: Any, project_id: st
     with no registration to retire, because the invocation's fate is its own fact.
     A registration another start or run on its engine still uses stays, its retirement
     owed to the registration duty (``delegate_registration_policy.retire_unstarted``).
+    Without an ``invocation_id`` the start's one closing row is on record already: none is
+    written here, and the registration goes by the duty recorded when it was created.
     """
-    if snapshot_id and definite_refusal and not any(  # a continuation's predecessor snapshot stays its run's
-            run.snapshot_id == snapshot_id for run in custody.replay(custody.custody_root(ctx)).values()):
+    from ouroboros.worktree_removal import runs_of_snapshot
+
+    if snapshot_id and definite_refusal and not runs_of_snapshot(  # a continuation's predecessor snapshot stays its run's
+            custody.custody_root(ctx), snapshot_id):
         # The C1 execution snapshot THIS attempt provisioned. Only a definite refusal
         # proves no run can be live against it; an unknown outcome keeps it — the
         # pending invocation names it durably; custody GC reconciles it once the owning task is proven over.
@@ -872,9 +875,10 @@ def _retire_orphaned_registration(ctx: ToolContext, gateway: Any, project_id: st
 
     retired, kept = False, ""
     if project_id and definite_refusal and not project_persistent:
-        retired, kept = retire_unstarted(custody.custody_root(ctx), gateway, project_id, publish=publish, resolution=resolution,
-                                         task_id=str(getattr(ctx, "task_id", "") or ""), invocation_id=invocation_id)
-    elif project_id or invocation_id:
+        retired, kept = retire_unstarted(custody.custody_root(ctx), gateway, project_id, resolution=resolution,
+                                         publish=publish if invocation_id else None, invocation_id=invocation_id,
+                                         task_id=str(getattr(ctx, "task_id", "") or ""))
+    elif invocation_id:
         publish(False, "")
     if not project_id:
         return {"project_retired": False}
@@ -903,12 +907,12 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     staging gateway or start claim settles itself checks for an accepted run first (``accepted_refused_start``); a
     fresh ordinary continuation rejected pre-admission by a verified producer after
     same-store ``not_found`` settles durably as a sent pre-admission refusal (never ``START_UNSENT``, retaining
-    snapshots and owing owned registrations); otherwise only a fresh start that never left closes as unsent (it never
-    entered its POST, or the POST's connection was never made: ``remote_deadline.start_proven_unrun``)
-    and a remote one its engine refused before accepting anything as sent (``close_sent_refusal``), before retirement (a
-    Resume decision keeps it lookup-only and unknown), while any other entered POST stays pending/unknown (#1241): a
-    request row is not a POST, and a binding custody holds of it that nothing ties to this POST is named apart
-    (``bound_elsewhere``). Typed failures answer with the refusal; anything else re-raises after cleanup."""
+    snapshots and owing owned registrations); otherwise only a fresh start whose command is proven unsent closes as
+    unsent (once it entered its POST: ``remote_deadline.start_proven_unrun``) and a remote one its engine refused before
+    accepting anything as sent (``close_sent_refusal``), before retirement (a Resume decision keeps it lookup-only and
+    unknown), while any other entered POST stays pending/unknown (#1241): a request row is not a POST, and a binding
+    custody holds of it that nothing ties to this POST is named apart (``bound_elsewhere``). Typed failures answer with
+    the refusal; anything else re-raises after cleanup."""
     from ouroboros.delegate_continuation import settle_pre_admission_continuation_rejection
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.remote_deadline import start_proven_unrun
@@ -944,15 +948,16 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     if definite and requested and not claim_closed:  # its claim's receipt already closed it
         drive_root, member = custody.custody_root(ctx), str(ctx.task_id)
         definite = (close_sent_refusal(drive_root, member, invocation_id, code, history_facts) if sent
-                    else close_unsent_start(drive_root, member, invocation_id, code, proof))
+                    else close_unsent_start(drive_root, member, invocation_id, code, proof,
+                                            {**(history_facts or {}), "project_id": owned_project_id}))
     if preworker_credit_refusal and not definite:
         return _held_start(code, invocation_id, beside)  # no cleanup until the unsent closure lands
     try:
         cleanup = ({} if claim_closed else _retire_orphaned_registration(
             ctx, gateway, owned_project_id, project_persistent=project_persistent,
-            history_facts={**(history_facts or {}), **({"start_sent": True} if sent else {}), **(proof if definite else {})},
-            definite_refusal=definite, reason=code, resolution=registration_resolution,
-            invocation_id="" if sent and definite and not owned_project_id else invocation_id,
+            history_facts={**(history_facts or {}), **({"start_sent": True} if sent else {})},
+            definite_refusal=definite, reason=code, resolution=registration_resolution,  # no id: its one row landed
+            invocation_id="" if definite and (proof or sent and not owned_project_id) else invocation_id,
             snapshot_id=("" if recovering else snapshot_id)))
     except Exception:
         log.warning("Start cleanup failed for %s", invocation_id, exc_info=True)
@@ -1327,8 +1332,8 @@ def get_tools() -> List[ToolEntry]:
                 "checkpoint_reason": {"type": "string", "description":
                     "Why this one look is worth a model call. It does not repeat."},
                 "sleep_mode": {"type": "string", "enum": list(SLEEP_MODES), "description": (
-                    "Omitted: the process is released once my state is saved, unless something live keeps it (the answer names it); "
-                    "a task that cannot be saved waits inside the call, and warm and cold are refused there. " + SLEEP_MODE_WORDS)},
+                    SLEEP_MODE_WORDS + " If the task cannot be saved, it defaults to in_slot. "
+                    "warm and cold are refused unless ready now.")},
             }},
         }, _published_entry(_delegate_wait_entry),  # no lifetime: no outer bound; the wait wakes on controls
            timeout_sec=None if (lifetime := get_task_abs_ceiling_sec()) is None else lifetime + 120),

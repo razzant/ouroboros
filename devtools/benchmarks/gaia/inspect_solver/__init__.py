@@ -1,5 +1,88 @@
 """Inspect-evals solver wrapper for GAIA."""
 
+import errno
+import hashlib
+import pathlib
+import secrets
+import subprocess
+import sys
+
+from devtools.benchmarks.gaia.bwrap_isolate import bwrap_prefix
+
+
+# The first bytes in the captured pipe come from inside the mask. A successful exec
+# replaces this process. Only a failed exec can write the invocation's marker twice.
+# There is no file for a later sample to reuse and no CLI diagnostic to interpret.
+_EXEC_CLI = """
+import os, signal, sys
+marker = sys.argv[1].encode("ascii")
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+os.write(1, marker)
+try:
+    os.execvp(sys.argv[2], sys.argv[2:])
+except OSError as exc:
+    os.write(1, marker)
+    print(exc, file=sys.stderr)
+    sys.exit(127 if isinstance(exc, FileNotFoundError) else 126)
+"""
+
+
+def invoke_harness(cmd: list[str], **kwargs) -> subprocess.CompletedProcess | dict:
+    """Run one outside CLI, or return its failure record. The mask can fail anew on every attempt."""
+    try:
+        prefix = bwrap_prefix()
+    except (SystemExit, OSError) as exc:
+        return {"final_answer": "", "returncode": -1, "raw": "", "stderr_tail": str(exc),
+                "harness_result_status": "not_started"}
+    if prefix:
+        marker = secrets.token_hex(16)
+        cmd = [*prefix, sys.executable, "-I", "-S", "-c", _EXEC_CLI, marker, *cmd]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        return {"final_answer": "", "returncode": -1, "raw": "", "stderr_tail": f"TIMEOUT after {exc.timeout} seconds"}
+    except Exception as exc:
+        return harness_error(exc)
+    if prefix:
+        if not proc.stdout.startswith(marker) or proc.stdout.startswith(marker * 2):
+            return {"final_answer": "", "returncode": proc.returncode, "raw": "",
+                    "stderr_tail": (proc.stderr or "The masked command did not start.")[-2000:],
+                    "harness_result_status": "not_started"}
+        proc.stdout = proc.stdout[len(marker):]
+    return proc
+
+
+def harness_error(exc: Exception) -> dict:
+    """Only a failed exec or chdir proves no attempt. Reading a running CLI's output can fail too."""
+    result = {"final_answer": "", "returncode": -1, "raw": "",
+              "stderr_tail": f"SUBPROCESS ERROR: {type(exc).__name__}: {str(exc)[:300]}"}
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError, PermissionError, IsADirectoryError)) or (
+            isinstance(exc, OSError) and exc.errno in (errno.ENOEXEC, errno.E2BIG, getattr(errno, "ETXTBSY", -1))):
+        result["harness_result_status"] = "not_started"
+    return result
+
+
+def write_trace(path: pathlib.Path, output: str) -> str:
+    """Keep what a CLI printed for ``audit_leakage.py``; the digest of it all, or "" when it was not written."""
+    data = output.encode("utf-8")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except OSError:
+        return ""
+    return hashlib.sha256(data).hexdigest()
+
+
+def trace_metadata(trace: pathlib.Path, result: dict) -> dict:
+    """What a sample says of its attempt's trace, so the audit can tell a whole one from a cut or empty one."""
+    metadata = {"harness_returncode": result.get("returncode")}
+    if result.get("harness_result_status") == "not_started":
+        metadata["harness_result_status"] = "not_started"
+    elif trace.is_file():
+        metadata.update(harness_trace=str(trace), harness_trace_sha256=result.get("trace_sha256", ""))
+    return metadata
+
+
 # SSOT for the GAIA answer-format instruction (the official benchmark expects a
 # format/prefix prompt). Shared by every solver so the three harnesses stay in
 # parity. GAIA's quasi-exact-match scorer normalizes case/punctuation/articles but

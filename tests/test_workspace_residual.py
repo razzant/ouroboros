@@ -1283,8 +1283,8 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     real_materialize = review_checking._materialize
     tripped = []
 
-    def _keep_during_materialize(staging, source):
-        facts = real_materialize(staging, source)
+    def _keep_during_materialize(staging, source, *watch):
+        facts = real_materialize(staging, source, *watch)
         if not tripped:
             tripped.append(True)
             res = owner_keep.set_owner_keep(data, "t-race", keep=True, source={"basis": "test"})

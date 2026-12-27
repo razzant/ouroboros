@@ -197,14 +197,17 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
     reads validate retry and Continue edges; missing/changed evidence keeps the
     registration. A caller rechecking under the queue lock passes the signed
     reads its unlocked check prepared, not the earlier verdict. This observation
-    grants no continuation or execution authority.
+    grants no continuation or execution authority. A review holds by ``delegate_registration_policy.review_use``.
     """
-    if entry.review_owned or not entry.run_id:
+    from ouroboros.delegate_registration_policy import review_use
+
+    use = review_use(drive, entry)
+    if not entry.run_id or use == "":
         return False
     if ((entry.task_id, entry.run_id, entry.invocation_id) in recoverable_handles
             or (entry.task_id, entry.run_id, "") in recoverable_handles):
         return True
-    if live_task_ids is None or not entry.task_id:
+    if live_task_ids is None or not entry.task_id or use == "owed":
         return True
     from ouroboros.remote_stops import maintained
 
@@ -242,6 +245,12 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
             if task_id in live:
                 return True
             current = reads.load(task_id)
+            if entry.review_owned:
+                from ouroboros.obligations import review_collection_pending
+                from ouroboros.plan_record import collection_pending
+
+                if review_collection_pending(current) or collection_pending(current.get("plan_record")):
+                    return True  # an open review or plan ask can outlive its author
             if not resolved(current):
                 return True
             if local_queue and queue.task_has_live_ownership(task_id, ownership=reads):
