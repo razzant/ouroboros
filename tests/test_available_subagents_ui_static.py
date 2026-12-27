@@ -112,7 +112,7 @@ def test_preview_contract_and_task_only_agy_copy_are_explicit() -> None:
     # compiles its families from it and lets familyLabel resolve each product name.
     assert "export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor', 'agy'];" in harnesses
     assert "AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }))" in step
-    assert "familyLabel(family.harness" in step
+    assert "familyLabel(harness, snapshot, { catalogKnown })" in step
     assert "{ harness: 'agy', label:" not in step
     status = schemas["ClaudexorStatusResponse"]
     assert status["properties"]["subagent_last_delegation"]["type"] == "object"

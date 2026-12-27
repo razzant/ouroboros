@@ -1,1 +1,117 @@
-/* The sign-in step of first-run setup (onboarding_signin.js). */
+/* The sign-in step of first-run setup (onboarding_signin.js): the faces before the first answer stand in the middle of the
+   sheet, "You're in." and its rows from its top. The sheet itself, its buttons and rows are onboarding_sheet.css's. */
+
+/* A face drawn into a host of its own (the sign-in, whose card repaints by itself) stands as the body's own children do. */
+.signin-login, .signin-login > .signin-card { display: contents; }
+.signin-login .step-title + .step-copy, .signin-alert + .step-title + .step-copy { margin-top: calc(7px - var(--step-gap)); }
+.signin-card a.btn, .signin-card a.btn:hover { text-decoration: none; }
+.signin-login:not(:empty) + .signin-soon { display: none; }
+.signin-login > .harness-login-card { box-sizing: border-box; width: min(460px, 100%); text-align: start; border-radius: var(--radius-inner); background: var(--surface-tray); }
+
+.signin-alert { display: grid; flex: none; place-items: center; width: 48px; height: 48px; margin-bottom: calc(14px - var(--step-gap)); border-radius: 50%; background: var(--status-error-bg); color: var(--status-error-fg); }
+.signin-wait { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 22px; color: var(--text-secondary); font-size: var(--type-body); line-height: 1.45; font-weight: 500; }
+.signin-wait > span:last-child { min-width: 0; }
+.sheet-act > .sheet-note { text-align: center; text-wrap: balance; }
+.sheet-act > .sheet-note[data-tone="error"], .signin-fields .sheet-note[data-tone="error"] { color: var(--status-error-fg); }
+.signin-note { margin-top: 4px; }
+.signin-alt { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 14px; }
+.signin-alt > .sheet-note { margin-inline-end: 4px; }
+.signin-alt .btn { gap: 8px; }
+.signin-quiet { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; }
+.signin-quiet .btn, .sheet-act > .btn-ghost { --button-font-size: var(--type-meta); color: var(--text-secondary); }
+
+/* The one-time code: a tile for each letter; a selection takes the code whole. */
+.signin-code { display: flex; justify-content: center; gap: 5px; max-width: 100%; margin-bottom: 10px; user-select: all; }
+.signin-code b { display: grid; place-items: center; box-sizing: border-box; width: 40px; height: 52px; border-radius: 12px; background: var(--surface-tray); font: 600 26px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.signin-code i { width: 12px; overflow: hidden; color: transparent; }
+.signin-paste { display: grid; gap: 7px; width: 100%; margin-top: 10px; }
+.signin-paste > label { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.4; }
+.signin-paste > div { display: flex; gap: 8px; }
+.signin-paste .ui-control { flex: 1; min-width: 0; }
+.signin-paste .ui-control[aria-invalid="true"], .signin-key .ui-control[aria-invalid="true"] { box-shadow: 0 0 0 2px var(--status-error-word, var(--red)); }
+
+/* A form: its words centred over it, its fields read from the left. A tall one keeps its title clear of the language chip. */
+.sheet-body:has(> .signin-form) { --step-gap: 20px; padding-bottom: 16px; }
+.sheet-body:has(> .signin-local) { --step-gap: 20px; padding-bottom: 16px; }
+@container setup (min-width: 720px) { .sheet-body:has(> .signin-local), .sheet-body:has(> .signin-form), .sheet-body:has(> .signin-login) { padding-top: 70px; } }
+.signin-said .key-check { min-height: 0; }
+.signin-form { gap: 12px; text-align: start; }
+.signin-key { display: flex; gap: 8px; width: 100%; }
+.signin-key .ui-control { flex: 1 1 auto; min-width: 0; min-height: 44px; }
+.signin-provider.btn { --control-h: 44px; flex: 0 1 auto; max-width: 50%; gap: 8px; }
+.signin-provider > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.signin-provider > svg { flex: none; color: var(--text-meta); }
+.signin-providers { max-height: min(420px, 100vh - 24px); overflow-y: auto; }
+.signin-said { width: 100%; min-height: 20px; text-align: center; }
+.signin-said > p { margin: 0; }
+.signin-said .signin-wait { font-size: var(--type-meta); line-height: 1.4; }
+.key-check-whose { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 8px; }
+.key-check-whose[hidden] { display: none; }
+.signin-fields { display: grid; gap: 12px; width: 100%; }
+.signin-fields:empty { display: none; }
+.signin-consent { display: flex; align-items: flex-start; gap: var(--checkbox-gap); margin-top: 8px; font-size: var(--type-meta); line-height: 1.45; text-align: start; cursor: pointer; }
+.signin-consent[hidden] { display: none; }
+.signin-consent .ui-checkbox { flex: none; }
+
+/* "You're in.", its helpers and the local models: rows of one shape. */
+.signin-words { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; text-align: start; }
+.signin-words > b { overflow-wrap: anywhere; font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
+.signin-words > small { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.35; }
+.signin-words > small[data-tone="warn"] { color: var(--status-warn-fg); }
+.signin-words > small[data-tone="error"] { color: var(--status-error-fg); }
+.signin-words > .signin-wait { justify-content: flex-start; min-height: 16px; gap: 8px; font-size: var(--type-meta); line-height: 1.35; font-weight: 400; }
+.signin-ready { display: inline-flex; flex: none; align-items: center; gap: 8px; color: var(--status-ok-fg); font-size: var(--type-meta); line-height: 1.35; font-weight: 600; }
+.signin-ready:last-child { padding-inline-end: 8px; }
+.signin-ready > i { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--tone-green); }
+.sheet-row > .btn { --button-font-size: var(--type-meta); flex: none; white-space: nowrap; }
+.sheet-row > .btn-default { --control-h: 30px; --control-pad-x: 13px; }
+.sheet-row > .btn-ghost { --control-h: 30px; color: var(--text-secondary); }
+.sheet-row > select.ui-control { flex: 0 1 9rem; min-width: 0; }
+.signin-helpers { display: grid; gap: 10px; }
+.signin-helpers h3 { margin: 0; font-size: var(--type-body); line-height: 1.35; font-weight: 600; }
+.signin-helpers h3 small { margin-inline-start: 8px; color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 400; }
+.agent-family-list { display: grid; gap: 6px; }
+.agent-other-programs { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-4); padding: 4px 12px; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.agent-other-programs .harness-model-program, .signin-words .harness-model-program { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
+.agent-service-note { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-body); }
+/* What a helper's sign-in asks of the person stands under its row as one piece with it. */
+.signin-helpers #agents-login-host:not(:empty) { margin-top: -10px; }
+.signin-helpers #agents-login-host > .signin-card:not([hidden]) { display: grid; justify-items: start; gap: 10px; padding: 6px 12px 12px; border-radius: 0 0 14px 14px; background: var(--surface-tray); }
+.signin-helpers .signin-card .sheet-act { flex-flow: row wrap; width: 100%; }
+.signin-helpers .signin-card .sheet-act > :is(.sheet-note, .signin-paste, .signin-code, details) { flex: 1 0 100%; margin-block: 0; }
+.signin-helpers .signin-card :is(.sheet-note, .step-copy) { font-size: var(--type-meta); line-height: 1.4; text-align: start; }
+.signin-helpers .signin-card :is(.signin-code, .signin-quiet) { justify-content: flex-start; }
+.signin-helpers .signin-code b { width: 30px; height: 38px; border-radius: 9px; background: var(--surface-object-opaque); font-size: 19px; }
+.signin-helpers #agents-login-host > .harness-login-card { margin-top: 0; }
+
+.sheet-act.signin-local { width: min(460px, 100%); }
+.signin-models { display: grid; gap: 6px; width: 100%; }
+.signin-models[hidden] { display: none; }
+.signin-bar { flex: none; width: 96px; height: 6px; overflow: hidden; border-radius: 3px; background: rgba(var(--neutral-rgb), 0.1); }
+.signin-bar > i { display: block; height: 100%; border-radius: 3px; background: var(--tone-crimson); transition: width 0.4s linear; }
+.signin-other { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.signin-file { width: 100%; text-align: start; }
+.signin-file > summary { width: fit-content; margin-inline: auto; color: var(--text-secondary); font-size: var(--type-meta); line-height: 1.4; font-weight: 600; }
+.signin-file[open] > .signin-fields { margin-top: 12px; }
+.signin-file > .signin-fields { grid-template-columns: 1fr 1fr; }
+.signin-file > .signin-fields > :is(.field:nth-child(-n + 2), .field:nth-child(5), .sheet-note, .btn) { grid-column: 1 / -1; }
+.signin-file .btn { justify-self: center; }
+
+@container setup (max-width: 719px) {
+    .signin-code b { flex: 1 1 0; max-width: 40px; min-width: 0; font-size: 22px; }
+    .signin-alt { align-self: stretch; flex-wrap: nowrap; }
+    .signin-alt > .sheet-note { display: none; }
+    .signin-alt > .btn { --control-h: 48px; flex: 1 1 0; min-width: 0; }
+    .sheet-row { gap: 10px; }
+    .sheet-row > .btn-default { --control-h: 40px; }
+    .sheet-row > .btn-ghost { --control-h: 44px; }
+    .sheet-row[data-choice] { flex-wrap: wrap; }
+    .sheet-row[data-choice] > .signin-words { flex-basis: 100%; }
+    .sheet-row > select.ui-control { flex: 1 1 7rem; }
+    /* The whole sheet scrolls under a tall form, its footer after it, never over it. */
+    [data-hero] .wizard-content { min-height: min-content; }
+    [data-hero] .sheet-body { flex: none; }
+    /* A state beside its press keeps the tick; its word is still read out. */
+    .signin-ready { position: relative; }
+    .signin-ready:not(:last-child) > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}

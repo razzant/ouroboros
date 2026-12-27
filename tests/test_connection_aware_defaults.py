@@ -458,7 +458,7 @@ def test_the_bootstrap_names_the_slots_no_document_or_operator_variable_sets(mon
     """``automaticModels``: the wizard proposes and retargets these alone. A saved value, blank included, and an
     operator's own variable are choices; this process tree's own projection of a value is not an operator's."""
     from ouroboros import settings_integrity as integrity
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     def automatic(document, **environ):
         for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_FALLBACKS",
@@ -490,7 +490,7 @@ def test_the_bootstrap_names_the_slots_no_document_or_operator_variable_sets(mon
 
 def test_the_wizard_has_every_direct_providers_own_defaults():
     from ouroboros.provider_models import DIRECT_PROVIDER_DEFAULTS
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     shipped = build_setup_bootstrap({}, "web")["modelDefaults"]
     for kind, defaults in DIRECT_PROVIDER_DEFAULTS.items():
@@ -574,7 +574,7 @@ def _key(kind, name, **extra):
 
 
 def _initial(settings):
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     return build_initial_setup_state(settings)
 
@@ -1081,7 +1081,7 @@ def test_a_launch_key_reads_launch_backed_saved_or_not_and_an_ordinary_row_does_
 def test_launch_ids_come_from_the_operators_own_variable_never_our_projection(monkeypatch):
     from ouroboros import settings_integrity as integrity
     from ouroboros.provider_connections import launch_connection_ids
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     raw = json.dumps([KIMI, {"kind": "openai", "name": "default", "api_key": "k"}, {"kind": "unknown", "name": "x"}])
     assert launch_connection_ids({CONNECTIONS_KEY: raw}) == {"openai-compatible@kimi-code"}

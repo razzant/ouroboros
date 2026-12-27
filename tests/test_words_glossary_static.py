@@ -28,6 +28,11 @@ GLOSSARY = {
 }
 
 
+# Setup's first step speaks to someone who has not met the product's terms yet: its "helpers" are the owner's own words
+# for that page (pictures accepted 25 December 2026). Everywhere after it they are subagents.
+SPOKEN = {"web/modules/onboarding_signin.js": {"subagent(s)"}}
+
+
 def glossary_violations(sources=None) -> list:
     """Owner-shown literals of ``web/modules/*.js`` (or of a fixture's ``(path, text)`` rows) that use a withdrawn
     phrasing, with the term that replaces it."""
@@ -45,7 +50,7 @@ def glossary_violations(sources=None) -> list:
             if "aliases" in literal.place.split("."):
                 continue
             for term, phrasings in GLOSSARY.items():
-                if any(re.search(pattern, literal.text, re.IGNORECASE) for pattern in phrasings):
+                if term not in SPOKEN.get(path, ()) and any(re.search(pattern, literal.text, re.IGNORECASE) for pattern in phrasings):
                     found.append((literal, term))
     return found
 

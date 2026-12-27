@@ -20,9 +20,8 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from ouroboros.settings_setup_contract import (
-    ONBOARDING_COMPLETED_KEY, ONBOARDING_CONSCIOUSNESS_KEY, build_setup_bootstrap, completion_facts, consciousness_offer,
-)
+from ouroboros.settings_setup_contract import ONBOARDING_COMPLETED_KEY, ONBOARDING_CONSCIOUSNESS_KEY, completion_facts
+from ouroboros.setup_bootstrap import build_setup_bootstrap, consciousness_offer
 from tests.test_onboarding_complete_endpoint import WIZARD_PAYLOAD, onboarding as onboarding
 from tests.test_onboarding_complete_endpoint import _stub_setup_read
 
@@ -64,10 +63,11 @@ def test_offered_exactly_while_a_first_state_is_to_come_and_setup_has_never_comp
     for enabled in (False, True, None):
         assert consciousness_offer({}, enabled=enabled, first_state=False)["offered"] is False
     assert consciousness_offer({}, enabled=False, first_state=False)["enabled"] is False  # shown, never offered
-    assert build_setup_bootstrap({}, "web")["stepOrder"] == [
-        "accounts", "models", "review_mode", "consciousness", "skills", "budget", "summary"]
-    assert "consciousness" not in build_setup_bootstrap({}, "web", consciousness_first_state=False)["stepOrder"]
-    assert "consciousness" not in build_setup_bootstrap({ONBOARDING_COMPLETED_KEY: "t"}, "web")["stepOrder"]
+    for bootstrap, offered in ((build_setup_bootstrap({}, "web"), True),
+                               (build_setup_bootstrap({}, "web", consciousness_first_state=False), False),
+                               (build_setup_bootstrap({ONBOARDING_COMPLETED_KEY: "t"}, "web"), False)):
+        assert bootstrap["consciousnessOffer"]["offered"] is offered
+        assert "consciousness" not in bootstrap["stepOrder"]  # the switch stands on Limits, it has no step of its own
 
 
 def test_the_limits_are_the_runtime_readers_values(monkeypatch):
@@ -129,7 +129,6 @@ def test_the_page_reads_the_control_and_writes_nothing(monkeypatch, tmp_path):
         page = client.get("/onboarding")
     # No state yet: offered with no control to show, so the switch starts on.
     assert fresh["consciousnessOffer"]["offered"] is True and fresh["consciousnessOffer"]["enabled"] is None
-    assert "consciousness" in fresh["stepOrder"]
     assert page.status_code == 200 and '"consciousnessOffer"' in page.text
     assert _tree(tmp_path) == before, "serving the offer authored settings, state or a witness"
 
@@ -140,7 +139,6 @@ def test_the_page_reads_the_control_and_writes_nothing(monkeypatch, tmp_path):
             bootstrap = client.get("/api/onboarding/bootstrap").json()["bootstrap"]
         # A state exists, whatever it says: no step (Dashboard › Consciousness changes it); the control is shown.
         assert (bootstrap["consciousnessOffer"]["offered"], bootstrap["consciousnessOffer"]["enabled"]) == (False, shown)
-        assert "consciousness" not in bootstrap["stepOrder"]
         assert _tree(tmp_path) == seeded, "reading the control wrote state"
 
     _forget_state(tmp_path)
@@ -174,7 +172,7 @@ def test_only_a_root_the_next_boot_would_mint_counts_as_no_state_yet(minted, mon
     assert first_state_pending(tmp_path) is False
     with _client(tmp_path) as client:
         lost = client.get("/api/onboarding/bootstrap").json()["bootstrap"]
-    assert lost["consciousnessOffer"]["offered"] is False and "consciousness" not in lost["stepOrder"]
+    assert lost["consciousnessOffer"]["offered"] is False
     assert _tree(tmp_path) == seeded
 
 
@@ -212,7 +210,6 @@ def test_an_unreadable_state_offers_no_step_and_the_page_still_serves(monkeypatc
     assert response.status_code == 200
     offer = response.json()["bootstrap"]["consciousnessOffer"]
     assert (offer["offered"], offer["enabled"]) == (False, None)
-    assert "consciousness" not in response.json()["bootstrap"]["stepOrder"]
     assert (tmp_path / "state" / "state.json").read_text(encoding="utf-8") == "{not json"
 
 
