@@ -55,7 +55,7 @@ export function bindLanguageChip(host, { staged, stage }) {
             item.type = 'button';
             item.setAttribute('role', row.value === OTHER_VALUE ? 'menuitem' : 'menuitemradio');
             if (row.value !== OTHER_VALUE) item.setAttribute('aria-checked', String(row.value === current));
-            item.textContent = row.value === ENGLISH_VALUE ? 'English' : row.label;
+            item.textContent = row.value === OTHER_VALUE ? row.label : label(row.value);
             if (row.value !== OTHER_VALUE) item.setAttribute('data-i18n-skip', '');  // each language says its own name
             item.addEventListener('click', () => {
                 open?.close({ restoreFocus: true });
