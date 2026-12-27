@@ -54,6 +54,7 @@ from ouroboros.openrouter_attribution import (
     seal_openrouter_session_id,
 )
 from ouroboros.provider_models import (
+    cloudru_uses_zai_effort,
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
     normalize_openrouter_reasoning_effort,
@@ -428,7 +429,7 @@ class _OpenAICompatibleLaneMixin:
                 applied, reason = "fixed", "provider_fixed_effort"
             elif provider == "minimax":
                 applied = normalize_minimax_reasoning_effort(resolved_model, requested_effort)
-            elif provider == "zai" or hopscotch_glm:
+            elif provider == "zai" or hopscotch_glm or cloudru_uses_zai_effort(target):
                 applied = normalize_zai_reasoning_effort(requested_effort)
             elif provider == "deepseek":
                 # Same carriage, projected onto DeepSeek's wire dialect
@@ -838,7 +839,7 @@ class _OpenAICompatibleLaneMixin:
         usage["cost_final"] = bool(
             usage.get("cost") is not None and not usage.get("cost_estimated")
         )
-        # Merge the tier note staged at build (DeepSeek/MiniMax/Z.ai/QwenCloud/public-OpenRouter projections);
+        # Merge the tier note staged at build (DeepSeek/MiniMax/Z.ai/Cloud.ru/QwenCloud/public-OpenRouter projections);
         # normal dispatch adaptation is disclosed through usage.request_wire.
         _clamp_note = self._pop_effort_clamp_disclosure()
         if _clamp_note:

@@ -616,6 +616,22 @@ def processing_contract_headers(target: Dict[str, Any], payload: Dict[str, Any])
     return headers
 
 
+def _uncoded_flex_refusal(target: Dict[str, Any], error: BaseException, body: Any) -> bool:
+    """OpenAI Responses can refuse Flex with ``code`` null: a live web_search on gpt-6.2-sol got HTTP 400, type
+    invalid_request_error, param service_tier (2026-12-27), and developers.openai.com/api/docs/guides/flex-processing
+    says the model has no Flex. Only that HTTP answer counts: the same error inside a reply or a stream may follow
+    paid work. Recheck with one Flex search on the model. If stale: a Flex preference fails such a call where
+    Standard would have answered."""
+    from ouroboros.openai_responses import responses_route
+    from ouroboros.transport_custody import _http_answer
+
+    response = getattr(error, "response", None)
+    native = body.get("error", body) if isinstance(body, dict) else None
+    return (responses_route(target) and _http_answer(response) is True and response.status_code == 400
+            and isinstance(native, dict) and native.get("code", "") is None
+            and (native.get("type"), native.get("param")) == ("invalid_request_error", "service_tier"))
+
+
 def processing_refusal(target: Dict[str, Any], payload: Dict[str, Any],
                        error: BaseException) -> BaseException:
     """Only an uncontradicted native refusal proves generation never started."""
@@ -639,6 +655,8 @@ def processing_refusal(target: Dict[str, Any], payload: Dict[str, Any],
             reason = processing_refusal_reason(target.get("provider"), mode, body_status, body)
             if reason:
                 error.status_code = body_status
+    if not reason and (mode, status) == ("flex", 400) and _uncoded_flex_refusal(target, error, body):
+        reason = "unsupported"
     if reason:
         if refusal_conflicts(error):
             error.processing_refusal_conflict = True
