@@ -215,10 +215,18 @@ def test_the_linux_qualification_sees_setup_begin_and_end_in_the_one_page(setup_
                 qualify["assert_setup"](told(page, "setup_visible"), port)
                 expect(page.frame_locator(".onboarding-frame").locator("#next-btn")).to_be_in_viewport(ratio=1)
                 page.screenshot(path=str(out / f"desktop-first-start-{size[0]}.png"))
+                # The keyboard is setup's: no key reaches the app under it, and Escape does not end a setup that is due.
+                assert page.evaluate("document.activeElement.className") == "onboarding-frame"
+                for key in ("Escape", "Tab", "Tab", "Tab", "Shift+Tab"):
+                    page.keyboard.press(key)
+                    assert page.evaluate("""[document.querySelector('#app').inert,
+                        document.querySelector('#app').contains(document.activeElement),
+                        Boolean(document.querySelector('.onboarding-frame'))]""") == [True, False, True], key
                 receiver.receipt = qualify["complete_setup"](port, f"http://127.0.0.1:{receiver.server_port}/v1", tmp_path)
                 proof = told(page, "overlay_absent")
                 assert proof["href"] == srv.url + "/" and proof["main_visible"] is True
                 assert [bool(data.get("setup_visible")) for data in received] == [True, False]
+                assert page.evaluate("document.querySelector('#app').inert") is False
                 page.screenshot(path=str(out / f"desktop-after-setup-{size[0]}.png"))
             finally:
                 browser.close()

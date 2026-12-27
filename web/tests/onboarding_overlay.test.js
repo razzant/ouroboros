@@ -51,6 +51,7 @@ function makeElement(tag) {
             }
             return null;
         },
+        focus() { globalThis.document.activeElement = this; },
         click() { (this.listeners.click || []).forEach((handler) => handler()); },
     };
     return el;
@@ -58,9 +59,11 @@ function makeElement(tag) {
 
 function installDom({ coreOwned = false } = {}) {
     const body = makeElement('body');
+    const app = body.appendChild(Object.assign(makeElement('div'), { id: 'app', inert: false }));
     const previous = { document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch };
     globalThis.document = {
         body,
+        activeElement: body,
         createElement: makeElement,
         querySelector(selector) {
             if (selector === 'meta[name="ouroboros-ui-owner"]') {
@@ -97,6 +100,7 @@ function installDom({ coreOwned = false } = {}) {
     const disposers = [];
     return {
         body,
+        app,
         replaced,
         listeners,
         async init(options) {
@@ -294,6 +298,29 @@ test('the copied client can recover a broken selected setup without its iframe J
     }
 });
 
+// --- The app under setup --------------------------------------------------
+
+test('while setup stands the app under it is inert and setup has the focus; an answered probe gives both back', async () => {
+    for (const due of [true, false]) {
+        const dom = installDom({ coreOwned: true });
+        try {
+            const field = dom.app.appendChild(makeElement('textarea'));
+            field.focus();
+            let answer;
+            globalThis.fetch = () => new Promise((resolve) => { answer = resolve; });
+            const opened = dom.init();
+            await tick();
+            assert.equal(dom.app.inert, true, 'from the first probe on');
+            answer({ status: due ? 200 : 204, ok: true });
+            await opened;
+            assert.equal(dom.app.inert, due);
+            assert.equal(document.activeElement, due ? dom.body.querySelector('iframe') : field);
+        } finally {
+            dom.restore();
+        }
+    }
+});
+
 // --- Signed out, and a core that comes back -------------------------------
 // A separately hosted page reaches the app without the gate's login page, and an
 // open page outlives its session: the gate's 401 hands over to its own sign-in.
@@ -448,7 +475,7 @@ test('a server that stays away is said, and the page goes on reading', () => fir
 test('a setup without the offer keeps the restart card with its words, on the same shell', () => firstSetup(async (core, dom) => {
     const overlay = overlayIn(dom.body);
     assert.equal(saidOn(overlay), 'Pro access applies from the next start. Until you restart Ouroboros, it keeps the access level it started with.');
-    assert.equal(dom.body.children.length, 1);
+    assert.equal(dom.body.children.length, 2, 'the app and one shell');
     assert.equal(core.doors, 0, 'nothing restarts by itself');
     labelled(overlay.querySelector('section'), 'Open Ouroboros now').click();
     assert.equal(core.reloads, 1);

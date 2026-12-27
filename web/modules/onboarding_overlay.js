@@ -29,8 +29,15 @@ const READINESS_RETRY_MAX_MS = 30000;
 export const FRAME_SANDBOX = 'allow-same-origin allow-scripts allow-forms '
     + 'allow-popups allow-popups-to-escape-sandbox';
 
+let held = null;  // what had the focus in the app when the shell came over it
+
 function removeOverlay() {
-    document.getElementById(OVERLAY_ID)?.remove();
+    const overlay = document.getElementById(OVERLAY_ID);
+    if (!overlay) return;
+    document.getElementById('app').inert = false;
+    overlay.remove();
+    held?.focus?.({ preventScroll: true });
+    held = null;
 }
 
 /**
@@ -44,6 +51,8 @@ function removeOverlay() {
  *
  * The shell starts WITHOUT its backdrop: `.onboarding-overlay` is already a
  * full-viewport fixed layer, so it intercepts the ordinary UI while transparent.
+ * The app under it is inert from the first moment (no key reaches it, no room
+ * there is read) and gets that and its focus back when the shell leaves.
  * The dark scrim arrives with the answer, so a configured install (204) never
  * flashes a dimmed screen on its way to the app.
  */
@@ -55,7 +64,10 @@ function mountOverlayShell() {
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', 'Ouroboros setup');
+    overlay.setAttribute('tabindex', '-1');
     document.body.appendChild(overlay);
+    held = document.activeElement;
+    document.getElementById('app').inert = true;
     return overlay;
 }
 
@@ -68,6 +80,7 @@ function setOverlayContent(overlay, node) {
     overlay.querySelector('[data-onboarding-content]')?.remove();
     node.setAttribute('data-onboarding-content', '');
     overlay.appendChild(node);
+    (node.querySelector('iframe') || node.querySelector('button') || overlay).focus();
     return node;
 }
 

@@ -341,10 +341,12 @@ export class WS {
                     this._serverAnswered(this._attempts);
                     this._recoveryHealthyProbes += 1;
                     if (this._recoveryHealthyProbes >= RECOVERY_HEALTHY_PROBE_LIMIT
-                            && !this._recoveryReloadFired && this._wasConnected) {
+                            && !this._recoveryReloadFired && this._wasConnected
+                            && !globalThis.document?.querySelector?.('.onboarding-frame')) {
                         // The server is reachable and serves the same page, yet the
                         // socket never reopens: force one reload per disconnect
-                        // episode instead of reconnecting in place forever.
+                        // episode instead of reconnecting in place forever. It waits
+                        // while a setup form stands: what was typed there lives in the page.
                         this._recoveryReloadFired = true;
                         this._refreshWindow(reason);
                         return;

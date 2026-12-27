@@ -658,6 +658,22 @@ test('a first setup\'s own answer says that its restart is offered, whether it c
     }
 });
 
+test('an older app\'s setup window gets the exact receipt: the page reads nothing more and goes nowhere', async () => {
+    const server = completionServer({ offered: 'pro', posted: { status: 200, body: receipt('pro', true) } });
+    await withWizard(SUMMARY_FIRST, 'save=older-launcher', async ({ doc }) => {
+        const finished = [];
+        window.pywebview = { api: { onboarding_finished: (message) => finished.push(message) } };
+        try {
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+            assert.deepEqual(finished, [{ ok: true, restart_required: true, runtime_mode: 'pro' }]);
+            assert.deepEqual([server.requests, server.replaced], [['POST /api/onboarding/complete'], []]);
+        } finally {
+            delete window.pywebview;
+        }
+    }, { fetch: server.fetch, location: server.location });
+});
+
 test('a framed wizard tells its host the chosen access level by its label as well as its id', async () => {
     // The browser twin of the restart screen (onboarding_overlay.js) prints the label; without it a person reads only "The chosen access…".
     const server = completionServer({ offered: 'cyber_pro' });
