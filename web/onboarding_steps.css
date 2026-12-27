@@ -56,12 +56,12 @@
 }
 @media (hover: none) {
     .skills-starter-groups { columns: 2 200px; column-gap: 20px; }
-    .skills-starter-skill { padding: 6px 0; }
+    .skills-starter-skill { padding: 4px 0; }
 }
 @container setup (max-width: 719px) {
     .skills-starter-groups { columns: 1; }
     .skills-starter-group { padding-bottom: 14px; }
-    .skills-starter-skill { gap: 12px; padding: 7px 0; }
+    .skills-starter-skill { gap: 12px; padding: 4px 0; }  /* more, and a tap just under a row's edge goes to the row above */
     .skills-starter-words strong { font-weight: 600; }
     .skills-starter-line { position: static; margin: 0; padding: 0; box-shadow: none; }
     .skills-starter-tell { display: none; }
