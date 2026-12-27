@@ -175,8 +175,8 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         degraded.append(type(value).__name__)
         return {"__unserializable__": type(value).__name__}
 
-    def encode(value: Any) -> bytes:
-        return json.dumps(value, ensure_ascii=False, default=opaque).encode("utf-8")
+    def encode(value: Any) -> bytes:  # half a surrogate pair in anything the state holds stays its JSON escape, not a hold
+        return json.dumps(value, ensure_ascii=False, default=opaque).encode("utf-8", "backslashreplace")
 
     data, whole_bytes, parts_written = working_checkpoint_encoding.encode_working(ctx, _root(ctx), state, encode)
     if degraded:
@@ -414,7 +414,7 @@ def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str 
             if not retain_unavailable:
                 raise
             return b"", {**state, "_pending_rolling_sha256": digest}
-        data = json.dumps(state, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(state, ensure_ascii=False).encode("utf-8", "backslashreplace")
     return data, {**state, "_pending_rolling_sha256": digest} if retain_unavailable else state
 
 
@@ -745,7 +745,7 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
         return None
     ref = store_actor_source_bytes(pathlib.Path(root), str(task_id), category="context_checkpoints",
                                    source_id="budget-pause-" + str(row.get("pause_id") or ""),
-                                   data=json.dumps(source, ensure_ascii=False).encode("utf-8"), extension="json")
+                                   data=json.dumps(source, ensure_ascii=False).encode("utf-8", "backslashreplace"), extension="json")
     completed = {**row, "source_ref": ref, "resume_point": point, "external_runs": external,
                  "local_producers": local, "paused_at": paused_at or time.time(), "execution_drive_root": str(root),
                  "cost_ceiling": state.get("cost_ceiling"), "physical_calls": None, "exact_continuation": True,
