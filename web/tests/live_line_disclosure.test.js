@@ -2,62 +2,77 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { liveLineRowToggleKey } from '../modules/chat_activity.js';
+import { domDouble } from './dom_double.js';
 
-// Minimal element stubs: enough of the DOM contract (closest/dataset/contains)
-// for the pure guard, without jsdom.
-function makeLine(lineKey = 'line-1') {
-    const line = {
+function makeRow(lineKey = 'line-1') {
+    const { el } = domDouble();
+    const label = el('span', { text: 'Summary' });
+    const header = el('div', {
+        className: 'chat-live-line-toggle',
+        attrs: { role: 'button', tabindex: '0' },
+        dataset: { liveLineToggle: lineKey },
+    }, label);
+    const body = el('div', { className: 'chat-live-line-body', text: 'Details' });
+    const line = el('div', {
+        className: 'chat-live-line expandable',
         dataset: { liveLineKey: lineKey },
-        matches: (sel) => sel === '.chat-live-line.expandable',
-        contains: (node) => Boolean(node && node._line === line),
-    };
-    return line;
+    }, header, body);
+    return { el, line, header, label, body };
 }
 
-function makeTarget(line, { interactiveSelector = null } = {}) {
-    return {
-        _line: line,
-        closest(selector) {
-            if (selector === '.chat-live-line.expandable') return line;
-            const tokens = selector.split(',').map((s) => s.trim());
-            if (interactiveSelector && tokens.includes(interactiveSelector)) return {};
-            return null;
-        },
-    };
-}
-
-test('plain click on the row surface toggles the line', () => {
-    const line = makeLine('k1');
-    assert.equal(liveLineRowToggleKey(makeTarget(line)), 'k1');
+test('plain click on the row surface or toggle header toggles the line', () => {
+    const { header, label, body } = makeRow('k1');
+    assert.equal(liveLineRowToggleKey(body), 'k1');
+    assert.equal(liveLineRowToggleKey(header), 'k1');
+    assert.equal(liveLineRowToggleKey(label), 'k1');
 });
 
 test('click outside any expandable line does not toggle', () => {
-    const target = { closest: () => null };
-    assert.equal(liveLineRowToggleKey(target), '');
+    const { el } = makeRow('k1');
+    assert.equal(liveLineRowToggleKey(el('div')), '');
+    const plain = el('div', { className: 'chat-live-line', dataset: { liveLineKey: 'k1' } }, el('span', { text: 'Plain' }));
+    assert.equal(liveLineRowToggleKey(plain.firstElementChild), '');
 });
 
-for (const tag of ['button', 'a', 'input', 'label', 'summary']) {
-    test(`click on a nested <${tag}> keeps its own behavior (no toggle)`, () => {
-        const line = makeLine('k1');
-        assert.equal(liveLineRowToggleKey(makeTarget(line, { interactiveSelector: tag })), '');
+const interactiveCases = [
+    ['<button>', (el) => el('button', { attrs: { type: 'button' } }, el('span', { text: 'Copy' }))],
+    ['<a>', (el) => el('a', { attrs: { href: '#ref' } }, el('span', { text: 'Ref' }))],
+    ['<input>', (el) => el('input', { attrs: { type: 'checkbox' } })],
+    ['<textarea>', (el) => el('textarea')],
+    ['<select>', (el) => el('select', {}, el('option', { text: 'One' }))],
+    ['<label>', (el) => el('label', {}, el('span', { text: 'Flag' }))],
+    ['<summary>', (el) => el('summary', {}, el('span', { text: 'More' }))],
+    ['[contenteditable="true"]', (el) => el('div', { attrs: { contenteditable: 'true' } }, el('span', { text: 'Note' }))],
+    ['sibling [role="button"]', (el) => el('span', { attrs: { role: 'button', tabindex: '0' } }, el('span', { text: 'Act' }))],
+];
+
+for (const [labelText, build] of interactiveCases) {
+    test(`click on a nested ${labelText} keeps its own behavior (no toggle)`, () => {
+        const { el, line, header } = makeRow('k1');
+        const control = build(el);
+        line.append(control);
+        assert.equal(liveLineRowToggleKey(control.firstElementChild || control), '');
+        const inHeader = build(el);
+        header.append(inHeader);
+        assert.equal(liveLineRowToggleKey(inHeader.firstElementChild || inHeader), '');
     });
 }
 
 test('an active text selection inside the line never toggles', () => {
-    const line = makeLine('k1');
-    const target = makeTarget(line);
-    const selection = { isCollapsed: false, anchorNode: { _line: line } };
-    assert.equal(liveLineRowToggleKey(target, selection), '');
+    const { label, body } = makeRow('k1');
+    const selection = { isCollapsed: false, anchorNode: label };
+    assert.equal(liveLineRowToggleKey(body, selection), '');
 });
 
 test('a collapsed caret (no selection) still toggles', () => {
-    const line = makeLine('k1');
-    const selection = { isCollapsed: true, anchorNode: { _line: line } };
-    assert.equal(liveLineRowToggleKey(makeTarget(line), selection), 'k1');
+    const { label, body } = makeRow('k1');
+    const selection = { isCollapsed: true, anchorNode: label };
+    assert.equal(liveLineRowToggleKey(body, selection), 'k1');
 });
 
 test('a selection anchored OUTSIDE the line does not block the toggle', () => {
-    const line = makeLine('k1');
-    const selection = { isCollapsed: false, anchorNode: { _line: null } };
-    assert.equal(liveLineRowToggleKey(makeTarget(line), selection), 'k1');
+    const { el, body } = makeRow('k1');
+    const outside = el('span', { text: 'Elsewhere' });
+    const selection = { isCollapsed: false, anchorNode: outside };
+    assert.equal(liveLineRowToggleKey(body, selection), 'k1');
 });
