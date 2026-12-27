@@ -22,7 +22,7 @@ import {
     OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
     emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
     resayCardWorkView, resumeAttemptWords,
-    resumeTargets, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
+    resumeTargets, returnsOn, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
 } from '../modules/work_status.js';
 import { SERVER_REASONS, SERVER_SLEEPS, projection, room, serverMark, work as builtWork } from './work_fixture.js';
 
@@ -204,7 +204,7 @@ test('work the monthly limit stopped says when it goes on by itself, by the memb
     const prior = process.env.TZ;
     t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
     const at = (returns_on, more = {}) => {
-        const stopped = { ...work('spending_limit'), ...more };
+        const stopped = { ...work('monthly_limit'), ...more };
         stopped.members.states[stopped.episode.task_id].returns_on = returns_on;
         return stopped;
     };
@@ -216,7 +216,7 @@ test('work the monthly limit stopped says when it goes on by itself, by the memb
             assert.equal(workLine(at(midnight)), january, `${midnight} read in ${reader}`);
         }
     }
-    const stopped = at('2100-12-31T21:00:00+00:00');
+    const stopped = work('monthly_limit');  // as the server sends it
     assert.equal(workRowView(stopped).secondary, january);
     assert.equal(cardWorkView(stopped).secondary, january);
     assert.equal(workLine(stopped.members.states[stopped.episode.task_id]), january, 'a helper\'s card says its own');
@@ -1215,7 +1215,7 @@ test('on every surface the word is the work\'s word alone and the line carries i
         for (const item of works) {
             const word = activityWord(item);
             const line = workLine(item);
-            const reason = reasonText(item.because[0]);
+            const reason = returnsOn(item) ? 'Monthly limit reached' : reasonText(item.because[0]);
             if (reason && reason !== word) assert.ok(line.startsWith(reason), `${name}: the episode's sentence leads the line`);
             // Helpers and external runs still working side by side are one sentence; every other tail says its own.
             const both = ['helpers_running', 'delegated_running'].every((code) => item.tails.some((tail) => tail.code === code));
