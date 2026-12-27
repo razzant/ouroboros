@@ -229,12 +229,11 @@ def collect_routes(
         owner_tree_control_routes,
     )
     from ouroboros.gateway import desktop_autostart as desktop_host
-    from ouroboros.gateway.onboarding_host import api_onboarding_bootstrap, onboarding_page
+    from ouroboros.gateway.onboarding_host import api_onboarding, api_onboarding_bootstrap, onboarding_page
     from ouroboros.gateway.owner_effort import owner_composer_routes
     from ouroboros.gateway.safety_settings import api_owner_safety_rules, api_owner_safety_model, api_owner_safety_mode
     from ouroboros.gateway.settings import (
         api_acknowledge_capability,
-        api_onboarding,
         api_owner_auto_grant,
         api_owner_runtime_mode,
         api_settings_get,
@@ -249,7 +248,6 @@ def collect_routes(
     settings_handlers = settings_handlers or {}
     settings_get = settings_handlers.get("api_settings_get", api_settings_get)
     settings_post = settings_handlers.get("api_settings_post", api_settings_post)
-    onboarding = settings_handlers.get("api_onboarding", api_onboarding)
 
     routes: list[BaseRoute] = [
         *call_routes(),
@@ -301,7 +299,7 @@ def collect_routes(
         # The onboarding wizard PAGE (one host for desktop/browser/overlay); the
         # /api/onboarding sibling below stays the readiness probe + legacy body.
         Route("/onboarding", endpoint=onboarding_page, methods=["GET"]),
-        Route("/api/onboarding", endpoint=onboarding),
+        Route("/api/onboarding", endpoint=api_onboarding),
         # The same wizard bootstrap as JSON, for a client that renders its own setup.
         Route("/api/onboarding/bootstrap", endpoint=api_onboarding_bootstrap, methods=["GET"]),
         *_setup_routes(),

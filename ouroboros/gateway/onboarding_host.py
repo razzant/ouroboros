@@ -155,6 +155,29 @@ def _reset_interrupted_response(request: Any = None, *, settings_write: bool = F
     return json_error(boot["error"], 409, reason_code="reset_interrupted")
 
 
+async def api_onboarding(request: Request) -> Response:
+    """The blocking first-run overlay — a pure READ (D-8).
+
+    Normalization still runs, but only to shape what the wizard DISPLAYS. It is
+    deliberately not persisted here: a GET must never be the first author of
+    settings.json. Doing so created the file before the owner had answered
+    anything, which (a) silently disqualified the fresh-install latch the
+    install-time preset and the ``light`` safety default both depend on, and
+    (b) made a page load the author of provider defaults the owner never saw.
+    The save paths (POST /api/settings, POST /api/onboarding/complete) keep
+    the same normalization and persist it.
+    The settings view and the wizard body come from the one live Setup derivation
+    that ``/onboarding`` and ``/api/onboarding/bootstrap`` serve, so this body shows
+    the consciousness control as the state does too."""
+    if (refusal := _reset_interrupted_response(request)) is not None:
+        return refusal
+
+    bootstrap = _due_setup(request)
+    if bootstrap is not None:
+        return HTMLResponse(render_onboarding_html(bootstrap))
+    return Response(status_code=204, headers=first_restart_header(request))
+
+
 async def read_onboarding_draft(request: Request) -> Dict[str, Any] | JSONResponse:
     """The wizard's POSTs share a held-Reset refusal and read an object before any setup work."""
     if (refusal := _reset_interrupted_response(request, settings_write=True)) is not None:
@@ -267,5 +290,5 @@ async def api_onboarding_attempt(request: Request) -> JSONResponse:
     return JSONResponse(answer, headers={**_NO_STORE, **offer})
 
 
-__all__ = ["FIRST_ACCESS_HEADER", "api_onboarding_attempt", "api_onboarding_bootstrap", "api_onboarding_restart",
+__all__ = ["FIRST_ACCESS_HEADER", "api_onboarding", "api_onboarding_attempt", "api_onboarding_bootstrap", "api_onboarding_restart",
            "first_restart_header", "offer_first_restart", "onboarding_page", "recorded_attempt"]
