@@ -645,6 +645,25 @@ test('Add a place from a circle carries the circle; another surface can ask for 
     assert.ok(view.body.querySelector('[data-circles-draft="home:text"]'), 'the circle opens in its edit state');
 });
 
+test('a circle asked for before it was read opens when it comes, and leaves the focus in a field gone to meanwhile', async (t) => {
+    const late = { ...RESPONSE.circles[0], circle_id: 'late', name: 'Late' };
+    for (const typing of [true, false]) await t.test(typing ? 'typing' : 'waiting', async (sub) => {
+        const view = page(sub);
+        await settled();
+        const field = view.env.document.createElement('textarea'), before = view.env.document.activeElement = null;
+        view.serve({ ...RESPONSE, circles: [...RESPONSE.circles, late] });
+        view.env.window.dispatchEvent(new CustomEvent('ouro:open-circles', { detail: { circle: 'late', edit: true } }));
+        await Promise.resolve();
+        if (typing) view.env.document.activeElement = field;
+        await settled(); await settled();
+        const fold = view.body.querySelectorAll('.circle-fold').find((node) => node.getAttribute('data-circle') === 'late');
+        assert.ok(fold.scrolledIntoView, 'the page scrolls to it');
+        const at = view.env.document.activeElement;
+        if (typing) assert.equal(at, field);
+        else assert.ok(at !== before && at === view.body.querySelector('[data-circles-draft="late:text"]'), 'its words have the caret');
+    });
+});
+
 test('a failed read says so and paints no directory; a place write elsewhere reads again only while shown', async (t) => {
     const view = page(t);
     await settled();
