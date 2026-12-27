@@ -553,7 +553,7 @@ def refused_limit(ctx: Any, record: Any = None) -> int:
     """``unsaid_limit`` once this model refused a request of this round, until the round ends; else 0. Of the model, not of
     its route: a retry is bound anew, often to another login or after new engine facts."""
     plan = getattr(ctx, "context_fit_plan", None)
-    return unsaid_limit(plan, record) if plan is not None and plan.model in _refused_models(ctx)["models"] else 0
+    return unsaid_limit(plan, record) if plan is not None and getattr(plan, "model", None) in _refused_models(ctx)["models"] else 0
 
 
 def _refusal_window(ctx: Any, fit: Any, refused: Any = None, *,

@@ -1075,15 +1075,14 @@ def test_s13_hot_enable_reaches_an_already_spawned_worker_without_a_restart(
             data_root = pathlib.Path(server.data_root)
             oracle = ArtifactOracle(data_root)
 
-            # The premise: the WHOLE pool is up and every worker has closed its
-            # extension registry before the payload exists. The roster is the
-            # supervisor's own durable one (state/process_ledger.jsonl, written when
-            # the pool is spawned), so "already spawned" is a read fact — a
-            # worker starting after the enable would load the skill the ordinary
-            # way and prove nothing.
+            # The premise: the WHOLE pool, at rest the lane's one spare, is up and has
+            # closed its extension registry before the payload exists. The roster is the
+            # process ledger (state/process_ledger.jsonl), which each worker enters itself
+            # as it starts, so "already spawned" is a read fact — a worker starting after
+            # the enable would load the skill the ordinary way and prove nothing.
             from tests._shared import live_worker_pids
             roster = wait_until(lambda: live_worker_pids(data_root), timeout=180)
-            assert roster, "the supervisor recorded no worker pool"
+            assert roster, "no worker entered the process ledger"
             assert wait_until(lambda: _worker_boot_pids(oracle) >= roster, timeout=180), (
                 f"pool never fully announced ready: {_worker_boot_pids(oracle)} vs {roster}")
             boot_workers = _worker_boot_pids(oracle)

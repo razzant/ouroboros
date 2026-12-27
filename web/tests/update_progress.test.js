@@ -1889,7 +1889,7 @@ test('a saved channel selection invalidates the old selection\'s outcomes and in
 });
 
 test('the pill losing visibility hands focus to the visible check or the rail\'s Settings, only when it held it', async () => {
-    await withIndicator(async ({ env, row, settings, parts, show }) => {
+    await withIndicator(async ({ env, settings, main, parts, show }) => {
         await show({ managed: true, available: false,
             update_progress: { operation_id: 'a', generation: 'g', stage: 'applying', active: true } });
         const pill = parts().pill;
@@ -1905,11 +1905,11 @@ test('the pill losing visibility hands focus to the visible check or the rail\'s
         // Only the disappearing element\'s own focus moves: a pill that never held focus steals nothing.
         await show({ managed: true, available: false,
             update_progress: { operation_id: 'b', generation: 'g', stage: 'applying', active: true } });
-        row.focus();
+        main.focus();
         await show({ managed: true, available: false,
             update_progress: { operation_id: 'b', generation: 'g', outcome: 'applied', result: 'applied',
                 active: false, concluded_by: 'boot' } });
-        assert.equal(env.doc.activeElement, row, 'focus that was elsewhere stays where it was');
+        assert.equal(env.doc.activeElement, main, 'focus that was elsewhere stays where it was');
     });
 });
 
@@ -2113,11 +2113,11 @@ test('the disappearing close hands focus to the capsule, the row\'s check or the
         assert.equal(close().hidden, true);
         assert.equal(env.doc.activeElement, parts().pill, 'the capsule the × stood beside inherits the focus');
         // The attempt concludes with nothing on offer: the pill goes away, and focus held elsewhere never moves.
-        row.focus();
+        main.focus();
         await show({ managed: true, available: false,
             update_progress: { operation_id: 'b', generation: 'g', outcome: 'applied', result: 'applied',
                 active: false, concluded_by: 'boot' } });
-        assert.equal(env.doc.activeElement, row, 'no element steals focus it did not hold');
+        assert.equal(env.doc.activeElement, main, 'no element steals focus it did not hold');
         // Explicit dismiss with nothing beneath: the row's own visible check is the landing, not the page.
         await show({ managed: true, available: false, update_progress: { ...refusal, operation_id: 'attempt-c' } });
         close().focus();

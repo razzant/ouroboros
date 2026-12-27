@@ -122,8 +122,9 @@ def connector_token_held(root: Any) -> bool | None:
 
 def hand_settings(skill: str, values: Mapping[str, Any], root: Any = None, *, claim: bool = True) -> dict:
     """What an authorized settings read hands ``skill`` (``root``: the reader's data root), by one rule in every
-    process that reads settings (the server, a worker, an extension child, a companion's environment). A token held
-    back reads as not saved: its reader never polls nor deletes its webhook with it.
+    process that reads settings (the server, a worker, an extension child, a companion's environment). Provider keys
+    are handed clean (``clean_keys``). A token held back reads as not saved: its reader never polls nor deletes its
+    webhook with it.
 
     The owner's own bot A is never handed to the connector, whichever version reads: the connector reaches A only
     through the relay. When Settings cannot be read, whose bot it is stays unknown and the token waits for a readable
@@ -131,7 +132,9 @@ def hand_settings(skill: str, values: Mapping[str, Any], root: Any = None, *, cl
     one, which polls whatever it reads, is given it by the read unless the bridge here already holds it. ``claim``
     false (a passive catalog/discovery read) filters the same way but records no holder: discovery never moves a
     bot's reader."""
-    values = dict(values)
+    from ouroboros.provider_models import clean_keys
+
+    values = clean_keys(values)
     bot = bot_id_of(values.get(_TRANSPORT_TOKEN)) if skill == FEED_CONNECTOR else ""
     if not bot:
         return values
@@ -215,6 +218,87 @@ def owner_bot_of(root: Any, connector: str) -> str:
     """The ``owner_bot`` fence a place lookup of ``connector`` passes (``places._owner_bot_eligible``): A's id for
     ``telegram-bot`` while the bridge may run here, else ``""``; other connectors read nothing."""
     return owner_bridge_bot_id(root) if connector == FEED_CONNECTOR else ""
+
+
+def accepted_private_attachment_route(root, skill_name, payload, refs, verify_skill, reply):
+    """The recipient of an original in the owner's own private message, or None. Another skill's delivery, a
+    control's press and a slash command have none.
+
+    First acceptance only, after the Host has resolved the Reply's room. ``verify_skill`` is the Host's check of the
+    delivery's token as it stands then: its loaded skill, or None once refused. An unverified message still reaches
+    ordinary intake without a native original. A failed exact Project Reply cannot switch its recipient to Main.
+    """
+    from ouroboros.owner_commands import read_command
+
+    words = str(payload.get("text") or payload.get("image_caption") or "")
+    if skill_name != NATIVE_SKILL or payload.get("ui_control") or read_command(words).name:
+        return None
+    from ouroboros.composer_cognition import accepted_room_attachment_route
+
+    if (room := (reply or {}).get("telegram_room_chat_id", 0)) is None:
+        return None
+    return _owner_original_route(root, refs, verify_skill,
+                                 lambda skill, settings: _owns_private_ingress(root, payload, skill, settings=settings),
+                                 lambda read: accepted_room_attachment_route(root, room or 1, read=read))
+
+
+def accepted_answer_attachment_route(root, surface, refs, verify_skill, choose):
+    """The recipient ``choose(read)`` names for an original in the owner's Reply to a question, or None. The bundled
+    bridge relayed it from ``surface`` (a chat and its bot): the same proof as his private message."""
+    return _owner_original_route(root, refs, verify_skill,
+                                 lambda skill, settings: _is_owner_chat(root, surface, skill, settings=settings),
+                                 choose)
+
+
+def _owner_original_route(root, refs, verify_skill, owned, choose):
+    """``choose(read)`` in the settings snapshot where ``owned`` proves the delivery came from the owner's own chat and
+    its token still stands; None for ``refs`` without an original, without that proof, or when it cannot be read."""
+    from ouroboros.route_choice import live_route_scope, route_settings_view
+    from ouroboros.tools.vision_media_recipient import media_uploads
+
+    if not media_uploads(refs, root):
+        return None
+    try:
+        with live_route_scope() as read:
+            view = route_settings_view()
+            if view is not None and (skill := verify_skill()) is not None and owned(skill, view[0]):
+                return choose(read)
+    except (OSError, RuntimeError, ValueError):
+        log.debug("Telegram attachment recipient could not be confirmed", exc_info=True)
+    return None
+
+
+def _owns_private_ingress(root, payload, skill, *, settings) -> bool:
+    """The authenticated bundled poller took these words from its saved owner DM, on the current bot.
+
+    A Place, a copied untrusted transport descriptor or a different bot's old delivery proves no owner ingress.
+    The caller has already authenticated the token and its grant; ``skill`` is that token's current payload.
+    """
+    from ouroboros.chat_references import proven_address
+
+    chat = payload.get("chat_id")
+    address = proven_address({**payload, "direction": "in", "source": "skill:telegram"})
+    return (type(chat) is int and type(payload.get("user_id")) is int and payload["user_id"] == chat
+            and _is_owner_chat(root, address, skill, settings=settings))
+
+
+def _is_owner_chat(root, address, skill, *, settings) -> bool:
+    """``address`` (a chat and its bot) is the saved owner DM of the bundled poller ``skill`` on the current bot."""
+    from ouroboros.skill_builtin import app_release
+    from ouroboros.utils import read_json_dict
+
+    chat, bot = str(address.get("conversation_id") or ""), address.get("bot_id")
+    if not chat.isdigit() or int(chat) <= 0 or not bot or bot != bot_id_of(settings.get(_TOKEN_KEY)):
+        return False
+    if not app_release(NATIVE_SKILL, {"location": skill.location, "content_hash": skill.content_hash,
+                                     "skill_dir": str(skill.skill_dir)}):
+        return False
+    state = Path(root) / "state" / "skills" / NATIVE_SKILL
+    path = state / "settings.json"
+    if state.is_symlink() or path.is_symlink():
+        return False
+    saved = read_json_dict(path) or {}
+    return str(saved.get("TELEGRAM_CHAT_ID") or "").strip() == chat
 
 
 def _live_status_route() -> bool:

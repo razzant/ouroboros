@@ -51,6 +51,7 @@ from contextvars import ContextVar
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
 from ouroboros import route_choice
+from ouroboros.host_notice import limit_spent
 
 log = logging.getLogger(__name__)
 
@@ -822,7 +823,7 @@ def decide(ctx: Any, task: Mapping, metadata: dict) -> Optional[dict]:
             return run.fallback(_WORDS["changed" if accepted else "unbound"], checked=True)
         evaluator = {**policy["evaluator"], "reads": policy["reads"]}  # active_profile confirmed this exact snapshot
     if _pays(task, evaluator):
-        return run.fallback(_WORDS["limit"])
+        return run.fallback(_WORDS["limit"].replace("total budget is spent", limit_spent()))
     publication = model_router_publication(policy["router"])
     if publication is None:
         return run.fallback(_WORDS["router"].format(code="not_found"))
@@ -845,9 +846,10 @@ def _ask(run: _Decision, policy: Mapping, revision: str, evaluator: Mapping, sou
 
     available = _availability(routing_policy, revision)  # one snapshot under exactly this revision
     paid = _paid(run.task, policy["options"])  # at a reached global limit, a model known to be paid is not offered
+    unpaid = _PAID.replace("total budget is spent", limit_spent())
     options = []
     for option in policy["options"]:
-        why = "Not confirmed now." if available.get(option["id"]) is not True else _PAID if option["id"] in paid else ""
+        why = "Not confirmed now." if available.get(option["id"]) is not True else unpaid if option["id"] in paid else ""
         options.append({**option, "available": not why, "reason": why})
     default = next(option for option in options if option["id"] == policy["default"])
     request = {**dict(getattr(sources, "request", None) or {}), "schema": MODEL_ROUTE_SCHEMA, "rules": policy["rules"],
@@ -887,7 +889,7 @@ def _ask(run: _Decision, policy: Mapping, revision: str, evaluator: Mapping, sou
     if not approval:  # its agreement is gone since: no other model takes its place
         return run.halt("consent", "lead")
     if answer is None:  # at a reached limit a paid default is no choice of the router's: the ordinary carrier runs
-        return (run.fallback(_WORDS["paid_default"]) if _paid(run.task, (default,))
+        return (run.fallback(_WORDS["paid_default"].replace("total budget is spent", limit_spent())) if _paid(run.task, (default,))
                 else run.settle(chosen, "default", _WORDS["abstained"], approval))
     return run.settle(chosen, "selected", answer["reason"], approval)
 

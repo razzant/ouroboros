@@ -405,6 +405,35 @@ test('healthy same-SHA probes reconnect in place; the fuse reloads exactly on th
     }
 });
 
+test('the healing reload waits while a setup form stands; a page that changed does not', async () => {
+    let standing = true;
+    const env = installEnv([{ body: { sha: 'abc' } }]);
+    const real = globalThis.document;
+    globalThis.document = { ...real, querySelector: (selector) => (selector === '.onboarding-frame' && standing ? {} : real?.querySelector?.(selector) ?? null) };
+    const ws = new WS('ws://unused');
+    try {
+        ws._wasConnected = true;
+        ws._lastSha = 'abc';
+        ws._recoveryHealthyProbes = RECOVERY_HEALTHY_PROBE_LIMIT;
+        ws._scheduleUiRecovery('socket-disconnect', 0);
+        await waitFor(() => env.fetchCalls() >= 1 && ws._recoveryHealthyProbes > RECOVERY_HEALTHY_PROBE_LIMIT, 'a healthy probe');
+        assert.deepEqual(env.replaced, [], 'the typed form stays');
+        standing = false;
+        ws._clearUiRecoveryTimer();
+        ws._scheduleUiRecovery('socket-disconnect', 0);
+        await waitFor(() => env.replaced.length === 1, 'the reload once the form is gone');
+        standing = true;
+        env.replaced.length = 0;
+        ws._lastSha = 'old';
+        ws._clearUiRecoveryTimer();
+        ws._scheduleUiRecovery('socket-disconnect', 0);
+        await waitFor(() => env.replaced.length === 1, 'a changed page is taken at once');
+    } finally {
+        await teardown(ws);
+        globalThis.document = real;
+    }
+});
+
 test('a failed probe resets the consecutive healthy count', async () => {
     const env = installEnv([
         { body: { sha: 'abc' } },

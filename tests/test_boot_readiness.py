@@ -1080,9 +1080,10 @@ class _FakeManagers:
         self.namespace = SimpleNamespace
 
 
-@pytest.mark.parametrize("custody_fails", [False, True])
+@pytest.mark.parametrize("custody_fails", [False, True, "missing-session"])
 def test_manager_custody_precedes_a_refused_queue_rpc(tmp_path, monkeypatch, fresh_bus, caplog, custody_fails):
-    """A started manager has custody before Queue can fail; a refused ledger write remains explicit and fail-soft."""
+    """A manager writes its own ledger row, under its server's session, before Queue can fail; a refused write remains
+    explicit and fail-soft."""
     from ouroboros import process_custody
     from supervisor import event_observation
 
@@ -1090,9 +1091,9 @@ def test_manager_custody_precedes_a_refused_queue_rpc(tmp_path, monkeypatch, fre
     start = fakes.Manager.start
     records = []
 
-    def started(manager, **kwargs):
-        start(manager, **kwargs)
-        manager._process.pid = 4242  # synthetic identity, only the recorder below sees it
+    def started(manager, *, initializer, initargs):
+        start(manager)
+        initializer(*initargs)  # ``BaseManager`` runs it in the new process before ``start`` returns
 
     def record(root, **kwargs):
         fakes.calls.append("custody:0")
@@ -1100,13 +1101,22 @@ def test_manager_custody_precedes_a_refused_queue_rpc(tmp_path, monkeypatch, fre
         if custody_fails:
             raise OSError("ledger refused")
 
+    if custody_fails == "missing-session":
+        monkeypatch.setattr(fresh_bus, "_current_custody_session_id", lambda: "")
     monkeypatch.setattr(fakes.Manager, "start", started)
     monkeypatch.setattr(event_observation, "EventQueueManager", fakes.Manager)
+    monkeypatch.setattr(fresh_bus, "_ignore_stop_signals", lambda: fakes.calls.append("ignores stops:0"))
+    monkeypatch.setattr(process_custody, "adopt_session_id", lambda value: fakes.calls.append(f"session:{value}"))
     monkeypatch.setattr(process_custody, "record_process", record)
     with pytest.raises(OSError, match="queue RPC failed"):
         fresh_bus.get_event_q(drive_root=tmp_path)
-    assert fakes.calls == ["construct:0", "start:0", "custody:0", "queue:0"]
-    assert records == [(tmp_path, {"pid": 4242, "cmd": "multiprocessing SyncManager",
+    if custody_fails == "missing-session":
+        assert fakes.calls == ["construct:0", "start:0", "ignores stops:0", "queue:0"]
+        assert not records and "Failed to custody-track event queue manager" in caplog.text
+        return
+    assert fakes.calls == ["construct:0", "start:0", "ignores stops:0",
+                           f"session:{process_custody.current_custody_session_id()}", "custody:0", "queue:0"]
+    assert records == [(tmp_path, {"pid": os.getpid(), "cmd": "multiprocessing SyncManager",
                                   "purpose": "supervisor_event_queue_manager", "scope": "session",
                                   "reap_process_group": False})]
     assert ("Failed to custody-track event queue manager" in caplog.text) is custody_fails
@@ -1572,7 +1582,7 @@ def test_a_successful_queue_retry_still_obeys_stops_before_apply_and_spawn(tmp_p
     monkeypatch.setattr(workers, "spawn_workers", lambda: spawned.append({task["id"] for task in workers.PENDING}))
     monkeypatch.setattr(workers, "kill_workers", lambda **_kw: rec.stop.set() if stop_at == "after_apply" else None)
     monkeypatch.setattr(server, "_run_startup_task_recovery", lambda *_a, **_kw: dict(unresolved=[], protected=[], errors=[]))
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: set())
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: {})
     for name in ("_start_preparation_generation", "_startup_environment_review_notice", "publish_supervisor_load"):
         monkeypatch.setattr(server, name, lambda *_a, **_kw: None)
     for name in ("start_queue_writer", "stop_queue_writer", "tick_publisher_started"):

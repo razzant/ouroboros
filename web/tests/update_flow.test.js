@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { apiClient, updateStrategyForPlan } from '../modules/api_client.js';
-import { bindUpdateRefreshEvents, heldStatusOutranks, updateAttemptView, updatePillDetail, updatePillText, updateReadTicket, verifiedUpdatePlan } from '../modules/update_status.js';
+import { bindUpdateRefreshEvents, heldStatusOutranks, shareStatusRead, updateAttemptView, updatePillDetail, updatePillText, updateReadTicket, verifiedUpdatePlan } from '../modules/update_status.js';
 import {
     applyFailureText,
     initUpdates,
@@ -13,7 +13,7 @@ import {
     statusReadFailed,
 } from '../modules/updates.js';
 import { sayUnsavedCheck } from '../modules/update_announcement.js';
-import { unsavedRequestWords, updateOverReview } from '../modules/update_letter_view.js';
+import { conflictHistoryHtml, unsavedRequestWords, updateOverReview } from '../modules/update_letter_view.js';
 import { hostLivePage, settingsShows } from '../modules/live_pages.js';
 import { openAddSourceDialog } from '../modules/skill_dialogs.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -83,7 +83,7 @@ test('ordinary update selects clean or assisted merge without recovery replaceme
     const source = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
     const ordinary = source.slice(
         source.indexOf('async function applyUpdate()'),
-        source.indexOf('async function replaceWithOfficial()'),
+        source.indexOf('async function replaceWithOfficial('),
     );
     assert.doesNotMatch(ordinary, /['"]replace['"]/);
     assert.doesNotMatch(ordinary, /updateApply\(['"]stash['"]/);
@@ -102,7 +102,7 @@ test('update apply sends exact preflight pins and recovery confirmation only whe
     const calls = [];
     globalThis.fetch = async (url, init) => {
         calls.push({ url, init, body: JSON.parse(init.body) });
-        return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+        return { ok: true, status: 200, json: async () => ({ status: 'ok', restarting: true }) };
     };
     try {
         const plan = { base_sha: 'base123', target_sha: 'target456' };
@@ -247,6 +247,146 @@ for (const [name, [read, button]] of Object.entries(LATE_QUESTIONS)) {
     });
 }
 
+test('a newer read on the same channel can withdraw a conflict or either Replace question, including during preflight', async (t) => {
+    const { mount, ws, window, document, routes, calls } = setup(t);
+    const reply = data => ({ ok: true, status: 200, json: async () => structuredClone(data) });
+    const settle = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
+    const offer = { managed: true, update_channel: 'stable', check_ok: true, available: true, current_sha: 'a', latest_sha: 'b' };
+    const merge_plan = { available: true, kind: 'conflicting', base_sha: 'a', target_sha: 'b', local_dirty_count: 0 };
+    let status = offer, answer;
+    routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+    routes.set('/api/update/status', () => reply(status));
+    routes.set('/api/update/preflight', () => new Promise(resolve => { answer = () => resolve(reply({ merge_plan })); }));
+    routes.set('/api/update/remote-impact?target=b', reply({ supported: true }));
+    initUpdates({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'updates' } });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+    await settle();
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    const primary = mount.querySelector('#btn-update-primary'), direct = mount.querySelector('#btn-update-replace');
+    const share = facts => { status = { ...offer, ...facts }; shareStatusRead(status, updateReadTicket(), 'home'); };
+    for (const [when, facts] of [
+        ['reading', { current_sha: 'moved' }], ['conflict', { managed_by_deployment: 'Managed elsewhere' }],
+        ['second', { update_tx: { active: true, phase: 'assisted_resolution' } }], ['second', { latest_sha: 'newer' }],
+        ['second', { warnings: ['managed_updates_unavailable'] }], ['direct', { warnings: ['managed_updates_unavailable'] }],
+    ]) {
+        const done = (when === 'direct' ? direct : primary).fire('click');
+        await settle();
+        if (when === 'reading') share(facts);
+        answer();
+        await settle();
+        if (when === 'second') {
+            const first = dialog();
+            await first.parentElement.fire('click', { target: first.querySelector('[data-confirm-alternative]') });
+            await settle();
+            assert.equal(dialog().querySelector('[data-confirm-ok]').textContent, 'Replace checkout');
+        }
+        if (when !== 'reading') {
+            assert.ok(dialog(), when);
+            share(facts);
+        }
+        await settle();
+        assert.equal(dialog(), null, when);
+        await done;
+        if (facts.warnings) assert.ok(direct.disabled, 'the Recovery gate remains shut after the latch clears');
+        share({});
+        assert.deepEqual([primary.disabled, direct.disabled, calls.includes('/api/update/apply')], [false, false, false]);
+    }
+
+    // A late reconnect answer cannot revive a cancelled question. Losing that answer must
+    // retire even a pinned Replace, without a second read hiding the failed one.
+    for (const pinned of [false, true]) {
+        const pressed = primary.fire('click');
+        await settle();
+        answer();
+        await settle();
+        if (pinned) {
+            await dialog().parentElement.fire('click', { target: dialog().querySelector('[data-confirm-alternative]') });
+            await settle();
+        }
+        const read = Promise.withResolvers();
+        routes.set('/api/update/status', () => read.promise);
+        calls.length = 0;
+        ws.emit('open', { previouslyConnected: true });
+        const cancel = dialog().querySelector('[data-confirm-cancel]');
+        assert.equal(cancel.disabled, false);
+        if (pinned) read.reject(new TypeError('Load failed'));
+        else {
+            await dialog().parentElement.fire('click', { target: cancel });
+            assert.equal(dialog(), null);
+            read.resolve(reply(offer));
+        }
+        await pressed;
+        await settle();
+        assert.equal(dialog(), null);
+        assert.equal(direct.disabled, pinned);
+        assert.deepEqual(calls, ['/api/update/status']);
+    }
+});
+
+test('an unusable Apply reply never announces a restart or repeats the request; a refusal keeps its reason', async (t) => {
+    const { mount, ws, window, document, routes, calls, toasts } = setup(t);
+    const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const offer = { managed: true, update_channel: 'stable', check_ok: true, available: true, current_sha: 'a', latest_sha: 'b' };
+    const merge_plan = { available: true, kind: 'conflicting', base_sha: 'a', target_sha: 'b', local_dirty_count: 0 };
+    routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+    routes.set('/api/update/status', reply(offer));
+    routes.set('/api/update/preflight', new TypeError('Lost the preview'));
+    routes.set('/api/update/remote-impact?target=b', reply({ supported: true }));
+    initUpdates({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'updates' } });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+    await settle();
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    const press = async (selector) => {
+        await dialog().parentElement.fire('click', { target: dialog().querySelector(selector) });
+        await settle();
+    };
+    await mount.querySelector('#btn-update-primary').fire('click');
+    await settle();
+    assert.doesNotMatch(toasts().at(-1), /outcome unconfirmed/);
+    assert.ok(!calls.includes('/api/update/apply'));
+    routes.set('/api/update/preflight', reply({ merge_plan }));
+    const unreadable = status => ({ ok: status === 200, status, json: async () => JSON.parse('') });
+    const needsRestart = reply({ error: 'Merge failed', rolled_back: false, rollback: 'held',
+        restart_required: true, stash_note: 'Check your files.' }, 500);
+    for (const [strategy, answer, ...words] of [
+        ['replace', unreadable(200), 'Recovery outcome unconfirmed'],
+        ['replace', reply({}), 'Recovery outcome unconfirmed'],
+        ['replace', reply({ status: 'assisted_started' }), 'Recovery outcome unconfirmed'],
+        ['replace', reply({ status: 'ok', restarting: false }), 'Recovery outcome unconfirmed'],
+        ['replace', reply({ error: 'release moved', reason: 'release_moved' }, 409), 'release moved'],
+        ['replace', new TypeError('Failed to fetch'), 'Recovery outcome unconfirmed'],
+        ['replace', unreadable(502), 'Recovery outcome unconfirmed'],
+        ['assisted', reply({ status: 'ok' }), 'Update outcome unconfirmed'],
+        ['assisted', new TypeError('Load failed'), 'Update outcome unconfirmed'],
+        ['auto_merge', reply({ error: 'Gateway timeout' }, 504), 'Update outcome unconfirmed'],
+        ['auto_merge', reply({ error: 'Git found conflicts. Check the update again and choose how to resolve them.',
+            outcome: 'not_applied', reason: 'assisted_confirmation_required', stash_note: 'Edits restored.' }, 409),
+            'Git found conflicts', 'Edits restored.'],
+        ['assisted', needsRestart, 'Merge failed', 'Check your files.'],
+    ]) {
+        merge_plan.kind = strategy === 'auto_merge' ? 'clean' : 'conflicting';
+        let posted;
+        routes.set('/api/update/apply', (_, init) => {
+            posted = JSON.parse(init.body);
+            if (answer instanceof Error) throw answer;
+            return answer;
+        });
+        mount.querySelector('#btn-update-primary').fire('click');
+        await settle();
+        if (strategy === 'replace') await press('[data-confirm-alternative]');
+        calls.length = 0;
+        const before = toasts().length;
+        await press('[data-confirm-ok]');
+        assert.equal(posted.strategy, strategy);
+        assert.deepEqual(calls, ['/api/update/apply', '/api/update/status']);
+        assert.equal(toasts().length, before + 1);
+        for (const part of words) assert.ok(toasts().at(-1).includes(part), toasts().at(-1));
+        assert.doesNotMatch(toasts().at(-1), /Restart requested|assisted_confirmation_required/);
+        assert.equal(mount.querySelector('#btn-update-replace').disabled, answer === needsRestart);
+    }
+});
+
 test('a commit, a computer, a task and an error on Updates never reach the translator; the words around them do', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const { mount, ws, window, document, routes, toasts } = setup(t);
@@ -305,6 +445,31 @@ test('a commit, a computer, a task and an error on Updates never reach the trans
         'Connected computers after this change', 'Claudexor {n} is serving now.', 'Rollback successful: {message}. Server is restarting...',
         'Last failure: {error}', 'A description of {range} was requested (task {task}).',
         'Ouroboros made it on this computer; {outcome}']) assert.ok(asked.includes(words), words);
+});
+
+test('conflict counts use translated templates while identical commit titles and both ids stay literal', (t) => {
+    const page = overlayPage(t, { entries: {
+        'Same title and author time only': { text: 'Совпадают только заголовок и время автора' },
+        'Files with conflicts: {n}': { text: 'Файлов с конфликтами: {n}' },
+        'Local commit matches in official history: {n}': { text: 'Совпадений с официальной историей: {n}' },
+        'Additional matches not shown: {n}': { text: 'Ещё совпадений вне списка: {n}' },
+    } });
+    const html = conflictHistoryHtml({ code_conflict_paths: ['a', 'b'], doc_conflict_paths: ['c'],
+        duplicate_local_commits: { scan: 'partial', omitted: 7, matches: [
+            { kind: 'subject_time', sha: 'facebeef', subject: 'Settings', official_sha: 'fee1dead' },
+            { kind: 'patch', sha: 'abcdabcd', subject: 'Rename Quill project' },
+            { kind: 'patch', sha: 'abcdef12', subject: 'Files with conflicts: 3' },
+        ] } });
+    const history = page.draw(html);
+    for (const words of ['Файлов с конфликтами: 3', 'Совпадений с официальной историей: 10', 'Ещё совпадений вне списка: 7']) {
+        assert.ok(html.includes(words) && history.textContent.includes(words), words);
+    }
+    assert.match(history.textContent, /abcdef12\s+Files with conflicts: 3/);
+    assert.match(history.textContent, /Совпадают только заголовок и время автора/);
+    assert.match(history.textContent, /facebeef\s+Settings/);
+    assert.doesNotMatch(history.textContent, /Настройки/);
+    assert.deepEqual(page.asked().filter(key => /facebeef|fee1dead|abcdabcd|Quill/.test(key)), []);
+    assert.ok(page.asked().includes('Only part of the history could be compared.'));
 });
 
 test('the main pill says "Update", the word alone; the commit identity is its title (owner Q6=A, 21.11)', () => {
@@ -368,7 +533,7 @@ test('restart continuation and Replace gating are fail-closed in source', () => 
 
 test('Replace carries an in-flight latch that render respects across re-renders', () => {
     const src = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
-    assert.match(src, /replaceBtn\.disabled = replaceInFlight \|\| statusReadFailed/);
+    assert.match(src, /replaceBtn\.disabled = replaceInFlight \|\| recoveryBlocked\(verdict\)/);
     // The latch opens before the preflight request and closes in finally.
     const fn = src.slice(src.indexOf('async function replaceWithOfficial'));
     const body = fn.slice(0, fn.indexOf('async function', 10));
@@ -384,6 +549,7 @@ test('Replace outcomes say a restart was requested, never that the version alrea
     assert.deepEqual(toasts, [
         'Recovery needs a restart that could not be requested. Restart Ouroboros to finish.',
         'Restart requested to finish recovery with the official version.',
+        'Recovery outcome unconfirmed. Checking update status.',
         'Recovery failed: {error}',
     ]);
     assert.ok(toasts.every((text) => !/restored|landed/i.test(text)));

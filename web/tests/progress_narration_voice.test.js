@@ -294,7 +294,7 @@ test('live and replay: reasoning joins the timeline while the spoken line and ti
 function expandedRowText(f, id, row, rendered) {
     const nodes = (node) => [node, ...(node?.children || []).flatMap(nodes)];
     const timeline = nodes(f.card(id)).find((n) => n.listeners?.has('click') && n.classList?.contains('chat-live-timeline'));
-    const target = { closest: (sel) => (sel.includes('.chat-live-line') ? row : null) };
+    const target = { closest: (sel) => (sel === '.chat-live-line.expandable' ? row : null) };
     timeline.listeners.get('click')[0]({ target, stopPropagation() {} });
     return rendered().filter((html) => html.includes('data-expanded="1"')).at(-1);
 }

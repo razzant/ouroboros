@@ -303,8 +303,8 @@ def claimed_start_request(
     claim refusal; a stale competing claim never writes START_REQUESTED.
     With the start's ``gateway`` the row is claimed while the registration it
     adopted is held (``delegate_registration_policy.registration_held``), inside
-    that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start
-    (never a replay), so that registration's refusal is its definite nonstart (``_first_start_fate``).
+    that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start,
+    never a replay to deny (``_replay_denied``).
     """
     from ouroboros.delegate_registration_policy import registration_held
     from ouroboros.execution_domain import is_work_ref, request_paths_refusal
@@ -331,8 +331,7 @@ def claimed_start_request(
                 from ouroboros.delegate_continuation import snapshot_handover
                 if refusal := locks.enter_context(snapshot_handover(drive, request_row)):
                     return False, refusal
-            if refusal := locks.enter_context(registration_held(drive, gateway, request_row, registration_resolution,
-                                                                first_start)):
+            if refusal := locks.enter_context(registration_held(drive, gateway, request_row, registration_resolution)):
                 return False, refusal
             return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id, after_initial_refusal)
     except BillingAuthorityUnavailable as exc:

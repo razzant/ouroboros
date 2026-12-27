@@ -435,7 +435,8 @@ def _close_publication(root: pathlib.Path, name: str, generation: dict) -> Dict[
     if folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
         return {**kept, "publication_cleanup": "unconfirmed"}
     lock = folder / "attach.lock"
-    held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
+    held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8,
+                                       recover_released=True)
     if held is None:
         return {**kept, "publication_cleanup": "lock_unavailable"}
     try:

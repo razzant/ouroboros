@@ -336,13 +336,13 @@ def test_startup_recovery_waits_for_the_publication_before_its_first_write(tmp_p
     monkeypatch.setattr(store_switch, "wait_ready", lambda root, timeout=None: order.append(("wait", root)) or {"status": "published"})
     monkeypatch.setattr(server_maintenance, "_startup_live_task_ids",
                         lambda root, **kw: order.append(("read", root)) or (_ for _ in ()).throw(RuntimeError("stop here")))
-    report = server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=False, prior_worker_pids=set())
+    report = server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=False, prior_worker_pids={})
     assert order == [("wait", tmp_path), ("read", tmp_path)]
     assert report["errors"] == ["startup_ownership_unconfirmed: RuntimeError"]
     assert server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=True)["errors"] == []
     assert order == [("wait", tmp_path), ("read", tmp_path)]  # the skipped live-data path waits on nothing
     monkeypatch.setattr(store_switch, "wait_ready", lambda root, timeout=None: {"status": "failed", "error": "x"})
-    report = server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=False, prior_worker_pids=set())
+    report = server_maintenance._run_startup_task_recovery(tmp_path, REPO, skip_live_data=False, prior_worker_pids={})
     assert report["errors"] == ["store_not_published"] and order[-1] == ("read", tmp_path)  # deferred: no read, no write
 
 

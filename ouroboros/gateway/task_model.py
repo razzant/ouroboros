@@ -58,6 +58,8 @@ async def api_task_model(request: Request) -> JSONResponse:
             # The act carries the confirmed recipient; keep always pins the sampled fallback route.
             if recipient:
                 body = {**body, "recipient": recipient}
+                if answer and answer.get("media_scope") == "work":
+                    body["_media_on_existing_model"] = True
             if expected is not None:
                 body = {**body, "_expected_keep": expected}
         result = await asyncio.to_thread(request_model, task_id, body)

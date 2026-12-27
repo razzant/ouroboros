@@ -87,8 +87,25 @@ def _image_part(block: Mapping[str, Any]) -> Dict[str, Any]:
     return {"type": "input_image", "image_url": url, **({"detail": detail} if detail else {})}
 
 
+def _original_part(block: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """The input item of a canonical audio or PDF original (``tools/vision_media.media_part``) this API documents a
+    form for (``vision_image_limits.wire_carries``, with the sources), else None. A PDF asks for ``detail`` high: its
+    pages reach the model as images, and ``auto`` is ``low`` on models before GPT-5.6."""
+    from ouroboros.media_wire import part_media
+    from ouroboros.vision_image_limits import wire_carries
+
+    kind, mime = part_media(block)
+    if not kind or not wire_carries("OpenAI Responses", kind, mime):
+        return None
+    if kind == "audio":
+        return {"type": "input_audio", "audio_url": f"data:{mime};base64,{block['input_audio']['data']}"}
+    return {"type": "input_file", "filename": block["file"].get("filename") or "document.pdf",
+            "file_data": block["file"]["file_data"], "detail": "high"}
+
+
 def _content_parts(content: Any) -> Any:
-    """One input message's or tool result's content: text as written, images with their bytes and detail."""
+    """One input message's or tool result's content: text as written, images with their bytes and detail, an audio or
+    PDF original in this API's own form."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -105,6 +122,8 @@ def _content_parts(content: Any) -> Any:
             parts.append({"type": "input_text", "text": str(block.get("text") or "")})
         elif kind in _IMAGE_TYPES or kind == "input_image":
             parts.append(_image_part(block))
+        elif isinstance(block, Mapping) and (original := _original_part(block)):
+            parts.append(original)
         else:
             raise ResponsesProjectionError(f"content part {kind or type(block).__name__!r} has no Responses input form")
     return parts

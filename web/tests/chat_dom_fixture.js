@@ -1,6 +1,6 @@
 import { backrefs } from './dom_backrefs.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
-import { domDouble } from './dom_double.js';
+import { createDatasetProxy, domDouble, matchSelector } from './dom_double.js';
 
 // The proven data profile a core-served document names before the chat mounts (server_web.chat_preview_scope):
 // the saved preview keys its rooms by this fact, so a test document that never says it opens cold.
@@ -11,13 +11,22 @@ export const roomKey = (base, chatId = 1) => (chatId === 1 ? `${base}:${PREVIEW_
 
 export class ClassList {
     constructor(node) { this.node = node; this.names = new Set(); }
-    add(...names) { names.forEach((name) => this.names.add(name)); this.sync(); }
-    remove(...names) { names.forEach((name) => this.names.delete(name)); this.sync(); }
+    add(...names) {
+        if (!names.length) return;
+        names.forEach((name) => this.names.add(name));
+        this.sync();
+    }
+    remove(...names) {
+        let changed = false;
+        for (const name of names) if (this.names.delete(name)) changed = true;
+        if (changed) this.sync();
+    }
     contains(name) { return this.names.has(name); }
     toggle(name, force) {
         const enabled = force === undefined ? !this.names.has(name) : Boolean(force);
+        const had = this.names.has(name);
         if (enabled) this.names.add(name); else this.names.delete(name);
-        this.sync();
+        if (enabled !== had) this.sync();
         return enabled;
     }
     sync() { this.node._className = [...this.names].join(' '); }
@@ -29,6 +38,8 @@ export class TextStub {
         backrefs(this, ['parentNode', 'parentElement']);  // insertBefore/removeChild assign them on any node
         this.nodeType = 3; this.data = String(data); this.children = []; this.dataset = {};
     }
+    get nodeValue() { return this.data; }
+    set nodeValue(value) { this.data = String(value ?? ''); }
     get textContent() { return this.data; }
     set textContent(value) { this.data = String(value ?? ''); }
     get classList() { return { contains: () => false }; }
@@ -89,7 +100,7 @@ export class ElementStub {
                 if (index > 0) stack.length = index;
                 continue;
             }
-            const node = new ElementStub(match[2], this.ownerDocument);
+            const node = this.ownerDocument.createElement(match[2]);
             const attrs = match[3];
             const idMatch = attrs.match(/\sid="([^"]+)"/i);
             if (idMatch) node.id = idMatch[1];
@@ -118,7 +129,12 @@ export class ElementStub {
     getAttribute(name) { return this.attributes.get(name) || ''; }
     removeAttribute(name) { this.attributes.delete(name); }
     hasAttribute(name) { return this.attributes.has(name); }
-    toggleAttribute(name, force = !this.hasAttribute(name)) { if (force) this.setAttribute(name, ''); else this.removeAttribute(name); return Boolean(force); }
+    toggleAttribute(name, force) {
+        const on = force === undefined ? !this.hasAttribute(name) : Boolean(force);
+        if (on) { if (!this.hasAttribute(name)) this.setAttribute(name, ''); }
+        else this.removeAttribute(name);
+        return on;
+    }
     scrollTo({ top }) { this.scrollTop = top; }
     appendChild(node) { return this.insertBefore(node, null); }
     // As in a browser, each string becomes one text node, mounted in the given order.
@@ -295,51 +311,75 @@ function includeTimelineText(document) {
     const { doc } = domDouble({ parseHtml: true });
     const create = document.createElement;
     const html = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'innerHTML');
-    function copy(source) {
-        const node = create(source.tagName);
-        node.className = source.className;
-        node.hidden = source.hidden;
-        // The keyed painter reconciles attributes on the existing node. Reflect data-* in
-        // dataset just as a browser does, including markup parsed into the next line.
-        const dataKey = (name) => name.startsWith('data-')
-            ? name.slice(5).replace(/-([a-z])/g, (_all, char) => char.toUpperCase()) : '';
+    const normAttr = (name) => String(name).toLowerCase();
+    const descendants = (root) => root.children.filter((child) => child.nodeType !== 3)
+        .flatMap((child) => [child, ...descendants(child)]);
+    function bindNode(node) {
+        node.dataset = createDatasetProxy(node.attributes);
+        node.classList.sync = () => { node.attributes.set('class', [...node.classList.names].join(' ')); };
+        // The keyed painter reconciles attributes on the existing node. Reflect class, boolean flags,
+        // id and data-* in one attributes store, just as a browser does.
         node.setAttribute = (name, value) => {
-            ElementStub.prototype.setAttribute.call(node, name, value);
-            if (name === 'class') node.className = value;
-            const key = dataKey(name);
-            if (key) node.dataset[key] = String(value);
+            const key = normAttr(name);
+            if (key === 'class') {
+                const text = String(value ?? '');
+                node.classList.names = new Set(text.split(/\s+/).filter(Boolean));
+                node.attributes.set('class', text);
+                return;
+            }
+            node.attributes.set(key, String(value));
         };
+        node.getAttribute = (name) => node.attributes.get(normAttr(name)) ?? null;
+        node.hasAttribute = (name) => node.attributes.has(normAttr(name));
         node.removeAttribute = (name) => {
-            ElementStub.prototype.removeAttribute.call(node, name);
-            if (name === 'class') node.className = '';
-            const key = dataKey(name);
-            if (key) delete node.dataset[key];
+            const key = normAttr(name);
+            node.attributes.delete(key);
+            if (key === 'class') node.classList.names.clear();
         };
-        for (const [key, value] of Object.entries(source.dataset)) {
-            node.setAttribute(`data-${key.replace(/[A-Z]/g, char => `-${char.toLowerCase()}`)}`, value);
-        }
-        for (const [key, value] of source.attrs) node.setAttribute(key, value);
-        node.setAttribute('class', source.className);
-        node.matches = selector => source.matches(selector);
-        node.closest = selector => node.matches(selector) ? node : node.parentNode?.closest?.(selector);
+        node.toggleAttribute = (name, force) => {
+            const key = normAttr(name);
+            const on = force === undefined ? !node.hasAttribute(key) : Boolean(force);
+            if (on) { if (!node.hasAttribute(key)) node.setAttribute(key, ''); }
+            else node.removeAttribute(key);
+            return on;
+        };
+        node.matches = (selector, scope = node) => matchSelector(node, selector, scope);
+        node.closest = (selector, scope = node) => {
+            for (let cur = node; cur; cur = cur.parentElement) if (matchSelector(cur, selector, scope)) return cur;
+            return null;
+        };
+        node.querySelectorAll = (selector) => descendants(node).filter((child) => matchSelector(child, selector, node));
+        node.querySelector = (selector) => node.querySelectorAll(selector)[0] || null;
         node.attributes[Symbol.iterator] = function* () { for (const [name, value] of this.entries()) yield { name, value }; };
         Object.defineProperties(node, {
-            nodeType: { value: 1 },
-            nodeName: { value: node.tagName },
+            nodeType: { configurable: true, value: 1 },
+            nodeName: { configurable: true, value: node.tagName },
+            localName: { configurable: true, value: node.tagName.toLowerCase() },
+            hidden: { configurable: true, get: () => node.attributes.has('hidden'),
+                set: (value) => { if (value) node.attributes.set('hidden', ''); else node.attributes.delete('hidden'); } },
+            disabled: { configurable: true, get: () => node.attributes.has('disabled'),
+                set: (value) => { if (value) node.attributes.set('disabled', ''); else node.attributes.delete('disabled'); } },
+            id: { configurable: true, get: () => node.attributes.get('id') ?? '',
+                set: (value) => { node.attributes.set('id', String(value)); } },
+            className: { configurable: true, get: () => node.attributes.get('class') ?? '',
+                set: (value) => { node.setAttribute('class', value); } },
+        });
+        return node;
+    }
+    function copy(source) {
+        const node = bindNode(create(source.tagName));
+        for (const [key, value] of source.attrs) node.setAttribute(key, value);
+        Object.defineProperties(node, {
             outerHTML: { get: () => JSON.stringify([node.tagName, node.className, node.dataset, [...node.attributes],
                 node.childNodes.map(child => child.outerHTML ?? child.nodeValue)]) },
-            textContent: { get: () => node.childNodes.map(child => child.textContent).join('') },
+            textContent: { configurable: true, get: () => node.childNodes.map(child => child.textContent).join('') },
         });
-        if (source._text) {
-            const text = document.createTextNode(source._text);
-            Object.defineProperty(text, 'nodeValue', { get: () => text.data, set: value => { text.data = value; } });
-            node.appendChild(text);
-        }
+        if (source._text) node.appendChild(document.createTextNode(source._text));
         node.append(...source.children.map(copy));
         return node;
     }
     document.createElement = tag => {
-        const el = create(tag);
+        const el = bindNode(create(tag));
         Object.defineProperty(el, 'innerHTML', { ...html, set(source) {
             if (!/^\s*<div\b[^>]*\bclass="chat-live-line(?:\s|")/.test(source)) return html.set.call(this, source);
             const box = doc.createElement('div');

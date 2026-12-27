@@ -221,15 +221,13 @@ def test_publication_failures_after_the_durable_write_never_undo_the_cancellatio
     from ouroboros.task_results import load_task_result
     import supervisor.queue as q
     from supervisor import workers
+    from tests.worker_pool_support import double_tree_kill
 
     _isolate_queue(monkeypatch, tmp_path, [])
     worker, state = _fake_worker("post-boundary")
     _install_worker(monkeypatch, worker)
     monkeypatch.setattr(q, "RUNNING", {"post-boundary": {"task": {"id": "post-boundary"}}}, raising=False)
-    monkeypatch.setattr(
-        "ouroboros.platform_layer.kill_pid_tree",
-        lambda *a, **k: state.__setitem__("alive", False),
-    )
+    double_tree_kill(monkeypatch, lambda *a, **k: state.__setitem__("alive", False))
 
     def _boom(*a, **k):
         raise RuntimeError("publication surface down")

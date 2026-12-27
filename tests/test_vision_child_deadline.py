@@ -6,7 +6,6 @@ memory, sockets refused) or engine gateway, its wall clock and its price lookup 
 process: no parent context reaches it except its serialized payload.
 """
 import contextlib
-import itertools
 import json
 import queue
 import time
@@ -72,8 +71,17 @@ def _install_child(spec_path):
         return result
 
     observability.persist_physical_candidate = recorded
-    if spec["control"]:  # a readable control refuses the send, as an owner Pause's fence does
-        model_wait.dispatch_control_reason = lambda *a, **k: spec["control"]
+    if spec["control"] == "owner_pause":
+        from ouroboros.owner_pause import install_fence
+
+        mark_dispatched = ua.mark_dispatched
+
+        def pause_before_claim(reservation, **kwargs):
+            # Preparation (including any upload) is complete. The real claim must now refuse the send.
+            install_fence(reservation.drive_root, reservation.scope.root_task_id, request_id="pause-before-claim")
+            return mark_dispatched(reservation, **kwargs)
+
+        ua.mark_dispatched = pause_before_claim
     if spec["gateway"]:
         publish = vision_process._private_json
 
@@ -138,6 +146,7 @@ def _events(path):
 
 @pytest.fixture
 def vlm(tmp_path, monkeypatch):
+    from ouroboros.task_results import write_task_result
     from ouroboros.tools import shell
 
     data, events, spec = tmp_path / "data", tmp_path / "events.jsonl", tmp_path / "child.json"
@@ -171,6 +180,7 @@ def vlm(tmp_path, monkeypatch):
                                     "control": "", "failure": "", **child}), encoding="utf-8")
 
     def call(*, deadline=None, model=MODEL, tool=vision._vlm_query, **child):
+        write_task_result(data, "image-task", "running", root_task_id="image-task")
         prepare_child(model=model, **child)
         ctx = SimpleNamespace(task_id="image-task", task_metadata={"deadline_at": at(deadline)} if deadline else {},
                               event_queue=None, task_attempt=None, _accumulated_usage=None, current_task_type="task",
@@ -293,8 +303,8 @@ def test_a_child_starting_just_past_that_window_sends_nothing(vlm, slow_parent, 
 @pytest.mark.parametrize("owned,spent,capture,ledger,gateway", [
     # Start-up alone outlasts the window: nothing is reserved or uploaded.
     (False, {"child_start": NOW + 130}, None, [], []),
-    # Recording its candidate spends the rest: the claim refuses and the reservation is released.
-    (False, {"child_start": NOW + 5, "recording_sec": 120}, "released", ["released"], ["upload"]),
+    # Recording its candidate spends the rest: nothing is uploaded any more and the reservation is released.
+    (False, {"child_start": NOW + 5, "recording_sec": 120}, "released", ["released"], []),
     # The owner boundary is a separate witness; after the claim the custody receipt spends the window.
     (True, {"child_start": NOW + 5, "claim_sec": 120}, "released", ["released"], ["upload"]),
 ], ids=["startup-bare", "recording-bare", "before-create-owner"])
@@ -398,10 +408,18 @@ def on_the_task_rail(error, root, monkeypatch):
 
 def test_the_task_owners_own_deadline_control_keeps_its_rail(vlm, monkeypatch):
     """Same word, other owner: the task's deadline reaches the child as its parent's control and ends the task there."""
-    with model_wait.task_model_wait_scope(task={"id": "image-task"}, drive_root=vlm.data, event_queue=None,
-                                          worker_slot_held=False) as owner:
-        reads = itertools.count()  # the waiter's first read admits the call; its watcher's next one sees the deadline
-        monkeypatch.setattr(owner, "control_reason", lambda **_k: None if next(reads) == 0 else "deadline")
+    from ouroboros.tools import vision_process
+
+    run_child = vision_process.run_vision_child
+
+    def start_at_deadline(**kwargs):
+        # The parent admitted the call. Its watcher sees the task deadline while the child still has time.
+        monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(DEADLINE, timezone.utc))
+        return run_child(**kwargs)
+
+    monkeypatch.setattr(vision_process, "run_vision_child", start_at_deadline)
+    with model_wait.task_model_wait_scope(task={"id": "image-task", "deadline_at": at(DEADLINE)},
+                                          drive_root=vlm.data, event_queue=None, worker_slot_held=False):
         with pytest.raises(ModelWaitInterrupted) as interrupted:
             vlm.call(model=SUBSCRIPTION, deadline=DEADLINE, child_start=NOW + 5)
     terminal = vlm.state["terminals"][0]
@@ -413,7 +431,7 @@ def test_the_task_owners_own_deadline_control_keeps_its_rail(vlm, monkeypatch):
 
 
 def test_another_typed_refusal_crosses_with_its_own_reason(vlm):
-    """With no bound or wait owner its reservation takes no control check: the claim refuses, then releases it."""
+    """Pause after the upload refuses the claim. The child releases its reservation and reports the control."""
     with pytest.raises(ModelWaitInterrupted) as refused:
         vlm.call(model=SUBSCRIPTION, control="owner_pause")
     assert refused.value.control_reason == "owner_pause" and vlm.state["terminals"][0]["kind"] == "interrupted"

@@ -589,8 +589,10 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         metadata.remember_handshake(self, body)
         return body
 
-    def agent_capabilities(self, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+    def agent_capabilities(self, *, timeout_sec: Optional[float] = None,
+                           include_attachment_input_limits: bool = False) -> Dict[str, Any]:
         body = self._request("GET", "/v2/agent-capabilities",
+                             **({"headers": metadata.ATTACHMENT_INPUT_LIMITS} if include_attachment_input_limits else {}),
                              **({"timeout_sec": timeout_sec} if timeout_sec is not None else {}))
         return body if isinstance(body, dict) else {}
 
@@ -636,11 +638,15 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     # waiting, billing and explicit acknowledgement. The engine owns account
     # choice; this client preserves the caller's Auto/pin request verbatim.
 
-    def list_model_sources(self, *, view: Optional[str] = None, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+    def list_model_sources(self, *, view: Optional[str] = None, timeout_sec: Optional[float] = None,
+                           include_input_classes: bool = False) -> Dict[str, Any]:
         """Return the engine's opaque source ids and credential-harness bindings."""
         path = "/v2/model-sources"
-        if view is not None:
-            path += "?" + urlencode({"view": view})
+        query = {"view": view} if view is not None else {}
+        if include_input_classes:
+            query["includeInputClasses"] = "true"
+        if query:
+            path += "?" + urlencode(query)
         return _model_object(self._request("GET", path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {})))
 
     def list_source_models(self, source: str,
@@ -812,7 +818,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             json_body=control,
         ), operation_id)
 
-    def harnesses(self) -> List[Dict[str, Any]]:
+    def harnesses(self, *, include_attachment_input_limits: bool = False) -> List[Dict[str, Any]]:
         """GET /v2/harnesses — per-harness status rows WITH the full manifest.
 
         The agent-capability catalog is a derived projection that deliberately
@@ -821,7 +827,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         these transport questions are asked here. The catalog's explicit
         ``inputLimits`` projection separately includes engine ASK framing.
         """
-        body = self._request("GET", "/v2/harnesses")
+        body = self._request("GET", "/v2/harnesses",
+                             **({"headers": metadata.ATTACHMENT_INPUT_LIMITS} if include_attachment_input_limits else {}))
         rows = body.get("harnesses") if isinstance(body, dict) else None
         return [row for row in (rows or []) if isinstance(row, dict)]
 

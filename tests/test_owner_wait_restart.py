@@ -59,7 +59,8 @@ def kill_inert(pid, **kwargs):
 def restart_case(tmp_path, monkeypatch):
     from supervisor import task_lifecycle, update_merge, worker_pool_lifecycle
 
-    monkeypatch.setattr(worker_pool_lifecycle, "kill_worker_tree", kill_inert)
+    for module in (workers, worker_pool_lifecycle):  # the pool's stop calls it by its own name
+        monkeypatch.setattr(module, "kill_worker_tree", kill_inert)
 
     pending, running = [], {}
     # The inert pool must not inherit a prior test's manager-backed event bus.

@@ -1356,13 +1356,14 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 restart_required: restartRequired,
                 runtime_mode: runtimeMode,
                 runtime_label: runtimeModeLabel(runtimeMode),
+                restart_offered: Boolean(result?.offeredAccess),
             }, targetOrigin);
             return;
         }
         if (window.pywebview?.api?.onboarding_finished) {
-            // Desktop setup window: the launcher owns both this window and the
-            // managed server process, so it closes the window and recycles the
-            // server itself instead of asking the owner to restart the app.
+            // An older desktop app's setup window: that launcher owns both this
+            // window and the managed server process, so it closes the window and
+            // recycles the server itself. A current app has no such method.
             window.pywebview.api.onboarding_finished({
                 ok: true,
                 restart_required: restartRequired,
@@ -1370,14 +1371,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             });
             return;
         }
-        // PLAIN BROWSER TAB. Nothing here owns the server process, so a receipt
-        // that says a restart is required cannot be discharged by navigating —
-        // and redirecting anyway drops the owner into an app running a runtime
-        // mode DIFFERENT from the one they just chose, with nothing on screen
-        // saying so. The other two shells each show this (the overlay's restart
-        // card, the launcher's own recycle); this one used to be the only place
-        // the flag was silently thrown away.
-        if (restartRequired) {
+        // PLAIN BROWSER TAB. The main page carries out the restart a first setup is
+        // offered (onboarding_overlay.js). Without the offer navigating cannot discharge
+        // it: the owner would land in an app running another Access than the one just
+        // chose, with nothing saying so.
+        if (restartRequired && !result.offeredAccess) {
             Object.assign(state, { saving: false, completedRestartMode: runtimeMode });
             render();
             return;
@@ -1466,7 +1464,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
         state.error = ready ? '' : agentsStep?.previewSaid || 'Reviewer assignments could not be prepared. Retry before saving.';
         if (ready) state.recoveryMain = mainBinding();
-        else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Skip agent defaults retry
+        else { // a failed recovery must not latch the wizard (no reload in the desktop window): keep Finish and the Skip agent defaults retry
             state.skipSubscriptionPresets = false;
             void agentsStep?.setSkipPresets(false);
         }

@@ -8,7 +8,7 @@ The queue and Stop are in §5.1, shutdown and Panic in §9. **Warm** means that 
 |---|---|---|---|---|
 | a wait of a call (quota, sign-in, key, connection) | the host, after a refusal | a repair the host sees, another route, my human's choice | is kept | keeps counting, except for spent quota |
 | my sleep | I | its condition, or my human's words | warm: kept; cold: given up | stops |
-| a pause for money | a spent limit | Resume | is given up | stops |
+| a pause for money | a spent limit | Resume; after the monthly limit also the new month or a raise | is given up | stops |
 | a technical pause | a record the host cannot read or save | the host's check, or Resume | is given up | stops |
 | a Pause of the tree | my human, or I with `pause_task` | Resume | is given up, or kept if reviewers finish in it | stops |
 | the next attempt after a crash or a restart | the host | nothing: the work runs again, or Resume (§5.1) | is assigned again | goes on with saved work or a limit of its own |
@@ -28,7 +28,7 @@ When a model refuses because quota is spent, a sign-in is needed or a connection
 - If my human clears the box for automatic return on the card, restored quota does not wake the role. A spent window of Kimi Code cannot be watched, so my human presses Retry or switches.
 - The wait lives in the process that made the call. After a restart the work sends its request again, and a new refusal opens a new card.
 
-**The clock of a task.** As a rule the narrower of the task's own limit (`execution_timeout_sec`) and the global ceiling (`OUROBOROS_TASK_ABS_CEILING_SEC`) applies. Four things stop this clock: quota proved spent, a Pause, a sleep and the queue before the first start. Tools and all other waits count. Time spent under a limit of its own never comes back: a retry, a Restart and a Continue carry it on, and a helper gets what is left. Under the ceiling alone, a Continue and a retry without saved work count from zero. No wait moves a calendar deadline, and a positive `timeout_sec` without `deadline_at` sets one.
+**Task time.** Usually the tighter limit wins: `execution_timeout_sec` or `OUROBOROS_TASK_ABS_CEILING_SEC`. Only proved quota exhaustion, Pause, sleep and the queue before first start stop this clock. Reading it takes no model-control lock, so a caller waiting for that lock can report the wait and check Stop. A task's own limit carries spent time across retries, Restart and Continue; helpers get the remainder. Under the ceiling alone, Continue and a retry without saved work count from zero. No wait moves a calendar deadline. A positive `timeout_sec` without `deadline_at` sets one.
 
 Code: `model_wait.py` (the wait and the clock), `gateway/task_model_wait.py` (choices on the card), `supervisor/task_model_wait.py` (what the pages show), `reply_wait.py` (what a chat without a card is told), `owner_mailbox.py`, `route_health.py` (refused keys).
 
@@ -56,25 +56,27 @@ Code: `llm_stream.py` (putting replies together), `llm_observability.py` (their 
 
 **Resume checks everything again:** the saved state must be whole, or the work must provably never have started; no Stop, Restart or update may be under way; time must be left; and the money is read afresh. A refusal leaves the pause as it is. The permission belongs to this one pause and works once. A Panic hold is lifted by my human alone, or by a wake of mine if they allowed that after the Panic; anybody else gets `panic_requires_owner_resume`. After the deadline the card offers Close instead, as soon as that is safe (§5.1).
 
+**What the monthly limit stopped goes on by itself.** When the month starts over or my human raises its sum above what is spent, the host presses the same Resume, one work at a time and only while there is money. It passes by what stopped before the limit was set or before the last Panic, and every stop by another hand: a Pause, a Stop or the limit of one task. The card says when the work goes on and offers Pause to prevent it, and such work does not wait for my human in amber. If that Resume meets what only my human can settle, the work waits for theirs like any other.
+
 **When a worker takes the work back,** every tool call without a recorded result is closed as UNKNOWN and not run again; the task must look at what such a call may have done. The old browser and services do not come back.
 
 **Helpers are chosen one by one.** When a hold of the tree is lifted, a task's own hold stays, and the helpers wait until somebody resumes them with `resume_child_task`. After its own Resume the root may choose any of them, and a parent its own helpers. A root that runs again without a Resume may choose only helpers held because the app was closed, not by my human's Restart or a Panic. A new hold of the tree or pause of the root as a rule ends a choice not yet used.
 
-Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who may lift it), `installation_stop.py` (Panic), `supervisor/events_budget.py` (limits and choices), `supervisor/dispatch_choice.py` (the last look before a helper starts).
+Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who may lift it), `installation_stop.py` (Panic), `supervisor/events_budget.py` (limits and choices), `supervisor/month_return.py` (going on with the month's money), `supervisor/dispatch_choice.py` (the last look before a helper starts).
 
 ### The model's own sleep
 
-**How I wait.** `await_messages`, `wait_task`, `wait_tasks` and `delegate_wait` can put the work to sleep. If I name no mode, the host tries a cold sleep and falls back to a warm one, as for a conversation turn. With `in_slot` the call waits inside its process, and the time counts. A turn that nobody could restore, such as an answer in an outside chat, can only wait like this.
+**How I wait.** `await_messages`, `wait_task`, `wait_tasks` and `delegate_wait` default to warm on conversation turns, for service waits or with a pending child Resume. Otherwise the host tries cold and names what keeps it warm. With `in_slot` the call keeps its process and time counts. Only `in_slot` works for turns the host cannot restore, such as outside replies.
 
 **What wakes me.** My human's words, answers and controls end every sleep, and so do a Reply to the work, an outside message marked to wake me, a question a helper escalates and a new question of my ordinary delegated run. If `await_messages` names tasks, runs or services, ordinary messages of others stay unread until I wake, and their senders are told so. A lost task record (`await_messages` does not notice one) or a service that cannot be checked wakes me as `unknown`, never as success. If nothing is ready and a named task is itself held, the wait answers at once with `dependency_held`; the same request sleeps once I have read that answer whole, and a hold that begins later does not wake me.
 
 **A warm sleep** keeps the browser and the services and does not count against the worker cap. A root keeps its turn to write in the folder, a conversation turn does not. A warm sleep is refused if queued work of another tree that I wait for needs that folder, because neither could go on.
 
-**A cold sleep** frees the worker. It closes the browser, is refused while a service of the task runs, and hands my ordinary delegated runs to the host, which watches them and stops none when I wake. A root as a rule loses its turn to write in the folder (§6.15), and another work may write there before it wakes. So I commit first or sleep warm.
+**A cold sleep** closes the browser and frees the worker. The host watches my ordinary delegated runs and stops none on wake. My live services and local reviews need warm sleep: cold would cancel unsent requests, even a skill review still starting after install or update. Explicit cold is refused then. A root usually yields its folder (§6.15), so I commit first or sleep warm.
 
 **A sleep holds only the task that sleeps:** its helpers go on, and queued ones start. Waking is not a permission to work: a Stop, a Pause, spent money, a passed limit or a taken folder can still hold the task. After my human's Restart a sleeper waits for a Resume, after a Panic for my human; after a crash or another stop of the app a cold sleeper sleeps on. A helper in cold sleep that nothing can wake is closed when the work it helped has ended, after a Restart or a shutdown only once that work's Continue is admitted. Its words and files are kept.
 
-**`continue_in_background`** moves a conversation turn to a project worker under the same id, card and limits; the global ceiling then binds too, with the time already used. An open service or reviewer's run or a wait for my human's answer, among others, prevents it.
+**`continue_in_background`** moves a conversation turn to a project worker with the same id, card and limits. The global ceiling also applies, counting time already used. An open service, review or wait for my human's answer can prevent it.
 
 Code: `model_sleep.py`, `tools/control_events.py`, `sleep_custody.py` (runs handed to the host), `supervisor/ended_work_helpers.py` (closing helpers), `web/modules/work_status.js` (the words of the card).
 

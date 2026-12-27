@@ -247,8 +247,8 @@ controls: the page's band is the lights' row, as much air under their line as ab
 the window, and a double-click follows the Mac's setting:
 Zoom, Minimize, Do Nothing or Fill. Fill relies on an available undocumented native
 action, not an imitation by Zoom. Its appearance follows Light or Dark and inherits
-under System. In full screen the bar hides until the pointer reveals it; the setup
-and error windows and a UI that does not declare it keep the ordinary title bar. A
+under System. In full screen the bar hides until the pointer reveals it; the
+notice and error windows and a UI that does not declare it keep the ordinary title bar. A
 browser, another OS or a desktop app without the integrated bar reserves nothing; an older integrated desktop app,
 which reports no centre for the lights, keeps the whole band as the page's row.
 
@@ -372,12 +372,12 @@ caps with `text-transform`.
 **A secondary page orders by meaning, not paint** (audit №9, owner
 2026-10-28T22:09Z). Costs leads with the known spend and, in that card,
 whether it is final, its unresolved upper bound and what is unknown; composition,
-hold and technical counts follow, quieter. Budget leads with Total budget and Consciousness, last 24 hours (§5 "A
-limit's card"), then the three limits' edit rows; a card whose limit holds a wake names it with its door and “If its
+hold and technical counts follow, quieter. Budget leads with the limit in force (Total budget, or This month under a monthly
+limit) and Consciousness, last 24 hours (§5 "A limit's card"), then the limits' edit rows; a card whose limit holds a wake names it with its door and “If its
 charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). New own-clock
-wakes that hit Total budget or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
-observation window for the next scheduled wake once budget or allowance returns); if a pre-upgrade or per-task-cap wake
-is held on a budget card, that card names it with its door, no control, since raising the budget alone resumes nothing
+wakes that hit the limit in force or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
+observation window for the next scheduled wake once there is room again); if a pre-upgrade or per-task-cap wake
+is held on a budget card, that card names it with its door, no control, since raising the budget alone resumes nothing (a wake the monthly limit stopped goes on by itself, and the line says so)
 and Resume and Stop now stay on its card and block. Activity names a
 work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes, hours or days;
 missing time is absent, never `0s`. A running queue row shows elapsed time alone unless counted execution reads
@@ -1126,11 +1126,11 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   shared mark's green dot (the amber dot while the room waits for the owner's move, defined next). Both speak only at rest.
 - **Amber is the owner's attention and nothing else:** (1) the owner's move — a
   question still unanswered (the ones Main's pill counts, whether its task stands on it, goes on under its
-  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, Reconnect a stopped MCP server, a spending limit, Resume after a
+  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, Reconnect a stopped MCP server, a spending limit (work the monthly one stopped goes on by itself: its line names the day, two bars and no amber), Resume after a
   restart, crash or Panic, grant access, a skill review that must run first, local
   changes before an update, an Evolution chip, the consciousness chip or a Consciousness sentence that needs the owner
   or was stopped by a spending limit (new starts refused by its allowance, or its own wake proven held by a limit: its
-  allowance, the limit it started with, the total budget, a cap or limit of its own work), or whose own wake a stop of
+  allowance, the limit it started with, the total or monthly limit, a cap or limit of its own work), or whose own wake a stop of
   the app or Panic holds for Resume; (2) a warning worth reading — warn toasts and sentences,
   Settings and onboarding notes, warnings inside task timelines and reviews,
   account quota, and a work that went to a fallback route by itself, until that is resolved
@@ -1780,8 +1780,8 @@ task's own row or card, described by that name (a granted Stop stays, Panic sele
 message — and its time last, in the viewer's clock, a time alone also waking on a message; a record
 that saved no choice reads `until it is woken`), unless a subagent its sleep chose is paused: the line then says so and who resumes
 that subagent (`… until Ouroboros resumes it` only when this episode may ask for it,
-or `until you resume it` after Panic; a Continue's earlier subagent is just
-`paused`), with no new control or turn; subagents an earlier attempt left running
+or `until you resume it` after Panic; a Continue's earlier subagent, or one
+the monthly limit stopped, is just `paused`), with no new control or turn; subagents an earlier attempt left running
 read `Working`, with their count; `Queued` names a listed work holding
 its lane (`behind “…”`), never a free worker; an
 access wait is not an answer wait, and unknown stays unknown. Under the state a
@@ -2192,24 +2192,21 @@ explicitly. Existing task-detail hydration and replay refresh this projection.
 
 A living card is an object Ouroboros made inside its own message (`show_card`), never a host decision: no status
 chip, no amber, no answer field. The bubble is the object, so the card adds no box of its own: its title
-(`--type-section`, 600) leads, then its body — components drawn exactly as on the Widgets board, a skill's widget, or
+(`--type-section`, 600) leads, then its body — components drawn as on the Widgets board, a skill's widget, or
 an app in a tray — and a foot that says `Ouroboros made this` in meta ink with the card's capsules on the right:
-`Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when it was kept before; on
-the Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
-app, which only puts a request into the draft. Until the body arrives, the card shows its plain words (the text
-Telegram gets) with its loading, retry, unavailable or skill-off line. A failed quiet reconnect keeps the body on
-screen. Each room fetches at most two bodies at once. Queued reads wait while the room is away;
-a row leaving the feed drops its read. A reported press invalidates earlier requests already sent.
-Rooms can share the next fetch, even if queued before the press.
-An explicit refresh keeps a mounted form and draft with Retry on a transient failure; a `404` on that
-refresh replaces the body with its plain words and unavailable line. A press on a card's control is the owner's:
-it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a paused task reads it) or
-the honest failure, and a control meant once locks after it counted. An app's
-frame reads the theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and
-surfaces), at mount and at every theme change. A frame in
-a message (an app, a skill's widget) is at least 120 px and at most 70 % of the window, with `Expand` / `Collapse`
-beyond (a widget the host draws fades where the cap cuts it); at most three run at once, started near the view, and a far one rests as its words with `Open`. A running
-frame has `Close`, which leaves it as its words with `Open` on this device until the owner opens it again; a frame
+`Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when kept before; on the
+Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
+app, which only puts a request in the draft. Until the body arrives, the card shows its plain words (the text
+Telegram gets) with its loading, retry, unavailable or skill-off line. After a failed read the card stands as it was,
+shows the error with `Retry` under its components or its plain words, or, on a `404`, its plain words with the
+unavailable line and no `Retry`; CLIENT_CONTRACT §5 ("Drawing a card") says when each applies. A press on a card's
+control is the owner's: it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a
+paused task reads it) or the honest failure, and a control meant once locks after it counted. An app's frame reads the
+theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and surfaces), at mount and
+every theme change. A frame in a message (an app, a skill's widget) is from 120 px to 70 % of the window tall, with
+`Expand` / `Collapse` beyond (a widget the host draws fades where the cap cuts it); at most three run at once, started
+near the view, and a far one rests as its words with `Open`. A running frame has `Close`, which rests it the same way
+on this device until the owner opens it again; a frame
 held after a start the page did not outlive rests the same way with its one line (Skills in the page). An app's
 script error, unhandled rejection or policy refusal shows on the status line (`App error: …`). What an app hands
 back lands as one line in the owner's draft: nothing in a card ever sends. Copy takes the plain words, Reply
@@ -2229,7 +2226,7 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
   one sits inside a `--chat-photo-min-box` box so its `•••` is never clipped
   (either side); several share the existing two-column grid with
   letterboxed (`contain`) tiles, one column in a narrow chat column. Ouroboros's
-  own photo tiles letterbox the same way — no side crops an image.
+  own photo tiles letterbox the same way.
 - **Video and audio** play in the existing inline players; every other file is
   the existing file card (no PDF viewer). A preview the engine cannot show (HEIC
   in Chromium, an unsupported codec) becomes an ordinary card with Open/Download
@@ -2245,11 +2242,20 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
 - **Handing a file to a task adds nothing on success:** it arrives in the task's
   own message. A file the host could not attach is named in one wrapping line
   right under the owner's words ("Not attached to the task: …", from the routing
-  receipt, live and on replay, never folded away in Main), and Telegram gets the
-  same line. A new turn whose every file was refused is the System mark "Not
-  started: the attachments could not be staged (N files)", except a late answer
-  to a question card, which starts and says why; one that starts with only some
-  says so in its own words.
+  receipt); a file an answer's model did not get whole is named the same way
+  under the answer's words, one line per file from the accepted sends and tool
+  receipts: partly read or seen (pages, frames, sound, span or share; what reached
+  a model for this answer precedes a whole only an earlier request had), seen
+  only by another model or in an earlier request, only its path, not shown, or
+  not confirmed. A long list names its first pages or moments and counts the
+  rest, apart from frames whose time is unknown. Keep the reason when known and
+  the next step visible; files that share a step say it once.
+  A quiet **Files received in full** disclosure names the file and receiving
+  model. Live and replay use the same receipt; Telegram and the terminal say it
+  in text. A new turn whose every file was refused is the
+  System mark "Not started: the attachments could not be staged (N files)",
+  except a late answer to a question card, which starts and says why; one that
+  starts with only some says so in its own words.
 - **The same view everywhere:** the sender's bubble, another tab and the replay
   after reload or restart render the one server view of each attachment. The
   stored text still names the files for the model; only the exact tail the web
@@ -2599,25 +2605,25 @@ The Safety row opens Permissions and checks. The + Commands caption names select
 
 A held own wake is its own block, apart from the switch: a tray directly under the headline card's head, which keeps
 the position, money and Turn off and leaves the held wake's state to the block (`consciousness_held_wake.js`; the chip's
-Shade draws the same block under its header). New own-clock wakes stopped by Total budget or the 24 h consciousness
-allowance end cleanly as `Stopped` without parking here (preserving their unseen observation window for the next wake
-once budget or allowance returns), while explicit owner Pause, Restart, Panic, per-task cost caps, sleeps, technical
+Shade draws the same block under its header). New own-clock wakes stopped by the total or monthly limit or the 24 h
+consciousness allowance end cleanly as `Stopped` without parking here (preserving their unseen observation window for the
+next wake once there is room again), while explicit owner Pause, Restart, Panic, per-task cost caps, sleeps, technical
 holds, and pre-upgrade held wakes render here. Its head is “Own time”, the wake's start in the viewer's clock and its
 mark and word by the cause its records prove: a spending limit, or a stop of the app or Panic that only the owner's
 Resume releases, is the owner's amber dot (Paused), a Pause two bars, a sleep or a wake queued for a worker the still
 mark (Waiting, Queued; queued only when its queue row holds nothing), a technical, unreadable or unproven hold a ring;
 past its hard deadline the shared “Deadline expired”. Then the host's sentence, without an id or a clock: what holds
 it, every proven cause named (only an unproven one keeps “paused or waiting in the queue”), and beneath it, quieter,
-its next step (that raising a limit alone resumes nothing; that Stop now frees the clock; that only the next own wake
+its next step (that raising a limit alone resumes nothing, or, of one the monthly limit stopped, that it goes on by itself, its mark two bars; that Stop now frees the clock; that only the next own wake
 waits, wakes in places being separate) and what the same state says now: Resume's estimated room at an allowance, as
-Costs and its Main card say it, and whether the total budget has room (none left: raise it in Costs, then Resume;
-room: Resume continues it). A passed deadline drops those sentences, that advice and the Costs door. Its controls are exactly those its
+Costs and its Main card say it, and whether the limit in force, named as the total or the monthly one, has room
+(none left: raise it in Costs, then Resume; room: Resume continues it). A passed deadline drops those sentences, that advice and the Costs door. Its controls are exactly those its
 work's projection offers, on the shared task controls: Resume, Stop now after the shared confirmation, Close for a
 passed deadline. They stay, disabled, while the socket is closed or the newest state read failed, and a press of one
 disables the others until it settles; a press made on another surface shows at the next state read, and every press
-checks again. The `Costs` door stands while the next step is a limit Costs edits (the allowance and the total budget
-open their rows; the limit it started with opens the tab; a work's own cap is raised in chat); while the total budget
-holds it with nothing left that door is the primary and Resume a neutral capsule that stays pressable, and with room again
+checks again. The `Costs` door stands while the next step is a limit Costs edits (the allowance and the limit in
+force open their rows; the limit it started with opens the tab; a work's own cap is raised in chat); while the limit in
+force holds it with nothing left that door is the primary and Resume a neutral capsule that stays pressable, and with room again
 Resume leads. The task door “Open in Main ↗” ends the row; the controls wrap and, under a finger, each reaches the touch
 minimum. A keyboard opening of the Shade lands on the block's first control, and its confirmation keeps the Shade open.
 
@@ -3028,9 +3034,9 @@ host jobs (routing, census `kind`, Stop custody, terminal rows); the client
 draws no chrome or status from it. A block that existed only for open attention leaves when it
 closes: a wait-only block when its wait resolves, and the resolved
 episode's no-reopen ledger stays with the record, so a stale revision cannot
-revive it. A host wait (accounting access, control storage: the typed
-`usage_lock_wait`/`control_store_wait`/`safety_check_wait` episodes) is how the host ran, not the
-turn's work: a block's episodes of one kind are one receipt row, live while one
+revive it. Host waits name the resource (for example `launch.lock`, accounting,
+control storage or Safety). They describe how the host ran. Each kind has
+one receipt row per block, live while one
 is open, then their count and the longest measured one, so a wait never makes or
 keeps a block, live or on reload; Logs keep every phase, and the model's progress
 window folds them the same way (`checkpoint_waits`); an open Safety check also shows a quiet still-mark line under a
@@ -3290,12 +3296,18 @@ start or exit after Stop; the Stop request does not wait.
 the spend beside the limit (`$42,088 of $42,500`) with what is left at its end (`$412 left`), then a bar of that
 share in the crimson, then at most one quiet line `Not counted: …` naming what the spend cannot include (calls
 without a known price with their upper bound, calls still open); `Details` and a door to the limit's own page
-follow. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
+follow. While a monthly limit is set the first card is `This month`: under its bar one line says how long the rest
+lasts and when the count starts over (`Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).`), and what
+was spent in all stays in its fold, named `All time`; work its limit stopped is counted there, with what lets it go on
+(`7 stopped tasks go on by themselves then, or as soon as you raise the limit above what is spent.`). Every date of the month is said in the zone the month turns in,
+which is named, wherever the reader is. Until the state has said which limit rules, the card is `Spent` and names no
+amount; while the days are counted for the first time the row of the monthly limit says so and takes none. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
 dollars, the spend rounded up and what is left rounded down, so the two add up to the limit and the room is never
 overstated; a positive amount below a dollar is said in words (`less than $1`); a limit set with cents keeps cents;
 an amount that is not known is a dash, never `$0`. A task's or a call's cost keeps cents (Conversation activity
 block). A row that names the limit elsewhere (Settings' Costs, Dashboard's list, Main's bar) shows the same
-reading written the same way (`web/modules/costs.js`).
+reading written the same way (`web/modules/costs.js`). An emptied field lifts no limit: that is an act of its own
+in the row's line, in its own words (`Remove the monthly limit`), there only while a limit is set.
 
 ## 6. Account group / row anatomy
 
@@ -3613,7 +3625,7 @@ with every row, the limits warning and Continue in view: subscriptions
 are equal rows, two columns where they fit, the warning under them in every state,
 before any connection. A narrow or short window, expanded keys, a sign-in or a long
 error may scroll; Continue, Back and the reason stay on the bottom edge, and focus
-stops clear of them. On Windows the desktop setup window opens no larger than its
+stops clear of them. On Windows the desktop's one window opens no larger than its
 screen's working area, so that edge is on screen.
 
 - Step title `--type-page`; card titles `--type-section`; field labels and
@@ -3701,6 +3713,7 @@ there, `Where Safety checks actions` offers `Keep the checker it has now · <mod
 each only where it is open (else disabled, its reason under it), with what is known of that checker (set here,
 missing, or unknown); a checker on a server stays only while its checks are confirmed there, and Main's sheet saves
 `Send` through Safety's own owner settings. With neither open the dialog only explains and OK saves nothing.
+Media sharing in those existing choices opens the same confirmation for adding or removing audio, PDF and video for the selected scope.
 Confirming saves the change and its consent in one write; Cancel changes nothing and accepts nothing; a composition that
 changed meanwhile is shown again and never sent on unasked. A room's sheet says before the pick, under its head when a
 server engine is connected, `On a server engine, this work's context can include other rooms' memory; checks of other

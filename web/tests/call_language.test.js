@@ -25,7 +25,7 @@ function ownText(el) {
 }
 const own = name => Object.getOwnPropertyDescriptor(proto, name);
 const text = own('textContent'), html = own('innerHTML');
-const { replaceChildren, matches } = proto;
+const { replaceChildren } = proto;
 const reflected = name => ({ configurable: true, get() { return this.getAttribute(name) ?? ''; }, set(value) { this.setAttribute(name, value); } });
 Object.defineProperties(proto, {
     textContent: { configurable: true, get: text.get, set(value) { TEXT.delete(this); text.set.call(this, value); } },
@@ -48,8 +48,6 @@ Object.defineProperties(proto, {
         set(value) { if (this.tagName === 'OPTION') this.setAttribute('value', value); else this._value = String(value); } },
 });
 proto.replaceChildren = function (...nodes) { TEXT.delete(this); return replaceChildren.apply(this, nodes); };
-// The overlay's skip roots name ids (#chat-messages): the double reads them as attributes.
-proto.matches = function (selector, scope = null) { return matches.call(this, String(selector).replace(/#([\w-]+)/g, '[id="$1"]'), scope); };
 
 function textual(doc) {
     doc.documentElement = { lang: '', dataset: {}, setAttribute() {}, removeAttribute() {} };

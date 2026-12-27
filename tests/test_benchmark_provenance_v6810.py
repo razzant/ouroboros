@@ -121,6 +121,26 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "letter_words_invalid": (False, "gateway/task_archive.py: malformed letter-part name or extra selector; HTTP 400 on the read-only letter-words route, the task keeps running, never a task terminal"),
     "upload_unavailable": (False, "gateway/files.py: a chat attachment is missing or not a regular file; HTTP 404, not a task terminal"),
     "upload_unreadable": (False, "gateway/files.py: a chat attachment's confined read failed; HTTP 503, not a task terminal"),
+    # These describe what one attachment carried or omitted, not how the trial ended.
+    "image_recovered": (
+        False, "tools/vision.py and attachment_access.py: recovered pixels are credited as a sample, not original bytes",
+    ),
+    "media_refused": (
+        False, "vision_routing.py and tools/vision_media.py: a refused original is noted when retrying Main without it",
+    ),
+    "no_media_form": (
+        False, "tools/vision_media.py: the selected wire cannot carry this original; the Main request keeps its text",
+    ),
+    "recipient_changed": (
+        False, "tools/vision_media.py: a changed or unproven recipient withholds the original from the Main request",
+    ),
+    "request_too_large": (
+        False, "tools/vision_media.py and vision_image_limits.py: omit a part to meet a request, engine or image limit; "
+        "the same spelling as a round error kind is also not a root terminal reason",
+    ),
+    "unreadable": (
+        False, "tools/vision_media.py and vision_image_limits.py: note an unreadable, changed or unpreparable file and keep the other input",
+    ),
     "history_source_unavailable": (False, "gateway/history_paging.py: readable recent projection with explicit source gap; no task attempt was truncated"),
     "review_history_unavailable": (False, "gateway/task_reviews.py: a task's saved review history could not be read; HTTP 503 on a read-only route, not a task terminal"),
     "review_source_invalid": (False, "gateway/task_reviews.py: the exact saved-review selector is malformed; HTTP 400, not a task terminal"),

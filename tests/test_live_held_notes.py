@@ -230,7 +230,8 @@ def test_an_existing_offer_reads_its_held_notes_before_its_only_answer(host_worl
         await call.offer_pending()
         assert len(calls) == 1 and session.sent == [], "fresh rows alone do not create an offer"
         if kind == "screen":
-            await call.share_fact(cp.PeerControl('owner', cp.PEER_OWNER, {'sharing': True, 'kind': 'screen'}))
+            shared = cp.PeerControl('owner', cp.PEER_OWNER, {'sharing': True, 'kind': 'screen'})
+            await call.offer_fact(call.attention.shared(shared))
         else:
             await call.offer_fact('Fictional meeting arrival.' if kind == 'meeting' else 'This is the look you asked for.',
                                   requested_look=kind == 'look')

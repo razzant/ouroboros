@@ -1,4 +1,4 @@
-"""Host wait episodes in the progress stream: accounting, control-storage and Safety-check waits.
+"""Host wait episodes in the progress stream: admission and Safety-check waits.
 
 A wait is how the host ran, not the turn's work. Its producers write both phases of every episode
 under its own ``episode_id`` (``_usage_wait._hold``, ``owner_pause.wait_member_fence``,
@@ -17,6 +17,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # kind -> (an open episode, one ended episode, several ended episodes)
 WAIT_LABELS = {
+    "launch_lock_wait": ("Waiting for launch.lock", "launch.lock wait ended", "launch.lock waits"),
+    "model_control_wait": ("Waiting for model controls", "Model control wait ended", "Model control waits"),
+    "actor_decision_wait": ("Waiting for the delegated start lock", "Delegated start wait ended", "Delegated start waits"),
     "usage_lock_wait": ("Waiting for accounting access", "Accounting wait ended", "Accounting waits"),
     "control_store_wait": ("Waiting for control storage", "Control storage wait ended", "Control storage waits"),
     "safety_check_wait": ("Checking safety", "Safety check ended", "Safety checks"),

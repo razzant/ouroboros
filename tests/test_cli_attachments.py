@@ -115,8 +115,8 @@ def test_help_and_explicit_clear_use_confirmed_upload_id_once(tmp_path, monkeypa
             session.submit("/attach", None)
             await session.modal
             await attach(session, file)
-            for part in ("to this server immediately", "Ordinary messages share PDF, audio and video as file references",
-                         "An addressed /reply can send the original to the task’s model if it supports that format"):
+            for part in ("to this server immediately", "PDF, audio and video go to this room’s model as they are when it takes that format",
+                         "with /reply to the task’s model", "Otherwise the model gets a file reference"):
                 assert all(part in line for line in session.term.lines[:3])
             assert server.events == [("POST", "original.example.invalid")] and not session.ws.frames
             session.submit("/attach clear", None)
@@ -151,7 +151,7 @@ def test_addressed_pdf_discloses_original_and_paused_routing_before_sending(atta
                 await attach(session, file)
             before_send = "\n".join(session.term.lines[start:])
             assert "this room answers" in before_send and "as context for when it resumes" in before_send
-            assert "file references" in before_send and "can send the original" in before_send
+            assert "with /reply to the task’s model" in before_send and "a file reference" in before_send
             assert server.events == [("POST", "original.example.invalid")] and not session.ws.frames
             session.submit("Check the attachment", None)
             await asyncio.gather(*session.writes)

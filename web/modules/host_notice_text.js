@@ -60,7 +60,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     light_local_box_notice: ['⚙️ An empty Light model now follows its “Use the local model for this role” box everywhere.'],
     subscription_roles_notice: ['⚙️ Main runs on a subscription here, so roles you have not set '],
     processing_preference_retired_notice: ['⚙️ Global Processing (', '⚙️ Environment variable '],
-    budget_notice: ['🚫 Model budget reached. '],
+    budget_notice: ['🚫 Model budget reached. ', '🚫 The monthly limit is reached'],
     runtime_liveness_notice: ['⚠️ A chat turn looks wedged '],
     initialization_notice: ['⚠️ Ouroboros could not confirm that this ', '⚠️ The data store is still being prepared ',
         '⚠️ Startup failed before the chat could accept messages', '⚠️ The chat is not accepting messages right now',

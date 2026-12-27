@@ -1,5 +1,6 @@
 """Elasticity through actual assignment, readiness, snapshot and reaper consumers."""
 
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -11,9 +12,9 @@ from tests.test_owner_wait_pool import pool as pool, park, Process, InputQueue
 from tests.worker_pool_support import affirm_ready
 
 
-# Bind real threads/ledger before the pool fixture stubs them for contention/ledger tests.
+# Bind real threads/births before the pool fixture stubs them for contention/birth tests.
 _REAL_THREAD = threading.Thread
-_REAL_RECORD = lifecycle._record_worker_processes
+_REAL_MEASURE = lifecycle._measure_worker_births
 
 
 @pytest.fixture
@@ -414,29 +415,32 @@ def test_a_fence_leaves_a_dead_lent_slot_to_its_stop_owner(assigning, monkeypatc
     assert workers.WORKERS == {0: assigning.original} and not assigning.created
 
 
-def test_growth_ledgers_each_fresh_child_once_off_the_loop_and_retirement_ledgers_nothing(assigning, monkeypatch):
-    """Reviewer measurements: each spawn re-ledgered every worker, each retirement every survivor (A1);
-    the loop thread paid the three ``ps`` per demanded child (Opus R1 D7.3). Each child is now ledgered
-    once, by its own readiness thread, before that thread watches for its row."""
-    from ouroboros import process_custody
-    monkeypatch.setattr(lifecycle, "_record_worker_processes", _REAL_RECORD)
-    recorded, readiness = [], []
+def test_growth_measures_each_fresh_child_once_off_the_loop_and_retirement_measures_nobody(assigning, monkeypatch):
+    """Reviewer measurements: each spawn re-read every worker, each retirement every survivor (A1); the loop thread
+    paid the ``ps`` per demanded child (Opus R1 D7.3). Each child is measured once, by its own readiness thread,
+    before that thread watches for its row, and ledgers itself: no row here is the pool's."""
+    from ouroboros import platform_layer, process_custody, process_identity
+    monkeypatch.setattr(lifecycle, "_measure_worker_births", _REAL_MEASURE)
+    measured, readiness = [], []
 
-    def record(root, *, pid, **_kw):
-        recorded.append(pid)
-        return {"fingerprint": {"start_time": f"birth-{pid}"}}
+    def measure(pid):
+        if pid != os.getpid():  # this process reads its own birth for its own locks and claims
+            measured.append(pid)
+        return f"birth-{pid}"
 
-    monkeypatch.setattr(process_custody, "record_process", record)
+    monkeypatch.setattr(platform_layer, "process_start_time", measure)
+    monkeypatch.setattr(process_identity, "process_kernel_birth", lambda _pid: None)
+    monkeypatch.setattr(process_custody, "record_process", lambda *_a, **_kw: pytest.fail("the pool ledgered a child"))
     monkeypatch.setattr(lifecycle.threading, "Thread", lambda target, args, **_kw: SimpleNamespace(
         start=lambda: readiness.append((target, args))))
-    monkeypatch.setattr(lifecycle, "_watch_booting_slots", lambda *_args: None)  # the ledger half only
+    monkeypatch.setattr(lifecycle, "_watch_booting_slots", lambda *_args: None)  # the measuring half only
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", str(10))
     workers.PENDING.extend(task(str(i)) for i in range(12))
     workers.assign_tasks()  # the busy parent grows the pool to its cap
-    assert recorded == [] and len(readiness) == 9, "the assignment (loop) thread ledgers nothing"
+    assert measured == [] and len(readiness) == 9, "the assignment (loop) thread measures nobody"
     for target, args in readiness:
         target(*args)
-    assert sorted(recorded) == sorted(proc.pid for proc in assigning.created) and len(recorded) == 9
+    assert sorted(measured) == sorted(proc.pid for proc in assigning.created) and len(measured) == 9
     assert all(slot.process_birth == f"birth-{slot.proc.pid}" for wid, slot in workers.WORKERS.items() if wid)
     workers.RUNNING.clear()
     workers.PENDING.clear()
@@ -446,7 +450,7 @@ def test_growth_ledgers_each_fresh_child_once_off_the_loop_and_retirement_ledger
     workers.assign_tasks()  # nine surplus residents retire through the reaper
     while not queue._reap_queue.empty():
         lifecycle.reap_idle_worker(queue._reap_queue.get_nowait())
-    assert workers.WORKERS == {0: assigning.original} and len(recorded) == 9
+    assert workers.WORKERS == {0: assigning.original} and len(measured) == 9
 
 
 def _run_in_thread(target):
@@ -741,25 +745,15 @@ def test_an_unready_child_reaped_on_join_continues_its_bounded_step_in_one_pass(
     assert respawned == [(1, {"ready_attempt": 2, "expected_worker": slot})]
 
 
-def test_the_health_module_claims_the_readiness_bound_only_for_live_but_unready_replacements():
-    """The test above is what readiness exhaustion bounds: a live-but-unready child's replacement steps to its next
-    attempt. A child that dies before readiness respawns at attempt 1, so the module claims no boot-death fence."""
-    from supervisor import worker_health
-
-    doc = " ".join(worker_health.__doc__.split())
-    assert "readiness exhaustion bounds only live-but-unready replacements" in doc and "boot-death" not in doc
-
-
-def test_a_failed_birth_ledger_is_a_visible_warning(assigning, monkeypatch, caplog):
-    from ouroboros import process_custody
-    monkeypatch.setattr(lifecycle, "_record_worker_processes", _REAL_RECORD)
-    monkeypatch.setattr(process_custody, "record_process",
-                        lambda *a, **kw: (_ for _ in ()).throw(OSError("ledger unavailable")))
-    workers.WORKERS[1] = workers.Worker(1, Process(43), InputQueue(), reaping=True, booting=True)
+def test_a_birth_that_cannot_be_measured_is_a_visible_warning(assigning, monkeypatch, caplog):
+    from ouroboros import platform_layer
+    monkeypatch.setattr(platform_layer, "process_start_time",
+                        lambda _pid: (_ for _ in ()).throw(OSError("ps unavailable")))
+    slot = workers.Worker(1, Process(43), InputQueue(), reaping=True, booting=True)
     with caplog.at_level("WARNING", logger=lifecycle.log.name):
-        lifecycle._record_worker_processes()
-    assert not workers.WORKERS[1].process_birth
-    assert any(r.levelname == "WARNING" and "ledger" in r.getMessage() for r in caplog.records)
+        _REAL_MEASURE({1: slot})
+    assert not slot.process_birth
+    assert any(r.levelname == "WARNING" and "births" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("max_workers,saturated", [(3, False), (2, True), ("", False)])

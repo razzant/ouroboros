@@ -9,6 +9,7 @@ own identity, and the loader's admission guards judge the workspace-resolved pat
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -24,6 +25,7 @@ from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.loop_tool_execution import _maybe_auto_attach_image
 from ouroboros.tools import vision
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from ouroboros.tools.view_media import picture_source, record_cut
 from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
 from tests.body_candidate_support import isolate, make_ctx, make_serving
 from tests.test_discovery_miss_warnings import _protected, _symlink_or_skip
@@ -223,7 +225,7 @@ def test_absolute_addresses_are_not_rebased_onto_the_workspace(world, monkeypatc
     addresses = {
         "upload": _put(world.data / "uploads" / RELATIVE, OTHER_PIXELS),
         "skill screenshot": _put(world.data / "state" / "skills" / "demo" / "jobs" / "j" / "output" / "frame.png", OTHER_PIXELS),
-        "task artifact": _put(task_artifact_dir_path(world.data, task_id, create=True) / "video_frames" / "frame.png", OTHER_PIXELS),
+        "task artifact": _put(task_artifact_dir_path(world.data, task_id, create=True) / "renders" / "frame.png", OTHER_PIXELS),
         "task drive": _put(world.data / "task_drives" / task_id / RELATIVE, OTHER_PIXELS),
     }
     for label, path in addresses.items():
@@ -240,6 +242,29 @@ def test_absolute_addresses_are_not_rebased_onto_the_workspace(world, monkeypatc
     outside = _put(world.outside / "secret.png", OTHER_PIXELS)
     refused = registry.execute_result("view_image", {"path": str(outside)})
     assert (refused.status, refused.code) == ("error", "TOOL_ARG_ERROR"), refused
+
+
+def test_an_absolute_cut_address_keeps_its_file_and_its_record_only_tells_its_source(world, monkeypatch):
+    registry, project = _bound(world, _external_project)
+    ctx = registry._ctx
+    ctx.task_id = "absolute-task"
+    _put(project / "frame.png")  # same name, different pixels
+    artifacts = task_artifact_dir_path(world.data, ctx.task_id, create=True)
+    cut = _put(artifacts / "video_frames" / "frame.png", OTHER_PIXELS).resolve()
+    source = {"source_path": str(project / "clip.mp4"), "source_sha256": "0" * 64}
+    for recorded in (False, True):
+        if recorded:
+            record_cut(ctx, cut.parent, {**source, "frames": [
+                {"file": cut.name, "pts_sec": 0.0, "sha256": hashlib.sha256(OTHER_PIXELS).hexdigest()}]})
+        ctx.messages = []
+        _view(registry, str(cut))
+        assert _sent_images(registry) == ["other"], recorded
+        [part] = [part for row in ctx.messages for part in row["content"] if part["type"] == "image_url"]
+        told = picture_source(part)
+        assert (told.get("source_path"), (told.get("coverage") or {}).get("times_sec")) == (
+            (source["source_path"], [0.0]) if recorded else (None, None))
+        asked, handed = _ask_vlm(registry, monkeypatch, str(cut))
+        assert asked.status == "ok" and handed == ["other"], asked.text
 
 
 def test_a_home_address_means_the_home(world, monkeypatch):
@@ -398,3 +423,81 @@ def test_a_context_without_any_workspace_fact_refuses_a_relative_path(world, mon
 
     assert ok is False and "absolute path" in message
     assert ctx.messages == []
+
+
+def _staged_task(world):
+    project = world.home / "project"
+    project.mkdir()
+    return ToolContext(repo_dir=world.serving, drive_root=world.data, task_id="staged-task",
+                       workspace_root=project, workspace_mode="external"), project
+
+
+def test_a_staged_attachment_opens_by_its_exact_name_after_the_workspace(world, monkeypatch):
+    """``attachments/<name>``, the address a message gives: this task's own copy answers once the workspace has none."""
+    registry, project = _bound(world, _staged_task)
+    name = "attachments/frame.png"
+    _put(task_artifact_dir_path(world.data, "staged-task", create=True) / name)
+
+    _view(registry, name)
+    assert (_sent_images(registry), _ask_vlm(registry, monkeypatch, name)[1]) == (["task"], ["task"])
+    _put(project / name, OTHER_PIXELS)
+    registry._ctx.messages = []
+    _view(registry, name)
+    assert (_sent_images(registry), _ask_vlm(registry, monkeypatch, name)[1]) == (["other"], ["other"])
+    missing = registry.execute_result("view_image", {"path": "attachments/deeper/frame.png"})
+    assert missing.code == "LEGACY_WARNING" and "FILE_NOT_FOUND" in missing.text
+
+
+def _presence_ceiling() -> dict:
+    from ouroboros.presence_authority import presence_ceiling_payload
+    from tests.frozen_presence_authority import build_presence_capability_ceiling
+    from tests.frozen_presence_capabilities import (
+        PresenceProfileResolution, PresenceResourceTarget, PresenceSelection, PresenceToolTarget, ResolvedPresenceRuntime)
+
+    tools = [PresenceSelection(str(index) * 64, PresenceToolTarget("builtin", name))
+             for index, name in enumerate(("read_file", "view_image", "vlm_query"), 1)]
+    return presence_ceiling_payload(build_presence_capability_ceiling(
+        skill_name="image-reach-test", skill_content_hash="c" * 64, state_fingerprint="d" * 64,
+        resolution=PresenceProfileResolution(
+            active=(*tools, PresenceSelection("9" * 64, PresenceResourceTarget("active_workspace", ("read",), "."))),
+            missing_required=(), missing_optional=(), orphaned=(),
+            runtime=ResolvedPresenceRuntime("main", 10, 10, False),
+            profile_fingerprint="a" * 64, selection_fingerprint="b" * 64, required_selections_present=True)))
+
+
+@pytest.mark.parametrize("limit", ["", "jail", "child", "presence", "no shell", "remote shell"])
+def test_image_and_media_tools_open_an_outside_path_exactly_where_read_file_does(world, monkeypatch, limit):
+    """A file outside the home and every task folder (``/tmp``): one reach (§6.1) for every tool that opens it."""
+    from ouroboros.review_frames import tool_frames_admission
+    from ouroboros.tools.media import _resolve_local_file
+
+    person = world.home / "person"  # a home that does not hold this fixture's data folder
+    person.mkdir()
+    monkeypatch.setenv("HOME", str(person))
+    monkeypatch.setenv("USERPROFILE", str(person))
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: person))
+    if limit != "jail":
+        monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT")
+    registry, _workspace = _bound(world, _unbound)
+    ctx = registry._ctx
+    if limit == "child":
+        ctx.task_constraint = TaskConstraint(mode="local_readonly_subagent")
+    elif limit == "presence":
+        ctx.task_contract = {"capability_ceiling": _presence_ceiling()}
+    elif limit == "no shell":
+        ctx.task_contract = {"disabled_tools": ["run_command"]}
+    elif limit == "remote shell":
+        monkeypatch.setattr("ouroboros.tool_access_reads.shell_on_this_host", lambda _ctx: False)
+    picture, words = _put(world.outside / "frame.png").resolve(), _put(world.outside / "words.txt", b"outside_words")
+    _symlink_or_skip(_workspace / "link.png", picture)
+
+    viewed = registry.execute_result("view_image", {"path": str(picture)})
+    opened = {
+        "read_file": "outside_words" in registry.execute("read_file", {"path": str(words)}),
+        "view_image": _sent_images(registry) == ["task"],
+        "vlm_query": _ask_vlm(registry, monkeypatch, str(picture))[1] == ["task"],
+        "media tools": _resolve_local_file(ctx, str(picture), max_bytes=10**7)[0] == picture,
+        "media tools by a link": _resolve_local_file(ctx, "link.png", max_bytes=10**7)[0] == picture,
+        "frames_manifest": tool_frames_admission(ctx)["admit"](picture) == ("", ""),
+    }
+    assert opened == dict.fromkeys(opened, not limit), viewed.text

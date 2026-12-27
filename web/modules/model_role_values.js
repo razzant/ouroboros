@@ -733,12 +733,16 @@ export function prepareRoleSave(fresh, shown, entry, { index, draft, ultrafastUn
     // The editor starts a new network source with blank options. A nonblank choice there can equal the old value by
     // coincidence; send it as an explicit scoped choice regardless of that equality.
     const rebind = routeEdited && asRead.accountSource !== entry.accountSource;
-    const chooseOptions = rebind ? SOURCE_OPTIONS.filter(key => modelRoleMap(mine[key])[slot]
-        && (entry.optionSource !== 'local' || key === MODEL_ACCOUNTS_KEY)) : [];
-    for (const key of chooseOptions) body[key] = mine[key];
     const slots = bindingSlots(fresh._meta?.setup_contract?.modelSlots || [entry.slot]);
     const currentOptions = roleOptionsRead(fresh, slots), { maps, authored } = currentOptions;
     const moved = routeEdited ? sourceOptionMoves(currentOptions, body, slots) : [];
+    // The writer can also see a source move the form does not show (under Local Main an unsaved Light still follows
+    // Main's network source). An option edited here for such a save is a choice too, even equal to the saved one: a
+    // window typed again with its old number (`entry.windowChosen`) leaves no difference in the body.
+    const edited = key => key in body || (key === MODEL_CONTEXT_KEY && entry.windowChosen);
+    const chooseOptions = SOURCE_OPTIONS.filter(key => modelRoleMap(mine[key])[slot] && ((moved.includes(slot) && edited(key))
+        || (rebind && (entry.optionSource !== 'local' || key === MODEL_ACCOUNTS_KEY))));
+    for (const key of chooseOptions) body[key] = mine[key];
     const proposed = slot === 'main' && moved.includes('main') ? proposedOptionRoles(fresh, slots) : [];
     const resets = SOURCE_OPTIONS.flatMap(key => moved.filter(name => maps[key][name] && !proposed.includes(name)
         && !(name === slot && key in body))

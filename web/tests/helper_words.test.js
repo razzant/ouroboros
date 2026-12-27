@@ -371,6 +371,8 @@ test('a standing helper keeps why it stands, in words and without its state\'s o
     const because = (...codes) => ({ because: codes.map((code) => ({ code, text: SERVER_REASONS[code][''] })), task_attempt: 1 });
     read({ kid: member('paused', because('spending_limit', 'paused_by_owner')) });
     assert.equal(record.standingCause, 'Spending limit reached', 'the first of its reasons');
+    read({ kid: member('paused', { ...because('spending_limit'), returns_on: '2100-12-31T21:00:00+00:00' }) });
+    assert.equal(record.standingCause, 'Monthly limit reached · goes on by itself on January 1', 'as its task\'s own line says it');
     read({ kid: member('waiting', { ...because('owner_answer'), turn: [{ kind: 'question', task_id: 'kid', quiz_id: 'q1' }] }) });
     assert.equal(record.standingCause, '', 'Waiting for your answer is the state\'s own word');
     read({ kid: member('waiting', because('sleeping')) });

@@ -887,10 +887,10 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
         moved.forEach((el) => el.removeAttribute('data-gliding'));
         removalTimer = setTimeout(dispose, 180);
     };
-    // `rearm` restarts a held notice on release; page notices also wait while their words or action are cut or scrolled
-    // away (`keepTime`, measured by `markCut`).
+    // `rearm` restarts a notice held (by its stack, or `hidden` by its owner) on release; page notices also wait while
+    // their words or action are cut or scrolled away (`keepTime`, measured by `markCut`).
     const runs = () => !hovered && !focused && !toast.classList?.contains?.('is-hiding') && !stack.hasAttribute?.('data-held')
-        && (Boolean(host) || !unreadableInScrollport(stack, toast));
+        && !toast.hidden && (Boolean(host) || !unreadableInScrollport(stack, toast));
     const arm = () => {
         clear();
         if (ttl > 0 && runs()) timer = setTimeout(dismiss, ttl);

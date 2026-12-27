@@ -579,14 +579,14 @@ def test_each_bound_input_misses_while_launch_descriptors_and_containment_do_not
 def test_a_green_node_lane_that_proved_other_web_tests_than_its_workload_names_mints_nothing(tmp_path, monkeypatch,
                                                                                             stubbed_lanes, proved):
     """#5253: an exit 0 stands only for the files the lane proved, and only when they are exactly the ones its
-    workload names: the six floor files in place of every web test, or as many files with one other, block the gate
+    workload names: the floor's files in place of every web test, or as many files with one other, block the gate
     before any Python pass, with no proof and no receipt."""
     from ouroboros.test_selection import NODE_FLOOR_TESTS
 
     receipts.capture_executing_source_baseline()
     repo = _tiny_repo(tmp_path, web=True)
     floor = sorted(NODE_FLOOR_TESTS)
-    for name in floor:  # untracked, so the candidate carries seven web tests and its full workload names them all
+    for name in floor:  # untracked, so the candidate carries one web test more and its full workload names them all
         (repo / "web" / name).write_text("// a floor file\n", encoding="utf-8")
     every = sorted([*floor, "tests/tiny.test.js"])
     ran = floor if proved == "the floor" else [*every[:-1], "tests/zz_other.test.js"]

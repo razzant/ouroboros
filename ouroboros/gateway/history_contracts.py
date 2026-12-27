@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Union
 
-from ouroboros.gateway.attachment_contracts import ChatAttachmentView, QuizAnswerFile
+from ouroboros.gateway.attachment_contracts import AnswerAttachmentFields, ChatAttachmentView, QuizAnswerFile
 from ouroboros.gateway.reference_contracts import ChatReplyReference, HostNoticeField
 
 try:
@@ -290,7 +290,10 @@ class PeerLetterCardFact(TypedDict, total=False):
     answer_chars: int
 
 
-class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, ChildEndingFields, ProjectEndingFields, CallEngineField, total=False):
+class ChatHistoryMessage(
+    HostNoticeField, AgentNoteFields, CompletionLineFields, ChildEndingFields, ProjectEndingFields, CallEngineField,
+    AnswerAttachmentFields, total=False,
+):
     """One ``GET /api/chat/history`` row. Every row has the six required keys; a stored row also
     has ``history_id`` and ``history_position``. Live frames call ``text`` ``content``.
 

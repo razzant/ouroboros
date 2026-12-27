@@ -456,6 +456,21 @@ def _project_room_fact(canonical_root: Any, repo_dir: Any, task: Dict[str, Any],
     return fact
 
 
+def _limit_month() -> str:
+    """The month whose money the limit counts and the day it starts over, in its own zone: ``2026-12 until 2027-01-01
+    +03:00``; ``""`` without a monthly limit."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from ouroboros.budget_period import month_bounds
+    from ouroboros.settings_setup_contract import budget_month, monthly_budget
+
+    if not ((month := budget_month()) and (monthly := monthly_budget())):
+        return ""
+    turns = datetime.fromtimestamp(month_bounds(month, monthly.zone)[1], ZoneInfo(monthly.zone)).isoformat()
+    return f"{month} until {turns[:10]} {turns[19:]}"
+
+
 def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dict[str, Any]:
     """Start-of-task budget block: global projection + the STATIC per-task tree cap,
     written once at task start so the cached prefix stays byte-stable (DEVELOPMENT
@@ -465,7 +480,7 @@ def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dic
         from ouroboros.usage_accounting import usage_projection
         from ouroboros.settings_setup_contract import resolve_total_budget_usd
 
-        total_usd = resolve_total_budget_usd()
+        total_usd, month = resolve_total_budget_usd(), _limit_month()
         budget_root = pathlib.Path(task.get("budget_drive_root") or env.drive_root)
         projection = usage_projection(budget_root, global_limit_usd=total_usd)
         # Known spend (confirmed + estimated) is what the limit decides on; open
@@ -473,7 +488,9 @@ def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dic
         spent_usd = float(projection.get("settled_usd") or 0.0)
         budget_info = {
             "status": "available" if total_usd is not None else "no_global_limit", "total_usd": total_usd,
-            "spent_usd": spent_usd, "spent_basis": "known_settled_incl_estimates",
+            "spent_usd": spent_usd,
+            # What the two sums above count; the cost ceiling's rule below defines known spend either way.
+            **({"month": month} if month else {"spent_basis": "known_settled_incl_estimates"}),
             "remaining_usd": None if total_usd is None else max(0.0, total_usd - spent_usd),
             "reserved_usd": float(projection.get("reserved_usd") or 0.0),
             "unresolved_upper_bound_usd": float(projection.get("unresolved_upper_bound_usd") or 0.0),

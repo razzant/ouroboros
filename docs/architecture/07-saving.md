@@ -27,7 +27,7 @@ A value comes from the first of these that has one:
 
 **The rules of the deployment** (`OUROBOROS_DEPLOYMENT_POLICY`, DEPLOYMENT) are applied last, over all of these.
 
-Some keys never take a launch value, such as the model and rules of the Main chat, the routing rules, the second checker of Safety and `OUROBOROS_DESKTOP_KEEP_RUNNING`. For `OUROBOROS_SERVER_HOST` the launch comes before the file.
+Some keys never take a launch value, such as the model and rules of the Main chat, the routing rules, the second checker of Safety, the monthly limit and `OUROBOROS_DESKTOP_KEEP_RUNNING`. For `OUROBOROS_SERVER_HOST` the launch comes before the file.
 
 **A saved blank** may be a choice or a leftover of an older version, so the kind of key decides. A saved `false` or `0` of a switch is a no and hides the launch; so does an empty list in a few keys, such as `OUROBOROS_SKILL_SOURCES`.
 
@@ -48,7 +48,11 @@ Some keys never take a launch value, such as the model and rules of the Main cha
 
 Rounds, lifetime and review cycles accept a positive whole number or `unlimited`, which removes this one limit and nothing else: money, deadlines, Stop and Panic still bind. An unreadable value reads as the old limit, for review cycles as 2.
 
-A saved placeholder of a masked key reads as empty. On Colab the notebook's options come first and are saved.
+Settings trims outer whitespace from a new, nonblank provider key. I also trim a key before sending it, so keys saved with spaces work without rewriting the file. Spaces can belong to a GigaChat password: Settings saves it and I send it as entered, though Setup and Test trim a new password.
+
+Settings shows a secret as a mask (a prefix or stars). Returning the mask keeps the saved value. A page opened before an update may send an older mask that counted leading spaces. I compare it with what that page would have shown for this field (CLIENT_CONTRACT, section 9). In the file a standard mask in place of a top-level key reads as empty, but an older spelling can be a real key. If a mask already replaced the key, my human must enter it again.
+
+On Colab the notebook's options come first and are saved.
 
 Code: `config.py` (`settings_of_document`), `settings_scales.py`, `deployment_policy.py`, `review_cycles.py`, `upgrade_notices.py`, `secret_masking.py`, `review_pool_migration.py` (old reviewer seats, §11.4).
 

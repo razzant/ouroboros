@@ -8,10 +8,12 @@ import logging
 import pathlib
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ouroboros.consciousness_hold import held_sentence
 from ouroboros.deadline_utils import parse_deadline_ts, utc_offset_text
 from ouroboros.host_notice import phrase
+from ouroboros.settings_setup_contract import month_ends, monthly_budget
 from ouroboros.usage_origin import cause_label
 from ouroboros.text_sentences import first_sentence
 
@@ -112,6 +114,10 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
                    else "at its last check; what it spent in the last 24 h is unknown now")
         detail, detail_copy = phrase(status, f"Daily allowance spent {counted}; next check {when} {{time}}.", time=clock, **(
             {"spent": f"${float(spent):.2f}", "daily": f"${float(daily or 0):.2f}"} if known else {}))
+    elif outcome == "rejected:budget_exhausted" and (rests := monthly_budget()):  # only a paid model is refused this way
+        turn = datetime.fromtimestamp(month_ends(), ZoneInfo(rests.zone))  # another limit is looked at at once (``_due_at``)
+        status = "month_exhausted"
+        detail, detail_copy = phrase(status, "Rests with the month, until {day}.", day=f"{turn:%B} {turn.day}")
     elif outcome.startswith("rejected:"):
         status = "wake_rejected"
         detail, detail_copy = phrase(status, f"The last wake-up was refused ({{reason}}); next attempt {when} {{time}}.",

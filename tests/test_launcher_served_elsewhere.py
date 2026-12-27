@@ -16,7 +16,7 @@ import pytest
 
 from ouroboros import launcher_background as lb
 from ouroboros import launcher_readiness as readiness
-from ouroboros import launcher_startup_failure
+from ouroboros import launcher_onboarding, launcher_startup_failure
 from ouroboros.launcher_startup_failure import CrashFuse, ElsewhereApi
 
 LAN = "192.0.2.7"  # a documentation address: no computer has it
@@ -241,15 +241,15 @@ def test_the_launcher_and_its_server_choose_the_same_address(monkeypatch, tmp_pa
     assert launcher._told_host == servers == ("192.0.2.9" if environment == "192.0.2.9 " else LAN)
 
 
-def test_only_setup_and_the_native_browser_door_lose_an_endpoint_elsewhere(monkeypatch):
-    """After Setup the wait still ends when the next generation listens elsewhere; nothing opens loopback for it."""
+def test_setup_recovery_loses_an_endpoint_elsewhere(monkeypatch):
+    """Help and the native browser door open nothing on loopback for a server that listens elsewhere."""
     import launcher
 
     process = SimpleNamespace(poll=lambda: None)
     for name, value in {"_agent_proc": process, "_generation_at": (LAN, 8765), "_agent_start": None,
                         "_generation_binding": None, "_agent_stopping": None, "_shutdown_event": threading.Event()}.items():
         monkeypatch.setattr(launcher, name, value)
-    assert launcher._ready_setup_endpoint() is None and launcher._setup_handoff_endpoint() == (LAN, 8765)
+    assert launcher._ready_setup_endpoint() is None
     monkeypatch.setattr(launcher, "_generation_at", (readiness.DESKTOP_HOST, 8765))
     assert launcher._ready_setup_endpoint() == (8765, process)
 
@@ -374,14 +374,15 @@ def boot(monkeypatch, tmp_path):
                  "_runtime_venv", "EMBEDDED_PYTHON", "_background", "_webview_window"):
         monkeypatch.setattr(launcher, name, getattr(launcher, name))  # main() sets them; restored afterwards
 
-    def run(host, *, headless=False, onboarding=False):
-        seen = SimpleNamespace(setup=0, stops=[], faces=[], menus=[], hidden_asked=0)
+    def run(host, *, port=8765, headless=False, onboarding=False, core=None, settings=None):
+        """``core``: the status each probe of the real ``first_run_page`` reads; None: that page choice is not asked."""
+        seen = SimpleNamespace(windows=[], setup=0, stops=[], faces=[], menus=[], hidden_asked=0)
 
         class Background:
             panic, stopped, shutdown, _open_pending = threading.Event(), "", launcher._shutdown_event, False
 
             def __init__(self, *_args, **kwargs):
-                seen.endpoint = kwargs["endpoint"]
+                seen.endpoint, seen.first_setup = kwargs["endpoint"], kwargs["first_setup"]
 
             def listen(self, _lock):
                 return self
@@ -402,11 +403,12 @@ def boot(monkeypatch, tmp_path):
                 pass
 
         def lifecycle(*_args):
-            launcher._generation_at = (host, 8765)
+            launcher._generation_at = (host, port)
             seen.served.wait(5)
 
         def create_window(_title, **kwargs):
             seen.window = kwargs
+            seen.windows.append(_title)
             return SimpleNamespace(events=SimpleNamespace(closed=Hook(), before_show=Hook()))
 
         def start(**kwargs):
@@ -419,7 +421,11 @@ def boot(monkeypatch, tmp_path):
 
         def setup(*_args, **_kwargs):
             seen.setup += 1
-            return {"saved": False, "restart_required": False}
+            return launcher_startup_failure.MAIN_FACE
+
+        if core is not None:
+            setup = launcher_onboarding.first_run_page
+            monkeypatch.setattr(launcher_onboarding, "_answer", core)
 
         seen.served = threading.Event()
         monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(create_window=create_window, start=start, windows=[]))
@@ -428,12 +434,12 @@ def boot(monkeypatch, tmp_path):
             "attach_every_window": lambda *a, **kw: None, "acquire_pid_lock": lambda: True, "DATA_DIR": tmp_path,
             "automatic_launch_allowed": lambda *a: True, "check_git": lambda: True, "bootstrap_repo": lambda: True,
             "remember_loaded_checkout": lambda *a, **kw: None, "launcher_sources_changed": lambda *a, **kw: False,
-            "_prepare_first_run_settings": lambda: ({}, onboarding), "_present_first_run_onboarding": setup,
+            "_prepare_first_run_settings": lambda: (settings or {}, onboarding), "_first_run_page": setup,
             "agent_lifecycle_loop": lifecycle, "_run_headless_main": headless_main, "_generation_at": None,
             "_shutdown_event": Background.shutdown, "_log_dir": tmp_path,
             "_crash_fuse": CrashFuse("1.2.3", tmp_path, 120), "install_shutdown_signal_handlers": lambda *a: None,
-            "_await_server_ready": lambda port, stop, thread, after_setup=False:
-                readiness.wait_for_ready_endpoint(lambda: launcher._generation_at, None, stop, thread, sleep=stop.wait),
+            "_await_server_ready": lambda port, stop, thread:
+                readiness.wait_for_ready_endpoint(lambda: launcher._generation_at, threading.Event(), stop, thread, sleep=stop.wait),
             "RendererWatch": lambda *a, **kw: SimpleNamespace(watch=lambda window, face: seen.faces.append(face())),
             "stop_agent": lambda: seen.stops.append("server"), "_startup_teardown": lambda *a: seen.stops.append(a),
             "_open_browser_detached": lambda url: pytest.fail(f"opened {url} by itself"),
@@ -473,6 +479,23 @@ def test_a_server_on_the_desktops_address_opens_as_before(boot, onboarding):
     assert seen.window["url"] == "http://127.0.0.1:8765" and "html" not in seen.window
     assert type(seen.window["js_api"]).__name__ == "MainApi" and seen.window["hidden"] is True
     assert seen.setup == int(onboarding) and seen.menus == [["setup"]] and seen.faces == [launcher_startup_failure.MAIN_FACE]
+
+
+@pytest.mark.parametrize("answer", [405, None], ids=["the page is there", "the probe got no answer"])
+@pytest.mark.parametrize("interface,path,face", [
+    ("", "", launcher_startup_failure.MAIN_FACE),  # the main page frames setup over itself
+    ("none", "/onboarding", launcher_onboarding.SETUP_FACE),  # nothing is served at /
+    ("/srv/my-interface", "/onboarding", launcher_onboarding.SETUP_FACE),  # a page of one's own, without setup
+])
+def test_a_first_start_opens_one_window_on_the_page_that_shows_setup(boot, interface, path, face, answer):
+    """The one window is the ordinary main window with its own bridge and Help, at the address that serves, whatever
+    its port; startup goes on into its loop, and nothing is stopped (``boot`` checks both)."""
+    seen = boot(readiness.DESKTOP_HOST, port=8771, onboarding=True, core=lambda *_: answer,
+                settings={"OUROBOROS_UI_DIR": interface})
+    assert len(seen.windows) == 1 and seen.windows[0].startswith("Ouroboros v")
+    assert seen.window["url"] == f"http://127.0.0.1:8771{path}" and "html" not in seen.window
+    assert type(seen.window["js_api"]).__name__ == "MainApi" and seen.window["js_api"]._server_port() == 8771
+    assert seen.menus == [["setup"]] and seen.faces == [face]
 
 
 @pytest.mark.parametrize("host,url", [(LAN, f"http://{LAN}:8765"), ("127.0.0.1", "http://127.0.0.1:8765")])

@@ -255,46 +255,115 @@ function ending(view) {
  * finish the owner's caption after its answer began) leaves no thinking behind it. */
 export function createTalkFacts() {
     const facts = { ownerSpeaking: false, thinking: false, answered: false };
-    let speaking = null;  // the owner item whose words set ownerSpeaking
+    let openOwner = null;  // unfinished words before the next sound
+    let finishedOwner = false;  // a question already complete before its answer sounds
+    let lateOwner = null;  // only an answer begun without a known question can claim a late caption
+    let answeredItem = null;  // their caption can outlast the answer, even across a reconnect
+    // The output named last: was a question complete before its first sound, is its sound bound, has it been heard? A
+    // reconnect can resume it without naming it again, so only another output, a cut or a reset ends it.
+    let answer = null;
+    let held = false;     // the light holds an answer
     let cut = false;      // the answer was cut, and neither the next one's turn nor a new sound has come since
+    /** Only an output's first sound can claim a question. */
+    function firstSound() {
+        if (answer) answer.heard = true;
+        const known = finishedOwner || answer?.finishedOwner;
+        if (!known && openOwner) answeredItem = openOwner;
+        lateOwner = answeredItem || known ? null : { item: null };
+        openOwner = null;
+        finishedOwner = cut = false;
+        Object.assign(facts, { thinking: false, answered: true });
+    }
+    /** The light says `heard` once while outputs run on under it: the last one bound has had its first sound too. */
+    function ranOn() { if (held && answer?.bound && !answer.heard) firstSound(); }
     return {
         facts,
         get cut() { return cut; },
         caption(msg, heardNow = false) {
-            if (msg.speaker === 'owner' && msg.final && !String(msg.text || '').trim()) {  // a recognition with no words
-                if (msg.item_id === speaking) facts.ownerSpeaking = false;  // its own words ended with none
-                return;  // it asks and answers nothing
-            }
             if (msg.speaker === 'owner') {
+                // A late piece of the answered question says nothing about a newer one, even after turn=idle.
+                if (answeredItem && msg.item_id === answeredItem) {
+                    if (msg.final) answeredItem = null;
+                    return;
+                }
+                const opened = msg.final && msg.item_id === openOwner;
+                if (opened) {
+                    openOwner = null;
+                    facts.ownerSpeaking = false;  // even when recognition ended with no words
+                }
+                // The first caption uses up that chance, even if it finishes during playback.
+                if (lateOwner && heardNow && facts.answered && msg.item_id && msg.text) lateOwner.item ??= msg.item_id;
+                if (msg.final && msg.item_id === lateOwner?.item) lateOwner = null;
+                if (!msg.final && msg.text && !heardNow) {
+                    lateOwner = null;
+                    openOwner = msg.item_id;
+                    if (!cut) Object.assign(facts, { ownerSpeaking: true, thinking: false, answered: false });
+                }
                 // Words await an answer once they are finished, and after a cut from the first one on: an engine may
                 // finish them only when it already answers. There, and over a held answer, a caption may be late, or an
-                // echo: only the microphone says that the owner speaks.
-                if (msg.final || cut) {
-                    if (String(msg.text || '').trim()) Object.assign(facts, { ownerSpeaking: false,
-                        thinking: !facts.answered && !heardNow });
-                } else if (msg.text && !heardNow) {
-                    speaking = msg.item_id;
-                    Object.assign(facts, { ownerSpeaking: true, thinking: false, answered: false });
+                // echo: only the microphone says that the owner speaks, and only words opened before that sound ask.
+                if ((msg.final || cut) && String(msg.text || '').trim()) {
+                    facts.ownerSpeaking = false;
+                    if (heardNow && !opened) return;
+                    facts.thinking = !facts.answered;
+                    if (!msg.final) return;
+                    if (answer && !answer.heard) answer.finishedOwner = true;  // a new onset before its sound keeps it
+                    if (facts.thinking || !answer?.heard) finishedOwner = true;  // late words of a heard answer don't wait
                 }
             } else if (!cut) {
-                facts.answered = true;
-                if (msg.final) facts.thinking = false;  // an answer that was never heard still ends thinking
+                // A late final for the same output can't answer another question, even across idle.
+                if (!answer?.item || msg.item_id !== answer.item) {
+                    answer = { item: msg.item_id, finishedOwner, bound: false, heard: false };
+                    facts.answered = true;
+                }
+                if (!msg.final && !msg.text) answer.bound = true;  // sent with its first frame, not with its words
+                if (msg.final && facts.answered) facts.thinking = false;  // even a text-only answer ends thinking
             }
         },
-        /** The owner's voice began (the light's microphone onset): the next answer is a new one. */
-        voice() { facts.answered = false; },
+        /** The owner's voice began (the light's microphone onset, maybe in a gap of the answer it held): the next answer
+         * is a new one. */
+        voice() {
+            ranOn();
+            lateOwner = null;
+            held = finishedOwner = facts.answered = false;
+        },
         /** The engine's turn: an answer's own says from then on that it is awaited, and ends what a cut one left; an
          * awaited answer or an ended one starts the next answer unheard. */
-        turn(next) {
-            if (next === 'answering') { cut = false; facts.thinking = false; }
-            else facts.answered = false;
+        turn(next, previous, state) {
+            // A dropped answer goes idle before Gemini can finish the question it was answering.
+            if (previous === 'answering' && next === 'idle' && state === 'reconnecting' && lateOwner?.item) {
+                answeredItem = lateOwner.item;
+            }
+            if (next !== 'answering') ranOn();
+            lateOwner = null;
+            if (next === 'idle') finishedOwner &&= facts.thinking;  // a question that still waits outlasts the turn
+            if (next === 'answering') {
+                cut = false;
+                facts.thinking = false;
+            } else facts.answered = false;
         },
-        /** An answer began to sound: the owner's words before it are over, finished or not. */
-        heard(now) { if (now) { cut = false; Object.assign(facts, { ownerSpeaking: false, thinking: false, answered: true }); } },
+        /** The light holds an answer, or lets it go. After a gap the microphone took, or a reconnect, the same output can
+         * take it back: that starts no other answer, and a question complete by then still waits. */
+        heard(now) {
+            held = now;
+            if (!now) return;
+            facts.ownerSpeaking = false;
+            if (!answer?.heard) firstSound();
+            else if (finishedOwner) facts.thinking = true;
+        },
         /** The answer was cut: what is left of it (its captions, its turn) changes no words, and new words await an answer.
          * A caption may have said before its first sound that the owner speaks: from here only the microphone says so. */
-        cutShort() { cut = true; Object.assign(facts, { ownerSpeaking: false, answered: false }); },
-        reset() { cut = false; Object.assign(facts, { ownerSpeaking: false, thinking: false, answered: false }); },
+        cutShort() {
+            openOwner = lateOwner = answeredItem = answer = null;
+            held = finishedOwner = false;
+            cut = true;
+            Object.assign(facts, { ownerSpeaking: false, answered: false });
+        },
+        reset() {
+            openOwner = lateOwner = answeredItem = answer = null;
+            held = finishedOwner = cut = false;
+            Object.assign(facts, { ownerSpeaking: false, thinking: false, answered: false });
+        },
     };
 }
 
@@ -603,7 +672,10 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
             note = null;
         }
         if (current.state === 'permission') talking.reset();  // Try again comes here straight from a failure's sheet
-        if (current.turn !== lastTurn) { talking.turn(current.turn); lastTurn = current.turn; }
+        if (current.turn !== lastTurn) {
+            talking.turn(current.turn, lastTurn, current.state);
+            lastTurn = current.turn;
+        }
         const heardFacts = { ...talking.facts, cut: talking.cut, heard: light.heard(), owner: light.speaking?.() };
         painted = { current, facts: heardFacts };
         presented = callPresentation(current, heardFacts);

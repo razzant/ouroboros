@@ -504,6 +504,13 @@ def test_values_must_match_the_request_and_be_keepable(env):
     _assert_absent(env, CANARY, CANARY_B)
 
 
+def test_a_secret_shaped_like_an_earlier_mask_is_kept_as_reading_settings_keeps_it(env):
+    """Eight characters after a space: only trimmed text of a mask's own length is one the saved Settings would drop."""
+    quiz_id = _ask(env)
+    assert _save(env, quiz_id, {"botToken": " Bonjour..."}).status_code == 200
+    assert _settings(env)["FAKEPLUG_TOKEN"] == " Bonjour..."
+
+
 def test_an_old_request_never_gains_a_changed_mapping_but_survives_an_unrelated_update(env):
     kept = _ask(env)
     _write_skill(env.root, version="0.2.0")  # new bytes, same mapping

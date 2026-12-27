@@ -266,6 +266,12 @@ def test_a_warm_sleep_names_only_the_helpers_it_chose_that_a_stop_holds_and_who_
     assert [(tail["code"], tail["ids"], tail["text"]) for tail in work["tails"]] == [
         ("awaited_helpers_owner", ["panic"], "1 subagent it waits for is paused until you resume it"),
         ("awaited_helpers_paused", ["chosen"], "1 subagent it waits for is paused")]
+    # One the monthly limit stopped goes on by itself: Ouroboros need not resume it, and its own card names the day.
+    returning = helper("chosen", {"_budget_pause": {"reason": "budget", "returns_on": "2100-12-31T21:00:00+00:00"}})
+    root = sleeper("chosen")
+    work = ws.roll_up_work("root", [root, {**returning, "returns_on": "2100-12-31T21:00:00+00:00"}],
+                           episode={"task_id": "root", "state": root})
+    assert [tail["text"] for tail in work["tails"]] == ["1 subagent it waits for is paused"]
     # Without the saved selection (or once the episode ended) the line says no such thing.
     awake = ws.roll_up_work("root", [sleeper(), selected], episode={"task_id": "root", "state": sleeper()})
     assert awake["tails"] == []

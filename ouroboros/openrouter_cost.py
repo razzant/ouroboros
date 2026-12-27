@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from ouroboros._usage_response import consumed_cost_value, provider_cost_value
 from ouroboros.observability import call_manifest_path, persist_call, read_blob_ref, read_call_payload, write_blob
 from ouroboros.openrouter_attribution import normalized_openrouter_api_base
+from ouroboros.provider_models import clean_key
 from ouroboros.utils import utc_now_iso
 
 _IDENTITY = ("attempt_id", "provider", "generation_id", "endpoint", "credential_sha256")
@@ -61,7 +62,7 @@ def legacy_lookup_recipient(row: dict, target: dict) -> str | None:
     if projected != binding["endpoint"] or not _compatible_legacy_base(projected, exact):
         return None
     recipient = exact + "generation"
-    return None if str(target["api_key"]) in unquote(recipient) else recipient
+    return None if clean_key("api_key", str(target["api_key"])) in unquote(recipient) else recipient
 
 
 def is_bound_chat_post(binding: dict | None, response) -> bool:
@@ -282,8 +283,10 @@ def fetch_generation_receipt(root, row: dict, target: dict, *, confirmed_legacy_
     from ouroboros.net_transport import verify_kwargs
 
     try:
+        # The receipt may bind the original padded spelling. Only the wire value loses that padding.
+        key = clean_key("api_key", target["api_key"])
         response = httpx.get(recipient, params={"id": binding["generation_id"]},
-                             headers={"Authorization": f"Bearer {target['api_key']}"},
+                             headers={"Authorization": f"Bearer {key}"},
                              timeout=httpx.Timeout(15.0, connect=5.0), follow_redirects=False, **verify_kwargs())
         try:
             try:

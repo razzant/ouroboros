@@ -74,7 +74,7 @@ Code: `llm_claudexor.py` (`ModelTurnState`), `loop_llm_call.py`, `physical_attem
 
 **Settings are read at each call,** those of models and routes, so a new Main reaches following work at its next call, and a key that my human cleared is gone at once.
 
-**On Auto** the engine chooses the account, and the host normally prefers the one that last answered this conversation, as its prompt cache is warm. If an account refuses for quota, the host asks for another, at most eight times or until the whole pool has refused. If the engine reports that another model answered, none of its tool calls runs. The host tries at most `OUROBOROS_SERVED_MODEL_REDOS` more times and then refuses the call as `model_substituted`.
+**On Auto** the engine chooses the account, and the host normally prefers the one that last answered this conversation, as its prompt cache is warm. If an account refuses for quota, the host asks for another, at most eight times or until the whole pool has refused. If the engine reports that another model answered, none of its tool calls runs. The host tries at most `OUROBOROS_SERVED_MODEL_REDOS` more times (§6.12), then refuses as `model_substituted`.
 
 **When the host asks the engine about access,** it names my installation as a payer of credits only for a call about to be sent. For a waiting call it asks about the included quota alone, or the wait would end with a call my human pays for.
 
@@ -112,7 +112,7 @@ Code: `route_rules.py` (the rules and the decision), `routing_policy.py` (what i
 
 ### Budget tracking
 
-**The life of an attempt.** As a rule it goes from `reserved` to `dispatched` just before the request leaves, and then to `settled` or `unresolved`. One that was never sent is `released` without a charge, after the mark `dispatched` only on proof that nothing was sent; a refusal by the provider is none. An unresolved attempt takes one late receipt. Accounting never sends an attempt with an unknown outcome again; if the loop later starts a new one, both may be billed. While the store is only busy, the call waits ("Waiting for accounting access") and is not sent twice.
+**Attempts** go from `reserved` to `dispatched` just before sending, then `settled` or `unresolved`. Unsent ones become `released` at no charge; after dispatch this requires proof of no send, which a provider refusal cannot give. An unresolved attempt accepts one late receipt. Accounting never resends it. If the loop starts another, both may be billed. Pre-send waits keep the attempt and deadline. The card names each cause, e.g. `launch.lock`.
 
 **What a card says about cost.** An amount without a priced row is unknown and never shown as $0. If some calls have no price, the known sum, with open reservations, is shown as tracked and the total as unknown. The cost of a tree stays open while a delegated run is live or its receipt may still come, and while the work after a root's answer goes on. A run closed without a receipt leaves the total unknown for good. A run on another Ouroboros is left out: that one pays for it.
 
@@ -130,6 +130,8 @@ Code: `task_pacing.py`, `loop_budget.py`, `usage_admission.py`, `_usage_cache_sp
 
 **The total budget** is `TOTAL_BUDGET`. As a rule every process reads it from Settings at each decision about money, so a changed limit reaches running work without a restart. Zero or less means no limit, and without a usable value it is 200 dollars.
 
+**A limit for each month** (`OUROBOROS_MONTHLY_BUDGET_USD`) takes its place while my human has one set, and what is said here of the total budget then holds for it: only this month's money counts. The month turns at midnight in the zone where the sum was first saved. The clock is asked at each decision, so nothing has to run on the first ([USAGE_STORE](../USAGE_STORE.md#11-local-days-and-the-month-a-limit-counts)).
+
 **Two kinds of limits refuse in two ways.** Known spend is what has been settled, estimates included. When it reaches the limit of a tree or of a whole work, every call charged there is refused, whatever it costs, and so, as a rule, is every new delegated run. When it reaches the total budget, only a call that needs **paid admission** is refused: one with a price above zero, one to an API whose price is unknown, or one of a model that has already cost money, even if it now looks free. Any other call known to cost $0, a subscription held by the engine and a local model go on. The Z.ai Coding Plan and Kimi Code are reached with an API key and have no known price, so they are refused.
 
 **Spend can pass a limit.** Open reservations are shown apart as exposure and bring no limit closer, because a hold is not a bill. So calls that run at the same time and late charges can go above it, and the next call meets the rule.
@@ -138,7 +140,7 @@ Code: `task_pacing.py`, `loop_budget.py`, `usage_admission.py`, `_usage_cache_sp
 
 **Views decide nothing.** `state.json`, results, `llm_usage` events, `/api/state` and `/api/cost-breakdown` are views of the ledger; added up they count a charge several times.
 
-**Before work opens,** the host applies the same rule to its first route, so work whose first call would be refused does not start. Work that goes on from a saved state usually pauses instead, or that state would be lost. As a rule waiting work that never ran or was saved waits for Resume, and other work ends with `budget_exhausted`. Raising the limit resumes nothing by itself: only Evolution, my wakes, a sleep that is due and work paused by a technical fault check again. An unreadable ledger is never taken for a spent budget.
+**Before work opens,** the host applies the same rule to its first route, so work whose first call would be refused does not start. Work that goes on from a saved state usually pauses instead, or that state would be lost. As a rule waiting work that never ran or was saved waits for Resume, and other work ends with `budget_exhausted`. Raising the total budget resumes nothing by itself: only Evolution, my wakes, a sleep that is due and work paused by a technical fault check again. What the monthly limit stopped goes on by itself (§6.8). An unreadable ledger is never taken for a spent budget.
 
 Code: `settings_setup_contract.py` (the total), `usage_accounting.py`, `usage_admission.py`.
 

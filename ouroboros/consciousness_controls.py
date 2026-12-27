@@ -90,6 +90,14 @@ def _money_skip_basis(skip: Any, next_wake_at: float) -> Optional[Tuple[float, f
     return float(next_wake_at), float(limit), skipped.timestamp()
 
 
+def refused_limit(skip: Any, next_wake_at: float) -> Optional[tuple]:
+    """The limit of all works (``limit_identity``) whose refusal set this attempt, None for any other."""
+    if (isinstance(skip, dict) and skip.get("reason") == "budget_exhausted" and isinstance(skip.get("limit"), (list, tuple))
+            and next_wake_at > 0 and skip.get("next_wake_at") == _iso(next_wake_at)):
+        return tuple(skip["limit"])
+    return None
+
+
 class _PassChanged(Exception):
     """The guarded clock write lost its basis before deciding under the state lock."""
 

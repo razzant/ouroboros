@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
+from errno import ENAMETOOLONG
 from hashlib import sha256
 from typing import Any, Mapping
 
@@ -579,6 +580,16 @@ def confined_submission_subtree(raw_subtree: str, *, dataset: str) -> list[str]:
     return [safe_benchmark_id(part, field=field) for part in parts]
 
 
+def submission_model_component(model: str) -> str:
+    """Keep the old provider-model directory when the spelling is reversible."""
+    stem = re.sub(r"[^a-z0-9_.-]+", "-", model.lower())[:64].strip("-._")
+    # The first dash stands for the slash in provider/model. Reserve a double
+    # dash for a digest so a literal label cannot alias a shortened one.
+    if "--" in stem or stem.replace("-", "/", 1) != model:
+        stem = f"{stem or 'model'}--{sha256(model.encode('utf-8')).hexdigest()[:16]}"
+    return safe_benchmark_id(f"ouroboros__{stem}", field="--model")
+
+
 def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, dict]:
     """Write the agents[] section of the Harbor JobConfig for `harbor run -c` to
     `config.job_config_path`; return its path and the merged mapping (the one read of a base job
@@ -867,6 +878,43 @@ def _existing_job_state(
     except OSError:
         return has_config, True, None
     return has_config, has_prior_trials, fingerprints
+
+
+def _check_legacy_named_job(
+    submission_root: pathlib.Path, subtree: list[str], legacy_component: str,
+    jobs_dir: pathlib.Path, job_config: Mapping[str, Any],
+) -> None:
+    """Do not dispatch an existing explicitly named job as new after a path change."""
+    # An absolute name has already been validated against the new jobs directory.
+    # The previous directory cannot reinterpret it as a different job.
+    if pathlib.Path(job_config["job_name"]).is_absolute():
+        return
+    # A POSIX name with a colon can have old results; Windows cannot have used such a path.
+    if "\0" in legacy_component or (os.name == "nt" and re.search(r'[<>:"|?*\x00-\x1f]', legacy_component)):
+        return
+    try:
+        legacy_jobs_dir = safe_join_under(submission_root, "submissions", *subtree, legacy_component, "job")
+        if legacy_jobs_dir == jobs_dir:
+            return
+        legacy_job = harbor_job_dir(legacy_jobs_dir, job_config)
+        if legacy_job is None:
+            raise ValueError(f"cannot verify named Harbor job under previous jobs directory {legacy_jobs_dir}")
+        # is_dir/exists can hide permission errors. Only absence permits starting over.
+        try:
+            (legacy_job / "config.json").lstat()
+        except FileNotFoundError:
+            if next(direct_trial_results(legacy_job), None) is None:
+                return
+    except FileNotFoundError:
+        return  # No old job directory.
+    except (OSError, RuntimeError) as exc:
+        if isinstance(exc, OSError) and exc.errno == ENAMETOOLONG:
+            return  # A path the filesystem could not have accepted for the old job.
+        raise ValueError(f"cannot verify the previous Harbor job directory: {exc}") from exc
+    raise ValueError(
+        f"Harbor job name already in use at {legacy_job}. Old directory names can match several models; "
+        "check the stored model before resuming, or choose another job_name or submission root for a fresh run"
+    )
 
 
 def _harbor_job_record(
@@ -1159,13 +1207,11 @@ def main(argv: list[str] | None = None) -> int:
         else run_root / "submission",
         repo,
     )
-    # Second belt on the SAME object: the components are already validated, and the assembled path
-    # is re-confined under the validated root. `--model` is only slash-flattened, not id-checked
-    # (real slots carry `.` and provider suffixes like `:free`, which a strict id rule would reject),
-    # so this join is what keeps a hostile model string inside the tree on every OS.
-    job_dir = safe_join_under(
-        submission_root, "submissions", *subtree, f"ouroboros__{args.model.replace('/', '-')}", "job",
-    )
+    # The FrontierHarness preset and dataset can be selected independently.
+    keep_layout = fh or args.dataset.partition("@")[0] == FRONTIER_HARNESS_DATASET
+    legacy_component = f"ouroboros__{args.model.replace('/', '-')}"
+    model_dir = legacy_component if keep_layout else submission_model_component(args.model)
+    job_dir = safe_join_under(submission_root, "submissions", *subtree, model_dir, "job")
     metadata_path = job_dir.parent / "metadata.yaml"
     # Backend + harness provenance, finalized from the merged job config once admitted (CLI > base
     # job config > Harbor's default) and shared by the manifest and the ledger.
@@ -1350,6 +1396,9 @@ def main(argv: list[str] | None = None) -> int:
         augment_manifest(manifest, harbor_config)
         try:
             cmd, job_config = harbor_invocation(harbor_config)
+            generated_job = job_config.get("job_name") == invocation
+            if not generated_job and model_dir != legacy_component:
+                _check_legacy_named_job(submission_root, subtree, legacy_component, job_dir, job_config)
         except ValueError as exc:
             final.update({
                 "outcome": "refused", "exit_code": 1,
@@ -1362,7 +1411,6 @@ def main(argv: list[str] | None = None) -> int:
         metadata_path.write_text(metadata_text, encoding="utf-8")
         own_job = harbor_job_dir(job_dir, job_config)
         assert own_job is not None
-        generated_job = job_config.get("job_name") == invocation
         has_config, has_prior_trials, before = (
             _existing_job_state(own_job, need_fingerprints=bool(args.execute))
             if not generated_job else (False, False, {})

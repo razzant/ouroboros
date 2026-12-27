@@ -1326,7 +1326,9 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
         wish = getattr(ctx, "_max_wish", None)
     ctx._max_wish = None
     ctx._pending_compaction = {
-        "observed": observed, "working_note": working_note, "review_transfers": list(review_transfers or []),
+        "observed": observed,  # half a surrogate pair a model escaped in its note: a view that holds it cannot encode
+        "working_note": working_note.encode("utf-8", "backslashreplace").decode("utf-8"),
+        "review_transfers": list(review_transfers or []),
         "review_notes": list(review_notes or []),
         "view_address": tuple(forms),
         "expected_view_revision": observed["revision"],

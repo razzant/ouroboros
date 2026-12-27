@@ -83,7 +83,7 @@ Site = Tuple[str, str, str]  # (file, enclosing function, door)
 INVENTORY: Dict[Site, Row] = {
     # The worker process: the home of every focus.
     ("supervisor/worker_process.py", "spawn_worker_process", "worker_main"): Row(
-        WORKER, "the pool's one spawn (ctx.Process), ledgered by _record_worker_processes"),
+        WORKER, "the pool's one spawn (ctx.Process); its child ledgers itself (_register_own_process)"),
     ("supervisor/worker_process.py", "worker_main", "make_agent"): Row(WORKER, "the worker's own agents"),
     ("supervisor/worker_process.py", "worker_main", "run_worker_task"): Row(WORKER, "the worker's loop, one task at a time"),
     # The server's doors: they admit, and the body runs in a carrier.

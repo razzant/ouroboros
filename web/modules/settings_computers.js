@@ -50,6 +50,7 @@ export function localEngineWords(payload, { asked = false } = {}) {
     if (runtime === 'error') return 'Built-in · Needs repair';
     if (enginePhase(payload) === 'recovers') return 'Built-in · Recovering';
     if (daemonAnswered(payload)) return 'Built-in · Ready';
+    if (enginePhase(payload) === 'silent') return 'Built-in · Not answering';
     if (daemon.state === 'not_provisioned') return 'Built-in · Not set up';
     if (DAEMON_STATES_STOPPED.includes(String(daemon.state || ''))) return 'Built-in · Not running';
     return 'Built-in · Status unknown';

@@ -189,7 +189,7 @@ test('a visible card heading does not pin unrelated pages; a clipped row is prot
             dataset: { historySource: 'progress', historyOffset: '9' } });
         const head = env.el('div'), timeline = env.el('div', { dataset: { liveTimeline: '1' } });
         const hidden = env.el('div', { dataset: { historyId: 'progress:12' } });
-        const line = env.el('div', { dataset: { historyId: 'progress:13' } });
+        const line = env.el('div', { attrs: { tabindex: '-1' }, dataset: { historyId: 'progress:13' } });
         const rect = (node, top, bottom) => {
             node.getBoundingClientRect = () => ({ top, bottom });
             node.getClientRects = () => [node.getBoundingClientRect()];

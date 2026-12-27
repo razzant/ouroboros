@@ -962,6 +962,11 @@ export const apiClient = {
         expected_base_sha: String(plan.base_sha || ''),
         expected_target_sha: String(plan.target_sha || ''),
         ...(confirmRecovery ? { confirm_recovery: true } : {}),
+    }, { requireBody: true, rejectOkFalse: true }).then(body => {
+        if (body?.status === 'manual' && strategy === 'manual') return body;
+        if (body?.status === 'restart_required' || (body?.status === 'ok' && body.restarting === true)) return body;
+        if (body?.status === 'assisted_started' && strategy !== 'replace') return body;
+        throw Object.assign(new Error('No usable update outcome in the response'), { unreadable: true });
     }),
 };
 

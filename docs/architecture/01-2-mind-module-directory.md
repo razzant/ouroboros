@@ -40,6 +40,7 @@ openai_chat_custom.py, openai_chat_dispatch.py, request_wire_custom_validation.p
 llm_anthropic.py, anthropic_native_custody.py — Anthropic's own Messages API (§6.12)
 llm_gigachat.py — GigaChat through its own library (§7.1)
 llm_claudexor.py, claudexor_model_recovery.py — models on a subscription, asked through the engine (§6.2)
+llm_claudexor_inputs.py — proves that the selected engine, model and account can take an inline audio or PDF (§6.3)
 llm_helper_window.py, llm_capability_policy.py — how long a reply may be and what a route accepts (§6.12)
 openrouter_routing.py, openrouter_serving_fit.py, serving_preferences.py, llm_route_options.py, openrouter_attribution.py — which OpenRouter upstreams serve a call (§6.2)
 opencode_go.py, qwencloud.py, kimi_code.py, kimi_payg.py, hopscotch.py — addresses and rules of single providers (§7.1)
@@ -47,7 +48,8 @@ pricing.py, llm_pricing.py, pricing_catalog.py, manual_pricing.py, openrouter_co
 local_model.py, local_model_launch.py, local_model_autostart.py, local_model_probe.py, local_model_server.py, local_model_checkpoints.py — the built-in llama.cpp server (§3.2, §6.16)
 llm_local.py, local_reply_grammar.py, local_request_pages.py, local_role_order.py — requests to local models and their replies (§6.16, §7.1)
 llm_ollama.py, llm_ollama_guard.py, llm_ollama_policy.py, llm_ollama_wire.py — Ollama and private servers not yet identified (§7.1)
-vision_routing.py, vision_image_limits.py, image_preparation.py — whether and in what form a model gets an image (§6.14)
+vision_routing.py, vision_image_limits.py, image_preparation.py, media_wire.py — how images and originals reach a model (§6.14)
+attachment_access.py, attachment_access_rows.py — what each answer received, and the receipt it shows (§6.14)
 gateways/image_api.py, video_api.py, search_api.py — image, video and web search requests to providers (§6.14)
 realtime_session.py, realtime_item_echo.py — the websocket of a live voice provider (§13.1)
 ```
@@ -96,7 +98,7 @@ plan_collection_job.py — plan reviewers' answers that came after the task ende
 **Observability, usage accounting and cost.** A paid call goes through `ouroboros/usage_accounting.py` into `state/usage.sqlite`; `ouroboros/observability.py` writes the private record of calls. A new sum starts in `ouroboros/_usage_rows.py`.
 
 ```
-usage_accounting.py, usage_store.py, usage_ledger.py, usage_admission.py, _usage_wait.py, usage_origin.py — the spending ledger and its limits (§6.2)
+usage_accounting.py, usage_store.py, usage_ledger.py, usage_admission.py, usage_days.py, budget_period.py, _usage_wait.py, usage_origin.py — the spending ledger, its limits and its months (§6.2)
 _usage_response.py, _usage_settlement.py, session_cost_correction.py, credit_admission_evidence.py, video_order_receipts.py, live_usage.py — what a paid attempt cost (§6.2)
 _usage_rows.py, _usage_money.py, _usage_open_sets.py, _usage_cache_splits.py, usage_period_reads.py, usage_journal.py — sums and reads of the ledger (USAGE_STORE)
 cost_projection.py, event_usage.py, event_token_totals.py — cost and token counts that cards and events show (§6.2, §11.4)

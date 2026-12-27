@@ -202,7 +202,8 @@ async def api_consciousness(request: Request) -> JSONResponse:
 
 def _state_costs(drive_root, configured_limit):
     """Share the display wait across totals, Evolution's fallback and its at-limit classification."""
-    from ouroboros.usage_accounting import usage_projection, usage_writer_snapshot
+    from ouroboros.usage_accounting import usage_writer_snapshot
+    from ouroboros.usage_days import month_of
     from ouroboros.usage_store import published_display_reads
     from supervisor import state as supervisor_state
     from supervisor.queue import get_evolution_status_snapshot
@@ -211,14 +212,13 @@ def _state_costs(drive_root, configured_limit):
         available = True
         try:
             # Only scalar accounting and physical_calls go on the wire; skip grouped axes and roots.
-            breakdown = {key: value for key, value in usage_writer_snapshot(drive_root, allow_stale=True).items()
-                         if not str(key).startswith("_")}
-            accounting = (usage_projection(drive_root, global_limit_usd=configured_limit,
-                                           include_roots=False, allow_stale=True)
-                          if configured_limit is not None else dict(breakdown))
+            read = usage_writer_snapshot(drive_root, allow_stale=True, limit_usd=configured_limit, month=True)
+            breakdown = {key: value for key, value in read.items() if not str(key).startswith("_")}
+            accounting = dict(breakdown) if configured_limit is None else read["_usage_projection"]
+            month = read.get("_month")
         except Exception:
             log.exception("Physical-attempt accounting unavailable for /api/state")
-            available, breakdown, accounting = False, {}, {}
+            available, breakdown, accounting, month = False, {}, {}, month_of(None)
         # Evolution uses the supervisor's ledger, so reuse only a successful read of that same root.
         budget_projection = None
         if available and configured_limit is not None:
@@ -229,7 +229,7 @@ def _state_costs(drive_root, configured_limit):
                 pass
         evolution = (get_evolution_status_snapshot() if budget_projection is None
                      else get_evolution_status_snapshot(budget_projection=budget_projection))
-    return available, breakdown, accounting, _evolution_state_public(evolution)
+    return available, breakdown, {**accounting, "month": month}, _evolution_state_public(evolution)
 
 
 def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: Optional[tuple] = None,
@@ -276,11 +276,13 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
             _gap(activity_availability, explained=True)
     decision_owners, work_facts, park_limits = [], {}, []
     observed_at = time.time()
+    room = accounting.get("remaining_known_usd")  # None: no limit, or not known now
     activities = _chat_activities_snapshot_safe(
         drive_root, task_bindings, direct_turns=direct_turns, availability=activity_availability, authors=authors,
         decision_owners=decision_owners, work_facts=work_facts, park_clock=(observed_at, park_limits),
-        folder_waits=folder_waits,
+        folder_waits=folder_waits, spent={str(drive_root): None if room is None else room <= 0},
     )
+    accounting["month"]["waiting"] = sum(bool((row.get("stop") or {}).get("returns_on")) for row in decision_owners)
     panic_recovery, panic_complete = _panic_recovery(decision_owners, work_facts)
     close_unconfirmed = any(facts.get("close_unconfirmed") for facts in work_facts.values())  # ``_expired_parks``
     census_complete = activity_availability["complete"] and not activity_availability["explained"]
@@ -368,8 +370,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "main_chat": main_chat,
         "model_routing": model_routing_settings(settings, catalog=model_catalog),
         # The recipient each shown route's original goes to, as an opaque word the page returns at Send
-        # (``vision_media.recipient_witnesses``; ``composer_cognition.accepted_web_choices`` compares it).
-        "media_recipients": _media_recipients(main_route, main_chat, projects),
+        # (``vision_media_recipient.recipient_witnesses``; ``composer_cognition.accepted_web_choices`` compares it).
+        **_media_recipients(main_route, main_chat, projects),
         "projects": projects,
         "project_messages_revision": messages_revision,
         "project_listable_count": project_listable_count,
@@ -396,18 +398,24 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     }
 
 
-def _media_recipients(main_route: Any, main_chat: Any, projects: Any) -> Dict[str, str]:
-    """The witness of each route a composer may show: Main's and every room's own model; {} when unreadable."""
+def _media_recipients(main_route: Any, main_chat: Any, projects: Any) -> Dict[str, Any]:
+    """The witness of each route a composer may show (Main's and every room's own model), and the account it names
+    beside Main's, from one settings reading: what a window shows and what it returns at Send never tell of two
+    accounts. ``main_account`` is None, and nothing is witnessed, when unreadable."""
     try:
-        from ouroboros.tools.vision_media import recipient_witnesses
+        from ouroboros.model_slots import route_binding
+        from ouroboros.route_choice import live_route_scope
+        from ouroboros.tools.vision_media_recipient import recipient_witnesses
 
         rooms = [row.get("model_choice") for row in projects if isinstance(row, dict)] if isinstance(projects, list) else []
         chosen = [choice for choice in [(main_chat or {}).get("model_choice"), *rooms]
                   if isinstance(choice, dict) and choice.get("kind") == "model"]
-        return recipient_witnesses([main_route, *chosen])
+        with live_route_scope():
+            return {"media_recipients": recipient_witnesses([main_route, *chosen]),
+                    "main_account": route_binding(main_route["model"], main_route["use_local"], "main")[2]}
     except Exception:
         log.warning("media recipient witnesses unavailable", exc_info=True)
-        return {}
+        return {"media_recipients": {}, "main_account": None}
 
 
 def _computers() -> Optional[Dict[str, Any]]:
@@ -885,14 +893,19 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
 def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *, direct_turns=None, availability=None,
                                   decision_owners=None, owners_only: bool = False, question_details: bool = True,
                                   work_facts=None, park_clock=None, copied=None, synthesis=None, authors=None,
-                                  folder_waits=None) -> list:
-    """Copy live owners first, then read their control/phase facts in one store transaction."""
+                                  folder_waits=None, spent=None) -> list:
+    """Copy live owners first, then read their control/phase facts in one store transaction. ``spent``: whether a
+    payer's limit is reached, as the caller has already read it."""
     from ouroboros.store_hot_facts import snapshot
 
     direct_rows, pending_rows, fence_rows, running_rows, late_owners, presence_rows = copied if copied is not None else (
         copy_activity_inputs(drive_root, direct_turns=direct_turns, availability=availability,
                              owners_only=owners_only, note_waits=work_facts is not None, authors=authors,
                              folder_waits=folder_waits))
+    if not owners_only:
+        from supervisor.month_return import told_when
+
+        pending_rows = told_when(pending_rows, spent)
     owners = [(str(row.get("activity_id") or ""), row) for row in direct_rows]
     owners += [(str(row.get("id") or ""), row) for row in pending_rows]
     owners += [(tid, row) for tid, row, _started in running_rows]

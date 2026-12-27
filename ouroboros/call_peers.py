@@ -242,6 +242,7 @@ class LiveCallHub(cp.CallHub):
         # Born preparing: the call's turn is reading memory before any engine socket exists.
         self._state = {"type": "state", "state": cp.STATE_PREPARING, "reason": "", "engine": spec.engine,
                        "phase": "memory"}
+        self._activity = {"type": "activity", "activity": "idle", "label": ""}
         self._turn = {"type": "turn", "turn": cp.TURN_IDLE}
         self._video = {"type": "video", "status": cp.VIDEO_OK, "kind": ""}
 
@@ -361,6 +362,8 @@ class LiveCallHub(cp.CallHub):
             self._peers[info.peer_id] = peer
             self._send(peer, cp.encode_control(self._state))
             self._send(peer, cp.encode_control({"type": "flush", "epoch": self._epoch}))
+            if self._activity["activity"] != "idle":  # a surface starts with no tool running
+                self._send(peer, cp.encode_control(self._activity))
             if self._turn["turn"] != cp.TURN_IDLE:  # a surface starts idle: only another turn is news
                 self._send(peer, cp.encode_control(self._turn))
             if self._video["status"] != cp.VIDEO_OK:  # a surface starts with the whole picture
@@ -662,11 +665,13 @@ class LiveCallHub(cp.CallHub):
             self._broadcast(self._state)
 
     def send_activity(self, activity: str, label: str = "") -> None:
-        """A tool batch runs (``working``, with the tool's own label) or ended (``idle``)."""
+        """A tool batch runs (``working``, with the tool's own label) or ended (``idle``). A surface that joins while
+        one runs learns it too."""
         if activity not in ("working", "idle"):
             raise ValueError("unknown call activity")
         with self._condition:
-            self._broadcast(dict(type="activity", activity=activity, label=label))
+            self._activity = {"type": "activity", "activity": activity, "label": label}
+            self._broadcast(self._activity)
 
     def send_turn(self, turn: str) -> None:
         """Where the turn is: the page shows Thinking while an answer is awaited and holds Speaking

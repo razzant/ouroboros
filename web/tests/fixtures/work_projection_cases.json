@@ -1058,6 +1058,114 @@
    "works_complete": true,
    "works_gaps": []
   },
+  "monthly_limit": {
+   "works": [
+    {
+     "work_id": "ml",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "ml",
+      "live": true
+     },
+     "activity": "paused",
+     "transition": "none",
+     "call": "",
+     "because": [
+      {
+       "code": "spending_limit",
+       "text": "Spending limit reached"
+      }
+     ],
+     "tails": [],
+     "live": false,
+     "turn": [],
+     "release": "mind",
+     "stop": {
+      "reason": "budget",
+      "returns_on": "2100-12-31T21:00:00+00:00",
+      "cause": "money",
+      "release": "resume",
+      "ui_code": "budget_paused",
+      "scope": "member"
+     },
+     "refusal": {},
+     "members": {
+      "ids": [
+       "ml"
+      ],
+      "states": {
+       "ml": {
+        "activity": "paused",
+        "transition": "none",
+        "call": "",
+        "live": false,
+        "release": "mind",
+        "confirmed": true,
+        "turn": [],
+        "because": [
+         {
+          "code": "spending_limit",
+          "text": "Spending limit reached"
+         }
+        ],
+        "tails": [],
+        "mark": "pause",
+        "returns_on": "2100-12-31T21:00:00+00:00"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "pause",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "pause",
+       "target": "ml"
+      },
+      {
+       "action": "resume",
+       "target": "ml"
+      },
+      {
+       "action": "stop",
+       "target": "ml",
+       "scope": "cascade"
+      }
+     ],
+     "convertible_to_project": false
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "paused",
+     "transition": "none",
+     "call": "",
+     "turn": [],
+     "amber": false,
+     "mark": "pause",
+     "confirmed": true,
+     "works": [
+      "ml"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 0,
+     "queued": 0,
+     "waiting": 0,
+     "paused": 1,
+     "unknown": 0
+    },
+    "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
   "model_access": {
    "works": [
     {

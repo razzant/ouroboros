@@ -91,6 +91,11 @@ CASES = {
         [_row("s", "budget_paused", pause_cause="budget", can_resume=True)],
         {"s": {"_budget_pause": {"reason": "budget"}}}, {}, {},
     ),
+    # The month's money stopped it, so it goes on by itself (``month_return.told_when``): no turn of the owner's.
+    "monthly_limit": (
+        [_row("ml", "budget_paused", pause_cause="budget", can_resume=True)],
+        {"ml": {"_budget_pause": {"reason": "budget", "returns_on": "2100-12-31T21:00:00+00:00"}}}, {}, {},
+    ),
     "model_access": (
         [_row("a", model_waits={"w1": {"state": "waiting", "task_attempt": 1, "revision": 1,
                                        "requires_owner_action": True}})],

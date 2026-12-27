@@ -450,9 +450,8 @@ def custody_chain_unreadable(drive_root: Any) -> bool:
 
 class ActorDecisionLockUnavailable(TimeoutError):
     """The actor decision lock was not taken. ``reason`` and ``errno`` are the platform
-    acquisition's own outcome, kept verbatim: a full disk at the lock file's creation is no
-    contention, and contention names no OS cause. The decision that needed the lock, and what
-    its refusal leaves unchanged, are the caller's to say."""
+    acquisition's own outcome. A Windows deletion race can report contention with
+    an OS error. The caller describes the decision and what stays unchanged."""
 
     def __init__(self, outcome: Dict[str, Any], timeout_sec: float) -> None:
         reason, code = str(outcome.get("reason") or "unknown"), outcome.get("errno")
@@ -471,7 +470,7 @@ def actor_decision_lock(drive_root: Any, task_id: str, *, wait: bool = True) -> 
     The custody log and the verification-receipt store are separate append-only
     authorities.  This short critical section joins only their decision edge:
     re-read authority before a zero-run receipt, START_REQUESTED or absent-run
-    closure. Network operations stay outside it. A lock that was not taken raises
+    closure. Network operations stay outside it. Only a proven kernel release bypasses age expiry. Failure raises
     ``ActorDecisionLockUnavailable`` (a ``TimeoutError``) with the platform's cause.
     """
 
@@ -488,7 +487,7 @@ def actor_decision_lock(drive_root: Any, task_id: str, *, wait: bool = True) -> 
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     outcome: Dict[str, Any] = {}
     timeout = 20.0 if wait else 0.0
-    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=120.0, outcome=outcome)
+    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=120.0, recover_released=True, outcome=outcome)
     if fd is None:
         raise ActorDecisionLockUnavailable(outcome, timeout)
     try:
@@ -1173,7 +1172,7 @@ def _release_registration(drive_root: Any, custody: RunCustody, **facts: Any) ->
 
 
 def retire_registration_locked(drive_root: Any, gateway: Any, custody: RunCustody, *,
-                               live_task_ids=None, recoverable_handles=(), workspace_timeout_sec=None, observed=None) -> Tuple[bool, str]:
+                               live_task_ids=None, recoverable_handles=(), observed=None) -> Tuple[bool, str]:
     """Decide once under the project lock, for a durable duty or the unsent start that just created it."""
     from ouroboros.delegate_custody_current import mark_removal, removal_status, run
     from ouroboros.delegate_registration_policy import PROJECT_HAS_THREADS, REGISTRATION_IN_USE, engine_facts, registration_use, remove_custody_registration, settled_thread_refusal
@@ -1200,8 +1199,7 @@ def retire_registration_locked(drive_root: Any, gateway: Any, custody: RunCustod
         facts["removal_lane"] = ""
     if not kept:
         try:
-            outcome, detail = remove_custody_registration(drive_root, gateway, custody.project_id, engine, use,
-                live_task_ids=live_task_ids, recoverable_handles=recoverable_handles, workspace_timeout_sec=workspace_timeout_sec)
+            outcome, detail = remove_custody_registration(drive_root, gateway, custody.project_id, engine, use)
             if outcome == "held":
                 return False, detail
             if outcome == "kept":

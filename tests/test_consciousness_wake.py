@@ -2890,6 +2890,17 @@ BASE = {"enabled": True, "level": "act", "next_wake_at": "2027-01-15T12:30:00+00
         "live_wake_task_id": ""}
 
 
+def test_a_wake_the_spent_month_refused_rests_until_it_starts_over(describe, monkeypatch):
+    """The date is the month's own, in the zone the sum was set in: 31 December in most others at that instant."""
+    from ouroboros import consciousness_view
+    from ouroboros.settings_setup_contract import MonthlyBudget
+
+    monkeypatch.setattr(consciousness_view, "monthly_budget", lambda: MonthlyBudget(20.0, "Asia/Tokyo", "", ""))
+    monkeypatch.setattr(consciousness_view, "month_ends", lambda: wake._parse_iso("2026-12-31T15:00:00Z"))
+    rests = describe({**BASE, "last_wake_outcome": "rejected:budget_exhausted"})
+    assert (rests["status"], rests["detail"]) == ("month_exhausted", "Rests with the month, until January 1.")
+
+
 def test_projection_names_every_honest_status(describe):
     import server
 

@@ -427,10 +427,14 @@ def bundled_rows(evt: Dict[str, Any]) -> tuple:
         row = {**answer, "text": text, "log_text": text, "role": "system", "system_type": "custody_notice"}
         if row_id:
             row.update(delivery_id=row_id, progress_meta={
-                # The answer's own host notice (its step, its raw details) is not this row's: each row says its own.
-                **{key: value for key, value in meta.items() if key not in ("task_phase", "task_terminal_status", "notice")},
+                # The file receipt, phase and host notice belong to the answer.
+                **{key: value for key, value in meta.items()
+                   if key not in ("attachment_access", "task_phase", "task_terminal_status", "notice")},
                 "card_row": "timeline", "card_row_id": row_id, **marks})
             row["progress_meta"].pop("answers_owner_rows", None)  # these System words are not the parent's answer
+        elif isinstance(row.get("progress_meta"), dict) and "attachment_access" in row["progress_meta"]:
+            # A keyless row keeps its other metadata, without the answer's file receipt.
+            row["progress_meta"] = {key: value for key, value in meta.items() if key != "attachment_access"}
         for key in ("terminal_host_notice", "terminal_origin", "_finalization_timing", "child_completion",
                     "terminal_projection_token", "_delivery_replay", "emitted", "registered_at", "replay_attempts",
                     "dispatch_attempts", "last_replay_at", "delivery_deferred", "transport_failed", "notice_owed_at"):

@@ -53,8 +53,7 @@ const win = Object.assign(doc.defaultView, {
 });
 Object.assign(globalThis, { document: doc, window: win, fetch: win.fetch, localStorage: storage, sessionStorage: storage, matchMedia: win.matchMedia,
     getComputedStyle: win.getComputedStyle, requestAnimationFrame: win.requestAnimationFrame });
-const kind = Object.getPrototypeOf(doc.body), plain = kind.matches;  // the double's grammar has no #id
-kind.matches = function matches(selector, scope) { return plain.call(this, selector.replace(/#([\w-]+)/g, '[id="$1"]'), scope); };
+const kind = Object.getPrototypeOf(doc.body);
 kind.setSelectionRange = function setSelectionRange(selectionStart, selectionEnd) { Object.assign(this, { selectionStart, selectionEnd }); };
 doc.createComment = () => doc.createElement('comment');
 doc.body.append(Object.assign(doc.createElement('div'), { id: 'content' }));

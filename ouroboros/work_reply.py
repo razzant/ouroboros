@@ -200,6 +200,39 @@ def _recipient_lineage(ctx, quoted):
     return logical, quoted if lineage["is_root_task"] else logical
 
 
+def _recipient(ctx, quoted):
+    from ouroboros.cancel_intents import _validated_single_cancel_target
+
+    logical, start = _recipient_lineage(ctx, quoted)
+    if not logical:
+        return "", "", {}, None, False
+    tid = _validated_single_cancel_target(ctx.DRIVE_ROOT, start)
+    return logical, tid, *_task(ctx, tid)
+
+
+def accepted_reply_attachment_route(root, quoted, attachments, *, reply=None):
+    """Pin a Reply's original to its actual work at row acceptance, never during mail delivery."""
+    from types import SimpleNamespace
+
+    from ouroboros.cancel_intents import CancelIntentLineageIndeterminate
+    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.route_choice import route_settings_view
+    from ouroboros.tools.vision_media_recipient import addressed_media_route
+    from supervisor import queue
+
+    if not quoted or route_settings_view() is None:
+        return None
+    ctx = SimpleNamespace(DRIVE_ROOT=root, RUNNING=queue.RUNNING, PENDING=queue.PENDING)
+    try:
+        _, tid, task, carrier, _ = _recipient(ctx, quoted)
+        if carrier is not None and owner_visible_reader(task) and _admissible(
+                ctx, _room(RoomResolver(root, strict=True), tid, task), task, reply):
+            return addressed_media_route(task, tid, attachments, root)
+    except (OSError, StoreError, ValueError, CancelIntentLineageIndeterminate):
+        log.debug("Reply attachment recipient could not be confirmed", exc_info=True)
+    return None
+
+
 def _reading(task, drive_root):
     """Same Consciousness Off/Panic gate as dispatch: held autonomous work keeps words as context."""
     from supervisor.consciousness_carriers import autonomous_work_enabled
@@ -328,17 +361,10 @@ def _recipient_state(ctx, tid, logical, task, drive, carrier, running):
     return "cannot_answer" if state == "reading" and RETURN_TOOL in task_disabled_tools(task) else state
 
 
-def reply_media_route(root, task, tid, refs, reply, accepted):
-    """A letter Reply follows its author across routes; a fresh original needs the same recipient at both ends."""
-    from ouroboros.peer_letter_reply import captured
-    from ouroboros.tools.vision_media import addressed_media_route
-
-    pin = addressed_media_route(task, tid, refs, root=root)
-    if pin and pin.get("key") and captured(reply):
-        shown = (accepted or {}).get("_attachment_route") or {}
-        if (shown.get("model"), shown.get("key")) != (pin["model"], pin["key"]):
-            return {"task_id": tid, "none": "the letter's author could not be confirmed as the recipient shown at Send"}
-    return pin
+def reply_media_route(_root, _task, tid, _refs, _reply, accepted):
+    """Foreground and addressed delivery carry only the accepted row's pin for this exact physical recipient."""
+    pin = (accepted or {}).get("_attachment_route")
+    return dict(pin) if isinstance(pin, dict) and pin.get("task_id") == tid else None
 
 
 def route_work_reply(ctx, reply, source_ref, accepted):
@@ -406,8 +432,7 @@ def route_work_reply(ctx, reply, source_ref, accepted):
     args = dict(note="", quotes=[quote], chat_id=int(source_ref["chat_id"]), teller_task_id="",
                 canonical_root=ctx.DRIVE_ROOT, client_surface=accepted.get("client_surface") if accepted else None)
     relay_id = f"work-reply:{source_ref['row_sha256']}"
-    # A fresh original uses the addressed work's durable primary, not its queue display; a context copy carries none.
-    pin = reply_media_route(ctx.DRIVE_ROOT, task, tid, (quote.get("owner_row") or {}).get("attachments"), reply, accepted)
+    pin = reply_media_route(ctx.DRIVE_ROOT, task, tid, None, reply, quote.get("owner_row"))
     try:
         entry, fresh = write_relay(drive, tid, relay_id=relay_id, work_reply=True, admit=still_reading,
                                    attachment_route=pin, **args)

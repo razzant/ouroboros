@@ -169,6 +169,23 @@ def test_unreadable_custody_root_is_an_explicit_detach_blocker(tmp_path, monkeyp
     assert blockers[0] == {"kind": "custody_unreadable", "detail": "custody root unavailable"}
 
 
+def test_a_reviewer_without_an_outcome_keeps_the_handoff_here(tmp_path, monkeypatch):
+    """A handoff closes the turn's sends as a cold sleep does, so a request still in preparation would never leave
+    (#6605). A settled reviewer keeps nothing; reviewers that cannot be read are not none."""
+    from ouroboros import review_custody
+
+    reviewer = review_custody.ActiveReviewAttempt(key="k", operation_id="op-open", recovery_binding={"task_id": "head"})
+    monkeypatch.setitem(review_custody._ACTIVE, "k", reviewer)
+    ctx, _limit, result = _arm(tmp_path, monkeypatch)
+    assert result == {"ok": False, "error": "detach_blocked",
+                      "blockers": [{"kind": "review_unsettled", "detail": "op-open"}]}
+    assert not getattr(ctx, "_model_sleep", None)
+    reviewer.event.set()
+    assert _arm(tmp_path, monkeypatch)[2]["status"] == "detach_armed"
+    monkeypatch.setattr(review_custody, "_ACTIVE", None)
+    assert _arm(tmp_path, monkeypatch)[2]["blockers"] == [{"kind": "review_registry", "detail": "unavailable"}]
+
+
 def test_detach_bypasses_selector_readiness_but_keeps_ending_controls(tmp_path, monkeypatch):
     from ouroboros import model_sleep
 

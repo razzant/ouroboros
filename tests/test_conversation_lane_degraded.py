@@ -485,7 +485,6 @@ def author(degraded, monkeypatch):
     monkeypatch.setattr(workers, "mp", SimpleNamespace(get_context=lambda method: SimpleNamespace(Queue=InputQueue)))
     monkeypatch.setattr(worker_process, "spawn_worker_process",
                         lambda ctx, wid, in_q, event_q, repo_dir, drive_root: Process(3000 + wid))
-    monkeypatch.setattr(workers, "_record_worker_processes", lambda: None)
     monkeypatch.setattr(workers, "_verify_worker_sha_after_spawn", lambda *a, **k: None)
 
     entered, release, ran = threading.Event(), threading.Event(), []
