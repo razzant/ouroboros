@@ -1,6 +1,9 @@
 """Tests for the managed-update merge planner (P2) — real 3-way merge in a temp repo."""
 
+import asyncio
 import json
+import os
+import re
 import subprocess
 
 import pytest
@@ -125,21 +128,56 @@ def test_plan_rejects_official_target_that_deletes_constitution(tmp_path, monkey
     assert "does not preserve BIBLE.md" in plan["error"]
 
 
-def test_plan_conflicting_on_code(tmp_path, monkeypatch):
-    repo, head = _init_repo(tmp_path)
-    _git(repo, "checkout", "-q", "-b", "remote-sim")
-    (repo / "a.txt").write_text("remote change\n")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "remote edits a")
-    _git(repo, "checkout", "-q", head)
-    (repo / "a.txt").write_text("local change\n")  # uncommitted local edit collides
-    _point_at(monkeypatch, repo)
+@pytest.mark.parametrize("conflict", [True, False], ids=["dirty-hides-conflict", "dirty-invents-conflict"])
+def test_dirty_preflight_matches_the_post_stash_merge(tmp_path, monkeypatch, conflict):
+    """Both sides have commits. An edit either mirrors the target or collides with it on its own."""
+    from ouroboros import update_impact, update_qualification
+    from ouroboros.gateway import control
 
-    plan = update_merge.plan_managed_update_merge(fetch=False)
-    assert plan["available"] is True, plan
-    assert plan["kind"] == "conflicting", plan
-    assert "a.txt" in plan["code_conflict_paths"]
-    assert plan["recommended_strategy"] == "assisted"
+    repo, head = _init_repo(tmp_path)
+    title = "feat: tariffs"
+
+    def commit(name, content):
+        (repo / name).write_bytes(content)
+        _git(repo, "add", name).check_returncode()
+        _git(repo, "commit", "-qm", title, "--date=2026-01-02T03:04:05Z").check_returncode()
+
+    _git(repo, "checkout", "-qb", "remote-sim").check_returncode()
+    commit("a.txt", b"official\n")
+    _git(repo, "checkout", "-q", head).check_returncode()
+    commit("a.txt" if conflict else "other.txt", b"local commit\n")
+    base, target = _pins(repo)
+    dirty = b"official\n" if conflict else b"draft\n"
+    (repo / "a.txt").write_bytes(dirty)
+    _git(repo, "add", "a.txt").check_returncode()
+    (repo / "notes.txt").write_bytes(b"untracked\n")
+    _point_at(monkeypatch, repo)
+    monkeypatch.setattr(update_impact, "update_effects", lambda _: {})
+    monkeypatch.setattr(update_qualification, "preflight_description", lambda _: {})
+    compare, calls = update_merge.detect_duplicate_local_commits, []
+    monkeypatch.setattr(update_merge, "detect_duplicate_local_commits", lambda *a: calls.append(a) or compare(*a))
+
+    plan = json.loads(asyncio.run(control.api_update_preflight(None)).body)["merge_plan"]
+    assert (plan["base_sha"], plan["target_sha"]) == _pins(repo) == (base, target)
+    assert plan["local_dirty_count"] == 2 and plan["local_snapshot"] != base
+    assert _git(repo, "show", ":a.txt").stdout == dirty.decode() and (repo / "a.txt").read_bytes() == dirty
+    assert (repo / "notes.txt").read_bytes() == b"untracked\n" and not update_merge._merge_head_sha()
+    status, stash, error = update_merge.stash_local_changes_for_update("dirty-preview")
+    assert status == "ok" and stash, error
+    built = update_merge.plan_managed_update_merge(build=True)
+    assert built["local_dirty_count"] == 0 and built["local_snapshot"] == base
+    assert _git(repo, "show", f"{stash}^3:notes.txt").stdout == "untracked\n"
+    assert _git(repo, "show", f"{stash}:a.txt").stdout == dirty.decode()
+    assert plan["kind"] == built["kind"] == ("conflicting" if conflict else "clean"), (plan, built)
+    assert plan["available"] and plan["auto_mergeable"] is not conflict
+    assert plan["code_conflict_paths"] == built["code_conflict_paths"] == (["a.txt"] if conflict else [])
+    assert plan["recommended_strategy"] == ("assisted" if conflict else "auto_merge")
+    assert calls == ([(base, target)] if conflict else [])
+    if conflict:
+        assert plan["duplicate_local_commits"] == {"scan": "ok", "matches": [
+            {"sha": base, "subject": title, "kind": "subject_time", "official_sha": target}]}
+    else:
+        assert "duplicate_local_commits" not in plan and built["merge_commit"]
 
 
 def test_plan_document_conflict_uses_assisted_route(tmp_path, monkeypatch):
@@ -152,13 +190,36 @@ def test_plan_document_conflict_uses_assisted_route(tmp_path, monkeypatch):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "remote edits readme")
     _git(repo, "checkout", "-q", head)
-    (repo / "README.md").write_text("local readme\n")  # uncommitted local doc edit collides
+    (repo / "README.md").write_text("local readme\n")
+    _commit_paths(repo, "local edits readme", "README.md")
     _point_at(monkeypatch, repo)
 
     plan = update_merge.plan_managed_update_merge(fetch=False)
     assert plan["available"] is True, plan
     assert plan["kind"] == "conflicting", plan
     assert "README.md" in plan["doc_conflict_paths"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="newlines and trailing spaces in file names require POSIX")
+def test_preflight_retains_the_exact_conflict_paths(tmp_path, monkeypatch):
+    from ouroboros import update_impact, update_qualification
+    from ouroboros.gateway import control
+
+    repo, head = _init_repo(tmp_path)
+    names = [" README.md", "two, files\nreally one.py "]
+    _git(repo, "checkout", "-qb", "remote-sim").check_returncode()
+    for branch in ("remote-sim", head):
+        _git(repo, "checkout", "-q", branch).check_returncode()
+        for path in names:
+            (repo / path).write_text(branch + "\n", encoding="utf-8")
+        _commit_paths(repo, branch, *names)
+    _point_at(monkeypatch, repo)
+    monkeypatch.setattr(update_impact, "update_effects", lambda _: {})
+    monkeypatch.setattr(update_qualification, "preflight_description", lambda _: {})
+
+    plan = json.loads(asyncio.run(control.api_update_preflight(None)).body)["merge_plan"]
+
+    assert plan["kind"] == "conflicting" and plan["code_conflict_paths"] == names and not plan["doc_conflict_paths"]
 
 
 def test_plan_current_when_no_divergence(tmp_path, monkeypatch):
@@ -774,6 +835,65 @@ def test_assisted_update_stages_a_merge_whose_fork_rule_keeps_the_file_out_of_m0
     assert (repo / ".gitignore").read_text(encoding="utf-8") == "*.log\nprivate.txt\n"
     assert update_merge._merge_head_sha() == target
     assert enqueued and enqueued[0]["m0_tree"] == m0
+
+
+def test_assisted_start_saves_the_comparison_and_names_a_diff_that_shows_lines_beside_the_markers(tmp_path, monkeypatch):
+    """A local change comes back reworked, under its own title and author time. The start compares the histories once,
+    for the transaction and the resolver's text. Its full diff shows both files even when a path filter trims the
+    space that distinguishes them, and the line Git joined outside the markers."""
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.vcs_read import _vcs_read
+    from supervisor.update_merge_policy import assisted_objective
+
+    repo, head = _init_repo(tmp_path)
+    kept, title = "".join(f"line {n}\n" for n in range(9)), "feat: tariffs"
+
+    def write(text, other, message):
+        (repo / "a.txt").write_text(text, encoding="utf-8")
+        (repo / " a.txt").write_text(other, encoding="utf-8")
+        _git(repo, "add", " a.txt").check_returncode()
+        _git(repo, "commit", "-qam", message, "--date=2026-01-02T03:04:05Z").check_returncode()
+
+    write("first\n" + kept, "second file\n", "longer file")
+    _git(repo, "checkout", "-q", "-b", "remote-sim")
+    write("reviewed form\n" + kept, "second official\n", title)
+    _git(repo, "checkout", "-q", head)
+    write("first form\n" + kept + "left over\n", "second local\n", title)
+    _point_at(monkeypatch, repo)
+    data = repo.parent / "data"
+    (data / "logs").mkdir(parents=True)
+    control = _stub_apply_collaborators(monkeypatch)
+    _stub_assisted_services(monkeypatch)
+    real, compared, enqueued = update_merge.detect_duplicate_local_commits, [], []
+    monkeypatch.setattr(update_merge, "detect_duplicate_local_commits", lambda *a: compared.append(a) or real(*a))
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda tx: enqueued.append(tx) or "resolver")
+    base, target = _pins(repo)
+    plan = update_merge.plan_managed_update_merge(build=True)
+    assert plan["kind"] == "conflicting" and plan["code_conflict_paths"] == [" a.txt", "a.txt"] and not compared, plan
+    tx, error = _stash_prologue(monkeypatch, repo, plan=plan)
+    assert error is None
+
+    response = control._start_assisted_merge_fenced(plan, tx)
+
+    assert response.status_code == 200 and compared == [(base, target)], response.body
+    saved = update_merge.read_update_tx()
+    assert saved["conflict_paths"] == [" a.txt", "a.txt"]
+    assert saved["duplicate_local_commits"] == {"scan": "ok", "matches": [
+        {"sha": base, "subject": title, "kind": "subject_time", "official_sha": target}]}
+    objective = assisted_objective(saved)
+    assert [assisted_objective(tx) for tx in enqueued] == [objective] and base[:12] in objective
+    assert (repo / "a.txt").read_text(encoding="utf-8").rpartition(">>>>>>>")[2].endswith(kept + "left over\n")
+    calls = [dict(re.findall(r'(\w+)="([^"]*)"', call)) for call in re.findall(r'vcs_read\((.*?)\)', objective)]
+    assert all(call["root"] == "system_repo" for call in calls)
+    history, diff, status = calls
+    ctx = ToolContext(repo_dir=repo, system_repo_dir=repo, drive_root=data, task_id="resolver")
+    (repo / "new.txt").write_text("untracked work\n")
+    assert base in _vcs_read(ctx, **history) and target in _vcs_read(ctx, **history, ref=target)
+    assert diff["base"] == target and {" a.txt", "a.txt"} <= set(_vcs_read(ctx, **diff, name_only=True).splitlines())
+    plain = _vcs_read(ctx, **diff, path="a.txt").splitlines()
+    assert "+left over" in plain and "+second local" not in plain
+    assert {"+left over", "+second local"} <= set(_vcs_read(ctx, **diff).splitlines())
+    assert "?? new.txt" in _vcs_read(ctx, **status)
 
 
 def _assisted_m0_ignores_private_draft(repo, monkeypatch, path, *, blocked_by=()):

@@ -45,9 +45,9 @@ from supervisor.update_candidate import (  # noqa: F401
     quarantine_corrupt_update_tx_marker, StashRestoreResult,
     RESOLVER_POOL, ensure_assisted_resolver_ready, refuse_unready_boot_resolver, resolver_slot_owed,
 )
-# Re-export the planner's three carrier insertion points through the same facade.
+# Re-export the planner, materializer and history comparison through the same facade.
 from supervisor.update_merge_plan import (  # noqa: F401
-    _build_clean_merge_commit, materialize_assisted_merge_live, plan_managed_update_merge,
+    _build_clean_merge_commit, detect_duplicate_local_commits, materialize_assisted_merge_live, plan_managed_update_merge,
 )
 from supervisor.update_recovery import (
     ABANDON_INTENT_CLEANUP as _ABANDON_INTENT_CLEANUP, boot_outcome_notice as boot_outcome_notice,

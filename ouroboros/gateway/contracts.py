@@ -53,9 +53,10 @@ from ouroboros.gateway.decision_contracts import (  # noqa: F401 -- public re-ex
 from ouroboros.gateway.card_contracts import CardOutbound, CardStateOutbound  # noqa: F401 -- public re-exports
 from ouroboros.gateway.cost_breakdown import TaskCostBreakdown, TaskCostSlice  # noqa: F401 -- public re-exports
 from ouroboros.gateway.update_contracts import (  # noqa: F401 -- public re-exports
-    UpdateApplyErrorResponse, UpdateApplyRequest, UpdateApplySuccessResponse, UpdateDescriptionErrorResponse,
-    UpdateDescriptionLatestResponse, UpdateDescriptionRequest, UpdateDescriptionResponse, UpdateMergePlan,
-    UpdatePreflightRequest, UpdatePreflightResponse, UpdateProgressChangedOutbound, UpdateStatusReadyOutbound,
+    DuplicateLocalCommit, DuplicateLocalCommits, UpdateApplyErrorResponse, UpdateApplyRequest,
+    UpdateApplySuccessResponse, UpdateDescriptionErrorResponse, UpdateDescriptionLatestResponse,
+    UpdateDescriptionRequest, UpdateDescriptionResponse, UpdateMergePlan, UpdatePreflightRequest,
+    UpdatePreflightResponse, UpdateProgressChangedOutbound, UpdateStatusReadyOutbound,
 )
 from ouroboros.gateway.local_model_contracts import (  # noqa: F401 -- public re-exports
     LocalModelInstallRequest, LocalModelRuntimeMissingResponse, LocalModelStartRequest, LocalModelStartResponse,
@@ -1523,7 +1524,7 @@ __all__ = [
     "TypingOutbound", "LogOutbound", "HeartbeatOutbound", "ExtensionLifecycleOutbound",
     "ProjectsChangedOutbound", "UiPreferencesChangedOutbound", "MessageAnnotationOutbound",
     "UpdateMergePlan", "UpdatePreflightRequest", "UpdatePreflightResponse", "UpdateApplyRequest",
-    "UpdateApplySuccessResponse", "UpdateApplyErrorResponse",
+    "UpdateApplySuccessResponse", "UpdateApplyErrorResponse", "DuplicateLocalCommit", "DuplicateLocalCommits",
     "UpdateDescriptionRequest", "UpdateDescriptionResponse", "UpdateDescriptionLatestResponse",
     "UpdateDescriptionErrorResponse",
     "UpdateStatusReadyOutbound", "UpdateProgressChangedOutbound",

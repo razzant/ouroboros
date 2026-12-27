@@ -169,6 +169,12 @@ export function openConfirmDialog({
     alert = false,
     confirmLabel = alert ? 'OK' : 'Continue',
     cancelLabel = 'Cancel',
+    // A neutral exit to a different question. Dismiss this one as Cancel before handing over the press.
+    alternative = null,  // { label, choose }
+    // Keep the next question's confirmation out of the alternative's reach, even if its label wraps.
+    fromAlternative = false,
+    // Receives a function to suspend both choices during a recheck. Cancel stays available.
+    onActionsReady = null,
     danger = false,
     // A question over a sheet: `host` is the window it mounts in, by default the native modal open over the page
     // (`mountQuestion`). `signal` ends the question with its owner, as a cancel. `returnFocus` is where focus goes back (a
@@ -203,7 +209,8 @@ export function openConfirmDialog({
                         ? `<select class="ui-control files-modal-input confirm-dialog-input" data-confirm-input aria-labelledby="${titleId}">${choices.map((choice) => `<option value="${escapeHtml(String(choice?.value ?? ''))}">${escapeHtml(String(choice?.label ?? choice?.value ?? ''))}</option>`).join('')}</select>`
                         : `<input class="ui-control files-modal-input confirm-dialog-input" data-confirm-input type="text" aria-labelledby="${titleId}" value="${escapeHtml(initialValue)}">`}
                 </div>
-                <div class="ui-modal-actions">
+                <div class="ui-modal-actions${alternative || fromAlternative ? ' is-choice' : ''}">
+                    ${alternative ? `<button type="button" class="btn btn-default" data-confirm-alternative>${escapeHtml(alternative.label)}</button>` : ''}
                     ${alert ? '' : `<button type="button" class="btn btn-default" data-confirm-cancel>${escapeHtml(cancelLabel)}</button>`}
                     <button type="button" class="btn${danger ? ' btn-danger' : ''}"${danger ? '' : ' data-primary'} data-confirm-ok${composed ? ' data-i18n-fmt="confirm.ok"' : ''}>${escapeHtml(confirmLabel)}</button>
                 </div>
@@ -278,10 +285,32 @@ export function openConfirmDialog({
         // this one resolves the same shape a user cancel would ({confirmed:false,
         // value:''} in input mode), never a bare false the docs do not promise.
         const cancel = (focus) => finish(result(false), focus);
+        const ok = backdrop.querySelector('[data-confirm-ok]');
+        const other = alternative && backdrop.querySelector('[data-confirm-alternative]');
+        let heldFocus;
+        onActionsReady?.((suspend) => {
+            if (settled) return;
+            // Disabling a focused button would drop the keyboard out of the modal. Hold it on
+            // the question and only return it if the reader didn't move to Cancel or the text.
+            if (suspend && (document.activeElement === ok || document.activeElement === other)) {
+                heldFocus = document.activeElement;
+                question.focus({ preventScroll: true });
+            }
+            ok.disabled = suspend;
+            if (other) other.disabled = suspend;
+            if (!suspend && heldFocus) {
+                if (document.activeElement === question) heldFocus.focus({ preventScroll: true });
+                heldFocus = null;
+            }
+        });
         backdrop.addEventListener('click', (event) => {
+            if (settled || backdrop.inert) return;
             if (event.target === backdrop || event.target.closest('[data-confirm-cancel]')) {
                 finish(result(false));
-            } else if (event.target.closest('[data-confirm-ok]')) {
+            } else if (other && !other.disabled && event.target.closest('[data-confirm-alternative]')) {
+                cancel();
+                alternative.choose();
+            } else if (!ok.disabled && event.target.closest('[data-confirm-ok]')) {
                 finish(result(true));
             }
         });
@@ -294,7 +323,7 @@ export function openConfirmDialog({
             } else if (input && event.key === 'Enter' && event.target === backdrop.querySelector('[data-confirm-input]')) {
                 event.preventDefault();
                 // An Enter held down on another control (the OK of an alert over this form) only repeats here: no new press.
-                if (!event.repeat) finish(result(true));
+                if (!event.repeat && !ok.disabled) finish(result(true));
             }
         };
         const mounted = mountQuestion(backdrop, cancel, { host, layers, form });
@@ -303,7 +332,6 @@ export function openConfirmDialog({
         document.addEventListener('keydown', onKey);
         globalThis.window?.addEventListener?.('ouro:language-changed', resay);
         if (content?.mount) {
-            const ok = backdrop.querySelector('[data-confirm-ok]');
             const disposer = content.mount(backdrop.querySelector('[data-confirm-content]'), {
                 setConfirmLabel(words, params = null) {
                     if (params) { fill(ok, words, params); return; }

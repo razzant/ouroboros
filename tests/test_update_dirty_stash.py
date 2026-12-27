@@ -419,9 +419,7 @@ def test_managed_post_commit_gate_ignores_skip_tests_and_env(monkeypatch):
 
 
 def test_file_directory_collision_routes_to_assisted(tmp_path, monkeypatch):
-    """clean(snapshot,target) does NOT imply clean(base,target) for file/dir
-    type collisions — the plan must route to the assisted lane instead of
-    refusing forever with kind=unknown."""
+    """The dirty snapshot mirrors the target. The committed file/directory conflict still needs the resolver."""
     repo, head = _init_repo(tmp_path)
     _git(repo, "checkout", "-q", "-b", "remote-sim")
     (repo / "node").write_text("official file\n")
@@ -439,11 +437,12 @@ def test_file_directory_collision_routes_to_assisted(tmp_path, monkeypatch):
     (repo / "node").write_text("official file\n")
     _point_at(monkeypatch, tmp_path, repo, head)
 
-    plan = update_merge.plan_managed_update_merge(build=True)
-
-    assert plan["kind"] != "clean" or plan["recommended_strategy"] == "assisted", plan
-    assert not plan.get("merge_commit"), plan
-    assert plan.get("recommended_strategy") == "assisted", plan
+    for build in (False, True):
+        plan = update_merge.plan_managed_update_merge(build=build)
+        assert plan["kind"] == "conflicting" and plan["recommended_strategy"] == "assisted", plan
+        assert plan["code_conflict_paths"] and not plan["merge_commit"], plan
+        assert plan["local_snapshot"] != plan["base_sha"]
+        assert (repo / "node").read_text() == "official file\n"
 
 
 @pytest.mark.parametrize("local_is_directory", [True, False])
