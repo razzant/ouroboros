@@ -299,9 +299,9 @@ def test_a_tool_less_forced_final_reads_the_rounds_routes_and_is_admitted_as_sen
     from ouroboros import loop_forced_finalization as forced
     from ouroboros.llm import LLMClient
     from ouroboros.loop_routes import catalogue_optional
+    from tests._main_loop import _forced_ctx
     from tests._ollama import _compatible_target
     from tests.test_physical_candidate_capture import _scope
-    from tests.test_send_clock import _forced_ctx
 
     if routes == "a Fallback":
         monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")

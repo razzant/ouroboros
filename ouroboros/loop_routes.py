@@ -242,7 +242,7 @@ def owner_switch(ctx: Any, usage: dict, role: str, waiter: Any, held: Any) -> No
     if wait_card_switched(waiter, role, held):
         entry = waiter.overrides[role]
         note_owner_choice(usage, str(entry.get("model") or ""), bool(entry.get("use_local")))
-    apply_wait_card_switch(ctx, role, waiter, held)
+    apply_wait_card_switch(ctx, usage, role, waiter, held)
 
 
 def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:

@@ -917,7 +917,7 @@ def prospective_wrapup_attempt_request(
     if target.get("provider") == "claudexor":
         from ouroboros.llm_claudexor import _request, cache_key_for_model, prepare_processing_target
 
-        target = prepare_processing_target(target)
+        target = prepare_processing_target(target, model_turn_state)
         candidate = stamp_clock_note(_request(target, messages, tools, {"reasoning_effort": reasoning_effort,
             "model_role": model_role, "model_account_override": model_account_override,
             "model_turn_state": model_turn_state,

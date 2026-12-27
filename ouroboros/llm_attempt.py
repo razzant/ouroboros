@@ -536,8 +536,8 @@ def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
 # What the sealed manifest keeps of how a send placed its system blocks, from the sender's ``target["wire_layout"]``: the
 # local projection's insertion fact, each block's range in a system message sent as one string, and the sent blocks that
 # hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone, save
-# one cut that records nothing: an item-end send's two items of resident memory (``llm_messages._item_blocks``) are
-# found by place, a block's head in its own item and its rest in the next, bound by the block's digest.
+# an item-end send, which records nothing: resident memory's two items (``llm_messages._item_blocks``) and the notice
+# after them, itself a system item in Claude Code's split start, are found by place and bound by the block's digest.
 _SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts"}
 # A serving choice this send's routing set aside, and why (``openrouter_routing.compose_openrouter_routing_for_dispatch``).
 _ROUTE_DROP = ("_dropped_layer", "_drop_code", "_drop_message", "_dropped_keys")
@@ -1293,42 +1293,30 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
         host_step("physical_candidate")
         # One frozen send copy and one durable pre-send record. Disk read-back
         # comparison is the explicit historical audit's work, not dispatch IO.
-        if predicate is not None:
-            try:
-                accepted = predicate(request)
-            except BaseException as exc:
-                # Persistence already succeeded. Preserve the only durable link
-                # even when the host predicate itself raises before returning.
-                try:
-                    exc.candidate_manifest_ref = persisted["manifest_ref"]
-                except Exception:
-                    pass
-                raise
-            if accepted is False:
+        from ouroboros.physical_attempt_context import check_wire_admission
+
+        try:
+            if predicate is not None and predicate(request) is False:
                 failure = PhysicalAttemptPreconditionFailed(
                     "physical candidate precondition rejected dispatch",
                     attempt_id=reservation.attempt_id,
                 )
                 failure.local_max_predicate_refused = getattr(request.physical_context, "rendered_mode", None) == "max"
-                failure.candidate_manifest_ref = persisted["manifest_ref"]
                 raise failure
-        from ouroboros.physical_attempt_context import check_wire_admission
-
-        try:
             check_wire_admission(request, candidate, reservation)
-        except PhysicalAttemptPreconditionFailed as exc:
-            exc.candidate_manifest_ref = persisted["manifest_ref"]
-            raise
-        if prepare is not None:
-            prepare(reservation, canonical_bytes=raw, sha256=request.candidate_raw_sha256,
-                    size_bytes=request.candidate_raw_size_bytes)
-        tracker = physical_attempt_tracker()  # after admission; durable before mark_dispatched/send
-        if tracker is not None:
-            try:
+            if prepare is not None:
+                prepare(reservation, canonical_bytes=raw, sha256=request.candidate_raw_sha256,
+                        size_bytes=request.candidate_raw_size_bytes)
+            tracker = physical_attempt_tracker()  # after admission; durable before mark_dispatched/send
+            if tracker is not None:
                 tracker(reservation)
-            except BaseException as exc:
+        except BaseException as exc:
+            # The candidate is already kept: whatever stops the send from here on carries the only durable link to it.
+            try:
                 exc.candidate_manifest_ref = persisted["manifest_ref"]
-                raise
+            except Exception:
+                pass
+            raise
         return persisted["manifest_ref"]
 
     return _persist

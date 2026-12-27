@@ -9,17 +9,19 @@ import pytest
 
 from ouroboros import llm_claudexor as transport
 from ouroboros import usage_accounting as ua
+from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.llm import LLMClient
 from ouroboros.llm_messages import drop_source_native_messages
+from ouroboros.llm_substitution import stamp_substitutions
 from ouroboros.loop_llm_call import classify_llm_exception, provider_no_call_source
-from ouroboros.loop_llm_call import _COOLDOWN_ERROR_KINDS
+from ouroboros.loop_llm_call import _COOLDOWN_ERROR_KINDS, _take_response_facts
 from ouroboros.loop_transport import (
     emit_model_substitution, fallback_chain_allowed, provider_recovery_hint,
 )
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.transport_custody import single_physical_send
 
-from tests.test_llm_claudexor import Gateway, MODEL, ROUTE, result
+from tests._native_model_testing import ANOTHER_MODEL, Gateway, MODEL, ROUTE, result, substituted
 from tests._usage_store_testing import ledger_rows
 
 OTHER_ACCOUNT = {**ROUTE, "credentialProfileId": "account-b", "accountFingerprint": "fingerprint-b"}
@@ -38,13 +40,6 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: gateway)
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task-one", root_task_id="task-one")):
         yield root, gateway, LLMClient()
-
-
-def substituted(route=None, *, served="cheaper-model", outcome="completed"):
-    """One terminal generation the engine says came from another model."""
-    value = result(outcome=outcome, route={**(route or ROUTE), "model": served})
-    value["modelMismatch"] = {"requested": "exact-model", "observed": served}
-    return value
 
 
 def events(root, kind):
@@ -198,6 +193,213 @@ def test_a_round_that_checks_its_sends_asks_again_too(setup):
     with ua.bind_physical_attempt_context(None, lambda request: True):
         message, _usage = call(client)
     assert message["content"] == "Ответ 🐍" and len(gateway.creates) == 2
+
+
+@pytest.mark.parametrize("code, passes, uploaded", [
+    pytest.param("daemon_descriptor_changed", 1, False, id="replaced"),
+    pytest.param("daemon_unreachable", 1, False, id="silent"),
+    pytest.param("daemon_stopping", 1, False, id="stopping"),
+    pytest.param("daemon_recovery_only", 1, False, id="in recovery"),
+    pytest.param("daemon_descriptor_changed", 2, False, id="replaced before the redo's repair"),
+    pytest.param("daemon_descriptor_changed", 1, True, id="replaced between its upload and its create"),
+])
+def test_a_redo_no_engine_took_ends_the_call_as_the_answer_it_discarded(setup, monkeypatch, code, passes, uploaded):
+    """A caller without a turn has no round to remember what it paid for: its repeat is a new call with all its redos. This
+    one was already paid for: it ends as its own refusal, by the operation that was paid, and says what became
+    of the redo."""
+    root, gateway, client = setup
+    gateway.results = [substituted(), result(outcome="failed", problem={
+        "code": "auth_changed", "message": "Sign-in changed.", "context": {"generationStarted": False}}), result()]
+    gateway.dispatch = ["response_received", "not_started", "response_received"]
+    upload = gateway.upload_model_request
+
+    def silent(*args, **kwargs):
+        if len(gateway.uploads) == passes and not uploaded:
+            raise ClaudexorUnavailable(code, "No engine answered.")
+        return upload(*args, **kwargs)
+
+    def held(invocation):
+        if len(gateway.uploads) > passes:
+            raise invocation.error({"code": code, "message": "Replaced before the create."})
+
+    gateway.upload_model_request = silent
+    monkeypatch.setattr(transport._ModelInvocation, "hold_row_engine", held)
+    with pytest.raises(transport.ClaudexorModelError) as raised:
+        call(client)
+    assert (raised.value.code, raised.value.operation_id, len(gateway.creates)) == ("model_substituted", "op-0", passes)
+    assert [row["state"] for row in ledger_rows(root)] == ["settled", *["released"] * passes]
+    usage, notes = {}, []
+    stamp_substitutions(usage, raised.value)
+    emit_model_substitution(usage, task_id="task-one", emit_progress=lambda text, **_meta: notes.append(text))
+    assert "no engine took the request that asked again" in notes[0]
+
+
+class _Round:
+    """A loop's round of several calls: each enters with a slot of its own, made from what a saved state holds."""
+
+    def __init__(self, client, gateway, monkeypatch, code):
+        self.client, self.usage, upload, silent = client, {}, gateway.upload_model_request, iter([False, True])
+
+        def refused_once(*args, **kwargs):  # the first redo reaches no engine
+            if next(silent, False):
+                raise ClaudexorUnavailable(code, "No engine answered.")
+            return upload(*args, **kwargs)
+
+        monkeypatch.setattr(gateway, "upload_model_request", refused_once)
+        monkeypatch.setattr(transport.config, "get_model_substitution_redos", lambda: 1)
+
+    def ask(self, round_id="run:round:1", model=MODEL, **chosen):
+        slot, self.usage = transport.ModelTurnState(), json.loads(json.dumps(self.usage))
+        slot.usage = self.usage
+        history = [{"role": "user", "content": "first"},
+                   {"role": "assistant", "content": "earlier", "nativeContinuation": {
+                       "route": dict(ROUTE), "format": "codex.responses.v1", "payload": [{"type": "reasoning"}]}},
+                   {"role": "user", "content": "second"}]
+        measured = ua.PhysicalAttemptContext("owner_max", "max", "cold_estimate", "a-route", round_id, None, None, False, False)
+        with ua.bind_physical_attempt_context(measured, lambda _request: True):
+            return self.client.chat(history, model, None, "high", model_turn_state=slot, **chosen)
+
+    def refused(self, *args, **chosen):
+        with pytest.raises(transport.ClaudexorModelError) as raised:
+            self.ask(*args, **chosen)
+        return raised.value
+
+
+NO_ENGINE = ("daemon_descriptor_changed", "daemon_unreachable", "daemon_stopping", "daemon_recovery_only")
+
+
+@pytest.mark.parametrize("code", NO_ENGINE)
+def test_a_later_call_of_a_round_buys_no_more_than_the_round_may(setup, monkeypatch, code):
+    """The redo of an answer already paid for reached no engine. The round goes on, over a Pause and another model, with that
+    answer counted, its account no longer preferred and its story told; the next round has a budget of its own."""
+    root, gateway, client = setup
+    asked = _Round(client, gateway, monkeypatch, code)
+    another = {**OTHER_ACCOUNT, "model": "another-model"}
+    gateway.results = [substituted(), result(route=another), substituted(OTHER_ACCOUNT), result()]
+    gateway.dispatch = ["response_received"] * 4
+
+    unsent, notes = asked.refused(), []
+    assert (unsent.code, len(gateway.creates)) == (code, 1)
+    stamp_substitutions(asked.usage, unsent)
+    emit_model_substitution(asked.usage, task_id="task-one", emit_progress=lambda text, **_meta: notes.append(text))
+    assert len(notes) == 1 and "cheaper-model" in notes[0] and "account-a" in notes[0]
+
+    _message, usage = asked.ask(model=ANOTHER_MODEL)
+    assert "substituted" not in usage["claudexor"]  # that model's own answer
+    spent, again = asked.refused(), asked.refused()
+    for refusal in (spent, again):
+        assert refusal.code == "model_substituted"
+        assert (refusal.problem["context"]["reason"], refusal.problem["context"]["redos"]) == ("redos_exhausted", 1)
+    assert len(gateway.creates) == 3 and [row["disposition"] for row in events(root, "model_served_mismatch")] == [
+        "redo", "redos_exhausted"]
+
+    _message, usage = asked.ask("run:round:2")
+    assert len(gateway.creates) == 4 and "substituted" not in usage["claudexor"]
+    preferred = [payload["account"].get("preferredProfileId") for payload, _key in gateway.uploads]
+    assert preferred == ["account-a", None, None, "account-a"]
+
+
+def test_an_answer_of_a_later_call_tells_what_its_round_discarded(setup, monkeypatch):
+    root, gateway, client = setup
+    asked = _Round(client, gateway, monkeypatch, "daemon_unreachable")
+    gateway.results, gateway.dispatch = [substituted(), result(route=OTHER_ACCOUNT)], ["response_received"] * 2
+    asked.refused()
+    message, usage = asked.ask()
+    (told,) = usage["claudexor"]["substituted"]
+    assert message["content"] == "Ответ 🐍" and len(gateway.creates) == 2
+    assert (told["observed"], told["account"], told["disposition"]) == ("cheaper-model", "account-a", "redo")
+
+
+@pytest.mark.parametrize("spent, words", [
+    pytest.param(False, "asked again without naming an account", id="with a redo left"),
+    pytest.param(True, "no further attempt was available", id="with none left"),
+])
+def test_a_model_the_round_left_is_told_beside_the_answer_of_another(setup, monkeypatch, spent, words):
+    """The round went on with another model, as after a switch on a wait's card. What the first one was answered with is
+    still told, once, and by its last outcome; the facts of the answering route say nothing of it."""
+    root, gateway, client = setup
+    asked = _Round(client, gateway, monkeypatch, "daemon_unreachable")
+    gateway.results = [substituted(), *([substituted(OTHER_ACCOUNT)] if spent else []),
+                       result(route={**OTHER_ACCOUNT, "model": "another-model"})]
+    gateway.dispatch = ["response_received"] * len(gateway.results)
+    asked.refused()
+    if spent:
+        assert asked.refused().code == "model_substituted"
+    message, usage = asked.ask(model=ANOTHER_MODEL)
+    _take_response_facts(usage, message, asked.usage)
+    assert asked.usage["_model_substitutions"] == []  # what the window and the anchor of this answer are judged by
+    notes = []
+    for _ in range(2):
+        emit_model_substitution(asked.usage, task_id="task-one", emit_progress=lambda text, **_meta: notes.append(text))
+    (note,) = notes
+    assert "cheaper-model answered instead of the requested exact-model" in note and words in note
+
+
+def test_an_account_pinned_after_the_redos_are_spent_is_asked_once(setup, monkeypatch):
+    """The limit holds back what the host does by itself, also once another model was tried in between. An account that gave
+    none of the discarded answers and is pinned after them is a choice of the human's: one send, no repeat."""
+    root, gateway, client = setup
+    asked = _Round(client, gateway, monkeypatch, "daemon_unreachable")
+    third, fourth = ({**ROUTE, "credentialProfileId": f"account-{name}", "accountFingerprint": f"fingerprint-{name}"}
+                     for name in "cd")
+    gateway.results = [substituted(), substituted(OTHER_ACCOUNT), result(route={**OTHER_ACCOUNT, "model": "another-model"}),
+                       substituted(third), result(route=fourth)]
+    gateway.dispatch = ["response_received"] * 5
+
+    def reason(**chosen):
+        refusal = asked.refused(**chosen)
+        assert refusal.code == "model_substituted"
+        return refusal.problem["context"]["reason"], len(gateway.creates)
+
+    asked.refused()
+    assert reason() == ("redos_exhausted", 2)
+    asked.ask(model=ANOTHER_MODEL)
+    assert reason() == ("redos_exhausted", 3)
+    assert reason(model_account_override="account-a") == ("redos_exhausted", 3)  # it answered so already
+    assert reason(model_account_override="account-c") == ("pinned_account", 4)
+    assert reason(model_account_override="account-c") == ("pinned_account", 4)
+    assert reason() == ("redos_exhausted", 4)
+    message, usage = asked.ask(model_account_override="account-d")
+    assert message["content"] == "Ответ 🐍" and len(gateway.creates) == 5
+    assert [payload["account"] for payload, _key in gateway.uploads[3:]] == [
+        {"mode": "pin", "profileId": "account-c"}, {"mode": "pin", "profileId": "account-d"}]
+    assert [row["account"] for row in usage["claudexor"]["substituted"]] == ["account-a", "account-b", "account-c"]
+
+
+def test_an_account_a_switch_names_again_is_asked_once_more(setup, monkeypatch):
+    """The pinned account answered as another model, so no repeat goes there by itself. My human naming that same account on
+    a card is a new choice: one send, still owed if no engine took it. Another wrong answer ends it; a new Switch may ask."""
+    from types import SimpleNamespace
+
+    from ouroboros.loop_routes import owner_switch
+
+    _root, gateway, client = setup
+    asked = _Round(client, gateway, monkeypatch, "daemon_unreachable")  # the second request reaches no engine
+    gateway.results, gateway.dispatch = [substituted(), substituted(), result()], ["response_received"] * 3
+
+    def pinned():
+        refusal = asked.refused(model_account_override="account-a")
+        return refusal.code, ((refusal.problem or {}).get("context") or {}).get("reason"), len(gateway.creates)
+
+    def switch(account, model=MODEL):
+        entry = {"model": model, "use_local": False, "model_account_override": account}
+        owner_switch(SimpleNamespace(), asked.usage, "main", SimpleNamespace(overrides={"main": entry}), None)
+
+    spent = ("model_substituted", "pinned_account")
+    assert pinned() == pinned() == (*spent, 1)
+    for other in (("account-b",), ("",), ("account-a", ANOTHER_MODEL)):  # another account, Auto, another model
+        switch(*other)
+        assert pinned() == (*spent, 1)
+    switch("account-a")
+    code, _reason, creates = pinned()
+    assert (code, creates) == ("daemon_unreachable", 1)
+    assert pinned() == pinned() == (*spent, 2)
+    held = {"model": MODEL, "use_local": False, "model_account_override": "account-a"}
+    owner_switch(SimpleNamespace(), asked.usage, "main", SimpleNamespace(overrides={"main": held}), held)  # a Retry
+    assert pinned() == (*spent, 2)
+    switch("account-a")
+    message, _usage = asked.ask(model_account_override="account-a")
+    assert message["content"] == "Ответ 🐍" and len(gateway.creates) == 3
 
 
 def test_a_redo_never_spends_a_send_its_caller_still_needs(setup):
