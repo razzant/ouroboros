@@ -91,7 +91,7 @@ def _visible_history_row(root, address, *, strict_transient=False):
 
 def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, visible: bool = False) -> Dict[str, Any]:
     """Read both history streams as context, never owner words. Late results keep only their locator (no source flag).
-    A selected passage reads authored chat or keeps its acceptance capture if the row cannot be read.
+    A selected passage reads authored chat (without a position, the row a whole Reply reads) or keeps its acceptance capture.
     ``with_source`` distinguishes unreadable from available (including empty words or files alone) and carries
     ``AUTHORED_SOURCE`` when the text opens with its row's authored words. ``visible`` reads a lifecycle row's
     authored answer in place of the stored notice; the default serves the owner corpus and Safety."""
@@ -108,7 +108,7 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, 
     if reference.get("unresolved"):
         return {**base, **citation, **({"source_available": False} if with_source else {})}
     try:
-        resolve = chat_chain.resolve_row if citation else _visible_history_row
+        resolve = chat_chain.resolve_row if citation and citation["excerpt"].get("start_utf16") is not None else _visible_history_row
         wanted = address
         if not citation and (digest := reference.get("row_sha256")):
             if not isinstance(digest, str) or not digest.startswith(parse_address(address)["row_sha256"]):
@@ -150,16 +150,16 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, 
             fact[AUTHORED_SOURCE]["author"] = base["author"]
         return fact
 
-    if citation or delivery_failures(row.get("attachments")):
+    citation = citation and {**citation, "role": reply_role(row, progress=progress)}
+    if citation and not progress and _quotable(drive_root, row) or delivery_failures(row.get("attachments")):
         files = excerpt_source_attachments(row)
         text = "" if row.get("text_placeholder") else excerpt_source_text(row)
-        return {**base, "text": text, **citation, **({"role": reply_role(row)} if citation else {}),
-                **({"attachments": files} if files else {}), **read, **proof(text)}
+        return {**base, "text": text, **citation, **({"attachments": files} if files else {}), **read, **proof(text)}
     own_reply = row.get("reply_to")
     text = answer or (_legacy_progress_text(row) if progress else "") or (
         quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
         else render_row_text(row, model_reply=True))
-    return {**base, "text": text, **read, **proof(text)}
+    return {**base, "text": text, **citation, **read, **proof(text)}
 
 
 # An outgoing row whose author only the lineage epoch decides, where that epoch or the row's position is unread here.
@@ -396,7 +396,7 @@ def _reply_author(row: dict, *, role: str | None = None) -> tuple[str, bool]:
     if place_machine_actor(row):
         return dialogue_speaker(row), False
     if told := feed_facts(row):  # what they forwarded, by its writer first
-        return f"{told['forwarded_from'] or 'an unnamed author'}, forwarded by {recorded_speaker_name(row)}", False
+        return f"{told['forwarded_from'] or 'an unnamed author'}, forwarded by {recorded_speaker_name(row) or 'author not recorded'}", False
     role = role or reply_role(row)
     # Older Place replies copied the participant into sender_label. Only user rows
     # identify their speaker by that field. Signed notices were handled above.
@@ -710,8 +710,9 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
         if selected and not reported:
             raise ReplyExcerptUnavailable("The quoted message is unavailable. Retry or clear the quote.") from exc
         row = None
-    if reported and not (row and _quotable(root, row)):
-        return {**resolve_reply(root, address, strict_transient=strict_transient), "excerpt": ref["excerpt"]}
+    if reported and not (row and _quotable(root, row)):  # an ordinary Reply, its work and refusals included, beside the passage
+        whole = ingress_reply(root, {"reply_to": address}, strict_transient=strict_transient, route_work=route_work, web_chat_id=web_chat_id)
+        return {**whole, "excerpt": ref["excerpt"]}
     if not selected:
         if not row:
             return {"address": address, "unresolved": True}
@@ -722,8 +723,7 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
         raise ReplyExcerptUnavailable("The quoted message is unavailable. Retry or clear the quote.")
     if not _quotable(root, row):
         raise ReplyExcerptNotAuthored("Only a passage of an authored chat message can be quoted")
-    reference = reference_from_row(row, root)
-    reference.pop("chars", None)
+    reference = {key: value for key, value in reference_from_row(row, root).items() if key != "chars"}
     source = excerpt_source_text(row)  # captured now, before the owner row is saved: delivery needs no later history read
     files = excerpt_source_attachments(row)
     resolved = {**reference, **_preview(source), "excerpt": ref["excerpt"], "text": source,
