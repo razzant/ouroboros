@@ -170,7 +170,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             state.way.state = 'reading';
             edited();
             const [read] = await Promise.all([planModels.read(`source_id=${encodeURIComponent(way.source)}`, { force: true }),
-                discovery.sources({ force: true })]);
+                discovery.sources({ force: true }), agents()?.refreshStatus?.()]);
             if (disposed || run !== thinkRun) return { ok: false, error: '' };
             const rows = (read?.items || []).filter((row) => row.value && parseModelSource(row.value).source === `subscription:${way.source}`);
             const model = (rows.find((row) => row.is_default) || rows[0])?.value || '';
@@ -199,7 +199,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         }
         const shown = state.way.kind === 'local' ? { name: localName } : { name: planName(state.way.source, read.sources) };
         const error = state.way.error || (state.way.state === 'ready' ? mainProblem() : '');
-        return { ...shown, ...state.way, model: state.mainModel, state: error ? 'failed' : state.way.state, error,
+        const unread = error && !state.way.error && state.way.kind === 'subscription' && agents()?.accountsKnown === false;  // signed in, its account not read yet
+        return { ...shown, ...state.way, model: state.mainModel, state: unread ? 'reading' : error ? 'failed' : state.way.state, error: unread ? '' : error,
             before: before && (before.kind !== state.way.kind || before.source !== state.way.source) ? before : null };
     }
 
@@ -402,7 +403,9 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     function thinkHold() {
         const thinks = thinking();
         if (!thinks) return 'Choose how I think first.';
-        return thinks.state === 'ready' ? '' : thinks.error || `Asking ${thinks.name} for its models…`;
+        // What thought before setup was opened again stays while its account is unread: nothing about it was asked here.
+        if (thinks.state === 'ready' || (thinks.state === 'reading' && !state.way)) return '';
+        return thinks.error || `Asking ${thinks.name} for its models…`;
     }
 
     /** The one door of every way forward: Continue, Skip to review and a step in the rail. */
@@ -628,7 +631,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
 
     const assignmentsMoved = () => state.assignmentsMoved || agents()?.previewFailure?.code === 'settings_changed_elsewhere';
     // Explicit recovery from failed assignments; healthy presets keep their normal path.
-    const offersPresetSkip = () => (!state.recoveryPrepared || state.recoveryMain !== setupMainBinding(state))
+    const offersPresetSkip = () => proposing() && (!state.recoveryPrepared || state.recoveryMain !== setupMainBinding(state))
         && (state.skipSubscriptionPresets || Boolean(state.presetFailure) || (state.agentsConnected.length > 0 && Boolean(agents()?.previewError)));
     async function reloadSavedAgents() {  // the one press that drops the agent draft; Start then waits for the fresh read
         const ready = await agents()?.reloadSavedAgents();

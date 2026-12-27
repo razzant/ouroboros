@@ -180,6 +180,18 @@ test('a second run that changes nothing sends nothing but the facts of completio
     assert.equal(shown.env.failure(), null);
 });
 
+test('a saved plan goes on thinking while the engine does not answer, and one that lost its account is named', async (t) => {
+    const state = { ...USED, mainModel: PLAN };
+    const quiet = await page(t, () => openSetup({ fresh: false, state, bootstrap: scoped, server: plans(), agents: { accountsKnown: false } }));
+    await quiet.press('skip-btn');
+    assert.deepEqual([quiet.step(), quiet.fact('accounts')], ['summary', 'ChatGPT']);
+    await quiet.press('next-btn');
+    assert.deepEqual(changed(quiet.posted[0]), []);
+    const lost = await page(t, () => openSetup({ fresh: false, state, bootstrap: scoped, server: plans() }));
+    await lost.press('skip-btn');
+    assert.deepEqual([lost.step(), lost.said()], ['accounts', 'ChatGPT is not connected here.']);
+});
+
 test('a second run sends what it changed and what belongs to it, nothing else', async (t) => {
     const run = async (change) => {
         const shown = await openSetup({ fresh: false, state: USED });
