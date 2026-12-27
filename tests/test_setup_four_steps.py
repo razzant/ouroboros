@@ -35,8 +35,8 @@ NEWCOMERS = {
     "plan": (("codex",), {}, (PLAN, PLAN, "", PLAN, "", "")),
     "plan-and-helper": (("codex", "claude"), {}, (PLAN, PLAN, "", PLAN, "", "")),
     "openrouter-key": ((), {"OPENROUTER_API_KEY": KEY}, ROUTER),
-    "openai-key": ((), {"OPENAI_API_KEY": "sk-fixture-openai-key-0001"},
-                   ("openai::gpt-6.1-sol", "openai::gpt-6-luna", "", "", "openai::gpt-6.1-terra", "")),
+    "openai-key": ((), {"OPENAI_API_KEY": "sk-fixture-openai-key-0001", "OPENAI_API_SURFACE": "responses"},  # a new key's API
+                   ("openai::gpt-6.1-terra", "openai::gpt-6-luna", "", "", "openai::gpt-6.1-sol", "")),
     "provider-with-a-region": ((), {"MINIMAX_API_KEY": "fixture-minimax-key-0001", "MINIMAX_REGION": "cn_zh"},
                                ("minimax::MiniMax-M3", "minimax::MiniMax-M3.1-Flash", "", "", "minimax::MiniMax-M3.1-Flash", "")),
     "own-server": ((), {"OUROBOROS_CONNECTIONS": [{"kind": "openai-compatible", "name": "my-server", "label": "My server",

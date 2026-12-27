@@ -797,8 +797,7 @@ export function createAgentsStep({
         programs.observe({ remount: true });
         paint();
         subagents.mount();
-        // The wizard's API keys are typed on the Accounts step, so the provider list is re-derived
-        // on every entry into a step that shows these rows — never at construction, when no key exists yet.
+        // The keys of the draft are typed on this very step: its providers are derived anew at every entry.
         applySourceContext();
         refreshSubagentsPreview();
         store.refresh();
