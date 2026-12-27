@@ -601,6 +601,25 @@ def test_without_a_monthly_sum_the_days_change_no_answer(uncounted):
     assert json.dumps(answers(), default=str) == json.dumps(before, default=str)
 
 
+def test_the_states_one_reading_names_one_month_and_sums_its_days_once(root, clock, monkeypatch):
+    """The header's number and the card's: one month, even when it turns between them, and one fold while the days wait."""
+    write_call(root, "december", "2026-12-08T10:00:00+00:00", 2)
+    set_month(root, 20)
+    real, asked = usage_store.Txn.day_sums, []
+
+    def then_january(txn, month):
+        asked.append(month)
+        sums = real(txn, month)
+        clock[0] = instant("2027-01-01T00:00:00+03:00")
+        return sums
+
+    monkeypatch.setattr(usage_store.Txn, "day_sums", then_january)
+    read = ua.usage_writer_snapshot(root, limit_usd=20, month=True)
+    money, facts = read["_usage_projection"], read["_month"]
+    assert asked == ["2026-12"] and (money["period"], facts["key"]) == ("2026-12", "2026-12")
+    assert (money["settled_usd"], facts["spent_usd"], money["remaining_known_usd"], facts["left_usd"]) == (2, 2, 18, 18)
+
+
 def test_the_gates_count_the_month_while_one_rules_and_everything_otherwise(root, clock, monkeypatch):
     write_call(root, "october", "2026-10-03T10:00:00+00:00", 99)
     write_call(root, "december", "2026-12-08T10:00:00+00:00", 2)

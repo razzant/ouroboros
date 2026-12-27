@@ -377,7 +377,7 @@ limit) and Consciousness, last 24 hours (§5 "A limit's card"), then the limits'
 charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). New own-clock
 wakes that hit the limit in force or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
 observation window for the next scheduled wake once there is room again); if a pre-upgrade or per-task-cap wake
-is held on a budget card, that card names it with its door, no control, since raising the budget alone resumes nothing
+is held on a budget card, that card names it with its door, no control, since raising the budget alone resumes nothing (a wake the monthly limit stopped goes on by itself, and the line says so)
 and Resume and Stop now stay on its card and block. Activity names a
 work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes, hours or days;
 missing time is absent, never `0s`. A running queue row shows elapsed time alone unless counted execution reads
@@ -1126,7 +1126,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   shared mark's green dot (the amber dot while the room waits for the owner's move, defined next). Both speak only at rest.
 - **Amber is the owner's attention and nothing else:** (1) the owner's move — a
   question still unanswered (the ones Main's pill counts, whether its task stands on it, goes on under its
-  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, Reconnect a stopped MCP server, a spending limit, Resume after a
+  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, Reconnect a stopped MCP server, a spending limit (work the monthly one stopped goes on by itself: its line names the day, two bars and no amber), Resume after a
   restart, crash or Panic, grant access, a skill review that must run first, local
   changes before an update, an Evolution chip, the consciousness chip or a Consciousness sentence that needs the owner
   or was stopped by a spending limit (new starts refused by its allowance, or its own wake proven held by a limit: its
@@ -1770,8 +1770,8 @@ task's own row or card, described by that name (a granted Stop stays, Panic sele
 message — and its time last, in the viewer's clock, a time alone also waking on a message; a record
 that saved no choice reads `until it is woken`), unless a subagent its sleep chose is paused: the line then says so and who resumes
 that subagent (`… until Ouroboros resumes it` only when this episode may ask for it,
-or `until you resume it` after Panic; a Continue's earlier subagent is just
-`paused`), with no new control or turn; subagents an earlier attempt left running
+or `until you resume it` after Panic; a Continue's earlier subagent, or one
+the monthly limit stopped, is just `paused`), with no new control or turn; subagents an earlier attempt left running
 read `Working`, with their count; `Queued` names a listed work holding
 its lane (`behind “…”`), never a free worker; an
 access wait is not an answer wait, and unknown stays unknown. Under the state a
@@ -2604,7 +2604,7 @@ Resume releases, is the owner's amber dot (Paused), a Pause two bars, a sleep or
 mark (Waiting, Queued; queued only when its queue row holds nothing), a technical, unreadable or unproven hold a ring;
 past its hard deadline the shared “Deadline expired”. Then the host's sentence, without an id or a clock: what holds
 it, every proven cause named (only an unproven one keeps “paused or waiting in the queue”), and beneath it, quieter,
-its next step (that raising a limit alone resumes nothing; that Stop now frees the clock; that only the next own wake
+its next step (that raising a limit alone resumes nothing, or, of one the monthly limit stopped, that it goes on by itself, its mark two bars; that Stop now frees the clock; that only the next own wake
 waits, wakes in places being separate) and what the same state says now: Resume's estimated room at an allowance, as
 Costs and its Main card say it, and whether the limit in force, named as the total or the monthly one, has room
 (none left: raise it in Costs, then Resume; room: Resume continues it). A passed deadline drops those sentences, that advice and the Costs door. Its controls are exactly those its
@@ -3287,7 +3287,8 @@ share in the crimson, then at most one quiet line `Not counted: …` naming what
 without a known price with their upper bound, calls still open); `Details` and a door to the limit's own page
 follow. While a monthly limit is set the first card is `This month`: under its bar one line says how long the rest
 lasts and when the count starts over (`Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).`), and what
-was spent in all stays in its fold, named `All time`. Every date of the month is said in the zone the month turns in,
+was spent in all stays in its fold, named `All time`; work its limit stopped is counted there, with what lets it go on
+(`7 stopped tasks go on by themselves then, or as soon as you raise the limit above what is spent.`). Every date of the month is said in the zone the month turns in,
 which is named, wherever the reader is. Until the state has said which limit rules, the card is `Spent` and names no
 amount; while the days are counted for the first time the row of the monthly limit says so and takes none. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
 dollars, the spend rounded up and what is left rounded down, so the two add up to the limit and the room is never

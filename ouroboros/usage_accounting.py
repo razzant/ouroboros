@@ -39,7 +39,7 @@ from ouroboros.usage_store import hold as _locked  # noqa: F401 — the money ac
 from ouroboros.zai_chat import interrupted_batch_end, private_batch_diagnostic
 from ouroboros._usage_rows import (  # noqa: F401  (re-exported substrate vocabulary)
     BINDING_KEYS, REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, projection_view)
-from ouroboros.usage_days import month_of
+from ouroboros.usage_days import month_money
 log = logging.getLogger(__name__)
 __all__ = (
     "AttemptRequest", "AttemptReservation", "BillingAuthorityUnavailable", "BudgetExceeded", "ControlAuthorityUnavailable", "PhysicalAttemptCapture",
@@ -543,13 +543,13 @@ def usage_writer_snapshot(
     publication marker, the OpenRouter provider bucket its drift check compares
     and the totals-only projection of the money the limit in force counts (under
     ``limit_usd``), all from ONE store read; for ``/api/state`` the ``month``'s
-    facts too (``usage_days.month_of``), so one body names one number."""
+    facts too (``usage_days.month_of``), of the same reading of its days, so one body names one number."""
     root = _drive_root(drive_root)
     with usage_store.read(root, allow_stale=allow_stale) as txn:
         top, openrouter, marker = txn.bucket("global"), txn.bucket("provider", "openrouter"), txn.marker()
         degraded = usage_store.integrity_degraded(root)
-        projection = projection_view(txn, limit=limit_usd, degraded=degraded)
-        facts = {"_month": month_of(txn)} if month else {}
+        facts, money = month_money(txn) if month else ({}, None)
+        projection = projection_view(txn, limit=limit_usd, degraded=degraded, money=money)
     provider = openrouter.render_breakdown() if openrouter.rows else None
     if provider is not None and degraded:
         _with_integrity(provider, True)
@@ -557,7 +557,7 @@ def usage_writer_snapshot(
         **_with_integrity(top.render_breakdown(), degraded),
         "_ledger_high_water_seq": marker,
         "by_provider": {"openrouter": provider} if provider is not None else {},
-        "_usage_projection": projection, **facts,
+        "_usage_projection": projection, **({"_month": facts} if month else {}),
     }
 
 

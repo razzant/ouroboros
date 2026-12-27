@@ -350,6 +350,11 @@ def month_of(txn: Optional[Any]) -> Dict[str, Any]:
     - ``starts_at``, ``resets_at`` ISO instants: the first midnight of this month and of the next;
     - ``since`` str: the first month with day sums, ``"2026-11"``, or ``""`` before there are any.
     """
+    return month_money(txn)[0]
+
+
+def month_money(txn: Optional[Any]) -> Tuple[Dict[str, Any], Optional[Tuple[Bucket, Dict[str, str]]]]:
+    """``month_of``, and ``limit_money`` of the same reading while that month rules, else None."""
     from ouroboros.settings_setup_contract import monthly_budget
 
     now, monthly = time.time(), monthly_budget()
@@ -363,13 +368,13 @@ def month_of(txn: Optional[Any]) -> Dict[str, Any]:
              "spent_usd": None, "left_usd": None, "unpriced": None, "lasts_until": None, "starts_at": _iso_utc(starts),
              "resets_at": _iso_utc(resets), "since": (days or {}).get("since", "")}
     if sums is None:
-        return facts
+        return facts, None
     total = _summed(sums)
     money = _with_limit(total.render_summary(), limit, total.cash)
     left = money.get("remaining_known_usd")
     ends = None if left is None else lasts_until({day: bucket.cash[0] for day, bucket in sums.items()}, left, now, zone)
     return {**facts, "spent_usd": money["settled_usd"], "left_usd": left, "unpriced": total.unknown,
-            "lasts_until": None if ends is None else _iso_utc(ends)}
+            "lasts_until": None if ends is None else _iso_utc(ends)}, (total, {"period": month}) if monthly else None
 
 
 def _iso_utc(instant: float) -> str:

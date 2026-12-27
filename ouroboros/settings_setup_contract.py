@@ -10,7 +10,7 @@ import time
 from hashlib import sha256
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
-from ouroboros.budget_period import month_key
+from ouroboros.budget_period import month_key, next_reset
 from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES, retained_tier_fact, tier_edit_facts
 from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
@@ -172,6 +172,12 @@ def budget_month(now: Optional[float] = None) -> str:
     month rules and all-time spending counts. The clock names it at each question, so nothing runs on the first."""
     monthly = monthly_budget()
     return "" if monthly is None else month_key(time.time() if now is None else now, monthly.zone)
+
+
+def month_ends(now: Optional[float] = None) -> Optional[float]:
+    """When the month whose money the limit counts ends and that money starts over; None while no month rules."""
+    monthly = monthly_budget()
+    return None if monthly is None else next_reset(time.time() if now is None else now, monthly.zone)
 
 
 def resolve_total_budget_usd() -> Optional[float]:
@@ -548,7 +554,8 @@ def _budget_note() -> str:
     if not budget_month():
         return _BUDGET_NOTE
     return _BUDGET_NOTE.replace("The Total Budget covers all work: once known spend reaches it,",
-                                "The limit for each month covers all work: once the known spend of the month reaches it,")
+                                "The limit for each month covers all work: once the known spend of the month reaches it,") + (
+        " A task the monthly limit stopped goes on by itself when the month starts over or you raise that limit above what is spent.")
 
 
 def build_setup_contract(host_mode: str = "desktop") -> dict:

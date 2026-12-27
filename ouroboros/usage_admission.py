@@ -1129,15 +1129,17 @@ def current_usage_projection(
                                degraded=usage_store.integrity_degraded(root))
 
 
-def global_limit_reached(drive_root: pathlib.Path | str | None = None) -> bool:
+def global_limit_reached(drive_root: pathlib.Path | str | None = None, *, display: bool = False) -> Optional[bool]:
     """Whether KNOWN spend on this root's ledger has reached the live GLOBAL limit (none set: never). It is the
     reservation's own predicate (``exceeds_limit`` under ``resolve_total_budget_usd``) in any process, never a
     supervisor global: a quick display read may only admit, then the deciding read (``_deciding_read``) decides.
-    An unreadable ledger raises: unknown is neither room nor a spent budget, and the caller says so."""
+    An unreadable ledger raises: unknown is neither room nor a spent budget, and the caller says so. ``display`` stops
+    at the quick read, None where it has no answer in its wait."""
     from ouroboros import usage_accounting as ua
 
     root = ua._drive_root(drive_root)
-    return _limit_may_be_reached(root) is not False and _deciding_read(root, lambda _txn, reached: reached)
+    reached = _limit_may_be_reached(root)
+    return reached if display or reached is False else _deciding_read(root, lambda _txn, reached: reached)
 
 
 def _ledger_read(read: Callable[..., Any]) -> Callable[..., Any]:

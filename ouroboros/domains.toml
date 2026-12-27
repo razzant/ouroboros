@@ -1510,6 +1510,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "supervisor/continuation_admission.py" = "D08"
 "supervisor/tree_census.py" = "D08"  # one tree's writer census, its inputs read once per change of its rows
 "supervisor/sleep_wake.py" = "D08"
+"supervisor/month_return.py" = "D08"  # the works the monthly limit stopped go on by themselves
 "supervisor/direct_roots.py" = "D08"  # adopt orphaned direct turns and fold the retired roster at boot
 "supervisor/dispatch_choice.py" = "D08"  # the assignment pass: one gate predicate in cost order, stopping at free capacity
 "supervisor/pool_admission.py" = "D08"  # new project processes admitted by the machine's memory; the acting count
