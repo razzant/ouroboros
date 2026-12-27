@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.10.0
+version: 0.11.0
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -21,10 +21,11 @@ tools:
   - name: list_connections
     effect: read
 optional_mcp_servers: [{"id": "mac_window_session", "title": "Local Mac window capture and Accessibility actions (requires begin)", "runtime": "agent_python", "entry": "window_session_server.py", "task_session": true}]
+window_preview_mcp_server: mac_window_session
 when_to_use: The user asks Ouroboros to inspect a desktop, take a screenshot, act in a named application (click/type/press keys there), drag, or operate a local/explicitly configured remote GUI under human or benchmark supervision.
 model_experience:
-  what_model_sees: Desktop tools include bounded AX reads, local macOS element_act actions with optional same-window observation, explicit foreground input, mapped display screenshots, capture-only window screenshots, capabilities and connections. Receipts separate dispatch, readback and foreground observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` binds one local Mac window per session. `frame` and `window_tree` observe it. With input=true, `act`, `click` and `computer_execute` can act through Accessibility. `release` ends one session.
-  token_effect: 25 desktop tool schemas, loaded on demand in Nano. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review. The connected window server adds seven MCP schemas and its instructions. Each delivered frame adds one image of at most 1280x800 and JSON facts. `frame(after_seq=...)` sends no image when nothing newer exists. A watch can add one contact sheet; tree changes and program receipts vary with the window and steps.
+  what_model_sees: Desktop tools include bounded AX reads, local macOS element_act actions with optional same-window observation, explicit foreground input, mapped display screenshots, capture-only window screenshots, capabilities and connections. Receipts separate dispatch, readback and foreground observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` binds one local Mac window per session. `frame` and `window_tree` observe it. With input=true, `act`, `click` and `computer_execute` can act through Accessibility. `release` ends one session. A local desktop task card can show the image session in Window and `annotate` can mark the served frame.
+  token_effect: 25 desktop tool schemas, loaded on demand in Nano. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review. The connected window server adds the session schemas and their instructions. Each delivered frame adds one image of at most 1280x800 and JSON facts. `frame(after_seq=...)` sends no image when nothing newer exists. A watch can add one contact sheet; tree changes and program receipts vary with the window and steps.
 ---
 
 # Unix Computer Use
@@ -293,6 +294,49 @@ macOS normally marks a running capture with its own indicator. A native
 The server holds the latest frame and, for an input image session, evidence
 for checking the last served image. The host retains requested images
 with their call results.
+
+## Window in the desktop chat
+
+Open **Window** on the task card, or select the helper in **Team**. This door
+appears for a local, live image session on the desktop Mac. It needs the same
+Screen Recording grant and selected window as the session; it cannot start a
+capture, display another window, or be opened from a remote browser or place.
+An Accessibility-only session still runs without pictures.
+
+**Live** shows the current picture. **Guide** shows the exact earlier picture
+the model marked: `annotate(session_id, action="show", seq, x, y, label)` uses
+the top-left pixel coordinates and sequence from its own `frame` answer.
+`annotate(session_id, action="clear")` removes the mark. The pictures retain
+their separate sequence and age. A delayed Live result keeps aging; an empty
+Live can still show the Guide it names. Clearing Guide leaves Live in place; closing
+Window closes the panel, not the task's capture. Use **Expand** to inspect
+more detail. **Point** asks what is at a spot on the selected picture and can
+add that reference to a draft reply. It sends no input and does not send the
+reply. When a point can no longer be matched, use a fresh picture or selector.
+Before delivering either picture, Window checks Screen Recording without a
+prompt. Revoking the grant ends the preview. If Window cannot confirm access,
+it clears both pictures and any unsubmitted point or crop in the panel.
+While Live is open over a window that does not change, the server asks macOS for
+one still about every two seconds and drops it; the stream then confirms its own
+picture. Where it does not, the caption says how old the picture is.
+
+**Take control** pauses this task's window actions on the application's PID.
+Wait for confirmation before typing in the app. Use **Check control** if it is
+still pending, then **Give back** to allow new actions. Both apply to the Take
+you observed. If another Window took control again, read its current state
+before returning control. Even without a Live image, the card names its app
+on the control and shows whether the hold can be returned. If the
+application closes and macOS reuses its PID here, Give is still required.
+The hold covers this worker's window sessions; other tools and tasks, and the
+Mac's own input, keep their own controls. Interrupted programs stay stopped;
+an already submitted effect may still land. Stop now and Wrap up still work.
+If the Window server ends, the next call starts a new one. The old sessions
+are gone; your hold stays until **Give back** in a new Window. Starting the app
+again may end it sooner. If the new server cannot read what was held, every app
+counts as held until its own **Give back**. While pictures are not allowed,
+there is no Window to give it back in, and the hold stands until they are
+allowed again or the work ends. A cold Resume starts a new tool loop without the
+old sessions and holds.
 
 ## Choosing a control path
 
@@ -886,12 +930,10 @@ Connection registry:
   than silently falling back to the local desktop (an action aimed at a remote
   target must never land on the host).
 
-Permissions note: the remote backends require the `net` permission. `net` needs
-no owner grant (skill grants only gate `inject_chat`/`subscribe_event`), and the
-launcher names this skill among the bundled seeds that start enabled anyway; the
-network is used for configured connections, which the owner, a runner or the
-agent can add via `add_connection`. Agents should use only explicitly provided
-targets as described above. An owner who turns the skill off keeps it off across
+Permissions note: the remote backends require the `net` permission. This skill
+declares `net`, `tool` and `subprocess`. None needs a separate skill grant.
+The owner still chooses which MCP server to connect and grants macOS access.
+Only use a configured connection to an explicitly provided target as above. An owner who turns the skill off keeps it off across
 updates. The reads declared in the manifest (`window_list`, `ax_tree`,
 `capabilities`, `cursor_position`, `list_connections`) skip the per-call safety
 check and are available to observe-only consciousness (owner decision
@@ -909,7 +951,8 @@ the structured grant refusal), `paste_chord.js` (the macOS paste chord, local an
 differences), `window_samples.py` (stream samples and watches), `window_frame_evidence.py`
 and `macos_window_input.py` (image-bound presses), `window_lifetime.py`, `window_stop.py`
 and `macos_process.py` (stream end proof, Stop check, application identity) and
-`macos_cursor.py` (the pointer). The skill intentionally
+`macos_cursor.py` (the pointer). `window_preview.py` serves Live and Guide and
+keeps track of who has control. The skill intentionally
 does not hide OS permission requirements, and missing backends produce explicit
 errors with the capability report instead of guessing. The agent should prefer
 semantic application APIs when available and should ask the human before

@@ -1,4 +1,6 @@
-"""Shared prefix identity, signed-reasoning retirement and send-boundary reporting.
+"""Counts changes of text already sent and their cache cost, and drops signed reasoning that no longer fits.
+
+Shared prefix identity, signed-reasoning retirement and send-boundary reporting.
 
 Pure digest/comparison helpers use only stdlib. Retirement delegates artifact
 custody; reporting imports loop_messages/context_budget only at call time,
@@ -861,6 +863,8 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     # Only an explicitly stamped tier names a TTL; a bare marker's is unknown.
     ttl = str(usage.get("_last_prompt_cache_ttl") or "").strip()
     stamped = f", cache TTL {ttl}" if cache_ttl_seconds(ttl) is not None else ""
+    if not stamped and previous.get("requested_cache_ttl"):
+        stamped = f", cache TTL {previous['requested_cache_ttl']} requested, not confirmed"
     if previous:
         kind = "account" if previous.get("served_account") else "upstream"  # an engine's account, else an API upstream
         name, moved = previous.get(f"served_{kind}"), previous.get(f"previous_served_{kind}")

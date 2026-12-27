@@ -1,4 +1,6 @@
-"""Publish, forward, spend or withdraw a restart's queue selections.
+"""Writes into the receipt of a Restart or an update which tasks it brings back.
+
+Publish, forward, spend or withdraw a restart's queue selections.
 
 Naming work belongs to restart_retention; generation/exit and owner-door
 proofs belong to delegate_recovery. This writer takes one strict receipt look

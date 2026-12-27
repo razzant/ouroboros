@@ -1806,7 +1806,7 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
                 assert "done" in expanded_text.lower()
                 assert "Scheduled subagent child1" not in expanded_text
                 assert "Subagent child1 running" not in expanded_text
-                assert child.locator('[data-live-line-key="terminal-subagent-lifecycle-child1"]').count() == 1
+                assert child.locator('[data-live-line-key^="terminal-subagent-lifecycle-child1-"]').count() == 1
                 assert child_disclosure.get_attribute("aria-expanded") == "true"
                 assert child.locator("[data-live-timeline]").first.get_attribute("id")
                 assert result_toggle.get_attribute("aria-controls")
@@ -1850,7 +1850,7 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
                 assert child_activity_tail in replay_progress.inner_text()
                 assert "Scheduled subagent child1" not in replay_child.inner_text()
                 assert "Subagent child1 running" not in replay_child.inner_text()
-                assert replay_child.locator('[data-live-line-key="terminal-subagent-lifecycle-child1"]').count() == 1
+                assert replay_child.locator('[data-live-line-key^="terminal-subagent-lifecycle-child1-"]').count() == 1
                 page.wait_for_timeout(900)  # cover the routine background history sync
                 assert replay_child.locator('.chat-live-line-repeat:not([hidden])').count() == 0
                 page.screenshot(path=str(diagnostic_directory(data_dir.parent, "ui-smoke", publish=True) / "review-truth-child-reconnect.png"), full_page=True)

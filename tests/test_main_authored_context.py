@@ -928,7 +928,8 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
     label) and a fold it queued on that very view, naming the first. The next request applies that fold on the view
     it was chosen on (the role change would move the note's positional id), then carries the second note as the host's
     input with its text and metadata unchanged (``context_renewal.notes_as_input``); a later fold can name it."""
-    from ouroboros.tools.compact_context import _compact_context, record_context_view, view_notes
+    from ouroboros.context_compaction import context_units
+    from ouroboros.tools.compact_context import _compact_context, record_context_view
     from tests._working_notes import _note, _undated
 
     f = main_loop
@@ -937,7 +938,7 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
     assert older["role"] == newer["role"] == "assistant"
     f.messages = [*f.messages, older, newer]
     record_context_view(f.ctx, f.messages, [])  # the saved work's last observed view
-    named = next(note["id"] for note in view_notes(f.messages) if note["first_line"] == "First legacy finding.")
+    named = next(unit.unit_id for unit in context_units(f.messages, scope="dialogue") if f.messages[unit.start] is older)
     assert "Working view requested" in _compact_context(f.ctx, working_note="The first finding stands.",
                                                         replace_note_ids=[named])
     receipts = []
@@ -961,6 +962,26 @@ def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(
     assert f.ctx._context_view_receipt["status"] == "applied"
     assert not any(row.get("content") and block(row) == newer["content"][0] for row in f.inputs[-1]["messages"]
                    if isinstance(row.get("content"), list) and isinstance(row["content"][0], dict))
+
+
+def test_a_turn_saved_with_its_picture_before_its_answer_folds_whole(main_loop):
+    """A work saved before a batch's answers came first resumes with the picture between the call and its answer. The
+    next request puts the answer first, as the send did already (``context_renewal.notes_as_input``), so one fold takes
+    the turn and its picture. Without it the picture folded alone, and the note in its place kept the call and its answer
+    apart for the rest of the work."""
+    f, caption = main_loop, "[image: shot.png; original: /kept/shot.png]"
+    picture = {"role": "user", "content": [{"type": "text", "text": caption}, {
+        "type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}, "_caption": caption,
+        "_source_path": "/kept/shot.png"}]}
+    saved = [call("view_image", {"path": "shot.png"}, "look"), picture,
+             {"role": "tool", "tool_call_id": "look", "content": "Attached."}]
+    f.messages = [*f.messages, *deepcopy(saved)]
+    f.run([call("compact_context", {"inspect": True}, "inspect"), call("compact_context", {
+        "working_note": "The shot shows a login form.", "keep_last_n": 0}, "fold"), {"content": "done"}])
+    shown = [[row.get("tool_call_id") or (row.get("tool_calls") or [{}])[0].get("id") or (
+        "picture" if caption in json.dumps(row.get("content")) else None) for row in kwargs["messages"]] for kwargs in f.inputs]
+    assert [place for place in shown[0] if place] == ["look", "look", "picture"]
+    assert f.ctx._context_view_receipt["status"] == "applied" and not {"look", "picture"} & set(shown[-1])
 
 
 def _plain(rows):

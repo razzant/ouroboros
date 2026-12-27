@@ -215,7 +215,8 @@ def test_a_gist_reply_no_work_line_covers_takes_the_plain_reply_forms():
         assert memory_forms.stage_of(snapshot, "F2", "bare:" + rows[name]["address"]) == "physical_rows"
     assert {"work:t202:final", "work:t203:progress"} <= f2 and not {"work:t201:final", "work:t203:final"} & f2
     covered = {r["address"] for name, r in rows.items() if name in ("b1", "b2", "c1", "c2")}
-    plain = {ident.removeprefix("bare:") for ident in f2 if not ident.startswith("work:")}
+    assert {i for i in f2 if i.startswith("bare:work:")} == {"bare:work:t202:final", "bare:work:t203:progress"}  # each work's last line
+    plain = {ident.removeprefix("bare:") for ident in f2 if "work:" not in ident}
     neither = {r["address"] for r in rows.values()} - covered - plain
     assert not covered & plain and not covered & neither and not plain & neither
     assert plain == {rows[n]["address"] for n in ("a", "c3", "d", "e")}
@@ -230,7 +231,7 @@ def test_at_the_floor_such_replies_are_inside_the_range_line_and_are_not_counted
     shown = mf.render_view_for_mode(snapshot, **frame, shortest=True)
     text, gone = shown.room, dict(shown.level.addressed)
     assert _form(text, rows["a"]) == "range" and "F7a" in gone
-    folded = {i.removeprefix("bare:") for i in gone.get("F2", ())} | folded_work_rows(snapshot.room, gone)[0]
+    folded = {i.removeprefix("bare:") for i in gone.get("F2", ())} | folded_work_rows(snapshot.room, gone)
     mine = [r for r in snapshot.room["lane1"] if r["kind"] == "ouroboros" and r["address"] in folded]
     assert rows["a"] in mine and f"({len(mine)} my replies, " in text
     assert rows["a"]["pos"] not in memory_reading.whole_positions(snapshot.room, gone)

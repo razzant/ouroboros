@@ -450,6 +450,14 @@ def test_missed_probes_dont_repeat_a_refused_spare_for_the_same_loss(data_root, 
         "spare-overload-clears": [PRIMARY, "fb/one", "fb/one"],
         "repaired-connection": [PRIMARY, "fb/one", "fb/one"],
     }[next_route]
+    if kind == "content_filter":
+        # Under unified content-refusal rules, a content_filter refusal beside a lost answer ends the round
+        # cleanly on provider_outcome_unknown_no_resend without re-dialing primary.
+        assert [model for model, _ in llm.sent] == [PRIMARY, "fb/one"]
+        assert ("fb/one", kind) in _api_errors(tmp_path)
+        assert usage.get("reason_code") == "provider_unavailable"
+        assert usage.get("_pending_transport_outcome")
+        return
     assert [model for model, _ in llm.sent] == expected
     assert probes[:2] == [1, 2] and sent_at[2] > sent_at[1]
     if next_route != "spare-overload-clears":
@@ -1317,9 +1325,10 @@ def test_a_declared_wait_ends_a_content_refused_round_and_without_one_the_spare_
     words = loop_transport._FAILURE_KIND_WORDS["content_filter"]
     told = [note for note in notes if note.startswith("⚠️ No usable reply")]
     if declared:
-        assert [model for model, _ in llm.sent] == [PRIMARY] * 3 and text == "summary"
-        prompt = str(llm.sent[-1][1][-1].get("content"))
-        assert f"This round's failed asks: {words} on {PRIMARY} once." in prompt and "outage" not in prompt
+        # Under unified content-refusal rules, a declared wait after content_filter never sends a paid forced-final
+        # resend of the refused transcript; the round ends on same_route_refusal_no_resend with the refusal notice.
+        assert [model for model, _ in llm.sent] == [PRIMARY, PRIMARY]
+        assert "Blocked here." in text and "outage" not in text.lower()
         assert told == [f'⚠️ No usable reply after {words} on {PRIMARY}. The provider said: "Blocked here."']
         assert not any("Fallback" in note or "trying" in note for note in notes)
     else:

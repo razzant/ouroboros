@@ -121,13 +121,16 @@ def _append_or_merge_user_content(
     digests on (the loop's ToolContext). Merge only when that recorded send
     proves the tail absent; an unknown or sent tail stays intact. ``kind`` types
     the row at delivery (``context_budget.OWNER_WORDS_KIND``): a typed row is its
-    own row, and nothing merges into a typed tail, so provenance never has to be
-    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: that typed row is
-    also bound to its text (``bound_host_row``), so a reader can prove no words joined it.
+    own row, and nothing merges into a typed tail or into pictures a tool attached
+    (they leave with its turn), so provenance never has to be recovered from text.
+    ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: that typed
+    row is also bound to its text (``bound_host_row``), so a reader can prove no words joined it.
     """
     from ouroboros.context_compaction import _capsule_metadata
+    from ouroboros.context_renewal import _image_attachment
 
-    tail = messages[-1] if messages and not _capsule_metadata(messages[-1])[0] else {}  # a capsule is one block
+    tail = messages[-1] if messages and not (  # a capsule is one block
+        _capsule_metadata(messages[-1])[0] or _image_attachment(messages[-1])) else {}
     plain = set(tail) <= {"role", "content"}
     from ouroboros.transcript_prefix import sanction_rewrite, unsent_in_previous_send
 
@@ -1319,9 +1322,12 @@ def seal_refused_retry(ctx: Any, disposition: Any) -> None:
     entry for that tail (the builder leaves the system part's end unmarked too; Anthropic's may mark the history before
     its changing block): reading its route's last one would take proof of its account, options, bytes and tier, for a
     rare and small saving. Its rows keep the form its marked requests gave them (``bare_retry`` in its prefix fact).
+    Claude Code writes the whole request into the cache with or without a mark, and only the mark lets the next request
+    read it: there the retry is marked as one with room.
     """
     from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
     from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.response_limits import claude_code_route
     from ouroboros.transcript_prefix import ATTEMPT_PREFIX_KEY
     from ouroboros.window_learning import NANO_STEP_KEY
     usage, measurement = ctx.accumulated_usage, getattr(disposition, "measurement", None)
@@ -1330,7 +1336,8 @@ def seal_refused_retry(ctx: Any, disposition: Any) -> None:
     end, refusal = _unsent_facts_row(ctx.messages, usage, ctx.round_idx), size_refusal(usage, ctx.round_idx) or {}
     own = refusal.get("route_fp") and refusal["route_fp"] == getattr(measurement, "route_fp", None)
     room = _refused_retry_room(ctx, measurement, refusal if own or not refusal.get("route_fp") else {})
-    if (getattr(ctx, "fallback_source", None) is None or own) and (room is None or room < REFUSED_RETRY_ROOM_TOKENS):
+    if (getattr(ctx, "fallback_source", None) is None or own) and (room is None or room < REFUSED_RETRY_ROOM_TOKENS) and (
+            not claude_code_route(getattr(ctx, "active_model", ""), getattr(ctx, "active_use_local", None))):
         end = 0
         if isinstance(fact := usage.get(ATTEMPT_PREFIX_KEY), dict):
             fact["bare_retry"] = True

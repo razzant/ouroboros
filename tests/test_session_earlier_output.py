@@ -179,9 +179,12 @@ def test_a_pair_read_that_failed_for_now_keeps_the_final_and_names_the_gap(monke
     original["primaryOutput"] = meta(B_PATH, B)
     answer = opted(original, meta(A_PATH, A * 400, A[:40]))
     for error in (transient(), permanent()):
+        if error.status_code == 404 and failure == "read":
+            error.problem = {"context": {"storeId": "own-store"}}
         engine, _ = gateway(monkeypatch, answer, catalog=error if failure == "catalog" else None,
                             read_error=error if failure == "read" else None,
                             artifacts={A_PATH: error if failure == "artifact" else (A * 400).encode()})
+        monkeypatch.setattr(ClaudexorGateway, "store_identity", property(lambda _self: "own-store"))
         primary = resolve_terminal_primary(engine, RUN, original)[0]
         if error.code == "daemon_unreachable":
             assert earlier_read_retry(primary) == "transient"
@@ -199,6 +202,32 @@ def test_a_pair_read_that_failed_for_now_keeps_the_final_and_names_the_gap(monke
         else:
             gap = "terminal_read_unavailable" if failure == "read" else "artifact_unavailable"
             assert full_session_answer(engine, RUN, original) == (B, {"unavailable": gap})
+
+
+@pytest.mark.parametrize(("stage", "store", "retry"), [
+    ("detail", None, "transient"), ("detail", "other", "transient"), ("detail", "admitting", "changed_input"),
+    ("artifact", None, "changed_input"), ("artifact", "other", "transient"), ("artifact", "admitting", "changed_input"),
+    ("detail", "timeout", "transient"), ("artifact", "timeout", "transient"),
+])
+def test_earlier_read_uses_admitting_store_only_for_an_attributed_404(stage, store, retry):
+    from ouroboros.delegate_output import earlier_output_read
+    from tests._terminal_answer_pair import PairEngine
+
+    observed = detail()
+    error = transient() if store == "timeout" else permanent()
+    if store and store != "timeout":
+        error.problem = {"context": {"storeId": store}}
+
+    class Engine(PairEngine):
+        @property
+        def store_identity(self):
+            pytest.fail("Known admitting store or non-404: do not read cached transport identity")
+
+        def get_run_artifact(self, *_args, **_kwargs):
+            raise error
+
+    engine = Engine(opted(observed, meta(A_PATH, A, A[:5])), read_error=error if stage == "detail" else None)
+    assert earlier_read_retry(earlier_output_read(engine, RUN, observed, expected_store="admitting", owed=True)) == retry
 
 
 def test_light_gets_whole_role_pair_and_downstream_gets_only_valid_contract():

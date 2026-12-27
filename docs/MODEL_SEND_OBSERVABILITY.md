@@ -488,9 +488,9 @@ for `default`, an absent lifetime or an undispatched row), `returned_to_model`,
 `append`; without comparison, `not_recorded`. Two facts place
 marks without changing content: `departs` puts the shared mark at memory's head (`first`,
 `route`) or the common opening (later; without a route record, with an answer in view).
-`bare_retry` keeps the marked requests' row shape after a size refusal leaves no room for
-another round. It omits the rolling row and system-tail marks; an Anthropic builder can
-use a spare mark to end a narrowed story (ARCHITECTURE §6.12).
+`bare_retry`, never Claude Code's, keeps the marked requests' row shape after a size refusal
+leaves no room for another round. It omits the rolling row and system-tail marks; an
+Anthropic builder can use a spare mark to end a narrowed story (ARCHITECTURE §6.12).
 
 The Costs page's period view (`gateway/cost_period.py`,
 `GET /api/cost-breakdown?period=24h|7d|30d`) reads the calls reserved in a period

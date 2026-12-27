@@ -31,7 +31,7 @@ from tests.system_e2e.harness import (
     supervisor_state_is_ready, wait_until, write_settings_file,
 )
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration]
 
 NOTE, SKILL = "written by the task", "consilium"
 COMMIT = "a1" * 20

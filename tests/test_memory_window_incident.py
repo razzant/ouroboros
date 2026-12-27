@@ -57,7 +57,7 @@ def test_an_overfull_incident_start_runs_in_the_named_temporary_low_with_the_map
                                            "switch": facts.get("mode_switch"), "addressed": facts.get("host_sections_addressed")}))
     assert plan.initial_mode == "low" and facts["floor"]["mode_switch"] == {"from": "max", "to": "low"}
     assert facts["max_room"]["cause"] == "crowded" and facts["max_room"]["telling_need"] > 872_000
-    assert "Low, temporarily, for the window; my human's mode is Max. The body map, my memory at the gate's level" in note
+    assert "Low for this window; my human's mode is Max. The body map, my memory at the gate's level" in note
     assert "Only the window cuts my memory here; Low's own target does not bind. The host's measure of this start:" in note
     assert low_start_line(plan, "low", "incident01") == (
         "Task incident01 runs in Low for now, not in your Max: my memory did not fit the window beside the work's room "

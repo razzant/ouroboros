@@ -137,7 +137,7 @@ def test_continue_brief_survives_overflow_relocation(tmp_path, monkeypatch, fore
         # The task's own requirement keeps the whole handbook in every request, in either mode; no flag adds it.
         assert "## Body map" in system_text
         # With a required handbook memory owes nothing: the refusal's books rung steps the Map to its parts and
-        # addresses (Low, temporarily), the one thing it has to give (PR3 contract 5); the handbook stays whole.
+        # addresses (Low for this window), the one thing it has to give (PR3 contract 5); the handbook stays whole.
         stepped = required and index == 2
         if mode == "max":
             assert (core.body_map in system_text) is not stepped, index

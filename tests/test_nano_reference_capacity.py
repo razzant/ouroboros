@@ -12,6 +12,8 @@ import pytest
 
 from scripts import nano_reference_capacity as reference
 
+pytestmark = pytest.mark.spread  # 17 minutes on one hosted worker, the longest file of the suite; its tests share nothing
+
 FIXTURE_SKILL = b"""---
 name: anti-slop
 description: Fixture description.

@@ -17,6 +17,7 @@ teardown even if cleanup raised. Killing the process also ends its streams: they
 from __future__ import annotations
 
 import base64
+import collections
 import concurrent.futures
 import importlib.util
 import io
@@ -54,8 +55,8 @@ INSTRUCTIONS = (
     "its pointer facts are separate from the action's. The task's Stop is checked before each effect's final target "
     "checks. An admitted effect can still be submitted until cancellation or EOF arrives; a refusal is never replayed. "
     "Use window_tree and computer_execute for dependent "
-    "semantic steps; watch samples one small region around an action. Neither dispatch nor an ax_error after it proves "
-    "what happened: observe the window."
+    "semantic steps; watch samples one small region around an action. Dispatch alone does not confirm an effect, and "
+    "an error after it leaves the outcome unknown: observe the window."
 )
 
 
@@ -71,6 +72,7 @@ def load_stream(file="macos_stream.py") -> Any:
 
 
 program = load_stream("window_program.py")  # the steps and the Accessibility verbs, named once for both tools
+preview = load_stream('window_preview.py')
 stops = load_stream("window_stop.py")  # the host's per-call Stop check, read from each tools/call's own _meta
 EFFECTS = ("act", "click", "computer_execute")  # each effect they make is checked against the host's Stop
 _STEPPED = ("begin", "frame", *EFFECTS)  # begin and frame only read whether the check exists, to say what can act
@@ -156,11 +158,12 @@ TOOLS: tuple[dict[str, Any], ...] = (
                      "properties": {"session_id": _SESSION, "steps": program.STEPS_SCHEMA,
                                     "base": _BASE, "watch": _WATCH, "watch_step": {"type": "integer", "minimum": 0},
                                     "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 15000}}}},
+    preview.ANNOTATE_TOOL,
 )
 
 
 def dispatch(sessions: Any, name: str, arguments: Any, cancelled: Callable[[], bool] = lambda: False,
-             step: Callable[..., str] | None = None) -> tuple[dict[str, Any], bytes | None]:
+             step: Callable[..., str] | None = None, *, viewer=None) -> tuple[dict[str, Any], bytes | None]:
     """One tool call on the main thread -> (facts, png or None); nothing raised leaves here.
 
     ``step`` is this call's own host Stop check (``window_stop.step_stop`` of its ``_meta``). Without one the
@@ -169,6 +172,10 @@ def dispatch(sessions: Any, name: str, arguments: Any, cancelled: Callable[[], b
         return {"ok": False, "reason": "unknown_tool", "error": f"no tool {name!r}"}, None
     try:
         args = arguments if arguments is not None else {}
+        if name == 'annotate':
+            if viewer is None:
+                return {'ok': False, 'reason': 'preview_unavailable'}, None
+            return viewer.annotate(args)
         if name in _STEPPED:
             facts, png = getattr(sessions, name)(args, cancelled, step=step if step is not None else stops.step_stop(None))
         elif name == "window_tree":
@@ -177,6 +184,11 @@ def dispatch(sessions: Any, name: str, arguments: Any, cancelled: Callable[[], b
             facts, png = getattr(sessions, name)(args)
     except Exception as exc:  # noqa: BLE001 - the model reads the failure; the server and its session stay
         return {"ok": False, "reason": "server_error", "error": f"{type(exc).__name__}: {exc}"}, None
+    if viewer is not None:
+        try:
+            viewer.observe(name, facts, png)
+        except Exception:  # an optional viewer must not erase an input receipt
+            facts = {**facts, 'preview': viewer.after_error()}
     return facts, png
 
 
@@ -185,7 +197,13 @@ class MainThread:
 
     ``idle`` runs when the queue stays empty for ``idle_s``; ``tick`` runs after every job. The sessions use both
     callbacks for pointer steps and a monotonic stream check, which does not restart its timer when a job arrives.
-    Neither callback waits for native stop replies. An exception in either is reported without ending the loop."""
+    Neither callback waits for native stop replies. An exception in either is reported without ending the loop.
+
+    The viewers' jobs (``preview_call``) wait in their own queue, in order, each with its own future: between two
+    calls every one of them runs, and while a call waits natively (``poll_preview`` from its wait slices) the light
+    ones do, so a person's take is confirmed while a program or a frame wait is under way. A heavy one (an
+    Accessibility read, a look that may wait) runs only where a call merely waits for a frame, or between calls.
+    None runs inside another, and none inside an MCP job's effect."""
 
     def __init__(self, idle: Callable[[], None] | None = None, idle_s: float | Callable[[], float] = 0.0,
                  tick: Callable[[], None] | None = None) -> None:
@@ -193,6 +211,9 @@ class MainThread:
         self._idle, self._idle_s, self._tick = idle, idle_s, tick
         self.closing = threading.Event()
         self._admission = threading.Lock()
+        self._previews: collections.deque = collections.deque()  # (work, future, heavy), oldest first
+        self._polling = False
+        self._wake_preview = object()  # a queued wake must not retain a completed future and its PNG
 
     def call(self, work: Callable[[], Any]) -> Any:
         """Run ``work`` on the main thread and return its result (from any other thread)."""
@@ -203,11 +224,64 @@ class MainThread:
             self._jobs.put((work, future))
         return future.result()
 
+    def preview_call(self, work: Callable[[], Any], *, heavy: bool = False, wait: bool = True,
+                     timeout: float | None = None) -> Any:
+        """Hand a viewer's ``work`` to the main thread -> its result, or with ``wait=False`` its future.
+
+        After ``close`` the future is cancelled at once. A ``timeout`` that passes cancels a job that has not
+        started, and raises ``concurrent.futures.TimeoutError``; a started one finishes unobserved."""
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        with self._admission:
+            if self.closing.is_set():
+                future.cancel()
+            else:
+                self._previews.append((work, future, heavy))
+                self._jobs.put(self._wake_preview)
+        if not wait:
+            return future
+        try:
+            return future.result(timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise
+
+    def poll_preview(self, *, heavy: bool = True) -> None:
+        """Run the viewers' waiting jobs on this thread, in order: all of them, or with ``heavy=False`` (inside a
+        native wait slice of a call) only the light ones. Never nested."""
+        if self._polling:
+            return
+        self._polling = True
+        try:
+            while True:
+                with self._admission:
+                    job = next((job for job in self._previews if heavy or not job[2]), None)
+                    if job is None:
+                        return
+                    self._previews.remove(job)
+                work, future, _heavy = job
+                if not future.set_running_or_notify_cancel():
+                    continue  # its waiter gave up before it started
+                try:
+                    if self.closing.is_set():
+                        future.set_exception(concurrent.futures.CancelledError())
+                    else:
+                        future.set_result(work())
+                except BaseException as exc:  # noqa: BLE001 - the viewer thread is waiting on this future
+                    future.set_exception(exc)
+                    if not isinstance(exc, Exception):
+                        raise
+                del job, work, future
+        finally:
+            self._polling = False
+
     def close(self) -> None:
         with self._admission:
             if not self.closing.is_set():
                 self.closing.set()
                 self._jobs.put(None)
+            pending, self._previews = list(self._previews), collections.deque()
+        for _work, future, _heavy in pending:
+            future.cancel()
 
     def run(self) -> None:
         """Serve calls until ``close``; a waiting main thread costs nothing."""
@@ -215,7 +289,10 @@ class MainThread:
             job = self._next_job()
             if job is None:
                 return
-            self._perform(job)
+            if job is self._wake_preview:
+                self.poll_preview(heavy=True)
+            else:
+                self._perform(job)
             if self._tick is not None:
                 self._quietly(self._tick)
 
@@ -317,17 +394,24 @@ def main() -> int:
     import mcp  # noqa: F401 - a missing SDK is named on stderr before anything starts
 
     sessions = load_stream().WindowSessions()
-    # getattr: a stand-in stream module without these keeps working, with nothing between its calls
-    main_thread = MainThread(idle=getattr(sessions, "idle_check", None),
-                             idle_s=getattr(sessions, "idle_interval", IDLE_CHECK_S),
-                             tick=getattr(sessions, "tick", None))
+    def idle():
+        if hasattr(sessions, 'idle_check'):
+            sessions.idle_check()
+        viewer.check()
+
+    main_thread = MainThread(idle=idle,
+                             idle_s=getattr(sessions, "idle_interval", IDLE_CHECK_S), tick=getattr(sessions, "tick", None))
+    viewer = preview.Preview(sessions, main_thread.preview_call)
+    sessions.poll_preview = main_thread.poll_preview
+    sessions.preview_hold = viewer.handoff  # the person's hold and its takes, read before every effect
+    sessions.preview_action = viewer.action  # where an action lands, for the person watching
     failed: list[bool] = []
 
     def call(name, arguments, cancelled, step):
         def stopped():
             return cancelled.is_set() or main_thread.closing.is_set()
 
-        return main_thread.call(lambda: _cancelled() if stopped() else dispatch(sessions, name, arguments, stopped, step))
+        return main_thread.call(lambda: _cancelled() if stopped() else dispatch(sessions, name, arguments, stopped, step, viewer=viewer))
 
     def protocol() -> None:
         try:
@@ -343,7 +427,10 @@ def main() -> int:
     try:
         main_thread.run()
     finally:
-        sessions.shutdown()
+        try:
+            viewer.close()
+        finally:
+            sessions.shutdown()
     protocol_thread.join(timeout=0.1)
     return 1 if failed else 0
 

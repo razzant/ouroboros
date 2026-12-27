@@ -1,4 +1,6 @@
-"""Actual attempt ownership, separate from historical direct-chat origin.
+"""Records whether an attempt runs in a pool worker or on a server thread.
+
+Actual attempt ownership, separate from historical direct-chat origin.
 
 Two facts ride one ``execution_owner`` record. ``kind`` is the attempt's ORIGIN
 (``direct``: an owner's turn, ``presence``: a correspondent's, ``pooled``: queued
