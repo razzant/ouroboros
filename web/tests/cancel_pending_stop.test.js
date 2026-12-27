@@ -155,6 +155,7 @@ const REFUSED = { name: '503', status: 503, refused: true,
 const ALL = [ACCEPTED, GONE, REFUSED];
 const CAUSED = { status: 'failed', reason_code: 'provider_unavailable' };
 const UNREAD = { finished: '0', phase: 'Cancelling…', disabledWrites: [true] };
+const AGAIN = { finished: '0', phase: 'Working', disabledWrites: [true, false] };
 const CASES = [
     // Facts only the full summary carries; the card, not the record, owns the id.
     { answers: ALL, when: 'a settled record closes the card through the full terminal summary',
@@ -167,8 +168,11 @@ const CASES = [
     { answers: ALL, when: 'the pending Wrap up the record names replaces Cancelling…',
         detail: { status: 'running', cancel_state: 'pending', stop_policy: 'finalize_then_cancel' },
         card: { finished: '0', phase: 'Finalizing…' } },
-    { answers: ALL, when: 'a detail read answered with an error proves nothing', detail: null, card: UNREAD },
-    { answers: ALL, when: 'a detail read that gets no answer proves nothing', detail: new Error('offline'), card: UNREAD },
+    { answers: [ACCEPTED, GONE], when: 'a detail read answered with an error proves nothing', detail: null, card: UNREAD },
+    { answers: [ACCEPTED, GONE], when: 'a detail read that gets no answer proves nothing', detail: new Error('offline'), card: UNREAD },
+    // A Stop that did not arrive has nothing to wait for: the card must not keep its own button from being pressed again.
+    { answers: [REFUSED], when: 'an unread record gives the card its phase and its button back', detail: null, card: AGAIN },
+    { answers: [REFUSED], when: 'a read that gets no answer gives them back too', detail: new Error('offline'), card: AGAIN },
     { answers: [ACCEPTED], when: 'a failed record shows its own outcome and cause', detail: CAUSED,
         card: { finished: '1', phase: 'Stopped', line: taskTerminalSummary(CAUSED).activityPreview } },
     { answers: [ACCEPTED], when: 'the terminal alias done closes the card', detail: { status: 'done' },

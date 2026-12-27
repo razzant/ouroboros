@@ -16,8 +16,10 @@ import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
 import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
+import { noteEnd } from './helper_facts.js';
 import { endWords, settleWords } from './helper_words.js';
 import { taskReasonPhrase } from './task_reason_words.js';
+import { onFace } from './tool_steps.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
@@ -103,6 +105,7 @@ function cardDetailGet(record, after = 0, signal = null) {
             if (answered() || !speaksNow(detail)) return undefined;
             record.answeredEpoch = get.epoch;
             if (detail && typeof detail === 'object') detail[READ_EPOCH] = get.epoch;
+            if (noteEnd(record, detail) && onFace(record)) (record.write || (write => write()))(() => { record.paintMeta?.(); return true; });
             return detail;
         }, error => { if (answered() || retired()) return undefined; throw error; })
         .finally(() => { signal?.removeEventListener('abort', cancel); if (record.detailGet === get) delete record.detailGet; });
@@ -227,10 +230,12 @@ export function hydrateRevealedCard(record, wasOpen, hydrate, ready) {
         && record.finished && detailsOpen(record) && !hasSettledCardDetail(record));
 }
 
+// A helper its task's map shows reads its result with Details closed too: its card says the time, tokens and price of it.
 // CSS owns child visibility, including running descendants. Read it with this mutation's other layout reads.
 export function hydrateOpenSettledChild(record, hydrate) {
-    if (!record?.finished || record.root.dataset.expanded !== '1') return;
-    const needed = () => record.root.isConnected && record.root.dataset.expanded === '1'
+    const read = () => record.root.dataset.expanded === '1' || onFace(record);
+    if (!record?.finished || !read()) return;
+    const needed = () => record.root.isConnected && read()
         && !hasSettledCardDetail(record) && record.root.getClientRects().length > 0;
     measure(needed, visible => { if (visible) hydrate(record.groupId, null, needed); });
 }
