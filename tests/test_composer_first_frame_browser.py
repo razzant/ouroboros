@@ -278,19 +278,6 @@ def _settings_narrow_main(page, phase, facts, *, known, width=340, layout="stack
     return problems
 
 
-# When a capsule closes in the hidden Main and Main is shown: its `data-open` turning false (the press that closes it)
-# and `#page-chat` turning `.active` (the press that shows it), each with the time and whether Main was shown by then.
-RETURN_TIMELINE = """() => {
-    const main = document.querySelector('#page-chat'), capsule = main.querySelector('.chat-context-mode');
-    const timeline = window.__capsuleReturn = { closed: null, shown: null };
-    const note = () => ({ at: performance.now(), active: main.classList.contains('active') });
-    new MutationObserver(() => { if (!timeline.closed && capsule.dataset.open === 'false') timeline.closed = note(); })
-        .observe(capsule, { attributes: true, attributeFilter: ['data-open'] });
-    new MutationObserver(() => { if (!timeline.shown && main.classList.contains('active')) timeline.shown = note(); })
-        .observe(main, { attributes: true, attributeFilter: ['class'] });
-}"""
-
-
 def _docked_capsule_return(page, facts, tmp_path, engine):
     """A capsule left open under Settings is found open, and the row that holds it fits in its first delivery at the new width."""
     from playwright.sync_api import expect

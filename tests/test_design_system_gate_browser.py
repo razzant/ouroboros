@@ -15,7 +15,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shared import answer_projects
-from tests._shell_navigation import PROJECTS, open_nav, rest, settle
+from tests._shell_navigation import PROJECTS, close_place, open_nav, rest, settle
 from tests.settings_browser_helpers import HOME, walk_settings
 
 subscription_ui = setup_browser.subscription_ui
@@ -208,6 +208,7 @@ def nav_pages(page):
 
 
 def sidebar_metrics(page):
+    close_place(page)
     side = page.locator('#primary-sidebar')
     toggle = page.locator('[data-mobile-nav-toggle]:visible').first
     if toggle.count() and toggle.get_attribute('aria-expanded') != 'true':
@@ -256,6 +257,11 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
         for name in pages:
             open_nav(page, name)
             root = f'#page-{name}'
+            # The whole window with its own ×, which stands outside the page.
+            assert page.locator('.place-close').is_visible() != (page.locator('html').get_attribute('data-telegram-back') == 'back')
+            facts[f'{name}/window'] = page.evaluate(MEASURE, '#place-window')
+            if any(facts[f'{name}/window'].values()):
+                failures[f'{name}/window'] = facts[f'{name}/window']
             if name == 'settings':
                 def measure_settings(view):
                     # A page that moved to Extensions (MCP servers, a skill's form, the skill sources) is walked by its
@@ -269,16 +275,15 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
                         label = page.locator(shown_root + ' :is([data-settings-lead-name], [data-extensions-lead-name])').text_content().strip()
                         if label and not page.locator(shown_root + ' > .app-page-header').get_by_role('heading', name=label, exact=True).count():
                             failures[key + '/heading'] = 'the level heading left the accessibility tree'
-                    # One leading slot: a deeper level owns Back even when its list still fits beside it.
+                    # A deeper level owns Back even when its list still fits beside it; the list alone has the window's ×.
                     if width < 720:
                         host_back = page.locator('html').get_attribute('data-telegram-back') == 'back'
                         page_back = page.evaluate('() => Boolean(window.__ouroLayers.page()?.back)')
-                        control = '[data-shell-back]' if page_back else '[data-mobile-nav-toggle]'
                         if host_back:
                             if page.locator(shown_root + ' .app-page-header [data-shell-back]:visible').count():
                                 failures[key + '/navigation'] = 'the page duplicates Telegram Back'
-                        elif not page.locator(shown_root + ' .app-page-header ' + control).is_visible():
-                            failures[key + '/navigation'] = f'the expected {control} left the header'
+                        elif page.locator(shown_root + ' .app-page-header [data-shell-back]').is_visible() != page_back:
+                            failures[key + '/navigation'] = 'Back does not say whether a level is open'
                 # The home, every page a module registered (the list of skill forms and the fixture skill's form
                 # among them), and one editor of a page that lists entries.
                 views = walk_settings(page, measure_settings, skill='gate_skill', settle=lambda: rest(page))
@@ -288,7 +293,6 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
             if name == 'skills':
                 # Extensions is a place with pages, as the Dashboard is: every row of its list opens its page (one
                 # column: from the list, which Back returns to), and each is measured.
-                door = page.evaluate("async () => (await import('/static/modules/pages.js')).pageById('skills')?.door || ''")
                 rows = page.locator(root + ' [data-extensions-open]').all()
                 assert [row.get_attribute('data-extensions-open') for row in rows] == ['installed', 'tools', 'browse', 'sources']
                 rail = page.locator(root + ' [data-extensions-rail]')
@@ -305,7 +309,7 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
                     facts[key] = page.evaluate(MEASURE, root)
                     if any(facts[key].values()):
                         failures[key] = facts[key]
-                    # A page alone has Back; beside its list the Places control stays with that list.
+                    # A page alone has Back; beside its list only the return to Settings, whose door opened it.
                     if not rail.is_visible():
                         if telegram:
                             assert page.evaluate('Telegram.WebApp.BackButton.isVisible'), key
@@ -316,12 +320,8 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
                         rail.wait_for(state='visible')
                         rest(page)
                     elif width < 720:
-                        # Beside its list one control leads the header: Extensions, reached through Settings' door
-                        # (owner 24.11), is a jump and leads with its Back to Settings, as base did for that door;
-                        # a place reached by its row leads with the Places control.
-                        lead = '[data-shell-back]' if door else '[data-mobile-nav-toggle]'
-                        if not page.locator(root + ' .app-page-header ' + lead).is_visible():
-                            failures[key + '/navigation'] = f'the leading control {lead} left the header'
+                        if not page.locator(root + ' .app-page-header [data-shell-back]').is_visible():
+                            failures[key + '/navigation'] = 'Back to Settings left the header'
                 continue
             if name == 'widgets':
                 page.wait_for_selector('.widgets-card')
@@ -591,8 +591,8 @@ def test_content_regions_fit_with_touch_controls_and_local_table_scroll(gate_ui)
 
         # Regression sensitivity: a name cell allowed to grow (the old recipe) must make the same probe fail: the long
         # name would widen its table past its card and the tab body would scroll sideways.
-        open_nav(page, 'dashboard')
-        page.locator('[data-dashboard-tab="costs"]').click()
+        open_nav(page, 'dashboard')  # it comes back on Costs, where it was left
+        page.locator('#page-costs').wait_for(state='visible')
         page.add_style_tag(content='.cost-cell-name { max-width: none; overflow: visible; }')
         settle(page)
         broken = page.evaluate(MEASURE, '.dashboard-shell')

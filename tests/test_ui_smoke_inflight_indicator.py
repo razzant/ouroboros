@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests._shell_navigation import close_place, open_nav
 from tests._work_projection_shared import with_work_fields
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
 from tests.ui_failure_evidence import FailureEvidence, exception_fact
@@ -231,29 +232,26 @@ def test_ui_smoke_chat_inflight_indicator_lifecycle(direct_server_with_data, req
                 typing_el.wait_for(state="hidden", timeout=5_000)
                 evidence.checkpoint("idle_and_dots_hidden")
 
-                # Main behind another page is away and quiet (PR #2951, room_retire.js): a receipt draws nothing
-                # there, and Main catches up when it shows again.
-                page.click('[data-nav-page="settings"]')
-                evidence.checkpoint("left_chat")
-                page.wait_for_timeout(300)
-                reads_before = state["reads"]
-                evidence.checkpoint("reads_before", reads_before=reads_before)
+                # Main goes on living under an open place: a new turn's census names its phase there, and closing the
+                # window finds it said, with no census read of its own.
+                open_nav(page, "settings")
+                evidence.checkpoint("settings_over_chat")
                 _rows(_turn(3))
                 _receipt(3)
-                page.wait_for_timeout(1_000)
-                assert page.evaluate(_STATUS) in {"Online", "Ready"}, "an away Main drew the receipt's census"
-                page.click('[data-nav-page="chat"]')
-                # Back, Main catches up as after a reconnect: its census read names the census phase.
                 page.wait_for_function(
                     """() => {
                         const el = document.querySelector('#chat-status');
                         return el && el.textContent.trim() === 'Thinking';
                     }""",
-                    timeout=5_000,
+                    timeout=25_000,
                 )
-                evidence.checkpoint("thinking_visible_after_return")
-                evidence.checkpoint("assert_census_read", reads=state["reads"], reads_before=reads_before)
-                assert state["reads"] > reads_before, "the return did not read the census"
+                evidence.checkpoint("thinking_under_settings")
+                reads_before = state["reads"]
+                close_place(page)
+                page.wait_for_timeout(500)
+                evidence.checkpoint("assert_no_census_read", reads=state["reads"], reads_before=reads_before)
+                assert page.evaluate(_STATUS) == "Thinking"
+                assert state["reads"] - reads_before <= 1, "at most the page's own next poll, never a read for the closing"
     except PlaywrightError as exc:
         if "Executable doesn't exist" in str(exc) or "playwright install" in str(exc).lower():
             pytest.skip(str(exc))
