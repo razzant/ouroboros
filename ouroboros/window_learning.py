@@ -297,15 +297,152 @@ def stopped_by_size(ctx, plan, mode) -> bool:
             and (not book or excess > book))
 
 
-def sent_as(ctx, tools, plan) -> dict:
+def sent_as(ctx, tools, plan, *, prepared: bool = False) -> dict:
     """The role and the account a request of ``ctx`` goes out with, the one my human chose on a card included."""
-    from ouroboros.model_slots import task_model_binding
+    from ouroboros.compatible_profiles import resolve_carried_wrapup_account
+    from ouroboros.model_slots import prepared_model_binding, task_model_binding
     from ouroboros.model_wait import current_model_wait
 
     waiter = current_model_wait()
-    role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(tools._ctx, "task_metadata", {})},
-        context_fit_plan=plan, overrides=waiter.overrides if waiter else None, send_route=(ctx.active_model, ctx.active_use_local))
+    overrides = waiter.overrides if waiter else None
+    bind = prepared_model_binding if prepared else task_model_binding
+    role, account = bind({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(tools._ctx, "task_metadata", {})},
+        context_fit_plan=plan, overrides=overrides, send_route=(ctx.active_model, ctx.active_use_local))
+    if prepared:
+        account = resolve_carried_wrapup_account(
+            getattr(tools, "_ctx", None), role, (ctx.active_model, bool(ctx.active_use_local)), account, overrides)
     return {"model_role": role, "credential_profile_id": account}
+
+
+def bind_send(ctx, plan) -> tuple[str, str | None] | None:
+    """Strict send binding for ``_dispatch_round_model``. Records a pre-dispatch pin refusal as an unsent failure
+    instead of letting ``ConnectionUnavailable`` escape the round as an unhandled exception."""
+    from ouroboros.compatible_profiles import (
+        _same_route_dest, carried_excluded_pin, carried_ignored_slot, carry_excluded_pin,
+        exclusion_stands, merge_exclusions, pin_is_excluded, settings_pin, unsettled_provisional_pin,
+    )
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_route_options import followed_route_moved, verified_retry_pin_stands
+    from ouroboros.model_slots import route_binding, task_model_role
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE, live_route_scope
+    from ouroboros.supervisor_route import supervisor_binding
+
+    task = {"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})}
+    overrides = getattr(current_model_wait(), "overrides", None) or {}
+    checked, carried = getattr(ctx, "checked_account", None), None
+    route = (ctx.active_model, bool(ctx.active_use_local))
+    with live_route_scope():
+        try:
+            role = task_model_role(task, context_fit_plan=plan)
+            overridden = role in overrides
+            checked_prov = bool(getattr(checked, "unsettled_provisional", False))
+            if not overridden:
+                carried = carried_excluded_pin(ctx.tools._ctx, role, route)
+                if (getattr(ctx, "transport_continuation", None) is None and checked is not None
+                        and not checked_prov and not pin_is_excluded(role, route, checked)
+                        and (verified_retry_pin_stands(checked, role)
+                             or (getattr(checked, "settings_binding", None) is not None and exclusion_stands(checked, role)))):
+                    return role, checked
+                if (checked is None or checked_prov) and carried is not None and not pin_is_excluded(role, route, carried) and exclusion_stands(carried, role):
+                    ctx.checked_account = carried
+                    return role, carried
+                if (prov := unsettled_provisional_pin(ctx.tools._ctx, role, route)) is not None:
+                    ctx.checked_account = prov
+                    return role, prov
+                if checked_prov:
+                    checked = ctx.checked_account = None
+            active_ignored = merge_exclusions(
+                getattr(checked, "ignored_slot", ()),
+                () if overridden else merge_exclusions(getattr(carried, "ignored_slot", ()), carried_ignored_slot(ctx.tools._ctx, role)))
+            bound = sent_as(ctx, ctx.tools, plan)
+            role, account = bound["model_role"], bound["credential_profile_id"]
+            cognitive, sup_role = supervisor_binding(task)
+            inherited = bool(account is not None and not overridden and role == sup_role
+                             and (cognitive or {}).get("follows_role"))
+            if ((account is None or inherited) and getattr(ctx, "transport_continuation", None) is None
+                    and getattr(checked, "verified_retry", False)):
+                ctx.checked_account = None
+                if role.startswith("fallback:") or followed_route_moved(ctx.tools._ctx, getattr(ctx, "llm", None), ignored_slot=active_ignored):
+                    carry_excluded_pin(ctx.tools._ctx, role, route, checked)
+                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+                if getattr(checked, "settings_binding", None) is None:
+                    return role, str(checked)
+                pin = account if inherited else route_binding(ctx.active_model, ctx.active_use_local, role)[2]
+                if pin != str(checked) or pin_is_excluded(role, route, pin, active_ignored):
+                    if not pin_is_excluded(role, route, checked, active_ignored):
+                        carry_excluded_pin(ctx.tools._ctx, role, route, checked)
+                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+                return role, settings_pin(pin, (ctx.active_model, bool(ctx.active_use_local), pin),
+                                          restore_none=bool(getattr(checked, "restore_none", False)),
+                                          ignored_slot=active_ignored)
+            if inherited and checked is not None and str(account) != str(checked):
+                ctx.checked_account = None
+                carry_excluded_pin(ctx.tools._ctx, role, route, checked)
+                if (episode := getattr(ctx, "transport_continuation", None)) is not None:
+                    episode.continuation_granted = False
+                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+            if followed_route_moved(ctx.tools._ctx, getattr(ctx, "llm", None), ignored_slot=active_ignored):
+                episode = getattr(ctx, "transport_continuation", None)
+                if episode is not None and getattr(episode, "probe_binding", None):
+                    episode.continuation_granted = False
+                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+                if ((account is None and getattr(checked or carried, "settings_binding", None) is not None)
+                        or (inherited and (checked is not None or carried is not None))):
+                    carry_excluded_pin(ctx.tools._ctx, role, route, checked or carried)
+                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+                if account is None:
+                    route_binding(ctx.active_model, ctx.active_use_local, role)
+            if (account is None or inherited) and active_ignored:
+                keep_checked = (checked is not None and not inherited and not pin_is_excluded(role, route, checked, active_ignored)
+                                and getattr(checked, "settings_binding", None) is not None
+                                and _same_route_dest(checked.settings_binding, route))
+                pin = str(checked) if keep_checked else (account if inherited else route_binding(ctx.active_model, ctx.active_use_local, role)[2])
+                if pin_is_excluded(role, route, pin, active_ignored):
+                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+                src = checked if getattr(checked, "ignored_slot", ()) else carried
+                wrapped = settings_pin(pin, (ctx.active_model, bool(ctx.active_use_local), pin),
+                                       restore_none=True if src is None else bool(getattr(src, "restore_none", False)),
+                                       ignored_slot=active_ignored)
+                ctx.checked_account = wrapped
+                carry_excluded_pin(ctx.tools._ctx, role, route, wrapped)
+                return role, wrapped
+            return role, account
+        except ConnectionUnavailable as error:
+            from ouroboros.loop_llm_call import _LlmErrorContext, _init_call_round_usage, _record_llm_call_error
+            from ouroboros.model_wait import ModelWaitInterrupted
+            from ouroboros.observability import new_call_id
+            from ouroboros.primary_route_observation import record_round_route_result
+            from ouroboros.subagent_bootstrap import is_configured_api_child
+
+            role = task_model_role({"model_role": getattr(ctx, "model_role", ""),
+                                    "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})}, context_fit_plan=plan)
+            episode = getattr(ctx, "transport_continuation", None)
+            if episode is not None and getattr(episode, "probe_binding", None):
+                episode.continuation_granted = False
+                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error) from error
+            active_ignored = getattr(checked, "ignored_slot", ()) or getattr(carried, "ignored_slot", ())
+            if followed_route_moved(ctx.tools._ctx, getattr(ctx, "llm", None), ignored_slot=active_ignored):
+                carry_excluded_pin(ctx.tools._ctx, role, route, checked or carried)
+                raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error) from error
+            round_entry = getattr(ctx, "defer_resource_wait", None) is None
+            if round_entry:
+                ctx.accumulated_usage.pop("resource_refusal", None)
+            ctx.tools._ctx._deferred_resource_refusal = None
+            ctx.tools._ctx._usable_main_capture = None
+            execution_id, round_id = _init_call_round_usage(ctx.accumulated_usage, ctx.round_idx)
+            _record_llm_call_error(error, _LlmErrorContext(
+                task_id=ctx.task_id, task_type=ctx.task_type, execution_id=execution_id,
+                round_id=round_id, llm_call_id=new_call_id("llm"), round_idx=ctx.round_idx,
+                attempt=0, model=ctx.active_model, use_local=bool(ctx.active_use_local),
+                request_ref={}, drive_logs=ctx.drive_logs, event_queue=ctx.event_queue,
+                accumulated_usage=ctx.accumulated_usage,
+                task_attempt=ctx.accumulated_usage.get("_task_attempt"),
+                configured_api_child=is_configured_api_child(ctx.tools._ctx),
+                model_role=role, round_entry=round_entry,
+            ))
+            record_round_route_result(ctx, role, accepted=False)
+            return None
 
 
 def last_step(limit_ctx, tools) -> bool:
@@ -322,7 +459,8 @@ def last_step(limit_ctx, tools) -> bool:
     if not renew_after_refusal(limit_ctx, tools, before_nano=True):
         usage[NANO_STEP_KEY] = step_route(plan)
         loop._rebind_context_fit_plan(plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,
-                                      use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas, **sent_as(limit_ctx, tools, plan))
+                                      use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas,
+                                      **sent_as(limit_ctx, tools, plan, prepared=True))
         usage.pop(CONTEXT_REFUSAL_ROUND_KEY, None)  # only the new request's own refusal counts from here on
     slot._context_overflow_retries, slot._context_overflow_changed = set(), set()  # a pass belongs to the view it walked
     return True
@@ -337,7 +475,7 @@ def leave_nano(ctx) -> None:
 
     if ctx.active_context_mode != "nano" or in_walk(ctx) or step_route(plan := ctx.context_fit_plan) == ctx.accumulated_usage.get(NANO_STEP_KEY):
         return
-    route = dict(model=ctx.active_model, use_local=ctx.active_use_local, **sent_as(ctx, ctx.tools, plan))
+    route = dict(model=ctx.active_model, use_local=ctx.active_use_local, **sent_as(ctx, ctx.tools, plan, prepared=True))
     if low_unasked(plan, ctx.accumulated_usage, ctx.messages, lambda: is_known(_route_now(plan, ctx.tools, **route)[1], require_fresh=True)):
         ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
             plan, ctx.tools, ctx.messages, start_mode="nano", tool_schemas=ctx.tool_schemas, **route)

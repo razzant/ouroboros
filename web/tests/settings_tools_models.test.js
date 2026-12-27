@@ -2842,6 +2842,98 @@ test('a Light pick under Local Main protects windows on the saved network bindin
     }
 });
 
+test('a window typed beside a source move the form does not show goes out as chosen, also where another tab saved it', async (t) => {
+    // Under Local Main an unsaved Light still follows Main's network Codex: any model saved here moves its source.
+    const light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY, route = 'openrouter::fixture/own-light';
+    const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+        [light]: 'openrouter::fixture/proposed-light', [win]: { light: 64000 } },
+    { path: 'models/role/light', meta: { role_models_authored: ['OUROBOROS_MODEL'] } });
+    await page.type(route);
+    const window = page.container.querySelector('[data-model-role-context]');
+    window.value = '96000';
+    await window.fire('input', { target: window });
+    page.elsewhere(win, { light: 96000 });
+    await readSettings();
+    await page.save();
+    assert.equal(page.server.wire.length, 1, page.result());
+    const [sent] = page.server.wire;
+    assert.equal(sent.role_options, 'light');
+    assert.deepEqual(sent.settings, { [light]: route, [win]: { light: 96000 } });
+    assert.match(page.result(), /^Saved/);
+});
+
+test('a window typed again with its old number goes out as chosen on a source move the form does not show', async (t) => {
+    const light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY, route = 'openrouter::fixture/own-light';
+    for (const typed of [true, false]) {
+        const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+            [light]: 'openrouter::fixture/proposed-light', [win]: { light: 64000 } },
+        { path: 'models/role/light', meta: { role_models_authored: ['OUROBOROS_MODEL'] } });
+        await page.type(route);
+        const window = page.container.querySelector('[data-model-role-context]');
+        for (const value of typed ? ['6400', '64000'] : []) {
+            window.value = value;
+            await window.fire('input', { target: window });
+        }
+        await page.save();
+        assert.equal(page.server.wire.length, 1, page.result());
+        const [sent] = page.server.wire;
+        // A window nobody touched stays unsaid, and the writer clears it with the source it was saved for.
+        assert.equal(sent.role_options, typed ? 'light' : undefined);
+        assert.deepEqual(sent.settings, { [light]: route, ...(typed && { [win]: { light: 64000 } }) });
+    }
+});
+
+test('a window typed on one source, moved to another and back keeps windowChosen on Save', async (t) => {
+    const light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY;
+    const openrouter = 'openrouter::fixture/own-light', openai = 'openai::fixture/other-light';
+    const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+        [light]: 'openrouter::fixture/proposed-light', [win]: { light: 64000 } },
+    { path: 'models/role/light', meta: { role_models_authored: ['OUROBOROS_MODEL'] } });
+    await page.type(openrouter);
+    const window = page.container.querySelector('[data-model-role-context]');
+    window.value = '64000';
+    await window.fire('input', { target: window });
+    await page.type(openai);
+    window.value = '96000';
+    await window.fire('input', { target: window });
+    await page.type(openrouter);
+    assert.equal(window.value, '64000');
+    await page.save();
+    assert.equal(page.server.wire.length, 1, page.result());
+    const [sent] = page.server.wire;
+    assert.equal(sent.role_options, 'light');
+    assert.deepEqual(sent.settings, { [light]: openrouter, [win]: { light: 64000 } });
+});
+
+test('mixing the source dropdown and model field keeps the latest typed window and never restores a stale one', async (t) => {
+    const light = 'OUROBOROS_MODEL_LIGHT', win = MODEL_CONTEXT_KEY;
+    const openrouter = 'openrouter::fixture/own-light', openai = 'openai::fixture/other-light';
+    const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+        [light]: 'openrouter::fixture/proposed-light', [win]: { light: 64000 } },
+    { path: 'models/role/light', meta: { role_models_authored: ['OUROBOROS_MODEL'] } });
+    await page.type(openai);
+    await page.type(openrouter);
+    const window = page.container.querySelector('[data-model-role-context]');
+    window.value = '82000';
+    await window.fire('input', { target: window });
+    const sourceSelect = page.container.querySelector('[data-model-role-source]');
+    sourceSelect.value = 'openai';
+    await sourceSelect.fire('change', { target: sourceSelect });
+    await settle();
+    const modelAfter = page.container.querySelector('[data-model-role-model]');
+    modelAfter.disabled = true;
+    modelAfter.value = openrouter;
+    await modelAfter.fire('input', { target: modelAfter });
+    await settle();
+    const windowAfter = page.container.querySelector('[data-model-role-context]');
+    assert.equal(windowAfter.value, '82000');
+    await page.save();
+    assert.equal(page.server.wire.length, 1, page.result());
+    const [sent] = page.server.wire;
+    assert.equal(sent.role_options, 'light');
+    assert.deepEqual(sent.settings, { [light]: openrouter, [win]: { light: 82000 } });
+});
+
 test('a same-named pin selected on the new source still travels with a later Local save', async (t) => {
     const main = 'OUROBOROS_MODEL', pins = MODEL_ACCOUNTS_KEY;
     const page = await mainPage(t, { [pins]: { main: 'work' }, LOCAL_MODEL_SOURCE: 'fixture/local' });

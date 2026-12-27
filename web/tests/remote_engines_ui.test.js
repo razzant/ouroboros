@@ -644,6 +644,9 @@ test('Ready is said only for an engine that would take a session: This Mac from 
         assert.doesNotMatch(localEngineWords({ daemon: { state, servingMode: 'recovery_only' } }, { asked: true }), /Recovering/, 'a mode from before says nothing of an engine that does not answer');
     }
     assert.equal(localEngineWords({ daemon: { state: 'stale' } }, { asked: true }), 'Built-in · Not running');
+    for (const live of [{ silent: true }, { self_started: true }]) {
+        assert.equal(localEngineWords({ daemon: { state: 'stale', ...live } }, { asked: true }), 'Built-in · Not answering');
+    }
     assert.equal(localEngineWords({ daemon: { state: 'not_provisioned' } }, { asked: true }), 'Built-in · Not set up');
     assert.equal(localEngineWords({ daemon: { state: 'unreachable' } }, { asked: true }), 'Built-in · Status unknown');
     assert.equal(localEngineWords({ daemon: { state: 'running', runtime: { state: 'error' } } }, { asked: true }), 'Built-in · Needs repair');

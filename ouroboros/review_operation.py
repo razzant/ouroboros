@@ -187,30 +187,30 @@ class _OperationWait(TaskModelWait):
             stamp = signature(pathlib.Path(self.canonical_root), self.task_id)
         except Exception:
             return
-        if stamp is None:
-            return
+        if stamp is None: return
         with self.lock:
-            if stamp == self.mailbox_stamp:
-                return
+            if stamp == self.mailbox_stamp: return
             waiting = [wait_id for wait_id, row in self.waits.items() if row.get("state") == "waiting"]
         try:
             stored = self.read_rows() if waiting else {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, StoreBusy):
             return  # no control is applied without its canonical row; the next poll reads again
         with self.lock:
             for wait_id in waiting:
                 row, canonical = self.waits.get(wait_id) or {}, stored.get(wait_id)
                 action = canonical.get("pending_action") if isinstance(canonical, dict) else None
-                if not isinstance(action, dict):
-                    continue
+                if not isinstance(action, dict): continue
                 control_id = f"model_wait:{wait_id}:{action.get('request_id') or ''}"
                 if (row.get("state") != "waiting" or canonical.get("state") != "waiting"
                         or not self._owns_wait(canonical) or control_id in self.seen_controls):
                     continue
                 if action.get("action") == "auto_continue":
                     staged = dict(row, auto_continue=action["auto_continue"])
-                    if self._publish(staged, applied_request_id=action["request_id"]) is not None:
-                        continue  # The gateway withdrew this press after our read.
+                    try:
+                        if self._publish(staged, applied_request_id=action["request_id"]) is not None:
+                            continue  # The gateway withdrew this press after our read.
+                    except StoreBusy:
+                        return
                     row.pop("pending_action", None)
                     row.update(staged)
                     row["_check_now"] = self.auto_continue[row["role"]] = staged["auto_continue"]

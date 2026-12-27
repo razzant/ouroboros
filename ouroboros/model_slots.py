@@ -147,28 +147,31 @@ def model_role_option_with_owner(key: str, role: str, *, settings: dict | None =
     """Read the option and its owning role. With a send route, refuse a pin on another subscription
     source or engine. API/local routes have no subscription pins; a window from another subscription reads Auto.
     Inherited tiers and windows apply only on the owning role's physical route."""
-    value, owner = _authored_role_option_with_owner(key, role, settings=settings)
-    if (model is not None and value and owner != role
-            and key in (MODEL_PROCESSING_PREFERENCES_KEY, MODEL_CONTEXT_WINDOWS_KEY)):
-        if str(model).strip() and not _same_physical_route(owner, str(model), use_local, settings):
-            return ("" if key == MODEL_PROCESSING_PREFERENCES_KEY else 0), role
-    if model is None or key == MODEL_PROCESSING_PREFERENCES_KEY or not value:
+    from ouroboros.route_choice import live_route_scope
+
+    with live_route_scope() if settings is None else nullcontext():
+        value, owner = _authored_role_option_with_owner(key, role, settings=settings)
+        if (model is not None and value and owner != role
+                and key in (MODEL_PROCESSING_PREFERENCES_KEY, MODEL_CONTEXT_WINDOWS_KEY)):
+            if str(model).strip() and not _same_physical_route(owner, str(model), use_local, settings):
+                return ("" if key == MODEL_PROCESSING_PREFERENCES_KEY else 0), role
+        if model is None or key == MODEL_PROCESSING_PREFERENCES_KEY or not value:
+            return value, owner
+        from ouroboros.provider_models import parse_model_route, subscription_binding_mismatch
+
+        actual = parse_model_route(model, use_local=use_local)
+        configured, local = _configured_option_route(owner, settings)
+        declared = parse_model_route(configured, use_local=local)
+        if key == MODEL_ACCOUNTS_KEY:
+            if actual.kind != "claudexor":
+                return "", role
+            if reason := subscription_binding_mismatch(actual, declared):
+                from ouroboros.llm_attempt import ConnectionUnavailable
+
+                raise ConnectionUnavailable(model[:120], reason)
+        elif "claudexor" in (actual.kind, declared.kind) and subscription_binding_mismatch(actual, declared):
+            return 0, role
         return value, owner
-    from ouroboros.provider_models import parse_model_route, subscription_binding_mismatch
-
-    actual = parse_model_route(model, use_local=use_local)
-    configured, local = _configured_option_route(owner, settings)
-    declared = parse_model_route(configured, use_local=local)
-    if key == MODEL_ACCOUNTS_KEY:
-        if actual.kind != "claudexor":
-            return "", role
-        if reason := subscription_binding_mismatch(actual, declared):
-            from ouroboros.llm_attempt import ConnectionUnavailable
-
-            raise ConnectionUnavailable(model[:120], reason)
-    elif "claudexor" in (actual.kind, declared.kind) and subscription_binding_mismatch(actual, declared):
-        return 0, role
-    return value, owner
 
 
 def _configured_option_route(role: str, settings: dict | None) -> tuple[str, bool]:
@@ -500,16 +503,7 @@ def acting_model_role(ctx: object, *, model_role: str = "") -> str:
                or getattr(getattr(ctx, "context_fit_plan", None), "model_role", "") or "")
 
 
-def task_model_binding(task: dict, *, context_fit_plan: object = None,
-                       overrides: dict | None = None, send_route: tuple[str, bool] | None = None,
-                       settings: dict | None = None) -> tuple[str, str | None]:
-    """Bind an acting call to its explicit role, active fit plan or frozen actor.
-
-    Callers may pass their live owner's overrides; this pure projection never
-    captures another task's ambient wait or turns an observed Auto account into a pin.
-    A live inherited pin is read against the actual send or fit, not the supervisor's captured model.
-    Owner work carrying a lead uses Auto, never Main's pin.
-    """
+def _acting_task_role(task: dict, context_fit_plan: object = None) -> tuple[str, str, dict | None, dict]:
     from ouroboros.route_choice import LEAD_KEY, LEAD_ROLE, lead_snapshot
     from ouroboros.supervisor_route import supervisor_binding
 
@@ -528,6 +522,27 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
     metadata_role = metadata.get("model_role") if metadata.get("model_role") != LEAD_ROLE else ""
     role = str(task.get("model_role") or getattr(context_fit_plan, "model_role", "")
                or lead_role or metadata_role or actor_role)
+    return role, actor_role, cognitive, route
+
+
+def task_model_role(task: dict, *, context_fit_plan: object = None) -> str:
+    """Resolve the acting role alone, without reading accounts or checking subscription pins."""
+    return _acting_task_role(task, context_fit_plan)[0]
+
+
+def task_model_binding(task: dict, *, context_fit_plan: object = None,
+                       overrides: dict | None = None, send_route: tuple[str, bool] | None = None,
+                       settings: dict | None = None) -> tuple[str, str | None]:
+    """Bind an acting call to its explicit role, active fit plan or frozen actor.
+
+    Callers may pass their live owner's overrides; this pure projection never
+    captures another task's ambient wait or turns an observed Auto account into a pin.
+    A live inherited pin is read against the actual send or fit, not the supervisor's captured model.
+    Owner work carrying a lead uses Auto, never Main's pin.
+    """
+    from ouroboros.route_choice import LEAD_ROLE
+
+    role, actor_role, cognitive, route = _acting_task_role(task, context_fit_plan)
     choice = (overrides or {}).get(role, {})
     pin = choice.get("model_account_override", task.get("credential_profile_id"))
     if pin is None and role == LEAD_ROLE:
@@ -546,6 +561,19 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
             if pin and send_route is not None:
                 _check_frozen_pin(*send_route, cognitive, route)
     return role, pin
+
+
+def prepared_model_binding(task: dict, *, context_fit_plan: object = None,
+                           overrides: dict | None = None, send_route: tuple[str, bool] | None = None,
+                           settings: dict | None = None) -> tuple[str, str | None]:
+    """``task_model_binding`` for sizing, restoration and pricing: an unfit pin prepares as Auto; sends still refuse."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    try:
+        return task_model_binding(task, context_fit_plan=context_fit_plan, overrides=overrides,
+                                  send_route=send_route, settings=settings)
+    except ConnectionUnavailable:
+        return task_model_role(task, context_fit_plan=context_fit_plan), ""
 
 
 def _check_frozen_pin(model: str, use_local: bool, cognitive: dict, route: dict) -> None:
@@ -608,7 +636,7 @@ def task_processing_preference(task: dict, *, model_role: str = "", override: st
     actor = task.get("configured_subagent", metadata.get("configured_subagent", {}))
     actor = actor if isinstance(actor, dict) else {}
     actor_id = str(actor.get("selected_subagent_id") or "")
-    role = model_role or task_model_binding(task)[0]
+    role = model_role or task_model_role(task)
     if role.startswith("fallback:"):
         frozen_role = supervisor_role or (f"subagent:{actor_id}" if actor_id and (actor.get("route") or {}).get("kind") == "api_model" else "")
         # A root's explicit work choice outranks the fallback row; a configured child keeps its frozen binding.
@@ -617,7 +645,7 @@ def task_processing_preference(task: dict, *, model_role: str = "", override: st
             return resolve_processing_preference(override=str(explicit))
         # The acting fallback is not the admitted role. A wake still follows Consciousness, for example.
         origin = {**task, "model_role": ""} if str(task.get("model_role") or "").startswith("fallback:") else task
-        role = frozen_role or primary_role or task_model_binding(origin)[0]
+        role = frozen_role or primary_role or task_model_role(origin)
         if role.startswith("fallback:"):  # legacy record with no separate primary role
             role = "main"
     if supervisor_role and role == supervisor_role:
@@ -631,14 +659,16 @@ def task_processing_preference(task: dict, *, model_role: str = "", override: st
 
 
 def send_processing_preference(task_metadata: object, model: str, use_local: bool, role: str, *,
-                               overrides: dict | None = None) -> str:
+                               overrides: dict | None = None, account: str | None = None) -> str:
     """The tier one send of this work asks: its resolution (``task_processing_preference``) for the destination that
-    send is bound to (``route_binding``: model, locality and account, as the send itself resolves them). The round's
+    send is bound to (``kept_route_binding``: a pin of another source binds none, and the send refuses it). The round's
     own call, its wrap-up and a letter's candidate all ask through here, so a tier confirmed for one destination is
     asked of that one alone."""
+    eff_overrides = ({**(overrides or {}), role: {**((overrides or {}).get(role) or {}), "model_account_override": str(account)}}
+                     if account is not None else overrides)
     return task_processing_preference(
         {"task_metadata": task_metadata}, model_role=role,
-        route=lambda: route_binding(str(model or ""), bool(use_local), role, overrides=overrides))
+        route=lambda: kept_route_binding(str(model or ""), bool(use_local), role, overrides=eff_overrides))
 
 
 def served_work_role(task_metadata: object, role: str) -> str:
@@ -648,19 +678,19 @@ def served_work_role(task_metadata: object, role: str) -> str:
     start, whose send reads ``ToolContext.task_metadata``, takes no count (``context_measurement.cold_start_witness``)."""
     if not str(role or "").startswith("fallback:"):
         return str(role or "")
-    admitted = task_model_binding({"task_metadata": task_metadata})[0]
+    admitted = task_model_role({"task_metadata": task_metadata})
     return "main" if admitted.startswith("fallback:") else admitted
 
 
 def send_processing_options(task_metadata: object, model: str, use_local: bool, role: str, *,
-                            overrides: dict | None = None) -> dict:
+                            overrides: dict | None = None, account: str | None = None) -> dict:
     """Request options for one send. The API condition is checked on the exact target, not one resolved earlier.
 
     A fallback row's send (``fallback:N``) also names the role whose work it serves (``work_role``: the work's own
     binding, as its tier is), for the built-in lane's template switch (``llm_local.work_of_the_mind``)."""
     from ouroboros.route_choice import PROCESSING_KEY, processing_snapshot
 
-    tier = send_processing_preference(task_metadata, model, use_local, role, overrides=overrides)
+    tier = send_processing_preference(task_metadata, model, use_local, role, overrides=overrides, account=account)
     options = {"processing_preference": tier}
     if str(role or "").startswith("fallback:"):
         options["work_role"] = served_work_role(task_metadata, role)
@@ -686,14 +716,14 @@ def send_binding_options(account: str | None, tier: str | None, connection: tupl
 
 
 def moved_send_processing_options(task_metadata: object, captured: object, model: str, use_local: bool, role: str, *,
-                                  overrides: dict | None = None) -> dict:
+                                  overrides: dict | None = None, account: str | None = None) -> dict:
     """Keep the captured tier unless the wait card moved a destination-bound send: then resolve for its new route."""
     from ouroboros.route_choice import PROCESSING_KEY, processing_snapshot
 
     carrier = processing_snapshot(task_metadata.get(PROCESSING_KEY)) if isinstance(task_metadata, dict) else None
     if not carrier or "route" not in carrier:
         return {"processing_preference": captured}
-    return send_processing_options(task_metadata, model, use_local, role, overrides=overrides)
+    return send_processing_options(task_metadata, model, use_local, role, overrides=overrides, account=account)
 
 
 _CATALOG_MAIN_REVIEW_ROLE = "reviewer:catalog:main"  # ':' cannot occur in a stored catalog id
@@ -893,13 +923,22 @@ def safety_slot_watch(watch: SafetySlotWatch | None):
         SAFETY_SLOT_WATCH.reset(token)
 
 
-def apply_wait_rebind(kwargs: Mapping, binding: tuple[str, bool, str], *, explicit: bool = False) -> dict:
+def apply_wait_rebind(kwargs: Mapping, binding: tuple[str, bool, str], *, explicit: bool = False,
+                      ignored_slot: tuple = ()) -> dict:
     """Project a moved slot or an accepted Switch. Switch keeps the call's captured tier and caller-owned options."""
+    from ouroboros.compatible_profiles import merge_exclusions, settings_pin
+
     model, local, account = binding
     role = str(kwargs.get("model_role") or "")
+    prev = kwargs.get("model_account_override")
+    ignored = () if explicit else merge_exclusions(ignored_slot, getattr(prev, "ignored_slot", ()))
+    restore_none = prev is None or bool(getattr(prev, "restore_none", False))
     updated = {**kwargs, "model": model, "use_local": local}
-    if explicit or "model_account_override" in updated or account:
-        updated["model_account_override"] = account
+    if explicit:
+        updated["model_account_override"] = str(account)
+    elif "model_account_override" in updated or account or ignored:
+        updated["model_account_override"] = settings_pin(
+            account, (model, bool(local), account), restore_none=restore_none, ignored_slot=ignored)
     if not explicit and "processing_preference" in updated:
         updated["processing_preference"] = resolve_processing_preference(role, model=model, use_local=local)
     if role == "safety" and not explicit and (watch := SAFETY_SLOT_WATCH.get()) is not None:

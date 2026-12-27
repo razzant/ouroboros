@@ -728,6 +728,9 @@ def _record_answered_request(tools, messages, round_idx, accumulated_usage, even
     done first, it would record the next request's view as the one read. A Low that stays Low keeps its way back to Max,
     its recipient named on the answering account's own plan; a view whose mode moved names none. A fallback's answer
     comes here adopted, still as it went. Returns the next request's plan and mode.
+
+    An account pinned in Settings while the request was out may belong to another source than the route that answered:
+    the view is prepared as on Auto (``context_fit._context_route``), and the next send meets that account's check.
     """
     from ouroboros.model_wait import current_model_wait
     from ouroboros.tools.compact_context import answered_recipient, max_return_refusal, rebound_view_sha256
