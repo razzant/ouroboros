@@ -1441,7 +1441,8 @@
     ],
     "window": {
       "complete": true,
-      "truncated_by": []
+      "truncated_by": [],
+      "teams": {}
     },
     "coverage": {
       "v": 1,
@@ -1583,7 +1584,8 @@
     ],
     "window": {
       "complete": true,
-      "truncated_by": []
+      "truncated_by": [],
+      "teams": {}
     },
     "coverage": {
       "v": 1,
@@ -1841,7 +1843,8 @@
       ],
       "window": {
         "complete": true,
-        "truncated_by": []
+        "truncated_by": [],
+        "teams": {}
       },
       "coverage": {
         "v": 1,
@@ -2098,7 +2101,8 @@
       ],
       "window": {
         "complete": true,
-        "truncated_by": []
+        "truncated_by": [],
+        "teams": {}
       },
       "coverage": {
         "v": 1,

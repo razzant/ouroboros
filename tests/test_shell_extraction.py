@@ -1,9 +1,9 @@
-"""Structural contracts for the semantic-no-op shell tool extraction.
+"""Structural contracts for the shell facade and its five leaves.
 
-The output-audit helpers live in ``ouroboros.tools.shell_audit``. The owner
-map names that module alongside the process, output and effects leaves;
-the facade identity clause covers every moved helper. The leaves remain
-non-catalog owners without backedges into the facade.
+``shell`` supplies the catalog entries for ``run_command`` and ``run_script``.
+It re-exports the same objects held by ``shell_process``, ``shell_outputs``,
+``shell_effects``, ``shell_audit`` and ``process_facts``. No leaf defines
+or exposes ``get_tools`` or imports the facade directly.
 """
 
 from __future__ import annotations
@@ -104,19 +104,9 @@ def test_shell_leaves_are_non_catalog_owners_without_shell_backedges():
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and node.name == "get_tools"
             for node in tree.body
-        )
-        # The registry takes whatever a discovered module offers under this name, however it was bound.
-        assert not hasattr(module, "get_tools"), f"{module.__name__} would register tools of its own"
-        assert not any(
-            isinstance(node, ast.ImportFrom)
-            and node.module == "ouroboros.tools.shell"
-            for node in ast.walk(tree)
-        )
-        assert not any(
-            isinstance(node, ast.Import)
-            and any(alias.name == "ouroboros.tools.shell" for alias in node.names)
-            for node in ast.walk(tree)
-        )
+        ), f"{module.__name__} defines get_tools"
+        # A leaf can delete a definition. Discovery also sees aliases and module-level __getattr__.
+        assert not hasattr(module, "get_tools"), f"{module.__name__} exposes get_tools"
         assert shell.__name__ not in direct_imports(text, module.__name__.replace(".", "/") + ".py"), (
             f"{module.__name__} imports its facade")
 

@@ -146,6 +146,7 @@ Where a provider has fewer levels of effort, mine is translated and the usage ro
 
 - **DeepSeek** refuses thinking together with a demanded tool, so thinking is then off.
 - **Z.ai** always thinks: `none` becomes `low`. The key goes only to the address of the plan in Settings. `No credits` in Test may mean the other plan.
+- **Cloud.ru** lists only `low`, `high` and `max` for GLM-5.3, so at its own address `medium` goes as `high`.
 - **AI/ML API** chooses who serves a request, and I do not ask for zero retention. The price comes from the reply; no manual tariff applies, because a tariff of zero would let paid work pass a spent budget.
 - **GigaChat** goes through its vendor's library and makes at most one tool call per reply. `GIGACHAT_ACCESS_TOKEN` comes only from the environment and is never saved.
 - **OpenCode Go** is recognised by its exact address. Only `usage.cost` is money; without it the price is unknown, and a manual tariff has no effect.

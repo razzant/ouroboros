@@ -164,7 +164,7 @@ def test_the_import_frontier_is_disclosed_and_never_read_past(tmp_path, monkeypa
     assert status == 200 and [m["text"] for m in older["messages"]] == ["archived 0", "archived 1"]
     assert older["has_more"] is False and older["coverage"]["spans"]["chat"]["from"] == 0
     status, complete = history(tmp_path)
-    assert status == 200 and complete["window"] == {"complete": True, "truncated_by": []}
+    assert status == 200 and complete["window"] == {"complete": True, "truncated_by": [], "teams": {}}
     assert [m["text"] for m in complete["messages"]] == ["archived 0", "archived 1", "live 2", "live 3"]
 
 

@@ -22,6 +22,7 @@ import {
     accountedUpperBoundWithChildren,
     formatUsd4,
 } from '../modules/utils.js';
+import { inZone } from './helpers/time_zone.js';
 
 test('header starts loading and fails closed when ledger money is unavailable', () => {
     assert.deepEqual(headerBudgetPresentation(), {
@@ -376,18 +377,12 @@ const december = (more = {}) => ({ key: '2026-12', zone: 'Europe/Moscow', limit_
     resets_at: '2026-12-31T21:00:00+00:00', since: '2026-11', ...more });
 
 // The sentence under the bar, with the ordinary spaces a reader sees; a date's own space does not break.
-const inMoscow = (t) => {
-    const prior = process.env.TZ;
-    process.env.TZ = 'Europe/Moscow';
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
-};
+const inMoscow = (t) => inZone(t, 'Europe/Moscow');
 const underBar = (facts) => monthPresentation(facts).lead.when.replace(/\u00a0/g, ' ');
 
 test('every date of the month is said in the month\'s own zone, wherever it is read', (t) => {
-    const prior = process.env.TZ;
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
     for (const reader of ['America/New_York', 'Asia/Tokyo', 'UTC']) {
-        process.env.TZ = reader;
+        inZone(t, reader);
         // In New York the money runs out on the 25th and the month turns on December 31.
         assert.equal(underBar(december()), 'Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).', reader);
         assert.equal(monthPresentation(december({ limit_usd: null })).line, '', `${reader}: a first sum would count from another midnight`);
@@ -395,7 +390,7 @@ test('every date of the month is said in the month\'s own zone, wherever it is r
             'Enough for all of December. Starts over on January 1 (Europe/Moscow).', reader);
     }
     for (const reader of ['Europe/Moscow', 'Asia/Riyadh']) {
-        process.env.TZ = reader;
+        inZone(t, reader);
         assert.equal(monthPresentation(december({ limit_usd: null })).line, '$27,800 spent since December 1', `${reader}: the same midnight`);
     }
     assert.equal(monthPresentation(december()).lead.when, 'Lasts until about Dec\u00a026. Starts over on January\u00a01 (Europe/Moscow).',

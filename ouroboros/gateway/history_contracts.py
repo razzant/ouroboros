@@ -425,6 +425,10 @@ class ChatHistoryMessage(
     phase: str
     elapsed_sec: Any
     tool_evidence: Dict[str, Any]  # system_type task_evidence: the task's recorded tool calls
+    # On the evidence row of a helper that has no other row on the newest page (``history_lineage``): its newest words
+    # in this attempt, at most 240 characters, and when they were said. Absent: nothing said yet, or it is done.
+    last_line: str
+    last_line_at: str
     cancel_origin: Dict[str, Any]
     finalization_recovery: Dict[str, Any]  # an adopted answer's custody: answer, cause, delivery_id, attempt
     terminal_origin: str  # who wrote a child's own report, as its row was saved (absent: not recorded); on any other row, its attempt's ending
@@ -461,13 +465,17 @@ class ChatHistoryWindow(TypedDict, total=False):
     above earlier arrivals or before the recent read. With a null message, ``latest_before`` says
     the bounded search found none at or after that chat offset; older pages continue the search.
     ``latest_absent`` means the search reached the chat's start without a gap and found no eligible
-    message below the frozen upper bound, not that the chat has no stored rows."""
+    message below the frozen upper bound, not that the chat has no stored rows. ``teams`` (the newest page
+    only) names every helper of the tasks on the page, and of those helpers in turn, whether or not it has a
+    row there; {} says they have none. Absent, the server did not say: an older or addressed page, a read of
+    arrivals, a store that could not answer, or a server older than the field."""
 
     complete: Required[bool]
     truncated_by: Required[List[str]]
     latest_message: Optional[Dict[str, Any]]  # {history_id, out_of_order}
     latest_before: int
     latest_absent: bool
+    teams: Dict[str, List[str]]  # a parent's task id -> its helpers' ids, in the order they were created
 
 
 class ChatHistoryAnchor(TypedDict, total=False):

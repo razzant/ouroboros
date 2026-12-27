@@ -7,14 +7,9 @@ import { formatMsgTime as bubbleClock } from '../modules/chat_activity.js';
 import { decorateProjectRow } from '../modules/project_answer.js';
 import { formatMsgTime, savedTerminalRowNote, terminalTimeNote } from '../modules/utils.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { inZone } from './helpers/time_zone.js';
 
 const ended = (occurred_at) => ({ v: 1, source: 'executor_terminal', occurred_at, attempt: {} });
-
-function inZone(t, zone) {
-    const prior = process.env.TZ;
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
-    process.env.TZ = zone;
-}
 
 test('one clock for one minute, both facts only when they differ, a day only off today', (t) => {
     inZone(t, 'UTC');

@@ -645,9 +645,9 @@
     },
     "cloudru": {
       "consciousness": "",
-      "fallback": "cloudru::zai-org/GLM-4.7",
-      "light": "cloudru::zai-org/GLM-4.7",
-      "main": "cloudru::zai-org/GLM-4.7",
+      "fallback": "cloudru::zai-org/GLM-5.3",
+      "light": "cloudru::zai-org/GLM-5.3",
+      "main": "cloudru::zai-org/GLM-5.3",
       "safety": "",
       "vision": ""
     },
@@ -766,7 +766,7 @@
     "zai::glm-5.3",
     "zai::glm-5.3-flash",
     "openai-compatible::meta-llama/compatible",
-    "cloudru::zai-org/GLM-4.7",
+    "cloudru::zai-org/GLM-5.3",
     "minimax::MiniMax-M3",
     "minimax::MiniMax-M3.1-Flash"
   ],

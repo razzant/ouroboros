@@ -1548,7 +1548,8 @@
          }
         ],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "started_at": 100.0
        },
        "pc-new": {
         "activity": "paused",
@@ -2581,7 +2582,8 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "started_at": 100.0
        }
       }
      },

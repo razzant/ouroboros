@@ -25,6 +25,7 @@ import {
     resumeTargets, returnsOn, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
 } from '../modules/work_status.js';
 import { SERVER_REASONS, SERVER_SLEEPS, projection, room, serverMark, work as builtWork } from './work_fixture.js';
+import { inZone } from './helpers/time_zone.js';
 
 setMissTransport(() => Promise.resolve(null));
 const CASES = JSON.parse(readFileSync(new URL('./fixtures/work_projection_cases.json', import.meta.url), 'utf8')).cases;
@@ -201,8 +202,6 @@ test('a turn still preparing says its start step beside Preparing on the bar and
 });
 
 test('work the monthly limit stopped says when it goes on by itself, by the member of its live episode', (t) => {
-    const prior = process.env.TZ;
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
     const at = (returns_on, more = {}) => {
         const stopped = { ...work('monthly_limit'), ...more };
         stopped.members.states[stopped.episode.task_id].returns_on = returns_on;
@@ -211,7 +210,7 @@ test('work the monthly limit stopped says when it goes on by itself, by the memb
     const january = 'Monthly limit reached · goes on by itself on January 1';
     // The same first of the month at the limit's midnight in Moscow, New York and Auckland, whatever zone reads it.
     for (const reader of ['America/New_York', 'UTC', 'Pacific/Auckland']) {
-        process.env.TZ = reader;
+        inZone(t, reader);
         for (const midnight of ['2100-12-31T21:00:00+00:00', '2101-01-01T05:00:00+00:00', '2100-12-31T11:00:00+00:00']) {
             assert.equal(workLine(at(midnight)), january, `${midnight} read in ${reader}`);
         }

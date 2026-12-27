@@ -178,6 +178,41 @@ def test_a_split_poll_completes_the_draft_the_previous_record_showed(tmp_path, c
         {"key": K1, "op": "complete"}, complete, 5, updated), "the whole draft is compared across records"
 
 
+def test_a_helpers_line_takes_a_message_once_it_is_whole_and_never_a_draft(tmp_path):
+    """A long message reaches the card in several records. A piece of it is no word yet: the draft can be withdrawn, and
+    after a word of the helper's own the next piece is the middle of a sentence. An older engine names no messages, and
+    its pieces are all there is to say."""
+    from ouroboros.task_activity_facts import record_narration
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    write_task_result(tmp_path, "child", "running", chat_id=1)
+    pieces = _pieces(PARAGRAPH, 6)
+    steps = [([_harness(1, "message", text="Reading.")], "Reading."),
+             ([_tool(2), _said(3, "I will delete ", K3, "fragment")], "Reading."),
+             ("Retaining this file.", "Retaining this file."),
+             ([_said(4, "the backup", K3, "fragment")], "Retaining this file."),
+             ([_abandoned(5, K3)], "Retaining this file."),
+             (_stream(6, pieces[:3], K1, complete=False), "Retaining this file."),
+             (_stream(9, pieces[3:], K1, complete=PARAGRAPH), PARAGRAPH),
+             ([_tool(13), _harness(14, "thinking", text="Maybe the feed itself.")], PARAGRAPH),
+             ([_harness(15, "tool_result", tool={"name": "Bash", "status": "error"}, error="exit 1")], PARAGRAPH),
+             ([_said(16, "Ran the tests.", K2, "complete"), _said(17, "Now I", "claude:ses-1:4:0", "fragment")], "Ran the tests."),
+             ([_harness(18, "message", text="Both are", delta=True)], "Both are"),
+             ([_final(19, "Both duplicates are gone.")], "Both duplicates are gone.")]
+    daemon = Daemon([events for events, _line in steps if isinstance(events, list)])
+    gateway, ctx, after, step = _gateway(daemon), _ctx(tmp_path, []), 0, 0
+    for second, (told, line) in enumerate(steps):
+        row = {"task_id": "child", "delegation_role": "subagent", "ts": f"2026-12-26T10:00:{second:02d}Z"}
+        if isinstance(told, str):
+            row.update(narration=True, text=told)
+        else:
+            step += 1
+            row["delegated_activity"], = _read(ctx, daemon, gateway, step, told[-1]["seq"], after=after)
+            after = told[-1]["seq"]
+        record_narration(tmp_path, row)
+        assert load_task_result(tmp_path, "child")["last_line"] == line, second
+
+
 @pytest.mark.parametrize("lose", ["restart", "eviction"])
 def test_a_draft_begun_before_this_process_never_reads_as_updated(tmp_path, lose):
     pieces = _pieces(PARAGRAPH, 4)

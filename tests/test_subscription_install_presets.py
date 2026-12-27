@@ -35,9 +35,9 @@ def _pool_rows(preset):
     return [(row.target_id, row.effort) for row in _pool(preset)]
 
 # Verbatim from the live Claudexor daemon (GET /v2/harnesses/<id>/models,
-# 2026-08-09). Trimmed only of ids no seat can name; the Claude generation the
-# refreshed policy names (claude-opus-5-5) is added beside the old one. This historical
-# Codex fixture lacks gpt-6.1-sol; the current/preferred branch is exercised separately.
+# 2026-08-09). Trimmed only of ids no seat can name; the older Claude generation the
+# policy names (claude-opus-5-5) is added beside the ones it does not. The preferred Claude
+# and Codex ids are missing here; those branches are exercised separately.
 LIVE_MODELS = {
     "claude": (
         "sonnet", "opus", "haiku", "fable", "best", "claude-opus-5-5",
@@ -241,12 +241,36 @@ def test_unresolvable_model_refuses_typed_and_emits_nothing():
     assert preset.refusal.code == "model_not_in_discovery"
     assert preset.refusal.seat is not None
     assert (preset.refusal.seat.surface, preset.refusal.seat.position) == ("subagent", 1)
-    assert preset.refusal.seat.preference == "opus-5.5"
-    # The previous generation is still discovered and still never substituted.
-    assert preset.refusal.candidates == ("claude-opus-5-5",) and "claude-opus-5" in models["claude"]
+    assert preset.refusal.seat.preference == "opus-5.6"
+    # A generation the policy does not name is still discovered and still never substituted.
+    assert preset.refusal.candidates == ("claude-opus-5-6", "claude-opus-5-5") and "claude-opus-5" in models["claude"]
     # Nothing partial: no subagent value, no settings keys at all.
     assert preset.available_subagents == ""
     assert preset.settings_keys() == {}
+
+
+@pytest.mark.parametrize(("listed", "chosen"), [
+    (("claude-opus-5-5", "claude-opus-5-6"), "claude-opus-5-6"),
+    (("claude-opus-5-5", "claude-opus-5-6[1m]", "opus"), "claude-opus-5-5"),  # an exact id only
+], ids=["5.6", "5.5"])
+def test_claude_takes_opus_5_6_then_opus_5_5_in_every_seat_with_the_reason_said(listed, chosen):
+    """The helper row and both review seats prefer Opus 5.6 from the session catalog; the successor is said in
+    the receipt and diagnostics."""
+    preset = compile_install_preset([HarnessDiscovery("claude", listed)])
+    assert preset.ok, preset.refusal
+    surfaces = preset.receipt["surfaces"]
+    assert {name: [(row["model"], row["effort"]) for row in rows] for name, rows in surfaces.items()} == dict.fromkeys(
+        ("subagent", "triad", "scope"), [(chosen, "medium")])
+    assert json.loads(preset.available_subagents)["items"][0]["route"]["target_id"] == f"claude={chosen}"
+    assert _pool_rows(preset) == [(f"claude={chosen}", "medium")]
+    notes = [note for note in preset.diagnostics if note["code"] == "model_preference_successor"]
+    if chosen == "claude-opus-5-6":
+        assert notes == []
+        return
+    [note] = notes
+    assert (note["preference"], note["chosen_preference"], note["model"]) == ("opus-5.6", "opus-5.5", chosen)
+    assert note in preset.receipt["diagnostics"]
+    assert all(row["reason"] == note["message"] for rows in surfaces.values() for row in rows)
 
 
 @pytest.mark.parametrize(("listed", "chosen"), [

@@ -73,7 +73,7 @@ gateway/control.py, agent_note.py — commands, reset, Git, update and Evolution
 gateway/tasks.py, task_list_projection.py, task_archive.py, task_reviews.py — `/api/tasks`, task files and reviews (§1, §4)
 gateway/task_pause.py, task_continue.py, task_close.py, task_hurry.py, task_owner_keep.py, task_model.py, task_model_wait.py — my human's controls on one work, such as Pause and model (§5.1, §6.8)
 gateway/task_decision.py, secret_decision.py, card_decision.py, routing_decision.py, cards.py — cards, answers, requested secrets (§11.1)
-gateway/history.py, history_paging.py, history_chronology.py, history_response.py, history_deliveries.py, place_history.py, completion_gist.py — the pages of a room's history, their rows and order (§3.1)
+gateway/history.py, history_paging.py, history_lineage.py, history_chronology.py, history_response.py, history_deliveries.py, place_history.py, completion_gist.py — the pages of a room's history, their rows, order and helpers (§3.1)
 gateway/history_reader.py, history_live.py, history_attribution.py — the child process that builds history pages (§3.1)
 gateway/chat_search.py, chat_archive.py, recall.py, logs.py — read-only search of chats, room archive, log tails (§4)
 gateway/window_preview.py — the Window panel: one checked picture or command (§4)

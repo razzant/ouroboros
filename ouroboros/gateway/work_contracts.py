@@ -566,6 +566,11 @@ class WorkMemberState(TypedDict):
     last_resume: NotRequired[LastResume]
     returns_on: NotRequired[str]  # when this task, stopped by the monthly limit, goes on by itself; past: it is due
     close_expired: NotRequired[WorkControl]
+    # A helper's own row on its task's card; a root's are its ``active_chat_activities`` row's. Absent: nothing said yet
+    # in this attempt, a retry whose start is not known, or a member this read cannot confirm.
+    last_line: NotRequired[str]  # its newest words, or those of the run it watches: at most 240 characters
+    last_line_at: NotRequired[str]
+    started_at: NotRequired[float]  # when its running attempt began, epoch seconds; absent while no worker holds it
 
 
 class WorkMembers(TypedDict):
