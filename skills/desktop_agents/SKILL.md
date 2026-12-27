@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.1.4
+version: 1.1.5
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -142,7 +142,10 @@ apply. By default a session that bypasses permission prompts holds messages from
 this one that does not. Desktop cannot show the approval dialog; a default-held message can expire
 unread. Explicit holds and refusals stand. Never alter either session's permissions to deliver a letter.
 
-**Antigravity replies.** In a chat observed idle after a finished model response, the watcher recognizes one
+**Antigravity replies.** A long letter can lose its middle in the short transcript. The watcher checks
+the same step and time in that chat's full log, including the exact cut and the whole letter's digest.
+If the full row is missing, receipt stays unconfirmed. Never resend on that evidence. Only the short
+transcript orders inputs and answers. In a chat idle after a finished response, the watcher recognizes one
 exact restart notice immediately after the signed letter (the format recorded by Antigravity 2.41.1). It
 requires consecutive steps from that previous response through the reply. Other inputs end the reply window.
 If the transcript rotates before the letter, an ordinary answer can still come back when the new file starts
@@ -307,8 +310,10 @@ stop shows the follow-up completed and the chat's own store shows the turn whose
 the letter, not recorded as failed or interrupted, and then only its final words. On either path
 a temporarily unreadable store is checked again, as is a running turn. Otherwise it stays
 `reply_ambiguous`, and the chat can still answer by the command in the letter, if it has one.
-A Cursor or sidecar letter is granted only while the work that wrote it would still take its
-answer, read by the host as `POST /late_result` reads it: Pause or a work that cannot be read
+A Cursor hook or Antigravity sidecar waits three seconds. The watcher gives its checks and locks
+one shorter deadline. A sidecar refusal before launch means nothing was sent, even if the watcher
+recorded a grant but its reply was lost. A letter goes only while the originating work would still
+take its answer, as for `POST /late_result`: Pause or a work that cannot be read
 keeps a Cursor letter waiting (a sidecar send ends unsent); Stop, failure, a passed deadline,
 Panic or a closed room withdraw it; an ordinarily finished work still gets it. A chat holds one
 waiting letter at a time: a second send to it fails until the first is taken or withdrawn (one
