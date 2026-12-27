@@ -1,0 +1,194 @@
+"""An open place is one window over everything (web/modules/place_window.js, docs/DESIGN.md "Shell").
+
+The owner, 2026-12-26: while the window is open nothing outside it can be used, and once it closes everything that was
+open stands as it stood, an open Project too. Each case runs over Main and over a Project, on a computer, where the rooms
+go on living under the window, and on a phone, where they rest under a sheet. Uses the static-server/API fixture
+(test_subscription_setup_browser); never starts the runtime or reads live data."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tests import test_subscription_setup_browser as setup_browser
+from tests._phone_room_shared import history
+from tests.test_design_system_gate_browser import seed_page
+from tests.test_shell_interactions_browser import boot, evidence, shell_ui
+
+subscription_ui = setup_browser.subscription_ui
+pytestmark = [pytest.mark.ui_browser]
+__all__ = ['shell_ui', 'subscription_ui']
+
+DESK, PHONE = (1280, 860), (390, 844)
+ROOMS = {'main': '#page-chat', 'project': '#project-panel .chat-instance-panel'}
+FEED = ':is(#chat-messages, .chat-messages)'
+WAYS = {DESK: ['cross', 'escape', 'back', 'outside'], PHONE: ['cross', 'back', 'outside']}
+
+# What a person had in front: the room, one letter of the text and its height, the draft with its caret, the list.
+SNAP = """(room) => {
+    const page = document.querySelector(room), feed = page.querySelector(':is(#chat-messages, .chat-messages)'), field = page.querySelector('.chat-field textarea');
+    const word = window.__word?.isConnected ? (() => { const range = document.createRange(); range.setStart(window.__word, 2); range.setEnd(window.__word, 3);
+        return Math.round(range.getBoundingClientRect().top); })() : null;
+    return {project: document.body.classList.contains('project-panel-open'), word, scroll: Math.round(feed.scrollTop), draft: field.value,
+        caret: [field.selectionStart, field.selectionEnd], list: document.getElementById('nav-projects-list').scrollTop,
+        chosen: [...document.querySelectorAll('#primary-sidebar [aria-current]')].map((row) => row.dataset.projectId || row.dataset.navPage)};
+}"""
+# Read back a little and mark a letter near the top of what is read.
+MARK = """(room) => {
+    const feed = document.querySelector(room).querySelector(':is(#chat-messages, .chat-messages)'), top = feed.getBoundingClientRect().top + 120;
+    const walk = document.createTreeWalker(feed, NodeFilter.SHOW_TEXT);
+    for (let text = walk.nextNode(); text; text = walk.nextNode()) {
+        if (!text.data.startsWith('Answer')) continue;
+        const range = document.createRange(); range.selectNodeContents(text);
+        if (range.getBoundingClientRect().top > top) { window.__word = text; return text.data.slice(0, 12); }
+    }
+    return null;
+}"""
+SHOWN = """() => {
+    const box = document.getElementById('place-window'), away = (id) => document.getElementById(id).inert;
+    return {place: document.documentElement.dataset.placeOpen || '', name: box.getAttribute('aria-label'), drawn: getComputedStyle(box).visibility === 'visible',
+        list: away('primary-sidebar'), room: away('content'), layers: window.__ouroLayers.ids()};
+}"""
+CLOSED = "() => !document.querySelector('.place-window.open, .place-window[data-leaving], [data-covered]:not(#page-chat)') && !window.__ouroLayers.has('place')"
+
+
+def rows(page):
+    page.route('**/api/chat/history*', lambda route: route.fulfill(
+        json=history([f'Answer {i}. ' + 'Ordinary words of one saved message. ' * 6 for i in range(40)])))
+
+
+def enter(page, ui, size, over):
+    """The app with a room read back a little and an unfinished message in it; answers the room's selector."""
+    boot(page, ui)
+    if over == 'project':
+        if size == PHONE:
+            page.locator('#page-chat .composer-menu').click()
+        page.locator('#nav-projects-list [data-nav-project-id]').first.click()
+        page.wait_for_function("() => window.__ouroLayers.top() === 'project'")
+    room = ROOMS[over]
+    page.wait_for_function('(feed) => document.querySelector(feed)?.textContent.includes("Answer 39")', arg=f'{room} {FEED}')
+    page.wait_for_timeout(400)
+    box = page.locator(f'{room} {FEED}').bounding_box()
+    page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.mouse.wheel(0, -500)
+    field = page.locator(f'{room} .chat-field textarea')
+    field.fill('an unfinished message')
+    if size == DESK:
+        field.evaluate('(field) => { field.focus(); field.setSelectionRange(3, 13); }')
+    page.wait_for_timeout(500)
+    assert page.evaluate(MARK, room), 'a word to look at'
+    return room
+
+
+def press_icon(page, size, place, room=ROOMS['main']):
+    if size == PHONE:
+        page.locator(f'{room} .composer-menu').click()
+        page.wait_for_function("() => window.__ouroLayers.top() === 'drawer'")
+    page.locator(f'.nav-rail [data-nav-page="{place}"]').click()
+    page.wait_for_function('(place) => document.documentElement.dataset.placeOpen === place', arg=place)
+    page.wait_for_timeout(350)
+
+
+def close(page, size, how):
+    if how == 'cross':
+        page.locator('.place-close').click()
+    elif how == 'escape':
+        page.keyboard.press('Escape')
+    elif how == 'back':
+        page.evaluate('history.back()')
+    else:
+        page.mouse.click(size[0] / 2, 20 if size == PHONE else size[1] - 12)
+    page.wait_for_function(CLOSED)
+    page.wait_for_timeout(200)
+
+
+@pytest.mark.parametrize('over', ROOMS)
+@pytest.mark.parametrize('size', [DESK, PHONE], ids=['computer', 'phone'])
+def test_a_place_opens_over_everything_and_closed_everything_is_as_it_was(shell_ui, tmp_path, size, over):
+    page = seed_page(shell_ui, *size)
+    rows(page)
+    before, facts = None, {}
+    try:
+        room = enter(page, shell_ui, size, over)
+        before = page.evaluate(SNAP, room)
+        for place, how in zip(('settings', 'files', 'circles', 'dashboard'), WAYS[size] * 2):
+            press_icon(page, size, place, room)
+            shown = page.evaluate(SHOWN)
+            covered = page.evaluate(SNAP, room)
+            for _ in range(4):  # a level the place opened by itself goes first, one a press
+                if how in ('escape', 'back') and page.evaluate('window.__ouroLayers.top()') != 'place':
+                    page.evaluate('history.back()')
+                    page.wait_for_timeout(200)
+            close(page, size, how)
+            facts[place] = {'how': how, 'shown': shown, 'chosen': covered['chosen'], 'after': page.evaluate(SNAP, room), 'inert': page.evaluate(SHOWN)['room']}
+            facts[place]['focus'] = page.evaluate("document.activeElement?.closest('.chat-field') !== null")
+    finally:
+        evidence(tmp_path, f'place-window-{over}-{size[0]}-{shell_ui["engine"]}', {'before': before, **facts})
+        page.close()
+    for place, seen in facts.items():
+        assert seen['shown']['place'] == place and seen['shown']['drawn'] and 'place' in seen['shown']['layers'], (place, seen)
+        assert seen['shown']['list'] and seen['shown']['room'], ('nothing outside the window can be used', place, seen)
+        assert seen['chosen'] == before['chosen'], ('nothing in the list repaints', place, seen)
+        assert not seen['inert'] or (size == PHONE and over == 'project'), (place, seen)
+        near = {key: seen['after'][key] - before[key] for key in ('word', 'scroll')}
+        assert max(map(abs, near.values())) <= 2, ('the same word stands at the same height', place, near)
+        assert {**seen['after'], 'word': 0, 'scroll': 0} == {**before, 'word': 0, 'scroll': 0}, (place, seen['how'])
+        assert seen['focus'] == (size == DESK), ('the message has its caret again, never under a finger', place, seen)
+
+
+def test_a_press_outside_only_closes(shell_ui, tmp_path):
+    """Not the second click of a double one, whose first opened the window under it; and what lies under the veil hears nothing."""
+    page = seed_page(shell_ui, *DESK)
+    rows(page)
+    try:
+        enter(page, shell_ui, DESK, 'main')
+        icon = page.locator('.nav-rail [data-nav-page="files"]')
+        box = icon.bounding_box()
+        icon.dblclick()
+        page.wait_for_timeout(400)
+        double = page.evaluate(SHOWN)
+        page.mouse.click(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+        page.wait_for_function(CLOSED)
+        page.wait_for_timeout(300)
+        after = page.evaluate(SHOWN)
+    finally:
+        page.close()
+    assert double['place'] == 'files', double
+    assert after['place'] == '' and after['layers'] == [], ('the icon under the veil opened nothing', after)
+
+
+@pytest.mark.parametrize('size', [DESK, PHONE], ids=['computer', 'phone'])
+def test_a_place_leads_on_in_its_window_and_a_conversation_closes_it_with_a_way_back(shell_ui, tmp_path, size):
+    page = seed_page(shell_ui, *size)
+    rows(page)
+    facts = {}
+    try:
+        enter(page, shell_ui, size, 'main')
+        press_icon(page, size, 'settings')
+        if size == PHONE:
+            while page.evaluate('window.__ouroLayers.top()') != 'place':
+                page.evaluate('history.back()')
+                page.wait_for_timeout(200)
+        page.locator('#page-settings [data-settings-open="page:circles"]').first.click()
+        page.wait_for_function("() => document.documentElement.dataset.placeOpen === 'circles'")
+        facts['circles'] = page.evaluate(SHOWN)['layers']
+        page.locator('#page-circles [data-shell-back]').click()
+        page.wait_for_function("() => document.documentElement.dataset.placeOpen === 'settings'")
+        facts['settings'] = page.evaluate(SHOWN)['layers']
+        page.evaluate("(project) => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project}}))",
+                      page.evaluate("() => ({id: document.querySelector('#nav-projects-list [data-nav-project-id]').dataset.navProjectId, name: 'A project'})"))
+        page.wait_for_function("() => window.__ouroLayers.top() === 'project' && !document.documentElement.dataset.placeOpen")
+        page.wait_for_function(CLOSED)
+        back = page.locator('.project-panel-bar [data-shell-back]')
+        facts['back'] = back.get_attribute('title')
+        back.click()
+        page.wait_for_function("() => document.documentElement.dataset.placeOpen === 'settings'")
+        page.wait_for_timeout(300)
+        facts['returned'] = [page.evaluate(SHOWN)['layers'], page.evaluate("document.body.classList.contains('project-panel-open')")]
+    finally:
+        evidence(tmp_path, f'place-window-leads-{size[0]}-{shell_ui["engine"]}', facts)
+        page.close()
+    assert [layer for layer in facts['circles'] if layer == 'place' or layer.startswith('page-return')] == ['place', facts['circles'][-1]], facts
+    assert not any(layer.startswith('page-return') for layer in facts['settings']), facts
+    assert 'Settings' in facts['back'], json.dumps(facts)
+    assert 'place' in facts['returned'][0] and facts['returned'][1] is False, ('the place is back over the room it lay over', facts)
