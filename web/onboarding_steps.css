@@ -34,7 +34,7 @@
 /* A tick whose source changed under it asks for the owner's attention in words, on its own line (amber's ink). */
 .skills-starter-recheck { display: block; color: var(--status-warn-fg); font-weight: 500; }
 /* The line under the list stays in view while the list scrolls: what the row under the hand does, else the catalog. */
-.skills-starter-line { position: sticky; bottom: -20px; display: grid; margin: 0 -2px -20px; padding: 2px 2px 20px; background: var(--surface-object-opaque); box-shadow: 0 -8px 8px var(--surface-object-opaque); }
+.skills-starter-line { position: sticky; bottom: -20px; display: grid; margin: 0 -2px -20px; padding: 2px 2px 4px; background: var(--surface-object-opaque); box-shadow: 0 -8px 8px var(--surface-object-opaque); }
 .skills-starter-line > * { grid-area: 1 / 1; min-width: 0; }
 .skills-starter-line > div { display: grid; gap: 4px; align-content: start; }
 .skills-starter-tell { margin: 0; visibility: hidden; font-size: var(--type-meta); line-height: 1.4; }
@@ -140,7 +140,7 @@
 .limits-access { display: grid; gap: 10px; }
 .limits-access h3 { margin: 0; font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
 .limits-access h3 small { margin-inline-start: 6px; color: var(--text-meta); font-size: var(--type-meta); line-height: 1.3; font-weight: 400; }
-.limits-levels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 118px), 1fr)); gap: 8px; }
+.limits-levels { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; }
 .limits-level { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; box-sizing: border-box; min-height: 96px; padding: 12px; border: 0; border-radius: 14px;
     background: var(--surface-capsule); box-shadow: var(--elev-rest); color: var(--text-primary); font-family: var(--font-sans); text-align: start; cursor: pointer; transition: var(--motion-tone); }
 .limits-level b { font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
@@ -174,8 +174,11 @@
 .limits-sum .limits-amount > input[data-limits-sum] { box-sizing: content-box; width: 2ch; min-width: 0; max-width: 12ch; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none;
     color: inherit; font: inherit; font-variant-numeric: inherit; text-align: center; outline: none; }
 .limits-sum:has(input:disabled) { opacity: var(--control-disabled-opacity); }
-@container setup (max-width: 719px) {
+@media (pointer: coarse) { .limits-amount { font-size: var(--type-section); } }  /* a phone zooms into a field smaller than this */
+@container setup (max-width: 859px) {
     .limits-levels { grid-template-columns: 1fr 1fr; }
+}
+@container setup (max-width: 719px) {
     .limits-level { min-height: 84px; }
     .limits-row { padding: 12px 14px; }
     .limits-row[data-sum] { flex-wrap: wrap; }
@@ -203,6 +206,7 @@
 .review-answer > span { flex: 1 1 200px; }
 .review-answer > .ui-checkbox { flex: none; }
 label.review-answer { flex-wrap: nowrap; cursor: pointer; }
+@container setup (max-width: 859px) { .review-row { grid-template-columns: 20px 104px minmax(0, 1fr) auto; } }
 @container setup (max-width: 719px) {
     .review-row { grid-template: "icon title change" auto "icon value change" auto / 20px minmax(0, 1fr) auto; row-gap: 1px; min-height: 60px; padding: 8px 4px 8px 14px; }
     .review-row-icon { grid-area: icon; }
