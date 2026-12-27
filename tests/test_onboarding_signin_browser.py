@@ -38,7 +38,7 @@ FITS = r"""() => {
   const covered = Boolean(title && body.scrollTop === 0 && title.right > chip.left && title.bottom > chip.top && title.top < chip.bottom
     && getComputedStyle(body).textAlign === 'center');
   const footIn = foot.every((b) => b.left >= shell.left - 0.5 && b.right <= shell.right + 0.5 && b.bottom <= innerHeight + 0.5);
-  const onto = [...body.querySelectorAll('button, input, select, a')].map(shown).filter(Boolean).some((b) => foot.some((f) => b.bottom > f.top + 0.5 && b.top < f.bottom && b.right > f.left && b.left < f.right && getComputedStyle(body).overflowY !== 'auto'));
+  const onto = [...body.querySelectorAll('button, input, select, a')].filter((el) => !el.closest('details:not([open]) > :not(summary)')).map(shown).filter(Boolean).some((b) => foot.some((f) => b.bottom > f.top + 0.5 && b.top < f.bottom && b.right > f.left && b.left < f.right && getComputedStyle(body).overflowY !== 'auto'));
   sheet.scrollTop = was;
   return {sideways: body.scrollWidth - body.clientWidth, out, free, over, covered, onto, footIn};
 }"""
