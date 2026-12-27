@@ -28,10 +28,11 @@ import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_page
 import { writeModelKeys } from '../modules/model_role_values.js';
 import { initSettings } from '../modules/settings.js';
 import { readAutostart } from '../modules/settings_autostart.js';
-import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
-import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
+import { bindSettingRows, doorSign, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
+import { askOuroboros, beingState, homeAnswers, homeGroupsHtml, mountSettingsHome, needRows, resultsHtml, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { KIMI } from '../modules/kimi_code_preset.js';
 import { HOPSCOTCH } from '../modules/hopscotch_preset.js';
+import { fluentIcon } from '../modules/page_icons.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { getSpeech } from '../modules/speech_providers.js';
@@ -987,10 +988,14 @@ test('the two Settings doors use ordinary navigation, and the five pages both li
     home.clientHeight = 500;
     home.getBoundingClientRect = () => ({ top: 0, bottom: 500 });
     home.querySelectorAll('[data-settings-open]').forEach((row) => { row.getBoundingClientRect = () => ({ top: 0, bottom: 40 }); });
-    // What lives elsewhere is a door: it leaves, drawn with ↗ and marked as leaving.
+    // What lives elsewhere is a door, marked as leaving, so its end shows beside a page too; its sign is the chevron of
+    // any row that opens a page: another place opens in the same window. ↗ is a conversation's, as on the line that asks.
+    const drawn = (to) => homeGroupsHtml().split(`data-settings-open="${to}"`)[1].split('</button>')[0];
+    const [IN, OUT] = ['chevron-right', 'arrow-up-right'].map((name) => fluentIcon(name, 14, 'regular'));
     for (const destination of ['page:skills', 'page:circles']) {
         const row = home.querySelector(`[data-settings-open="${destination}"]`);
         assert.ok(row?.hasAttribute('data-section-out'), destination);
+        assert.deepEqual([drawn(destination).includes(IN), drawn(destination).includes(OUT)], [true, false], destination);
         await home.fire('click', { target: row });
         await settle();
         if (destination === 'page:skills') {
@@ -1036,6 +1041,9 @@ test('the two Settings doors use ordinary navigation, and the five pages both li
     origin.restore();
     assert.equal(content.querySelector('.settings-page'), level, 'the retained level is restored');
     assert.equal(origin.title, 'Settings › Door page');
+    const signs = ['main:context', 'page:circles', 'skills:tools', 'dashboard:logs'].map((to) => [to, doorSign(to).includes('data-out')]);
+    assert.deepEqual(signs, [['main:context', true], ['page:circles', false], ['skills:tools', false], ['dashboard:logs', false]]);
+    assert.ok(resultsHtml('no such words', []).includes(OUT), 'Ask Ouroboros leads into Main');
 });
 
 test('Ask Ouroboros puts the words into Main as an unsent draft and replaces no draft that is there', async () => {

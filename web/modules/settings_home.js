@@ -40,7 +40,7 @@ import { openSkillsFor } from './place_sheet.js';
 import { onAutostartRead, readAutostart } from './settings_autostart.js';
 import { modelNeedsRead, onSettingsRead, settingsReadMessage, settingsReadSnapshot, settingsSnapshot } from './settings_controls.js';
 import { readSkills, skillForms } from './settings_extension_forms.js';
-import { extensionsPageOf, isDoorId, settingsDoorName, settingsPageFor } from './settings_pages.js';
+import { extensionsPageOf, isDoorId, leadsToRoom, settingsDoorName, settingsPageFor } from './settings_pages.js';
 import { installedPackage, policyValueLabel } from './settings_policy.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from './settings_rows.js';
 import { getSpeech } from './speech_providers.js';
@@ -387,7 +387,7 @@ function doorHtml({ to, name, glyph, answer = '', result = '', authored = false 
         + `<span class="settings-door-glyph section-row-glyph" aria-hidden="true" data-settings-glyph>${glyphHtml(glyph)}</span>`
         + `<span class="settings-door-words section-row-words"><span class="settings-door-title section-row-title"${authored ? ' data-i18n-authored' : ''}>${escapeHtml(name)}</span> `
         + `<span class="settings-door-answer section-row-answer" data-settings-answer${result ? '' : ' data-i18n-fmt="settings.answer"'}>${escapeHtml(answer)}</span></span>`
-        + `<span class="settings-door-end section-row-end" aria-hidden="true">${result ? '' : statusMarkHtml('settings-door-mark')}${outside ? OUT_ICON : IN_ICON}</span></button>`;
+        + `<span class="settings-door-end section-row-end" aria-hidden="true">${result ? '' : statusMarkHtml('settings-door-mark')}${leadsToRoom(to) ? OUT_ICON : IN_ICON}</span></button>`;
 }
 
 const groupHtml = (title, body) => `<section class="settings-group section-group">${title ? `<h3 class="settings-group-title section-group-title">${escapeHtml(title)}</h3>` : ''}`
