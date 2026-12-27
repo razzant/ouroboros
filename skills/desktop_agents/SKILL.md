@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.1.5
+version: 1.1.6
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -310,12 +310,16 @@ stop shows the follow-up completed and the chat's own store shows the turn whose
 the letter, not recorded as failed or interrupted, and then only its final words. On either path
 a temporarily unreadable store is checked again, as is a running turn. Otherwise it stays
 `reply_ambiguous`, and the chat can still answer by the command in the letter, if it has one.
-A Cursor hook or Antigravity sidecar waits three seconds. The watcher gives its checks and locks
-one shorter deadline. A sidecar refusal before launch means nothing was sent, even if the watcher
-recorded a grant but its reply was lost. A letter goes only while the originating work would still
-take its answer, as for `POST /late_result`: Pause or a work that cannot be read
-keeps a Cursor letter waiting (a sidecar send ends unsent); Stop, failure, a passed deadline,
-Panic or a closed room withdraw it; an ordinarily finished work still gets it. A chat holds one
+A Cursor hook or Antigravity sidecar waits three seconds for an answer. From connection acceptance
+the watcher has 2.5 seconds to check a grant and start committing it. In the last half second it
+can still refuse, but can say yes only to a recorded Antigravity send after checking the sending
+work, registration and skill again. It checks Panic before every yes. A sidecar refusal before
+launch means nothing was sent, even if the watcher recorded a grant but its reply was lost.
+A sidecar grant cannot be reused.
+At grant time the originating work must still take its answer, as for `POST /late_result`:
+Pause or an unreadable work keeps a Cursor letter waiting (a sidecar send ends unsent);
+Stop, failure, a passed deadline, Panic or a closed room withdraw it; an ordinarily finished work
+still gets it. A chat holds one
 waiting letter at a time: a second send to it fails until the first is taken or withdrawn (one
 whose work is gone is withdrawn first). Hook and sidecar hand a letter over only after the
 running watcher grants it for the current epoch (a loopback port and per-epoch secret in the
