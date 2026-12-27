@@ -18,9 +18,11 @@ def settle(page):
 
 # The shell at rest (shell_motion.js): no room still leaving and no animation or transition running that ends (the
 # moving marks' wave loops for good). A place picked in the phone drawer changes inside the room card over a beat and
-# the drawer's close, so what a test reads next is read once that motion is over.
+# the drawer's close, so what a test reads next is read once that motion is over. The window of a place stands, or has
+# gone, when the room under it rests, or no longer does (`data-still`).
 AT_REST = """() => !document.querySelector('[data-leaving]') && document.getAnimations().every((a) =>
-    a.playState !== 'running' || a.effect?.getComputedTiming?.().iterations === Infinity)"""
+    a.playState !== 'running' || a.effect?.getComputedTiming?.().iterations === Infinity)
+    && Boolean(document.documentElement.dataset.placeOpen) === Boolean(document.querySelector('#content[data-still]'))"""
 
 
 def rest(page, timeout=5000):
@@ -29,19 +31,21 @@ def rest(page, timeout=5000):
 
 
 def close_place(page):
-    """Close the window of an open place by its own ×, as a person does before pressing anything it covers; by Telegram's
-    Back where that draws none."""
-    if page.locator('html').get_attribute('data-place-open'):
+    """Close the window of an open place as a person does before pressing anything it covers: by its own ×, or where
+    Telegram's Back stands in its place by that, one step at a time through what is open inside."""
+    for _step in range(9):
+        if not page.locator('html').get_attribute('data-place-open'):
+            return
         cross = page.locator('.place-close')
         if cross.is_visible():
             cross.click()
         else:
-            page.evaluate("window.__ouroLayers.back('control', 'place')")
-        page.wait_for_function("() => !document.querySelector('.place-window:is(.open, [data-leaving])')")
+            page.evaluate('Telegram.WebApp.BackButton.callback()')
+        rest(page)
+    raise AssertionError('the place never closed')
 
 
 def open_nav(page, name):
-    close_place(page)
     door = page.evaluate("async (name) => (await import('/static/modules/pages.js')).pageById(name)?.door || ''", name)
     if door:
         # A place behind a door is opened as a person opens it (Extensions: Settings → Connections → Extensions): the
@@ -62,6 +66,7 @@ def open_nav(page, name):
         page.locator(f'#page-{name}').wait_for(state='visible')
         rest(page)
         return
+    close_place(page)
     row = page.locator(f'[data-nav-page="{name}"]')
     toggle = page.locator('[data-mobile-nav-toggle]:visible').first
     # A one-column section page has Back in place of Places. Return through its real header controls.

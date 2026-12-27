@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from tests._shell_navigation import open_nav
+from tests._shell_navigation import close_place, open_nav
 from tests.settings_browser_helpers import HOME, SETTLED, open_settings
 from tests.test_segmented_layout_browser import _MEASURE as STRIP_MEASURE
 from tests.test_subscription_setup_browser import PROFILE_FRAME, capture, subscription_ui as subscription_ui
@@ -475,8 +475,8 @@ def test_costs_shows_subscriptions_from_the_passive_view_alone_and_its_doors_ope
     door = page.locator('#page-costs .costs-subscriptions [data-costs-account="accounts/codex"]')
     door.wait_for()
     assert " ".join(door.inner_text().split()) == "Codex 2 in rotation · 1 at the limit · next reset in 5h · 1 out of rotation 1 of 2 have room"
-    # It leaves for Settings: its words end, and the drawn ↗ follows them, never read aloud (#4373 item 8).
-    assert door.locator('.ui-door-sign[data-out][aria-hidden="true"] > svg').count() == 1
+    # It leads to a page of Settings in the same window: its words end, and the drawn chevron follows them, never read aloud.
+    assert door.locator('.ui-door-sign:not([data-out])[aria-hidden="true"] > svg').count() == 1
     assert door.locator(".dashboard-settings-glyph svg").count() == 1
     assert page.quota_reads and all(urlparse(url).query == "view=quota" for url in page.quota_reads)
     assert not [url for url in ui["reads"] if "/api/claudexor/" in url and "view=quota" not in url], "no other account read from this tab"
@@ -499,15 +499,14 @@ DOOR_SIGNS = """() => [...document.querySelectorAll('#page-costs .costs-subscrip
 
 
 def test_the_account_doors_of_costs_wear_the_sign_of_where_they_lead_from_the_list_that_shows_them(ui):
-    """Every door of the Subscriptions card opens a page of Settings. From the Dashboard that leaves the section (↗);
-    under Settings it opens another of Settings' pages (the chevron), and its press stays in Settings. The rows the page
-    kept from the other list wear the right sign as soon as the page is shown, before their next read is answered, and
-    are the same buttons."""
+    """Every door of the Subscriptions card opens a page of Settings in the same window: the chevron under either list. The
+    rows the page kept from the other list are the same buttons and wear it before their next read is answered; the way
+    back names the list the press was made under."""
     page, _ = _open(ui, tab="costs")
     general = page.locator('#page-costs .costs-subscriptions [data-costs-account="accounts"]')
     general.wait_for()
-    signs = lambda out: [[path, 1, out, "true", 1] for path in ("accounts/codex", "accounts")]
-    assert page.evaluate(DOOR_SIGNS) == signs(True), "under the Dashboard each door leaves the section"
+    signs = [[path, 1, False, "true", 1] for path in ("accounts/codex", "accounts")]
+    assert page.evaluate(DOOR_SIGNS) == signs, "under the Dashboard"
     page.evaluate("() => { window.__doors = [...document.querySelectorAll('#page-costs [data-costs-account]')]; }")
     same = "() => window.__doors.every((door, at) => door === document.querySelectorAll('#page-costs [data-costs-account]')[at])"
     # From here the passive read stays out: what the doors wear is painted from what they held.
@@ -515,7 +514,7 @@ def test_the_account_doors_of_costs_wear_the_sign_of_where_they_lead_from_the_li
     page.route("**/api/claudexor/status?view=quota", lambda route: held.append(route))
     open_settings(page, "costs")
     page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state="visible")
-    assert page.evaluate(DOOR_SIGNS) == signs(False), "under Settings each is a move inside Settings: the chevron, with no new read answered"
+    assert page.evaluate(DOOR_SIGNS) == signs, "under Settings, with no new read answered"
     assert page.evaluate(same), "the same buttons"
     # The press proves the sign: another page of Settings, whose Back names Settings.
     _serve(page, "accounts")
@@ -526,12 +525,15 @@ def test_the_account_doors_of_costs_wear_the_sign_of_where_they_lead_from_the_li
     assert [page.evaluate("() => document.querySelector('.page.active').id"), back.get_attribute("aria-label")] == ["page-settings", "Back to Settings › Costs"]
     back.click()
     page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state="visible")
-    assert page.evaluate(DOOR_SIGNS) == signs(False)
-    # The Dashboard takes the page back: the outward sign again, at once.
+    assert page.evaluate(DOOR_SIGNS) == signs
+    # The Dashboard takes the page back, and its Back is the Dashboard's.
     _nav(page, "dashboard", 1087)
     page.wait_for_selector("#dashboard-panel-costs.active #page-costs")
-    assert page.evaluate(DOOR_SIGNS) == signs(True), "under the Dashboard again each leaves the section"
+    assert page.evaluate(DOOR_SIGNS) == signs
     assert page.evaluate(same) and held, "the same buttons, and no read was answered meanwhile"
+    general.click()
+    page.locator('#page-settings [data-settings-page="accounts"]').first.wait_for(state="visible")
+    assert back.get_attribute("aria-label") == "Back to Dashboard › Costs"
 
 
 # A dictionary takes effect (i18n.js applyPayload: a language chosen in another window, an updated dictionary).
@@ -1013,8 +1015,8 @@ def test_a_field_typed_under_one_list_is_left_and_saved_once_when_the_other_list
 def test_a_page_refreshes_while_either_list_shows_it_and_stops_when_neither_does(ui, tab, read, period):
     """One column, where a list alone holds its page undrawn: the page's own refresh runs while Settings shows it as it
     does under the Dashboard, and ends when its level closes. Settings' list alone names no page, so nothing reads
-    there, nor in another place. Opened under the Dashboard the page reads again, and one column's Back to the
-    Dashboard's list ends its refresh there too."""
+    there, nor in the room once the window is closed. The Dashboard comes back with the page it showed, which reads and
+    refreshes again; one column's Back to the Dashboard's list ends that there too."""
     page, _ = _open(ui, width=390, height=844, consciousness={} if tab == "consciousness" else None)
     count = lambda: page.evaluate("(path) => window.__reads.filter((read) => new URL(read.url, location.href).pathname === path).length", read)
 
@@ -1038,15 +1040,14 @@ def test_a_page_refreshes_while_either_list_shows_it_and_stops_when_neither_does
     page.locator("#page-settings > .app-page-header [data-shell-back]").click()
     page.locator(HOME).wait_for(state="visible")
     quiet("Settings' list alone: the page's refresh ended and nothing read")
-    _nav(page, "chat", 390)
-    quiet("another place: nothing read")
-    # The Dashboard's row opens the page: it reads, and refreshes while it is shown there.
-    _nav(page, "dashboard", 390)
-    assert page.locator("#page-dashboard").get_attribute("data-section-view") == "auto", "the Dashboard returns as its list"
-    assert page.locator(f"#dashboard-tab-{tab}").get_attribute("aria-selected") == "true"
-    page.wait_for_timeout(200)
+    close_place(page)
+    quiet("the room: nothing read")
+    # The Dashboard comes back as it was left, on the page: it reads, and refreshes while it is shown there.
     listed = count()
-    page.click(f'[data-dashboard-tab="{tab}"]')
+    _nav(page, "dashboard", 390)
+    assert page.locator("#page-dashboard").get_attribute("data-section-view") == "page"
+    assert page.locator(f"#dashboard-tab-{tab}").get_attribute("aria-selected") == "true"
+    assert page.locator(f"#dashboard-panel-{tab}").is_visible()
     page.wait_for_function("([path, n]) => window.__reads.filter((read) => new URL(read.url, location.href).pathname === path).length > n", arg=[read, listed])
     with page.expect_response(_answers(read)) as again:
         page.clock.fast_forward(period)
@@ -1344,23 +1345,21 @@ PANE = """() => { const place = document.querySelector('#page-dashboard');
         direction: style.flexDirection, panel: [r.left, r.top, r.width, r.height] }; }"""
 
 
-def test_a_wide_dashboard_lays_out_its_page_alike_whether_it_stands_beside_the_list_on_its_own_or_was_chosen(ui):
-    # Two panes show an automatic view's pane through ui.css's shared rule, which draws a pane as a grid; the
-    # Dashboard's pane stays the flex column its panels fill (style.css), so the shown panel keeps one box in both views.
+def test_a_wide_dashboard_keeps_its_page_where_it_stands_when_its_row_is_pressed(ui):
+    # Beside the list the page shown is the page open. A pane is drawn as a grid by ui.css's shared rule; the Dashboard's
+    # stays the flex column its panels fill (style.css), and a press on the row already chosen moves nothing.
     page, _ = _open(ui, width=1087, height=740)
     _nav(page, "dashboard", 1087)
     page.wait_for_selector("#page-dashboard .dashboard-panel.active")
     settle = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
     page.evaluate(settle)
-    automatic = page.evaluate(PANE)
-    page.click(f'[data-dashboard-tab="{automatic["tab"]}"]')  # the same row: now a chosen page
-    page.wait_for_function("() => document.querySelector('#page-dashboard').dataset.sectionView === 'page'")
+    opened = page.evaluate(PANE)
+    page.click(f'[data-dashboard-tab="{opened["tab"]}"]')
+    page.wait_for_timeout(300)
     page.evaluate(settle)
     chosen = page.evaluate(PANE)
-    assert (automatic["view"], chosen["view"], chosen["tab"]) == ("auto", "page", automatic["tab"]), (automatic, chosen)
-    assert [automatic["display"], automatic["direction"]] == [chosen["display"], chosen["direction"]] == ["flex", "column"], \
-        (automatic, chosen)
-    assert automatic["panel"] == chosen["panel"], (automatic, chosen)
+    assert (opened["view"], opened["display"], opened["direction"]) == ("page", "flex", "column"), opened
+    assert opened["panel"][2] > 300 and opened == chosen, (opened, chosen)
 
 
 def test_no_tab_scrolls_sideways_at_the_floor_and_a_three_way_choice_keeps_one_line(ui):
@@ -1450,14 +1449,15 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
     assert model["valueWidth"] > model["rowWidth"] * 0.55 and model["valueLines"] <= 3, model
     assert _sideways(page) == []
 
-    # The shared sign, a chevron or ↗ (Circles leaves), is drawn for left to right and turns with the reading direction.
+    # The shared sign, a chevron on every row (Circles opens in the same window too), is drawn for left to right and turns with
+    # the reading direction.
     turns = """() => [...document.querySelectorAll('#page-dashboard [data-setting-row] .ui-door-sign > svg')]
         .map((glyph) => [glyph.parentElement.hasAttribute('data-out'), getComputedStyle(glyph).scale])"""
     ltr = page.evaluate(turns)
     page.evaluate("document.documentElement.dir = 'rtl'")
     rtl = page.evaluate(turns)
     page.evaluate("document.documentElement.removeAttribute('dir')")
-    assert {out for out, _ in ltr} == {True, False}, ltr
+    assert len(ltr) >= 4 and {out for out, _ in ltr} == {False}, ltr
     assert {scale for _, scale in ltr} == {"none"} and {scale for _, scale in rtl} == {"-1 1"}, (ltr, rtl)
 
 
