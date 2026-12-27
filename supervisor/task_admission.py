@@ -979,12 +979,12 @@ def revalidate_project_holds() -> None:
                     raise ProjectAdmissionError("project_routing_fence_changed", "The task's original unscoped assignment changed.")
                 guard = nullcontext()
             else:
-                if binding and basis["project"] is None:
+                if binding and basis["project"] is None and not deferred:
                     raise ProjectAdmissionError(ASSIGNMENT_UNPROVEN, "The original registered Project identity is "
                                                 "missing; automatic recovery is not authorized.")
                 if binding and binding["project_id"] != basis["project_id"] and not deferred:
                     raise ProjectAdmissionError("project_routing_fence_changed", "The task's original Project binding changed.")
-                guard = project_admission_guard(queue.DRIVE_ROOT, basis, snapshot=snapshot)
+                guard = project_admission_guard(queue.DRIVE_ROOT, basis, snapshot=snapshot, admitted=True)
             with guard:
                 workspace = str(task.get("workspace_root") or "")
                 # A folder admitted as merely absent (#1799) keeps that admission while its address stays absent.
