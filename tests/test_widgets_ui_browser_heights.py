@@ -3712,7 +3712,7 @@ def test_a_framed_card_whose_module_failed_to_load_says_so_inside_the_card_inset
                          bottom: card.bottom - box(error).bottom, text: error.textContent.trim() };
             }""", card("short"))
             page.locator(card("short")).screenshot(path=str(shots / f"{engine}-module-failed.png"))
-            assert "module load failed" in geometry["text"], geometry
+            assert geometry["text"] == "widget failed: module unavailable", geometry
             assert abs(geometry["left"] - geometry["title"]) <= 1 and geometry["left"] >= 12, geometry
             assert geometry["right"] >= 12 and geometry["bottom"] >= 12, geometry
         finally:

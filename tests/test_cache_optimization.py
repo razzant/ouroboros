@@ -810,6 +810,8 @@ def test_a_works_life_writes_its_start_only_at_its_entries(name, main_call, monk
     if excused and record["text"] and found and all(line.startswith(excused) for line in found):
         raise LifeBreach(f"{name}:\n" + "\n".join(found))
     assert record["text"] and not found, f"{name}:\n" + "\n".join(found)
+    if name == "a_total_refused_as_a_size_twice_in_one_round":  # the second pass answers it; the work's view is never replaced
+        assert "context_view_renewed" not in {event.get("checkpoint_kind") for event in record["events"]}
     if name in _NAMED_PATHS:
         primary, log = _NAMED_PATHS[name], record["log"]
         refused = [entry for entry in log if entry["kind"] == "refused"]

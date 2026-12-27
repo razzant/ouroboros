@@ -283,17 +283,12 @@ def test_duplicate_anchor_degrades_to_assisted(tmp_path, monkeypatch):
     assert "pyproject.toml" not in plan["carrier_resolved_paths"]
 
 
-# --- insertion point 2: the base re-merge, before write-tree -----------------
-
-
-def test_base_re_merge_resolves_carrier_conflicts_before_write_tree(tmp_path, monkeypatch):
-    """Dirty-tree case of the corpus: committed local carrier bumps PLUS dirty
-    uncommitted work force the Q1=C base re-merge, whose carrier conflicts the
-    engine resolves BEFORE write-tree; the dirty file never enters the built
-    commit."""
+def test_dirty_plan_resolves_the_committed_carriers_before_write_tree(tmp_path, monkeypatch):
+    """A dirty VERSION with a broken anchor cannot turn the committed carrier conflict into a manual one."""
     repo, head = _init_carrier_repo(tmp_path)
     _official_bump(repo, head, "7.0.1")
     _local_bump(repo, "7.1.0")
+    (repo / "VERSION").write_text("unfinished\n", newline="\n")
     (repo / "dirty.txt").write_text("uncommitted owner work\n", newline="\n")
     _point_at(monkeypatch, tmp_path, repo, head)
 
@@ -301,6 +296,7 @@ def test_base_re_merge_resolves_carrier_conflicts_before_write_tree(tmp_path, mo
 
     assert plan["kind"] == "clean", plan
     assert plan["local_dirty_count"] >= 1
+    assert "VERSION" in plan["carrier_resolved_paths"] and (repo / "VERSION").read_text() == "unfinished\n"
     assert plan["merge_commit"], plan
     tree = _git(repo, "ls-tree", "-r", "--name-only", plan["merge_commit"]).stdout
     assert "dirty.txt" not in tree  # Q1=C: dirty work never enters history
@@ -312,7 +308,7 @@ def test_base_re_merge_resolves_carrier_conflicts_before_write_tree(tmp_path, mo
     assert parents[1:] == [plan["base_sha"], plan["target_sha"]]
 
 
-# --- insertion point 3: the live assisted materializer -----------------------
+# --- the live assisted materializer -----------------------------------------
 
 
 def test_live_materializer_resolves_carrier_conflicts_for_the_assisted_lane(tmp_path, monkeypatch):
@@ -481,10 +477,8 @@ def test_every_descriptor_matches_the_live_repo_exactly_once():
     assert install_paths == {"site/install/index.html", "docs/install/index.html"}
 
 
-def test_one_shared_resolver_serves_all_three_insertion_points():
-    """The ratified wiring (spec §1.9-10): ONE shared resolver, called at the
-    planner merge, the base re-merge and the live materializer — all with the
-    official-side preference — and nowhere else in the update machinery.
+def test_one_shared_resolver_serves_the_planner_and_live_materializer():
+    """Both merges use the official-side preference. The builder serializes the planner's merge.
 
     Honest frame, documented rather than simulated: the FIRST pre-v7 -> 7.0.0
     upgrade is driven by the OLD updater, whose code (the pre-redesign
@@ -499,8 +493,8 @@ def test_one_shared_resolver_serves_all_three_insertion_points():
         encoding="utf-8"
     )
     calls = leaf_source.count("resolve_carrier_conflicts(")
-    assert calls == 3, calls
-    assert leaf_source.count('prefer="theirs"') == 3
+    assert calls == 2, calls
+    assert leaf_source.count('prefer="theirs"') == 2
     parent_source = (REPO_ROOT / "supervisor" / "update_merge.py").read_text(
         encoding="utf-8"
     )

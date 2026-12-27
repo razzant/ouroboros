@@ -286,6 +286,55 @@ def test_dictation_mic_appears_once_chosen_records_and_puts_words_at_the_caret(s
     page.locator(".chat-plus-menu:not([data-leaving]) [data-plus-item='dictation']").wait_for()
 
 
+def test_words_that_come_late_leave_the_cursor_in_the_field_the_owner_went_to(subscription_ui):
+    """Stop, then Find in the same room while the engine still transcribes: the words join the draft at the caret saved
+    at Stop, and what is typed meanwhile, its Enter too, stays in Find; it once went on in the draft and sent it. With
+    the cursor in no field the draft takes it, as ever. Each recording is the fixture's oscillator."""
+    state = {"whisper": True, "hold": True, "voice": {"stt": "whisper-voice:stt", "tts": "", "tts_voice": ""}}
+    page = open_app(subscription_ui, width=1280, scheme="light", state=state)
+    field, slot = page.locator("#page-chat #chat-input"), page.locator("#page-chat [data-composer-voice]")
+    find = page.locator("#page-chat .chat-find-input")
+
+    def dictate(at):
+        field.focus()
+        field.evaluate("(f, n) => f.setSelectionRange(n, n)", at)
+        assert page.evaluate(NO_REAL_MICROPHONE), "a press cannot reach a real microphone"
+        slot.locator(".voice-mic").click()
+        slot.locator(".voice-stop:not([disabled])").wait_for()
+        page.wait_for_timeout(500)
+        slot.locator(".voice-stop").click()
+        wait_until(lambda: state["held"], page)
+
+    def words_come(words, draft):
+        state["held"].pop().fulfill(content_type="application/json", body=json.dumps({"text": words}))
+        page.wait_for_function("draft => document.querySelector('#page-chat #chat-input').value === draft", arg=draft)
+        slot.locator(".voice-mic").wait_for()
+
+    def has_cursor(node):
+        return node.evaluate("node => node === document.activeElement")
+
+    field.fill("Buy  today")
+    dictate(at=4)
+    page.click("#page-chat #chat-plus")
+    page.locator(".chat-plus-menu:not([data-leaving]) [data-plus-item='search']").click()
+    find.wait_for()
+    page.keyboard.type("mi")
+    words_come("oat milk", "Buy oat milk today")
+    page.keyboard.type("lk")
+    page.keyboard.press("Enter")
+    assert (find.input_value(), has_cursor(find), field.input_value()) == ("milk", True, "Buy oat milk today")
+    page.keyboard.press("Escape")
+    find.wait_for(state="hidden")
+    dictate(at=len("Buy oat milk today"))
+    page.locator("#page-chat .chat-bubble.assistant .message p").last.click()
+    assert not has_cursor(field), "the cursor in no field"
+    words_come("please", "Buy oat milk today please")
+    page.keyboard.type("!")
+    assert (has_cursor(field), field.input_value()) == (True, "Buy oat milk today please!")
+    assert page.evaluate("window.__nativeMicrophones") == 0
+    assert not any(path == "/api/chat" for path, _ in subscription_ui["posts"]), "dictation never sends"
+
+
 # The caret's line in the field, one row per line of the draft (`drift` checks that against the field's own extent):
 # how much of its box shows in the field and on the screen, and whether a press at its middle reaches the field.
 EDITING_LINE = r"""f => {

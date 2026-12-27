@@ -21,6 +21,7 @@ def _make_worker(wid=0, alive=False, busy_task_id="abc123", exitcode=-11):
     proc.is_alive.return_value = alive
     proc.exitcode = exitcode
     proc.pid = 12345
+    proc._handle = proc.sentinel = None  # a MagicMock would invent a Windows handle, and a stop would hand it to the OS
     w = MagicMock()
     w.wid = wid
     w.proc = proc

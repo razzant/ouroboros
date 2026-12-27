@@ -16,6 +16,7 @@
 // offered (a returning install), Summary's row says skills change in Extensions › Skills and keeps the hub's trust
 // sentence with its choices, which Finish still applies.
 import { skillSourcesApi } from './api_client.js';
+import { isKeyMask } from './settings_controls.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { saidMetaParts } from './harness_presentation.js';
 import { fmt } from './i18n.js';
@@ -64,7 +65,7 @@ export function starterDraftHasKey(settingKey, state, providerFields, secretPlac
     if (draft == null) return undefined;
     const value = String(draft).trim();
     // Match the setup writer's markers: these keep the host's value, never supply a key.
-    if (value === secretPlaceholder || value === '***' || ([7, 11].includes(value.length) && value.endsWith('...'))) return undefined;
+    if (value === secretPlaceholder || isKeyMask(settingKey, value)) return undefined;
     // The read-only legacy address determines which service owns the flat OpenAI key (provider_models.legacy_openai_base).
     return Boolean(value) && !(settingKey === 'OPENAI_API_KEY' && state.legacyCompatibleBaseUrl?.trim());
 }

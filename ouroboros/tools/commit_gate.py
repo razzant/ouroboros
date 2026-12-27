@@ -979,7 +979,7 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
                                       _preflight_execution=getattr(ctx, "_preflight_execution", None),
                                       _frames=getattr(ctx, "_commit_review_frames", None) or {},
                                       _cycles_held=int(bool(getattr(ctx, "_commit_panel_buys_wave", False))))
-    except (BudgetExceeded, BudgetPauseRequested):
+    except (BudgetExceeded, BudgetPauseRequested, *rc.preparation_ended()):  # this work ends here: no panel after it either
         raise
     except rc.ReviewChangeArgumentError as exc:  # e.g. the row was disabled while tests ran: REVIEWER_UNKNOWN
         code = str(exc).partition(":")[0]

@@ -1,12 +1,11 @@
 """Carrier-aware managed-update conflict resolution (owner-ratified: spec §1.9-10,
 batch №8 answer 6=A; mandatory v7next return, owner answers 5.12-5.14=A).
 
-ONE shared resolver serves all three managed-update insertion points in
-``supervisor/update_merge_plan.py`` — the isolated-worktree planner merge, the
-clean-plan base re-merge (both applied BEFORE write-tree) and the live assisted
-materializer (applied BEFORE the mechanical M0 baseline is pinned, so reviewers
-diff a baseline that already carries the span policy) — plus, with the opposite
-preference, the operator rebase helper ``scripts/carrier_rebase_helper.py``.
+The isolated planner and live assisted materializer in
+``supervisor/update_merge_plan.py`` share this resolver. They run it before
+writing a clean tree or pinning the mechanical M0 review baseline respectively.
+The operator rebase helper ``scripts/carrier_rebase_helper.py`` uses the same
+resolver with the opposite preference.
 
 A merge conflict in a release-carrier file is resolved ONLY when every conflict
 in it sits inside a declared carrier span: each span in every stage is
@@ -41,8 +40,8 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 # Index stages of a conflicted path: 1 = merge base, 2 = ours, 3 = theirs.
-# During a managed update "theirs" is the official target in all three
-# insertion points; during a rebase "ours" is the side being rebased onto.
+# During a managed update "theirs" is the official target;
+# during a rebase "ours" is the side being rebased onto.
 _PREFER_STAGE = {"ours": 2, "theirs": 3}
 
 _CARRIER_GIT_TIMEOUT_SEC = 300.0

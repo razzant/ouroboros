@@ -765,6 +765,8 @@ class Session:
             frame["project_id"] = view.room.project_id
         if view.staged:
             frame["attachments"] = view.staged
+            if recipient := wire.room_attachment_recipient(self.state, view.room):
+                frame["attachment_recipient"] = recipient
         if view.reply:
             frame["reply_to"] = view.reply[0]
         item = view.sends[cmid] = Send(frame, view.room, view.reply)

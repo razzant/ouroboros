@@ -1126,7 +1126,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   shared mark's green dot (the amber dot while the room waits for the owner's move, defined next). Both speak only at rest.
 - **Amber is the owner's attention and nothing else:** (1) the owner's move — a
   question still unanswered (the ones Main's pill counts, whether its task stands on it, goes on under its
-  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, a spending limit, Resume after a
+  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, Reconnect a stopped MCP server, a spending limit, Resume after a
   restart, crash or Panic, grant access, a skill review that must run first, local
   changes before an update, an Evolution chip, the consciousness chip or a Consciousness sentence that needs the owner
   or was stopped by a spending limit (new starts refused by its allowance, or its own wake proven held by a limit: its
@@ -2182,24 +2182,21 @@ explicitly. Existing task-detail hydration and replay refresh this projection.
 
 A living card is an object Ouroboros made inside its own message (`show_card`), never a host decision: no status
 chip, no amber, no answer field. The bubble is the object, so the card adds no box of its own: its title
-(`--type-section`, 600) leads, then its body — components drawn exactly as on the Widgets board, a skill's widget, or
+(`--type-section`, 600) leads, then its body — components drawn as on the Widgets board, a skill's widget, or
 an app in a tray — and a foot that says `Ouroboros made this` in meta ink with the card's capsules on the right:
-`Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when it was kept before; on
-the Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
-app, which only puts a request into the draft. Until the body arrives, the card shows its plain words (the text
-Telegram gets) with its loading, retry, unavailable or skill-off line. A failed quiet reconnect keeps the body on
-screen. Each room fetches at most two bodies at once. Queued reads wait while the room is away;
-a row leaving the feed drops its read. A reported press invalidates earlier requests already sent.
-Rooms can share the next fetch, even if queued before the press.
-An explicit refresh keeps a mounted form and draft with Retry on a transient failure; a `404` on that
-refresh replaces the body with its plain words and unavailable line. A press on a card's control is the owner's:
-it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a paused task reads it) or
-the honest failure, and a control meant once locks after it counted. An app's
-frame reads the theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and
-surfaces), at mount and at every theme change. A frame in
-a message (an app, a skill's widget) is at least 120 px and at most 70 % of the window, with `Expand` / `Collapse`
-beyond (a widget the host draws fades where the cap cuts it); at most three run at once, started near the view, and a far one rests as its words with `Open`. A running
-frame has `Close`, which leaves it as its words with `Open` on this device until the owner opens it again; a frame
+`Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when kept before; on the
+Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
+app, which only puts a request in the draft. Until the body arrives, the card shows its plain words (the text
+Telegram gets) with its loading, retry, unavailable or skill-off line. After a failed read the card stands as it was,
+shows the error with `Retry` under its components or its plain words, or, on a `404`, its plain words with the
+unavailable line and no `Retry`; CLIENT_CONTRACT §5 ("Drawing a card") says when each applies. A press on a card's
+control is the owner's: it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a
+paused task reads it) or the honest failure, and a control meant once locks after it counted. An app's frame reads the
+theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and surfaces), at mount and
+every theme change. A frame in a message (an app, a skill's widget) is from 120 px to 70 % of the window tall, with
+`Expand` / `Collapse` beyond (a widget the host draws fades where the cap cuts it); at most three run at once, started
+near the view, and a far one rests as its words with `Open`. A running frame has `Close`, which rests it the same way
+on this device until the owner opens it again; a frame
 held after a start the page did not outlive rests the same way with its one line (Skills in the page). An app's
 script error, unhandled rejection or policy refusal shows on the status line (`App error: …`). What an app hands
 back lands as one line in the owner's draft: nothing in a card ever sends. Copy takes the plain words, Reply
@@ -2219,7 +2216,7 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
   one sits inside a `--chat-photo-min-box` box so its `•••` is never clipped
   (either side); several share the existing two-column grid with
   letterboxed (`contain`) tiles, one column in a narrow chat column. Ouroboros's
-  own photo tiles letterbox the same way — no side crops an image.
+  own photo tiles letterbox the same way.
 - **Video and audio** play in the existing inline players; every other file is
   the existing file card (no PDF viewer). A preview the engine cannot show (HEIC
   in Chromium, an unsupported codec) becomes an ordinary card with Open/Download
@@ -2235,11 +2232,20 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
 - **Handing a file to a task adds nothing on success:** it arrives in the task's
   own message. A file the host could not attach is named in one wrapping line
   right under the owner's words ("Not attached to the task: …", from the routing
-  receipt, live and on replay, never folded away in Main), and Telegram gets the
-  same line. A new turn whose every file was refused is the System mark "Not
-  started: the attachments could not be staged (N files)", except a late answer
-  to a question card, which starts and says why; one that starts with only some
-  says so in its own words.
+  receipt); a file an answer's model did not get whole is named the same way
+  under the answer's words, one line per file from the accepted sends and tool
+  receipts: partly read or seen (pages, frames, sound, span or share; what reached
+  a model for this answer precedes a whole only an earlier request had), seen
+  only by another model or in an earlier request, only its path, not shown, or
+  not confirmed. A long list names its first pages or moments and counts the
+  rest, apart from frames whose time is unknown. Keep the reason when known and
+  the next step visible; files that share a step say it once.
+  A quiet **Files received in full** disclosure names the file and receiving
+  model. Live and replay use the same receipt; Telegram and the terminal say it
+  in text. A new turn whose every file was refused is the
+  System mark "Not started: the attachments could not be staged (N files)",
+  except a late answer to a question card, which starts and says why; one that
+  starts with only some says so in its own words.
 - **The same view everywhere:** the sender's bubble, another tab and the replay
   after reload or restart render the one server view of each attachment. The
   stored text still names the files for the model; only the exact tail the web
@@ -2528,7 +2534,8 @@ where a sign-in that returns to the computer cannot finish, says instead where t
 
 The same kind of button can open an MCP server. Read the current connection before offering a sign-in. When a
 program or a skill manages access, show where to repair it. Report sign-in and tool discovery separately on the
-server card and on the provider return page. Telegram gives the path and the Server ID.
+server card and on the provider return page. Telegram gives the path and the Server ID. How a server that does not
+work says so: §7 “Settings”.
 
 ### Dashboard › Consciousness
 
@@ -3341,6 +3348,19 @@ instead, and let the status text carry the claim.
 ## 7. Onboarding density
 
 Accounts is the common connection surface for subscriptions and API keys. An API key is a §6 row of its provider (the built-in Default, then keys added with Add key): name and status, a meta line naming its roles, Test, its on/off and Remove (on Default it clears the key); an OpenAI key's API strip (Chat Completions · Responses; new keys start on Responses) is what Test uses. A compatible key's consent is one `.ui-checkbox`, “Continue via the compatible API without confirmation that history is preserved”, on its page and in setup's rows alike, unticked until given (the unidentified-gateway fork the owner delegated to a multi-model council consensus, 18–19.11.2026). It is offered by the key's saved facts (a private server that named no program), by a Test refused for want of it, and while one stands — a withdrawal pending Save stays visible and reversible — to be withdrawn. Only Settings notes the dated address and key observations, risk and admission. A named program needs no consent; a public address shows neither note nor box. A fresh check withholds its request for old Ollama (give the minimum version) or no identity where Ollama was seen; consent lifts neither. Typing another address clears the box and says saved facts do not apply. Test checks the draft, saves no draft or readiness and reports its own result with any server reason (a withheld request or a pass on an unnamed server warns). A consent the launch environment holds shows as given and withdraws from here. In setup, Back keeps the box as last shown and Start saves exactly that choice (untouched, what is stored), changing no other setting. A key whose last check found Ollama, or named no program at an address where Ollama was seen, asks on its page how long the model stays loaded after a reply: a select that starts at the server's own setting, its line saying what Ollama does by default and that a longer time keeps the model's memory in use. A role names its key; keys never rotate. Open sign-in link hands off to the current desktop, browser or Telegram host, keeping the wizard; Copy is separate. An unavailable host opener reports a retryable failure; a copy fallback says it copied, never an open.
+ChatGPT alone signs in by either of two ways, each one press from the other: its ordinary page, which comes back to the computer where Ouroboros runs, or a one-time code. The desktop app starts with the page. A browser, Docker and a phone start with the code, since nothing there proves the page could come back; there the press to the page says where the page works, and so does its link. The other way is offered once the engine has said which way the sign-in goes. The press withdraws the steps of the sign-in it cancels before the other starts; they come back only if that one is known to go on. The engine cannot tell a refused code from an unused one, so a shown code that signed nobody in says only that, or that it ran out, and where ChatGPT turns codes on; its page left unfinished says so too. Try again and the other way stand beside either, the engine's words behind Details; a sign-in that ended before its link or code came keeps the engine's reason in view.
+
+**In setup a key is tried as soon as it is typed in** (owner 25.12): once its value is finished (pasted, its field
+left, its API, region or plan changed, Continue pressed), never letter by letter and never for a key the install
+already holds, its provider gets the one short request a Test sends. The line under the field says `Checking…`, then
+`Works` or one sentence that names the cause, with Try again; it stands from the key's first letter, so nothing moves
+under the press that leaves the field. Only a key the provider itself calls wrong frames its field in red and holds
+Continue, whose reason is the same sentence; a press of Continue waits for an answer still out and then goes on by
+itself, or returns the focus to the refused key. No network, no answer, a limit, no credits or a provider that is down
+is said and lets go on, and Summary says it again in place of “configured”. “Configured” stands for access that answered
+or was saved. Where the install sends a provider's key to an address of its own, or keeps that key switched off, setup asks
+nothing by itself: a Test in Settings does.
+
 Models and Agents edit assignments; connections widen choices. Wizard proposals replace only untouched roles in place; edits keep their input, focus and selection. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. For an unconfirmed source, setup disables the maximum and Apply and points to Settings › Models after Start. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Setup names the role's job below it (contract note, Fallback order), never on hover. Only Settings shows `model_roles.MAIN_FOLLOW_NOTE` under Main before Save. A model suggestion and the line under a role show the catalog's
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
@@ -3480,7 +3500,8 @@ The seven wizard steps are Accounts, Models, Choose access, Consciousness, Skill
 Consciousness and Skills only where setup offers them. Codex is the
 recommended start without an API key; other connections name their capability.
 Signed in reports authentication, not execution, independently of model-source and suggestion reads. Accounts names pending, failed or partial reads and offers a
-contextual Retry that keeps the fields. Connected accounts the engine names as agents only read
+contextual Retry that keeps the fields. Accounts that could not be read are said once, above the rows, with Try again beside it;
+an engine nobody has started, or one still starting, failed no read and offers none. Connected accounts the engine names as agents only read
 what they can run and what Ouroboros itself still needs beside Continue, and a healthy read then has
 no Retry. A known model source allows
 Continue and manual model entry even when its inventory or automatic suggestions
@@ -3614,19 +3635,31 @@ is heads: a press opens the entry's page, Add an unsaved one. The card speaks in
 read that waits for the owner here, each with its one action; a fact it has not read is said by the row it concerns,
 never on the card.
 
+**An MCP server that does not work says so with its cause and one button**, alike on the card, first on its own page
+and on its line of the list; the rows that lead there name it before their counts (`Slack stopped`, in the narrow rail
+`Stopped: Slack`) and wear the owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not
+answer or its list failed (it is asked for its tools again), `Sign in again` when its sign-in ended (`Sign in` for the
+first one), `Open` when something has to be corrected, which its own page does not repeat. `Reconnect` is answered in the
+same line: that the server is asked, why it did not help, with the button kept, or `Slack answers again` with the count
+that list returned, and that only when the server itself gave its list; the first status that says something newer ends
+these words. Beside unsaved changes the page offers no `Reconnect` and says to save them first: a Save has it asked. A
+sign-in step is answered in the page's sign-in row. A failed list keeps the last tools, so none is said to be lost; their
+count, times and codes stay among the page's facts, raw errors behind Details. A server that answers with something
+missing from its list is a fact without the mark (`1 failing`), since no press mends it.
+
 **A current choice is its role and its value.** A role that holds one choice (Main model) is a card whose head
 names the role and what it does, then one door row: the value in the primary ink at the title size, under it the
 mark of its source and `Source · how it pays`, and a chevron; one line under the row says what a change does to
 running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
 role of a list (Other work) is a row: its name over what it does, its value at the end.
 
-**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur.
-Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy elsewhere even
-if a read replaces a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
+**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur;
+Escape drops it. Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy
+elsewhere even after a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
 owned Claudexor start), app or local model restart. Pending restart shows both values. Refusal keeps text and
 says why. Ask before raising Access, lowering Safety, opening to the network, enabling automatic grants,
 updating the local runtime past the verified version or removing. Multi-field editors, whole lists (§5 “List
-editors”) and the owner's rules keep their own Save.
+editors”) and Your rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this
@@ -3663,6 +3696,7 @@ there, `Where Safety checks actions` offers `Keep the checker it has now · <mod
 each only where it is open (else disabled, its reason under it), with what is known of that checker (set here,
 missing, or unknown); a checker on a server stays only while its checks are confirmed there, and Main's sheet saves
 `Send` through Safety's own owner settings. With neither open the dialog only explains and OK saves nothing.
+Media sharing in those existing choices opens the same confirmation for adding or removing audio, PDF and video for the selected scope.
 Confirming saves the change and its consent in one write; Cancel changes nothing and accepts nothing; a composition that
 changed meanwhile is shown again and never sent on unasked. A room's sheet says before the pick, under its head when a
 server engine is connected, `On a server engine, this work's context can include other rooms' memory; checks of other
@@ -4054,7 +4088,7 @@ page controls. The chosen row names its page; the heading stays for readers, dee
 jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
 Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
-Extensions holds Skills, MCP servers, Browse and Sources. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
+Extensions holds Skills, MCP servers, Browse and Sources; its rows carry the owner's mark for what waits on their page. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
 Narrower, the list stands under the section name and Ouroboros's picture, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).
 

@@ -482,6 +482,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/context_review_menu.py" = "D03"
 "ouroboros/context_source_view.py" = "D03"
 "ouroboros/context_fit.py" = "D03"
+"ouroboros/start_frames.py" = "D03"  # the lighter start of a small window and the first send below a refused size
 "ouroboros/context_start_bound.py" = "D03"  # the lower bound of a start, refused before the memory capture
 "ouroboros/context_start_advice.py" = "D03"  # checked larger-limit advice after a measured start refusal
 "ouroboros/context_anchor.py" = "D03"  # this conversation's own size anchor and accepted-input floor
@@ -733,6 +734,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/gateways/claudexor_route_health.py" = "D07"
 "ouroboros/gateways/claudexor_live_runs.py" = "D07"
 "ouroboros/llm_claudexor.py" = "D02"
+"ouroboros/llm_claudexor_inputs.py" = "D02"
 "ouroboros/claudexor_model_recovery.py" = "D02"  # projects Claudexor results and recovers one operation after a restart
 "ouroboros/git_shell_policy.py" = "D13"
 "ouroboros/git_observation.py" = "D18"
@@ -848,6 +850,8 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/context_attempt_reader.py" = "D16"
 "ouroboros/context_report_archive.py" = "D16"
 "ouroboros/context_assembly_trace.py" = "D16"
+"ouroboros/attachment_access.py" = "D16"  # what an answer's model received of each owner file, from its send facts
+"ouroboros/attachment_access_rows.py" = "D18"  # that row and the words every surface says for it
 "ouroboros/model_send_seal.py" = "D16"
 "ouroboros/mutation_attribution.py" = "D01"
 "ouroboros/nanny_pacing.py" = "D07"
@@ -1012,6 +1016,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/review_seat_outcome.py" = "D06"
 "ouroboros/review_wave.py" = "D06"
 "ouroboros/review_body_fact.py" = "D06"
+"ouroboros/review_copy_write.py" = "D06"
 "ouroboros/review_custody.py" = "D06"
 "ouroboros/review_operation.py" = "D06"
 "ouroboros/review_pause.py" = "D06"
@@ -1369,8 +1374,11 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 # Tool-side catalog and policy bind the calling task's authority. The wire adapter stays in D02.
 "ouroboros/video_routes.py" = "D05"
 "ouroboros/tools/video_tools.py" = "D05"
+"ouroboros/tools/video_window.py" = "D05"
+"ouroboros/tools/view_media.py" = "D05"
 "ouroboros/tools/vision.py" = "D05"
 "ouroboros/tools/vision_media.py" = "D05"
+"ouroboros/tools/vision_media_recipient.py" = "D05"
 "ouroboros/tools/vision_process.py" = "D05"
 "ouroboros/tools/write_shape.py" = "D13"
 "ouroboros/transcript_prefix.py" = "D01"
@@ -1412,6 +1420,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/vision_routing.py" = "D02"
 "ouroboros/vision_image_limits.py" = "D02"
 "ouroboros/image_preparation.py" = "D02"
+"ouroboros/media_wire.py" = "D02"  # canonical request media parts and their fit estimates
 "ouroboros/workspace_admission.py" = "D17"
 "ouroboros/workspace_executor.py" = "D17"
 "ouroboros/workspace_executor_paths.py" = "D17"
@@ -1886,6 +1895,7 @@ lazy_only = [
   "D12->D04",
   "D12->D05",
   "D12->D06",
+  "D12->D09",
   "D12->D10",
   "D12->D14",
   "D12->D15",

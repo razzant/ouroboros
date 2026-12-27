@@ -524,6 +524,247 @@ def test_a_letter_without_a_reference_is_read_by_its_works_own_state(tmp_path):
     assert late.letter_source_state(tmp_path, ref="e" * 32) == "gone"  # a reference this host never recorded
 
 
+def test_letter_checks_read_each_body_once_without_replaying_its_history(tmp_path, monkeypatch):
+    from ouroboros import store, task_store
+
+    task = "abcd1122"
+    _work(tmp_path, task)
+    ref = _reference(tmp_path, task)
+    for history in (0, 250):
+        if history:
+            task_store.put_handoffs(tmp_path, task, "model_waits",
+                                    {str(i): {"state": "done", "detail": "a" * 2048} for i in range(history)})
+        for reference in ("", ref):
+            bodies, ops = [], []
+            read, handoffs = store.Txn.body_text, store.Txn.handoff_records
+            with monkeypatch.context() as patch:
+                patch.setattr(store.Txn, "body_text", lambda txn, tid: bodies.append(tid) or read(txn, tid))
+                patch.setattr(store.Txn, "handoff_records", lambda txn, ids: ops.extend(ids) or handoffs(txn, ids))
+                assert late.letter_source_state(tmp_path, reference, task) == ""
+            assert bodies == [task] and ops == []
+
+
+@pytest.mark.parametrize("change", ["stop", "transfer", "parent_deadline", "child_deadline", "binding_deadline", "closed"])
+def test_grant_rechecks_controls_after_wait_for_unchanged_revisions(tmp_path, monkeypatch, change):
+    from ouroboros import cancel_intents, deadline_utils, projects_registry, task_store
+
+    parent, task = "abcd1122", "abcd3344"
+    _project_work(tmp_path, parent)
+    ref = _reference(tmp_path, parent)
+    path = late._binding_path(tmp_path, late._report_id(ref))
+    binding = {**json.loads(path.read_text()), "task_id": task}
+    now = datetime.now(timezone.utc)
+    deadline = {"deadline_at": (now + timedelta(minutes=1)).isoformat()}
+    if change == "binding_deadline":
+        binding.update(deadline)
+    path.write_text(json.dumps(binding))
+    if change == "parent_deadline":
+        write_task_result(tmp_path, parent, "running", task_contract=deadline)
+    _work(tmp_path, task, parent_task_id=parent, root_task_id=parent,
+          task_contract=deadline if change == "child_deadline" else {})
+    revisions = task_store._control_revisions
+    assert late.letter_source_state(tmp_path, ref) == ""
+
+    def waited(root, stamps):
+        if not stamps:
+            return revisions(root, stamps)
+        if change == "transfer":
+            # A whole Stop can land after SQLite took its snapshot but before the reader returns.
+            prior = revisions(root, stamps)
+            monkeypatch.setattr(task_store, "_control_revisions", revisions)
+            cancel_intents.request_cancel(root, parent, source="owner")
+            cancel_intents.settle_intent(root, parent, outcome=cancel_intents.SETTLED_ALREADY_SETTLED)
+            return prior
+        if change == "stop":
+            cancel_intents.request_cancel(root, parent, source="owner", scope=cancel_intents.SCOPE_CASCADE)
+        elif change == "closed":
+            projects_registry.update_project(root, "alpha", closed=CLOSED)
+        else:
+            monkeypatch.setattr(deadline_utils, "utc_now", lambda: now + timedelta(minutes=1))
+        bindings, current = revisions(root, stamps)
+        assert current == stamps and set(stamps) == {parent, task}
+        return bindings, current
+
+    monkeypatch.setattr(task_store, "_control_revisions", waited)
+    assert late.letter_source_state(tmp_path, ref) == "gone"
+
+
+@pytest.mark.parametrize("during", ["address", "fence", "no_ref_room"])
+def test_letter_sees_a_stop_transferred_while_reading_its_controls(tmp_path, monkeypatch, during):
+    """The original completion survives Stop. Only followup_stop now proves what happened."""
+    from ouroboros import cancel_intents, owner_pause, projects_registry
+
+    task = "abcd1122"
+    _project_work(tmp_path, task)
+    ref = _reference(tmp_path, task)
+    write_task_result(tmp_path, task, "completed", terminal_origin="model_final",
+                      outcome_axes={"execution": {"status": "ok"}})
+    service = _letters(monkeypatch, tmp_path)
+    record = {"origin_task_id": task, "call_ref": "" if during == "no_ref_room" else ref,
+              "return_to": service._origin(SimpleNamespace(task_id=task))["return_to"]}
+    assert service._source_state(record) == ""
+    module, name = {"address": (late, "check_address"), "fence": (owner_pause, "read_fence"),
+                    "no_ref_room": (projects_registry, "project_binding_for_task")}[during]
+    original = getattr(module, name)
+    transferred = []
+
+    def waited(*args, **kwargs):
+        answer = original(*args, **kwargs)
+        if not transferred:
+            transferred.append(True)
+            cancel_intents.request_cancel(tmp_path, task, source="owner", allow_settled_target=True)
+            cancel_intents.settle_intent(tmp_path, task, outcome=cancel_intents.SETTLED_ALREADY_SETTLED)
+        return answer
+
+    monkeypatch.setattr(module, name, waited)
+    state = service._source_state(record)
+    row = late._read_work(tmp_path, task)
+    assert transferred and row["status"] == "completed" and row["followup_stop"]
+    assert not cancel_intents.active_intents(tmp_path, strict=True)
+    assert state == "gone"
+
+
+@pytest.mark.parametrize("change", ["close", "stop", "pause", "root", "parent", "task"])
+def test_unreferenced_grant_includes_room_wait_in_its_source_check(tmp_path, monkeypatch, change):
+    from ouroboros import cancel_intents, deadline_utils, owner_pause, project_admission, projects_registry
+
+    root, parent, task = "abcd1122", "abcd3344", "abcd5566"
+    _project_work(tmp_path, root)
+    _work(tmp_path, parent, parent_task_id=root, root_task_id=root)
+    _work(tmp_path, task, parent_task_id=parent, root_task_id=root)
+    now = datetime.now(timezone.utc)
+    for name, tid in (("task", task), ("parent", parent), ("root", root)):
+        if change == name:
+            deadline = (now + timedelta(minutes=1)).isoformat()
+            write_task_result(tmp_path, tid, "running", task_contract={"deadline_at": deadline})
+    service = _letters(monkeypatch, tmp_path)
+    record = {"origin_task_id": task, "return_to": service._origin(SimpleNamespace(task_id=task))["return_to"]}
+    assert service._source_state(record) == ""
+    read = project_admission.reserved_project_for_chat
+
+    def waited(*args, **kwargs):
+        answer = read(*args, **kwargs)
+        monkeypatch.setattr(project_admission, "reserved_project_for_chat", read)
+        if change == "stop":
+            cancel_intents.request_cancel(tmp_path, parent, source="owner")
+        elif change == "close":
+            projects_registry.update_project(tmp_path, "alpha", closed=CLOSED)
+            projects_registry.update_project(tmp_path, "alpha", closed=None)
+        elif change == "pause":
+            owner_pause.install_fence(tmp_path, root, request_id="pause")
+        else:
+            monkeypatch.setattr(deadline_utils, "utc_now", lambda: now + timedelta(minutes=1))
+        return answer
+
+    monkeypatch.setattr(project_admission, "reserved_project_for_chat", waited)
+    assert service._source_state(record) == ("held" if change == "pause" else "gone")
+
+
+@pytest.mark.parametrize("field", ["owner_pause", "budget_pause"])
+def test_interrupted_letter_waits_for_its_live_pause(tmp_path, field):
+    from ouroboros.task_store import patch_document
+
+    task = "abcd1122"
+    _work(tmp_path, task)
+    ref = _reference(tmp_path, task)
+    patch_document(tmp_path, task, lambda row: {**row, "status": "interrupted", field: {"state": "paused"}})
+    assert late.letter_source_state(tmp_path, ref) == "held"
+    assert late.letter_source_state(tmp_path, task_id=task) == "held"
+    patch_document(tmp_path, task, lambda row: {**row, field: {}})
+    assert late.letter_source_state(tmp_path, ref) == "gone"
+
+
+def test_main_letter_loses_its_address_on_binding_alone(tmp_path, monkeypatch):
+    from ouroboros import store_bindings, task_store
+
+    task = "abcd1122"
+    _work(tmp_path, task)
+    chat = _project_work(tmp_path, "abcd3344")
+    service = _letters(monkeypatch, tmp_path)
+    record = {"origin_task_id": task, "return_to": {"chat_id": 1}}
+    assert service._source_state(record) == ""
+    revisions = task_store._control_revisions
+
+    def move(root, ids):
+        if ids:
+            monkeypatch.setattr(task_store, "_control_revisions", revisions)
+            store_bindings.bind(root, {"task_id": task, "project_id": "alpha", "project_chat_id": chat}, {})
+            assert task_store.signatures(root, ids) == ids
+        return revisions(root, ids)
+
+    monkeypatch.setattr(task_store, "_control_revisions", move)
+    assert service._source_state(record) == "gone"
+
+
+def test_unreferenced_letter_placement_skips_operation_history(tmp_path, monkeypatch):
+    from ouroboros import store, task_store
+
+    parent, task = "abcd1122", "abcd3344"
+    _work(tmp_path, parent)
+    _work(tmp_path, task, parent_task_id=parent, root_task_id=parent)
+    for tid in (parent, task):
+        task_store.put_handoffs(tmp_path, tid, "model_waits", {"old": {"state": "done"}})
+    service = _letters(monkeypatch, tmp_path)
+    record = {"origin_task_id": task, "return_to": {"chat_id": 1}}
+    reads, read = [], store.Txn.body_text
+    monkeypatch.setattr(store.Txn, "body_text", lambda txn, tid: reads.append(tid) or read(txn, tid))
+    monkeypatch.setattr(store.Txn, "handoff_records", lambda *_: pytest.fail("opened operation history"))
+    assert service._source_state(record) == ""
+    assert reads == [task, parent]
+    assert service._source_state({**record, "return_to": {"local": 7}}) == "gone"
+
+
+def test_letter_checks_do_not_reuse_a_changed_or_unreadable_origin(tmp_path, monkeypatch):
+    from ouroboros import cancel_intents, store, task_store
+
+    task = "abcd1122"
+    _work(tmp_path, task)
+    ref = _reference(tmp_path, task)
+    with monkeypatch.context() as patch:
+        def busy(*args, **kwargs):
+            raise store.StoreBusy("busy")
+        patch.setattr(task_store, "_control_revisions", busy)
+        assert late.letter_source_state(tmp_path, ref) == "held"
+        assert late.letter_source_state(tmp_path, ref, distinguish_busy=True) == "busy"
+    path = tmp_path / "state" / "cancel_intents.json"
+    path.write_text("{", encoding="utf8")
+    assert late.letter_source_state(tmp_path, ref) == "held"
+    path.unlink()
+    revisions, reads = task_store._control_revisions, []
+
+    def intervening_write(root, ids):
+        if ids:
+            reads.append(tuple(ids))
+            if len(reads) == 1:
+                task_store.put_handoffs(root, task, "model_waits", {"new": {"state": "done"}})
+        return revisions(root, ids)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store, "_control_revisions", intervening_write)
+        binding = late.binding_for_report(tmp_path, late._report_id(ref))
+        assert late.current_source(tmp_path, binding)[0] == task and reads == []
+        service = _letters(monkeypatch, tmp_path)
+        service.epoch, service.secret = "test-epoch", "test-secret"
+        record = service.outbox.begin(program="antigravity", session_id=SID, authority_epoch=service.epoch,
+                                      expires_at="2999-01-01T00:00:00+00:00", call_ref=ref)
+        request = {"op": "grant", "kind": "sidecar", "protocol": 2, "epoch": service.epoch,
+                   "session_id": SID, "corr_id": record["corr_id"]}
+        patch.setattr(importlib.import_module("desktop_agents.lib.connect"), "sidecar_registered", lambda _: True)
+        assert service._grant(request, service.secret)["ok"] and reads == [(task,), (task,)]
+        assert not service._grant(request, service.secret)["ok"] and len(reads) == 2
+        reads.clear()
+        with store.acquisition_budget(0):
+            assert late.letter_source_state(tmp_path, ref) == "held" and len(reads) == 1
+
+    def stop(*args, **kwargs):
+        write_task_result(tmp_path, task, "cancel_requested")
+        return {}
+    with monkeypatch.context() as patch:
+        patch.setattr(cancel_intents, "active_intents", stop)
+        assert late.letter_source_state(tmp_path, ref) == "gone"
+    assert late.letter_source_state(tmp_path, ref) == "gone"
+
+
 def test_a_works_room_is_the_hosts_placement_and_a_hidden_or_unreadable_one_is_never_main(tmp_path):
     _work(tmp_path, "bbbb0001")
     assert late.letter_room(tmp_path, "bbbb0001") == {"chat_id": 1, "project_id": "", "incarnation": ""}
@@ -571,8 +812,8 @@ def _letters(monkeypatch, root: Path):
     monkeypatch.syspath_prepend(str(APP_SKILLS))
     service = importlib.import_module("desktop_agents.lib.service")
     return service.Service(root / "skill-state", room=lambda task_id: late.letter_room(root, task_id),
-                           origin=lambda record: late.letter_source_state(
-                               root, str(record.get("call_ref") or ""), str(record.get("origin_task_id") or "")))
+                           origin=lambda record, **kwargs: late.letter_source_state(
+                               root, str(record.get("call_ref") or ""), str(record.get("origin_task_id") or ""), **kwargs))
 
 
 def test_a_close_and_reopen_between_looks_ends_every_earlier_address_of_its_project(tmp_path):

@@ -186,6 +186,13 @@ test('domDouble matches #id, single-quoted attrs, :is(), :modal, :focus-visible,
     assert.equal(btn.matches(':focus-visible'), false);
     wrap.focus();
     assert.equal(doc.activeElement, btn);
+    const frame = el('iframe'), hiddenFrame = el('iframe', { attrs: { hidden: '' } });
+    wrap.append(frame, hiddenFrame);
+    assert.equal(frame.tabIndex, 0);
+    frame.focus();
+    assert.equal(doc.activeElement, frame);
+    hiddenFrame.focus();
+    assert.equal(doc.activeElement, frame);
     otherBtn.focus();
     assert.equal(doc.activeElement, otherBtn);
     assert.equal(btn.matches(':focus-visible'), false);

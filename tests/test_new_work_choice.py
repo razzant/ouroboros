@@ -268,6 +268,7 @@ def test_a_letters_pick_and_file_follow_one_reading_of_who_takes_the_words(rooms
     from ouroboros.gateway import ws
     from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
     from ouroboros.task_results import write_task_result
+    from supervisor import queue
     from tests._peer_letter_reply import _row, _selection
     from tests._vision_media_fixtures import GEMINI, MP4, OTHER as alternate, shown_route
 
@@ -283,6 +284,7 @@ def test_a_letters_pick_and_file_follow_one_reading_of_who_takes_the_words(rooms
     ctx = _ctx(root, direct=lambda *args, **kwargs: turns.append((args[1], kwargs["task_metadata"])), running={
         author: {"task": {"id": author, "_execution_owner": carrier, "_attempt": 1, **facts},
                  "lane": "conversation", "reply_expected": True, "attempt": 1}})
+    monkeypatch.setattr(queue, "RUNNING", ctx.RUNNING)  # acceptance and delivery see the same live work
     assert conversation_lease.open_author_intake(root, author, f"owner:{chat_id}", attempt=1)
     bridge, _echoes = _web_bridge(root, monkeypatch)
     reading = conversation_lease.author_intake_accepting

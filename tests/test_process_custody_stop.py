@@ -73,6 +73,50 @@ def test_reaper_preserves_same_pid_append_and_opaque_bytes(tmp_path, monkeypatch
     assert custody._read_ledger(tmp_path) == [appended]
 
 
+@pytest.mark.parametrize("identical", [False, True])
+def test_an_update_preserves_a_registration_that_came_while_it_judged_a_dead_row(tmp_path, monkeypatch, identical):
+    """The Update door closes a dead older service's row untouched. A registration of the same PID that lands meanwhile
+    stays in the ledger and in the ownership set, also when it reads exactly like the row being closed."""
+    dead = {"pid": 2**31 - 1, "pgid": 0, "scope": "session", "purpose": "service:old"}
+    appended = dead if identical else {**dead, "purpose": "service:new"}
+    path = custody.ledger_path(tmp_path)
+    assert custody.append_jsonl(path, dead)
+    before = path.read_bytes()
+    forgotten = []
+
+    def judge_and_append(entry, **_kw):
+        assert entry == dead
+        assert path.read_bytes() == before, "the row is judged once"
+        assert custody.append_jsonl(path, appended)
+        return False
+
+    monkeypatch.setattr(custody, "_fingerprint_matches", judge_and_append)
+    monkeypatch.setattr(custody, "measured_identity_mismatch", lambda _entry: {})
+    monkeypatch.setattr("ouroboros.owned_shutdown.forget_ledgered_rows", lambda _root, rows: forgotten.extend(rows))
+    assert custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
+    assert custody._read_ledger_strict(tmp_path) == (True, [appended])
+    assert len(path.read_bytes().splitlines()) == 1, "the judged row itself is compacted"
+    assert forgotten == [], "the set still holds the PID for its new registration"
+
+
+def test_a_sweeps_own_launch_rows_go_while_an_equal_pid_registration_stays(tmp_path, monkeypatch):
+    """What a pass published hangs on the launch's own id: it is closed in both stores, and so is a launch that only
+    the ownership set names. The same PID registered again beside it, in the very words of the old row, is not."""
+    old = {"pid": 123, "scope": "session", "purpose": "service:old"}
+    published = {**old, "instance": "met", "exit_unmeasured": True}
+    set_only = {"pid": 456, "scope": "session", "purpose": "maintenance", "instance": "set-only"}
+    path = custody.ledger_path(tmp_path)
+    assert custody.append_jsonl(path, old)
+    previous = path.read_bytes()
+    for row in (published, old):
+        assert custody.append_jsonl(path, row)
+    forgotten = []
+    monkeypatch.setattr("ouroboros.owned_shutdown.forget_ledgered_rows", lambda _root, rows: forgotten.extend(rows))
+    custody._rewrite_ledger(tmp_path, [], previous=previous, settled=[published, old, set_only])
+    assert [json.loads(line) for line in path.read_bytes().splitlines()] == [old]
+    assert {custody.custody_record_id(row) for row in forgotten} == {"launch-met", "launch-set-only"}
+
+
 @pytest.mark.parametrize("before", [b"", b'{"unfinished":'])
 def test_a_disk_that_fills_while_a_process_is_recorded_leaves_the_ledger_readable(tmp_path, monkeypatch, before):
     """Half of one row refused every later update, restore and rollback (``custody_ledger:unreadable``) until somebody

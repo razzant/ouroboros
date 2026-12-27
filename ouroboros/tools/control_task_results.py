@@ -926,7 +926,7 @@ def _await_messages(ctx: ToolContext, timeout_sec: Optional[int] = None, mode: A
                     services: Any = None, keep_awake: Any = None) -> str:
     """Unless a mode is named, an omitted or positive ``timeout_sec`` (the wake time of any sleep) sleeps
     (``_await_as_sleep``: released once nothing live keeps it, owner Q2=A). A named in_slot, a zero
-    window (a peek) and a task with no continuation owner instead hold this task's worker slot until an
+    window (one-second floor) and a task with no continuation owner instead hold this task's worker slot until an
     unread mailbox entry exists or the window elapses. Delivers nothing: the round-top drain owns delivery and
     acknowledgement, exactly as after a wait_task early return. The mailbox is one Stop rail's carrier: Wrap
     up and a direct turn's Stop end the wait like any message; Stop now of an in-process Presence turn writes
@@ -1045,26 +1045,27 @@ def await_messages_entry() -> ToolEntry:
     return ToolEntry("await_messages", {
         "name": "await_messages",
         "description": (
-            "Wait without model rounds for this task's mail or for what you select. With no mode named it SLEEPS: no "
-            "slot is held and your process is released once nothing live keeps it (what does is named). "
+            "Wait for mail or events without model rounds. By default, sleep frees the slot. A fallback from cold "
+            "to warm names the blockers. Local services and local reviews (even in preparation) need warm. "
             "Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
             "wake time. Selectors narrow it: the letters and end of readable `tasks` (one already ended is listed under "
             "ended, not awaited) or the host's silence notice about one of them or its subtree, the terminal of delegated "
             "`runs` you own, the exit of "
             "your own `services` (warm only: the start each has now; a replaced, stopped or lost one wakes you as "
-            "unknown, never as success). A place event the host marks as a wake wakes any wait past its selectors; one "
-            "marked as context ends none and stays unread for your next round. The owner's messages, controls, "
+            "unknown, never as success). Place events marked as wakes override selectors. Context events wake nothing and stay unread "
+            "until your next round. The owner's messages, controls, "
             "typed descendant escalations and a new question from any ordinary run you own always wake you; other "
             "mail waits unread. Selecting a reviewer run refuses the whole wait "
             "and points to its review surface. Question "
             "sources are delivered, not answered. mode=warm keeps your process and browser; mode=cold saves your "
             "continuation and releases the process only after the body accepts custody of your bound external runs "
-            f"({COLD_WAKE_WORDS}; local services need warm). Retained "
+            f"({COLD_WAKE_WORDS}). Retained "
             "external runs and live children keep your tree's folder lane. A source already ready answers at once; "
             "so does a named task, unseen by you, held by a stop or a lasting Project "
             "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
-            "still applies. Settled is not successful: read a task's result when you wake. mode=in_slot (and "
-            "a zero timeout_sec, a peek) keeps your process but yields acting capacity until this task has unread mail or the window "
+            "still applies. Settled is not successful: read a task's result when you wake. mode=in_slot "
+            "(also timeout_sec=0 alone, 1 second minimum) keeps your process but yields acting capacity until "
+            "this task has unread mail or the window "
             "elapses, narrowed only by your deadline or execution budget (the result names the bound), and delivers "
             "nothing itself: the message reaches you at the next round top. "
             "The in-flight tool lease keeps the supervisor's silence attention (a notice, never a stop) off "

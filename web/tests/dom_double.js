@@ -282,7 +282,7 @@ class Node extends Events {
     set open(value) { if (value) this.attrs.set('open', ''); else { this._modal = false; this.attrs.delete('open'); } }
     get tabIndex() {
         if (this.hasAttribute('tabindex')) { const n = Number.parseInt(this.getAttribute('tabindex'), 10); return Number.isNaN(n) ? 0 : n; }
-        return ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'A', 'SUMMARY'].includes(this.tagName) ? 0 : -1;
+        return ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'A', 'SUMMARY', 'IFRAME'].includes(this.tagName) ? 0 : -1;
     }
     set tabIndex(value) { this.setAttribute('tabindex', String(Number(value) || 0)); }
     get id() { return this.attrs.get('id') || ''; }
@@ -378,7 +378,7 @@ class Node extends Events {
             doc.focusVisibleElement = null;
             return;
         }
-        const focusable = !this.disabled && (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY'].includes(this.tagName)
+        const focusable = !this.disabled && !this.closest('[hidden]') && (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY', 'IFRAME'].includes(this.tagName)
             || (this.tagName === 'A' && this.attrs.has('href'))
             || this.attrs.has('tabindex')
             || (this.attrs.has('contenteditable') && this.attrs.get('contenteditable') !== 'false'));

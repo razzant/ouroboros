@@ -13,8 +13,8 @@ artifact / a recorded WIRE fact / the byte truth of the worktree:
   README badge, ARCHITECTURE header, uv.lock, install pages) names the official
   version — the Q8 projection transferred the carriers, none drifted. The
   configured update source (W2-F2) survives the whole cycle.
-* S19 — MANAGED UPDATE, CONFLICTING → TYPED REFUSAL, TREE INTACT: a genuine code
-  conflict routes the smart apply to the assisted lane, whose admission refuses
+* S19 — MANAGED UPDATE, CONFLICTING → TYPED REFUSAL, TREE INTACT: the owner
+  requests assisted resolution of a genuine code conflict. Admission refuses
   TYPED when the model budget is exhausted (the ledger is seeded to the exact
   configured limit through the tree's own usage-accounting writers). Nothing is
   changed: the full worktree fingerprint (dirty work included) is byte-identical
@@ -422,7 +422,7 @@ def test_s19_conflicting_update_refused_typed_with_tree_intact(
 
             before = _tree_fingerprint(clone)
             envelope = _api_status(server.base_url, "POST", "/api/update/apply", {
-                "strategy": "auto_merge",
+                "strategy": "assisted",
                 "expected_base_sha": base_sha,
                 "expected_target_sha": target_sha,
             }, timeout=600)

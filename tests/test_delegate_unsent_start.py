@@ -314,13 +314,14 @@ def test_what_its_task_was_told_to_keep_holds_the_continue_only_as_it_does_witho
     assert recheck_held_continuations() == ([ack["successor_task_id"]] if service else [])
 
 
-def test_the_same_start_closes_itself_on_this_build_and_nothing_waits_for_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
+def test_the_same_start_closes_itself_on_this_build_and_nothing_waits_for_it(tmp_path, monkeypatch, failure):
     """The failure proves itself at once: the helper ends unrun without a model turn, and the tree's Continue starts."""
     from ouroboros.task_results import write_task_result
     from supervisor.continuation_admission import admit_continuation
 
     _install_queue(tmp_path, monkeypatch)
-    helper = _helper(tmp_path, monkeypatch)
+    helper = _helper(tmp_path, monkeypatch, failure("its own failure"))
     assert helper.boot() == "" and helper.ctx._configured_startup_refusal["reason"] == "daemon_unreachable"
     [request] = transport._rows(tmp_path, custody.START_REQUESTED)
     assert custody.invocation_record(tmp_path, request["invocation_id"])["state"] == "failed_definite"
@@ -330,6 +331,31 @@ def test_the_same_start_closes_itself_on_this_build_and_nothing_waits_for_it(tmp
     rows = custody.custody_rows(tmp_path)
     assert transport._sweep(tmp_path, helper.engine) == [] and custody.custody_rows(tmp_path) == rows
     assert not helper.engine.creates
+
+
+def test_a_cut_start_whose_own_closing_row_is_lost_stays_unknown_and_its_continue_waits(tmp_path, monkeypatch):
+    """Without that row nothing on record says that the command was never whole, and the sweep takes an ended sender's
+    answer only for a connection that was never made. The start stays open with its private copy and its registration,
+    its tree's Continue waits, and nothing is sent again."""
+    from ouroboros import subagent_bootstrap as bootstrap
+    from ouroboros import subagent_worktrees
+    from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
+
+    _install_queue(tmp_path, monkeypatch)
+    sender = _helper(tmp_path, monkeypatch, httpx.WriteTimeout("its own failure"), engine_class=_Registering,
+                     access="workspace_write")
+    shown = [{"role": "system", "content": "You are a helper."}, {"role": "user", "content": "Summarize the layout."}]
+    emit = custody.emit
+    with monkeypatch.context() as lost:
+        lost.setattr(custody, "emit", lambda root, kind, row, **kw: not row.get("definite") and emit(root, kind, row, **kw))
+        bootstrap.append_startup_receipt(sender.ctx, shown, sender.boot())
+    _ended(_held(sender, shown))
+    ack = admit_continuation(ROOT, action_nonce=NONCE)
+    assert ack["held"] and [row["invocation_id"] for row in ack["blockers"]] == [sender.key], ack
+    _untouched(sender, custody.custody_rows(tmp_path))
+    assert recheck_held_continuations() == []
+    kept = subagent_worktrees.find_execution_snapshot(custody.invocation_record(tmp_path, sender.key)["snapshot_id"])
+    assert os.path.isdir(kept["path"]) and list(sender.engine.projects) == ["prj-1"] and not sender.engine.released
 
 
 @pytest.mark.parametrize("failure", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError])
@@ -756,7 +782,7 @@ def test_the_registration_a_start_made_is_released_only_once_the_start_is_closed
 
 class _Overtaken(transport.Engine):
     """An engine of before store identities and lookups, the only kind an explicit retry may still be sent to.
-    ``meanwhile`` runs while the first create is connecting: its caller stopped waiting, and its worker lives on."""
+    ``meanwhile`` runs while the first create is on its way: its caller stopped waiting, and its worker lives on."""
 
     meanwhile = None
 
@@ -778,10 +804,10 @@ def _apart(function, *args):
     return answer
 
 
-def _overlap(root, monkeypatch, *, lose=1):
-    """A first create still connecting when the model retries it: that retry is accepted, its reply is lost, and only
-    then does the first one learn that it never connected."""
-    helper = _helper(root, monkeypatch, engine_class=_Overtaken, store="", lookup=False)
+def _overlap(root, monkeypatch, failure, *, lose=1):
+    """A first create still on its way when the model retries it: that retry is accepted, its reply is lost, and only
+    then does the first one learn that its own send failed."""
+    helper = _helper(root, monkeypatch, failure, engine_class=_Overtaken, store="", lookup=False)
     retried = []
 
     def overtake():
@@ -795,13 +821,14 @@ def _overlap(root, monkeypatch, *, lose=1):
     return helper, answer, retried[0]
 
 
-def test_a_first_send_that_never_connected_cannot_close_the_start_its_retry_had_sent(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
+def test_a_first_send_that_was_not_whole_cannot_close_the_start_its_retry_had_sent(tmp_path, monkeypatch, failure):
     """The retry's work may be running and writing: neither the first send's own proof nor a sweep may free the tree."""
     from ouroboros.task_results import write_task_result
     from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
 
     _install_queue(tmp_path, monkeypatch)
-    helper, answer, retried = _overlap(tmp_path, monkeypatch)
+    helper, answer, retried = _overlap(tmp_path, monkeypatch, failure("the first send was not whole"))
     key = helper.key
     assert [create[0] for create in helper.engine.creates] == [key], helper.engine.creates
     for said in (answer, retried):

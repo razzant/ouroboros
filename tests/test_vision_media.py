@@ -3,10 +3,13 @@
 The end-to-end case keeps the staged attachment, the path the model is shown, the real file roots, the tool body,
 its tracked child, the real ``LLMClient.vision_query`` and the OpenAI SDK; only the child's HTTP receiver (in memory,
 answering with the digest of what it received; sockets refused) and its price lookup are fixtures. The wire cases
-read the public OpenRouter body as sent; the route cases record the one call the tool makes.
+read the OpenRouter body and those of the official OpenAI and Anthropic APIs as sent, from Main and from Vision
+alike; the route cases record the one call the tool makes.
 """
 from __future__ import annotations
 
+import base64
+from ouroboros.tools import vision_media_recipient
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +19,9 @@ import pytest
 
 from tests._openrouter_wire import _keepalive_wire, _peer
 from tests._openrouter_wire import isolated as isolated  # noqa: F401 - fixture
-from tests._vision_media_fixtures import FIXTURE, GEMINI, MP4, OGG, PDF, PNG, SUBSCRIPTION, _carried, _media_parts, _wav
+from tests._vision_media_fixtures import (
+    FIXTURE, GEMINI, M4A, MP3, MP4, OGG, PDF, PNG, SUBSCRIPTION, _carried, _media_parts, _turn, _wav, no_form, official)
+from tests._vision_media_fixtures import chat as chat
 
 
 # --- The wire: the part goes as given; a public OpenRouter PDF asks for the model's own file input ---------------
@@ -51,6 +56,51 @@ def test_the_original_goes_on_the_wire_unchanged(isolated, monkeypatch, name, ra
     assert (native in plugins) is (public and kind == "file")
     # Money: non-text input, and any plugin beyond the compression opt-out, leave the price unknown.
     assert carries_nontext_input(wire) and carries_add_on_charge(wire) is (public and kind == "file")
+
+
+def _b64(raw):
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _url(mime, raw):
+    return f"data:{mime};base64,{_b64(raw)}"
+
+
+@pytest.mark.parametrize("wire,name,raw,block", [
+    ("Anthropic Messages", "scan.pdf", PDF, {"type": "document", "title": "scan.pdf", "source": {
+        "type": "base64", "media_type": "application/pdf", "data": _b64(PDF)}}),
+    ("OpenAI Responses", "scan.pdf", PDF, {"type": "input_file", "filename": "scan.pdf", "detail": "high",
+                                           "file_data": _url("application/pdf", PDF)}),
+    ("OpenAI Responses", "a.wav", _wav(), {"type": "input_audio", "audio_url": _url("audio/wav", _wav())}),
+    ("OpenAI Responses", "a.mp3", MP3, {"type": "input_audio", "audio_url": _url("audio/mpeg", MP3)}),
+    ("OpenAI Responses", "a.m4a", M4A, {"type": "input_audio", "audio_url": _url("audio/mp4", M4A)}),
+    ("OpenAI Responses", "a.ogg", OGG, {"type": "input_audio", "audio_url": _url("audio/ogg", OGG)}),
+    ("OpenAI Chat Completions", "scan.pdf", PDF, {"type": "file", "file": {
+        "filename": "scan.pdf", "file_data": _url("application/pdf", PDF)}}),
+    ("OpenAI Chat Completions", "a.wav", _wav(), {"type": "input_audio", "input_audio": {"data": _b64(_wav()), "format": "wav"}}),
+    ("OpenAI Chat Completions", "a.mp3", MP3, {"type": "input_audio", "input_audio": {"data": _b64(MP3), "format": "mp3"}}),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_an_official_api_receives_the_original_in_its_documented_form_from_main_and_from_vision(
+        chat, monkeypatch, wire, name, raw, block):
+    """The conversation's own Send and a separate Vision call put one block on the wire: the exact bytes, nothing of
+    ours beside them. A Vision model chosen elsewhere does not take the original from Main."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.tools.vision_media import media_kind, media_part, media_token_proxy, pin_required_original
+
+    model, url, sent = official(monkeypatch, wire)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", GEMINI)
+    prepared = chat.send(chat.message((name, raw), turn=_turn(model)), model=model)
+    LLMClient().chat(messages=prepared, model=model, max_tokens=16)
+    mime, kind = media_kind(raw[:64], name)
+    part = media_part(raw, mime, kind, name)
+    text, _usage = LLMClient().vision_query("What is in it?", [], model=model, media=[pin_required_original(part, model)])
+    assert text == "ok" and [request.url for request in sent] == [url, url] and chat.sent == []
+    assert [_media_parts(request.body) for request in sent] == [[block], [block]] and _carried(block) == raw
+    assert not any(b"_media" in request.content or b"_original" in request.content for request in sent)
+    # The window's allowance follows the bytes, whatever form the wire gives them.
+    assert media_token_proxy(block) == media_token_proxy(part) > 0
+    kept = "".join(path.read_text(errors="replace") for path in chat.data.parent.rglob("*") if path.is_file())
+    assert _b64(raw)[8:48] not in kept and "dummy-openai-key" not in kept and "dummy-anthropic-key" not in kept
 
 
 def test_a_route_our_lane_cannot_carry_refuses_before_any_send(monkeypatch):
@@ -115,10 +165,13 @@ def test_without_the_owner_s_vision_choice_nothing_is_sent_even_to_a_capable_own
     assert text.startswith("⚠️ VLM_NO_MEDIA_ROUTE: nothing was sent: no Vision model is chosen in Settings")
 
 
-def test_a_vision_model_on_our_subscription_lane_refuses_and_no_other_route_answers(route, monkeypatch):
+def test_a_vision_model_on_our_subscription_lane_gets_the_original_and_claims_no_unproven_recipient(route, monkeypatch):
     monkeypatch.setenv("OUROBOROS_MODEL_VISION", SUBSCRIPTION)
     text = route.ask("scan.bin", PDF, acting=GEMINI)  # a PDF by its first bytes, whatever its name
-    assert route.calls == [] and "runs on our Claudexor lane" in text and "nothing was sent" in text
+    [call] = route.calls  # the owner's Claudexor Vision is its route; its engine's declarations judge the file there
+    assert call["model"] == SUBSCRIPTION and _carried(call["media"][0]) == PDF
+    # A Claudexor receipt without the reply's own proof of who took it (``accepted_recipient``) names nobody.
+    assert "no receipt names the model that took it" in text and SUBSCRIPTION not in text
 
 
 def test_a_model_the_conversation_names_is_no_choice_of_the_owner_s(route, monkeypatch):
@@ -143,7 +196,8 @@ def test_local_only_work_needs_its_own_vision_choice_to_send_media(route, monkey
     monkeypatch.setattr(model_wait, "current_model_wait", lambda: wait)
     monkeypatch.setattr(vision, "current_model_wait", lambda: wait)
     with monkeypatch.context() as blocked:
-        blocked.setattr(vision_media, "_target_wire", lambda *_a, **_k: pytest.fail("denied wire must not be probed"))
+        blocked.setattr(vision_media, "target_wire_without_media",
+                        lambda *_a, **_k: pytest.fail("denied wire must not be probed"))
         blocked.setattr(vision_media, "media_part", lambda *_a: pytest.fail("denied original must not be encoded"))
         for requested in ("", GEMINI):
             text = route.ask(name, raw, model=requested)
@@ -168,7 +222,7 @@ def test_the_destination_read_before_the_file_is_the_one_pinned_for_the_child(ro
     from ouroboros.tools import vision_media
 
     monkeypatch.setenv("OUROBOROS_MODEL_VISION", GEMINI)
-    chosen = vision_media.media_route_key(GEMINI)
+    chosen = vision_media_recipient.media_route_key(GEMINI)
     encode = vision_media.media_part
 
     def encode_while_settings_move(*args):  # a save lands after the route was read, while the file is encoded
@@ -179,7 +233,7 @@ def test_the_destination_read_before_the_file_is_the_one_pinned_for_the_child(ro
     route.ask("clip.mp4", MP4)
     [call] = route.calls
     [part] = call["media"]
-    assert chosen and part["_media_send_recipient"] == chosen != vision_media.media_route_key(GEMINI)
+    assert chosen and part["_media_send_recipient"] == chosen != vision_media_recipient.media_route_key(GEMINI)
     # The dispatch then reads the moved key and refuses (test_vision_media_recipient, "account").
 
 
@@ -192,16 +246,17 @@ def test_a_reply_without_a_dispatch_receipt_names_no_model(route, monkeypatch):
     assert "no receipt names the model that took it" in text and GEMINI not in text
 
 
-def test_a_vision_model_whose_wire_has_no_form_for_it_is_declined_before_the_file_is_encoded(route, monkeypatch):
+@no_form
+def test_a_vision_model_whose_wire_has_no_form_for_a_file_is_declined_before_it_is_encoded(
+        route, monkeypatch, wire, name, raw, takes):
     from ouroboros.tools import vision_media
 
-    monkeypatch.setenv("OPENAI_API_KEY", "dummy-openai-key")
-    monkeypatch.setenv("OPENAI_API_SURFACE", "responses")  # the connection's own API, not its provider's name
-    monkeypatch.setenv("OUROBOROS_MODEL_VISION", "openai::gpt-fixture")
+    model, _address, sent = official(monkeypatch, wire)  # the connection's own API, not its provider's name
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", model)
     monkeypatch.setattr(vision_media, "media_part", lambda *_a: pytest.fail("declined before encoding"))
-    text = route.ask("scan.pdf", PDF)
-    assert route.calls == [] and text.startswith("⚠️ VLM_NO_MEDIA_ROUTE: nothing was sent")
-    assert "goes out on the OpenAI Responses wire" in text
+    text = route.ask(name, raw)
+    assert route.calls == sent == [] and text.startswith("⚠️ VLM_NO_MEDIA_ROUTE: nothing was sent")
+    assert f"goes out on the {wire} wire, and Ouroboros's adapter for it has no form for this original (it takes {takes})" in text
 
 
 @pytest.mark.parametrize("arguments", [{}, {"model": "anthropic::claude-fixture"}])

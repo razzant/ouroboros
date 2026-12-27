@@ -587,6 +587,7 @@ class ReviewCoordinator:
         from ouroboros.review_seat_outcome import answer_received
 
         executor.answer_observer = lambda: answer_received(self.usage_ctx, request, slot)
+        executor.progress_observer = getattr(self.usage_ctx, "emit_progress_fn", None)
         executor.usage_observer = lambda usage: self._emit_usage(request, slot, usage, prompt_chars=executor.prompt_chars())
         executor._logical_deadline_monotonic = logical_deadline_monotonic
         executor._first_send_only = bool(getattr(self.usage_ctx, "_review_continuation_first_send_only", False))

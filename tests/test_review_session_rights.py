@@ -22,12 +22,16 @@ from ouroboros.review_execution import (
     review_session_route,
     run_delegated_review_session,
 )
-from tests._private_scratch import use_synthetic_temp_parent
 from tests._review_session_route_shared import (  # noqa: F401 - imported pytest fixtures
     FakeGateway,
     _owned_gateway_uses_each_test_transport,
     fake_route,
 )
+from tests._writable_review_shared import writable_engine as _writable_engine
+
+# Re-bound through a module attribute: a fixture imported by name that reappears
+# as a test parameter is an F811 redefinition under the CI ruff gate.
+writable_engine = _writable_engine
 
 
 def _git(cwd, *args):
@@ -47,21 +51,6 @@ def repo(tmp_path):
     _git(root, "add", "f.txt")
     (root / "f.txt").write_text("A staged\nB unstaged\n")
     return root
-
-
-@pytest.fixture
-def writable_engine(fake_route, tmp_path, monkeypatch):  # noqa: F811
-    use_synthetic_temp_parent(tmp_path, monkeypatch)
-    monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
-    original = FakeGateway.__init__
-
-    def init(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        self.engine_version = "3.22.0"
-        self.trust = []
-        self.ensure_full_access = lambda root: self.trust.append(root) or {"allowFullAccess": True}
-
-    monkeypatch.setattr(FakeGateway, "__init__", init)
 
 
 def _invocation(**overrides):

@@ -1426,7 +1426,7 @@ def project_completion_delivery_outcome(
     if not tid:
         return MAIN_MIRROR_INELIGIBLE, False
     try:
-        from ouroboros.projects_registry import mirrored_answer, project_binding_for_task, task_presentation_snapshot
+        from ouroboros.projects_registry import project_binding_for_task, task_presentation_snapshot
 
         # Once publication was addressed, later Project deletion/rebinding cannot
         # invalidate the already accepted Main debt or change its exact content.
@@ -1499,7 +1499,7 @@ def project_completion_delivery_outcome(
             "role": "system", "system_type": "project_completion_summary",
             "delivery_id": f"project-completion:{tid}",
             "progress_meta": {
-                **completion_facts(drive_root, tid, task, result, task_done_event),
+                **completion_facts(drive_root, tid, task, result, task_done_event, phase=outcome_phase(result, task_done_event)),
                 "project_id": snapshot["project_id"],
                 "project_name": snapshot["project_name"],
                 "task_name": snapshot["task_name"],
@@ -1510,7 +1510,6 @@ def project_completion_delivery_outcome(
                 **({"continuation_offer": offer} if offer.get("eligible") or offer.get("successor_task_id") else {}),
                 **({"completion_reason": shown or OUTCOME_PHASE_HEADLINE[outcome_phase(result, task_done_event)]}
                    if shown or outcome_phase(result, task_done_event) != "done" else {}),
-                **mirrored_answer(result, outcome_phase(result, task_done_event)),
             },
         }
         return _enqueue_main_completion(drive_root, tid, event, event_queue=event_queue, receipts=receipts)

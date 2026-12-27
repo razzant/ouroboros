@@ -42,6 +42,7 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from devtools.benchmarks.common.launch_folder import claim_launch_folder
 from devtools.benchmarks.common.manifests import (
     BenchmarkAdmissionRefused,
     RuntimeAttestationRefused,
@@ -51,6 +52,7 @@ from devtools.benchmarks.common.manifests import (
     write_json,
 )
 from devtools.benchmarks.common.model_slots import runtime_actor_snapshot
+from devtools.benchmarks.osworld.served_profile import served_profile
 from devtools.benchmarks.common.model_slots import single_model_subagents_setting  # noqa: F401 - re-exported module surface
 from devtools.benchmarks.common.result_index import append_result_index, task_result_row
 from devtools.benchmarks.common.run_roots import (  # noqa: F401 - repo_root_from_devtools stays re-exported
@@ -265,7 +267,7 @@ def _preflight(config: PreflightConfig) -> dict[str, Any]:
             provider = provider_for_model(selected_model)
             env_key = PROVIDER_ENV_KEYS.get(provider, "OPENROUTER_API_KEY")
             # The provider key lives on the TARGET server (steps submit over
-            # `ouroboros run --url`); the CLIENT settings/env cannot prove the
+            # `ouroboros --url URL run`); the CLIENT settings/env cannot prove the
             # server has it, and /api/settings masks it. So a missing client-side
             # key is a WARNING, not a preflight pass/fail — the server scaffold
             # check below is the authoritative "is the executing server usable"
@@ -279,15 +281,15 @@ def _preflight(config: PreflightConfig) -> dict[str, Any]:
             failures.append(f"settings.json unreadable: {type(exc).__name__}: {exc}")
     try:
         ensure_outside_repo(config.data_dir, config.repo_dir)
-    except Exception as exc:
-        failures.append(f"data dir must be outside repo/live data: {exc}")
-    try:
         uploads = config.data_dir / "uploads" / "osworld" / "_preflight"
         uploads.mkdir(parents=True, exist_ok=True)
-        probe = uploads / "write_probe.txt"
-        probe.write_text("ok\n", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-    except Exception as exc:
+        from tempfile import TemporaryFile
+
+        with TemporaryFile(dir=uploads) as probe:
+            probe.write(b"ok\n")
+    except ValueError as exc:
+        failures.append(f"data dir must be outside repo/live data: {exc}")
+    except OSError as exc:
         failures.append(f"data/uploads not writable: {type(exc).__name__}: {exc}")
     try:
         state = _http_json(config.ouroboros_url.rstrip("/") + "/api/state", timeout=5)
@@ -297,7 +299,7 @@ def _preflight(config: PreflightConfig) -> dict[str, Any]:
         }
         if not state.get("supervisor_ready"):
             failures.append("Ouroboros server reachable but supervisor_ready is false")
-        # The adapter submits over the gateway (`ouroboros run --url`), so env
+        # The adapter submits over the gateway (`ouroboros --url URL run`), so env
         # vars in the CLI subprocess can NOT configure the executing server.
         # The disclosed scaffold defaults are only real if the TARGET SERVER
         # already runs them — verify its effective settings and fail loudly on
@@ -351,6 +353,23 @@ def _preflight(config: PreflightConfig) -> dict[str, Any]:
                 failures.append(message)
     except Exception as exc:
         failures.append(f"Ouroboros server not reachable: {type(exc).__name__}: {exc}")
+    # The same server once more, through the profile seam: every value the settings file names
+    # (round budget, review cycles, starter skills, effort and the rest, beyond the four scaffold
+    # keys above) and the runtime mode the process actually runs. Recorded whole, typed public
+    # values only, before a single paid step.
+    seen = details["server_observation"] = served_profile(
+        config.ouroboros_url, config.settings_path, data_root=config.data_dir)
+    # An ablation waives observed value differences, not gaps in server evidence.
+    scaffold_diffs = {row["key"] for row in seen["mismatches"]
+                      if row["expected"] not in ("unknown", "unreadable", "unrecognized")
+                      and row["observed"] not in ("unknown", "unreadable", "unrecognized")}
+    allowed = [reason for reason in seen["refuse"] if config.allow_scaffold_mismatch and reason in scaffold_diffs]
+    if allowed:
+        details["served_profile_mismatch_allowed"] = allowed
+    blocked = [reason for reason in seen["refuse"] if reason not in allowed]
+    if blocked:
+        failures.append("target server does not serve the declared settings and data root "
+                        "(--settings-path, --data-dir): " + ", ".join(blocked))
     # Owner Q9=A+B / Q10: this launcher attaches to a live server URL, so its own admission
     # path attests WHAT is running (the HTTP `runtime_version`) against the checkout it was
     # started from (local HEAD + VERSION) before a single paid step. The shared helper fails
@@ -452,18 +471,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--settings-path", default=DEFAULT_SETTINGS)
     parser.add_argument("--ouroboros-bin", default=DEFAULT_OUROBOROS_BIN)
     parser.add_argument("--ouroboros-url", default="http://127.0.0.1:8765",
-                        help="Ouroboros server URL. The default is the LIVE desktop server; a real bench "
-                             "run must point at an isolated server (see --allow-live-server).")
+                        help="Isolated server URL with a loopback IP and explicit port (e.g. http://127.0.0.1:8770).")
     parser.add_argument("--allow-scaffold-mismatch", action="store_true",
                         help="explicit ablation opt-in: run even when the target server's effective "
                              "settings differ from the disclosed scaffold defaults (recorded in the "
                              "preflight details; the run is then NOT comparable to default-scaffold runs).")
     parser.add_argument("--allow-live-server", action="store_true",
-                        help="explicit opt-in to run against the default desktop server URL "
-                             "(http://127.0.0.1:8765). Without it, real runs refuse the default: every "
-                             "step submits tasks/screenshots into whichever server answers there, and a "
-                             "LIVE data/ root must never absorb bench writes. Start an isolated server "
-                             "on another port instead.")
+                        help="Allow port 8765 for an isolated debug server. It must still own the supplied bench data folder.")
     parser.add_argument("--model", default="anthropic/claude-opus-4-7")
     # OSWorld 2.0 protocol budget (official launch scripts pass 500; the paper
     # reports 150/300/500-step curves). The old 15/50 conventions are legacy.
@@ -490,7 +504,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    # NOTHING but argument parsing and pure local derivation until `admit_step_loop_run`
+    # Only argument parsing, path derivation and exclusive folder ownership until `admit_step_loop_run`
     # below. `_ensure_vmrun_on_path()` probes the filesystem for `vmrun` and mutates $PATH,
     # `_install_optional_dependency_stubs()` mutates `sys.modules`, and the `sys.path` insert
     # is process state: all three moved into `_run_step_loop`, i.e. after the run is on disk.
@@ -499,10 +513,8 @@ def main() -> int:
     osworld_root = Path(args.osworld_root).expanduser().resolve(strict=False)
     if _is_default_desktop_server(args.ouroboros_url) and not args.allow_live_server:
         raise SystemExit(
-            "refusing the default desktop server port (8765 on a loopback host): bench steps would "
-            "write tasks/screenshots into the LIVE Ouroboros data root. Point --ouroboros-url at an "
-            "isolated server (fresh OUROBOROS_DATA_DIR, non-default port), or pass --allow-live-server "
-            "for an explicit local-debug run."
+            "refusing the default desktop server port (8765 on a loopback host). Use an isolated "
+            "server on a non-default port, or pass --allow-live-server only if the isolated server owns 8765."
         )
     task_path = Path(args.task).expanduser()
     if not task_path.is_absolute():
@@ -512,7 +524,7 @@ def main() -> int:
     result_root = Path(args.result_dir).expanduser()
     if not result_root.is_absolute():
         result_root = osworld_root / result_root
-    # ASSERT, not ensure (see run_cu_bridge_agent): no directory before the manifest.
+    # Validate the result root and the full path before claiming the official task slot.
     result_root = assert_outside_repo(result_root, Path(args.repo_dir).expanduser().resolve(strict=False))
     # Official example dir layout consumed by upstream show_result.py:
     # <result_dir>/<action_space>/<observation_type>/<model>/<domain>/<example_id>
@@ -524,13 +536,16 @@ def main() -> int:
         / domain
         / example_id
     )
-    # NO mkdir here: ADMISSION IS THE OUTER BOUNDARY (v6.75.0), so nothing touches the
-    # filesystem before the manifest is persisted. The atomic manifest write creates the tree.
-    manifest_path = run_dir / "task_run_manifest.json"
-
     repo_dir = Path(args.repo_dir).expanduser().resolve(strict=False)
     data_dir = Path(args.data_dir).expanduser().resolve(strict=False)
     settings_path = Path(args.settings_path).expanduser().resolve(strict=False)
+    # Upstream expects this exact layout. A second writer would append to another
+    # attempt's trajectory and could leave its old score next to a new refusal.
+    try:
+        claim_launch_folder(assert_outside_repo(run_dir, repo_dir), exact=True)
+    except FileExistsError as exc:
+        raise SystemExit("OSWorld task folder already exists; choose a new --result_dir for a retry") from exc
+    manifest_path = run_dir / "task_run_manifest.json"
     # ADMISSION: build the manifest, WRITE it, then let the seed gate enforce — before the
     # preflight, the VM boot and every paid step. `_write_task_records` amends this same dict
     # and `finalize_run_manifest` records how the run ended on EVERY exit path.

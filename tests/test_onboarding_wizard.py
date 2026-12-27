@@ -3,6 +3,7 @@ import pathlib
 import pytest
 
 from ouroboros.onboarding_wizard import build_onboarding_html, prepare_onboarding_settings
+from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_setup_contract import (
     SKIP_SUBSCRIPTION_PRESETS_FIELD,
     SUBSCRIPTIONS_CONNECTED_FIELD,
@@ -300,6 +301,20 @@ def test_the_bootstrap_carries_a_legacy_address_without_moving_it(saved, profile
     # No key is copied into another pair's field, and none leaves the server.
     assert state["compatibleApiKey"] == ""
     assert state["openaiKey"] == ("***set***" if saved.get("OPENAI_API_KEY") else "")
+
+
+@pytest.mark.parametrize("saved, relay, kinds", [
+    ({}, "", []),
+    # The shipped addresses, which a loaded document carries, are the vendors' own.
+    ({key: SETTINGS_DEFAULTS[key] for key in ("CLOUDRU_FOUNDATION_MODELS_BASE_URL", "GIGACHAT_BASE_URL", "OPENAI_BASE_URL")}, "", []),
+    ({"CLOUDRU_FOUNDATION_MODELS_BASE_URL": "https://proxy.example.invalid/v1"}, "", ["cloudru"]),
+    ({"GIGACHAT_BASE_URL": "https://giga.example.invalid/v1", "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1"}, "", ["openai", "gigachat"]),
+    ({}, "https://relay.example.invalid/v1", ["openrouter"]),  # its address is a line of our source, not a setting
+])
+def test_the_bootstrap_names_the_providers_whose_key_goes_to_an_address_of_the_installs_own(saved, relay, kinds, monkeypatch):
+    if relay:
+        monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", relay)
+    assert sorted(build_setup_bootstrap(saved, "web")["initialState"]["ownAddressKinds"]) == sorted(kinds)
 
 
 def test_a_finish_that_edits_nothing_keeps_the_legacy_pair_exactly():
@@ -950,85 +965,19 @@ def test_the_launcher_onboarding_module_authors_no_onboarding_settings():
     assert "save_settings(" not in source
 
 
-def test_wizard_rejects_a_newly_typed_short_key():
-    """The length check still guards a credential the owner actually authored."""
+@pytest.mark.parametrize("stored", [{}, {"OPENAI_API_KEY": "sk-openai-1234567890"}], ids=["new", "replaced"])
+def test_setup_takes_a_key_as_it_was_typed_whatever_its_length(stored):
+    """A length says nothing about a key: its provider does, asked by the wizard before Continue
+    (web/modules/onboarding_key_check.js), and a page without that check saves what was typed."""
     payload = _base_payload()
     payload["OPENAI_API_KEY"] = "short"
-
-    prepared, error = prepare_onboarding_settings(payload, {})
-
-    assert prepared == {}
-    assert error == "OpenAI API key looks too short."
-
-
-def test_wizard_is_not_deadlocked_by_a_short_key_already_on_disk():
-    """A stored too-short key must not veto the save that replaces it.
-
-    build_initial_setup_state prefills every provider field from disk, so an
-    untouched field posts the stored value back. Rejecting it discards the WHOLE
-    payload — including the replacement typed in the same form — which makes the
-    offending value the one value the wizard can never overwrite.
-
-    The stored fixture deliberately carries ONLY the short key: a stored
-    OPENAI_COMPATIBLE_BASE_URL would make has_startup_ready_provider() true and
-    the wizard would never open for this install in the first place.
-    """
-    stored = {
-        "OPENAI_COMPATIBLE_API_KEY": "ollama",
-    }
-
-    # 1. An unrelated change saves even though the short key rides along untouched.
-    payload = _base_payload()
     payload["OPENAI_COMPATIBLE_API_KEY"] = "ollama"
     payload["OPENAI_COMPATIBLE_BASE_URL"] = "http://127.0.0.1:4000/v1"
-    payload["OPENAI_API_KEY"] = "sk-openai-1234567890"
 
     prepared, error = prepare_onboarding_settings(payload, stored)
 
     assert error is None
-    assert prepared["OPENAI_COMPATIBLE_API_KEY"] == "ollama"
-
-    # 2. The owner can replace the short key with a real one.
-    payload["OPENAI_COMPATIBLE_API_KEY"] = "sk-replacement-key-1234"
-
-    prepared, error = prepare_onboarding_settings(payload, stored)
-
-    assert error is None
-    assert prepared["OPENAI_COMPATIBLE_API_KEY"] == "sk-replacement-key-1234"
-
-
-def test_wizard_still_rejects_shortening_a_stored_key():
-    """Editing a stored key DOWN to a too-short value is authorship, not a prefill."""
-    stored = {"OPENAI_API_KEY": "sk-openai-1234567890"}
-    payload = _base_payload()
-    payload["OPENAI_API_KEY"] = "sk-short"
-
-    prepared, error = prepare_onboarding_settings(payload, stored)
-
-    assert prepared == {}
-    assert error == "OpenAI API key looks too short."
-
-
-def test_onboarding_frontend_exempts_unchanged_prefilled_keys_from_length_check():
-    """The client-side mirror of the length check carries the same authorship rule.
-
-    validateProvidersStep() runs the identical <10 rule against state prefilled
-    from disk and blocks Next/Save BEFORE the payload reaches the server, so the
-    server-side exemption alone leaves the wizard deadlocked. The JS must skip
-    the length check for a value equal to its INITIAL_STATE prefill — and only
-    for that value, so a newly typed short key is still rejected client-side.
-    """
-    source = (REPO / "web/modules/onboarding_wizard.js").read_text(encoding="utf-8")
-
-    assert "value.length < 10 && value !== trim(INITIAL_STATE[field.stateKey])" in source
-
-    # The exemption is now load-bearing for EVERY configured install, not just
-    # legacy short keys: a prefilled field holds the configured-marker, which is
-    # shorter than the minimum. Without the exemption the wizard would refuse to
-    # advance on any install that already has a provider key.
-    from ouroboros.settings_setup_contract import CONFIGURED_SECRET_PLACEHOLDER
-
-    assert len(CONFIGURED_SECRET_PLACEHOLDER) < 10
+    assert (prepared["OPENAI_API_KEY"], prepared["OPENAI_COMPATIBLE_API_KEY"]) == ("short", "ollama")
 
 
 def test_browser_render_smoke_fixture_is_the_live_bootstrap():

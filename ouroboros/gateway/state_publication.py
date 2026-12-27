@@ -689,6 +689,7 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "main_chat": snap.get("main_chat") or {"model_choice": {"kind": "main"}, "processing_choice": ""},
         "model_routing": snap["model_routing"],
         "media_recipients": snap.get("media_recipients") or {},
+        "main_account": snap.get("main_account"),  # None: unread
         "github_token_configured": snap["github_token_configured"],
         "accounting": _accounting_block(snap["accounting"], available, limit),
         "projects": snap["projects"],

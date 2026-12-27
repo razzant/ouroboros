@@ -7,6 +7,7 @@
 
 import { fmt, tx } from './i18n.js';
 import { attemptTime, checkFailureReason, relativeAge, statusReadFailed } from './update_status.js';
+import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 
 /** What kind of failure it was, from structure alone (the error's own kind, the warning's code); never from its words:
  * a timeout, a full disk or a damaged Git index do not prove the official channel is down. An error ANSWER from
@@ -54,6 +55,48 @@ export function preflightDescription(preflight) {
     const letter = preflight?.letter;
     return sameRange(preflight?.merge_plan, letter?.key) && letter?.description_current && letter.text
         ? String(letter.text) : '';
+}
+
+// Group the local commits separately from incoming review receipts. Give each kind of clue a
+// preview even when the other fills the list. Only the server compares histories.
+export function conflictHistoryHtml({ duplicate_local_commits: history, code_conflict_paths, doc_conflict_paths }) {
+    const count = (code_conflict_paths || []).length + (doc_conflict_paths || []).length;
+    const compared = ['ok', 'partial'].includes(history?.scan) && Array.isArray(history.matches);
+    const rows = compared ? history.matches : [];
+    const groups = [
+        ['Matching patches (Git ignores whitespace)', rows.filter(row => row?.kind === 'patch' && row.sha)],
+        ['Same title and author time only', rows.filter(row => row?.kind === 'subject_time' && row.sha)],
+    ].filter(([, matches]) => matches.length);
+    const previewSize = 2, titleLimit = 72;
+    const more = groups.some(([, matches]) => matches.length > previewSize
+        || matches.some(row => row.official_sha || Array.from(row.subject || '').length > titleLimit));
+    const short = sha => `<bdi dir="ltr" data-i18n-authored>${escapeHtml(String(sha).slice(0, 8))}</bdi>`;
+    const list = preview => groups.map(([label, matches]) => {
+        const items = (preview ? matches.slice(0, previewSize) : matches).map(({ sha, subject, official_sha }) => {
+            const chars = Array.from(subject || '');
+            const title = preview && chars.length > titleLimit ? chars.slice(0, titleLimit).join('') + '…' : subject;
+            // Even for a matching patch, official_sha identifies a title/time match, not necessarily that patch.
+            const official = !preview && official_sha ? `<br><span>Official commit with that title and author time</span> ${short(official_sha)}` : '';
+            return `<li>${short(sha)} <span><bdi data-i18n-authored>${escapeHtml(title)}</bdi>${official}</span></li>`;
+        });
+        return `<div><h4 class="updates-letter-label">${label}</h4><ul>${items.join('')}</ul></div>`;
+    }).join('');
+    const omitted = Number.isInteger(history?.omitted) && history.omitted > 0 ? history.omitted : 0;
+    const note = !compared ? 'Could not compare local commits with official history.'
+        : history.scan === 'partial' ? 'Only part of the history could be compared.'
+        : !rows.length && !omitted ? 'No matches found in the history checked.' : '';
+    const total = (template, n) => escapeHtml(fmt(template, { n }));
+    return `<div class="updates-conflicts">
+        <h4 class="updates-letter-label">${count ? total('Files with conflicts: {n}', count) : 'The update has conflicts'}</h4>
+        <div>Ouroboros can resolve the conflicts under review using model quota or API budget.</div>
+        <div>Replace installs the official version after you confirm. This removes all local changes from this checkout, including commits missing from this list.</div>
+        ${note ? `<div>${note}</div>` : ''}
+        ${groups.length ? `<div>${total('Local commit matches in official history: {n}', rows.length + omitted)}</div>
+            <div>Later edits may have changed or undone them.</div>` : ''}
+        ${omitted ? `<div>${total('Additional matches not shown: {n}', omitted)}</div>` : ''}
+        ${groups.length ? `<div class="updates-conflicts-preview">${list(true)}</div>` : ''}
+        ${more ? `<details class="ui-disclosure"><summary>Commit details</summary>${list(false)}</details>` : ''}
+    </div>`;
 }
 
 // The receipt's review keys this reader words; any other key is shown verbatim, never dropped.

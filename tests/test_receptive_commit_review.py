@@ -23,6 +23,8 @@ from ouroboros import usage_accounting as ua
 from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
 from ouroboros.review_state import load_state
 from ouroboros.task_results import write_task_result
+from tests._slow_git import posix_git, slow_git  # noqa: F401
+from tests._task_controls import ENDINGS, LETTERS, end_the_work, forget, last_turn_asked, running
 
 TASK = "receptive-author"
 
@@ -1153,6 +1155,185 @@ def test_an_unfrozen_subject_keeps_the_synchronous_wait_and_says_so(author, monk
     _join(thread)
     assert "receptive_wait_unavailable" in json.dumps(load_state(a.data).attempts[-1].degraded_reasons)
     assert _commit_count(a) == 1
+
+
+@posix_git
+@pytest.mark.parametrize("ending", ENDINGS)
+def test_a_shared_copy_ended_while_it_is_written_reviews_nothing_and_the_same_commit_reviews_the_copy(
+        author, monkeypatch, slow_git, ending):  # noqa: F811
+    """#5070: the ended wave does not fall back to the author's own folder, its copy does not hold the next one, and the
+    attempt says whether the work was stopped or its time was over. The author is an ordinary pooled worker."""
+    from ouroboros.tools import shell_process
+
+    a, ended, outcome, stopped = author, [], {}, ENDINGS[ending][1] == "stopped"
+    slow_git.mode("waiting")
+
+    def commit():
+        with running(a.ctx, a.data, TASK) as waiter:
+            slow_git.once_writing(lambda: end_the_work(ending, waiter, monkeypatch))
+            try:
+                ended.append(a.git._commit_reviewed(a.ctx, "Change value", paths=["change.py"], skip_advisory_review=True))
+            except shell_process.CommandStopped as exc:
+                ended.append(exc)
+    first = _produce(a, commit)
+    until(lambda: not first.is_alive() or a.reviewer.sent["m1"].is_set())
+    assert not a.reviewer.sent["m1"].is_set() and a.roots == {}, a.roots
+    _join(first)
+    assert _commit_count(a) == 1
+    row = load_state(a.data).attempts[-1]
+    reason = "owner_stopped" if stopped else "deadline_reserve"  # nobody pressed Stop when the time was over
+    assert (row.status, row.block_reason, row.late_result_pending) == ("blocked", reason, False)
+    if stopped:
+        assert isinstance(ended[0], shell_process.CommandStopped), ended
+    else:
+        from ouroboros.review_copy_write import TIME_WORDS
+
+        said = TIME_WORDS[ENDINGS[ending][0]]
+        assert "REVIEW_STOPPED" in ended[0] and said in ended[0] and said in row.block_details, ended
+    assert last_turn_asked(a.data, TASK) is (ending in LETTERS)
+    forget(a.data, a.ctx)
+    slow_git.mode("plain")
+    second = _commit(a, outcome)
+    until(lambda: not second.is_alive() or a.reviewer.sent["m1"].is_set())
+    assert a.reviewer.sent["m1"].is_set() and "review_checkouts" in a.roots["m1"], outcome
+    a.reviewer.release()
+    _join(second)
+    assert "Review outcome returned before commit" in outcome["result"], outcome["result"][:400]
+
+
+def _native_pool(monkeypatch):
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    set_review_pool(monkeypatch, pool_roster(pool_seat("first", "test/m1", delivery="native"),
+                                             pool_seat("second", "test/m2", delivery="native")))
+
+
+@posix_git
+@pytest.mark.parametrize("ending", ["stop", "deadline"])
+def test_a_preflight_ended_while_its_copy_is_written_ends_the_commit_and_no_other_review_is_prepared(
+        author, monkeypatch, slow_git, ending):  # noqa: F811
+    from ouroboros.tools import review_subject, shell_process
+
+    _native_pool(monkeypatch)
+    a, ended, prepared, real = author, [], [], review_subject._materialize_checkout
+    monkeypatch.setattr(review_subject, "_materialize_checkout", lambda *args, **options: (
+        prepared.append(args[2])) or real(*args, **options))
+    slow_git.mode("waiting")
+
+    def commit():
+        with running(a.ctx, a.data, TASK, pooled=False) as waiter:
+            slow_git.once_writing(lambda: end_the_work(ending, waiter, monkeypatch))
+            try:
+                ended.append(a.git._commit_reviewed(a.ctx, "Change value", paths=["change.py"], preflight_reviewer="first"))
+            except shell_process.CommandStopped as exc:
+                ended.append(exc)
+    _join(_produce(a, commit))
+    assert len(prepared) == 1, "the panel's copy was not begun"
+    assert not a.reviewer.sent["m1"].is_set() and a.roots == {} and _commit_count(a) == 1
+    row = load_state(a.data).attempts[-1]
+    assert (row.status, row.block_reason) == ("blocked", "owner_stopped" if ending == "stop" else "deadline_reserve")
+    assert isinstance(ended[0], shell_process.CommandStopped) if ending == "stop" else "REVIEW_STOPPED" in ended[0], ended
+    assert a.ctx._review_reconcile_only is False
+
+
+@pytest.mark.parametrize("ending", ["stop", "deadline", "wrap_up", "intent", "restart", "reserve",
+                                    "late_intent", "late_restart", "late_reserve", pytest.param(None, id="seat-only")])
+def test_an_unsent_private_preflight_ends_the_panel_only_if_the_task_itself_stopped(author, monkeypatch, ending):
+    """At the boundary after a private copy refusal, the seat's own clock is independent of the task's."""
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros import config, delegate_recovery
+    from ouroboros.tools import commit_gate, review_subject
+    from tests._task_controls import ask_to_stop
+
+    _native_pool(monkeypatch)
+    a, looks, result, prepared = author, [], [], []
+    a.reviewer.release()
+    materialize = review_subject._materialize_checkout
+    monkeypatch.setattr(review_subject, "_materialize_checkout", lambda *args, **options: (
+        prepared.append(args[2])) or materialize(*args, **options))
+
+    def commit():
+        with running(a.ctx, a.data, TASK, pooled=False) as waiter:
+            def interrupt(ctx, cause):
+                if cause == "intent":  # the supervisor is still settling descendants: no last-turn letter yet
+                    ask_to_stop(waiter.canonical_root, TASK, wrap_up=True)
+                elif cause == "restart":  # a returning task has no individual Stop
+                    monkeypatch.setattr(delegate_recovery, "owner_restart_in_progress", lambda root: root == waiter.canonical_root)
+                elif cause == "reserve":
+                    monkeypatch.setattr(config, "get_finalization_grace_sec", lambda: 7200)
+                    ctx.task_metadata = {**(ctx.task_metadata or {}),
+                                         "deadline_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}
+                else:
+                    end_the_work(cause, waiter, monkeypatch)
+
+            def unsent(ctx, reviewer, **kwargs):
+                looks.append(reviewer)
+                if ending and ending.startswith("late_"):
+                    # The task still has time at the look's return. Its controls change during revalidation.
+                    fingerprint = a.git._fingerprint_staged_diff
+
+                    def recheck(repo):
+                        value = fingerprint(repo)
+                        monkeypatch.setattr(a.git, "_fingerprint_staged_diff", fingerprint)
+                        interrupt(ctx, ending.removeprefix("late_"))
+                        return value
+
+                    monkeypatch.setattr(a.git, "_fingerprint_staged_diff", recheck)
+                elif ending:
+                    interrupt(ctx, ending)
+                return {"status": "not_performed", "record_id": "", "reason": "not_dispatched", "reviewer": reviewer}
+
+            monkeypatch.setattr(commit_gate, "run_commit_preflight", unsent)
+            result.append(a.git._commit_reviewed(a.ctx, "Change value", paths=["change.py"], preflight_reviewer="first"))
+
+    _join(_produce(a, commit))
+    assert looks == ["first"] and _commit_count(a) == 1
+    if ending:
+        row = load_state(a.data).attempts[-1]
+        assert not prepared, "the panel must not even start to populate a checkout"
+        reason = "deadline_reserve" if ending in ("deadline", "reserve", "late_reserve") else "owner_stopped"
+        assert (row.status, row.block_reason) == ("blocked", reason)
+        assert not a.roots and "REVIEW_STOPPED" in result[0]
+        assert last_turn_asked(a.data, TASK) is (ending == "wrap_up")
+    else:
+        assert prepared and a.reviewer.sent["m1"].is_set() and "Review outcome returned before commit" in result[0]
+
+
+@posix_git
+@pytest.mark.parametrize("ending", ["stop", "deadline"])
+def test_review_change_ended_while_the_shared_copy_is_written_asks_nobody_and_the_same_call_is_reviewed(
+        author, monkeypatch, slow_git, ending):  # noqa: F811
+    from ouroboros.tools.registry import ToolRegistry
+
+    _native_pool(monkeypatch)
+    a, answers = author, []
+    tools = ToolRegistry(repo_dir=a.repo, drive_root=a.data)
+    tools._ctx = a.ctx
+    _git(a.repo, "add", "change.py")
+
+    def ask(end=lambda _waiter: None):
+        with running(a.ctx, a.data, TASK) as waiter:
+            end(waiter)
+            answers.append(tools.execute("review_change", {"root": "system_repo", "subject": "index",
+                                                           "goal": "Raise the value.", "scope": "change.py only"}))
+    slow_git.mode("waiting")
+    first = _produce(a, lambda: ask(lambda waiter: slow_git.once_writing(lambda: end_the_work(ending, waiter, monkeypatch))))
+    until(lambda: not first.is_alive() or a.reviewer.sent["m1"].is_set())
+    assert not a.reviewer.sent["m1"].is_set() and a.roots == {}, a.roots  # no copy, and not the author's folder either
+    _join(first)
+    said = "Stop now ended" if ending == "stop" else (
+        "the task deadline expired while the reviewed copy was being written; nothing was sent")
+    assert said in answers[0] and "live index" not in answers[0], answers
+    assert load_state(a.data).attempts == [], "no attempt was opened, so none stays open"
+    forget(a.data, a.ctx)
+    slow_git.mode("plain")
+    second = _produce(a, ask)
+    until(lambda: not second.is_alive() or a.reviewer.sent["m1"].is_set())
+    assert a.reviewer.sent["m1"].is_set() and "review_checkouts" in a.roots["m1"], answers
+    a.reviewer.release()
+    _join(second)
+    assert '"state": "settled"' in answers[1] and sorted(a.reviewer.rounds) == ["m1", "m2"], answers[1][:400]
 
 
 def _add_times_out(monkeypatch, calls, *, timeout=True):

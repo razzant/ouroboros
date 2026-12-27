@@ -8,8 +8,7 @@ import { CLAUDE_USAGE_NOTICE, rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
 import { installedPackage, removalWords } from './settings_policy.js';
 import { fmt, tx } from './i18n.js';
-import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
-import { apiRouteParts, failureSentence } from './harness_presentation.js';
+import { failureSentence } from './harness_presentation.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -27,19 +26,19 @@ export function readCustomSecretDraft(root) {
 }
 
 const PASSWORD_KEYS = ['OUROBOROS_NETWORK_PASSWORD', 'GIGACHAT_PASSWORD', 'GIGACHAT_CREDENTIALS'];  // shown as one word, never cut
-const MASKED = 'That looks like a masked placeholder, which Settings would not keep. Enter the real value.';
+export const MASKED = 'That looks like a masked placeholder, which Settings would not keep. Enter the real value.';
 const stripped = (text) => text.replace(/^[\p{White_Space}\x1c-\x1f]+|[\p{White_Space}\x1c-\x1f]+$/gu, '');  // as Python strips it
-/** Whether `text` is a mask of a stored key, not a value: the one `shown` for it now, or any the server would take for its
- *  own (secret_masking.looks_masked_settings_secret; blanks and characters as Python counts them). Sent, the latter changes
- *  nothing and the former may be stored as the key, and either is answered like a save. */
+/** Match secret_masking.mask_settings_secret, counting Unicode characters after stripping as Python does. */
+const maskOf = (key, text) => {
+    const chars = [...stripped(text)];
+    if (PASSWORD_KEYS.includes(key)) return chars.length ? '***set***' : '';
+    return chars.length > 8 ? `${chars.slice(0, 8).join('')}...` : text && '***';
+};
+/** Refuse the mask shown even by an older server, the setup marker, and any text that is its own mask. */
 export function isKeyMask(key, text, shown = '') {
     const said = stripped(text);
-    return said === '***set***' || (shown && sameValue(shown, text))
-        || (!PASSWORD_KEYS.includes(key) && /^(\*{3}|.{8}\.{3})$/su.test(said));
+    return said === '***set***' || (shown && sameValue(shown, text)) || (said !== '' && said === maskOf(key, said));
 }
-/** The mask the server shows for a key saved as `text` (secret_masking.mask_settings_secret); '' for none. */
-const maskOf = (key, text) => (PASSWORD_KEYS.includes(key) ? stripped(text) && '***set***'
-    : [...text].length > 8 ? `${[...text].slice(0, 8).join('')}...` : text && '***');
 
 /** Compile the existing custom-key wire shape and return every local error. */
 export function collectCustomSecretDraft(rows, knownKeys = []) {
@@ -86,36 +85,6 @@ export function settingsWriteFailure(error, label = 'Settings') {
     if (receipt?.saved === true) return { unknown: false, text: `${label} was saved, but a later step failed: ${detail}` };
     if (receipt?.saved === false) return { unknown: false, text: `${label} was not changed: ${detail}` };
     return { unknown: true, text: `${label} outcome is unknown: ${detail}` };
-}
-
-const SEARCH_GAPS = { no_credentials: 'no API key', package_missing: 'package not installed', legacy_openai_base_url: 'OPENAI_BASE_URL is set' };
-
-/** The web search preview in owner words: the sources in the order they are tried (each named by `name`, the
- *  Source select's own word for its id) and a saved model a source ignores stay in the main line; the models, the
- *  sources not available now and the credential note are Details. */
-export function webSearchPreviewWords(data, name = (id) => id) {
-    if (data?.error) return { main: String(data.error), details: '' };
-    const legs = data?.legs || [];
-    const deepseekKey = (leg) => (leg.connection ? `connection ${leg.connection}` : 'built-in key');
-    const unapplied = data?.source === 'deepseek'
-        ? ` ${name('deepseek')} takes no model, so the saved model ${data.unapplied_model} is not applied.`
-        : ` No built-in search serves the saved model ${data?.unapplied_model}; Auto uses the recommended models.`;
-    const ignored = data?.ignored_legacy_model ? ` Anthropic does not apply the saved model ${data.ignored_legacy_model}; edit Source or Model to change it.`
-        : data?.unapplied_model ? unapplied : '';
-    // provider_default names the source's recommended model (search_routes.SEARCH_MODELS), not the owner's.
-    // DeepSeek takes no model, so its leg names the key it uses instead: a named connection, or the built-in key.
-    const models = legs.filter((leg) => leg.model || leg.source === 'deepseek')
-        .map((leg) => (leg.source === 'deepseek' ? `${name(leg.source)} · ${deepseekKey(leg)}`
-            : `${name(leg.source)} · ${leg.model}${leg.model_source === 'provider_default' ? ' (recommended)' : ''}`));
-    const unavailable = (data?.unavailable || [])
-        .map((leg) => (leg.source === 'deepseek' && leg.unavailable_reason === 'no_credentials'
-            ? `${name(leg.source)} ${deepseekKey(leg)} (not configured)`
-            : `${name(leg.source)} (${SEARCH_GAPS[leg.unavailable_reason] || 'not ready'})`));
-    return {
-        main: `${legs.length ? `Uses ${legs.map((leg) => name(leg.source)).join(', then ')}.` : 'No search source is ready.'}${ignored}`,
-        details: [models.length ? `${models.join('; ')}.` : '', unavailable.length ? `Not available now: ${unavailable.join(', ')}.` : '',
-            'Uses saved account credentials.'].filter(Boolean).join(' '),
-    };
 }
 
 /* The one Settings section recipe (DESIGN.md principle 7; the 06.11 convergence): a title, one authored lead in
@@ -165,7 +134,7 @@ const rowDescriptor = (row) => row.codec === 'modelKeys' ? { id: row.id, keys: r
 
 function rowState(row) {
     if (!ROW_STATES.has(row.id)) {
-        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, unit: null, reread: false, sent: undefined, left: null });
+        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, back: null, unit: null, reread: false, sent: undefined, left: null });
     }
     return ROW_STATES.get(row.id);
 }
@@ -396,14 +365,16 @@ function savedOutcome(row, value, data = {}) {
     const base = { effect: effectOf(row), withheld: '', message: (data?.warnings || []).join(' '), code: '',
         references: Array.isArray(data?.connection_references) ? data.connection_references : [] };
     const ignored = data?.ignored_keys;
-    if (row.keys.some((key) => (Array.isArray(ignored) ? ignored.includes(key) : Boolean(ignored && Object.hasOwn(ignored, key))))) {
+    const masks = Object.keys(ignored || {}).filter((path) => ignored[path] === 'POST /api/settings'
+        && row.keys.some((key) => path === key || path.startsWith(`${key}[`)));
+    if (!masks.length && row.keys.some((key) => (Array.isArray(ignored) ? ignored.includes(key) : Object.hasOwn(ignored || {}, key)))) {
         return { ...base, state: 'refused', code: 'ignored_key', message: tx('This setting is not changed from here.') };
     }
     const changes = data?.changes && typeof data.changes === 'object' ? data.changes : null;
     const entries = row.keys.map((key) => changes?.[key] || null);
     const receipt = entries.some(Boolean);
     const noChange = data?.no_changes === true || (changes && !receipt && data.receipt !== 'unavailable');
-    // A secret that changed nothing is saved all the same: the server holds this very text, which no mask could say.
+    // Retyping an unchanged secret succeeds. A mask can leave just that field out of a larger write.
     const same = noChange && !isSecret(row);
     const outcome = { ...base, state: same ? 'unchanged' : 'saved', code: same ? 'no_changes' : '',
         withheld: entries.find((entry) => entry?.withheld)?.withheld || '' };
@@ -420,6 +391,11 @@ function savedOutcome(row, value, data = {}) {
     const tokens = Object.fromEntries((row.receiptKeys || row.keys).map((key) => [key, changes?.[key]?.token])
         .filter(([, token]) => typeof token === 'string' && token));
     if (Object.keys(tokens).length) outcome.token = (row.receiptKeys || row.keys.length > 1) ? tokens : tokens[row.keys[0]];
+    if (masks.length) {
+        const message = Object.keys(changes || {}).length
+            ? 'The secret stayed unchanged. Other changes were saved. Enter the real value instead of a mask.' : MASKED;
+        return { ...refusal(row, tx(message), 'ignored_key'), masks, token: outcome.token, connectionEdit: outcome.connectionEdit };
+    }
     // The proof of this change's inverse, where its old value is one no new save may write (Undo sends it back).
     const proofs = Object.fromEntries(row.keys.map((key, i) => [key, entries[i]?.undo]).filter(([, proof]) => proof));
     if (Object.keys(proofs).length) outcome.undo = proofs;
@@ -442,7 +418,9 @@ function failureOutcome(row, value, error) {
     if (settingsWriteFailure(error).unknown) return { ...base, state: 'unknown' };
     if (body.saved !== true) return { ...base, state: 'refused' };
     const failed = body.post_commit_failed ? fmt('The {step} step failed afterwards.', { step: body.post_commit_failed }) : said;
-    return { ...savedOutcome(row, value, body), state: 'saved_then_failed', message: failed, details: words.details || words.text, code };
+    const saved = savedOutcome(row, value, body);
+    if (saved.state === 'refused') return { ...saved, message: `${saved.message} ${failed}`, details };
+    return { ...saved, state: 'saved_then_failed', message: failed, details: words.details || words.text, code };
 }
 
 // `message` is said already, or `{ own }`: the page's own English, which the result line says in the language of the moment.
@@ -865,6 +843,7 @@ async function drain(state, first) {
             // Only the form rebasing this press needs the exact proof document; the settled row keeps its words.
             const { observedRead, ...retained } = outcome;
             Object.assign(state, { outcome: retained, seen: false });
+            job.pair?.forEach((edit) => { if (edit) edit.said = retained; });
             if (saved || outcome.state === 'unchanged' || outcome.state === 'changed_elsewhere') settleTyped(state, job.value);
         }
         job.settle.forEach((settle) => settle(outcome));
@@ -1286,10 +1265,10 @@ function paintRow(node, row, ctx) {
     if (row.hiddenWhen) node.hidden = Boolean(HIDDEN_WHEN[row.hiddenWhen]?.(lastSettings));
     if (isTyped(row)) {
         // A field the owner is in, or has typed into, is never rewritten under them, nor is the unit its row reads in:
-        // typed text keeps the unit it was typed in until it is saved and the row is left.
-        const held = (input) => !forced && (doc?.activeElement === input || input.dataset.settingDirty === '1');
+        // typed text keeps the unit it was typed in until it is saved and the row is left. `back` is one they took back (Escape).
+        const held = (input) => !forced && input !== state.back && (doc?.activeElement === input || input.dataset.settingDirty === '1');
         if (forced || (state.typed === null && !state.pairDraft && ![...controls].some(held))) state.unit = unitOf(control, shown);
-        const text = (value) => (value === undefined ? undefined : control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : inUnit(state.unit, value));
+        const text = (value) => (control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : value === undefined ? undefined : inUnit(state.unit, value));
         const texts = control.kind === 'pair' ? (stored || []).map((value, i) => state.pairDraft?.[i]?.text ?? text(value))
             : state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
@@ -1443,10 +1422,11 @@ export function bindSettingRows(container, ctx = {}) {
     const onInput = (event) => {
         const binding = of(event);
         if (!binding || !(isTyped(binding.row) || binding.row.control?.kind === 'custom') || !event.target.matches?.('[data-setting-control]')) return;
+        const state = rowState(binding.row);
         event.target.dataset.settingDirty = '1';
-        if (binding.row.control?.kind === 'custom') rowState(binding.row).typed = event.target.value;
+        if (binding.row.control?.kind === 'custom') state.typed = event.target.value;
         // An edit of the row starts a new subject: its last result goes.
-        rowState(binding.row).outcome = null;
+        Object.assign(state, { outcome: null, back: null });
         binding.paint();
     };
     const onChange = (event) => {
@@ -1456,6 +1436,7 @@ export function bindSettingRows(container, ctx = {}) {
         // Leaving a held field agrees to nothing: its page asks (settings_secrets.js). One erased by hand is forgotten.
         if (event.target.dataset.settingHeld && event.target.value) return;
         if (row.control?.kind === 'custom') return;  // its page commits the value assembled from its fields
+        if (rowState(row).back === event.target) return;  // what Escape put back is no change, whatever the engine takes it for
         if (row.control?.kind === 'switch') { void commitValue(row, Boolean(event.target.checked), ctx); return; }
         if (!isTyped(row)) { void commitValue(row, event.target.value, ctx); return; }
         const inputs = [...node.querySelectorAll('[data-setting-control]')];
@@ -1465,9 +1446,11 @@ export function bindSettingRows(container, ctx = {}) {
     };
     // Leaving the fields of a row that reads in a unit shows the unit its stored values call for (it held while in use).
     const onFocusout = (event) => {
-        const binding = of(event);
-        const next = event.relatedTarget;
-        if (binding?.row.control?.units && !(next?.matches?.('[data-setting-control]') && binding.node.contains(next))) binding.paint();
+        const binding = of(event), next = event.relatedTarget;
+        if (!binding || (next?.matches?.('[data-setting-control]') && binding.node.contains(next))) return;
+        const { row, paint } = binding;
+        rowState(row).back = null;
+        if (row.control?.units) paint();
     };
     const onClick = (event) => {
         const binding = of(event);
@@ -1490,9 +1473,28 @@ export function bindSettingRows(container, ctx = {}) {
             void commitValue(row, hit('[data-setting-value]').dataset.settingValue, ctx);
         } else if (hit('[data-setting-door]')) ctx.openDoor?.(row, hit('[data-setting-door]'));
     };
+    // Escape in a typed field takes back what it holds unsaved, typed since or refused, and shows what stands instead. It
+    // sends nothing, and such a press is spent: the next one leaves the page. The other bound of a pair keeps its text and
+    // why it was not saved, until an edit sends it; a text on its way to the server is no draft any more. The field stays
+    // `back` until it is typed in again or left.
+    const takeBack = (event) => {
+        const binding = of(event), input = event.target, text = input.value;
+        if (!binding || event.defaultPrevented || event.isComposing || !isTyped(binding.row) || !input.matches('[data-setting-control]')) return;
+        const { row, node } = binding, state = rowState(row);
+        const edit = state.pairDraft?.[[...node.querySelectorAll('[data-setting-control]')].indexOf(input)];
+        const refused = state.outcome?.state === 'refused' && Boolean(edit || state.typed !== null);
+        if (input.dataset.settingDirty !== '1' && !refused) return;
+        delete input.dataset.settingDirty;
+        if (![state.job, state.waiting].some((job) => job?.pair?.includes(edit))) settlePair(state, [edit]);
+        const other = state.busy ? null : state.pairDraft?.find(Boolean)?.said;
+        Object.assign(state, { typed: null, back: input }, (refused || other) && { outcome: other || null });
+        repaintRow(row.id);  // here, the same row elsewhere, and what a page says beside it
+        if (refused || input.value !== text) event.preventDefault();
+    };
     // A `choices` group as a radio group: the arrows, Home and End move between its options. A press chooses, never
     // the arrow itself: a choice is written at once and may ask first.
     const onKeydown = (event) => {
+        if (event.key === 'Escape') { takeBack(event); return; }
         const option = event.target?.closest?.('[role="radio"][data-setting-value]');
         const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
         if (!option || !of(event) || !(step || event.key === 'Home' || event.key === 'End')) return;
@@ -1526,73 +1528,4 @@ export function bindSettingRows(container, ctx = {}) {
             container.removeEventListener('keydown', onKeydown);
         },
     };
-}
-
-// A named key's stored name, the twin of provider_models._CONNECTION_NAME: the resolver refuses any other.
-const CONNECTION_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-
-/** The DeepSeek key a saved web search Model chooses: `deepseek` (the built-in key) for a blank value or another
- *  source's model (not applied), `deepseek@name` for `deepseek@name::`; null for a misspelt head or a name outside
- *  the key grammar as written, before `@default` reads as the built-in key (`deepseek@::`, `deepseek@Work::`,
- *  `deepseek@work@default::`), which the resolver refuses too (search_routes) instead of sending it on another key:
- *  the Key select shows it as not readable, never as an off or removed key. */
-export function deepseekSearchKey(saved) {
-    const text = String(saved || '').trim();
-    const { source, model } = parseModelSource(text);
-    const head = text.includes('::') ? text.slice(0, text.indexOf('::')) : '';
-    const { kind, name } = connectionParts(head);
-    if (kind === 'deepseek' && !model) return head === kind || CONNECTION_NAME.test(name) ? source : null;
-    return /^deepseek\s*[@:]/i.test(text) ? null : 'deepseek';
-}
-
-/** The saved Model a chosen DeepSeek key writes (blank for the built-in key, `deepseek@name::` for a named one), or
- *  the saved value itself for its not-readable entry: the owner chooses a key, this editor spells it (DESIGN.md). */
-export function searchModelForKey(choice, saved) {
-    if (!String(choice || '').startsWith(API_CHOICE_PREFIX)) return saved;
-    const id = choice.slice(API_CHOICE_PREFIX.length);
-    return id === 'deepseek' ? '' : `${id}::`;
-}
-
-/** After a Source switch away from DeepSeek, the key spelling written for it is dropped; any other model stays. */
-export function searchModelAfterSourceSwitch(source, saved) {
-    const { source: head, model } = parseModelSource(saved);
-    return source !== 'deepseek' && String(saved || '').trim() && connectionParts(head).kind === 'deepseek' && !model ? '' : saved;
-}
-
-/** Can these fields merge without losing a bound choice? Route grammar only; never tests credential/model availability. */
-export function searchChoiceFits(source, saved) {
-    const text = String(saved || '').trim();
-    source = String(source || 'auto').trim().toLowerCase();
-    if (searchModelAfterSourceSwitch(source, text) !== text) return false;  // a named DeepSeek key cannot follow a different Source
-    if (!text || source === 'auto' || source === 'ddgs') return true;
-    if (source === 'deepseek') return deepseekSearchKey(text) !== null
-        && !(/^deepseek\s*[@:]/i.test(text) && text.endsWith(' (local)'));
-    if (!['openai', 'openrouter', 'anthropic'].includes(source)) return false;
-    if (!text.includes('::')) return source === 'openai' ? !text.includes('/')
-        : source === 'openrouter' || /^anthropic\/[^/]+$/.test(text);  // saved bare IDs do not apply to Anthropic
-    const { kind, model, valid, opaque } = apiRouteParts(text);
-    return !opaque && valid && kind === source && Boolean(model) && !text.endsWith(' (local)')
-        && (source === 'openrouter' || !model.includes('/'));
-}
-
-const searchKeyOptionsShown = new WeakMap();  // key select -> the English options it was last given here
-
-/** Under DeepSeek, which takes no model, the Model field gives way to the key it uses: one entry per DeepSeek key of
- *  Accounts, labelled as every source select labels keys (`keys`: apiConnections()/configuredApiProviders() output),
- *  and a saved key that cannot send stays chosen and says why, so a save never moves the search to another key. */
-export function syncSearchKey(source, field, select, keys = {}) {
-    if (!source || !field || !select) return;
-    const deepseek = source.value === 'deepseek';
-    [[field, deepseek], [select, !deepseek]].forEach(([el, hidden]) => [el, ...(el.labels || [])].forEach((target) => { target.hidden = hidden; }));
-    const key = deepseekSearchKey(field.value);
-    const choice = key ? `${API_CHOICE_PREFIX}${key}` : 'saved';
-    const [group] = routeChoiceGroups({ ...keys, currentChoice: key ? choice : '', includeSessions: false,
-        includeSubscriptions: false, providers: (keys.providers || []).filter(({ id }) => connectionParts(id).kind === 'deepseek') });
-    if (!key) group.options.unshift({ value: 'saved', label: 'Saved choice (not readable)' });
-    const options = optionsOf(selectHtml('', [group], choice));
-    if (searchKeyOptionsShown.get(select) !== options) {
-        searchKeyOptionsShown.set(select, options);
-        select.innerHTML = options;
-    }
-    select.value = choice;
 }

@@ -489,6 +489,26 @@ def test_deep_session_first_wire_uses_the_clock_that_opened_its_window(
     assert body.get("maxSeconds") == expected
 
 
+def test_a_deep_session_speaks_before_its_send_in_the_reviews_own_line_and_under_one_name(
+        review_repo, review_drive, monkeypatch):
+    """What a long step before the send says, its private code copy (``CopyWatch``), reaches the owner like the rest."""
+    from ouroboros import review_execution
+
+    told, sent = [], []
+
+    def session(*, invocation, **_options):
+        sent.append(invocation)
+        raise review_execution.ReviewRouteUnavailable("no engine", code="engine_unavailable")
+    monkeypatch.setattr(review_execution, "run_delegated_review_session", session)
+    monkeypatch.setattr(review_execution, "session_route_for_review_slot", lambda _slot: review_execution.review_session_route())
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda _row: "")
+    run_deep_self_review(review_repo, review_drive, FakeLLM(), told.append, task_id="deep-line", slot=_session_row())
+    [invocation] = sent
+    invocation.progress("its copy is still being written")
+    assert told[-1] == "its copy is still being written"
+    assert invocation.reviewer == "Deep-review reviewer codex=gpt-5.6-sol"
+
+
 @pytest.mark.parametrize("gap", [False, True])
 def test_deep_report_offers_the_saved_a_or_its_gap_without_promoting_a(review_repo, review_drive, monkeypatch, gap):
     import re

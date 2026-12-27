@@ -70,7 +70,7 @@ from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failur
 from ouroboros.preflight_receipts import canonical_data_root
 from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
 from ouroboros.context_renewal import notes_as_input
-from ouroboros.window_learning import NANO_STEP_KEY, last_step
+from ouroboros.window_learning import NANO_STEP_KEY, last_step, note_bound_route, unbound_route
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
 from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send, settle_rewrite_reread
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
@@ -211,6 +211,7 @@ def _held_display(content, limit_ctx, tools):
     if answer_quiet(tools) or private_control_body(tools, raw):
         return True, content, None
     flags = [(ctx, "_completion_held_sha256"), (ctx, "_completion_pair_appended"), (ctx, "_completion_pair_private"),
+             (ctx, "_completion_held_file_receipt"),
              (ctx, "_delivery_control_required"), (ctx._delivery_candidate, "control_episode_seen"),
              (limit_ctx, "budget_tail"), (limit_ctx, "spent_round"), (ctx, "_delivery_repair"), (ctx, "_display_checked")]
     before, published = [getattr(owner, name, None) for owner, name in flags], trace.get("delivery_candidate")
@@ -325,7 +326,7 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
         if not plain_followup:
             # The resolver already supplied the exact assistant+host pair on a held prose round.
             if not ctx._completion_pair_appended:
-                hold_completion_response(content, tools, limit_ctx, limit_ctx.llm_trace,
+                hold_completion_response(content, tools, limit_ctx, limit_ctx.llm_trace, kept=True,
                                          response_start=response_start, selected=selected)
         if assistant_message is not None and not selected:
             # Enrich only this round's complete held row; earlier equal answers keep their own continuation.
@@ -691,15 +692,18 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
     included, is counted in ``prompt_prefix_breaks``; a seam's
     ``transcript_prefix.sanction_rewrite`` names its origin, never exempts it. Never gated.
     """
+    from ouroboros.attachment_access import note_answered_request, note_exposed_exchanges
     from ouroboros.memory_reading import note_view
     from ouroboros.tools.compact_context import record_context_view
     from ouroboros.tools.vision_media import settle_media_seen
 
+    note_answered_request(ctx, messages, accumulated_usage)  # the owner files' pixels and media it carried
     settle_media_seen(accumulated_usage, ctx, messages)  # what this answer read of each original, before observing it
     # Before the view replaces it: a restored slot's baseline is its context observation.
     fact = _observe_transcript_send(ctx, messages, round_idx=round_idx, tools=tool_schemas, usage=accumulated_usage)
     record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None),
                         answer=(answer, accumulated_usage.get("_model_route")))
+    note_exposed_exchanges(ctx, accumulated_usage)  # the owner files' tool reads its accepted exposure carried
     note_view(ctx, accumulated_usage, messages)  # what this accepted request delivered whole (``memory_reading``)
     from ouroboros.held_note_relay import credit_sent
 
@@ -728,11 +732,11 @@ def _record_answered_request(tools, messages, round_idx, accumulated_usage, even
     from ouroboros.model_wait import current_model_wait
     from ouroboros.tools.compact_context import answered_recipient, max_return_refusal, rebound_view_sha256
 
-    ctx, route = tools._ctx, accumulated_usage.get("_model_route")
+    ctx = tools._ctx
     _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
                               tool_schemas, answer=answer)
     plan, sent_mode = ctx.context_fit_plan, ctx.active_context_mode
-    if plan is None or not isinstance(route, dict) or route == getattr(plan, "model_route", {}):
+    if (route := unbound_route(ctx, accumulated_usage, plan)) is None:
         return plan, sent_mode
     role = str(getattr(plan, "model_role", "") or "main")
     choice = (getattr(current_model_wait(), "overrides", None) or {}).get(role) or {}  # a wait card's account
@@ -740,6 +744,7 @@ def _record_answered_request(tools, messages, round_idx, accumulated_usage, even
         plan, tools, messages, model=ctx.active_model, use_local=ctx.active_use_local, start_mode=sent_mode,
         tool_schemas=tool_schemas, model_role=role, model_route=route,
         credential_profile_id=choice.get("model_account_override"))
+    note_bound_route(ctx, accumulated_usage, plan)
     seen = getattr(ctx, "_last_context_observation", None) or {}
     if mode == sent_mode and "recipient" in seen:
         seen["recipient"] = [] if max_return_refusal(plan, mode) else answered_recipient(
@@ -817,9 +822,10 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._pending_content_acks, ctx._restore_accepted_owner_mail = [], False
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted, ctx._update_quiz_post_answer = None, False, None
-    ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
+    ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = ctx._forced_attachment_access = None
     ctx._completion_request = ctx._completion_selected = ctx._completion_observation = None
     ctx._completion_conflict, ctx._completion_held_sha256, ctx._acceptance_pending_review_choice = False, "", ""
+    ctx._completion_held_file_receipt = ctx._answer_file_receipt = None  # what an answer's writer received of the files
     ctx._result_review_pending, ctx._result_review_shown, ctx._result_review_refused = "", [], {}  # this turn's result review step
     ctx._result_review_request_asked = []
     ctx._owner_reply_revision = ctx._answered_reply_rows = None  # no reply of an earlier turn answers this turn's rows
@@ -827,6 +833,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._selected_answer_context = ctx._recovered_tool_draft = ctx._delivery_author = None  # its writer too
     ctx._delivery_evidence_revision, ctx._delivery_evidence_fingerprint = 0, ""
     ctx.model_turn_state, ctx._authoring_handover, ctx._pending_handover_reason = ModelTurnState(), None, None
+    ctx._answer_binding = None  # the first answer of a turn binds its plan anew (``window_learning.unbound_route``)
     ctx.route_wait_on_primary, ctx.active_role_override, ctx._switch_role, ctx._route_facts_pending = False, None, None, ""
     ctx._round_prep_since = None  # an earlier turn's batch end starts no round of this one (``round_window``)
     ctx._primary_route_observation, ctx._accepted_route_binding, ctx._primary_return_requested = None, None, None
@@ -1011,6 +1018,28 @@ def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: 
     working_checkpoint.save_ready(limit)  # then the content mail it holds is ACKed
 
 
+def _skip_acting_round_call(transport_wait: Any, limit_ctx: _RoundLimitContext, tools: ToolRegistry, *,
+                            active_model: str, active_use_local: bool, passive_move: bool) -> bool:
+    """Skip the acting call on a held refusal or uncontinued unknown transport, clearing stale deferral residue."""
+    ctx, usage = tools._ctx, limit_ctx.accumulated_usage
+    held = held_acting_refusal(transport_wait, ctx, usage, active_model, limit_ctx.round_idx, passive_move=passive_move)
+    if not held and not (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
+                         and not _continue_unknown_transport(transport_wait, llm=limit_ctx.llm, tools=tools, messages=limit_ctx.messages,
+                             accumulated_usage=usage, drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id,
+                             model=active_model, use_local=active_use_local, emit_progress=limit_ctx.emit_progress)):
+        return False
+    ctx._deferred_resource_refusal = None
+    usage.pop(RESOURCE_REFUSAL_KEY, None)
+    if held:
+        usage.update(_last_llm_failure=held, _last_llm_error_kind=held["failure_code"])
+    return True
+
+
+def _passive_move_after_yield(error: Any, passive_move: bool) -> bool:
+    reason = getattr(error, "control_reason", "")
+    return reason == "route_moved" or (passive_move and reason in {"owner_launch_authority_unavailable", "owner_model"})
+
+
 @avoid_profiles_scoped
 @task_timing_scope(reuse=True)
 def run_llm_loop(
@@ -1034,7 +1063,7 @@ def run_llm_loop(
 
         llm_trace[VIEW_TRACE_KEY] = dict(ctx.memory_view_facts)
     accumulated_usage: Dict[str, Any] = {"_task_attempt": getattr(ctx, "task_attempt", None)}
-    ctx._accumulated_usage = accumulated_usage
+    ctx._accumulated_usage = ctx.model_turn_state.usage = accumulated_usage
     ctx._reasoning_retirement_progress = emit_progress
     invalidate_task_cache_splits(task_id or getattr(ctx, "task_id", ""))  # rebuilt attempt = new prefix
     max_retries = 3
@@ -1061,7 +1090,7 @@ def run_llm_loop(
                                 ctx, getattr(ctx, "_execution_trace", None))
     _owner_msg_seen: set = set()
     MAX_ROUNDS = _resolve_loop_max_rounds(ctx)
-    round_idx, free_redial, transport_wait = 0, False, None
+    round_idx, free_redial, transport_wait, passive_route_moved = 0, False, None, False
     limit_ctx: Optional[_RoundLimitContext] = None
     ctx._execution_trace, ctx._standard_retry_mark = llm_trace, standard_retry_marker(
         accumulated_usage, event_queue, task_id, work_attempt(ctx, task_id), drive_root=canonical_data_root(ctx))
@@ -1081,6 +1110,7 @@ def run_llm_loop(
             if not (free_redial or pending_tool_budget or pending_candidate):
                 for key in ("_quota_round", NANO_STEP_KEY): accumulated_usage.pop(key, None)
                 round_idx += 1  # Only a new round counts; a transport wait or retained tail does not.
+                passive_route_moved = False
             free_redial = False
             prepare_legacy_round(accumulated_usage, round_idx)
 
@@ -1114,14 +1144,15 @@ def run_llm_loop(
 
             transport_wait, saved_pause = carry_round_wait(limit_ctx, transport_wait, saved_pause), {}  # before a rail can park
             # Tuple, not a sum: an APPENDED short owner message must also read as new input (final-pair fable F1).
-            _pre_drain_sig = transcript_growth_signature(messages)
+            _pre_drain_sig, _pre_owner_rev = transcript_growth_signature(messages), owner_input_revision(ctx)
             _controls = drain_before_completion(tools, limit_ctx, pending_candidate=pending_candidate, drain=_drain_incoming_messages)
             if _controls.get("agent_note"):
                 pending_candidate = False  # a ready answer is context, not consideration of new mail
             active_model, active_use_local, active_effort, context_fit_plan, active_context_mode = after_mail(
                 limit_ctx, context_fit_plan, active_context_mode, _preferred_context_mode, _controls)
-            _held = _delegate_hold_round_top(tools, limit_ctx, _controls, emit_progress,
-                                             new_input=transcript_growth_signature(messages) != _pre_drain_sig)
+            if _controls.get("owner_carried_addressed") or _controls.get("place_event") or owner_input_revision(ctx) != _pre_owner_rev:
+                passive_route_moved = False
+            _held = _delegate_hold_round_top(tools, limit_ctx, _controls, emit_progress, new_input=transcript_growth_signature(messages) != _pre_drain_sig)
             if _held in ("park", "redrain"):  # no model call: the next top drains first (a parked hold's wake too)
                 free_redial = True
                 continue
@@ -1164,18 +1195,14 @@ def run_llm_loop(
                 if transport_wait.inline:
                     transport_wait = None  # the ordinary round goes on
                     settle_wait_mark(ctx, transport_wait)
-            model_call = None  # this round's call, once it starts: a yield before it keeps the loop's own state
+            model_call, passive_move = None, False  # this round's call, once it starts: a yield before it keeps the loop's own state
             try:
                 if timeout_repeat_blocked(accumulated_usage) or legacy_resume_held(accumulated_usage, task_id, round_idx):
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
-                if held := held_acting_refusal(transport_wait, ctx, accumulated_usage, active_model, round_idx):
-                    accumulated_usage.update(_last_llm_failure=held, _last_llm_error_kind=held["failure_code"])
-                    msg, cost = None, 0.0  # revisit configured alternatives without resending the refused request
-                elif (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
-                        and not _continue_unknown_transport(transport_wait, llm=llm, tools=tools, messages=messages,
-                            accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id,
-                            model=active_model, use_local=active_use_local, emit_progress=emit_progress)):
-                    msg, cost = None, 0.0
+                passive_move, passive_route_moved = passive_route_moved, False
+                if _skip_acting_round_call(transport_wait, limit_ctx, tools,
+                        active_model=active_model, active_use_local=active_use_local, passive_move=passive_move):
+                    msg, cost = None, 0.0  # revisit configured alternatives without resending the skipped route
                 else:
                     deliver_owed_task_wait(limit_ctx)  # a woken native task wait answers in this very request
                     _inject_round_checkpoints(
@@ -1219,7 +1246,7 @@ def run_llm_loop(
                     (msg, active_model, active_use_local, context_fit_plan, active_context_mode,
                      transport_wait) = _recover_failed_round(
                         limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan,
-                        active_context_mode=active_context_mode, emit_progress=emit_progress)
+                        active_context_mode=active_context_mode, emit_progress=emit_progress, **({"passive_move": True} if passive_move else {}))
             except ModelWaitInterrupted as error:
                 transport_wait = _wait_to_park(limit_ctx, error, transport_wait)
                 controlled = _handle_model_wait_control(limit_ctx, error, transport_episode=transport_wait)
@@ -1229,6 +1256,7 @@ def run_llm_loop(
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
                 transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
+                passive_route_moved = _passive_move_after_yield(error, passive_move)
                 continue
             finally:  # an answer, a leaf's hold, a moved route: whatever closed the wait, its mark goes with it
                 settle_wait_mark(ctx, transport_wait)
@@ -1328,6 +1356,7 @@ from ouroboros.loop_messages import (  # noqa: E402, F401 -- intentional public 
     _initialize_owner_directives,
     _visible_round_text,
     _emit_round_progress,
+    owner_input_revision,
     show_round,
     transcript_growth_signature,
 )
@@ -1373,6 +1402,7 @@ from ouroboros.loop_nudges import (  # noqa: E402, F401 -- intentional public re
     _answer_protocol_active,
 )
 from ouroboros.loop_model_call import (  # noqa: E402, F401 -- intentional public re-exports
+    RESOURCE_REFUSAL_KEY,
     _adopt_fallback_route,
     _recover_failed_round,
     _snapshot_context_fit_usage,

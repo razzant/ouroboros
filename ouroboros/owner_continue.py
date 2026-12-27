@@ -459,14 +459,10 @@ def _retained_opening(kind: str, opening: Any, gaps: List[str]) -> Optional[Dict
     """Validate the selected chained opening; a malformed one never falls through to another source."""
     if kind == "start":
         return _retained_start(opening, gaps)
-    validate, gap = {
-        "wake": (valid_wake, "wake_source_malformed"),
-        "api": (valid_api, "api_source_malformed"),
-        "note": (valid_agent_note, "agent_note_source_malformed"),
-    }[kind]
+    validate = {"wake": valid_wake, "api": valid_api, "note": valid_agent_note}[kind]
     if validate(opening):
         return opening
-    gaps.append(gap)
+    gaps.append("agent_note_source_malformed" if kind == "note" else f"{kind}_source_malformed")
     return None
 
 
@@ -484,7 +480,7 @@ def declared_inputs(predecessor_task_id: str, result: Dict[str, Any], sources: D
     try:
         held = [row for src in ([authority] if authority else []) + sources["attached"]
                 for row in held_attachment_manifest(sources["drives"], predecessor_task_id, src)]
-        return held + quoted_inputs(sources["drives"][0], sources["quoted"])  # the canonical root holds chat uploads
+        return held + quoted_inputs(sources["drives"][0], sources["quoted"], held)  # the canonical root's chat uploads
     except ValueError as exc:
         raise ValueError("continuation_inputs_unavailable") from exc
 
@@ -1146,6 +1142,7 @@ def _relay_owner_inputs(root, entry: dict, accounts_by_root):
     from ouroboros.chat_references import corpus_reply_target
     from ouroboros.owner_held_state import owner_row_identity, place_clock
     from ouroboros.owner_relay import origin_files, owner_text, row_attachments
+    from ouroboros.tools.vision_media_recipient import row_admitted_to
     from ouroboros.work_reply import verified_relay_rows
     for _index, row, source_root, address in verified_relay_rows(root, entry, accounts_by_root):
         item = (living := card_input(row, source_root)) or carried_form_reading(row)
@@ -1158,7 +1155,7 @@ def _relay_owner_inputs(root, entry: dict, accounts_by_root):
             item = {"source": row_source(row, "owner_mailbox", source_root), "content": owner_text(row),
                     **{k: carried[k] for k in ("source_task_id", "quiz_id") if carried.get(k)},
                     **({"reply_to": target} if target else {})}
-        files = [{**ref, "_owner_source_root": str(source_root)} for ref in row_attachments(row, source_root)]
+        files = [{**ref, **row_admitted_to(row), "_owner_source_root": str(source_root)} for ref in row_attachments(row, source_root)]
         ids = {"msg_id": address, "ts": row.get("ts") or "", **place_clock(row), "row_sha256": owner_row_identity(row)["row_sha256"],
                **({"mail_kind": kind} if (kind := verified_chat_mail_kind(row, item["source"], living)) else {}),
                **({"attachments": refs} if (refs := origin_files({**row, "_owner_source_root": source_root}, root)) else {})}

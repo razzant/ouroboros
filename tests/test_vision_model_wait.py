@@ -16,7 +16,9 @@ from tests._store_shared import read_result
 from ouroboros import usage_accounting as ua
 from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched
 from ouroboros.tools import vision, vision_process
+from tests._openrouter_wire import _keepalive_wire, isolated  # noqa: F401 - fixture
 from tests._usage_store_testing import ledger_rows
+from tests._vision_media_fixtures import chat as chat  # noqa: F401 - fixture
 
 MODEL = "claudexor::fixture=image-model"
 ROUTE = {"source": "fixture", "model": "image-model", "credentialProfileId": "account-exact",
@@ -26,8 +28,9 @@ REF = {"resourceId": "resource-exact", "sha256": "sha256:" + "a" * 64, "sizeByte
 
 def _install_child_fixture(mode, events_path):
     """Patch only the gateway, retaining actual LLM/IPC/accounting code."""
-    from ouroboros import llm_claudexor as transport, pricing
+    from ouroboros import llm_capability_policy, llm_claudexor as transport, pricing
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from tests._claudexor_input_fixtures import CATALOG, CLASSES, OPS
 
     def event(kind, **fields):
         with open(events_path, "a", encoding="utf-8") as handle:
@@ -37,12 +40,36 @@ def _install_child_fixture(mode, events_path):
         operation = ""
         polls = 0
         lost = False
+        profile = ""
 
         def operations(self, **_kwargs):
-            return []  # Legacy model-operation catalog.
+            return OPS if mode.startswith("audio_") else []  # Legacy lacks inline inputs.
+
+        def list_model_sources(self, **_kwargs):
+            if mode == "audio_stalls":  # answered only after the parent's Stop has crossed
+                event("asked")
+                time.sleep(3)
+            return {"sources": [{"id": "fixture", "inputClasses": CLASSES}]}
+
+        def list_source_models(self, source, account, *, requested_model, **_kwargs):
+            if mode == "audio_stalls":
+                event("daemon_model")
+            profile = account or ROUTE["credentialProfileId"]
+            return {**CATALOG, "source": source, "credentialProfileId": profile,
+                    "accountFingerprint": f"fixture-{profile}", "admission": {"requestedModel": requested_model},
+                    "models": [{"id": requested_model, "inputModalities": ["text", "image", "audio"]}]}
+
+        def route(self):
+            return {**ROUTE, "credentialProfileId": self.profile,
+                    "accountFingerprint": f"fixture-{self.profile}"} if self.profile else ROUTE
 
         def upload_model_request(self, payload, *, idempotency_key, **_prepared):
-            event("upload", key=idempotency_key, payload=json.loads(payload))
+            request = json.loads(payload)
+            if mode.startswith("audio_"):
+                self.profile = request["account"].get("profileId") or ROUTE["credentialProfileId"]
+            event("upload", key=idempotency_key, payload=request)
+            if mode == "lost_capture":
+                raise ClaudexorUnavailable("daemon_unreachable", "controlled upload failure")
             return REF
 
         def create_model_operation(self, ref, *, idempotency_key):
@@ -57,9 +84,10 @@ def _install_child_fixture(mode, events_path):
 
         def detail(self):
             pending = mode in {"pending", "cancel", "cancel_contended", "cancel_unreadable"} or mode == "slow" and self.polls < 8
-            not_started = mode in {"quota", "auth", "mixed"}
+            not_started = mode in {"quota", "auth", "mixed", "audio_quota"}
             refused = not_started or mode == "field"
-            problem = {"code": {"quota": "subscription_window_exhausted", "auth": "auth_required",
+            problem = {"code": {"quota": "subscription_window_exhausted", "audio_quota": "subscription_window_exhausted",
+                                "auth": "auth_required",
                                 "mixed": "credential_pool_exhausted", "field": "invalid_request"}.get(mode, "fixture_error"),
                        "message": "controlled refusal", "context": {"resetsAt": "2099-01-01T00:00:00Z"}}
             if mode == "field":
@@ -67,7 +95,7 @@ def _install_child_fixture(mode, events_path):
                                           parameter="instructions", providerMessage="private provider body")
             return {"id": self.operation, "state": "running" if pending else "failed" if refused else "succeeded",
                     "dispatch": {"state": "started" if pending else "not_started" if not_started else "response_received",
-                                 "route": ROUTE},
+                                 "route": self.route()},
                     "response": {"state": "absent"} if pending else {"state": "ready", "ref": REF},
                     "problem": problem if refused else None}
 
@@ -79,7 +107,7 @@ def _install_child_fixture(mode, events_path):
 
         def get_model_result(self, operation_id, **kwargs):
             detail = self.detail()
-            value = {"outcome": "failed" if detail["problem"] else "completed", "route": ROUTE,
+            value = {"outcome": "failed" if detail["problem"] else "completed", "route": self.route(),
                      "message": {"role": "assistant", "content": "pixels read exactly once 🐍"},
                      "usage": {"input_tokens": 21, "output_tokens": 5},
                      "cost": {"knowledge": "unknown", "cashUsd": None}, "problem": detail["problem"]}
@@ -97,7 +125,16 @@ def _install_child_fixture(mode, events_path):
             event("close")
 
     gateway = Gateway()
-    transport.ensure_owned_gateway = lambda **_kw: gateway
+
+    def started(**_kw):
+        if mode == "audio_asleep":  # this computer's engine recovers and admits nothing yet
+            event("asked")
+            time.sleep(0.05)
+            raise ClaudexorUnavailable("daemon_recovery_only", "still recovering", status_code=503)
+        return gateway
+
+    transport.ensure_owned_gateway = started
+    llm_capability_policy.read_owned_gateway = lambda **_kw: gateway  # model-input metadata, still no live service
     transport.config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC = 0.01
     pricing._fetch_live_rows = lambda *_: pytest.fail("VLM fixture must never fetch live pricing")
     original_write = vision_process._private_json
@@ -108,6 +145,8 @@ def _install_child_fixture(mode, events_path):
             event("custody", fields=sorted(value["custody"]), operation_id=value["custody"]["operation_id"])
 
     vision_process._private_json = record_receipt
+    if mode == "lost_capture":
+        vision_process._capture_row = lambda _capture: None
     if mode in {"cancel_contended", "cancel_unreadable"}:
         real_read, refusals = Path.read_text, []
 
@@ -446,18 +485,31 @@ def test_strict_child_receipt_preserves_the_optional_api_surface(terminal):
         vision_process._read_receipt(receipt, "theirs", terminal=terminal)
 
 
+def _child_here(argv, **_kwargs):
+    """The tracked child's entry run in this process, in a context holding none of the parent's, as a new process does:
+    what the child notes about the images it sent stays in its own memory."""
+    import contextlib
+    import contextvars
+    import io
+    from unittest import mock
+
+    from ouroboros import vision_routing
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), mock.patch.dict(vision_routing._CANDIDATE_IMAGES, clear=True):
+        contextvars.Context().run(vision_process.child_main, argv[-1])
+    return SimpleNamespace(stdout=out.getvalue(), stderr="", returncode=0)
+
+
 @pytest.mark.parametrize("rank", ["owner action", "owner's turn", "background", "none written"])
 def test_the_childs_model_call_queues_with_its_parents_rank(tmp_path, monkeypatch, rank):
     """The image call runs in a child Python, which holds none of its parent's turn: on a local engine busy with
     background work a call or a Main turn reading an image would wait behind it (Astra, hf-fu1b). The parent writes its
     own rank (``model_concurrency.owner_awaits``) into the payload, true for an action of the owner's or a turn they
     await and false for background work, and the child makes its model call under it (``owner_action_calls``). A
-    payload with none written queues as background. The child is its entry run in a context holding none of the
-    parent's, as a new process does."""
+    payload with none written queues as background."""
     import contextlib
-    import contextvars
     import inspect
-    import io
 
     from ouroboros import model_concurrency as mc
     from ouroboros.llm import LLMClient
@@ -477,10 +529,7 @@ def test_the_childs_model_call_queues_with_its_parents_rank(tmp_path, monkeypatc
         if rank == "none written":
             payload.pop("_owner_awaits")
             Path(argv[-1]).write_text(json.dumps(payload), encoding="utf-8")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            contextvars.Context().run(vision_process.child_main, argv[-1])
-        return SimpleNamespace(stdout=out.getvalue(), stderr="", returncode=0)
+        return _child_here(argv)
 
     monkeypatch.setattr(LLMClient, "vision_query", vision_query)
     monkeypatch.setattr(shell, "_tracked_subprocess_run", child)
@@ -495,6 +544,37 @@ def test_the_childs_model_call_queues_with_its_parents_rank(tmp_path, monkeypatc
     assert text == "one pixel"
     assert payloads[0]["_owner_awaits"] is (rank != "background")  # the parent's side of the boundary
     assert seen == [rank in ("owner action", "owner's turn")]  # the child's
+
+
+@pytest.mark.parametrize("carries,remembered", [("image", True), ("image and file", False)])
+def test_a_refused_call_says_across_the_child_whether_a_file_rode_with_its_images(chat, monkeypatch, carries, remembered):
+    """The provider's 400 reaches the parent with what the child's own call counted in its request. A picture alone is
+    not given to the route again in this task. Beside an original the refusal may
+    be about that one, so a later image-only call is not refused for it."""
+    import base64
+
+    import httpx
+
+    from ouroboros.media_wire import media_part
+    from ouroboros.tools import shell
+    from ouroboros.tools.vision_media import pin_required_original
+    from ouroboros.vision_routing import REFUSED_IMAGES_KEY, query_image_digests
+    from tests._vision_media_fixtures import GEMINI, PDF, PNG
+
+    picture = {"url": "data:image/png;base64," + base64.b64encode(PNG).decode()}
+    file = media_part(PDF, "application/pdf", "file", "scan.pdf")
+    images, media = [picture], [file] if carries == "image and file" else []
+    _keepalive_wire(monkeypatch, lambda _request: httpx.Response(
+        400, json={"error": {"message": "Cannot read this content", "code": "bad_part"}}))
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", _child_here)
+    ctx = SimpleNamespace(_accumulated_usage={})
+    with pytest.raises(RuntimeError, match="Cannot read this content") as refused:
+        vision_process.run_vision_child(child_timeout=30, subscription=False, model=GEMINI, prompt="What?", images=images,
+                                        media=[pin_required_original(part, GEMINI) for part in media])
+    said = vision._vlm_failure(ctx, "VLM failed", refused.value, GEMINI, images)
+    assert "Cannot read this content" in said
+    known = ctx._accumulated_usage.get(REFUSED_IMAGES_KEY) or {}
+    assert [list(digests) for digests in known.values()] == ([query_image_digests([picture])] if remembered else [])
 
 
 def test_only_unsettled_image_call_retries_under_parent_wait(child_fixture, monkeypatch):
@@ -520,6 +600,187 @@ def test_only_unsettled_image_call_retries_under_parent_wait(child_fixture, monk
     assert len(uploads) == 2 and uploads[0]["messages"] == uploads[1]["messages"]
     assert uploads[1]["account"] == {"mode": "pin", "profileId": "replacement"}
     assert len(state["paths"]) == 2  # No tool/image-preparation replay; only the unsettled LLM call.
+
+
+def _held_wav():
+    from ouroboros.tools.vision_media import media_part, pin_required_original
+    from tests._vision_media_fixtures import _wav
+
+    return pin_required_original(media_part(_wav(), "audio/wav", "audio", "tone.wav"), MODEL, account="")
+
+
+def test_older_engine_reports_an_unsent_wav_through_the_real_vision_child(child_fixture, monkeypatch, tmp_path):
+    from tests._vision_media_fixtures import _wav
+
+    state, events, root = child_fixture
+    assert state["mode"] == "success"  # the legacy engine can answer text, but declares no inline inputs
+    path = tmp_path / "tone.wav"
+    path.write_bytes(_wav())
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setattr(vision, "_allowed_file_roots", lambda *_a, **_kw: [tmp_path])
+    ctx = _vlm_ctx()
+    ctx.drive_root = root
+    result = vision._vlm_query(ctx, "When does the tone begin?", file_path=str(path))
+    assert result.startswith("⚠️ VLM_NO_MEDIA_ROUTE: nothing was sent:")
+    assert "does not declare inline model inputs" in result
+    assert not any(row["kind"] in {"upload", "create", "generation"} for row in _events(events))
+    assert len(state["paths"]) == 1 and ledger_rows(root) == []
+
+
+@pytest.mark.parametrize("ends", ["Stop", "Stop between reads", "its window"])
+def test_an_original_s_preflight_in_the_child_hears_its_own_end_and_says_nothing_was_sent(child_fixture, monkeypatch, ends):
+    """The engine sleeps, or stalls between the two reads that prove the file, while the parent is told to stop or the
+    window it selected ends: the child stops asking at once and its receipt states an unsent call without an attempt."""
+    from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
+
+    state, events, root = child_fixture
+    monkeypatch.setenv("OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC", "60")  # a child that hears nothing still ends here
+    state["mode"] = "audio_stalls" if "reads" in ends else "audio_asleep"
+    monkeypatch.setattr(vision, "NESTED_SETTLEMENT_MARGIN_SEC", 10)
+    options = {"_deadline_ts": time.time() + 25} if ends == "its window" else {}  # less both settlement margins
+    stop = lambda: "cancelled" if any(row["kind"] == "asked" for row in _events(events)) else ""  # noqa: E731
+    with task_model_wait_scope(task={"id": "image-task"}, drive_root=root, event_queue=None, worker_slot_held=True,
+                               owner_control=stop if ends != "its window" else lambda: ""):
+        with pytest.raises((ModelWaitInterrupted, RuntimeError)) as ended:
+            _call(media=[_held_wav()], model_account_override="", timeout=60.0, **options)
+    rows = [row["kind"] for row in _events(events)]
+    assert not {"upload", "create", "generation"} & set(rows) and ledger_rows(root) == []
+    assert "daemon_model" not in rows, "the second read was asked after Stop"
+    assert getattr(ended.value, "code", "") != "model_outcome_unknown" and len(state["paths"]) == 1
+    if ends == "its window":
+        assert not isinstance(ended.value, ModelWaitInterrupted) and "interrupted: deadline" in str(ended.value)
+    else:
+        assert ended.value.control_reason == "cancelled" and ended.value.previous_error.operation_id == ""
+
+
+def test_an_engine_silent_for_the_child_s_whole_call_is_an_unsent_file_not_an_unknown_one(
+        child_fixture, monkeypatch, tmp_path):
+    from tests._vision_media_fixtures import _wav
+
+    state, events, root = child_fixture
+    monkeypatch.setenv("OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC", "60")  # the call's own shorter limit ends the wait
+    state["mode"] = "audio_asleep"
+    path = tmp_path / "tone.wav"
+    path.write_bytes(_wav())
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setattr(vision, "_allowed_file_roots", lambda *_a, **_kw: [tmp_path])
+    monkeypatch.setattr(vision, "_vision_timeout_for_context", lambda _ctx: 0.2)
+    ctx = _vlm_ctx()
+    ctx.drive_root = root
+    result = vision._vlm_query(ctx, "When does the tone begin?", file_path=str(path))
+    assert result.startswith("⚠️ VLM_QUERY_FAILED:") and "daemon_recovery_only" in result, result
+    assert "upload" not in [row["kind"] for row in _events(events)] and ledger_rows(root) == []
+
+
+def test_a_child_that_lost_the_capture_of_an_admitted_attempt_still_names_it_and_stays_unknown(child_fixture):
+    """The attempt was released here, but its receipt is gone: the id its reservation left keeps the parent from
+    reading the empty capture as a call that never admitted one."""
+    state, events, root = child_fixture
+    state["mode"] = "lost_capture"
+    with pytest.raises(ClaudexorModelError) as lost:
+        _call(timeout=30.0)
+    assert lost.value.code == "model_outcome_unknown" and not isinstance(lost.value, ClaudexorModelNotDispatched)
+    assert [row["kind"] for row in _events(events)].count("upload") == 1 and len(ledger_rows(root)) == 1
+
+
+@pytest.mark.parametrize("ends", ["its own time", "cancelled", "owner_pause"])
+def test_a_helper_keeps_its_own_spent_time_and_passes_on_a_stop_or_a_pause(tmp_path, ends):
+    """The time of one helper or tool, spent under a live wait owner, refuses its send and stays a failure the helper
+    answers in its own way; only Stop and Pause leave it as the control of the whole work."""
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted, require_physical_dispatch_window
+    from ouroboros.llm_claudexor import propagate_model_error
+    from ouroboros.model_wait import ModelWaitInterrupted, execution_deadline_scope, monotonic_now, task_model_wait_scope
+
+    own = ends == "its own time"
+    with task_model_wait_scope(task={"id": "helper-task"}, drive_root=tmp_path, event_queue=None, worker_slot_held=True,
+                               owner_control=lambda: "" if own else ends):
+        with execution_deadline_scope(monotonic_now() + (-1 if own else 60)):
+            with pytest.raises(PhysicalDispatchInterrupted) as refused:
+                require_physical_dispatch_window()
+    assert refused.value.control_reason == ("execution_deadline" if own else ends)
+    if own:
+        assert propagate_model_error(refused.value) is None
+        return
+    with pytest.raises(ModelWaitInterrupted) as control:
+        propagate_model_error(refused.value)
+    assert control.value.control_reason == ends
+
+
+@pytest.mark.parametrize("contradiction", [
+    None, {"ledger_attempt_ids": ["a"]}, {"operation_id": "operation-exact"}, {"unknown": True},
+    {"custody": {"operation_id": "", "invocation_id": "a", "request_ref": {}, "request_manifest_ref": {}}},
+], ids=["preflight", "admitted-attempt", "operation", "unknown", "custody"])
+@pytest.mark.parametrize("kind", ["not_dispatched", "send_refused"])
+def test_only_a_child_that_admitted_no_attempt_reports_unsent_without_its_receipt(kind, contradiction):
+    """An absent capture alone proves nothing: with an attempt, an operation or its custody named beside it, the
+    released receipt was lost, whether the engine or the call's own window ended the send."""
+    terminal = {"receipt_id": "ours", "capture": None, "custody": None, "kind": kind, "text": "",
+                "usage": {}, "ledger_attempt_ids": [], "error": "daemon_not_answering",
+                "problem": {"code": "daemon_not_answering"}, "operation_id": "", "model_role": "vision", "route": {},
+                "unknown": False, "control_reason": "deadline" if kind == "send_refused" else "", "model_result": None,
+                **(contradiction or {})}
+    if contradiction is None:
+        with pytest.raises(ClaudexorModelNotDispatched if kind == "not_dispatched" else RuntimeError) as unsent:
+            vision_process._decode_terminal(terminal, "ours")
+        assert unsent.value.ledger_attempt_ids == []
+        assert kind == "send_refused" or unsent.value.code == "daemon_not_answering"
+        return
+    with pytest.raises(ValueError, match="non-dispatch requires"):
+        vision_process._read_receipt(terminal, "ours", terminal=True)
+
+
+@pytest.mark.parametrize("switch", [True, False], ids=["owner-switch", "passive-drift"])
+def test_original_rebinds_in_parent_only_for_an_accepted_wait_switch(child_fixture, monkeypatch, switch):
+    from ouroboros.model_wait import task_model_wait_scope
+    from ouroboros.tools.vision_media import MediaRecipientChanged
+    from tests._vision_media_fixtures import _carried, _wav
+
+    state, events, root = child_fixture
+    state["mode"] = "audio_quota"
+    held = _held_wav()
+    with task_model_wait_scope(task={"id": "image-task"}, drive_root=root, event_queue=None,
+                               worker_slot_held=True) as wait:
+        def resumed(_client, error, values):
+            assert error.code == "subscription_window_exhausted"
+            state["mode"] = "audio_success"
+            changed = {"model": MODEL, "use_local": False, "model_account_override": "replacement"}
+            if switch:
+                wait.overrides["vision"] = changed  # real wait controller replaces this entry only on accepted Switch
+            return {**values, **changed}
+
+        monkeypatch.setattr(wait, "wait", resumed)
+        if switch:
+            _, usage = _call(media=[held], model_account_override="")
+            assert len(usage["ledger_attempt_ids"]) == 2 and usage["_vision_query_receipt"].get("recipient")
+        else:
+            with pytest.raises(MediaRecipientChanged, match="VLM_MEDIA_RECIPIENT_CHANGED"):
+                _call(media=[held], model_account_override="")
+    uploads = [row["payload"] for row in _events(events) if row["kind"] == "upload"]
+    assert [item["account"] for item in uploads] == [{"mode": "auto"}] + (
+        [{"mode": "pin", "profileId": "replacement"}] if switch else [])
+    assert all(_carried(row["messages"][0]["content"][-1]) == _wav() for row in uploads)
+
+
+@pytest.mark.parametrize("chosen, lane", [({"model": "gigachat::GigaChat-3-Ultra", "use_local": False}, "GigaChat"),
+                                          ({"model": "llama", "use_local": True}, "local llama.cpp")])
+def test_a_wait_switched_to_a_lane_of_ours_names_it_and_starts_no_child(child_fixture, monkeypatch, chosen, lane):
+    from ouroboros.model_wait import task_model_wait_scope
+    from ouroboros.tools.vision_media import MediaRecipientChanged
+
+    state, events, root = child_fixture
+    state["mode"] = "audio_quota"
+    monkeypatch.setenv("GIGACHAT_USER", "person")  # a login and password: no key to compare
+    monkeypatch.setenv("GIGACHAT_PASSWORD", "fixture-password")
+    with task_model_wait_scope(task={"id": "image-task"}, drive_root=root, event_queue=None,
+                               worker_slot_held=True) as wait:
+        def resumed(_client, _error, values):
+            wait.overrides["vision"] = changed = {**chosen, "model_account_override": ""}
+            return {**values, **changed}
+
+        monkeypatch.setattr(wait, "wait", resumed)
+        with pytest.raises(MediaRecipientChanged, match=f"VLM_NO_MEDIA_ROUTE: our {lane} lane carries no"):
+            _call(media=[_held_wav()], model_account_override="")
+    assert len([row for row in _events(events) if row["kind"] == "upload"]) == 1 and len(state["paths"]) == 1
 
 
 def test_subscription_tool_envelope_uses_existing_task_ceiling(monkeypatch):
@@ -622,3 +883,23 @@ def test_an_unknown_outcome_is_still_raised_not_turned_into_a_result(monkeypatch
     with pytest.raises(ClaudexorModelError) as caught:
         vision._vlm_query(_vlm_ctx(), prompt="p", image_url="data:image/png;base64,AAAA")
     assert caught.value is unknown and "should_not_show" not in unknown.display_message
+
+
+@pytest.mark.parametrize("contradiction", ["dispatch", "unbound_attempt", "other_receipt"])
+def test_child_cannot_label_open_or_unmatched_custody_an_unsent_media_refusal(contradiction):
+    from ouroboros.tools.vision_media import MediaRecipientChanged
+
+    terminal = {"receipt_id": "ours", "capture": None, "custody": None, "kind": "media_refused", "text": "",
+                "usage": {}, "ledger_attempt_ids": [], "error": "VLM_NO_MEDIA_ROUTE: nothing was sent",
+                "problem": {}, "operation_id": "", "model_role": "vision", "route": {}, "unknown": False,
+                "control_reason": "", "model_result": None}
+    with pytest.raises(MediaRecipientChanged, match="VLM_NO_MEDIA_ROUTE"):
+        vision_process._decode_terminal(terminal, "ours")
+    if contradiction == "dispatch":
+        terminal["capture"] = asdict(ua.PhysicalAttemptCapture("a", MODEL, "claudexor", "dispatched", "opaque"))
+    elif contradiction == "unbound_attempt":
+        terminal["ledger_attempt_ids"] = ["a"]
+    else:
+        terminal["receipt_id"] = "theirs"
+    with pytest.raises(ValueError, match="cannot have dispatched|another invocation"):
+        vision_process._read_receipt(terminal, "ours", terminal=True)

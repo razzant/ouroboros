@@ -20,7 +20,7 @@ from ouroboros.composer_cognition import ModelChoiceChanged, accepted_web_choice
 from ouroboros.gateway.owner_effort import owner_composer_routes
 from ouroboros.gateway.state import api_state
 from ouroboros.gateway.state_publication import GENERATION_HEADER
-from ouroboros.tools.vision_media import media_route_key, recipient_witnesses
+from ouroboros.tools.vision_media_recipient import media_route_key, recipient_witnesses
 from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401
 
 

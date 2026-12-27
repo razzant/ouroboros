@@ -36,6 +36,7 @@ export const CHECKPOINT_LABELS = {
     continuation_tools_changed: 'Tools changed since this work last ran',
     host_state_retired: 'Outdated status notes removed from the context',
     image_refusal_retry: 'A request with images did not go through',
+    media_refusal_retry: 'A request with files did not go through',
     task_input_by_source: 'The task text did not fit whole: Ouroboros has a saved copy to read',
     wake_input_by_source: 'The wake-up overview did not fit whole: Ouroboros has a saved copy to read',
     wake_input_inline: 'The wake-up overview fits whole now',
@@ -295,7 +296,7 @@ export function taskCheckpointIdentity(evt = {}) {
 export function checkpointHasProgressRow(evt = {}) {
     // These exact producer paths already emit a visible host progress note.
     return (!evt.checkpoint_kind && Number(evt.checkpoint_number) > 0)
-        || (evt.checkpoint_kind === 'image_refusal_retry' && ['answered', 'failed'].includes(evt.outcome))
+        || (['image_refusal_retry', 'media_refusal_retry'].includes(evt.checkpoint_kind) && ['answered', 'failed'].includes(evt.outcome))
         || (evt.checkpoint_kind === 'context_reclaim_manual'
             && ['checkpoint_failed', 'summarizer_failed', 'binding_mismatch'].includes(evt.status));
 }
