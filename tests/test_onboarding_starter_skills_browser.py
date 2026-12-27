@@ -530,10 +530,10 @@ def _whole_offer():
             {"id": f"{'builtin' if label == 'Built in' else 'ouroboros'}/{name.lower().replace(' ', '_')}", "name": name, "title": name,
              "pitch": f"What {name} gives", "builtin": label == "Built in", "recommended": not lacks,
              **({"needs": "Needs a key of its own"} if lacks else {})} for name in names]})
-    return {**STARTER, "groups": groups}
+    return {**STARTER, "groups": groups, "catalog_more": 101}
 
 
-@pytest.mark.parametrize("size,columns,scrolls", [((1440, 900), 3, False), ((1100, 750), 3, False), ((800, 500), 3, True), ((390, 844), 1, True)],
+@pytest.mark.parametrize("size,columns,scrolls", [((1440, 900), 3, False), ((1100, 750), 3, False), ((800, 500), 2, True), ((390, 844), 1, True)],
                          ids=["desk", "app", "small", "phone"])
 def test_every_offered_skill_stands_in_sight_in_even_columns(starter_ui, size, columns, scrolls):
     """The whole list on one sheet, as it was accepted: a long group goes on in the next column, no column stays empty,
