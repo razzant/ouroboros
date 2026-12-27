@@ -263,6 +263,9 @@ test('the window grows out of the pressed icon, its page after its paper, and fo
     s.icons.settings.rect = { left: 8, top: 700, width: 36, height: 36, right: 44, bottom: 736 };
     s.icons.files.rect = { left: 8, top: 108, width: 36, height: 36, right: 44, bottom: 144 };
     w.box.rect = { left: 168, top: 48, width: 720, height: 360, right: 888, bottom: 408 };
+    let laidOut = null;
+    const measure = w.box.getBoundingClientRect;
+    w.box.getBoundingClientRect = function box() { laidOut ??= this.style.contentVisibility; return measure.call(this); };
     s.press(s.icons.settings);
     s.open('settings');
     const at = { direction: 'normal', duration: 340, rate: 1 };
@@ -270,9 +273,10 @@ test('the window grows out of the pressed icon, its page after its paper, and fo
     assert.deepEqual(s.tracks[1].frames, [{ transform: 'translate(-160px, 652px) scale(0.05, 0.1)' }, { transform: 'none' }]);
     assert.deepEqual(s.tracks[2].frames.map(({ opacity, offset }) => [opacity, offset]), [[0, undefined], [0, 1 - 180 / 340], [1, undefined]], 'laid out at full size, the page only fades');
     assert.equal(w.box.style.boxShadow, 'none', 'one shadow, the paper\'s');
+    assert.equal(laidOut, 'hidden', 'the window is measured before its page is laid out');
     assert.equal(s.content.inert || s.content.hasAttribute('data-still'), false, 'the room waits for the end');
     await s.frames();
-    assert.equal(s.content.inert, false, 'frames alone end nothing');
+    assert.deepEqual([s.content.inert, w.box.style.contentVisibility], [false, ''], 'frames alone end nothing, and the second lays the page out');
     await s.ended();
     assert.deepEqual([moves(s), paper.classList.contains('open'), w.box.style.boxShadow, w.arrived()], [[], false, '', null], 'nothing of the motion is left');
     assert.equal(s.content.inert && s.content.hasAttribute('data-still'), true);
@@ -297,6 +301,12 @@ test('opened by a key, a door or a start it fades in where it stands, and under 
     s.win.emit('keydown', { key: ',' });
     s.open('settings');
     assert.deepEqual(said(s), fade, 'a key after a press that opened nothing');
+    await s.ended(); await s.w.close(); await s.ended();
+    s.press(s.icons.settings);
+    s.open('settings');
+    await s.ended(); await s.w.close(); await s.ended();
+    s.open('files');
+    assert.deepEqual(said(s), fade, 'code, long after an icon opened another');
     await s.ended(); await s.w.close(); await s.ended();
     s.press(s.input);
     s.open('dashboard');

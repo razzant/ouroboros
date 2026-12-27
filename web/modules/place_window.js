@@ -85,9 +85,9 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
             for (const track of mine.tracks) track.updatePlaybackRate(mine.rate);
         }
         const done = new Promise((settle) => { mine.settle = settle; });
-        const turn = mine.rate, frame = new Promise((next) => { win.requestAnimationFrame(next); });
+        const frame = new Promise((next) => { win.requestAnimationFrame(next); });
         Promise.all([frame, ...mine.tracks.map((track) => track.finished.catch(() => null))]).then(() => {
-            if (motion !== mine || mine.rate !== turn) return;
+            if (motion !== mine) return;
             motion = null;
             // What it leaves behind is the window as the stylesheet draws it, open or closed, in this same frame.
             for (const track of mine.tracks) track.cancel();
@@ -99,6 +99,12 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     }
 
     function start(out, icon) {
+        // Pressed on its icon, the window sets off before its page is laid out, which on a slow computer is the longest part of
+        // the press; before the first measure here, or that measure lays it out.
+        if (!out && icon?.isConnected) {
+            box.style.contentVisibility = 'hidden';
+            win.requestAnimationFrame(() => win.requestAnimationFrame(() => { box.style.contentVisibility = ''; }));
+        }
         const { open: opens, close: closes, ease } = sheetTiming(win), fades = motionMs('--motion-fade', win), tracks = [];
         const still = reducedMotion(win), rises = !still && icon && placeIsSheet(), from = !still && !rises && icon?.getBoundingClientRect();
         const duration = !rises && !from?.width ? fades : out ? closes : opens;
@@ -145,7 +151,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     function open() {
         // Opened again on its way out, it still owes the focus it had not given back.
         before = heldFocus() || (covering?.back ? before : null);
-        const icon = placeIsSheet() ? press : press?.on.closest?.('.nav-rail [data-nav-page]');
+        const icon = press?.on.closest?.('.nav-rail [data-nav-page]') || (placeIsSheet() ? press : null);
         press = null;
         sheet = placeIsSheet();
         exit = null;
