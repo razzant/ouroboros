@@ -200,28 +200,20 @@ def test_a_reply_strip_opens_and_closes_like_the_capsule_rows_fold(direct_server
 
 
 @pytest.mark.ui_browser
-def test_wizard_enabled_checkbox_stays_inline(subscription_ui):
-    """The real wizard's check box keeps the shared glyph size (ui.css --checkbox-size, a fine pointer) at phone width."""
-    from tests.test_ui_smoke_agents_panel import _wizard_step_until, _WIZARD_ON_AGENTS_JS
+def test_wizard_skill_checkbox_stays_inline(subscription_ui):
+    """The setup's own check boxes keep the shared glyph size (ui.css --checkbox-size, a fine pointer) on their name's
+    line, on the wide sheet and at phone width."""
+    from tests.test_onboarding_starter_skills_browser import _settled, _skills_step
     from tests.test_subscription_setup_browser import capture
 
-    page = subscription_ui["page"]
-    page.goto(subscription_ui["url"] + "/onboarding")
-    _wizard_step_until(page, _WIZARD_ON_AGENTS_JS, forward=True)
-    label = page.locator('#onboarding-available-subagents .available-subagents-toolbar .local-toggle')
     for width in (1440, 390):
-        page.set_viewport_size({"width": width, "height": 900})
-        label.scroll_into_view_if_needed()
-        geometry = label.evaluate("""label => {
-            const input = label.querySelector('input');
-            const box = input.getBoundingClientRect();
-            const text = [...label.childNodes].find(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim());
-            const range = new Range(); range.selectNodeContents(text);
-            const word = range.getBoundingClientRect();
-            return {checkboxWidth:box.width, height:label.getBoundingClientRect().height,
-                textTop:word.top, textBottom:word.bottom, checkboxTop:box.top, checkboxBottom:box.bottom};
-        }""")
-        assert geometry["checkboxWidth"] == 16, geometry
-        assert geometry["height"] <= 28, geometry
-        assert geometry["textBottom"] <= geometry["checkboxBottom"] + 6, geometry
+        page = _skills_step(subscription_ui, width=width)
+        page.wait_for_selector("[data-starter-skill]")
+        _settled(page)
+        rows = page.locator(".skills-starter-group .skills-starter-skill").evaluate_all("""rows => rows.map((row) => {
+            const box = row.querySelector('input').getBoundingClientRect();
+            const name = row.querySelector('strong').getBoundingClientRect();
+            return {width: box.width, before: box.right < name.left, middle: Math.abs(box.top + box.height / 2 - name.top - 10)};
+        })""")
+        assert rows and all(row["width"] == 16 and row["before"] and row["middle"] <= 1 for row in rows), rows
         capture(page, f"wizard-inline-checkbox-{width}")
