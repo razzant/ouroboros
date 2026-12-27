@@ -1131,10 +1131,10 @@ def accepted_job(exc: Any, store: str = "") -> Tuple[str, str, str]:
 
 
 def start_proven_unrun(exc: BaseException, *, recovering: bool = False, staged: bool = True) -> bool:
-    """Only a fresh start's own no-send (``unsent``: a staging gateway's local refusal, or any engine's create whose
-    connection was never made), a staging gateway's canonical non-admission receipt, or a start claim's own proof
-    (``delegate_engine_claims``, on any engine, a recovery's too), can retire a start; an answer naming a job never can.
-    A retry's own no-send says nothing about the send before it."""
+    """Only a fresh start's own ``unsent`` (``note_unsent``, ``claudexor_observation.tag_unsent_create``), a staging
+    gateway's canonical non-admission receipt, or a start claim's own proof (``delegate_engine_claims``, on any engine,
+    a recovery's too), can retire a start; an answer naming a job never can. A retry's own ``unsent`` says nothing about
+    the send before it."""
     claim = getattr(exc, "engine_claim", "")
     return (claim == "refused" if claim else not recovering and (getattr(exc, "unsent", False) is True or (
         staged and getattr(exc, "definite_refusal", False) is True))) and not accepted_job(exc)[0]
