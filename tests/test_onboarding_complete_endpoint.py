@@ -1057,7 +1057,7 @@ def test_daemon_unavailable_persists_nothing_and_keeps_the_wizard_open(onboardin
     assert body["code"] == "daemon_unavailable"
     assert body["can_skip"] is True
     assert body["saved"] is False
-    assert "could not be applied" in body["error"]
+    assert "could not set up my helpers" in body["error"]
     # NOTHING was written: no settings file, no supervisor, no env projection.
     assert not onboarding.settings_path.exists()
     assert onboarding.calls["supervisor"] == 0
