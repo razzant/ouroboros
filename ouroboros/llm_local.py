@@ -722,70 +722,69 @@ class _LocalLaneMixin:
         """Send exactly the previously prepared complete local candidate."""
         from ouroboros.routing_policy import guard_local_target
 
-        with self._client_send_scope():
-            client = self._get_local_client()
-            # The queue, the measurement and the generation must name the endpoint this SDK actually
-            # reaches: the client is snapshotted once, so its base_url is the address every later
-            # env read must not silently replace.
-            client_base_url = getattr(client, "base_url", None)
-            local_target, candidate = self._prepared_local_candidate(
-                messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-                queued=True, base_url=str(client_base_url) if client_base_url else None, model_role=model_role, paged=True)
-            # The SDK timeout is transport-only and is narrowed again after the slot wait.
-            transport_timeout = float(timeout) if timeout and timeout > 0 else getattr(client, "timeout", None)
-            clean_tools = candidate.get("tools")
-            # ONE physical attempt per call. Re-sending here spent the caller's
-            # physical-attempt budget without the caller authorising it, so a
-            # transient local failure now surfaces to the single retry policy that
-            # owns the decision (``loop_llm_call.call_llm_with_retry``), which counts
-            # the attempts it authorises.
-            try:
-                request = _attempt_request(local_target, candidate, source="llm.local")
-                try:  # Evidence for the next start's price, never a precondition of this send: an observer that
-                    # fails on a form it cannot read (a block without its text, a layout it does not know) is
-                    # skipped, and the send below is checked and made as it would be without it.
-                    from ouroboros.local_index_form import observe_candidate
+        client = self._get_local_client()
+        # The queue, the measurement and the generation must name the endpoint this SDK actually
+        # reaches: the client is snapshotted once, so its base_url is the address every later
+        # env read must not silently replace.
+        client_base_url = getattr(client, "base_url", None)
+        local_target, candidate = self._prepared_local_candidate(
+            messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
+            queued=True, base_url=str(client_base_url) if client_base_url else None, model_role=model_role, paged=True)
+        # The SDK timeout is transport-only and is narrowed again after the slot wait.
+        transport_timeout = float(timeout) if timeout and timeout > 0 else getattr(client, "timeout", None)
+        clean_tools = candidate.get("tools")
+        # ONE physical attempt per call. Re-sending here spent the caller's
+        # physical-attempt budget without the caller authorising it, so a
+        # transient local failure now surfaces to the single retry policy that
+        # owns the decision (``loop_llm_call.call_llm_with_retry``), which counts
+        # the attempts it authorises.
+        try:
+            request = _attempt_request(local_target, candidate, source="llm.local")
+            try:  # Evidence for the next start's price, never a precondition of this send: an observer that
+                # fails on a form it cannot read (a block without its text, a layout it does not know) is
+                # skipped, and the send below is checked and made as it would be without it.
+                from ouroboros.local_index_form import observe_candidate
 
-                    observe_candidate(request, candidate, local_target.get("wire_layout"), source=messages, calibration=(
-                        local_target.get("local_input_measurement") or {}).get("calibration_identity", ""))
-                except Exception as exc:
-                    log.debug("Local start price observation skipped: %s: %s", type(exc).__name__, exc)
-                before = _candidate_before_dispatch(candidate, request)
-
-                def check_instance(reservation):
-                    guard_local_target(client_base_url)
-                    measured = local_target.get("local_input_measurement") or {}
-                    if measured.get("supported"):
-                        from ouroboros.local_model import get_manager
-                        from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed
-
-                        current = get_manager().serving_context_evidence()
-                        if (current.get("process_id") != measured.get("process_id") or not current.get("confirmed")
-                                or current.get("context_window") != measured.get("context_window")):
-                            raise PhysicalAttemptPreparationFailed("The measured local model instance changed before dispatch")
-                    return before(reservation)
-
-                def send():
-                    guard_local_target(client_base_url)
-                    timeout = physical_dispatch_timeout(transport_timeout)
-                    return client.chat.completions.create(**candidate, **({"timeout": timeout} if timeout is not None else {}))
-
-                dispatch, extract = _observe_serving_launch(local_target, send)
-                settlement = {"extractor": extract} if extract is not None else {}
-                resp = _execute_candidate(request, limit_physical_send(local_target, dispatch), check_instance, **settlement)
-            except UsageAccountingError:
-                raise
+                observe_candidate(request, candidate, local_target.get("wire_layout"), source=messages, calibration=(
+                    local_target.get("local_input_measurement") or {}).get("calibration_identity", ""))
             except Exception as exc:
-                err = str(exc)
-                if is_size_refusal(exc, any_status=True):
-                    raise LocalContextTooLargeError(err) from exc
-                if local_target.get("local_counts_refused"):  # the tool exchange, if it carried one (``local_role_order``)
-                    exchange_refused(local_target, exc, candidate)
-                # Exception-owned capture proves this attempt; prior ContextVar may be unrelated.
-                if outcome_unknown_on_chain(exc):
-                    raise  # Outer custody owns an unknown physical outcome.
-                log.warning("Local model request failed: %s", exc)
-                raise
+                log.debug("Local start price observation skipped: %s: %s", type(exc).__name__, exc)
+            before = _candidate_before_dispatch(candidate, request)
+
+            def check_instance(reservation):
+                guard_local_target(client_base_url)
+                measured = local_target.get("local_input_measurement") or {}
+                if measured.get("supported"):
+                    from ouroboros.local_model import get_manager
+                    from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed
+
+                    current = get_manager().serving_context_evidence()
+                    if (current.get("process_id") != measured.get("process_id") or not current.get("confirmed")
+                            or current.get("context_window") != measured.get("context_window")):
+                        raise PhysicalAttemptPreparationFailed("The measured local model instance changed before dispatch")
+                return before(reservation)
+
+            def send():
+                guard_local_target(client_base_url)
+                timeout = physical_dispatch_timeout(transport_timeout)
+                return client.chat.completions.create(**candidate, **({"timeout": timeout} if timeout is not None else {}))
+
+            dispatch, extract = _observe_serving_launch(local_target, send)
+            settlement = {"extractor": extract} if extract is not None else {}
+            resp = _execute_candidate(request, limit_physical_send(local_target, dispatch), check_instance, **settlement)
+        except UsageAccountingError:
+            raise
+        except Exception as exc:
+            err = str(exc)
+            if is_size_refusal(exc, any_status=True):
+                raise LocalContextTooLargeError(err) from exc
+            if local_target.get("local_counts_refused"):  # the tool exchange, if it carried one (``local_role_order``)
+                exchange_refused(local_target, exc, candidate)
+            # Exception-owned capture proves this attempt; prior ContextVar may be unrelated.
+            if outcome_unknown_on_chain(exc):
+                raise  # Outer custody owns an unknown physical outcome.
+            log.warning("Local model request failed: %s", exc)
+            raise
         note_accepted(local_target, candidate, resp)  # the copy answered disproves the route's display facts
 
         resp_dict = resp.model_dump()

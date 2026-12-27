@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-import contextlib
 import copy  # noqa: F401  (prior import surface)
 import hashlib  # noqa: F401  (prior import surface)
 import inspect  # noqa: F401  (prior import surface)
 import json
 import logging
 import re
-import threading
 import time  # noqa: F401  (prior import surface)
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -139,87 +136,6 @@ log = logging.getLogger(__name__)
 
 DEFAULT_LIGHT_MODEL = OPENROUTER_DEFAULTS["light"]
 
-from ouroboros.llm_gigachat import _MAX_GIGACHAT_CLIENTS  # noqa: E402, F401
-from ouroboros.llm_routing import _MAX_LOCAL_CLIENTS, _MAX_REMOTE_CLIENTS  # noqa: E402, F401
-
-
-class _ClientLease:
-    """Refcount active physical sends on one cached SDK client so close/eviction waits for them."""
-
-    __slots__ = ("client", "in_flight", "retired")
-
-    def __init__(self, client: Any) -> None:
-        self.client = client
-        self.in_flight = 0
-        self.retired = False
-
-
-def _close_sdk_client(client: Any) -> None:
-    """Close an evicted or drained SDK client without letting a transport error abort cleanup."""
-    close_fn = getattr(client, "close", None)
-    if callable(close_fn):
-        try:
-            close_fn()
-        except Exception:
-            log.debug("Failed to close cached LLM SDK client %s", type(client).__name__, exc_info=True)
-
-
-def _lease_table(owner: Any) -> Dict[int, _ClientLease]:
-    leases = getattr(owner, "_client_leases", None)
-    if leases is None:
-        leases = owner._client_leases = {}
-    return leases
-
-
-def _checkout_locked(
-    owner: Any, client: Any, active_leases: Optional[List[Callable[[], None]]], *, retired: bool = False,
-) -> None:
-    leases = _lease_table(owner)
-    lease = leases.get(id(client))
-    if lease is None or lease.client is not client:
-        lease = leases[id(client)] = _ClientLease(client)
-    if retired:
-        lease.retired = True
-    if active_leases is None:
-        return
-    lease.in_flight += 1
-    released = False
-
-    def _release() -> None:
-        nonlocal released
-        lock = getattr(owner, "_clients_lock", None)
-        should_close = False
-        if lock is not None:
-            with lock:
-                if released:
-                    return
-                released = True
-                lease.in_flight = max(0, lease.in_flight - 1)
-                should_close = lease.retired and lease.in_flight == 0
-                if should_close and _lease_table(owner).get(id(lease.client)) is lease:
-                    _lease_table(owner).pop(id(lease.client), None)
-        else:
-            if released:
-                return
-            released = True
-            lease.in_flight = max(0, lease.in_flight - 1)
-            should_close = lease.retired and lease.in_flight == 0
-        if should_close:
-            _close_sdk_client(lease.client)
-
-    active_leases.append(_release)
-
-
-def _retire_client_locked(owner: Any, client: Any) -> bool:
-    leases = _lease_table(owner)
-    lease = leases.get(id(client))
-    if lease is not None and lease.client is client and lease.in_flight > 0:
-        lease.retired = True
-        return False
-    if lease is not None and lease.client is client:
-        leases.pop(id(client), None)
-    return True
-
 
 def _declared_types(schema: Any) -> Set[str]:
     """The JSON types a parameter schema allows, through ``anyOf``/``oneOf`` branches too."""
@@ -345,125 +261,9 @@ class LLMClient(
         # Route resolution owns credentials at dispatch. Constructing an ordinary
         # actor for preparation must not fetch an unused provider key.
         self._api_key_override = api_key
-        self._clients_lock = threading.RLock()
-        self._close_gen = 0
-        self._client_leases: Dict[int, _ClientLease] = {}
-        self._client_send_local = threading.local()
-        self._local_clients: "OrderedDict[Tuple[int, bool], Any]" = OrderedDict()  # built-in server: port, one strict send
-        self._remote_clients: "OrderedDict[Any, Any]" = OrderedDict()
-        self._gigachat_clients: "OrderedDict[Any, Any]" = OrderedDict()
-
-    @contextlib.contextmanager
-    def _client_send_scope(self):
-        """Keep every cached SDK client acquired in this send alive until its physical sender finishes."""
-        local = getattr(self, "_client_send_local", None)
-        if local is None:
-            local = self._client_send_local = threading.local()
-        prev = getattr(local, "leases", None)
-        leases: List[Callable[[], None]] = []
-        local.leases = leases
-        try:
-            yield
-        except BaseException as exc:
-            from ouroboros._usage_wait import run_after_model_send
-
-            for release in leases:
-                run_after_model_send(release, exc)
-            raise
-        else:
-            for release in leases:
-                release()
-        finally:
-            local.leases = prev
-
-    def _cached_client(
-        self,
-        cache: Any,
-        key: Any,
-        max_entries: int,
-        factory: Callable[[], Any],
-    ) -> Any:
-        """Return a cached SDK client, creating outside the lock and deferring close of busy evictions.
-
-        Production dispatch paths enter ``_client_send_scope()`` before acquiring a client so
-        concurrent ``close()`` always defers disposal until the physical sender ends; an unscoped
-        private acquisition that races ``close()`` is kept out of the closed pool and owned by
-        its caller.
-        """
-        lock = getattr(self, "_clients_lock", None)
-        if lock is None:
-            lock = self._clients_lock = threading.RLock()
-        active_leases = getattr(getattr(self, "_client_send_local", None), "leases", None)
-        with lock:
-            close_gen = getattr(self, "_close_gen", 0)
-            existing = cache.get(key)
-            if existing is not None:
-                if isinstance(cache, OrderedDict):
-                    cache.move_to_end(key)
-                _checkout_locked(self, existing, active_leases)
-                return existing
-        created = factory()
-        to_close: List[Any] = []
-        with lock:
-            if getattr(self, "_close_gen", 0) != close_gen:
-                # close() ran while factory() was in flight: keep created out of the closed pool,
-                # and retire it once this active send finishes.
-                if active_leases is not None:
-                    _checkout_locked(self, created, active_leases, retired=True)
-                result = created
-            elif (existing := cache.get(key)) is not None:
-                if isinstance(cache, OrderedDict):
-                    cache.move_to_end(key)
-                _checkout_locked(self, existing, active_leases)
-                to_close.append(created)
-                result = existing
-            else:
-                cache[key] = created
-                if isinstance(cache, OrderedDict):
-                    cache.move_to_end(key)
-                _checkout_locked(self, created, active_leases)
-                limit = max(1, int(max_entries))
-                while len(cache) > limit:
-                    if isinstance(cache, OrderedDict):
-                        _, evicted = cache.popitem(last=False)
-                    else:
-                        evicted = cache.pop(next(iter(cache)))
-                    if _retire_client_locked(self, evicted):
-                        to_close.append(evicted)
-                result = created
-        for stale in to_close:
-            _close_sdk_client(stale)
-        return result
-
-    def close(self) -> None:
-        """Close idle cached SDK clients and defer any client with an active or abandoned sender."""
-        lock = getattr(self, "_clients_lock", None)
-        caches = tuple(
-            cache for attr in ("_remote_clients", "_local_clients", "_gigachat_clients")
-            if isinstance((cache := getattr(self, attr, None)), dict)
-        )
-        to_close: List[Any] = []
-        if lock is not None:
-            with lock:
-                self._close_gen = getattr(self, "_close_gen", 0) + 1
-                for cache in caches:
-                    for client in list(cache.values()):
-                        if _retire_client_locked(self, client):
-                            to_close.append(client)
-                    cache.clear()
-        else:
-            self._close_gen = getattr(self, "_close_gen", 0) + 1
-            for cache in caches:
-                to_close.extend(cache.values())
-                cache.clear()
-        for client in to_close:
-            _close_sdk_client(client)
-
-    def __enter__(self) -> "LLMClient":
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()
+        self._local_clients: Dict[Tuple[int, bool], Any] = {}  # the built-in server's clients: port, one strict send
+        self._remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
+        self._gigachat_clients: Dict[Tuple[str, str, str, str, str, bool], Any] = {}
 
     @caller_deadline_scoped
     @model_waitable

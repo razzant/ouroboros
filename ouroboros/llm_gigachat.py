@@ -30,7 +30,6 @@ from ouroboros.llm_attempt import (
 from ouroboros.transport_custody import single_physical_send_active
 
 log = logging.getLogger(__name__)
-_MAX_GIGACHAT_CLIENTS = 8
 
 _TEXT_JOIN = ""  # what a message's blocks are folded with (``_gigachat_text``)
 
@@ -232,10 +231,10 @@ class _GigaChatLaneMixin:
         cache_key = (credentials, user, password, scope, base_url, verify, timeout_key, extra_ca_bundle(),
                      connection, token, way_out(target))
 
-        return self._cached_client(
-            self._gigachat_clients, cache_key, _MAX_GIGACHAT_CLIENTS,
-            lambda: _bind_library_requests(self._new_gigachat_client(target, timeout=timeout, max_retries=0)),
-        )
+        if cache_key not in self._gigachat_clients:
+            self._gigachat_clients[cache_key] = _bind_library_requests(
+                self._new_gigachat_client(target, timeout=timeout, max_retries=0))
+        return self._gigachat_clients[cache_key]
 
     @staticmethod
     def _gigachat_text(content: Any) -> str:
@@ -364,57 +363,56 @@ class _GigaChatLaneMixin:
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         target["requested_reasoning_effort"] = reasoning_effort
 
-        with self._client_send_scope():
-            client = self._get_gigachat_client(target, timeout=timeout)
-            from ouroboros.llm_messages import system_spans
+        client = self._get_gigachat_client(target, timeout=timeout)
+        from ouroboros.llm_messages import system_spans
 
-            # Where the fold puts each block of the leading system message, which placement keeps first and as it is
-            # (``_normalize_system_message_placement``), for the readers of the sealed copy (``_attempt_request``).
-            target.pop("wire_layout", None)
-            if spans := system_spans(messages[0] if messages else None, _TEXT_JOIN):
-                target["wire_layout"] = {"system_spans": spans}
+        # Where the fold puts each block of the leading system message, which placement keeps first and as it is
+        # (``_normalize_system_message_placement``), for the readers of the sealed copy (``_attempt_request``).
+        target.pop("wire_layout", None)
+        if spans := system_spans(messages[0] if messages else None, _TEXT_JOIN):
+            target["wire_layout"] = {"system_spans": spans}
 
-            payload: Dict[str, Any] = {
-                "model": str(target.get("resolved_model") or ""),
-                "messages": self._gigachat_messages(messages),
-                "max_tokens": max_tokens,
-            }
-            if temperature is not None:
-                payload["temperature"] = temperature
+        payload: Dict[str, Any] = {
+            "model": str(target.get("resolved_model") or ""),
+            "messages": self._gigachat_messages(messages),
+            "max_tokens": max_tokens,
+        }
+        if temperature is not None:
+            payload["temperature"] = temperature
 
-            functions = self._gigachat_functions(tools)
-            if functions:
-                payload["functions"] = functions
-                # GigaChat accepts "auto"/"none" (or a specific {name}); it has no
-                # strict "required", so anything else maps to "auto".
-                payload["function_call"] = tool_choice if tool_choice in ("auto", "none") else "auto"
+        functions = self._gigachat_functions(tools)
+        if functions:
+            payload["functions"] = functions
+            # GigaChat accepts "auto"/"none" (or a specific {name}); it has no
+            # strict "required", so anything else maps to "auto".
+            payload["function_call"] = tool_choice if tool_choice in ("auto", "none") else "auto"
 
-            # Current GigaChat-3 models can spend the full max_tokens budget on
-            # hidden reasoning and return empty content/tool_calls when
-            # reasoning_effort is sent. Keep the native path deterministic.
+        # Current GigaChat-3 models can spend the full max_tokens budget on
+        # hidden reasoning and return empty content/tool_calls when
+        # reasoning_effort is sent. Keep the native path deterministic.
 
-            from ouroboros.send_clock import stamp_clock_note
+        from ouroboros.send_clock import stamp_clock_note
 
-            # This lane bypasses the wire finalizer, so its Main clock line joins here,
-            # before measurement and sealing. The library's transport retries are off
-            # (``_get_gigachat_client``); an ordinary 401 refresh repeats these
-            # sealed bytes without a fresher clock. A strict send never re-posts.
-            candidate = bound_reply_allowance(target, _physical_candidate(stamp_clock_note(payload)))
-            request = _attempt_request(target, candidate, source="llm.gigachat")
+        # This lane bypasses the wire finalizer, so its Main clock line joins here,
+        # before measurement and sealing. The library's transport retries are off
+        # (``_get_gigachat_client``); an ordinary 401 refresh repeats these
+        # sealed bytes without a fresher clock. A strict send never re-posts.
+        candidate = bound_reply_allowance(target, _physical_candidate(stamp_clock_note(payload)))
+        request = _attempt_request(target, candidate, source="llm.gigachat")
 
-            def send():
-                token = _ACCOUNTED_SEND.set(True)
-                try:
-                    return client.chat(candidate)
-                finally:
-                    _ACCOUNTED_SEND.reset(token)
+        def send():
+            token = _ACCOUNTED_SEND.set(True)
+            try:
+                return client.chat(candidate)
+            finally:
+                _ACCOUNTED_SEND.reset(token)
 
-            completion = _execute_candidate(
-                request,
-                limit_physical_send(target, send),
-                _candidate_before_dispatch(candidate, request),
-            )
-            return self._normalize_gigachat_response(completion, target)
+        completion = _execute_candidate(
+            request,
+            limit_physical_send(target, send),
+            _candidate_before_dispatch(candidate, request),
+        )
+        return self._normalize_gigachat_response(completion, target)
 
     def _normalize_gigachat_response(
         self,

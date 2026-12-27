@@ -26,9 +26,6 @@ from ouroboros.llm_route_options import (  # noqa: F401 -- preserve the router's
     openrouter_host_pins, with_work_route_options,
 )
 from ouroboros.request_wire_recovery import request_wire_scoped
-
-_MAX_REMOTE_CLIENTS = 16
-_MAX_LOCAL_CLIENTS = 4
 from ouroboros.model_wait import dispatch_deadline_remaining_sec
 from ouroboros import compatible_profiles, kimi_code, opencode_go
 from ouroboros.openrouter_attribution import (
@@ -603,36 +600,35 @@ class _ProviderRoutingMixin:
                 except Exception:
                     pass
 
-        with self._client_send_scope():
-            client, messages, target = self._client_holding_originals(target, messages)
-            kwargs = self._build_remote_kwargs(
-                target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
-                allow_server_web_search=allow_server_web_search,
-                response_format=response_format,
-                cache_affinity=cache_affinity,
-                bypass_response_cache=bypass_response_cache,
-                **({"stream": True} if stream else {}),
-            )
-            if timeout and timeout > 0:
-                # Cached clients are built without a timeout; honor the caller's
-                # per-request timeout instead of silently using the SDK default.
-                kwargs["timeout"] = float(timeout)
-            elif dispatch_deadline_remaining_sec() is not None:
-                kwargs["timeout"] = getattr(client, "timeout", None)
-            prompt_cache_ttl = self._normalize_payload_cache_ttl(target, kwargs)
-            resp = self._create_chat_completion_with_retries(
-                _create_fn(client, target),
-                kwargs,
-                target,
-            )
-            result = self._normalize_remote_response(
-                _reply_dict(resp, target),
-                target,
-                prompt_cache_ttl=prompt_cache_ttl,
-                wire_completion=resp,
-            )
-            result[1].update(route_notices(target, tools))
-            return result
+        client, messages, target = self._client_holding_originals(target, messages)
+        kwargs = self._build_remote_kwargs(
+            target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
+            allow_server_web_search=allow_server_web_search,
+            response_format=response_format,
+            cache_affinity=cache_affinity,
+            bypass_response_cache=bypass_response_cache,
+            **({"stream": True} if stream else {}),
+        )
+        if timeout and timeout > 0:
+            # Cached clients are built without a timeout; honor the caller's
+            # per-request timeout instead of silently using the SDK default.
+            kwargs["timeout"] = float(timeout)
+        elif dispatch_deadline_remaining_sec() is not None:
+            kwargs["timeout"] = getattr(client, "timeout", None)
+        prompt_cache_ttl = self._normalize_payload_cache_ttl(target, kwargs)
+        resp = self._create_chat_completion_with_retries(
+            _create_fn(client, target),
+            kwargs,
+            target,
+        )
+        result = self._normalize_remote_response(
+            _reply_dict(resp, target),
+            target,
+            prompt_cache_ttl=prompt_cache_ttl,
+            wire_completion=resp,
+        )
+        result[1].update(route_notices(target, tools))
+        return result
 
     @staticmethod
     def _prompt_cache_identity(model_id: str, messages: List[Dict[str, Any]]) -> str:
@@ -811,10 +807,9 @@ class _ProviderRoutingMixin:
 
     def _get_remote_client(self, target: Dict[str, Any]):
         cache_key = self._remote_client_key(target)
-        return self._cached_client(
-            self._remote_clients, cache_key, _MAX_REMOTE_CLIENTS,
-            lambda: self._new_remote_client(target),
-        )
+        if cache_key not in self._remote_clients:
+            self._remote_clients[cache_key] = self._new_remote_client(target)
+        return self._remote_clients[cache_key]
 
     def probe_provider_readiness(
         self,
@@ -832,24 +827,26 @@ class _ProviderRoutingMixin:
         from ouroboros.local_model_server import LOCAL_WIRE_API_KEY
 
         port, strict = key = (local_dispatch_port(), single_physical_send_active())
+        cached = self._local_clients.get(key)
+        if cached is not None:
+            return cached
 
-        def _build():
-            from openai import OpenAI
-            from ouroboros.net_transport import local_http_client, observe_sends
+        from openai import OpenAI
+        from ouroboros.net_transport import local_http_client, observe_sends
 
-            # Its sends can be cut (a background call gives the model to a turn the owner awaits). One strict send stops at
-            # the first redirect, a received response that never authorizes a second model POST; an ordinary send follows
-            # it, as the SDK's own client does. Plain http on loopback: the owner's extra CA bundle has nothing to do here.
-            kwargs: Dict[str, Any] = {"base_url": f"http://127.0.0.1:{port}/v1", "api_key": LOCAL_WIRE_API_KEY,
-                                      "max_retries": 0}
-            http_client = local_http_client(follow_redirects=not strict, extra_ca=False)
-            if http_client is not None:
-                kwargs["http_client"] = http_client
-            elif strict:
-                raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free local client for this single send")
-            return observe_sends(OpenAI(**kwargs))
-
-        return self._cached_client(self._local_clients, key, _MAX_LOCAL_CLIENTS, _build)
+        # Its sends can be cut (a background call gives the model to a turn the owner awaits). One strict send stops at
+        # the first redirect, a received response that never authorizes a second model POST; an ordinary send follows
+        # it, as the SDK's own client does. Plain http on loopback: the owner's extra CA bundle has nothing to do here.
+        kwargs: Dict[str, Any] = {"base_url": f"http://127.0.0.1:{port}/v1", "api_key": LOCAL_WIRE_API_KEY,
+                                  "max_retries": 0}
+        http_client = local_http_client(follow_redirects=not strict, extra_ca=False)
+        if http_client is not None:
+            kwargs["http_client"] = http_client
+        elif strict:
+            raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free local client for this single send")
+        client = observe_sends(OpenAI(**kwargs))
+        self._local_clients[key] = client
+        return client
 
     @staticmethod
     def _no_proxy_timeout(read_timeout: Optional[float] = None):

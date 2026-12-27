@@ -441,22 +441,10 @@ def close_unless_abandoned(transport) -> None:
         transport.close()
 
 
-def run_after_model_send(callback, exc: Optional[BaseException] = None) -> None:
-    """Run ``callback`` now, or once a Pause-abandoned physical sender settles."""
-    err = exc if exc is not None else sys.exc_info()[1]
-    seen, sender = set(), None
-    while err is not None and id(err) not in seen:
-        seen.add(id(err))
-        if (found := getattr(err, "model_sender_future", None)) is not None:
-            sender = found
-            break
-        err = err.__cause__ or err.__context__
-    if sender is None:
-        callback()
-    else:
-        sender.add_done_callback(lambda _done: callback())
-
-
 def close_after_model_send(transport) -> None:
     """A temporary HTTP client stays with its abandoned sender until settlement."""
-    run_after_model_send(transport.close)
+    sender = getattr(sys.exc_info()[1], "model_sender_future", None)
+    if sender is None:
+        transport.close()
+    else:
+        sender.add_done_callback(lambda _done: transport.close())

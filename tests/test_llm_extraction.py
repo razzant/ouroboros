@@ -136,9 +136,7 @@ _MIXIN_OWNERS = {
 # Members llm.py keeps: the composition itself, the caller-facing chat surface,
 # and the tool-schema/tool-call translators every lane reaches by class name.
 _PARENT_MEMBERS = frozenset({
-    "__init__", "__enter__", "__exit__", "close",
-    "_cached_client", "_client_send_scope",
-    "chat", "vision_query", "default_model",
+    "__init__", "chat", "vision_query", "default_model",
     "available_models", "_parse_tool_calls_from_content",
     "_stringify_tool_description", "_sanitize_chat_completion_tools", "_build_anthropic_tools",
     "_gigachat_sanitize_schema", "_gigachat_functions",
@@ -242,9 +240,6 @@ def test_llm_client_member_inventory_is_unchanged():
     rule (``local_reply_grammar.read_qwen_reply``) pairs think tags itself; ``_strip_reasoning_wrappers``
     is retired with the Markdown model it read through. (12) The second, asynchronous way
     to call a model is removed with its retry driver and its two client builders.
-    (13) Bounded SDK client caches and safe shutdown add ``close``, context-manager
-    hooks ``__enter__``/``__exit__``, ``_cached_client``, and ``_client_send_scope``
-    on the composing ``LLMClient`` facade so lane mixins stay decoupled from it.
     """
     assert _defined_members(pathlib.Path(llm.__file__), "LLMClient") == _PARENT_MEMBERS
     moved = {name for names in _MIXIN_OWNERS.values() for name in names.split()}
@@ -252,7 +247,7 @@ def test_llm_client_member_inventory_is_unchanged():
     assert hashlib.sha256(
         json.dumps(composed, separators=(",", ":")).encode()
 
-    ).hexdigest() == "0cf42f8443b8351ad90cf0d66d485048fd9efbccb798762fc96b851b5325cd62"
+    ).hexdigest() == "8a57a651948b61278eab66cc49dbd30b665f46232ba36ac0d2bee0c0a211bd08"
     for name in composed:
         assert hasattr(LLMClient, name), name
 

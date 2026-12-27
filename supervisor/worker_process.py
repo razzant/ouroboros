@@ -779,13 +779,6 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         task_queue.end_turn()  # after its returned events are stamped: late rows keep the address, the hooks go
         if hasattr(catalog, "copy_for"):
             runner.tools = catalog
-        if runner is not agent:
-            llm = getattr(runner, "llm", None)
-            if hasattr(llm, "close"):
-                try:
-                    llm.close()
-                except Exception:
-                    log.debug("Failed to close temporary runner LLM client", exc_info=True)
         memory_view_job.release_turn()
     _drain_dialogue_retry()
     if task_drive_root != str(drive_root):
