@@ -7,7 +7,7 @@
 
 import {
     attachFallbackDue, attachShellLabel, deviceCodeDisclosure, externalTerminalActionAvailable, jobStateSummary, linkComesBack, loginByCode,
-    loginCardFace, loginFailureText, loginInputSupport, loginRetryAvailable, loginWaitWords, otherWayOffered,
+    loginCardFace, loginFailureText, loginInputSupport, loginRetryAvailable, loginWaitWords, loginWay, otherWayOffered,
 } from './harness_login_facts.js';
 import { fmt } from './i18n.js';
 import { fluentIcon } from './page_icons.js';
@@ -150,7 +150,8 @@ export function sheetLoginHtml(active, { name, inApp = false, inline = false, re
         const late = kind === 'failure' && byCode && active.verdict.reason === 'timed_out';
         const [title, copy] = face === 'error' ? [fmt('The sign-in didn’t start'), active.error]
             : kind === 'unconfirmed' ? [fmt('I can’t tell yet if it worked'), fmt('{name} has not confirmed the sign-in. If you finished it, wait a moment: I’ll notice.', { name })]
-                : [late ? fmt('The code ran out of time') : fmt('The sign-in didn’t go through'), loginFailureText(active)];
+                : late ? [fmt('The code ran out of time'), fmt('Some ChatGPT accounts do not allow codes until they are turned on under Security in ChatGPT’s settings.')]
+                    : [fmt('The sign-in didn’t go through'), loginFailureText(active)];
         const retry = loginRetryAvailable(active);
         const said = String(active.envelope?.job?.message || '').trim();
         return card({ title, copy, skip: face === 'error', alert: true, act: `
@@ -169,8 +170,8 @@ export function sheetLoginHtml(active, { name, inApp = false, inline = false, re
     const href = safeExternalHrefAttr(disclosure.url), { opened = '' } = active, code = disclosure.code;
     const paste = loginInputSupport(active.envelope);
     const open = !href ? '' : `<a class="btn ${opened ? 'btn-default' : 'btn-primary'}${big}" data-open-signin${code ? ' data-with-code' : ''} href="${href}" target="_blank" rel="noopener">${
-        fluentIcon(opened || !code ? 'arrow-up-right' : 'copy', 18, 'regular')}<span data-i18n-fmt>${escapeHtml(opened ? fmt('Open {name} again', { name })
-        : code ? fmt('Copy code and open {name}', { name }) : fmt('Open {name}', { name }))}</span></a>`;
+        fluentIcon(opened || !code ? 'arrow-up-right' : 'copy', 18, 'regular')}<span data-i18n-fmt>${escapeHtml(!loginWay(active) ? (opened ? fmt('Open the page again') : fmt('Open the sign-in page'))
+        : opened ? fmt('Open {name} again', { name }) : code ? fmt('Copy code and open {name}', { name }) : fmt('Open {name}', { name }))}</span></a>`;
     const copy = code ? fmt('The page that opens will ask for this code.')
         : opened ? fmt('Allow access there and come back. I’ll notice.') : fmt('Its page opens in your browser. Allow access there and come back: I’ll notice.');
     const checking = jobStateSummary(active.envelope).phase === 'verifying';
@@ -184,7 +185,7 @@ export function sheetLoginHtml(active, { name, inApp = false, inline = false, re
             <input class="ui-control" type="text" id="harness-code-input" data-login-code-input autocomplete="off" spellcheck="false" placeholder="Sign-in code"${active.inputSent ? ' disabled' : ''}${active.inputError ? ' aria-invalid="true"' : ''}>
             <button type="button" class="btn btn-default" data-login-code-submit${active.inputBusy || active.inputSent ? ' disabled' : ''}>${active.inputBusy ? 'Sending…' : active.inputSent ? 'Sent' : 'Send'}</button></div>
             ${active.inputError ? `<p class="sheet-note" data-tone="error" role="alert" data-i18n-skip>${escapeHtml(active.inputError)}</p>` : ''}</div>` : ''}
-        ${otherWayOffered(active, true) || !code ? `<div class="signin-quiet">${otherWayOffered(active, true) ? quietWay : ''}${href ? '<button type="button" class="btn btn-ghost" data-copy-signin-link>Copy link</button>' : ''}</div>${
+        ${otherWayOffered(active, true) || !code ? `<div class="signin-quiet">${otherWayOffered(active, true) ? quietWay : ''}${href && !code ? '<button type="button" class="btn btn-ghost" data-copy-signin-link>Copy link</button>' : ''}</div>${
         otherWayOffered(active, true) ? where : ''}` : ''}
         ${fallback}` });
 }

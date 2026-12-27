@@ -4,10 +4,11 @@
 /* A face drawn into a host of its own (the sign-in, whose card repaints by itself) stands as the body's own children do. */
 .signin-login, .signin-login > .signin-card { display: contents; }
 .signin-login .step-title + .step-copy, .signin-alert + .step-title + .step-copy { margin-top: calc(7px - var(--step-gap)); }
+.signin-card a.btn, .signin-card a.btn:hover { text-decoration: none; }
 .signin-login:not(:empty) + .signin-soon { display: none; }
 .signin-login > .harness-login-card { box-sizing: border-box; width: min(460px, 100%); text-align: start; border-radius: var(--radius-inner); background: var(--surface-tray); }
 
-.signin-alert { display: grid; place-items: center; width: 48px; height: 48px; margin-bottom: calc(14px - var(--step-gap)); border-radius: 50%; background: var(--status-error-bg); color: var(--status-error-fg); }
+.signin-alert { display: grid; flex: none; place-items: center; width: 48px; height: 48px; margin-bottom: calc(14px - var(--step-gap)); border-radius: 50%; background: var(--status-error-bg); color: var(--status-error-fg); }
 .signin-wait { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 22px; color: var(--text-secondary); font-size: var(--type-body); line-height: 1.45; font-weight: 500; }
 .signin-wait > span:last-child { min-width: 0; }
 .sheet-act > .sheet-note { text-align: center; text-wrap: balance; }
@@ -72,7 +73,8 @@
 /* What a helper's sign-in asks of the person stands under its row as one piece with it. */
 .signin-helpers #agents-login-host:not(:empty) { margin-top: -10px; }
 .signin-helpers #agents-login-host > .signin-card:not([hidden]) { display: grid; justify-items: start; gap: 10px; padding: 6px 12px 12px; border-radius: 0 0 14px 14px; background: var(--surface-tray); }
-.signin-helpers .signin-card .sheet-act { align-items: flex-start; width: 100%; }
+.signin-helpers .signin-card .sheet-act { flex-flow: row wrap; width: 100%; }
+.signin-helpers .signin-card .sheet-act > :is(.sheet-note, .signin-paste, .signin-code, details) { flex: 1 0 100%; margin-block: 0; }
 .signin-helpers .signin-card :is(.sheet-note, .step-copy) { font-size: var(--type-meta); line-height: 1.4; text-align: start; }
 .signin-helpers .signin-card :is(.signin-code, .signin-quiet) { justify-content: flex-start; }
 .signin-helpers .signin-code b { width: 30px; height: 38px; border-radius: 9px; background: var(--surface-object-opaque); font-size: 19px; }
