@@ -50,12 +50,13 @@ export function withoutOtherWays(state, opened, way, providerFields) {
     };
 }
 
-// What is sent together or not at all: a provider's address without its key, or a local model without its routing, would
-// be read as another choice than the one made here.
+// What is sent together or not at all: a provider's address without its key, or half of a local model, would be read as
+// another choice than the one made here.
+const LOCAL_MODEL = ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_CONTEXT_LENGTH', 'LOCAL_MODEL_N_GPU_LAYERS', 'LOCAL_MODEL_CHAT_FORMAT'];
 const GROUPS = [
     ...PROVIDER_CARDS.map((card) => [...card.fields, card.consent].flatMap((field) => field?.settingKey ?? [])),
     ['OUROBOROS_CONNECTIONS', 'connections_if_unchanged'],
-    ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_CONTEXT_LENGTH', 'LOCAL_MODEL_N_GPU_LAYERS', 'LOCAL_MODEL_CHAT_FORMAT', 'LOCAL_ROUTING_MODE'],
+    LOCAL_MODEL,
 ];
 const groupOf = (key) => GROUPS.find((group) => group.includes(key)) || [key];
 
@@ -70,6 +71,7 @@ export function startDraft(draft, opened, starts, { fresh = false } = {}) {
     const moved = (key) => [draft, ...starts].some((form) => key in form && !same(form[key], opened[key]));
     const roles = Object.keys(draft).filter((key) => key.startsWith('OUROBOROS_MODEL') && moved(key));
     const goes = (key) => (key === 'role_tiers_if_unchanged' ? roles.length > 0  // the read a changed role goes with
-        : groupOf(key).some(moved) || (key.startsWith('LOCAL_') && roles.includes('OUROBOROS_MODEL')));  // Main moves with where it runs
+        : groupOf(key).some(moved)
+            || (key === 'LOCAL_ROUTING_MODE' && (roles.includes('OUROBOROS_MODEL') || LOCAL_MODEL.some(moved))));  // both go with where they run
     return Object.fromEntries(Object.entries(draft).filter(([key]) => goes(key)));
 }

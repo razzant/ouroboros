@@ -239,7 +239,10 @@ test('a second run sends what it changed and what belongs to it, nothing else', 
     const other = await run(async (env) => { env.state.anthropicKey = 'sk-ant-fixture'; await env.think({ kind: 'key', source: 'anthropic' }); });
     assert.equal(other.OUROBOROS_MODEL, BOOTSTRAP.modelDefaults.anthropic.main);
     assert.deepEqual([other.LOCAL_ROUTING_MODE, other.OUROBOROS_MODEL_ACCOUNTS, other.role_tiers_if_unchanged], ['cloud', {}, 't1'], 'the account pinned for the old source goes');
-    for (const kept of ['OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL_FALLBACKS', 'OPENROUTER_API_KEY', 'OUROBOROS_CONNECTIONS', 'OUROBOROS_SUBAGENTS']) assert.ok(!(kept in other), kept);
+    // The local file stays unsent: another window may have changed it since this page was read.
+    for (const kept of ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_CHAT_FORMAT', 'LOCAL_MODEL_CONTEXT_LENGTH', 'LOCAL_MODEL_N_GPU_LAYERS', 'OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL_FALLBACKS', 'OPENROUTER_API_KEY', 'OUROBOROS_CONNECTIONS', 'OUROBOROS_SUBAGENTS']) assert.ok(!(kept in other), kept);
+    const own = await run(async (env) => { env.state.localSource = '/models/own.gguf'; await env.think({ kind: 'local' }); });
+    assert.deepEqual([own.LOCAL_MODEL_SOURCE, own.LOCAL_ROUTING_MODE, 'LOCAL_MODEL_CONTEXT_LENGTH' in own], ['/models/own.gguf', 'all', true]);
     assert.deepEqual(changed(await run(async (env) => {
         env.state.anthropicKey = 'sk-ant-fixture';
         await env.think({ kind: 'key', source: 'anthropic' });
