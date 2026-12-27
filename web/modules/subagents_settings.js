@@ -37,7 +37,7 @@ import {
 import { bindRecheckMarks, recheckMarkHtml, syncRecheckState } from './safety_recheck.js';
 import { CODECS, CONFIRMS, bindSettingRows, landed, paintWithRow, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
-import { agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, comparisonRow, computerFieldHtml, draftedComputerSettings, fieldComputers, keepLegacyEngine, legacyPins, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, startSeat, withoutLegacyPin } from './agent_computer_field.js';
+import { agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, comparisonRow, computerFieldHtml, draftedComputerSettings, fieldComputers, keepLegacyEngine, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, withoutLegacyPin } from './agent_computer_field.js';
 import { AGENT_COMPUTERS_KEY, NEW_SESSIONS_KEY } from './computers.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { rowById, rowsOf } from './settings_rows.js';
@@ -1279,7 +1279,7 @@ export function createAvailableSubagentsEditor({
         if (!page) {
             state.computers = response?.computers;  // only the assignment map; Settings' engine catalogue is not in setup
             state.processingPreference = String(response?.processing_preference || '');
-            if (response?.assignments_if_unchanged) Object.assign(state, { assignmentsRead: response.assignments_if_unchanged, savedPins: legacyPins(response.available_subagents) });  // only a read of the saved roster carries one, with its old pins
+            if (response?.assignments_if_unchanged) Object.assign(state, { assignmentsRead: response.assignments_if_unchanged });  // only a read of the saved roster carries one
         }
     }
 
@@ -1446,7 +1446,6 @@ export function createAvailableSubagentsEditor({
         get allowEmptyReviewPool() { return ALLOW_EMPTY_REVIEW_POOL in availableSubagentsSavePayload(state); },
         get setting() { return buildAvailableSubagentsSetting(state.setting); },
         get assignmentsRead() { return state.assignmentsRead; },
-        get seats() { return new Map(state.setting.items.map((row) => [row.subagent_id, startSeat(canonicalRow(row), state.computers, state.savedPins?.get(row.subagent_id))])); },  // Setup's Summary: each row's seat as Start saves it
         discardDraft() { Object.assign(state, { dirty: false, signature: '', allowEmptyReviewPool: false }); },  // Reload drops the draft and its confirmation
         get loaded() { return state.loaded; }, get destroyed() { return state.destroyed; },
         get dirty() { return state.dirty; }, get parseError() { return state.parseError; },
