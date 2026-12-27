@@ -115,6 +115,7 @@
 .skills-connection-facts .skills-connection-go { display: none; text-decoration: none; }
 .skills-connection-option { display: flex; align-items: flex-start; gap: 8px; --checkbox-line: 1lh; color: var(--text-primary); cursor: pointer; }
 .skills-connection-option .ui-checkbox { flex: none; }
+@media (pointer: coarse) { .skills-connection-option { align-items: center; } }
 .skills-starter-sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @container setup (max-width: 719px) {
     .skills-connection-pair { grid-template-columns: minmax(0, 1fr); gap: 12px; }

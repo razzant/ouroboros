@@ -85,6 +85,8 @@ def test_the_sheet_keeps_its_box_and_its_way_forward_on_every_step(setup, size, 
 
 @pytest.mark.parametrize("size", [(1100, 750), (390, 640)], ids=["app", "phone"])
 def test_a_tall_step_scrolls_inside_and_back_returns_to_its_place(setup, size):
+    many = {"groups": [{"category": "x", "label": "Many", "items": [{"id": f"h/{n}", "name": f"skill {n}"} for n in range(90)]}]}
+    setup["page"].route("**/api/onboarding/starter-skills", lambda route: route.fulfill(json=many))
     page = _open(setup, size)
     press_step(page, "skills")
     page.wait_for_selector("[data-starter-item]")
