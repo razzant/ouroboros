@@ -17,12 +17,13 @@ const account = (harness, more = {}) => ({ profile: { profile_id: `${harness}-de
 function host(more = {}) {
     const at = { signed: [], end: null, job: null, models: SUBSCRIPTION.catalog.items, test: { ok: true }, listed: [], local: { status: 'offline', runtime_status: 'ok', runtime_install: 'offered' }, sent: [], ...more };
     const job = () => (at.end ? { job_id: 'j1', job: { jobId: 'j1', harness: at.job.harness, state: at.end[0], outcome: { reason: at.end[1] } }, sequence: 2, cursor: 'x' }
-        : { job_id: 'j1', job: { jobId: 'j1', harness: at.job.harness, state: 'waiting_for_input', phase: 'awaiting_user' }, sequence: 1, cursor: 'x', deviceCode: at.job.harness === 'codex' ? CODE : LINK });
+        : { job_id: 'j1', job: { jobId: 'j1', harness: at.job.harness, state: 'waiting_for_input', phase: 'awaiting_user' }, sequence: 1, cursor: 'x', deviceCode: at.job.harness === 'codex' ? at.link || CODE : LINK });
     at.server = (call, body) => {
         const [method, url] = call.split(' '), path = url.split('?')[0];
         if (method !== 'GET') at.sent.push([method, path, body]);
         if (path === '/api/claudexor/status') return { body: { ...SUBSCRIPTION.status, profiles: { ...SUBSCRIPTION.status.profiles, profiles: at.signed.map((row) => (typeof row === 'string' ? account(row) : row)) } } };
         if (path.startsWith('/api/claudexor/login')) {
+            if (method === 'POST' && at.refuse) return at.refuse;
             if (method === 'POST') Object.assign(at, { job: body, end: null });
             if (method === 'DELETE') at.end = ['cancelled', 'cancelled'];
             return { body: job() };
@@ -120,6 +121,33 @@ test('Back in the middle of a sign-in ends it, says so, and leaves the draft as 
     assert.equal(at.sent.filter(([method]) => method === 'DELETE').length, 1);
     assert.equal(page.one('.signin-note').textContent, 'Sign-in cancelled. Nothing changed.');
     assert.deepEqual([JSON.stringify(page.env.draft()), page.title()], [before, 'Hi, I’m Ouroboros.']);
+});
+
+test('in the desktop app ChatGPT’s own page comes first and the code is one press away', async (t) => {
+    const opened = [], at = host();
+    const page = await open(t, at, { win: { pywebview: { api: { open_external_url: async (url) => { opened.push(url); return { ok: true }; } } }, location: { hostname: '127.0.0.1', origin: 'http://127.0.0.1:8765', href: 'http://127.0.0.1:8765/', search: '', replace() {} } } });
+    at.link = { flow: 'chatgpt', verificationUrl: 'https://auth.example/authorize' };
+    await page.click(GPT);
+    assert.deepEqual(at.posts('/api/claudexor/login').map((body) => body.login_flow), ['browser_callback']);
+    assert.deepEqual([page.one('[data-open-signin]').textContent, page.one('[data-device-code]')], ['Open ChatGPT', null]);
+    await page.click('[data-open-signin]');
+    await page.later(500);
+    assert.deepEqual(opened, ['https://auth.example/authorize']);
+    assert.match(page.words(), /Finish in the browser.*Waiting for ChatGPT/);
+    at.link = null;
+    await page.click('[data-login-other-way]');
+    await page.later(500);
+    assert.deepEqual(at.posts('/api/claudexor/login').map((body) => body.login_flow), ['browser_callback', 'device_auth']);
+    assert.equal(page.one('[data-device-code]').textContent, 'ABCD-1234');
+});
+
+test('another sign-in found open is shown by the ordinary card, in the page’s own name and without a mark', async (t) => {
+    const at = host(), page = await open(t, at), serve = at.server;
+    at.refuse = { status: 409, body: { error: 'another codex login job is active', context: { active_login: { job_id: 'j0', profile_id: null, transport: 'daemon', state: 'waiting_for_input' } } } };
+    await page.click(GPT);
+    assert.ok(serve && page.one('[data-login-observed]'));
+    assert.match(page.words(), /Another ChatGPT sign-in is already open/);
+    assert.doesNotMatch(page.one('.sheet-body').innerHTML, /harness-identity|Codex/);
 });
 
 test('a code nobody used: one sentence, a new code or another way', async (t) => {

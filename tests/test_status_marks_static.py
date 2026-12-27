@@ -104,12 +104,11 @@ warning | web/settings.css | .resource-window[data-spent="true"] .resource-fill 
 warning | web/settings.css | .settings-choice[aria-checked="true"] .settings-choice-mark | background, color
 warning | web/settings.css | .settings-inline-note[data-tone="warn"] | color
 warning | web/settings.css | .settings-row-value[data-tone="warn"] | color
-warning | web/onboarding.css | .agent-family-status[data-tone="warn"] | color
 warning | web/onboarding.css | .agent-service-note[data-tone="warn"] | color
 warning | web/onboarding.css | .settings-inline-note[data-tone="warn"] | color
 warning | web/onboarding.css | .settings-inline-status[data-tone="warn"] | color
 warning | web/onboarding.css | .wizard-inline-note[data-tone="warn"] | color
-warning | web/onboarding.css | .wizard-test-result[data-tone="warn"] | border-color, color
+warning | web/onboarding_signin.css | .signin-words > small[data-tone="warn"] | color
 # The System voice: its bubble, sender and text (chat and the Place reader), quotes of a System message, the skill review it shows.
 system | web/style.css | .chat-bubble.system | background
 system | web/style.css | .chat-bubble.system .message | color

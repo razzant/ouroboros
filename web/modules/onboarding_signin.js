@@ -135,16 +135,17 @@ export function createSigninStep(env) {
 
     // ---- The faces ------------------------------------------------------------------------------------------------
     /** Show another face. The new one takes the focus: its title, or the field to fill where no keyboard would jump up. */
-    function turn(next, { origin, said = '', move = 'rise', focus = true } = {}) {
+    function turn(next, { origin, said = '', move = 'rise' } = {}) {
         menu?.close();
         if (next === 'in' && inside()) held = null;
         if (origin) from = origin;
         note = said;
         face = next;
+        if (state.currentStep !== 'accounts') return env.sync();  // an answer that came while another step stands
         env.repaint(move);
-        if (!focus) return;
-        const field = ['key', 'server'].includes(next) && !globalThis.matchMedia?.('(pointer: coarse)').matches && root.querySelector('[data-first]');
+        const field = ['key', 'server'].includes(next) && document.documentElement?.dataset?.pointer !== 'coarse' && root.querySelector('[data-first]');
         (field || root.querySelector('.step-title'))?.focus?.({ preventScroll: true });
+        return undefined;
     }
 
     function homeHtml() {
@@ -454,14 +455,14 @@ export function createSigninStep(env) {
     }
 
     /** `signing` is signed in: he thinks with it, or it is a helper and he still needs a mind of his own. */
-    let arriving = false;
+    let arriving = '', arrival = 0;  // the family whose arrival is being settled; a way back takes it over
     async function arrived() {
-        if (arriving) return;
-        arriving = true;
-        const harness = signing;
+        if (arriving === signing) return;
+        const harness = arriving = signing, mine = ++arrival;
         try {
-            if (!mayThink(harness)) await env.discovery.sources({ force: true });
-            if (destroyed || signing !== harness) return;
+            // What the engine offers may have come with this very sign-in.
+            if (!mayThink(harness) && (face === 'login' || !sources().length)) await env.discovery.sources({ force: true });
+            if (destroyed || mine !== arrival) return;
             if (!mayThink(harness)) return void turn(inside() ? 'in' : 'helpers');
             const source = sources().find((entry) => entry.credentialHarness === harness)?.id || harness;
             remember();
@@ -470,13 +471,14 @@ export function createSigninStep(env) {
             turn('asking', { origin: 'home' });
             await going;
             // The read that crossed the sign-in may still be without its account: one more says it.
-            if (!state.modelsConnected.includes(harness)) await agents.refreshStatus();
+            if (mine === arrival && !state.modelsConnected.includes(harness)) await agents.refreshStatus();
         } finally {
-            settling = arriving = seen = false;
+            if (mine === arrival) { settling = seen = false; arriving = ''; }
             if (!destroyed && agents.login?.verdict?.kind === 'success') void agents.leaveLogin();
         }
-        settleAsking();
+        if (mine === arrival) settleAsking();
     }
+    const noArrival = () => { arrival += 1; arriving = ''; settling = seen = false; };
     // The answer may come a read later than the sign-in: the face follows whatever is true now.
     function settleAsking() {
         if (destroyed || face !== 'asking') return;
@@ -487,7 +489,11 @@ export function createSigninStep(env) {
     function followLogin() {
         const active = agents.login, verdict = active?.verdict?.kind;
         if (face === 'login') {
-            if (active?.harness === signing) seen = true;
+            if (active?.harness === signing && !seen) {
+                seen = true;
+                const at = document.activeElement;  // the line that stood here first is gone, the focus goes to what replaced it
+                if (!at || at === document.body || at.closest?.('.signin-soon')) el('agents-login-host')?.querySelector('.step-title')?.focus?.({ preventScroll: true });
+            }
             if (active?.harness === signing && (verdict === 'success' || (verdict && isIn(signing)))) return void arrived();
             if (!active && seen && !arriving) { seen = false; return void turn(from === 'helpers' ? 'helpers' : 'home'); }
         } else if (verdict === 'success' && isIn(active.harness)) void agents.leaveLogin();  // a helper's row says it from here
@@ -498,7 +504,8 @@ export function createSigninStep(env) {
     async function leaveLogin() {
         const active = agents.login, running = active && !active.verdict && !active.error;
         const back = from === 'helpers' ? 'helpers' : 'home', harness = signing;
-        seen = false; signing = '';
+        noArrival();
+        signing = '';
         turn(back, { said: running ? fmt('Ending the sign-in…') : '' });
         const ended = await agents.leaveLogin();
         if (destroyed || !running || face !== back || signing) return;
@@ -509,6 +516,7 @@ export function createSigninStep(env) {
     }
 
     async function otherWay() {
+        noArrival();
         await thinkAsBefore();
         if (!destroyed) turn('home');
     }

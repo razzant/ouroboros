@@ -39,7 +39,7 @@
 .signin-providers { max-height: min(420px, 100vh - 24px); overflow-y: auto; }
 .signin-said { width: 100%; min-height: 20px; text-align: center; }
 .signin-said > p { margin: 0; }
-.signin-said .signin-wait { font-size: var(--type-meta); }
+.signin-said .signin-wait { font-size: var(--type-meta); line-height: 1.4; }
 .key-check-whose { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 8px; }
 .key-check-whose[hidden] { display: none; }
 .signin-fields { display: grid; gap: 12px; width: 100%; }
@@ -55,7 +55,7 @@
 .signin-words > small[data-tone="warn"] { color: var(--status-warn-fg); }
 .signin-words > small[data-tone="error"] { color: var(--status-error-fg); }
 .signin-words > .signin-wait { justify-content: flex-start; min-height: 16px; gap: 8px; font-size: var(--type-meta); line-height: 1.35; font-weight: 400; }
-.signin-ready { display: inline-flex; flex: none; align-items: center; gap: 8px; color: var(--status-ok-fg); font-size: var(--type-meta); font-weight: 600; }
+.signin-ready { display: inline-flex; flex: none; align-items: center; gap: 8px; color: var(--status-ok-fg); font-size: var(--type-meta); line-height: 1.35; font-weight: 600; }
 .signin-ready:last-child { padding-inline-end: 8px; }
 .signin-ready > i { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--tone-green); }
 .sheet-row > .btn { --button-font-size: var(--type-meta); flex: none; white-space: nowrap; }
@@ -64,7 +64,7 @@
 .sheet-row > select.ui-control { flex: 0 1 9rem; min-width: 0; }
 .signin-helpers { display: grid; gap: 10px; }
 .signin-helpers h3 { margin: 0; font-size: var(--type-body); line-height: 1.35; font-weight: 600; }
-.signin-helpers h3 small { margin-inline-start: 8px; color: var(--text-meta); font-size: var(--type-meta); font-weight: 400; }
+.signin-helpers h3 small { margin-inline-start: 8px; color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 400; }
 .agent-family-list { display: grid; gap: 6px; }
 .agent-other-programs { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-4); padding: 4px 12px; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .agent-other-programs .harness-model-program, .signin-words .harness-model-program { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
@@ -73,7 +73,7 @@
 .signin-helpers #agents-login-host:not(:empty) { margin-top: -10px; }
 .signin-helpers #agents-login-host > .signin-card:not([hidden]) { display: grid; justify-items: start; gap: 10px; padding: 6px 12px 12px; border-radius: 0 0 14px 14px; background: var(--surface-tray); }
 .signin-helpers .signin-card .sheet-act { align-items: flex-start; width: 100%; }
-.signin-helpers .signin-card :is(.sheet-note, .step-copy) { font-size: var(--type-meta); text-align: start; }
+.signin-helpers .signin-card :is(.sheet-note, .step-copy) { font-size: var(--type-meta); line-height: 1.4; text-align: start; }
 .signin-helpers .signin-card :is(.signin-code, .signin-quiet) { justify-content: flex-start; }
 .signin-helpers .signin-code b { width: 30px; height: 38px; border-radius: 9px; background: var(--surface-object-opaque); font-size: 19px; }
 .signin-helpers #agents-login-host > .harness-login-card { margin-top: 0; }
@@ -84,7 +84,7 @@
 .signin-bar > i { display: block; height: 100%; border-radius: 3px; background: var(--tone-crimson); transition: width 0.4s linear; }
 .signin-other { display: flex; align-items: center; justify-content: center; gap: 8px; }
 .signin-file { width: 100%; text-align: start; }
-.signin-file > summary { width: fit-content; margin-inline: auto; color: var(--text-secondary); font-size: var(--type-meta); font-weight: 600; }
+.signin-file > summary { width: fit-content; margin-inline: auto; color: var(--text-secondary); font-size: var(--type-meta); line-height: 1.4; font-weight: 600; }
 .signin-file[open] > .signin-fields { margin-top: 12px; }
 .signin-file .btn { justify-self: center; }
 
@@ -96,8 +96,8 @@
     .sheet-row { gap: 10px; }
     .sheet-row > .btn-default { --control-h: 40px; }
     .sheet-row > .btn-ghost { --control-h: 44px; }
-    .sheet-row:has(> select.ui-control) { flex-wrap: wrap; }
-    .sheet-row:has(> select.ui-control) > .signin-words { flex-basis: 100%; }
+    .sheet-row[data-choice] { flex-wrap: wrap; }
+    .sheet-row[data-choice] > .signin-words { flex-basis: 100%; }
     .sheet-row > select.ui-control { flex: 1 1 7rem; }
 }
 /* On the narrowest phones a state beside its press keeps the tick; its word is said by the row's own line. */

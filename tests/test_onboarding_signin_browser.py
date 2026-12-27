@@ -1,10 +1,10 @@
-"""The sign-in step of setup (docs/DESIGN.md §7) in real engines, over the real modules and CSS: the accounts and their
-programs, every way a sign-in goes, and what a failed or a running one says. The sheet around the step has its own
-module, test_onboarding_layout_browser.py."""
+"""Setup's first step, how Ouroboros begins to think (docs/DESIGN.md §7), in real engines over the real modules and CSS: every
+face at the sizes people meet it, a sign-in's two ways, a sign-in found open, the helpers and their programs. The sheet
+around the step has its own module, test_onboarding_layout_browser.py; what the step decides is in
+web/tests/onboarding_signin.test.js."""
 from __future__ import annotations
 
 import json
-import pathlib
 from urllib.parse import urlsplit
 
 import pytest
@@ -14,40 +14,31 @@ from tests._subscription_browser_shared import subscription_ui as subscription_u
 
 pytestmark = [pytest.mark.ui_browser]
 
-SETUP_WINDOW = (980, 752)
+SETUP_WINDOW = (1100, 750)
 PHONE = (390, 844)
+SIZES = [SETUP_WINDOW, (800, 500), PHONE, (320, 568)]
+GPT, CLAUDE = '[data-sign-in="codex"]', '[data-sign-in="claude"]'
 LOGIN = {"codex": {"flow": "chatgptDeviceCode", "verificationUrl": "https://auth.example/device", "userCode": "ABCD-1234"},
          "claude": {"flow": "oauth_url_input", "verificationUrl": "https://claude.example/oauth/authorize?code=true&state=fixture"}}
-WARNING = "Subscription limits still apply. This connection does not enable paid credits or change your provider's spending limits."
 
-FACTS = r"""() => {
-  const se = document.scrollingElement;
-  const box = (el) => { if (!el || el.closest('[hidden]')) return null; const b = el.getBoundingClientRect();
-    if (!b.width || !b.height) return null;
-    const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
-    return {x: b.left, y: b.top, w: b.width, h: b.height, bottom: b.bottom,
-      inView: b.top >= 0 && b.bottom <= innerHeight + 0.5 && b.left >= 0 && b.right <= innerWidth + 0.5,
-      uncovered: Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el)))}; };
-  const one = (sel) => box(document.querySelector(sel));
-  const size = (sel) => getComputedStyle(document.querySelector(sel)).fontSize;
-  const rows = [...document.querySelectorAll('[data-agent-family]')].map(box);
-  const footer = document.querySelector('.wizard-footer');
-  const rail = document.querySelector('.wizard-steps'), current = rail?.querySelector('.wizard-step.active');
-  const railBox = rail?.getBoundingClientRect(), currentBox = current?.getBoundingClientRect();
-  return {overflow: se.scrollHeight - se.clientHeight, sideways: se.scrollWidth - se.clientWidth, rows,
-    columns: new Set(rows.map((row) => row.x)).size, widths: new Set(rows.map((row) => row.w)).size,
-    connects: [...document.querySelectorAll('[data-agent-connect]')].map(box),
-    next: one('#next-btn'), back: one('#back-btn'), reason: one('.wizard-error'), limits: one('.agent-limits-note'), footer: footer && box(footer),
-    reasonInFooter: Boolean(document.querySelector('.wizard-footer .wizard-error')),
-    footerVar: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--wizard-footer-height')),
-    padding: parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom),
-    measured: footer ? footer.getBoundingClientRect().height : 0,
-    railLabel: rail?.getAttribute('aria-label'), currentMarked: current?.getAttribute('aria-current'),
-    currentInRail: Boolean(currentBox && currentBox.left >= railBox.left - 0.5 && currentBox.right <= railBox.right + 0.5),
-    badge: Boolean(document.querySelector('.wizard-badge')), nudge: document.body.innerText.includes('Connect Codex to start without'),
-    limitsText: document.querySelector('.agent-limits-note')?.textContent.trim(), reasonText: document.querySelector('.wizard-error')?.textContent.trim(),
-    sizes: {stepTitle: size('.step-title'), reason: size('.wizard-error'), next: size('#next-btn')}};
+# Nothing of the step hangs out of its sheet, the footer's presses are free, and every press can be scrolled to.
+FITS = r"""() => {
+  const shell = document.querySelector('.wizard-shell').getBoundingClientRect(), body = document.querySelector('.sheet-body');
+  const shown = (el) => { const b = el.getBoundingClientRect(); return b.width && b.height ? b : null; };
+  const out = [...body.querySelectorAll('*')].filter((el) => { const b = !el.closest('svg, .signin-code i') && shown(el);
+    return b && (b.left < shell.left - 0.5 || b.right > shell.right + 0.5); }).map((el) => el.className || el.tagName);
+  const foot = [...document.querySelectorAll('.wizard-footer .btn')].map(shown).filter(Boolean);
+  const free = foot.every((b) => { const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return Boolean(hit?.closest('.wizard-footer')); });
+  const rows = [...body.querySelectorAll('.sheet-row')].map(shown).filter(Boolean);
+  const over = rows.slice(1).some((b, at) => b.top < rows[at].bottom - 0.5);
+  return {sideways: body.scrollWidth - body.clientWidth, out, free, over,
+    footIn: foot.every((b) => b.left >= shell.left - 0.5 && b.right <= shell.right + 0.5 && b.bottom <= innerHeight + 0.5)};
 }"""
+
+
+def _fits(page):
+    facts = page.evaluate(FITS)
+    assert facts == {"sideways": 0, "out": [], "free": True, "over": False, "footIn": True}, facts
 
 
 @pytest.fixture(params=["chromium", "webkit"])
@@ -56,169 +47,47 @@ def wizard(request, monkeypatch):
     return request.getfixturevalue("subscription_ui")
 
 
-def _serve_login(page, harness):
-    """The two sign-in disclosures the shared card renders, for a fictitious account."""
-    answer = {"job_id": "fixture-login", "job": {"state": "waiting_for_input", "phase": "awaiting_user", "harness": harness},
-              "sequence": 1, "cursor": "fixture", "deviceCode": LOGIN[harness]}
-    page.route("**/api/claudexor/login**", lambda route: route.fulfill(json=answer))
-
-
-STARTER = (pathlib.Path(__file__).resolve().parents[1] / "web/tests/fixtures/skills_v4/onboarding_starter_skills.json").read_text(
-    encoding="utf-8")
-
-
 def _open(ui, size, theme="light", connected=False, profiles=()):
     page = ui["page"]
     if not connected:
         ui["fixture"]["status"]["profiles"]["profiles"] = list(profiles)
-    # The Skills step's list, as the gateway answers it (its cards are what the step's layout is about).
-    page.route("**/api/onboarding/starter-skills", lambda route: route.fulfill(content_type="application/json", body=STARTER))
     page.set_viewport_size(dict(zip(("width", "height"), size)))
     page.add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
-    page.goto(ui["url"] + "/onboarding")
-    page.wait_for_function("() => document.querySelectorAll('[data-agent-family]').length === 4")
-    page.wait_for_selector("#quick-start-btn:not([hidden])" if connected else '[data-agent-family="codex"] [data-tone="muted"], [data-agent-family="codex"] .agent-family-status')
-    if not connected:
-        page.wait_for_function("() => document.querySelector('.wizard-error').textContent.includes('Connect Codex')")
+    with page.expect_response(lambda answer: "/api/claudexor/status" in answer.url):
+        page.goto(ui["url"] + "/onboarding")
+    page.wait_for_selector(GPT)
     return page
 
 
-def _facts(page):
-    return page.evaluate(FACTS)
+def _in(page):
+    """The plan that is signed in already thinks at one press; the helpers stand under it."""
+    page.click(GPT)
+    page.wait_for_selector('.step-title:text-is("You’re in.")')
+    return page
 
 
-def _assert_way_forward(facts):
-    """Back and Continue are in view and nothing lies over them, wherever the page is scrolled."""
-    assert facts["next"] and facts["next"]["inView"] and facts["next"]["uncovered"], facts["next"]
-    assert facts["back"] and facts["back"]["inView"] and facts["back"]["uncovered"], facts["back"]
-    assert facts["sideways"] <= 1, facts["sideways"]
+def _key_in(page):
+    """A key thinks, so the engine may be anything."""
+    page.route("**/api/providers/test", lambda route: route.fulfill(json={"ok": True}))
+    page.click('[data-turn="key"]')
+    page.fill("[data-first]", "sk-or-v1-fixture")
+    page.click('[data-use="key"]')
+    page.wait_for_selector('.step-title:text-is("You’re in.")')
+    return page
 
 
-@pytest.mark.parametrize("theme", ["light", "dark"])
-@pytest.mark.parametrize("connected", [False, True], ids=["blank", "connected"])
-def test_an_ordinary_accounts_state_fits_the_setup_window(wizard, connected, theme, tmp_path):
-    page = _open(wizard, SETUP_WINDOW, theme, connected)
-    facts = _facts(page)
-    page.screenshot(path=str(diagnostic_directory(tmp_path / "frames", "fit", publish=True) / f"{'connected' if connected else 'blank'}-{theme}.png"), animations="disabled")
-    assert facts["overflow"] == 0, facts
-    # Four equal subscriptions in two columns, each with its action, all in view without a scroll.
-    assert (len(facts["rows"]), facts["columns"], facts["widths"]) == (4, 2, 1), facts["rows"]
-    assert all(row["inView"] and row["uncovered"] for row in facts["rows"] + facts["connects"])
-    assert facts["limits"]["inView"] and facts["limitsText"] == WARNING
-    _assert_way_forward(facts)
-    # What the compact layout dropped is the repetition, never the size of the text or what it says.
-    assert (facts["badge"], facts["nudge"]) == (False, False)
-    assert (facts["railLabel"], facts["currentMarked"]) == ("Step 1 of 7", "step")
-    assert facts["sizes"] == {"stepTitle": "24px", "reason": "12px", "next": facts["sizes"]["next"]}
-    assert facts["reasonInFooter"]
-    if connected:
-        page.locator("#quick-start-btn").wait_for()
-        assert "Signed in to Codex" in page.locator("#agents-outcome").inner_text()
-    else:
-        assert facts["reason"]["inView"] and facts["reasonText"].startswith("Connect Codex, enter an API key")
-        assert page.locator("#agents-outcome").is_hidden()
-
-
-# An old program the engine can update: the Accounts step's one program line (docs/DESIGN.md §7), fictitious values.
+# An old program the engine can update: a helper's one program line (docs/DESIGN.md §7), fictitious values.
 OLD_PROGRAM = {"harness": "codex", "selection": {"path": "/opt/vendor/bin/codex", "realPath": "/opt/vendor/bin/codex", "version": "0.50.0",
                "versionOutput": "codex 0.50.0", "overrideEnv": None, "overrideValue": None},
                "newest": {"status": "available", "source": "registry", "version": "0.60.0", "observedAt": "2026-11-20T00:00:00Z"},
                "updateAvailable": "yes", "releaseNotesUrl": None, "operation": None, "observedAt": "2026-11-20T00:00:00Z",
                "actions": {"update": {"available": True, "reason": None, "commands": []}, "install": {"available": True, "reason": None, "commands": []},
                            "exactVersion": {"available": False, "reason": "Not offered"}}}
-PROGRAM_LINE = '[data-agent-family="codex"] .harness-model-program'
 
 
-def _serve_programs(page, asked):
-    def answer(route):
-        asked.append(route.request.url)
-        route.fulfill(json={"observedAt": "2026-11-20T00:00:00Z", "harnesses": [OLD_PROGRAM]})
-    page.route("**/api/claudexor/maintenance/harnesses**", answer)
-
-
-def _in_view(page, selector):
-    return page.locator(selector).first.evaluate("""el => { const b = el.getBoundingClientRect(), f = document.querySelector('.wizard-footer').getBoundingClientRect();
-        return b.top >= 0 && b.bottom <= f.top + 0.5 && b.left >= 0 && b.right <= innerWidth + 0.5; }""")
-
-
-@pytest.mark.parametrize("theme", ["light", "dark"])
-def test_one_update_line_keeps_the_accounts_step_in_the_setup_window(wizard, theme, tmp_path):
-    evidence = diagnostic_directory(tmp_path / "frames", "program-line", publish=True)
-    asked = []
-    _serve_programs(wizard["page"], asked)
-    page = _open(wizard, SETUP_WINDOW, theme, connected=True)
-    page.wait_for_selector(PROGRAM_LINE)
-    page.screenshot(path=str(evidence / f"update-line-{SETUP_WINDOW[0]}x{SETUP_WINDOW[1]}-{theme}.png"), animations="disabled")
-    facts = _facts(page)
-    assert facts["overflow"] == 0, facts
-    assert all(row["inView"] and row["uncovered"] for row in facts["rows"] + facts["connects"])
-    _assert_way_forward(facts)
-    # One fact, its separator kept off the start of a line (docs/DESIGN.md §7).
-    assert page.locator(PROGRAM_LINE).inner_text().split() == ["Program", "0.50.0", "·", "0.60.0", "available", "Update"]
-    assert _in_view(page, f"{PROGRAM_LINE} [data-program-action]")
-    assert page.locator(".harness-model-program").count() == 1, "only the family with something to act on"
-    assert any("checkLatest=true" in url and "harness=codex" in url for url in asked), asked
-
-
-# A family whose program the running engine lacks (owner's choice A, 26.11.2026): its row says so, and its one press
-# installs the program and connects; Antigravity's next step is a name for the account. Fictitious values.
+# A family whose program the running engine lacks (owner's choice A, 26.11.2026). Fictitious values.
 ABSENT_AGY = {**OLD_PROGRAM, "harness": "agy", "selection": dict.fromkeys(OLD_PROGRAM["selection"]),
               "newest": {"status": "not_read", "source": None}, "updateAvailable": "cannot_tell"}
-
-
-@pytest.mark.parametrize("theme", ["light", "dark"])
-def test_a_missing_program_installs_and_connects_from_its_row_in_the_setup_window(wizard, theme, tmp_path):
-    from playwright.sync_api import expect
-    evidence = diagnostic_directory(tmp_path / "frames", "missing-program", publish=True)
-    page, logins = wizard["page"], []
-    page.route("**/api/claudexor/maintenance/harnesses**", lambda route: route.fulfill(
-        json={"observedAt": "2026-11-26T00:00:00Z", "harnesses": [ABSENT_AGY, {**ABSENT_AGY, "harness": "opencode"}]}))
-
-    def login(route):
-        logins.append(route.request.post_data_json)
-        route.fulfill(status=400, json={"error": "Antigravity keeps no default account; add a named one.",
-                                        "code": "credential_profile_required", "required_actions": ["add_named_account"]})
-
-    page.route("**/api/claudexor/login**", login)
-    page = _open(wizard, SETUP_WINDOW, theme)
-    row = page.locator('[data-agent-family="agy"]')
-    expect(row.locator(".agent-family-status")).to_have_text("Not installed where Claudexor runs")
-    expect(row.locator("[data-agent-connect]")).to_have_text("Install & connect")
-    # The engine's other programs: one line under the rows, each its own Install, which installs and promises no sign-in.
-    more = page.locator(".agent-other-programs")
-    expect(more).to_contain_text("More programs:")
-    expect(more.locator('[data-program="opencode"] [data-program-action="install"]')).to_have_text("Install")
-    page.screenshot(path=str(evidence / f"row-{theme}.png"), animations="disabled")
-    facts = _facts(page)
-    assert facts["overflow"] == 0, facts
-    assert all(item["inView"] and item["uncovered"] for item in facts["rows"] + facts["connects"])
-    _assert_way_forward(facts)
-    row.locator("[data-agent-connect]").click()
-    expect(page.locator("#agents-login-host [data-profile-name-entry]")).to_be_visible()
-    assert logins == [{"harness": "agy", "login_flow": "device_auth"}]
-    page.screenshot(path=str(evidence / f"name-{theme}.png"), animations="disabled")
-
-
-@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["setup-window", "phone"])
-def test_a_failed_sign_in_and_the_update_offer_share_the_viewport(wizard, size, tmp_path):
-    evidence = diagnostic_directory(tmp_path / "frames", "program-line", publish=True)
-    page = wizard["page"]
-    _serve_programs(page, [])
-    failed = {"job_id": "fixture-login", "job": {"state": "failed", "harness": "codex", "outcome": {"reason": "vendor_program_failed"}},
-              "sequence": 1, "cursor": "fixture"}
-    page.route("**/api/claudexor/login**", lambda route: route.fulfill(json=failed))
-    page = _open(wizard, size)
-    page.wait_for_selector(PROGRAM_LINE)
-    page.click('[data-agent-connect="codex"]')
-    page.wait_for_selector("[data-login-verdict]")
-    # Scrolled just far enough that the verdict clears the pinned footer (WebKit's own reveal ignores its clearance),
-    # again on each frame until the card and the rows have settled: a late reflow can move the verdict after one scroll.
-    page.wait_for_function("""() => { const over = document.querySelector('[data-login-verdict]').getBoundingClientRect().bottom
-        - document.querySelector('.wizard-footer').getBoundingClientRect().top;
-        if (over > 0) window.scrollBy({behavior: 'instant', top: over + 4}); return over <= 0; }""", polling="raf")
-    page.screenshot(path=str(evidence / f"failed-sign-in-{size[0]}x{size[1]}.png"), animations="disabled")
-    assert _in_view(page, "[data-login-verdict]") and _in_view(page, f"{PROGRAM_LINE} [data-program-action]")
-    _assert_way_forward(_facts(page))
 
 
 # Another Codex sign-in already running in the default store when Connect asks for an account (#5499). The engine refuses
@@ -259,50 +128,6 @@ def serve_open_login(page):
 def creates(asked):
     return [body for method, path, body in asked if method == "POST" and path == "/api/claudexor/login"]
 
-
-# What the owner acts on stands whole above the pinned footer.
-CLEAR = """(selectors) => { const footer = document.querySelector('.wizard-footer').getBoundingClientRect().top;
-    return selectors.every((selector) => { const b = document.querySelector(selector)?.getBoundingClientRect();
-        return Boolean(b && b.height) && b.top >= 0 && b.bottom <= footer + 0.5; }); }"""
-
-
-@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["setup-window", "phone"])
-def test_a_running_sign_in_is_followed_until_cancelled_and_then_the_account_is_asked_for(wizard, size, tmp_path):
-    """#5499: Connect beside another running Codex sign-in shows that one, its steps and Cancel once above the footer;
-    a later poll leaves the page where the owner put it and a second press creates nothing. Cancel ends just it, and
-    Connect again, shown the same way, starts the account asked for."""
-    from playwright.sync_api import expect
-    evidence = diagnostic_directory(tmp_path / "frames", "open-sign-in", publish=True)
-    page = wizard["page"]
-    asked = serve_open_login(page)
-    page = _open(wizard, size, profiles=UNCONFIRMED)
-    connect = page.locator('[data-agent-connect="codex"][data-agent-profile="codex-default"]')
-    connect.click()
-    card = page.locator("#agents-login-host [data-login-card]")
-    expect(card.locator("[data-login-observed]")).to_be_visible()
-    expect(card.locator("h4")).to_contain_text("default store")
-    expect(card).to_contain_text(LOGIN["codex"]["userCode"])
-    steps = ["#agents-login-host [data-copy-device-code]", "#agents-login-host [data-login-cancel]"]
-    page.wait_for_function(CLEAR, arg=steps)
-    page.screenshot(path=str(evidence / f"followed-{size[0]}x{size[1]}.png"), animations="disabled")
-    page.evaluate("window.scrollTo(0, 0)")
-    page.wait_for_function("window.scrollY === 0")
-    with page.expect_response(lambda r: r.request.method == "GET" and r.url.endswith(OPEN_JOB["jobId"]), timeout=10_000):
-        pass
-    page.wait_for_timeout(200)
-    assert page.evaluate("window.scrollY") == 0, "shown once: a poll repaints in place"
-    connect.click()
-    page.wait_for_function(CLEAR, arg=steps)
-    assert creates(asked) == [ASKED_FOR], asked
-    card.locator("[data-login-cancel]").click()
-    expect(card.locator("[data-login-retry]")).to_have_text("Connect again")
-    page.wait_for_function(CLEAR, arg=["#agents-login-host [data-login-retry]"])
-    page.screenshot(path=str(evidence / f"cancelled-{size[0]}x{size[1]}.png"), animations="disabled")
-    with page.expect_request(lambda r: r.method == "POST" and urlsplit(r.url).path == "/api/claudexor/login"):
-        card.locator("[data-login-retry]").click()
-    assert creates(asked) == [ASKED_FOR, ASKED_FOR], asked
-    assert [(method, path) for method, path, _ in asked if method == "DELETE"] == [("DELETE", f"/api/claudexor/login/{OPEN_JOB['jobId']}")]
-    _assert_way_forward(_facts(page))
 
 
 # ChatGPT's two ways (docs/DESIGN.md §7). The desktop app's bridge is a script of the page here, and every sign-in request
@@ -345,98 +170,265 @@ def serve_ways(page, refused=False):
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
-def test_the_app_opens_chatgpts_page_without_a_code_and_the_code_is_one_press_away(wizard, theme, tmp_path):
+@pytest.mark.parametrize("size", SIZES, ids=["window", "small-window", "phone", "small-phone"])
+def test_every_face_before_the_first_answer_fits_and_leads_back(wizard, size, theme, tmp_path):
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "faces", publish=True)
+    page = _open(wizard, size, theme)
+    page.route("**/api/local-model/status", lambda route: route.fulfill(json={"status": "offline", "runtime_status": "ok", "runtime_install": "offered"}))
+
+    def seen(name):
+        page.screenshot(path=str(evidence / f"{name}-{size[0]}-{theme}.png"), animations="disabled")
+        _fits(page)
+
+    seen("first")
+    assert page.locator(f"{GPT} svg, {CLAUDE} svg").count() == 0, "names, not marks"
+    if size in (SETUP_WINDOW, PHONE):  # both buttons and both quiet doors without a scroll
+        assert page.evaluate("() => { const b = document.querySelector('.sheet-body'), s = document.querySelector('.wizard-shell'); return Math.max(b.scrollHeight - b.clientHeight, s.scrollHeight - s.clientHeight); }") <= 1
+    page.click('[data-turn="key"]')
+    seen("key")
+    page.click("[data-provider]")
+    menu = page.locator(".signin-providers")
+    box = menu.bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= size[0] and box["y"] + box["height"] <= size[1], box
+    menu.get_by_text("GigaChat", exact=True).click()
+    expect(page.locator("#gigachat-password")).to_be_attached()
+    seen("key-with-fields")
+    page.click("#back-btn")
+    page.click('[data-turn="local"]')
+    seen("local")
+    page.click(".signin-file > summary")
+    seen("local-file")
+    page.click('[data-turn="server"]')
+    seen("server")
+    page.click("#back-btn")
+    expect(page.locator("[data-models]")).to_be_visible()
+    page.click("#back-btn")
+    expect(page.locator(GPT)).to_be_visible()
+    expect(page.locator("#back-btn")).to_be_hidden()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+@pytest.mark.parametrize("size", SIZES, ids=["window", "small-window", "phone", "small-phone"])
+def test_who_thinks_stands_over_the_helpers_and_a_missing_program_installs_from_its_row(wizard, size, theme, tmp_path):
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "in", publish=True)
+    page, logins = wizard["page"], []
+    page.route("**/api/claudexor/maintenance/harnesses**", lambda route: route.fulfill(
+        json={"observedAt": "2026-11-26T00:00:00Z", "harnesses": [ABSENT_AGY, {**ABSENT_AGY, "harness": "opencode"}]}))
+
+    def login(route):
+        logins.append(route.request.post_data_json)
+        route.fulfill(status=400, json={"error": "Antigravity keeps no default account; add a named one.",
+                                        "code": "credential_profile_required", "required_actions": ["add_named_account"]})
+
+    page.route("**/api/claudexor/login**", login)
+    page = _in(_open(wizard, size, theme, connected=True))
+    assert logins == [], "a plan that is signed in is not signed in twice"
+    expect(page.locator("[data-who]")).to_contain_text("ChatGPT")
+    row = page.locator('[data-agent-family="agy"]')
+    expect(row.locator(".agent-family-status")).to_have_text("Does tasks · Not on this computer yet")
+    expect(row.locator("[data-agent-connect]")).to_have_text("Install & connect")
+    expect(page.locator('.agent-other-programs [data-program="opencode"] [data-program-action="install"]')).to_have_text("Install")
+    page.screenshot(path=str(evidence / f"in-{size[0]}-{theme}.png"), animations="disabled")
+    _fits(page)
+    row.locator("[data-agent-connect]").click()
+    expect(page.locator("#agents-login-host [data-profile-name-entry]")).to_be_visible()
+    assert page.evaluate("() => document.querySelector('[data-agent-family=agy]').nextElementSibling.id") == "agents-login-host", "under its own row"
+    assert [body["harness"] for body in logins] == ["agy"]
+    page.screenshot(path=str(evidence / f"name-{size[0]}-{theme}.png"), animations="disabled")
+    _fits(page)
+
+
+@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["window", "phone"])
+def test_claude_code_alone_leads_to_the_three_ways_and_a_helper_signs_in_under_its_row(wizard, size, tmp_path):
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "claude", publish=True)
+    page, state = wizard["page"], {"done": False}
+    waiting = {"job": {"jobId": "fixture-login", "harness": "claude", "state": "waiting_for_input", "phase": "awaiting_user"},
+               "job_id": "fixture-login", "sequence": 1, "cursor": "fixture", "deviceCode": LOGIN["claude"]}
+    page.route("**/api/claudexor/login**", lambda route: route.fulfill(json={**waiting, "job": {**waiting["job"], "state": "succeeded", "outcome": {"reason": "ok"}}, "deviceCode": None}
+                                                                       if state["done"] else waiting))
+    page = _open(wizard, size)
+    page.click(CLAUDE)
+    expect(page.locator("[data-login-code-input]")).to_be_visible()
+    page.fill("[data-login-code-input]", "typed-by-hand")
+    page.screenshot(path=str(evidence / f"sign-in-{size[0]}.png"), animations="disabled")
+    _fits(page)
+    wizard["fixture"]["status"]["profiles"]["profiles"] = [
+        {"profile": {"profile_id": "claude-default", "harness_id": "claude", "enabled": True, "credential_kind": "config_dir_login"},
+         "status": {"verification": "passed", "availability": "available"}, "identity": {}}]
+    state["done"] = True
+    expect(page.locator(".step-title")).to_have_text("Claude can run my helpers.", timeout=20_000)
+    expect(page.locator(".step-title")).to_be_focused()
+    page.screenshot(path=str(evidence / f"helpers-only-{size[0]}.png"), animations="disabled")
+    _fits(page)
+    assert page.locator(f'{GPT}, [data-turn="key"], [data-turn="local"]').count() == 3
+
+
+@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["window", "phone"])
+def test_the_app_opens_chatgpts_page_without_a_code_and_the_code_is_one_press_away(wizard, size, tmp_path):
     from playwright.sync_api import expect
     evidence = diagnostic_directory(tmp_path / "frames", "chatgpt-ways", publish=True)
     page = wizard["page"]
     page.add_init_script(APP_BRIDGE)
     asked = serve_ways(page)
-    page = _open(wizard, SETUP_WINDOW, theme)
-    page.click('[data-agent-connect="codex"]')
+    page = _open(wizard, size)
+    page.click(GPT)
     card = page.locator(f"{LOGIN_HOST} [data-login-card]")
-    expect(card.locator("[data-open-signin]")).to_be_visible(timeout=20_000)
+    expect(card.locator("[data-open-signin]")).to_have_text("Open ChatGPT", timeout=20_000)
     expect(card.locator("[data-device-code]")).to_have_count(0)
     expect(card.locator("[data-login-elsewhere]")).to_have_count(0)
-    expect(card.locator(OTHER_WAY)).to_have_text("Sign in with a code")
-    page.screenshot(path=str(evidence / f"app-page-{theme}.png"), animations="disabled")
     card.locator("[data-open-signin]").click()
     page.wait_for_function("() => window.openedLinks?.length === 1")
     assert page.evaluate("() => window.openedLinks") == [ORDINARY_PAGE["verificationUrl"]], "the computer's own browser"
-    assert len(page.context.pages) == 1
+    expect(card).to_contain_text("Waiting for ChatGPT")
+    page.screenshot(path=str(evidence / f"app-page-{size[0]}.png"), animations="disabled")
+    _fits(page)
     card.locator(OTHER_WAY).click()
     expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"], timeout=20_000)
     expect(card.locator(OTHER_WAY)).to_have_text("Sign in without a code")
-    expect(card.locator("[data-login-other-way-where]")).to_have_count(0)
     assert asked == [("POST", "browser_callback"), ("DELETE", "setup-fixture-1"), ("POST", "device_auth")]
-    card.locator(OTHER_WAY).scroll_into_view_if_needed()
-    page.wait_for_function(CLEAR, arg=[f"{LOGIN_HOST} {OTHER_WAY}"])
-    page.screenshot(path=str(evidence / f"app-code-{theme}.png"), animations="disabled")
-    _assert_way_forward(_facts(page))
+    page.screenshot(path=str(evidence / f"app-code-{size[0]}.png"), animations="disabled")
+    _fits(page)
 
 
-@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["setup-window", "phone"])
+@pytest.mark.parametrize("size", [SETUP_WINDOW, (320, 568)], ids=["window", "small-phone"])
 def test_a_browser_starts_with_the_code_and_a_refused_one_says_why_with_both_ways_on(wizard, size, tmp_path):
     from playwright.sync_api import expect
     evidence = diagnostic_directory(tmp_path / "frames", "chatgpt-ways", publish=True)
     asked = serve_ways(wizard["page"], refused=True)
     page = _open(wizard, size)
-    page.click('[data-agent-connect="codex"]')
+    page.click(GPT)
     card = page.locator(f"{LOGIN_HOST} [data-login-card]")
     expect(card.locator("[data-device-code]")).to_have_text(LOGIN["codex"]["userCode"], timeout=20_000)
     expect(card.locator("[data-login-other-way-where]")).to_contain_text("only in a browser on the computer where Ouroboros runs")
     page.screenshot(path=str(evidence / f"browser-code-{size[0]}.png"), animations="disabled")
-    expect(card.locator("[data-login-verdict]")).to_have_text(
-        "Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on under Security in ChatGPT’s settings.",
-        timeout=20_000)
+    _fits(page)
+    expect(card).to_contain_text("Nobody signed in with this code. Some ChatGPT accounts do not allow codes until they are turned on under Security in ChatGPT’s settings.", timeout=20_000)
     expect(card.get_by_text(REFUSED)).to_be_hidden()
-    card.locator(OTHER_WAY).scroll_into_view_if_needed()
-    page.wait_for_function(CLEAR, arg=[f"{LOGIN_HOST} [data-login-retry]", f"{LOGIN_HOST} {OTHER_WAY}"])
     page.screenshot(path=str(evidence / f"refused-{size[0]}.png"), animations="disabled")
+    _fits(page)
     card.locator("[data-login-engine-toggle]").click()
     expect(card.get_by_text(REFUSED)).to_be_visible()
     card.locator("[data-login-retry]").click()
     expect(card.locator("[data-device-code]")).to_be_visible(timeout=20_000)
     card.locator(OTHER_WAY).click()
-    note = card.locator("[data-login-elsewhere]")
-    expect(note).to_have_text("Open the link on the computer where Ouroboros runs; in Docker this way does not work.", timeout=20_000)
-    note.scroll_into_view_if_needed()
-    page.screenshot(path=str(evidence / f"browser-page-{size[0]}.png"), animations="disabled")
+    expect(card.locator("[data-login-elsewhere]")).to_have_text("Open the page on the computer where Ouroboros runs; in Docker this way does not work.", timeout=20_000)
     assert asked == [("POST", "device_auth"), ("POST", "device_auth"), ("DELETE", "setup-fixture-2"), ("POST", "browser_callback")], (
         "an ended sign-in is not cancelled, a running one is")
-    _assert_way_forward(_facts(page))
+    page.click("#back-btn")
+    expect(page.locator(".signin-note")).to_have_text("Sign-in cancelled. Nothing changed.")
+    assert asked[-1] == ("DELETE", "setup-fixture-3")
+
+
+@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["window", "phone"])
+def test_a_running_sign_in_is_followed_until_cancelled_and_then_the_account_is_asked_for(wizard, size, tmp_path):
+    """#5499: the button beside another running ChatGPT sign-in shows that one with its steps and Cancel. Cancel ends just
+    it, and Connect again starts the account asked for."""
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "open-sign-in", publish=True)
+    page = wizard["page"]
+    asked = serve_open_login(page)
+    page = _open(wizard, size, profiles=UNCONFIRMED)
+    page.click(GPT)
+    card = page.locator(f"{LOGIN_HOST} [data-login-card]")
+    expect(card.locator("[data-login-observed]")).to_be_visible()
+    expect(card.locator("h4")).to_have_text("Connect ChatGPT (default store)")
+    expect(card).to_contain_text(LOGIN["codex"]["userCode"])
+    page.screenshot(path=str(evidence / f"followed-{size[0]}.png"), animations="disabled")
+    _fits(page)
+    assert creates(asked) == [ASKED_FOR], asked
+    card.locator("[data-login-cancel]").click()
+    expect(card.locator("[data-login-retry]")).to_have_text("Connect again")
+    with page.expect_request(lambda r: r.method == "POST" and urlsplit(r.url).path == "/api/claudexor/login"):
+        card.locator("[data-login-retry]").click()
+    assert creates(asked) == [ASKED_FOR, ASKED_FOR], asked
+    assert [(method, path) for method, path, _ in asked if method == "DELETE"] == [("DELETE", f"/api/claudexor/login/{OPEN_JOB['jobId']}")]
+
+
+def test_a_pasted_key_is_tried_at_once_and_one_of_another_provider_waits_for_its_owner(wizard, tmp_path):
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "keys", publish=True)
+    page, asked = _open(wizard, SETUP_WINDOW), []
+
+    def answer(route):
+        asked.append(route.request.post_data_json["provider_id"])
+        route.fulfill(json={"ok": False, "error": "Invalid key"} if len(asked) == 1 else {"ok": True})
+
+    page.route("**/api/providers/test", answer)
+    paste = """(input, text) => { input.focus(); input.value = text;
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: text })); }"""
+    page.click('[data-turn="key"]')
+    expect(page.locator("[data-first]")).to_be_focused()
+    page.locator("[data-first]").evaluate(paste, "sk-or-v1-wrong")
+    expect(page.locator("#openrouter-key-check")).to_have_text("OpenRouter rejected this key. Copy it again or clear it.")
+    expect(page.locator('[data-use="key"]')).to_be_disabled()
+    page.screenshot(path=str(evidence / "refused.png"), animations="disabled")
+    _fits(page)
+    page.locator("[data-first]").evaluate(paste, "sk-ant-fixture")
+    expect(page.locator("#openrouter-key-check")).to_have_text("This looks like an Anthropic key")
+    page.screenshot(path=str(evidence / "whose.png"), animations="disabled")
+    _fits(page)
+    assert asked == ["openrouter"], "nobody is asked before the answer"
+    page.click("[data-key-use]")
+    expect(page.locator("#anthropic-key-check")).to_have_text("Works")
+    page.click('[data-use="key"]')
+    expect(page.locator("[data-who]")).to_contain_text("Anthropic")
+    assert asked == ["openrouter", "anthropic"]
+
+
+@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["window", "phone"])
+def test_a_local_model_shows_how_far_it_is_while_the_other_steps_stay_open(wizard, size, tmp_path):
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "local", publish=True)
+    page, posts = wizard["page"], []
+    local = {"status": "offline", "runtime_status": "missing", "runtime_install": "offered"}
+    page.route("**/api/local-model/status", lambda route: route.fulfill(json=local))
+
+    def install(route):
+        posts.append(route.request.post_data_json)
+        local.update(runtime_status="installing")
+        route.fulfill(json={"status": "installing"})
+
+    page.route("**/api/local-model/install-runtime", install)
+    page = _open(wizard, size)
+    page.click('[data-turn="local"]')
+    page.click('[data-get="qwen35-9b"]')
+    expect(page.locator('[data-model="qwen35-9b"]')).to_contain_text("Installing what runs it")
+    assert [body["start_after_install"]["filename"] for body in posts] == ["Qwen3.5-9B-Q4_K_M.gguf"]
+    local.update(status="downloading", runtime_status="ok", download_progress=0.21)
+    expect(page.locator('[data-model="qwen35-9b"]')).to_contain_text("1.2 of 5.7 GB", timeout=15_000)
+    page.screenshot(path=str(evidence / f"downloading-{size[0]}.png"), animations="disabled")
+    _fits(page)
+    page.click("#next-btn")
+    expect(page.locator('.wizard-step[data-step="skills"]')).to_have_attribute("aria-current", "step")
+    page.click("#back-btn")
+    local.update(status="ready", download_progress=None)
+    expect(page.locator(".step-title")).to_have_text("You’re in.", timeout=15_000)
+    page.screenshot(path=str(evidence / f"ready-{size[0]}.png"), animations="disabled")
+    _fits(page)
 
 
 def test_accounts_that_could_not_be_read_are_said_once_with_try_again(wizard, tmp_path):
-    """A failed read says so in the note above the rows, with Try again in reach on a phone too; a first launch, whose engine
-    nobody has started, reports no failed check. Fictitious values."""
+    """A failed read says so over the helpers, with Try again; the first face, where nobody has pressed anything, reports
+    nothing. Fictitious values."""
     from playwright.sync_api import expect
     evidence = diagnostic_directory(tmp_path / "frames", "unread-accounts", publish=True)
     page, status = wizard["page"], wizard["fixture"]["status"]
     answered = dict(status["reads"])
-    status["reads"] = dict.fromkeys(answered, "not_read")
-    status["daemon"] = {"state": "not_provisioned", "runtime": {"state": "missing"}}
-    page = _open(wizard, SETUP_WINDOW)
-    note, again = page.locator("#agents-status-note"), page.locator("#agents-retry")
-    expect(note).to_contain_text("were not read for this view")
-    expect(again).to_be_hidden()
-    assert "could not be" not in page.locator("#agents-accounts").inner_text()
-    page.screenshot(path=str(evidence / "first-launch.png"), animations="disabled")
-    status["daemon"] = {"state": "running", "engine_version": "fixture", "runtime": {"state": "ready"}}
     status["reads"] = {**answered, "accounts": "failed"}
     status["facets"] = {"accounts": {"observed_at": None, "stale": False, "error": "daemon_unreachable"}}
-    page.reload()
+    page = _open(wizard, SETUP_WINDOW)
+    assert "could not be" not in page.locator(".sheet-body").inner_text()
+    page = _key_in(page)
+    note, again = page.locator("#agents-status-note"), page.locator("#agents-retry")
     expect(note).to_contain_text("could not be read (daemon_unreachable)")
-    expect(again).to_be_visible()
-    for size in (SETUP_WINDOW, PHONE):
-        page.set_viewport_size(dict(zip(("width", "height"), size)))
-        page.evaluate("window.scrollTo(0, 0)")
-        page.wait_for_function(CLEAR, arg=["#agents-retry"])
-        assert page.locator("#agents-accounts").inner_text().count("could not be") == 1
-        page.screenshot(path=str(evidence / f"unread-{size[0]}.png"), animations="disabled")
+    page.screenshot(path=str(evidence / "unread.png"), animations="disabled")
+    _fits(page)
     status["reads"] = answered
     status.pop("facets")
     again.click()
-    expect(page.locator('[data-agent-family="codex"] .agent-family-status')).to_have_text("No account connected")
     expect(page.locator("#agents-status-row")).to_be_hidden()
 
 
@@ -483,7 +475,7 @@ def test_login_steps_copy_codes_without_reporting_private_i18n_keys(wizard, tmp_
             value: { writeText: async text => { window.loginCopied = text; } } });
     }""")
 
-    connect = page.locator(f'[data-agent-connect="codex"][data-agent-profile="{requested}"]')
+    connect = page.locator(GPT)
     card = page.locator("#agents-login-host [data-login-card]")
     connect.click()
     expect(card.locator("h4")).to_contain_text(other)
@@ -519,19 +511,20 @@ def test_login_steps_copy_codes_without_reporting_private_i18n_keys(wizard, tmp_
     card.locator("[data-login-dismiss]").click()
     expect(card).to_have_count(0)
     connect.click()
-    expect(card.locator("h4")).to_contain_text(requested)
     expect(card.locator("[data-login-engine-toggle]")).to_have_count(0)
     expect(card.locator("[data-device-code]")).to_have_text(ordinary_code)
-    card.locator("[data-copy-device-code]").click()
+    page.evaluate("window.open = url => { window.loginOpened = url; }")
+    card.locator("[data-open-signin]").click()  # one press takes the code along and opens the page
     page.wait_for_function("code => window.loginCopied === code", arg=ordinary_code)
 
+    assert page.evaluate("window.loginOpened") == LOGIN["codex"]["verificationUrl"]
     misses = page.evaluate("""async () => {
         const i18n = await import('/onboarding/static/modules/i18n.js');
         i18n.translateNow(document.querySelector('#agents-login-host'));
         while (i18n.pendingMisses().length) await i18n.flushMisses();
         return window.loginMisses;
     }""")
-    assert any(item["key"] == "Open sign-in link" for item in misses), "the overlay collected real chrome"
+    assert any(item["key"] == "Sign in without a code" for item in misses), "the overlay collected real chrome"
     for private_value in (other, requested, detail, followed_code, ordinary_code):
         assert private_value not in json.dumps(misses)
 
@@ -566,22 +559,21 @@ def test_a_stopped_engine_is_asked_nothing_until_the_owner_starts_it_to_list_pro
 
     page.route("**/api/claudexor/maintenance/harnesses**", inventory)
     page.route("**/api/claudexor/wake", wake)
-    page = _open(wizard, SETUP_WINDOW)
+    page = _key_in(_open(wizard, SETUP_WINDOW))
     line = page.locator("[data-programs-unknown]")
     expect(line).to_contain_text("If a program is missing, Connect tries to install it first.")
     expect(line.locator('[data-program-action="find"]')).to_have_text("Show programs to install (starts the agent daemon)")
     page.screenshot(path=str(evidence / "stopped-engine.png"), animations="disabled")
-    assert _in_view(page, '[data-programs-unknown] [data-program-action="find"]')
     assert page.locator(".harness-model-program").count() == 0
-    assert "Not installed" not in page.locator("#agents-accounts").inner_text()
+    assert "Not on this" not in page.locator("#agents-family-list").inner_text()
     assert asked == [] and woke == [], "showing the step asks and starts nothing"
-    _assert_way_forward(_facts(page))
+    _fits(page)
     line.locator('[data-program-action="find"]').click()
     expect(line).to_contain_text("Could not start the agent daemon: fixture_unavailable: The engine could not start.")
     page.screenshot(path=str(evidence / "stopped-engine-refused.png"), animations="disabled")
     line.locator('[data-program-action="find"]').click()
     row = page.locator('[data-agent-family="agy"]')
-    expect(row.locator(".agent-family-status")).to_have_text("Not installed where Claudexor runs")
+    expect(row.locator(".agent-family-status")).to_have_text("Does tasks · Not on this computer yet")
     expect(row.locator("[data-agent-connect]")).to_have_text("Install & connect")
     expect(page.locator('.agent-other-programs [data-program="opencode"] [data-program-action="install"]')).to_have_text("Install")
     expect(page.locator("[data-programs-unknown]")).to_have_count(0)
@@ -589,45 +581,10 @@ def test_a_stopped_engine_is_asked_nothing_until_the_owner_starts_it_to_list_pro
     assert woke == ["POST", "POST"] and asked, (woke, asked)
 
 
-@pytest.mark.parametrize("size", [SETUP_WINDOW, PHONE], ids=["setup-window", "phone"])
-def test_an_update_the_engine_never_received_keeps_its_reason_and_offers_update_again(wizard, size, tmp_path):
-    """The engine could not be acquired for the press (``acceptance=not_submitted``): the reason stays beside Update,
-    a new press, through a visit to Models and back; the second press is sent."""
-    evidence = diagnostic_directory(tmp_path / "frames", "program-line", publish=True)
-    page = wizard["page"]
-    _serve_programs(page, [])
-    posts = []
-
-    def create(route):
-        posts.append(route.request.headers.get("idempotency-key"))
-        if len(posts) == 1:
-            route.fulfill(status=503, json={"error": {"code": "engine_unavailable", "message": "Engine temporarily busy",
-                                                       "context": {"acceptance": "not_submitted", "scope": "this_attempt"}}})
-        else:
-            route.fulfill(json={"id": "fixture-op", "harness": "codex", "state": "queued"})
-    page.route("**/api/claudexor/maintenance/operations", create)
-    page = _open(wizard, size, connected=True)
-    page.click(f"{PROGRAM_LINE} [data-program-action]")
-    page.wait_for_function(f"() => document.querySelector('{PROGRAM_LINE}')?.textContent.includes('Update not started')")
-    page.click("#next-btn")
-    page.wait_for_selector('[data-model-role-group="light"]')
-    page.click("#back-btn")
-    page.wait_for_selector(PROGRAM_LINE)
-    page.screenshot(path=str(evidence / f"not-submitted-{size[0]}x{size[1]}.png"), animations="disabled")
-    line = page.locator(PROGRAM_LINE)
-    assert "Update not started: Engine temporarily busy" in line.inner_text()
-    button = line.locator('[data-program-action="latest"]')
-    assert button.is_enabled() and button.inner_text() == "Update"
-    assert line.locator('[data-program-action="rejoin"]').count() == 0
-    button.click()
-    page.wait_for_function(f"() => document.querySelector('{PROGRAM_LINE}')?.textContent.includes('Update queued')")
-    assert len(posts) == 2 and posts[0] != posts[1], posts
-
-
-def test_a_line_arriving_for_one_family_keeps_focus_on_another(wizard, tmp_path):
+def test_a_line_arriving_for_one_family_keeps_focus_on_another(wizard):
     page = wizard["page"]
     held = []
-    unread = {**OLD_PROGRAM, "newest": {"status": "not_read", "source": None}, "updateAvailable": "cannot_tell"}
+    unread = {**OLD_PROGRAM, "harness": "cursor", "newest": {"status": "not_read", "source": None}, "updateAvailable": "cannot_tell"}
 
     def answer(route):
         if "checkLatest=true" in route.request.url:
@@ -635,63 +592,26 @@ def test_a_line_arriving_for_one_family_keeps_focus_on_another(wizard, tmp_path)
         else:
             route.fulfill(json={"observedAt": "2026-11-20T00:00:00Z", "harnesses": [unread]})
     page.route("**/api/claudexor/maintenance/harnesses**", answer)
-    _serve_login(page, "claude")
-    page = _open(wizard, SETUP_WINDOW, connected=True)
+    waiting = {"job_id": "fixture-login", "job": {"state": "waiting_for_input", "phase": "awaiting_user", "harness": "claude"},
+               "sequence": 1, "cursor": "fixture", "deviceCode": LOGIN["claude"]}
+    page.route("**/api/claudexor/login**", lambda route: route.fulfill(json=waiting))
+    page = _in(_open(wizard, SETUP_WINDOW, connected=True))
     for _ in range(100):
         if held:
             break
         page.wait_for_timeout(50)
     assert held, "the newest-release read is outstanding"
     page.focus('[data-agent-connect="claude"]')
-    held[0].fulfill(json={"observedAt": "2026-11-20T00:00:00Z", "harnesses": [OLD_PROGRAM]})
-    page.wait_for_selector(PROGRAM_LINE)
+    for route in held:
+        route.fulfill(json={"observedAt": "2026-11-20T00:00:00Z", "harnesses": [{**OLD_PROGRAM, "harness": "cursor"}]})
+    line = page.locator('[data-agent-family="cursor"] .harness-model-program')
+    line.wait_for()
+    assert line.inner_text().split() == ["Program", "0.50.0", "·", "0.60.0", "available", "Update"]
     assert page.evaluate("() => document.activeElement?.dataset.agentConnect") == "claude"
-    page.keyboard.press("Enter")  # still Claude's Connect: its sign-in opens
+    page.keyboard.press("Enter")  # still Claude's Connect: its sign-in opens under its row, what is typed there stays
     page.wait_for_selector("[data-open-signin]")
-
-
-@pytest.mark.parametrize("scene, size, harness, keys", [
-    ("phone", (390, 640), None, False),
-    ("short", (980, 500), None, False),
-    ("keys-open", SETUP_WINDOW, None, True),
-    ("codex-sign-in", SETUP_WINDOW, "codex", False),
-    ("claude-sign-in-phone", PHONE, "claude", False),
-])
-def test_a_taller_state_scrolls_under_the_way_forward(wizard, scene, size, harness, keys, tmp_path):
-    evidence = diagnostic_directory(tmp_path / "frames", "scrolls", publish=True)
-    page = wizard["page"]
-    if harness:
-        _serve_login(page, harness)
-    page = _open(wizard, size)
-    if keys:
-        page.locator('[data-collapse="api-access"] > summary').click()
-        page.locator("#openrouter-key").wait_for()
-    if harness:
-        page.click(f'[data-agent-connect="{harness}"]')
-        page.wait_for_selector("[data-open-signin]")
-    page.evaluate("() => { document.activeElement?.blur?.(); window.scrollTo(0, 0); }")
-    facts = _facts(page)
-    page.screenshot(path=str(evidence / f"{scene}-top.png"), animations="disabled")
-    assert facts["overflow"] > 0, "this state is taller than the window"
-    _assert_way_forward(facts)
-    assert facts["reason"]["inView"] and facts["reasonInFooter"]
-    # The warning stands before any connection, above the sign-in that a Connect opens.
-    limits = page.locator(".agent-limits-note")
-    assert limits.inner_text() == WARNING
-    if harness:
-        assert limits.bounding_box()["y"] < page.locator("[data-open-signin]").bounding_box()["y"]
-    # A real wheel to the end: the actions stay, and the whole sign-in card can be read and used.
-    page.mouse.move(size[0] / 2, size[1] / 2)
-    page.mouse.wheel(0, facts["overflow"] + 200)
-    page.wait_for_function("() => { const se = document.scrollingElement; return se.scrollTop + se.clientHeight >= se.scrollHeight - 1; }")
-    page.screenshot(path=str(evidence / f"{scene}-end.png"), animations="disabled")
-    _assert_way_forward(_facts(page))
-    controls = ["[data-open-signin]", "[data-copy-signin-link]", "[data-login-dismiss]"] if harness else []
-    controls += ["[data-device-code]", "[data-copy-device-code]"] if harness == "codex" else ["[data-login-code-input]"] if harness == "claude" else []
-    for selector in controls:
-        control = page.locator(selector)
-        control.scroll_into_view_if_needed()
-        box, footer = control.bounding_box(), page.locator(".wizard-footer").bounding_box()
-        assert box["y"] + box["height"] <= footer["y"] + 1, (selector, box, footer)
-    _assert_way_forward(_facts(page))
-    assert not page.locator(".wizard-badge").count()
+    page.fill("[data-login-code-input]", "typed-by-hand")
+    page.wait_for_timeout(1500)
+    assert page.locator("[data-login-code-input]").input_value() == "typed-by-hand"
+    page.click("[data-agent-cancel]")
+    page.wait_for_selector('[data-agent-connect="claude"]')

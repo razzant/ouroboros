@@ -138,7 +138,7 @@ export function sheetLoginHtml(active, { name, inApp = false, inline = false, re
         || !['progress', 'device', 'error'].includes(face) || !['', 'failure', 'unconfirmed', 'success'].includes(kind)) return '';
     const card = ({ title = '', copy = '', skip = false, alert = false, act = '' }) => `<div class="signin-card" data-login-card${alert ? ' role="alert"' : ''}>${
         alert && !inline ? `<span class="signin-alert">${fluentIcon('warning', 22)}</span>` : ''}${
-        inline ? '' : `<h2 class="step-title" data-i18n-fmt>${escapeHtml(title)}</h2>`}${
+        inline ? '' : `<h2 class="step-title" tabindex="-1" data-i18n-fmt>${escapeHtml(title)}</h2>`}${
         copy ? `<p class="step-copy"${skip ? ' data-i18n-skip' : ' data-i18n-fmt'}>${escapeHtml(copy)}</p>` : ''}<div class="sheet-act">${act}</div></div>`;
     const big = inline ? '' : ' sheet-big';
     const press = (words, attribute, { primary = false, icon = '' } = {}) => `<button type="button" class="btn ${primary ? 'btn-primary' : 'btn-default'}${big}" ${attribute}>${icon}<span>${words}</span></button>`;

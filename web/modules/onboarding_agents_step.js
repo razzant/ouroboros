@@ -393,7 +393,7 @@ function familyRowHtml({ harness, label, status, connected, press, waits = '', b
     const end = waits ? `<button type="button" class="btn btn-ghost" data-agent-cancel${busy ? ' disabled' : ''}>Cancel</button>`
         : connected ? readyHtml('Signed in')
             : !unsupported && !press.withheld ? `${accounts}<button type="button" class="btn btn-default"${accounts && !picked && !newAccount ? ' disabled' : ''} data-agent-connect="${escapeHtml(harness)}"${newAccount ? ' data-agent-new' : ''}${profile ? ` data-agent-profile="${escapeHtml(profile)}"` : ''}>${escapeHtml(action)}</button>` : '';
-    return `<div class="sheet-row agent-family-row" data-agent-family="${escapeHtml(harness)}">
+    return `<div class="sheet-row agent-family-row" data-agent-family="${escapeHtml(harness)}"${accounts ? ' data-choice' : ''}>
         <span class="signin-words"><b class="agent-family-name" data-i18n-skip>${escapeHtml(label)}</b>
         ${waits ? waitHtml(waits) : `<small class="agent-family-status" data-tone="${escapeHtml(fact ? status.tone : 'muted')}" data-i18n-fmt>${escapeHtml(saidMetaParts([work, fact]))}</small>`}${program}</span>${end}</div>`;
 }
