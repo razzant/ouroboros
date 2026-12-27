@@ -16,7 +16,7 @@ from ouroboros.composer_cognition import (
     normalize_model_choice, request_project_id, update_project_cognition, update_project_model_choice_with_processing,
     update_project_processing_choice,
 )
-from ouroboros.gateway._helpers import request_drive_root, request_json_or
+from ouroboros.gateway._helpers import request_drive_root, request_json_or, request_profile_scope
 from ouroboros.gateway.owner_settings import (
     BindingRefused,
     _owner_audit,
@@ -28,6 +28,7 @@ from ouroboros.gateway.owner_settings import (
     unsaved_error,
 )
 from ouroboros.provider_connections import api_connection_for_model as _api_connection
+from ouroboros.room_choices import RoomProfileChanged, UnreadableRoomChoices
 from ouroboros.settings_scales import EFFORT_FORMAT_KEY, EFFORT_RANGE_KEYS, EFFORT_SCALE, effort_range, effort_rank
 
 # The body's fields, in the order of ``EFFORT_RANGE_KEYS`` (min, recommended = TASK, max).
@@ -49,6 +50,7 @@ def owner_composer_routes() -> list[Route]:
         Route("/api/owner/subagents-mode", endpoint=api_owner_subagents_mode, methods=["POST"]),
         Route("/api/owner/chat-model", endpoint=api_owner_chat_model, methods=["POST"]),
         Route("/api/owner/chat-processing", endpoint=api_owner_chat_processing, methods=["POST"]),
+        Route("/api/owner/chat-processing/batch", endpoint=api_owner_chat_processing_batch, methods=["POST"]),
         *model_routing_routes(),
     ]
 
@@ -284,6 +286,12 @@ def _scope_refusal(body: dict, project_id: str) -> str:
     return "" if body.get("scope") == MAIN_CHAT_SCOPE else STALE_COMPOSER
 
 
+def _room_choice_refusal(exc: ValueError) -> JSONResponse:
+    if isinstance(exc, UnreadableRoomChoices):
+        return unsaved_error(str(exc), 409, code="project_choices_unreadable")
+    return unsaved_error(str(exc), 404, code="project_unavailable")
+
+
 def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
     from ouroboros.remote_recipients import current_answer
     from ouroboros.tools.vision_media_recipient import own_recipient
@@ -320,7 +328,7 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
                 previous, choice, room_tier, room_tier_copied = update_project_model_choice_with_processing(
                     request_drive_root(request), project_id, choice)
             except ValueError as exc:
-                return unsaved_error(str(exc), 404, code="project_unavailable")
+                return _room_choice_refusal(exc)
         else:
             previous, choice, room_tier = _write_main_chat_model_with_processing(request, choice, routing_revision=revision)
             room_tier_copied = False
@@ -377,13 +385,51 @@ def _api_owner_chat_processing_sync(request: Request, body: Any) -> JSONResponse
                 except ChatRouteUnconfirmed:
                     raise
                 except ValueError as exc:
-                    return unsaved_error(str(exc), 404, code="project_unavailable")
+                    return _room_choice_refusal(exc)
             else:
                 previous, tier = write_main_chat_processing(request, tier, confirmed=asked)
     except ChatRouteUnconfirmed as exc:
         return unsaved_error(str(exc), 409, code="settings_changed_elsewhere")
     result = {"ok": True, "project_id": project_id, "processing_choice": tier, "previous_processing_choice": previous}
     _owner_audit(request, "chat_processing", result)
+    return JSONResponse(result)
+
+
+async def api_owner_chat_processing_batch(request: Request) -> JSONResponse:
+    """Use a distinct route: a server with only the single-room writer must never accept a batch."""
+    from ouroboros.gateway._helpers import run_sync_to_completion
+    from ouroboros.gateway.onboarding_host import _reset_interrupted_response
+
+    if (refusal := _reset_interrupted_response(request, settings_write=True)) is not None:
+        return refusal
+    return await run_sync_to_completion(_chat_processing_batch, request, await request_json_or(request, {}))
+
+
+def _chat_processing_batch(request: Request, body: Any) -> JSONResponse:
+    from ouroboros.composer_cognition import project_processing_batch
+    from ouroboros.gateway._helpers import json_error
+    from ouroboros.gateway.client_contracts import OwnerChatProcessingBatchRequest
+    from ouroboros.gateway.schema import validate_ingress
+    from ouroboros.settings_integrity import SettingsIntegrityError
+
+    if errors := validate_ingress(body, OwnerChatProcessingBatchRequest):
+        return unsaved_error(errors[0], 400, code="chat_processing_invalid")
+    profile = request_profile_scope(request)
+    try:
+        result = project_processing_batch(request_drive_root(request), body, profile_scope=profile)
+    except RoomProfileChanged as exc:
+        return unsaved_error(str(exc), 409, code="profile_scope_changed" if profile else "profile_scope_unavailable")
+    except SettingsIntegrityError as exc:
+        return unsaved_error(str(exc), 409, code="settings_snapshot_immutable")
+    except UnreadableRoomChoices as exc:
+        return _room_choice_refusal(exc)
+    except ValueError as exc:
+        return unsaved_error(str(exc), 400, code="chat_processing_invalid")
+    except OSError:
+        return json_error("Could not confirm the Project choices. Read them again.", 503,
+                          code="project_choices_unconfirmed", saved=None)
+    if result.get("updated_count"):
+        _owner_audit(request, "chat_processing_batch", {"operation": body["action"], **result})
     return JSONResponse(result)
 
 

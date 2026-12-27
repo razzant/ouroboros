@@ -377,13 +377,17 @@ def test_room_migration_guards_wrong_root_unreadable_settings_and_write_prologue
 
     # Recovery via write prologue: if startup migration had not stamped yet, save_settings migrates rooms first.
     config.SETTINGS_PATH.write_text(json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "economy"}), encoding="utf-8")
-    row = projects.create_project(isolated_runtime, "pending-room", origin="owner_ui")
-    composer_cognition.update_project_processing_choice(isolated_runtime, row["id"], "")
+    for pid in ("pending-room", "chose-model"):
+        projects.create_project(isolated_runtime, pid, origin="owner_ui", settings={"OUROBOROS_MODEL": MAIN_MODEL})
+    composer_cognition.update_project_model_choice(isolated_runtime, "chose-model", {"kind": "model", "model": OTHER_MODEL})
+    projects.create_project(isolated_runtime, "cleared", origin="owner_ui")
+    composer_cognition.update_project_processing_choice(isolated_runtime, "cleared", "")
     assert not watermarks(isolated_runtime).get("retired_global_processing_rooms_v1")
     config.save_settings({**config.load_settings(), "OWNER_NOTE": "triggers-prologue"})
     assert watermarks(isolated_runtime).get("retired_global_processing_rooms_v1") == 1
-    migrated_row = projects.get_project(isolated_runtime, row["id"])
-    assert migrated_row["processing_choice"] == "economy"
+    for pid in ("pending-room", "chose-model"):
+        assert projects.get_project(isolated_runtime, pid)["processing_choice"] == "economy"
+    assert not projects.get_project(isolated_runtime, "cleared").get("processing_choice")
 
 
 def test_main_chat_explicit_tier_seed_drops_on_room_model_switch_and_summary_projects_copied(isolated_runtime):  # noqa: F811

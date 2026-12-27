@@ -4,12 +4,14 @@ for the content hash the returning token was issued for. Core names no skill, an
 Place's message tool and the ``presence`` grant). The bundled ``desktop_agents`` skill is the one such release."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import importlib
 import json
 import shutil
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -587,6 +589,96 @@ def test_grant_rechecks_controls_after_wait_for_unchanged_revisions(tmp_path, mo
 
     monkeypatch.setattr(task_store, "_control_revisions", waited)
     assert late.letter_source_state(tmp_path, ref) == "gone"
+
+
+@pytest.mark.parametrize(("carrier", "delayed"), [
+    *((name, late) for name in ("binding", "parent", "task", "") for late in (False, True)),
+    ("tightened", True), ("extended", True),
+])
+def test_a_source_deadline_passed_since_its_check_stops_the_watchers_yes(tmp_path, monkeypatch, carrier, delayed):
+    """From the plugin's own ``origin`` to the socket: the earliest hard deadline (the call's, an ancestor's
+    or the work's own) can pass after the final source read, even when the watcher checked twice."""
+    from ouroboros import deadline_utils, store_access
+
+    parent, task = "abcd1122", "abcd3344"
+    now = datetime.now(timezone.utc)
+    clock = [now]
+    first = "parent" if carrier == "extended" else carrier
+    due = {name: {"deadline_at": (now + timedelta(minutes=1 if name == first else 60)).isoformat()}
+           for name in ("binding", "parent", "task")}
+    _project_work(tmp_path, parent)
+    ref = _reference(tmp_path, parent)
+    path = late._binding_path(tmp_path, late._report_id(ref))
+    path.write_text(json.dumps({**json.loads(path.read_text()), "task_id": task, **due["binding"]}))
+    write_task_result(tmp_path, parent, "running", task_contract=due["parent"])
+    _work(tmp_path, task, parent_task_id=parent, root_task_id=parent, task_contract=due["task"])
+
+    lines, logged, tasks = [], threading.Event(), {}
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("OUROBOROS_EXTENSION_PROCESS_CHILD", raising=False)
+    _plugin(monkeypatch).register(SimpleNamespace(
+        get_runtime_info=lambda: {"data_dir": str(tmp_path)}, get_state_dir=lambda: tmp_path / "skill-state",
+        log=lambda level, message, **_: (lines.append(message), logged.set()), register_tool=lambda *_, **__: None,
+        register_supervised_task=lambda name, run, **_: tasks.update({name: run})))
+    service = tasks["reply_watcher"].__self__  # its listener alone: a whole run would tend other programs' settings
+    authority = importlib.import_module("desktop_agents.lib.authority")
+    elapsed = [0.0]
+    moved = SimpleNamespace(monotonic=lambda: 100.0 + elapsed[0])
+    monkeypatch.setattr(authority, "time", moved)
+    monkeypatch.setattr(store_access, "time", moved)
+    monkeypatch.setattr(service, "admitted", lambda: True)  # no copy is installed here
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: clock[0])
+    service._live.set()
+    service._open_epoch(service._live)
+    letter = service.outbox.begin(program="antigravity", session_id=SID, authority_epoch=service.epoch,
+                                  expires_at="2999-01-01T00:00:00+00:00", call_ref=ref)
+    request = {"op": "grant", "kind": "sidecar", "protocol": authority.antigravity.SIDECAR_PROTOCOL,
+               "epoch": service.epoch, "session_id": SID, "corr_id": letter["corr_id"]}
+    reads, committed = [], []
+    read, commit = late.current_source, service.outbox.transition
+
+    def counted(root, binding, **kwargs):
+        reads.append(binding["task_id"])
+        return read(root, binding, **kwargs)
+
+    def after_commit(*args, **kwargs):
+        committed.append(commit(*args, **kwargs))
+        if carrier in ("extended", "tightened"):
+            minutes = 60 if carrier == "extended" else 1
+            write_task_result(tmp_path, parent, "running", task_contract={
+                "deadline_at": (now + timedelta(minutes=minutes)).isoformat()})
+        if delayed:
+            elapsed[0] = 2.6
+        else:
+            clock[0] = now + timedelta(minutes=1)
+        return committed[-1]
+
+    def registered(_):
+        if delayed and committed:  # the second check has read the work but has not yet returned to the listener
+            clock[0] = now + timedelta(minutes=1)
+        return True
+
+    monkeypatch.setattr(late, "current_source", counted)
+    monkeypatch.setattr(service.outbox, "transition", after_commit)
+    monkeypatch.setattr(authority.connect, "sidecar_registered", registered)
+
+    async def ask():
+        server = await service._serve_authority()
+        service._publish()
+        try:
+            answer = await asyncio.to_thread(authority.fence.ask, service.state_dir, request)
+            assert await asyncio.to_thread(logged.wait, 10)
+            return answer
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    answer = asyncio.run(ask())
+    assert answer["ok"] is (carrier == "")
+    assert reads == [task] * (2 if delayed else 1) and len(committed) == 1 and committed[0]["granted_at"]
+    assert service.outbox.get(letter["corr_id"]) == committed[0]  # nothing was written after the grant
+    line, = (text for text in lines if text.startswith("desktop grant"))
+    assert f"outcome={'gone' if carrier else 'granted'} " in line and ("recheck" in line) is delayed
 
 
 @pytest.mark.parametrize("during", ["address", "fence", "no_ref_room"])
