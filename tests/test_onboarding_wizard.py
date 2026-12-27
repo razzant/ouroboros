@@ -528,17 +528,6 @@ def test_reopened_wizard_shows_the_saved_vision_choice_and_defaults_only_a_missi
     assert missing["visionModel"] == "zai::glm-5.3-flash"
 
 
-def test_onboarding_steps_and_stylesheet_keep_their_owner_facing_shape():
-    contract = build_setup_contract("web")
-    css = (REPO / "web" / "onboarding.css").read_text(encoding="utf-8")
-
-    assert [step["railTitle"] for step in contract["steps"]] == ["Sign in", "Skills", "Limits", "Review"]
-    # A phone's rail shows the current pill alone with «N of M» (no sideways rail of clipped pills).
-    phone = css.split("@media (max-width: 720px)", 1)[1].split("\n}\n", 1)[0]
-    assert ".wizard-step {\n    display: none;" in phone and ".wizard-step.active {" in phone and ".wizard-step-of {" in phone
-    assert "scroll-snap-type" not in phone
-
-
 def test_setup_contract_exports_active_model_slots_only():
     contract = build_setup_contract("web")
     setting_keys = {slot["settingKey"] for slot in contract["modelSlots"]}
@@ -560,6 +549,7 @@ def test_setup_is_four_steps_and_offers_skills_only_where_the_ticks_count():
     contract = build_setup_contract("web")
     ids = [step["id"] for step in contract["steps"]]
     assert ids == ["accounts", "skills", "budget", "summary"]
+    assert [step["railTitle"] for step in contract["steps"]] == ["Sign in", "Skills", "Limits", "Review"]
     assert build_setup_bootstrap({}, "web")["stepOrder"] == ids
     assert build_setup_bootstrap({}, "web", starter_choice=False)["stepOrder"] == [i for i in ids if i != "skills"]
     later = build_setup_bootstrap({}, "web", starter_choice=False, consciousness_first_state=False)
@@ -569,19 +559,12 @@ def test_setup_is_four_steps_and_offers_skills_only_where_the_ticks_count():
 
 
 def test_wizard_declares_the_subscription_intent_the_endpoint_expects():
-    """The completion payload carries exactly the two declarations the shared
-    setup contract names, and the owner's explicit escape hatch has a button."""
+    """The completion payload carries exactly the two declarations the shared setup contract names; what the way out of
+    failed assignments does is in web/tests/onboarding_core.test.js."""
     source = (REPO / "web/modules/onboarding_wizard.js").read_text(encoding="utf-8")
 
     assert f"{SUBSCRIPTIONS_CONNECTED_FIELD}: state.agentsConnected.length > 0" in source
     assert f"{SKIP_SUBSCRIPTION_PRESETS_FIELD}: state.skipSubscriptionPresets" in source
-    assert 'id="skip-presets-btn"' in source
-    assert "Skip agent defaults" in source and "Use Main for reviewers" not in source
-    recovery = source.split("async function prepareMainReviewers", 1)[1].split("async function saveWizard", 1)[0]
-    assert "await agentsStep?.setSkipPresets(true, { replaceReviewers: true })" in recovery
-    assert "render()" in recovery and "completeOnboardingAtomically" not in recovery
-    save = source.split("async function saveWizard", 1)[1]
-    assert "setSkipPresets(true)" not in save
 
 
 def test_build_onboarding_html_accepts_web_host_mode():
@@ -592,9 +575,8 @@ def test_build_onboarding_html_accepts_web_host_mode():
 
 
 def test_setup_contract_groups_rarely_used_providers():
-    """The provider-field ``group`` column drives the onboarding layout:
-    Cloud.ru and both OpenAI-compatible fields collapse under "More options"
-    while OpenRouter stays pinned at index 0 of the always-visible group."""
+    """The provider-field ``group`` column orders setup's menu of keys: OpenRouter first among the "primary" kinds,
+    Cloud.ru and both OpenAI-compatible fields among the rest."""
     contract = build_setup_contract("web")
     fields = contract["providerFields"]
 

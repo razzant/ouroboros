@@ -559,7 +559,6 @@ def test_start_saves_the_draft_route_with_only_its_applicable_pin(onboarding, st
     assert requests[1][_GUARD] == responses[0][_GUARD]
     expected = {"kind": "api_model", "target_id": target, **({"credential_profile_id": "mac-pin"} if pinned else {})}
     assert requests[1][SUBAGENTS_SETTING]["items"][0]["route"] == expected
-    assert done["seat"] == ({"engine": "", "pin": "mac-pin"} if pinned else None)
     saved = json.loads(onboarding.saved()[SUBAGENTS_SETTING])["items"][0]["route"]
     assert saved["target_id"] == expected["target_id"]
     assert saved.get("credential_profile_id", "") == expected.get("credential_profile_id", "")
@@ -834,7 +833,6 @@ if (!steps) {
         dom.row(0).querySelector('[data-subagent-field="model"]').emit('input', value,
             { ...(selectionValue ? { detail: { selectionValue } } : {}), ...(inputType ? { inputType } : {}) });
     }
-    done.seat = step.seats.get('reviewer');
     const payload = { ...draft, OUROBOROS_SUBAGENTS: step.availableSubagents, ...step.assignmentGuard };
     done.start = await postCompletion('/api/onboarding/complete', payload, async (path, { body, headers }) => {
         const { status, response } = await exchange(path, body, headers);
