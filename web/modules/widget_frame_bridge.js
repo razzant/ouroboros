@@ -45,6 +45,9 @@ function ouroWidgetFrameBridge(config) {
     const post = (message) => port.postMessage({ ...message, nonce });
     let resolveReady = () => {};
     const ready = new Promise((resolve) => { resolveReady = resolve; });
+    // The object the message's card carries for this widget, or null (the Widgets page, a card without one).
+    let resolveInput = () => {};
+    const input = new Promise((resolve) => { resolveInput = resolve; });
     const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
     const onDispose = (fn) => {
         if (typeof fn !== 'function') return;
@@ -112,6 +115,8 @@ function ouroWidgetFrameBridge(config) {
         if (msg.type === 'ouro-widget-ready') {
             // A route page learns its skill's route prefix here; resourceUrl maps absolute route URLs from then on.
             if (route && typeof msg.routeBase === 'string') routeBase = msg.routeBase;
+            // The tag, not the prototype: the value comes from the parent's realm.
+            resolveInput(Object.prototype.toString.call(msg.input) === '[object Object]' ? msg.input : null);
             resolveReady(true);
             return;
         }
@@ -389,7 +394,7 @@ function ouroWidgetFrameBridge(config) {
         return parsed.href;
     };
     window.OuroborosWidget = { fetch: request, onEvent, onTheme, download, openExternal: (url) => openExternal(url),
-        resourceBase, resourceUrl, ready };
+        resourceBase, resourceUrl, input, ready };
     // The proof the parent checks: a module frame's nonce lives only in its srcdoc; a route page's lease lives only
     // in its own URL path, which neither a redirect nor a navigation carries to another document.
     window.parent.postMessage({ type: 'ouro-widget-hello', ...(route ? { lease } : { nonce }) }, '*', [channel.port2]);
