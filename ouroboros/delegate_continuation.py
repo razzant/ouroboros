@@ -179,7 +179,7 @@ _UNDECIDED_OFFERS = frozenset({"execution_budget_unknown", "deadline_unknown", "
 
 
 def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable_handles=(),
-                      every_offer: bool = False, ownership: Any = None, workspace_only: bool = False) -> bool:
+                      every_offer: bool = False, ownership: Any = None) -> bool:
     """Retain a registration until its owner line and every root's Continue offer end.
 
     Each root of the recorded Continue chain (the original root and every
@@ -197,14 +197,12 @@ def still_continuable(drive: Any, entry: Any, live_task_ids=None, *, recoverable
     reads validate retry and Continue edges; missing/changed evidence keeps the
     registration. A caller rechecking under the queue lock passes the signed
     reads its unlocked check prepared, not the earlier verdict. This observation
-    grants no continuation or execution authority. ``workspace_only`` asks for ANOTHER project's registration of the
-    run's folder: its release archives no run of this one, so an ended review never holds it, and any other run keeps
-    the ordinary task policy. A review holds only its own (``delegate_registration_policy.review_use``).
+    grants no continuation or execution authority. A review holds by ``delegate_registration_policy.review_use``.
     """
     from ouroboros.delegate_registration_policy import review_use
 
-    use = None if workspace_only else review_use(drive, entry)
-    if not entry.run_id or use == "" or workspace_only and entry.review_owned:
+    use = review_use(drive, entry)
+    if not entry.run_id or use == "":
         return False
     if ((entry.task_id, entry.run_id, entry.invocation_id) in recoverable_handles
             or (entry.task_id, entry.run_id, "") in recoverable_handles):

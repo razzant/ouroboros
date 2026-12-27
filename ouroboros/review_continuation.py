@@ -1024,8 +1024,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     from ouroboros.claudexor_daemon import ensure_owned_gateway
     from ouroboros.delegate_custody_current import run as custody_run
     from ouroboros.delegate_pending import replay_store_unproven
-    from ouroboros.delegate_registration_policy import continued_binding, engine_facts, resolve_for_start, retire_unstarted
-    from ouroboros.delegate_workspace_hold import prepare_workspace_use, start_workspace
+    from ouroboros.delegate_registration_policy import continued_binding, resolve_for_start, retire_unstarted
+    from ouroboros.delegate_workspace_hold import start_workspace
 
     stopped = custody_run(custody, str(decision["continues_run"])) if decision.get("continues_run") else None
     predecessor_store = str(getattr(stopped, "daemon_store_id", "") or "")
@@ -1049,10 +1049,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             project_id, owned_id, persistent, _, registration_resolution = resolve_for_start(
                 custody, gateway, str(scope.get("root") or ""), "", str(body.get("access") or "readonly"),
                 task_id=task_id, invocation_id=token, preparation=registry_preparation,
-                used_workspace=workspace, bound_project_id=bound_project, bound_resolution=bound_binding)
+                bound_project_id=bound_project, bound_resolution=bound_binding)
             owned = bool(owned_id)
-        elif workspace:
-            prepare_workspace_use(custody, gateway, workspace, engine_facts(gateway), token, registry_preparation)
         if native_credit_route(body.get("primaryHarness", ""), gateway):
             from ouroboros.review_substrate import continuation_payer_scope
             from ouroboros.usage_accounting import usage_scope

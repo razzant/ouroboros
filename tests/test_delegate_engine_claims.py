@@ -1303,7 +1303,7 @@ class RegistrationClaimEngine(ClaimEngine):
 
     def __init__(self, tmp_path):
         super().__init__(tmp_path)
-        self.projects, self.releases = {}, []
+        self.projects, self.releases, self.refused_releases = {}, [], 0
 
     def __call__(self, request):
         path, method = request.url.path, request.method
@@ -1329,13 +1329,16 @@ class RegistrationClaimEngine(ClaimEngine):
             receipt = {"projectId": project, "root": root, "storeId": self.store}
             if operation == "release":
                 assert method == "POST" and set(fields) == {"expectedRoot", "expectedStoreId"}
+                if any(job["state"] in ("queued", "running") and pending["job"] == job_id
+                       and pending["body"]["execution"]["workspaceRoot"] == root
+                       for job_id, job in self.commands.items() for pending in self.pending.values()):
+                    self.refused_releases += 1
+                    return httpx.Response(409, json={"code": "project_has_active_run", "message": "unfinished work"})
                 self.releases.append(project)
                 del self.projects[root]
                 return httpx.Response(200, json={**receipt, "state": "released"})
-            assert operation == "registration" and method == "GET"
-            candidate = fields.get("candidate")
-            return httpx.Response(200, json={**receipt, "state": "present",
-                **({"candidateMatch": "same" if candidate == root else "different"} if candidate else {})})
+            assert operation == "registration" and method == "GET" and set(fields) == {"expectedRoot", "expectedStoreId"}
+            return httpx.Response(200, json={**receipt, "state": "present"})
         return super().__call__(request)
 
 
@@ -1361,7 +1364,9 @@ def _shared_start_without_reply(root, engine, scope, workspace, task, key):
             wire.create(gateway, claim, request, key)
 
 
-def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle(tmp_path, monkeypatch):
+def test_claim_refusal_releases_one_registration_once_no_accepted_work_is_in_its_folder(tmp_path, monkeypatch):
+    """The creator's own unanswered claim holds its registration here; another project's running work there makes the
+    engine refuse the release; another project's START nobody accepted holds nothing on either side."""
     from ouroboros import delegate_registration_policy
     from ouroboros.task_results import write_task_result
 
@@ -1380,14 +1385,12 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
     owner = c_record(tmp_path, creator)["task_id"]
     key = current.owed_key(project, {"daemon_store_id": engine.store})
 
-    def registration_rows(expected_uses, *, released=False):
+    def registration_rows(*, released=False):
         with store.open_store(tmp_path, write=False) as view:
             duties = view.set_rows(current.OWED)
-            uses = view.set_rows(current._USES)
         assert set(duties) == (set() if released else {key})
         if not released:
             assert (duties[key]["invocation_id"], duties[key]["registration_root"]) == (creator, folder)
-        assert uses == {key + "\n" + token: {"invocation_id": token} for token in expected_uses}
         assert engine.releases == ([project] if released else [])
         assert engine.projects == ({scope: "prj-existing"} if released else {scope: "prj-existing", folder: project})
 
@@ -1398,7 +1401,8 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
         creator, "invocation_retained", "engine_claim_unsettled")
     assert engine.settle_requests[-1] == (creator, None)
     assert c_record(tmp_path, creator)["state"] == "pending"
-    registration_rows(())
+    registration_rows()
+    assert not engine.refused_releases, "its own unanswered claim holds it here: the engine is not asked"
 
     _shared_start_without_reply(tmp_path, engine, scope, folder, "live-owner", "live-use")
     job = engine.accept("live-use", engine.pending["live-use"]["body"], state="running")
@@ -1408,9 +1412,10 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
     assert engine.pending[creator]["sealed"] and c_record(tmp_path, creator)["state"] == "failed_definite"
     live, = transport._held(tmp_path, "live-use")
     assert not live.settled and engine.settle_requests[-1] == ("live-use", True)
-    registration_rows(("live-use",))
+    registration_rows()
+    assert engine.refused_releases, "the engine refuses while the accepted run works in the folder"
 
-    # Once the live holder ends, only the other, still-unanswered start may hold the folder.
+    # Once that run ends, another start nobody accepted needs only the folder, which no release touches.
     _shared_start_without_reply(tmp_path, engine, scope, folder, "unknown-owner", "unknown-use")
     engine.commands[job]["state"] = "succeeded"
     write_task_result(tmp_path, "live-owner", "completed", root_task_id="live-owner")
@@ -1418,7 +1423,7 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
     assert current.run(tmp_path, live.run_id).settled
     assert engine.settle_requests[-1] == ("unknown-use", True)
     assert c_record(tmp_path, "unknown-use")["state"] == "pending"
-    registration_rows(("live-use", "unknown-use"))
+    registration_rows(released=True)
 
     write_task_result(tmp_path, "unknown-owner", "completed", root_task_id="unknown-owner")
     closed, = transport._sweep(tmp_path, engine)
@@ -1426,9 +1431,9 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
         "unknown-use", "invocation_closed", "refused")
     assert engine.settle_requests[-1] == ("unknown-use", None) and engine.pending["unknown-use"]["sealed"]
     assert custody.pending_invocations(tmp_path) == []
-    registration_rows((), released=True)
+    registration_rows(released=True)
     assert transport._sweep(tmp_path, engine) == []
-    registration_rows((), released=True)
+    registration_rows(released=True)
     [retired] = transport._rows(tmp_path, custody.PROJECT_RETIRED)
     assert (retired["project_id"], retired["removal_outcome"]) == (project, "removed")
     assert [request[0] for request in engine.creates] == [creator, "live-use", "unknown-use"]
