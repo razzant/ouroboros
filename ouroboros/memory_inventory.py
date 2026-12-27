@@ -176,7 +176,7 @@ def row_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
 
         if row.get("direction") == "in":
             meta["text_sha256"] = _text_sha256(words)
-            if facts := place_message_facts(row):  # same words alone do not make different forwards/files a repeat
+            if facts := row_provenance(row) == "place" and place_message_facts(row):  # same words, different forwards/files: no repeat
                 meta["message_facts_sha256"] = hashlib.sha256(facts.encode("utf-8")).hexdigest()
         if not note and (keys := _entry_source_identities(row)):  # a program's note is never an owner source
             meta["source_keys"] = tuple(sorted(keys))

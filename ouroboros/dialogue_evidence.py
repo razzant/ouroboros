@@ -43,6 +43,7 @@ def _row_projection(row: dict, stream: str, ordinal: int, root: Any = None, *, p
                     lineage: dict | None = None) -> dict:
     from ouroboros.dialogue_provenance import reaction_fact, reaction_note, row_author
     from ouroboros.host_notice import project_notice_skill, project_notice_words
+    from ouroboros.presence_message_facts import forwarded_by
 
     result = {key: row[key] for key in _ROW_FACTS if key in row}
     result.update(stream=stream, source_ordinal=ordinal)
@@ -64,7 +65,7 @@ def _row_projection(row: dict, stream: str, ordinal: int, root: Any = None, *, p
     if row.get("text_placeholder") is True or letter:
         result["author"] = "host"  # a file-only placeholder or a card's letter is not the owner's words
     elif stream == "mailbox" and row.get("type") != "quiz_answer":
-        result["author"] = str(row.get("provenance") or "Owner")
+        result["author"] = str(row.get("provenance") or f"{forwarded_by(row)}Owner")
     else:  # the epoch's rule needs the row's stream position; the places' owner snapshot never does
         keywords = dict(lineage or {}) if pos is not None else {"owner_accounts": (lineage or {}).get("owner_accounts")}
         result["author"] = row_author(row, pos=pos, **keywords)["label"]

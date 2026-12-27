@@ -31,6 +31,8 @@ export function ownerMessageBubble(feed, row, chatId) {
             ? 'Button pressed; no quotable text was recorded. The label is the asking task’s text.'
             : row.opening_input_kind === 'owner_card_input'
                 ? 'Card input received. Any button label is the asking task’s text, not the owner’s words.'
+            : row.opening_input_kind === 'owner_forward'
+                ? 'Forwarded message. Its words are their writer’s, not the owner’s.'
                 : 'Card answer. Any button label is the asking task’s text, not part of the answer.';
         bubble.setAttribute?.('aria-description', explanation);
         if (!bubble.title) bubble.title = explanation;

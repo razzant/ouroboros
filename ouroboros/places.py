@@ -675,6 +675,19 @@ def forwarded_message(message: Any) -> bool:
     return bool(_fields({"message": message}, "message").get("forward_origin"))
 
 
+def accepted_source(row: Any) -> Mapping[str, Any]:
+    """An inbound row, or the one a mailbox entry carries as its delivery's witness (``origin_message_row``)."""
+    row = _fields({"row": row}, "row")
+    return _fields(_fields(row, "origin_message_row"), "row") or row
+
+
+def forwarded_row(row: Any) -> bool:
+    """``forwarded_message`` of an inbound row, from a place or from my human's own door (their private bot, whose rows
+    are Main's), or of the mailbox entry that delivers it. Whose words, never who sent them."""
+    row = accepted_source(row)
+    return row.get("direction") == "in" and forwarded_message(_fields(row, "transport").get("message"))
+
+
 def owner_author(accounts: Mapping[str, Iterable[OwnerAccount]], place_id: str, actor: Any, account_id: str,
                  conversation_id: str = "", message: Any = None) -> bool:
     """A place message as my human's own words now: its actor is an account its place's connector account confirms

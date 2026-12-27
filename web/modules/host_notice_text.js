@@ -11,6 +11,10 @@
 // here. A producer that moves to a notice moves its prefixes to RETIRED_HOST_NOTICE_PREFIXES for the rows it wrote.
 import { fmt, isEnglish, sentence, tr } from './i18n.js';
 
+/** After the owner's name over a message they forwarded: whose words stand under it (`''`: its chat named nobody). */
+export const forwardedWords = (from, options) => `· ${from ? fmt('forwarded from {name}', { name: from }, undefined, options)
+    : tr('chat.forwarded', 'forwarded', 'forwarded', options)}`;
+
 /** The typed refusal shared by Talk and Calls Save (RealtimeSetupError.notice). These HTTP responses
  * can also carry arbitrary diagnostic text: only the exact host template gets offered to the dictionary. */
 export function callModelRefusal(body) {

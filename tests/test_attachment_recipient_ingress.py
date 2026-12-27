@@ -319,6 +319,9 @@ def test_an_avi_or_matroska_upload_keeps_its_file_view_and_every_door_pins_its_r
     assert private(owner, "telegram", {"text": "What happens?"}, [note], lambda: {}, None) is None
     assert private(owner, "telegram", {"image_caption": "/tmp/clip.mp4 what happens?"}, [ref], lambda: {}, None) == pin
     assert private(owner, "telegram", {"text": "/panic now"}, [ref], lambda: {}, None) is None
+    forwarded = {"message": {"forward_origin": {"type": "hidden_user", "sender_user_name": "Quiet Writer"}}}  # words, not a command
+    for transport, route in ((forwarded, pin), ({}, None)):
+        assert private(owner, "telegram", {"text": "/status", "transport": transport}, [ref], lambda: {}, None) == route
     # An addressed Reply (``work_reply``): the addressed work's own recipient.
     monkeypatch.setattr(usage_admission, "task_route", lambda task: (MODEL, False, "", False))
     work = {"id": "work-a", "metadata": {"lead": {"source": "main"}}}

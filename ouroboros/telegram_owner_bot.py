@@ -228,10 +228,10 @@ def accepted_private_attachment_route(root, skill_name, payload, refs, verify_sk
     delivery's token as it stands then: its loaded skill, or None once refused. An unverified message still reaches
     ordinary intake without a native original. A failed exact Project Reply cannot switch its recipient to Main.
     """
-    from ouroboros.owner_commands import read_command
+    from ouroboros.owner_commands import message_command
 
     words = str(payload.get("text") or payload.get("image_caption") or "")
-    if skill_name != NATIVE_SKILL or payload.get("ui_control") or read_command(words).name:
+    if skill_name != NATIVE_SKILL or payload.get("ui_control") or message_command(words, payload.get("transport")).name:
         return None
     from ouroboros.composer_cognition import accepted_room_attachment_route
 

@@ -109,9 +109,9 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
            held: List[Mapping[str, Any]], notes: Iterable[str], ends: Mapping[str, int]) -> Dict[str, Any]:
     """Facts of what was taken, read from the rows and records the write read; no verdict. ``mark_ids``: the marks it
     meets (``marks_on``), an offer's taken with it included. ``by_author`` counts
-    every speaker class; ``last_human`` the rooms whose last row taken is my human's by the owner-speech rule."""
+    every speaker class; ``last_human`` the rooms whose last row taken is my human's, their words or a forward to me."""
     classes = [(room, entry, (author := row_class(entry[1], pos=entry[2], **lineage)["author"]).get("kind"),
-                owner_speech(entry[1], author)) for room, entry in taken]
+                owner_speech(entry[1], author, forwards=True)) for room, entry in taken]
     shas, ids = {entry[0]["row_sha256"] for _room, entry in taken}, {str(found["id"]) for found in held}
     last = {room: (entry[2], owner) for room, entry, _kind, owner in sorted(classes, key=lambda each: each[1][2])}
     waiting = [room for room, (pos, owner) in sorted(last.items())
