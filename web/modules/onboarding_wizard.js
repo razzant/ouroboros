@@ -1356,6 +1356,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 restart_required: restartRequired,
                 runtime_mode: runtimeMode,
                 runtime_label: runtimeModeLabel(runtimeMode),
+                restart_offered: Boolean(result?.offeredAccess),
             }, targetOrigin);
             return;
         }
@@ -1370,14 +1371,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             });
             return;
         }
-        // PLAIN BROWSER TAB. Nothing here owns the server process, so a receipt
-        // that says a restart is required cannot be discharged by navigating —
-        // and redirecting anyway drops the owner into an app running a runtime
-        // mode DIFFERENT from the one they just chose, with nothing on screen
-        // saying so. The other two shells each show this (the overlay's restart
-        // card, the launcher's own recycle); this one used to be the only place
-        // the flag was silently thrown away.
-        if (restartRequired) {
+        // PLAIN BROWSER TAB. The main page carries out the restart a first setup is
+        // offered (onboarding_overlay.js). Without the offer navigating cannot discharge
+        // it: the owner would land in an app running another Access than the one just
+        // chose, with nothing saying so.
+        if (restartRequired && !result.offeredAccess) {
             Object.assign(state, { saving: false, completedRestartMode: runtimeMode });
             render();
             return;

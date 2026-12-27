@@ -25,6 +25,10 @@ whose answer the client lost. Readiness cannot say that: an older provider
 already passes it. The settings document names the attempt its completion write
 came from, and this process remembers how the runs it served ended
 (``recorded_attempt``, around the writer's own commit boundary).
+
+``/api/onboarding/restart`` is the one restart setup asks for by itself: a FIRST setup chose another Access than this
+process runs. The completion offers it in its answer (``FIRST_ACCESS_HEADER``), and the readiness probe repeats the
+offer beside its 204 for a page closed in the middle; it is one act, and gone for good once used or passed by.
 """
 
 from __future__ import annotations
@@ -56,6 +60,7 @@ from ouroboros.settings_setup_contract import (
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
+FIRST_ACCESS_HEADER = "X-Ouroboros-First-Access"
 
 
 def _consciousness_control(request: Request) -> "tuple[bool | None, bool]":
@@ -104,6 +109,40 @@ def _due_setup(request: Request) -> Optional[dict]:
     return None if has_startup_ready_provider(settings) else bootstrap
 
 
+def offer_first_restart(request: Request, access: str = "") -> Dict[str, str]:
+    """A finished setup's word on its restart: into ``access`` when it was the FIRST and chose another Access than runs,
+    ``""`` for any other. An interface of the owner's own at ``/`` keeps the restart card it knows."""
+    served_ui = getattr(request.app.state, "served_ui", None)
+    request.app.state.first_restart = access if served_ui is None or served_ui.selection.source == "builtin" else ""
+    return first_restart_header(request)
+
+
+def first_restart_header(request: Request) -> Dict[str, str]:
+    """The offer as a header, ``{}`` once it is gone: it was used, the person opened the app without it (``DELETE``),
+    Access was saved again, or any work was ever queued or begun in this process."""
+    from ouroboros.gateway.settings import _has_running_agent_tasks
+    from supervisor import active_activity, queue
+
+    access = getattr(getattr(getattr(request, "app", None), "state", None), "first_restart", "")
+    worked = _has_running_agent_tasks() or queue.QUEUE_SEQ_COUNTER_REF["value"] \
+        or active_activity.get_direct_activity_registry().begun  # finished work counts too
+    return {FIRST_ACCESS_HEADER: access} if access and not worked else {}
+
+
+async def api_onboarding_restart(request: Request) -> Response:
+    """``POST``: the offered restart, through the door Reset uses. ``204`` says that it was asked for; a changed
+    ``boot.since`` in ``/api/health`` proves it. ``DELETE`` gives the offer up."""
+    from ouroboros.server_control import request_owner_restart
+
+    if request.method == "POST":
+        if not first_restart_header(request):
+            return json_error("No first setup is waiting for a restart.", 409, reason_code="setup_restart_not_due")
+        if not request_owner_restart(request.app.state, require_consumer=True):
+            return json_error("This server cannot restart itself.", 409, reason_code="setup_restart_unavailable")
+    request.app.state.first_restart = ""
+    return Response(status_code=204)
+
+
 def _reset_interrupted_response(request: Any = None, *, settings_write: bool = False) -> Optional[JSONResponse]:
     """The held Reset's existing boot witness, as this surface's refusal; no setup or settings write may proceed."""
     from ouroboros.server_liveness import boot_document, reset_boot_failed
@@ -114,6 +153,29 @@ def _reset_interrupted_response(request: Any = None, *, settings_write: bool = F
     if settings_write:
         return unsaved_error(boot["error"], 409, code="reset_interrupted", reason_code="reset_interrupted")
     return json_error(boot["error"], 409, reason_code="reset_interrupted")
+
+
+async def api_onboarding(request: Request) -> Response:
+    """The blocking first-run overlay — a pure READ (D-8).
+
+    Normalization still runs, but only to shape what the wizard DISPLAYS. It is
+    deliberately not persisted here: a GET must never be the first author of
+    settings.json. Doing so created the file before the owner had answered
+    anything, which (a) silently disqualified the fresh-install latch the
+    install-time preset and the ``light`` safety default both depend on, and
+    (b) made a page load the author of provider defaults the owner never saw.
+    The save paths (POST /api/settings, POST /api/onboarding/complete) keep
+    the same normalization and persist it.
+    The settings view and the wizard body come from the one live Setup derivation
+    that ``/onboarding`` and ``/api/onboarding/bootstrap`` serve, so this body shows
+    the consciousness control as the state does too."""
+    if (refusal := _reset_interrupted_response(request)) is not None:
+        return refusal
+
+    bootstrap = _due_setup(request)
+    if bootstrap is not None:
+        return HTMLResponse(render_onboarding_html(bootstrap))
+    return Response(status_code=204, headers=first_restart_header(request))
 
 
 async def read_onboarding_draft(request: Request) -> Dict[str, Any] | JSONResponse:
@@ -224,7 +286,9 @@ async def api_onboarding_attempt(request: Request) -> JSONResponse:
         answer = {"saved": True, "receipt": envelope}
     else:  # stored; a post-commit step failed, is still running, or ran in an earlier process
         answer = {"saved": True, **(failure if committed else {})}
-    return JSONResponse(answer, headers=_NO_STORE)
+    offer = first_restart_header(request) if "receipt" in answer else {}
+    return JSONResponse(answer, headers={**_NO_STORE, **offer})
 
 
-__all__ = ["api_onboarding_attempt", "api_onboarding_bootstrap", "onboarding_page", "recorded_attempt"]
+__all__ = ["FIRST_ACCESS_HEADER", "api_onboarding", "api_onboarding_attempt", "api_onboarding_bootstrap", "api_onboarding_restart",
+           "first_restart_header", "offer_first_restart", "onboarding_page", "recorded_attempt"]

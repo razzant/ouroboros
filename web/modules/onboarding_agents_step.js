@@ -15,6 +15,7 @@ import {
 } from './subagents_settings.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY, kindServesModels } from './route_editor_primitives.js';
+import { offeredAccess } from './setup_restart.js';
 import { tierMapKey } from './model_role_values.js';
 import { PROVIDER_CARDS } from './settings_provider_cards.js';
 
@@ -318,8 +319,12 @@ export async function postCompletion(endpoint, payload, fetchImpl = fetch) {
     let data = null;
     try { data = await response.json(); } catch { data = null; }
     const parsed = Boolean(data) && typeof data === 'object';
-    return readCompletionAnswer({ status: response.status, ok: response.ok, parsed, data: parsed ? data : {} });
+    return withOffer(response, readCompletionAnswer({ status: response.status, ok: response.ok, parsed, data: parsed ? data : {} }));
 }
+
+/** An answer that confirms the save says in its header whether the first setup's restart is offered (setup_restart.js). */
+const withOffer = (response, answer) => (answer.receipt && offeredAccess(response)
+    ? { ...answer, receipt: { ...answer.receipt, offeredAccess: offeredAccess(response) } } : answer);
 
 /**
  * What became of ONE attempt (`OnboardingAttemptResponse`), as the wizard acts on it: only its own
@@ -352,7 +357,7 @@ export async function readCompletionAttempt(attemptId, fetchImpl = fetch) {
     if (!response.ok || !data || typeof data !== 'object') {
         return unread(data?.error || `HTTP ${response.status}`);
     }
-    return completionAttemptOutcome(data);
+    return withOffer(response, completionAttemptOutcome(data));
 }
 
 export function completionFailureNotice(error) {

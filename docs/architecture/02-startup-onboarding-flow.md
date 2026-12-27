@@ -14,7 +14,7 @@ If neither the system's Git nor the bundled one runs, a page tells my human how 
 
 **The first server** may take any time to answer while it lives. If it fails before it answers, the page Startup Failed names the logs (`launcher.log`, `agent_stdout.log`) and, if it can, shows the last output; my human repairs the cause and reopens the app. **A later server** that ends unasked is started again. At the fifth such end within 120 seconds the launcher stops trying and shows the page of a stopped server. A restart I asked for (exit code 42) does not count.
 
-**When Setup is due,** the launcher opens `/onboarding`, the wizard of a first start. Neither the start nor opening Setup creates `settings.json`, because its absence marks a new installation. A new access mode needs a new server: after Setup in its window the launcher starts one; in a browser my human is told to restart.
+**When Setup is due,** the launcher opens `/onboarding`, the wizard of a first start. Neither the start nor opening Setup creates `settings.json`, because its absence marks a new installation. A new access mode needs a new server: after Setup in its window the launcher starts one; in a browser the page asks once for the restart of a first setup, and on an installation in use my human is told to restart.
 
 Code: `launcher.py`, `launcher_readiness.py`, `launcher_bootstrap.py` (who may start), `git_selection.py`, `desktop_renderer.py` (when the page's process dies on Linux).
 
@@ -50,7 +50,7 @@ Setup is the page `/onboarding` (CLIENT_CONTRACT §2 and §4). My human can sign
 
 **A first meeting:** when Finish has created a new installation, I write to my human first, in Main, at most once.
 
-Code: `gateway/onboarding.py`, `gateway/onboarding_host.py`, `gateway/secret_rows.py`, `web/modules/onboarding_agents_step.js`, `web/modules/onboarding_key_check.js`, `supervisor/first_meeting.py`, `context_first_hour.py`, `prompts/FIRST_MEETING.md`.
+Code: `gateway/onboarding.py`, `gateway/onboarding_host.py`, `gateway/secret_rows.py`, `web/modules/setup_restart.js`, `web/modules/onboarding_agents_step.js`, `web/modules/onboarding_key_check.js`, `supervisor/first_meeting.py`, `context_first_hour.py`, `prompts/FIRST_MEETING.md`.
 
 ### Install-time agent presets
 

@@ -12,7 +12,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import JSONResponse
 
 from ouroboros import search_sources
 from ouroboros.config import (
@@ -47,7 +47,6 @@ from ouroboros.gateway.owner_settings import (
     settings_document_digest,
     unsaved_error,
 )
-from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.platform_layer import is_container_env
 from ouroboros.provider_connections import (
     canonical_builtin_consent, connection_references, connections_meta, launch_connection_ids,
@@ -413,6 +412,7 @@ def _api_owner_runtime_mode_sync(request: Request, body: Any) -> JSONResponse:
     active_mode = _config.get_runtime_mode()
     next_mode = _config.normalize_runtime_mode(raw_mode)
     restart_required = active_mode != next_mode
+    request.app.state.first_restart = ""  # Access is chosen again: setup's own restart is no longer offered
     changes = {}
     if next_mode != previous_mode:
         # A no-change POST must not rewrite settings.json: the rewrite raced a
@@ -1015,29 +1015,6 @@ def _settings_get_response(request: Request) -> JSONResponse:
     if (periods := shown_silent_periods(safe, None if unreadable else document, settings)) is not None:
         meta["engine_silent_periods"] = periods  # {name: seconds}; absent if unreadable
     return JSONResponse({**safe, "_meta": meta})
-
-
-async def api_onboarding(request: Request) -> Response:
-    """The blocking first-run overlay — a pure READ (D-8).
-
-    Normalization still runs, but only to shape what the wizard DISPLAYS. It is
-    deliberately not persisted here: a GET must never be the first author of
-    settings.json. Doing so created the file before the owner had answered
-    anything, which (a) silently disqualified the fresh-install latch the
-    install-time preset and the ``light`` safety default both depend on, and
-    (b) made a page load the author of provider defaults the owner never saw.
-    The save paths (POST /api/settings, POST /api/onboarding/complete, the
-    desktop wizard bridge) keep the same normalization and persist it.
-    The settings view and the wizard body come from the one live Setup derivation
-    that ``/onboarding`` and ``/api/onboarding/bootstrap`` serve, so this body shows
-    the consciousness control as the state does too."""
-    from ouroboros.gateway import onboarding_host
-
-    if (refusal := onboarding_host._reset_interrupted_response(request)) is not None:
-        return refusal
-
-    bootstrap = onboarding_host._due_setup(request)
-    return Response(status_code=204) if bootstrap is None else HTMLResponse(render_onboarding_html(bootstrap))
 
 
 def _apply_settings_save_side_effects(

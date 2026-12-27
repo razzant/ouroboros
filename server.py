@@ -1053,7 +1053,6 @@ routes = [
     *collect_routes(
         data_dir=DATA_DIR,
         settings_handlers={
-            "api_onboarding": _gateway_settings.api_onboarding,
             "api_settings_get": api_settings_get,
             "api_settings_post": api_settings_post,
         },
