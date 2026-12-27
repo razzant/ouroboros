@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 import pytest
 
 from ouroboros import projects_registry as registry
-from tests._shell_navigation import close_place, open_nav, rest
+from tests._shell_navigation import HOLD_CLOSING, LET_CLOSE, close_place, open_nav, rest
 from tests._shared import LINE_END_SCALES, press_native_clear, producer_evidence_dir
 from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401  pytest fixture: the real SPA over a static server
 from tests.test_ui_document_reader_browser import set_glyph
@@ -3273,15 +3273,11 @@ def test_a_file_read_landing_after_the_sheet_was_closed_costs_no_back_outside_fi
                 pending, payload = fixture["pending_navigation"].pop()
                 fixture["hold_navigation"] = False
                 if when == "on the way out":  # held still there, as long as the answer takes
-                    page.evaluate("""() => { document.querySelector('.place-close').click();
-                        window.leaving = new Promise((done) => requestAnimationFrame(() => {
-                            for (const track of document.getAnimations()) if (track.effect?.target?.closest?.('.place-window')) track.pause();
-                            done(Boolean(document.querySelector('.place-window[data-leaving]'))); })); }""")
-                    assert page.evaluate("window.leaving"), "the sheet is on its way out"
+                    assert page.evaluate(HOLD_CLOSING)
                     pending.fulfill(json=payload)
                     page.wait_for_function("document.querySelector('.files-layout').dataset.filesView === 'file'")
                     assert page.evaluate("[window.__ouroLayers.ids(), Boolean(document.activeElement?.closest('.files-layout, .files-preview'))]") == [[], False]
-                    page.evaluate("document.getAnimations().forEach((track) => track.playState === 'paused' && track.play())")
+                    page.evaluate(LET_CLOSE)
                     rest(page)
                 else:
                     close_place(page)

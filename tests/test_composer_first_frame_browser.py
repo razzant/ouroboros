@@ -17,7 +17,7 @@ import re
 
 import pytest
 
-from tests._shell_navigation import open_nav, rest
+from tests._shell_navigation import close_place, open_nav, rest
 from tests.test_composer_capsules_browser import LONG_VALUES, _observe_context, _record, _sent
 from tests.test_effort_range_browser import _launch, _open_chat, _shot
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
@@ -239,10 +239,10 @@ def _status_problems(phase, status, step):
 
 
 def _settings_narrow_main(page, phase, facts, *, known, width=340, layout="stack", leave=None, ready=None, step=None):
-    """Narrow the window behind Settings and return to Main. Sample both bars before paint.
+    """Narrow the window under Settings, where Main goes on living, and close Settings by its ×. Sample both bars before
+    paint, from the narrowing on.
 
-    By default Settings is pressed and Main returned to through the real nav row (the phone drawer at 340 px). ``leave``
-    leaves Main another way, ``ready`` runs once Main is hidden and narrow, ``step`` also judges the status badge that
+    By default Settings is pressed. ``leave`` opens it another way, ``ready`` runs once Main is covered and narrow, ``step`` also judges the status badge that
     names that long start step, and ``known=None`` leaves what the room has read unjudged."""
     from playwright.sync_api import expect
 
@@ -254,15 +254,16 @@ def _settings_narrow_main(page, phase, facts, *, known, width=340, layout="stack
         leave()
     else:
         open_nav(page, "settings")
-    expect(main).to_be_hidden()
-    page.set_viewport_size({"width": width, "height": 900})
-    expect(page.locator("html")).to_have_attribute("data-layout", layout)
-    expect(main).to_be_hidden()
-    if ready:
-        ready()
+    expect(page.locator("#page-chat[data-covered]")).to_have_count(1)
     _phase(page, phase)
     page.evaluate("__watchHeader()")
-    open_nav(page, "chat")
+    page.set_viewport_size({"width": width, "height": 900})
+    expect(page.locator("html")).to_have_attribute("data-layout", layout)
+    expect(page.locator("#page-chat[data-covered]")).to_have_count(1)
+    if ready:
+        ready()
+    close_place(page)
+    expect(page.locator("#page-chat[data-covered]")).to_have_count(0)
     problems, rows = _problems(page, "page-chat", observed=True, record=facts)
     header = facts[phase]["header"] = page.evaluate("__readHeader()")
     heights = header["heights"]
@@ -291,8 +292,7 @@ RETURN_TIMELINE = """() => {
 
 
 def _docked_capsule_return(page, facts, tmp_path, engine):
-    """The return press closes Context on pointerdown in the hidden room. Its click shows Main before the 450 ms
-    fallback for a transition the hidden strip never plays. The very first visible row must fit."""
+    """A capsule left open under Settings is found open, and the row that holds it fits in its first delivery at the new width."""
     from playwright.sync_api import expect
 
     phase = "settings-narrow-main-docked-capsule"
@@ -310,20 +310,9 @@ def _docked_capsule_return(page, facts, tmp_path, engine):
         page.locator("#page-settings").wait_for(state="visible")
         rest(page)
 
-    def ready():
-        # Hidden and narrow, it is still open and inline: leaving does not close it, and with no width to measure the
-        # resize has nothing to refit. Were that to change, this precondition names it rather than passing without the race.
-        expect(capsule).to_have_attribute("data-open", "true")
-        expect(capsule).to_have_attribute("data-fit", "inline")
-        page.evaluate(RETURN_TIMELINE)
-
-    problems = _settings_narrow_main(page, phase, facts, known="true", width=800, layout="docked", leave=leave, ready=ready)
-    timeline = facts[phase]["timeline"] = page.evaluate("__capsuleReturn")
-    closed, shown = timeline["closed"], timeline["shown"]
+    problems = _settings_narrow_main(page, phase, facts, known="true", width=800, layout="docked", leave=leave)
+    expect(capsule).to_have_attribute("data-open", "true")
     main_width = facts[phase]["main"] = page.locator("#page-chat").bounding_box()["width"]
-    if not (closed and shown and not closed["active"] and 0 <= shown["at"] - closed["at"] < 450):
-        problems.append({"phase": phase, "problem": "the capsule did not close in the hidden Main just before it was shown",
-                         "timeline": timeline})
     if abs(main_width - 320) > 1:
         problems.append({"phase": phase, "problem": "Main is not the 320 px the phase is about", "width": main_width})
     if capsule.get_attribute("data-open") != "false":
@@ -371,7 +360,7 @@ def _docked_status_return(page, facts, tmp_path, engine):
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_main_pressed_after_settings_narrowed_behind_it_fits_before_paint(direct_server_with_data, engine, tmp_path):  # noqa: F811
+def test_main_narrowed_under_settings_fits_before_paint(direct_server_with_data, engine, tmp_path):  # noqa: F811
     """A state refresh can mask late fitting. Exercise both paths and keep all window errors, including observer loops.
 
     Then the same return at a docked 320 px, where no drawer slows the press: with a capsule open when Main was left,

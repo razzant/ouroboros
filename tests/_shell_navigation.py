@@ -45,6 +45,21 @@ def close_place(page):
     raise AssertionError('the place never closed')
 
 
+# The closing of a place held still on its way out (place_window.js): its × pressed, its motion paused; then let go.
+HOLD_CLOSING = """() => new Promise((held) => {
+    document.querySelector('.place-close').click();
+    const look = () => {
+        const tracks = document.getAnimations().filter((track) => /^place-/.test(track.effect?.target?.className || ''));
+        if (!tracks.length || !document.querySelector('.place-window[data-leaving]')) { requestAnimationFrame(look); return; }
+        for (const track of tracks) track.pause();
+        window.__heldClosing = tracks;
+        held(true);
+    };
+    look();
+})"""
+LET_CLOSE = "() => window.__heldClosing.forEach((track) => track.play())"
+
+
 def open_nav(page, name):
     door = page.evaluate("async (name) => (await import('/static/modules/pages.js')).pageById(name)?.door || ''", name)
     if door:

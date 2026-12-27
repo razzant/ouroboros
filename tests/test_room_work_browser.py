@@ -27,6 +27,7 @@ from ouroboros.consciousness_view import describe_consciousness_state
 from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import telegram_sdk
 from tests._queue_state import gateway, make_queue_ready, read_state  # noqa: F401
+from tests._shell_navigation import close_place, open_nav
 from tests._room_work_browser import HELD_READ, _SETTLE_FRAMES, Transport, open_app, open_project, settle_frames
 from tests._task_map_shared import pick_on_map
 from tests._work_projection_shared import work_fields
@@ -2258,11 +2259,9 @@ _MAIN_MARK = """() => { const trigger = document.querySelector('#page-chat .rw-t
              width: document.querySelector('#page-chat .chat-page-header').clientWidth }; }"""
 
 
-def test_a_room_out_of_sight_keeps_its_bars_last_answer(room_ui):
-    """A bar out of sight has no width and decides nothing (review P9): a desk window's Main, its bar narrower than a
-    full row, draws a waiting question as the question glyph; behind another page its bar has no width, and the room,
-    painted again as its bar leaves the screen (its resize), keeps the bar's last answer, so Main comes back as it
-    left."""
+def test_a_room_under_a_place_keeps_its_bars_answer(room_ui):
+    """A desk window's Main, its bar narrower than a full row, draws a waiting question as the question glyph. Under an open
+    place the room keeps its box and that answer, also through a change of the window's width, and is found with it."""
     transport = Transport(room_ui["page"], history={1: reading(6)})
     page = open_app(room_ui, transport, viewport={"width": 820, "height": 800})
     page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
@@ -2271,17 +2270,15 @@ def test_a_room_out_of_sight_keeps_its_bars_last_answer(room_ui):
     page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
     seen = page.evaluate(_MAIN_MARK)
     assert seen["glyph"] and 0 < seen["width"] < 640, seen
-    page.locator('[data-nav-page="settings"]').evaluate("el => el.click()")
-    page.locator("#page-settings").wait_for(state="visible")
-    page.wait_for_function("() => document.querySelector('#page-chat .chat-page-header').clientWidth === 0")
+    open_nav(page, "settings")
     settle_frames(page)
-    away = page.evaluate(_MAIN_MARK)
-    assert away == {"glyph": True, "mark": "", "width": 0}, away
-    page.locator('[data-nav-page="chat"]').evaluate("el => el.click()")
-    page.locator("#page-chat").wait_for(state="visible")
+    assert page.evaluate(_MAIN_MARK) == seen
+    for width in (780, 820):
+        page.set_viewport_size({"width": width, "height": 800})
+        settle_frames(page)
+    close_place(page)
     settle_frames(page)
-    back = page.evaluate(_MAIN_MARK)
-    assert back["glyph"] and 0 < back["width"] < 640, back
+    assert page.evaluate(_MAIN_MARK) == seen
     assert transport.posts == [] and transport.decision_posts() == []
 
 
