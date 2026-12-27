@@ -27,6 +27,7 @@ import { motionMs, reducedMotion, sheetTiming } from './motion.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { navRowFor, pageLabel } from './pages.js';
 import { takesTyping } from './selection_lifecycle.js';
+import { placeNoticesSoon } from './toast.js';
 
 const LAYER = 'place';
 
@@ -94,6 +95,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
             for (const track of mine.tracks) track.cancel();
             paper.classList.remove('open');
             box.style.boxShadow = box.style.transform = '';
+            placeNoticesSoon();  // one placed below a row of the sheet on its way stands where that row was then (toast.js)
             mine.settle();
         });
         return done;
