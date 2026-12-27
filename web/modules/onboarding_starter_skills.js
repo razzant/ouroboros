@@ -270,8 +270,9 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, edite
         const pending = pendingText(), more = moreText(), telling = tellHtml();
         return `<div class="skills-starter-list"${arrive ? ' data-arrive' : ''}>${card}
             ${items().length ? `<div class="skills-starter-bar"><h3>Skills ${count}</h3><span class="skills-starter-bulk"><button type="button" data-starter-all="1">Tick all</button><span aria-hidden="true">·</span><button type="button" data-starter-all="0">Untick all</button></span></div>` : ''}
-            <div class="skills-starter-groups">${listed().map(([group, rows]) => `<section class="skills-starter-group"><h3 style="--arrive: ${Math.min(order, ARRIVE_LAST)}">${escapeHtml(group.label)}</h3>
-                ${rows.map((item) => skillHtml(item, next())).join('')}</section>`).join('')}</div>
+            <div class="skills-starter-groups">${listed().map(([group, [first, ...rest]]) => `<section class="skills-starter-group">
+                <div><h3 style="--arrive: ${Math.min(order, ARRIVE_LAST)}">${escapeHtml(group.label)}</h3>${skillHtml(first, next())}</div>
+                ${rest.map((item) => skillHtml(item, next())).join('')}</section>`).join('')}</div>
             <div class="skills-starter-line"${telling ? ' data-telling' : ''}><div>${pending ? `<p class="skills-starter-sub${reading() ? ' sheet-dots' : ''}" role="status" data-i18n-fmt="skills">${reading() ? waiting(pending) : escapeHtml(pending)}</p>` : ''}
                 ${more ? `<p class="skills-starter-sub" data-starter-more data-i18n-fmt="skills">${escapeHtml(more)}</p>` : ''}</div>
                 <p class="skills-starter-tell" data-starter-tell aria-hidden="true">${telling}</p></div>
@@ -359,7 +360,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, edite
     function onClick(event) {
         const change = event.target.closest('[data-starter-change]');
         if (change) {
-            if (change.dataset?.starterChange === 'card') connection?.open();
+            if (change.dataset?.starterChange === 'card') connection?.look();
             open();
             return;
         }
@@ -384,6 +385,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, edite
         const box = event.target.closest('[data-starter-item]');
         if (!box) return;
         chooseTick(box.dataset.starterItem, box.checked);
+        if (box.dataset.starterItem === connection?.item.id) paint();  // what the card promises stands or falls with its box
         if (box.checked) box.closest('[data-starter-skill]')?.querySelector('[data-starter-recheck]')?.remove();
         const count = host.querySelector('.skills-starter-count');
         if (count) count.textContent = countText();

@@ -98,6 +98,8 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
     const saved = () => Boolean(token()) && !['refused', 'spaced', 'long'].includes(settled()?.status);
     // The step painted the QR and the link of this card's code for exactly this token: the only code it may arm.
     const drawn = () => settled()?.status === 'ok' && card.drawn === token();
+    // Connects once Start installs its skill: the bot was shown and the box is still ticked.
+    const joins = () => ticked() && drawn();
     // Where the install grants nothing on its own, the skill starts only once allowed: that, never «connects».
     const later = declaration.allow ? 'starts after you allow it in Extensions' : 'connects when I start';
 
@@ -146,7 +148,7 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
                 <strong data-connection-account data-i18n-authored>@${escapeHtml(account)}</strong>
                 <a class="btn btn-default sheet-big skills-connection-go" ${go}>${AWAY_ICON}<span${openMark}>${escapeHtml(open)}</span></a>
                 ${declaration.hint ? `<span data-connection-qr-hint>${escapeHtml(declaration.hint)}</span>` : ''}
-                ${declaration.allow ? `<span data-connection-allow${allowMark}>${escapeHtml(allowed)}</span>`
+                ${!ticked() ? `<span>${escapeHtml(tx('Tick the box above to connect it.'))}</span>` : declaration.allow ? `<span data-connection-allow${allowMark}>${escapeHtml(allowed)}</span>`
                     : declaration.note ? `<span>${escapeHtml(declaration.note)}</span>` : '<span>It connects when I start.</span>'}
                 <span data-connection-this-device>On this device? <a ${go}${openMark}>${escapeHtml(open)}</a></span>
                 ${optionsHtml()}
@@ -164,7 +166,7 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
     // Closed, a set token says where it stands in the place of the pitch: [the words, their composed-seam mark].
     function standing() {
         const state = settled();
-        if (!token()) return null;
+        if (!token() || !ticked()) return null;
         if (state?.status === 'ok') return drawn() ? composed(`@{account} · ${later}`, { account: state.username }) : [UNSHOWN, ''];
         if (state?.status === 'refused') return composed('{service} did not accept the token', { service });
         if (state?.status === 'spaced' || state?.status === 'long') return ['Not a token · not saved', ''];
@@ -176,7 +178,6 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
         card.open = open;
         if (open) {
             card.code ||= pairingCode(random);  // once per card, kept until Finish
-            if (!ticked()) tick();
             void encoder().then(repaint, () => {});
         }
         repaint();
@@ -185,7 +186,8 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
     return {
         item,
         opened: () => card.open,
-        open: () => turn(true),
+        /** From Review: the card as it stands. An unticked one stays closed, its box and Connect in sight. */
+        look() { if (ticked()) turn(true); },
         close: () => turn(false),
         html(order = 0) {
             const state = settled();
@@ -202,8 +204,8 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
                         <span class="skills-starter-words"><strong${authored(bareTitle)}>${escapeHtml(title)}</strong>
                             <span class="skills-starter-pitch"${shown ? shown[1] : authored(authorPitch)}>${escapeHtml(shown ? shown[0] : pitch)}</span></span>
                     </label>
-                    ${!card.open && drawn() ? `<span class="skills-connection-ok">${fluentIcon('checkmark', 12, 'regular')}</span>` : ''}
-                    <button type="button" class="btn btn-default btn-sm" data-connection-toggle aria-expanded="${card.open}">${card.open ? 'Hide' : drawn() ? 'Show' : token() ? 'Change' : 'Connect'}</button>
+                    ${!card.open && joins() ? `<span class="skills-connection-ok">${fluentIcon('checkmark', 12, 'regular')}</span>` : ''}
+                    <button type="button" class="btn btn-default btn-sm" data-connection-toggle aria-expanded="${card.open}">${card.open ? 'Hide' : joins() ? 'Show' : ticked() && token() ? 'Change' : 'Connect'}</button>
                 </div>
                 ${card.open ? `<div class="skills-connection-body">
                     ${state?.status === 'ok' ? `<div class="skills-connection-token">${fieldHtml(field, true)}</div>` : `<ol class="skills-connection-steps">
@@ -221,7 +223,11 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
         painted() { if (face?.pair) card.drawn = face.token; },
         /** Handles the card's own controls; false for anything else. */
         click(target) {
-            if (target.closest('[data-connection-toggle]')) { turn(!card.open); return true; }
+            if (target.closest('[data-connection-toggle]')) {
+                if (!card.open && !ticked()) tick();  // the press reads Connect
+                turn(!card.open);
+                return true;
+            }
             if (target.closest('[data-connection-check]')) { void run(); return true; }
             return false;
         },

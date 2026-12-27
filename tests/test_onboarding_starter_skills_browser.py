@@ -510,6 +510,58 @@ def _with_card():
     return answer
 
 
+# The skills a new install is offered today, by the names on their rows: (group, names, whether they lack something).
+OFFERED = (("Built in", ("Beautiful Context", "Composer buttons", "Computer control", "Council", "Design help", "Desktop agents",
+                         "Dictation", "Read aloud", "Screen check", "Voice calls"), False),
+           ("Built in", ("Gemini voice", "Grok voice", "OpenAI voice"), True),
+           ("Writing & review", ("Better writing", "Code review"), False),
+           ("Documents", ("Office files", "PDF files", "Spreadsheets", "Word documents"), False),
+           ("Documents", ("Confluence & Jira",), True),
+           ("Browsers", ("Chrome",), False), ("Memory", ("Amberkeep",), False), ("Mail", ("Email tools",), True))
+
+
+def _whole_offer():
+    """That offer with the Telegram card over it, in the shape the gateway answers."""
+    groups = [group for group in _with_card()["groups"] if any(item["id"] == "builtin/telegram" for item in group["items"])]
+    for group in groups:
+        group["items"] = [item for item in group["items"] if item["id"] == "builtin/telegram"]
+    for label, names, lacks in OFFERED:
+        groups.append({"category": f"{label}-{lacks}", "label": label, "items": [
+            {"id": f"{'builtin' if label == 'Built in' else 'ouroboros'}/{name.lower().replace(' ', '_')}", "name": name, "title": name,
+             "pitch": f"What {name} gives", "builtin": label == "Built in", "recommended": not lacks,
+             **({"needs": "Needs a key of its own"} if lacks else {})} for name in names]})
+    return {**STARTER, "groups": groups}
+
+
+@pytest.mark.parametrize("size,columns,scrolls", [((1440, 900), 3, False), ((1100, 750), 3, False), ((800, 500), 3, True), ((390, 844), 1, True)],
+                         ids=["desk", "app", "small", "phone"])
+def test_every_offered_skill_stands_in_sight_in_even_columns(starter_ui, size, columns, scrolls):
+    """The whole list on one sheet, as it was accepted: a long group goes on in the next column, no column stays empty,
+    and no heading is left behind by its first skill. Only a window too low for it, and a phone, scroll."""
+    ui = starter_ui
+    page = _skills_step(ui, answer=_whole_offer(), width=size[0], height=size[1])
+    page.wait_for_selector("[data-starter-skill]")
+    _settled(page)
+    facts = page.evaluate("""() => {
+        const body = document.querySelector('.sheet-body'), line = document.querySelector('.skills-starter-line').getBoundingClientRect();
+        const rows = [...document.querySelectorAll('.skills-starter-groups .skills-starter-skill')].map((row) => row.getBoundingClientRect());
+        const ends = {};
+        for (const row of rows) ends[Math.round(row.left)] = Math.max(ends[Math.round(row.left)] || 0, row.bottom);
+        return {rows: rows.length, ends: Object.values(ends), scrolls: body.scrollHeight > body.clientHeight + 1,
+            covered: rows.filter((row) => row.bottom > line.top + 1).length, sideways: document.documentElement.scrollWidth > innerWidth,
+            orphans: [...document.querySelectorAll('.skills-starter-group')].filter((group) => {
+                const head = group.querySelector('h3').getBoundingClientRect(), first = group.querySelector('label').getBoundingClientRect();
+                return Math.abs(head.left - first.left) > 1 || first.top < head.top;
+            }).length};
+    }""")
+    capture(page, f"skills-whole-{ui['engine']}-{size[0]}")
+    assert facts["rows"] == sum(len(names) for _, names, _ in OFFERED) and not facts["sideways"] and not facts["orphans"], facts
+    assert len(facts["ends"]) == columns and facts["scrolls"] is scrolls, facts
+    if not scrolls:
+        assert not facts["covered"], facts
+        assert max(facts["ends"]) - min(facts["ends"]) <= 100, facts
+
+
 @pytest.mark.parametrize("width", [1360, 390])
 def test_the_connection_card_checks_a_token_draws_its_qr_and_rides_the_completion(subscription_ui, width):
     """A skill's declared card leads the step; Connect opens its steps and token field; a checked token shows the QR of
