@@ -12,8 +12,8 @@ same rows its core-only projection does. ``factory_review_rows`` mints the
 shipped API default panel into catalog rows for the migration and the wizard.
 
 No settings or transport are read here. Exact discovery misses are typed
-refusals with no partial output; a policy's explicit ordered successor (Codex:
-Sol 6.2 → 6.1 → 5.6; Cursor: Grok 4.7 → 4.6; Agy: Hydrogen → Flash 3.8 → Helium) answers only
+refusals with no partial output; a policy's explicit ordered successor (Claude: Opus 5.6 → 5.5;
+Codex: Sol 6.2 → 6.1 → 5.6; Cursor: Grok 4.7 → 4.6; Agy: Hydrogen → Flash 3.8 → Helium) answers only
 from discovery, said in the receipt and diagnostics. Rows are unpinned by default so Claudexor owns
 compatible account rotation; Cursor and Agy keep effort in both their compound
 model slug and the explicit row field.
@@ -82,6 +82,7 @@ _EFFORT_IN_MODEL_ID = frozenset({HARNESS_CURSOR, HARNESS_AGY})
 # different model or to the harness default (a policy's explicit ``then`` is).
 _MODEL_ALIASES: Dict[str, Dict[str, Tuple[str, ...]]] = {
     HARNESS_CLAUDE: {
+        "opus-5.6": ("claude-opus-5-6",),
         "opus-5.5": ("claude-opus-5-5",),
     },
     HARNESS_CODEX: {
@@ -211,14 +212,16 @@ def _surface(preference: str, effort: str, then: Tuple[str, ...] = ()) -> Surfac
 
 # Codex prefers 6.2 Sol, then 6.1 Sol, then 5.6 Sol, each only when its eligible catalog lacks the earlier
 # (owner 2026-11-22); Cursor prefers the standard (not -fast) Grok 4.7 the same way, Grok 4.6 next (2026-11-16).
+# Claude Code prefers Opus 5.6, then Opus 5.5, the same way (its catalog listed both ids on 2026-12-27).
+_CLAUDE_OPUS = _surface("opus-5.6", "medium", ("opus-5.5",))
 _CODEX_SOL = _surface("gpt-6.2-sol", "medium", ("gpt-6.1-sol", "gpt-5.6-sol"))
 _GROK = ("grok-4.6",)
 
 
 _REVIEWER_POLICIES: Dict[str, ReviewerHarnessPolicy] = {
     HARNESS_CLAUDE: ReviewerHarnessPolicy(
-        triad=_surface("opus-5.5", "medium"),
-        scope=_surface("opus-5.5", "medium"),
+        triad=_CLAUDE_OPUS,
+        scope=_CLAUDE_OPUS,
     ),
     HARNESS_CODEX: ReviewerHarnessPolicy(
         triad=_CODEX_SOL,
@@ -231,7 +234,7 @@ _REVIEWER_POLICIES: Dict[str, ReviewerHarnessPolicy] = {
 }
 
 _TASK_POLICIES: Dict[str, SurfacePolicy] = {
-    HARNESS_CLAUDE: _surface("opus-5.5", "medium"),
+    HARNESS_CLAUDE: _CLAUDE_OPUS,
     HARNESS_CODEX: _CODEX_SOL,
     HARNESS_CURSOR: _surface("grok-4.7", "high", _GROK),
     HARNESS_AGY: _surface("gemini-4-hydrogen", "high", ("gemini-3.8-flash", "gemini-helium")),

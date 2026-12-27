@@ -1139,6 +1139,7 @@ def test_named_openrouter_search_sends_and_bills_on_its_own_resolved_connection(
     from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
     from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
     from ouroboros.provider_models import CONNECTIONS_KEY
+    from ouroboros.search_routes import SEARCH_MODELS
 
     root, _client, _sent = transport
     monkeypatch.setenv(CONNECTIONS_KEY, json.dumps([{"kind": "openrouter", "name": "byok", "api_key": "row-secret-key",
@@ -1152,14 +1153,15 @@ def test_named_openrouter_search_sends_and_bills_on_its_own_resolved_connection(
     sent, clients = _search_client_double(monkeypatch, {"prompt_tokens": 7, "completion_tokens": 3, **reply})
     ctx = SimpleNamespace(pending_events=[], task_metadata={})
     search._web_search_openrouter(ctx, "query", connection="byok", processing_preference=preference)
-    assert resolved == [("openrouter", "byok", "openai/gpt-5.5")]
+    native = SEARCH_MODELS["openrouter"]
+    assert resolved == [("openrouter", "byok", native)]
     [client], [candidate] = clients, sent
     assert (client["api_key"], client["base_url"]) == ("row-secret-key", OPENROUTER_BASE_URL)
     assert client["default_headers"] == {**OPENROUTER_APP_HEADERS, **OPENROUTER_METADATA_HEADERS}
     assert candidate["extra_body"]["provider"] == {"data_collection": "deny", "only": ["vendor-a"]}
     assert candidate.get("service_tier") == ("default" if preference else None)
     [row] = ledger_rows(root)
-    assert (row["provider"], row["model"]) == ("openrouter", "openrouter@byok::openai/gpt-5.5")
+    assert (row["provider"], row["model"]) == ("openrouter", f"openrouter@byok::{native}")
     assert (row["reservation_upper_bound_usd"], row["reservation_basis"]) == (None, "opaque_unknown")
     assert row["unpriced_add_on"] and not row.get("provider_reported_cost_only")
     assert (row["cost_usd"], row["cost_final"]) == shown
@@ -1167,7 +1169,7 @@ def test_named_openrouter_search_sends_and_bills_on_its_own_resolved_connection(
     assert ("submitted_processing_mode" in row) is bool(preference)
     assert row.get("submitted_processing_mode", "") == ("default" if preference else "")
     [event] = ctx.pending_events
-    assert (event["model"], event["cost"], event["cost_final"]) == ("openrouter@byok::openai/gpt-5.5", *shown)
+    assert (event["model"], event["cost"], event["cost_final"]) == (f"openrouter@byok::{native}", *shown)
     assert "row-secret-key" not in json.dumps(event, default=str) and "row-secret-key" not in str(row)
     assert event["usage"]["cost"] == event["cost"]
     from supervisor.events_budget import _handle_llm_usage

@@ -130,6 +130,41 @@ def normalize_zai_reasoning_effort(value: str) -> str:
     return ZAI_REASONING_EFFORT_ALIASES.get(normalized, "low")
 
 
+def endpoint_identity(base_url: object) -> tuple:
+    """Where requests built on a base URL go. The OpenAI SDK and httpx (the GigaChat library)
+    append each path after one enforced trailing slash and catalog reads strip it, so one
+    trailing slash, host case, a default port and dot segments change nothing. They append after
+    a query too (the private compatible client composes before it, ``net_transport.openai_client_class``),
+    and a catalog path lands inside a fragment, so a URL with either is the same endpoint only when
+    spelled the same."""
+    import httpx
+
+    text = str(base_url or "").strip()
+    try:
+        url = httpx.URL(text)
+    except Exception:
+        return ("verbatim", text)
+    if "?" in text or "#" in text:
+        return ("verbatim", text)
+    path = url.raw_path.decode("ascii", "replace")
+    port = url.port or {"http": 80, "https": 443}.get(url.scheme)
+    return (url.scheme, url.userinfo, url.host, port, path[:-1] if path.endswith("/") else path)
+
+
+# Cloud.ru's guide (https://cloud.ru/docs/foundation-models/ug/topics/concepts__llm-reasoning, read 2026-12-27; no
+# live send) lists low, high and max for this exact model and other sets for its others. Recheck it before widening:
+# without this map our default medium goes out as a tier the model does not list; a stale one rewrites newer tiers.
+CLOUDRU_GLM_53 = "zai-org/GLM-5.3"
+
+
+def cloudru_uses_zai_effort(target: Mapping[str, Any]) -> bool:
+    """Whether Z.ai's map fits this send: that model at Cloud.ru's own address, on any of its keys."""
+    if target.get("provider") != "cloudru" or target.get("resolved_model") != CLOUDRU_GLM_53:
+        return False
+    public = SETTINGS_DEFAULTS["CLOUDRU_FOUNDATION_MODELS_BASE_URL"]
+    return endpoint_identity(target.get("base_url")) == endpoint_identity(public)
+
+
 # MiniMax's global/China OpenAI docs (https://platform.minimax.io/docs/api-reference/text-openai-api.md,
 # read 2026-11-01; no live send) list five tiers for this exact model (low/medium/high/xhigh/max), default
 # to max and reject none with a 400. Other models keep their requested tier. Recheck the docs before
@@ -714,10 +749,12 @@ OPENAI_RESPONSES_DIRECT_DEFAULTS = {**OPENAI_DIRECT_DEFAULTS, "main": "openai::g
                                     "deep_self_review": "openai::gpt-6.1-sol"}
 
 CLOUDRU_DIRECT_DEFAULTS = {
-    "main": "cloudru::zai-org/GLM-4.7",
-    "heavy": "cloudru::zai-org/GLM-4.7",
-    "light": "cloudru::zai-org/GLM-4.7",
-    "fallback": "cloudru::zai-org/GLM-4.7",
+    # Listed in Cloud.ru's public catalog (GET https://foundation-models.api.cloud.ru/v1/models, read 2026-12-27; no
+    # live send). The same id tests a new key: once the catalog drops it, a good key looks broken.
+    "main": f"cloudru::{CLOUDRU_GLM_53}",
+    "heavy": "",
+    "light": f"cloudru::{CLOUDRU_GLM_53}",
+    "fallback": f"cloudru::{CLOUDRU_GLM_53}",
 }
 
 GIGACHAT_DIRECT_DEFAULTS = {
