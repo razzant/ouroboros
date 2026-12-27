@@ -416,14 +416,13 @@ Send `{"type": "chat", "content": "...", "client_message_id": "<unique id>", "ch
 
 ### Live Conversation
 
-`POST /api/call/open` accepts `CallOpenRequest`:
-`{chat_id, client_message_id, feature?}`. The feature key names a loaded
-`register_live_conversation` registration; its explicit configuration selects
-the provider, native model, voice, duration and per-connection exposure reserve.
-The beta is off by default. Credentials alone never enable it. Admission uses
-the ordinary owner ingress and current common context. A request for a room
-with a joinable call returns that call, even with a different request message ID.
-The host gives a new call its own opening row ID, separate from the request ID.
+`POST /api/call/open` takes `CallOpenRequest`:
+`{chat_id, client_message_id, feature?}`. The feature names a loaded
+`register_live_conversation` entry. Its settings select the provider, native
+model, voice, duration and per-connection exposure reserve. The beta defaults
+to off; credentials alone never enable it. Admission uses ordinary owner
+ingress and current common context. A joinable call in this room is returned
+even for another request ID. A new call gets its own opening row ID.
 `CallOpenResponse` returns `{call_id, ws_path, vision, joined?}`.
 Talk failures carry `{ok:false, code, error}` with their HTTP status. A missing
 saved model adds `notice: {code:"model_unavailable", template, values:{model}}`
@@ -448,9 +447,10 @@ Playback acknowledgements name the item, its played milliseconds and, optionally
 audio belongs to the item the latest partial `ouroboros` caption named, renamed before another item's audio.
 `max_control_bytes` bounds peer messages, in UTF-8.
 The server sends `state`, `activity`, `turn`, `caption`, `flush` and `video`.
-`video` (`status: reduced|paused|ok`, `kind: screen|camera|""`) says what a slow
-upload leaves the engine of the shared picture; a joining peer receives the
-latest one that is not `ok`. Show it as information, never as an ending.
+On join, `activity` and `turn` default to `idle`; the server sends `working`
+with its label and non-idle turns independently. `video` (`status: reduced|paused|ok`,
+`kind: screen|camera|""`) reports what reaches the engine on slow uploads,
+never an ending. Joining peers get the current status unless it is `ok`.
 Caption text has no byte cutoff. Append a partial caption's text to its item
 unless `replace:true` marks cumulative/revised text that replaces it; a final
 caption carries the item's whole text. `flush.epoch` invalidates older

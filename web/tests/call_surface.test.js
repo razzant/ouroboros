@@ -215,6 +215,154 @@ test('thinking runs from the owner\'s final words to the first heard answer, on 
     assert.equal(silent.facts.thinking, false);
 });
 
+function answerBeforeOwnerFinal(item = 'q') {
+    const talk = createTalkFacts();
+    const owner = (item_id, text, final) => talk.caption({ speaker: 'owner', item_id, text, final });
+    owner(item, 'Again', false);
+    talk.turn('answering');
+    talk.caption({ speaker: 'ouroboros', item_id: 'a', text: '', final: false });  // playback binding only
+    talk.heard(true);
+    return { talk, owner, state: () => [talk.facts.ownerSpeaking, talk.facts.thinking] };
+}
+
+test('after a reconnect, Gemini can finish the answered question while the turn is idle', () => {
+    for (const tail of [false, true]) {
+        const { talk, owner, state } = answerBeforeOwnerFinal();
+        talk.turn('idle');  // the connection drops, then the last buffered sound ends
+        talk.heard(false);
+        if (tail) owner('q', '?', false);
+        assert.deepEqual(state(), [false, false]);
+        owner('q', 'Again?', true);
+        assert.deepEqual(state(), [false, false]);
+        owner('q2', 'Again?', true);  // identical words, no microphone onset or partial
+        assert.deepEqual(state(), [false, true]);
+    }
+});
+
+test('Gemini first captions the question over its answer and finishes it after reconnecting', () => {
+    for (const tail of [false, true]) {
+        const talk = createTalkFacts();
+        const title = () => callPresentation(live({ turn: 'idle' }), talk.facts).title;
+        talk.turn('answering');
+        talk.heard(true);
+        talk.caption({ speaker: 'ouroboros', item_id: 'a', text: 'Yes.', final: true }, true);
+        talk.caption({ speaker: 'owner', item_id: 'q', text: 'Again', final: false }, true);
+        talk.turn('idle', 'answering', 'reconnecting');
+        talk.heard(false);
+        if (tail) talk.caption({ speaker: 'owner', item_id: 'q', text: '?', final: false });
+        assert.equal(talk.facts.ownerSpeaking, false);
+        talk.caption({ speaker: 'owner', item_id: 'q', text: 'Again?', final: true });
+        assert.equal(title(), 'Listening');
+        talk.caption({ speaker: 'owner', item_id: 'q2', text: 'Again?', final: true });
+        assert.equal(title(), 'Thinking');
+    }
+});
+
+test('a second question during playback still awaits its own answer after a loss', () => {
+    const { talk, owner, state } = answerBeforeOwnerFinal();
+    talk.caption({ speaker: 'owner', item_id: 'q', text: 'Again?', final: true }, true);
+    talk.caption({ speaker: 'owner', item_id: 'q2', text: 'Again', final: false }, true);
+    talk.turn('idle', 'answering', 'reconnecting');
+    talk.heard(false);
+    owner('q2', 'Again?', true);
+    assert.deepEqual(state(), [false, true]);
+});
+
+test('a question finalized before playback leaves the next question unanswered across a loss', () => {
+    const talk = createTalkFacts();
+    talk.caption({ speaker: 'owner', item_id: 'q', text: 'Again?', final: true });
+    talk.turn('answering');
+    talk.heard(true);
+    talk.caption({ speaker: 'owner', item_id: 'q2', text: 'Again', final: false }, true);
+    talk.turn('idle', 'answering', 'reconnecting');
+    talk.heard(false);
+    talk.caption({ speaker: 'owner', item_id: 'q2', text: 'Again?', final: true });
+    assert.equal(callPresentation(live({ turn: 'idle' }), talk.facts).title, 'Thinking');
+});
+
+for (const order of ['no answer caption', 'late answer caption', 'mic onset and late answer caption']) {
+    test(`a question started before the first sound still awaits an answer after a loss (${order})`, () => {
+        const talk = createTalkFacts();
+        const { cards, lines } = feedFixture();
+        const late = order !== 'no answer caption';
+        const caption = (speaker, item_id, text, final) => {
+            const msg = { call_id: 'c1', speaker, item_id, text, final };
+            cards.update(msg);
+            talk.caption(msg);
+        };
+        const title = () => callPresentation(live({ turn: 'idle' }), talk.facts).title;
+        caption('owner', 'q1', 'Six times seven?', true);
+        talk.turn('answering');
+        caption('ouroboros', 'a', '', false);  // audio bound but still on its way to the speaker
+        if (order === 'mic onset and late answer caption') talk.voice();
+        caption('owner', 'q2', 'And eight', false);  // interruptions off
+        talk.heard(true);
+        talk.turn('idle', 'answering', 'reconnecting');
+        talk.heard(false);
+        if (late) caption('ouroboros', 'a', 'Forty-two.', true);
+        assert.equal(title(), 'Listening');
+        caption('owner', 'q2', 'And eight times nine?', true);
+        assert.equal(title(), 'Thinking');
+        assert.deepEqual(lines().map(line => line[1]), ['YouSix times seven?', 'YouAnd eight times nine?',
+            ...(late ? ['OuroborosForty-two.'] : [])]);
+        caption('ouroboros', 'b', 'Seventy-two.', true);
+        assert.equal(title(), 'Listening');
+    });
+}
+
+test('the microphone taking over in a gap makes the words a new question across a loss', () => {
+    for (const moreWords of [false, true]) {
+        const talk = createTalkFacts();
+        const question = { speaker: 'owner', item_id: 'q', text: 'Again', final: false };
+        talk.turn('answering');
+        talk.heard(true);
+        talk.caption(question, true);
+        talk.voice();
+        if (moreWords) talk.caption({ ...question, text: '?' });
+        talk.turn('idle', 'answering', 'reconnecting');
+        talk.heard(false);
+        talk.caption({ ...question, text: 'Again?', final: true });
+        assert.deepEqual([talk.facts.ownerSpeaking, talk.facts.thinking], [false, true]);
+    }
+});
+
+test('an answered caption closing late leaves a new question alone, spoken or already waiting', () => {
+    for (const final of [false, true]) {
+        const { talk, owner, state } = answerBeforeOwnerFinal();
+        talk.turn('idle');
+        talk.heard(false);
+        if (!final) talk.voice();
+        owner('q2', final ? 'Again?' : 'Again', final);
+        assert.deepEqual(state(), [!final, final]);
+        owner('q', '?', false);
+        assert.deepEqual(state(), [!final, final]);
+        owner('q', 'Again?', true);
+        assert.deepEqual(state(), [!final, final]);
+    }
+});
+
+test('ordinary idle, a reset, a cut and unnamed words still allow the next question', () => {
+    const idle = answerBeforeOwnerFinal();
+    idle.talk.caption({ speaker: 'owner', item_id: 'q', text: 'Again?', final: true }, true);
+    idle.talk.turn('idle');
+    idle.talk.heard(false);
+    idle.owner('q2', 'Again?', true);
+    assert.deepEqual(idle.state(), [false, true]);
+    const reset = answerBeforeOwnerFinal();
+    reset.talk.reset();
+    reset.owner('q', 'Again', false);
+    assert.deepEqual(reset.state(), [true, false]);
+    const cut = answerBeforeOwnerFinal();
+    cut.talk.cutShort();
+    cut.owner('q', '?', false);
+    assert.deepEqual(cut.state(), [false, true]);
+    const unnamed = answerBeforeOwnerFinal('');
+    unnamed.talk.turn('idle');
+    unnamed.talk.heard(false);
+    unnamed.owner('', 'Again?', true);
+    assert.deepEqual(unnamed.state(), [false, true]);
+});
+
 test('a sounding answer ends the words before it; over it and after its cut no caption says who speaks', () => {
     const talk = createTalkFacts();
     const owner = (item_id, text, final, heardNow = false) => talk.caption({ speaker: 'owner', item_id, text, final }, heardNow);
