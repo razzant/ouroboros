@@ -113,6 +113,26 @@ test('a plan without a model does not think: it is said, and Try again asks once
     assert.equal(page.title(), 'You’re in.');
 });
 
+test('a sign-in given up before its start has answered is no helper being signed in: its row says it is ending', async (t) => {
+    const at = host(), answer = at.server;
+    let started = null;
+    at.server = (call, body) => (call.startsWith('POST /api/claudexor/login') ? new Promise((resolve) => { started = () => resolve(answer(call, body)); }) : answer(call, body));
+    const page = await open(t, at);
+    await page.click(GPT);
+    await page.press('back-btn');
+    assert.match(page.words(), /Ending the sign-in…/);
+    await page.click('[data-turn="key"]');
+    await page.type('[data-first]', 'sk-or-v1-fixture');
+    await page.click('[data-use="key"]');
+    assert.equal(page.title(), 'You’re in.');
+    const row = () => page.one('[data-agent-family="codex"]');
+    assert.match(row().textContent, /Ending the sign-in/);
+    assert.equal(row().querySelector('[data-agent-cancel]')?.disabled ?? true, true);
+    started();
+    await page.later();
+    assert.deepEqual([at.sent.filter(([method]) => method === 'DELETE').length, /Connect/.test(row().textContent)], [1, true]);
+});
+
 test('Back in the middle of a sign-in ends it, says so, and leaves the draft as it was', async (t) => {
     const at = host(), page = await open(t, at), before = JSON.stringify(page.env.draft());
     await page.click(GPT);

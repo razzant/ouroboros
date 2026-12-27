@@ -478,6 +478,7 @@ export function createAgentsStep({
         previewFailure: null,
         previewStatusSignature: '',
         loginSaid: '',
+        leaving: null,  // the sign-in that was given up: it ends once its start has answered
     };
 
     function el(id) {
@@ -698,7 +699,15 @@ export function createAgentsStep({
     function waitingRow() {
         const active = login?.active;
         if (!active || active.error || active.needsProfile || active.observed || (active.verdict && active.verdict.kind !== 'success')) return null;
-        return { harness: active.harness, words: loginWords(active, named(active.harness), store.snapshot), busy: active.closing };
+        const ending = active.closing || active === state.leaving;
+        return { harness: active.harness, words: ending ? fmt('Ending the sign-in') : loginWords(active, named(active.harness), store.snapshot), busy: ending };
+    }
+    function giveUp() {
+        const active = login?.active;
+        if (!active) return Promise.resolve('released');
+        state.leaving = active;
+        paint();
+        return login.close(active);
     }
     function placeLogin() {
         const list = el('agents-family-list'), host = el('agents-login-host');
@@ -736,7 +745,7 @@ export function createAgentsStep({
             if (pick === '' && !button.hasAttribute('data-agent-new')) return;
             ensureLogin().start(button.getAttribute('data-agent-connect'), pick || button.dataset?.agentProfile || '');
         }));
-        list.querySelectorAll('[data-agent-cancel]').forEach((button) => button.addEventListener('click', () => { void login?.close(login.active); }));
+        list.querySelectorAll('[data-agent-cancel]').forEach((button) => button.addEventListener('click', () => { void giveUp(); }));
         programs.bind(list);
         placeLogin();
         if (typing) active.focus?.({ preventScroll: true });
@@ -870,7 +879,7 @@ export function createAgentsStep({
         /** Sign `harness` in: `profile` a saved account, '' a new one. */
         signIn(harness, profile = '') { if (!state.disposed) return ensureLogin().start(harness, profile); return undefined; },
         /** Give the running sign-in up: 'released' once it is proved stopped (the controller's own word). */
-        leaveLogin: () => (login?.active ? login.close(login.active) : Promise.resolve('released')),
+        leaveLogin: giveUp,
         repaintLogin: () => login?.render(),
         get reads() { return store.reads; },
         refreshStatus() { return store.refresh(); },
