@@ -894,7 +894,7 @@ test('a fold holds the navigation landing or pressed row, but a click that hides
         const later = f.note('third', { summary: 'Third' });
         const front = f.note('fourth', { summary: 'Fourth' });
         const plain = f.row('plain words');
-        const question = el('div', { className: 'chat-bubble assistant', text: 'Keep this output?' });
+        const question = el('div', { className: 'chat-bubble assistant', text: 'Keep this output?', attrs: { tabindex: '-1' } });
         question.rect = { top: 84, bottom: 200, left: 0, width: 600, height: 116 };
         front.rect = { top: 400, bottom: 520, left: 0, width: 600, height: 120 };
         plain.rect = { top: 534, bottom: 580, left: 0, width: 600, height: 46 };
@@ -1099,7 +1099,7 @@ test('a press that takes Main off the screen folds its open groups without searc
             if (away) awayReads += 1;
             return page.hidden ? { top: 0, bottom: 0, height: 0 } : row.rect;
         };
-        const settings = el('div', { className: 'page' }, el('h1', { text: 'Settings' }));
+        const settings = el('div', { className: 'page' }, el('h1', { text: 'Settings', attrs: { tabindex: '-1' } }));
         settings.hidden = true;
         const nav = el('button', { className: 'nav-item', text: 'Settings' });
         doc.body.append(settings, nav);

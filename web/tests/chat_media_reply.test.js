@@ -745,7 +745,7 @@ test('a saved card publication can recover an evicted editor once its own text i
     const [editor, copy] = r.feed.children;
     assert.deepEqual([editor.dataset.cardId, copy.dataset.cardPublicationCopy], ['card_lantern', '1']);
     r.media.release(editor); editor.remove();
-    copy.focus(); r.replay(later, 'chat:2', 2);
+    copy.querySelector('.chat-message-reply').focus(); r.replay(later, 'chat:2', 2);
     assert.equal(r.feed.children[0], copy, 'a focused saved row is still the row being read');
     r.doc.body.focus(); r.replay(later, 'chat:2', 2);
     const [recovered] = r.feed.children;
