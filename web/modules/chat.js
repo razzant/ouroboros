@@ -956,7 +956,8 @@ export function createChatInstance({
             if (stored && isPortal(record) && !portals.acceptsDetail(record, stored)) return false;
             if (stored && restore === false) revokeManagedTaskCancelAuthority(taskId, stored);
             const changed = reconcileCancelCardFromDetail(record, taskId, stored);
-            // With the read lost as well the press can be made again: a repeat keeps its request id.
+            if (stored) priorPhase.cancelPendingPolicy = '';
+            // The press can be made again: it keeps its request id.
             return restore && releaseStop(record, btn, mark, record.portalProof === portalProof ? priorPhase : undefined) || changed;
         });
     }

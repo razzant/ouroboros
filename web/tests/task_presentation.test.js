@@ -402,8 +402,8 @@ test('failed optimistic stop restores the finalizing fact, not only its DOM text
     assert.deepEqual(restored, {
         phase: 'working', text: 'Finalizing…', className: 'chat-live-phase working finalizing', ...LIVE,
     });
-    // A previous cancel-pending visual is not resurrected after durable detail
-    // proves that no cancel intent remains.
+    // An accepted Wrap up is back after a refused Stop now, unless durable detail
+    // proved that no cancel intent remains (chat.js drops it from the snapshot then).
     const staleCancel = {
         finished: false,
         cancelPendingPolicy: 'finalize',
@@ -412,7 +412,8 @@ test('failed optimistic stop restores the finalizing fact, not only its DOM text
     };
     const staleSnapshot = captureLiveCardPhaseState(staleCancel);
     staleCancel.cancelPendingPolicy = 'immediate';
-    assert.deepEqual(restoreLiveCardPhaseState(staleCancel, staleSnapshot), {
+    assert.equal(restoreLiveCardPhaseState(staleCancel, staleSnapshot).text, 'Finalizing…');
+    assert.deepEqual(restoreLiveCardPhaseState(staleCancel, { ...staleSnapshot, cancelPendingPolicy: '' }), {
         phase: 'working', text: 'Working', className: 'chat-live-phase working', ...LIVE,
     });
 });

@@ -150,6 +150,10 @@ test('a refused Stop now leaves an accepted Wrap up as it was', async (t) => {
     assert.deepEqual([page.chip('b'), page.stopOf('b').disabled], [chip, false]);
     press(page.stopOf('b'));
     assert.deepEqual(page.menu(), ['stop_now'], 'the Wrap up is not offered again');
+    tasks.b = { task_id: 'b', status: 'running', ...lineage('b', 'writer', 'a') };
+    page.choose('stop_now');
+    await settle();
+    assert.deepEqual([page.chip('b'), page.stopOf('b').disabled], ['Working', false], 'the record answered: it knows of no Wrap up any more');
 });
 
 test('a card that learns late that it is a helper asks for its buttons then', async (t) => {

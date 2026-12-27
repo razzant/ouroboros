@@ -606,7 +606,7 @@ export function captureLiveCardPhaseState(record = {}) {
         phase: String(record?.phaseEl?.dataset?.phase || 'working'),
         finalizingHold: Boolean(record?.finalizingHold),
         observedOutcome: String(record?.observedOutcome || ''),
-        cancelPendingPolicy: String(record?.cancelPendingPolicy || ''),  // an accepted Wrap up outlives a refused Stop now
+        cancelPendingPolicy: String(record?.cancelPendingPolicy || ''),  // an accepted Wrap up outlives a refused Stop now, unless a read says it is gone
     };
 }
 

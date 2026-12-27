@@ -154,31 +154,36 @@ def test_on_a_phone_a_helper_with_more_words_than_the_task_grows_upwards_from_th
     on no way home, in a room that scrolls and in one with nothing to scroll, which gets just that way while it is read. A
     message that comes meanwhile moves nothing either and is read at the feed's end as ever."""
     playwright = _skip_without_smoke()
-    near = 1 if engine == "chromium" else 2   # Safari cuts a scroll to whole pixels, there and back
+    near = 1 if engine == "chromium" else 2   # Safari cuts every scroll down to whole pixels
     before = [("chat", {"role": "assistant", "text": f"An older answer {i}.", "content": f"An older answer {i}.", "ts": _at(f"21:{i:02d}"), "chat_id": 1}) for i in range(notes)]
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 390, 844 if notes else 1300, coarse=True) as room:
         room["emit"](before)
         page = _open_room(room, n=3, extra=[maps._reader(1, LONG * 2, "22:43")])
+        if notes:   # not at the feed's end, whose edge would hold the card by itself
+            room["emit"]([("chat", {"role": "assistant", "content": f"A later answer {i}.", "ts": _at(f"22:50:{i:02d}"), "chat_id": 1}) for i in range(12)])
+            page.evaluate("sel => document.querySelector(sel).scrollIntoView({ block: 'center' })", f"{CARD} .task-map-hub")
         rest = _stands(page)
         assert (page.evaluate(RANGE) > 200) is bool(notes) and (notes or page.evaluate(RANGE) == 0)
         homes = [lambda: page.locator(BACK).tap(), lambda: page.keyboard.press("Escape"), lambda: _row(page, "p-b").tap(),
                  lambda: page.locator(f"{CARD} .task-map-hub").tap()]
+        now = rest
+
+        def still(press):
+            nonlocal now
+            was, _ = now, press()
+            now = _stands(page)
+            assert _moved(was, now)[0] <= near, _moved(was, now)
+
         for details in (False, True):
             for home in homes:
-                _row(page, "p-b").tap()
-                read = _stands(page)
-                assert read["face"] == "p-b" and read["card"][3] > rest["card"][3] + 15 and _moved(rest, read)[0] <= near, _moved(rest, read)
+                still(_row(page, "p-b").tap)
+                assert now["face"] == "p-b" and now["card"][3] > rest["card"][3] + 15, now
                 if details and page.locator(f"{FACE} > .chat-live-timeline:visible").count() == 0:
-                    page.locator(f"{FACE} [data-live-disclosure]").tap()
-                    assert _moved(rest, _stands(page))[0] <= near
-                _row(page, "p-a").tap()
-                assert _moved(rest, _stands(page))[0] <= near
-                _row(page, "p-b").tap()
-                assert _moved(rest, _stands(page))[0] <= near
-                home()
-                back = _stands(page)
-                assert back["current"] and _moved(rest, back)[0] <= near, _moved(rest, back)
-                assert notes or page.evaluate(RANGE) == 0
+                    still(page.locator(f"{FACE} [data-live-disclosure]").tap)
+                still(_row(page, "p-a").tap)
+                still(_row(page, "p-b").tap)
+                still(home)
+                assert now["current"] and (notes or page.evaluate(RANGE) == 0 and _moved(rest, now)[0] <= near), _moved(rest, now)
         _row(page, "p-b").tap()
         read = _stands(page)
         room["emit"]([("chat", {"role": "assistant", "content": "A word beside the work.", "ts": _at("22:59"), "chat_id": 1})])
@@ -286,6 +291,25 @@ def test_a_lead_pressed_moves_nothing_and_its_own_team_opens_from_its_card(engin
             assert _stands(page)["current"]
 
 
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_coordinator_read_by_its_own_door_keeps_its_form_when_a_late_parent_takes_it_in(engine):
+    """The coordinator's own map stands on its card, the keyboard on its Details, when its lineage arrives: the task's map reads
+    that very card, and the map that let go of it leaves the form it has there alone."""
+    playwright = _skip_without_smoke()
+    state = maps._live(ROOT)
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
+        page = room["page"]
+        room["emit"](maps.LATE)
+        page.evaluate("giveState", with_work_fields(state))
+        _settle(page)
+        page.locator('.chat-live-card[data-task-id="p-lead"] > .chat-live-summary-button [data-live-disclosure]').focus()
+        room["emit"](maps.LINEAGE)
+        page.wait_for_function("sel => document.querySelector(sel)", arg=f'{CARD} .chat-live-card.subagent[data-task-id="p-lead"]')
+        read = _stands(page)
+        assert read["face"] == read["pressed"] == "p-lead" and read["reading"] and not read["taskShown"] and not read["nameInRow"], read
+        assert page.locator(f"{FACE} > .chat-live-summary-button > .task-map").count() == 1 and page.evaluate(maps.KEYS_AT) == "Details p-lead"
+
+
 SCROLLED = """([sel, by]) => { const t = document.querySelector(sel); if (by != null) t.scrollTop = by;
     const top = t.getBoundingClientRect().top, line = [...t.children].find((c) => c.getBoundingClientRect().bottom > top + 1);
     return [Math.round(t.scrollTop), line?.dataset.liveLineKey || '', Math.round(line.getBoundingClientRect().top - top)]; }"""
@@ -344,6 +368,14 @@ def test_a_quote_of_the_task_brings_its_words_back_while_a_helper_is_read(engine
         _press(page, quote, coarse)
         back = _stands(page)
         assert back["taskShown"] and not back["reading"] and back["current"], back
+        # Home by a quotation is home: once all has ended the settled team waits behind its door, as after any other way.
+        room["emit"]([maps._reader(i, "Every page agrees.", "22:50", "completed", status="completed", result="Every page agrees.") for i in range(3)]
+                     + [_done(kid, _at("22:50")) for kid in ("p-a", "p-b", "p-c")] + [_done(ROOT, _at("22:51"))])
+        room["state"].update(maps._ferry_state(root="none"))
+        page.evaluate("giveState", with_work_fields(room["state"]))
+        page.wait_for_function("sel => document.querySelector(sel)?.dataset.finished === '1'", arg=CARD)
+        _settle(page)
+        assert page.evaluate(maps.MAP, ROOT)["open"] is False
 
 
 @pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
