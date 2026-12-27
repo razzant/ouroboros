@@ -290,15 +290,32 @@ test('words a gap swallowed come with their time though later frames of another 
     assert.notEqual(room.meta('kid'), clock);
 });
 
-test('an abandoned draft is no message, and the newest message names its own time and attempt', () => {
+test('an abandoned draft is no message, and the newest message names its own time and attempt', async (t) => {
     const items = [seqs(0, 2, [words('Reading.', 1)]), seqs(2, 3, [piece('I will rewri', 3, 'k2')]),
         seqs(3, 4, [], { speech_abandoned: [{ actor: 'claude/a01', key: 'k2', seq: 4 }] })]
         .map((activity, i) => ({ activity, attempt: 1, sourceTs: at(i) }));
-    assert.deepEqual(newestMessage({ items }), { text: 'Reading.', at: at(0), attempt: 1 });
-    assert.equal(newestMessage({ items: [{ body: 'An ordinary row' }] }), null);
+    const { withdrawn, ...newest } = newestMessage({ items });
+    assert.deepEqual([newest, withdrawn.size], [{ text: 'Reading.', at: at(0), attempt: 1 }, 1]);
+    assert.equal(newestMessage({ items: [{ body: 'An ordinary row' }] }).text, undefined);
     const record = helper({ items, executorSpoke: true });
     assert.equal(executorWords(record), true);
     assert.equal(executorWords(record), false, 'nothing was said since');
+    // Live, its words stood while it streamed: they leave with it, and the newest that survive come back, older as they are.
+    const told = (activity, second) => ({ ...said('kid', `run-9 ${second}`, second), role: 'system', narration: false, delegated_activity: activity });
+    const heard = [told(seqs(0, 1, [words('Reading.', 1)]), 1), told(seqs(1, 2, [piece('I will delete ', 2, 'k2')]), 2),
+        said('kid', 'Retaining this file.', 3), told(seqs(2, 3, [piece('the backup', 3, 'k2')]), 4)];
+    const gone = told(seqs(3, 4, [], { speech_abandoned: [{ actor: 'claude/a01', key: 'k2', seq: 4 }] }), 5);
+    for (const [frames, streams, left] of [[heard.slice(0, 2), 'I will delete', 'Reading.'], [heard, 'I will delete the backup', 'Retaining this file.'],
+        [heard.slice(1, 2), 'I will delete', ''], [heard.slice(0, 3), 'Retaining this file.', 'Retaining this file.']]) {
+        await t.test(`${frames.length} frames, then "${left}"`, async (t) => {
+            const room = helperRoom(t), lines = [];
+            await room.refresh();
+            for (const frame of [...frames, gone, gone]) { room.chat(frame); lines.push(room.line('kid')); }
+            assert.deepEqual(lines.slice(-3), [streams, left, left]);
+            room.chat(told(seqs(4, 5, [words('No change needed.', 5)]), 6));
+            assert.equal(room.line('kid'), 'No change needed.');
+        });
+    }
 });
 
 test('a text that joins the blocks of an answer is read for the line before its rows are drawn again, and moves none of them', () => {
@@ -310,13 +327,14 @@ test('a text that joins the blocks of an answer is read for the line before its 
     reconcileDelegatedItems(record, null);  // drawn
     let before = views();
     arrive(seqs(2, 3, [words(whole, 3, { last_seq: 3, speech: { key: 'k1', op: 'complete', joined: ['k1', 'k2'] } })]), 3);
-    assert.deepEqual(newestMessage(record), { text: whole, at: at(2), attempt: 1 }, 'the last block brought its latest words');
+    const newest = () => { const { withdrawn: _none, ...message } = newestMessage(record); return message; };
+    assert.deepEqual(newest(), { text: whole, at: at(2), attempt: 1 }, 'the last block brought its latest words');
     assert.deepEqual(views(), [...before, undefined]);
     // The reader holds the first row, so the paint leaves the run's rows as drawn: the line goes on without them.
     reconcileDelegatedItems(record, { holds: (item) => item === record.items[0], defer() {} });
     before = views();
     arrive(seqs(3, 4, [words('Now the tests.', 4)]), 4);
-    assert.deepEqual(newestMessage(record), { text: 'Now the tests.', at: at(4), attempt: 1 });
+    assert.deepEqual(newest(), { text: 'Now the tests.', at: at(4), attempt: 1 });
     assert.deepEqual(views(), [...before, undefined]);
     // The joined text's own event, read again without the keys it joined.
     const copy = [seqs(0, 1, [piece('Part one.', 1)]), seqs(1, 2, [piece(' Part two.', 2, 'k2')]), record.items[2].activity,

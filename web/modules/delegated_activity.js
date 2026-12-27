@@ -516,22 +516,26 @@ export function delegatedLineView(item) {
 }
 
 /** The newest message on a card, as its rows show it: `{ text, at, attempt }`, the time and the attempt those of the record
- *  that brought its latest words, or null. A complete text stands whole and a draft as far as it is written; a range read
- *  again brings nothing, and an abandoned draft, a thought, a problem or a count is no message. Rows that wait for a paint,
- *  or for the reader to let go, are read as they will be shown and stay as they are. */
+ *  that brought its latest words, with `message`, which draft they are where it still streams, and `withdrawn`, the drafts
+ *  taken back. A complete text stands whole and a draft as far as it is written; a range read again brings nothing, and an
+ *  abandoned draft, a thought, a problem or a count is no message. Rows that wait for a paint, or for the reader to let go,
+ *  are read as they will be shown and stay as they are. */
 export function newestMessage(record) {
     const items = (record?.items || []).filter((item) => item.activity);
     const current = !heldProjections.get(record)?.size && items.every((item) => item.delegatedView?.activity === item.activity);
     const views = current ? items.map((item) => [item, item.delegatedView]) : projectItems(record);
-    const brought = new Map();  // a record of the run → the last message it brought words of, whichever row shows it
+    const withdrawn = new Set(), brought = new Map();  // a record of the run → the last message it brought words of, whichever row shows it
     const lastSeq = ({ part, pieces }) => pieceEnd(pieces?.at(-1) || { part }) ?? -1;
     for (const [item, view] of views) for (const shown of view.parts) {
+        if (shown.dropped) withdrawn.add(speechScope(item.activity, shown.part));
         if (shown.part.kind !== 'message' || shown.dropped || !shown.text.trim()) continue;
         const from = shown.told || shown.pieces?.at(-1).from || shown.from || item.activity, known = brought.get(from);
         if (!known || lastSeq(shown) >= lastSeq(known)) brought.set(from, shown);
     }
     const last = items.findLast((item) => brought.has(item.activity));
-    return last ? { text: brought.get(last.activity).text, at: last.sourceTs, attempt: last.attempt } : null;
+    const { part, text } = brought.get(last?.activity) || {};
+    return { withdrawn, ...(last && { text, at: last.sourceTs, attempt: last.attempt }),
+        ...(part?.speech?.op === 'fragment' && { message: speechScope(last.activity, part) }) };
 }
 
 // -- presentation --------------------------------------------------------------------------

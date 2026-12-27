@@ -36,7 +36,7 @@ MAX_TASKS = 4096  # tasks whose newest line key is kept; evicting one drops its 
 _LATE = -2  # the rank of a late-saved row: below an unsequenced line (-1) and every seq (>= 0)
 _lock = threading.Lock()  # the maps and the arrival counter
 _writing = threading.RLock()  # one line write at a time: a write takes the owed lines it finds
-_newest: OrderedDict = OrderedDict()  # (root, task_id) -> (stamp, rank, arrival, utterance) of its newest line
+_newest: OrderedDict = OrderedDict()  # (root, task_id) -> (stamp, rank, arrival) of its newest line
 _owed: OrderedDict = OrderedDict()  # (root, task_id) -> (write root, line, stamp, rank): its newest, unwritten
 _late: dict = {}  # (root, task_id) -> (line, stamp) of the late line this process installed and still sees held
 _arrivals = 0
@@ -60,20 +60,23 @@ def _record(root, task_id, facts):
 
 def _owe(root, row, rank):
     """Owe the line ``row`` gives its task's card when it is newer than the task's newest: its owner, else None. A
-    narration row gives its words; a helper's row that tells what its delegated run said gives that run's newest message."""
+    narration row gives its words; a helper's row that tells what its delegated run said gives that run's newest message.
+
+    A message the engine keys is taken once its text is complete, never by a piece: a draft can be withdrawn, and a piece
+    read after other words is the middle of a sentence. A stream without keys has no complete text to wait for."""
     global _arrivals
     told = row.get("narration") is True and row.get("reasoning") is not True
     activity = row.get("delegated_activity") if row.get("delegation_role") == "subagent" else None
     if not root or not row.get("task_id") or not (told or isinstance(activity, dict)):
         return None
     owner, stamp = (dialogue_root(root), str(row["task_id"])), str(row.get("ts") or "")
-    text, utterance = str(row.get("content", row.get("text", "")) or ""), ""
+    text = str(row.get("content", row.get("text", "")) or "")
     if not told:
-        from ouroboros.delegate_activity import newest_message
         from ouroboros.subagent_messages import last_words
 
-        text, utterance = newest_message(activity, _newest.get(owner, ("",))[-1])
-        text = last_words({"last_line": text}).get("last_line", "")
+        text = next((said for part in reversed(activity.get("parts") or []) if part.get("kind") == "message"
+                     and (part.get("speech") or {}).get("op") != "fragment"
+                     and (said := last_words({"last_line": part.get("text")}).get("last_line"))), "")
     # The worker's presentation prefix is removed by the room card as well.
     elif text.startswith("💬"):
         text = text[1:].lstrip()
@@ -81,7 +84,7 @@ def _owe(root, row, rank):
         return None
     with _lock:
         _arrivals += 1
-        key = (stamp, rank, _arrivals, utterance)
+        key = (stamp, rank, _arrivals)
         if owner in _newest and key < _newest[owner]:
             return None
         _newest[owner] = key

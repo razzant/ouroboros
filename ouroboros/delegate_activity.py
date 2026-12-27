@@ -911,30 +911,6 @@ def _speech_line(part: Dict[str, Any], abandoned: set, chars: int, log: bool) ->
     return f"{_actor_label(actor)}{tag}: {_text(text, chars)}"
 
 
-def newest_message(activity: Dict[str, Any], standing: str = "") -> Tuple[str, str]:
-    """The newest words a record brings of its executor and the engine utterance they belong to (``""`` without a key):
-    a helper's line on its card (``task_activity_facts``). ``("", "")`` when it brings none: thinking, a problem, counts,
-    an abandoned draft and an earlier message told again (``latest_message``) are no new words.
-
-    One utterance can reach a reader in several records; ``standing`` is the one the line shows now. Its next piece adds
-    nothing to a line that shows its beginning. Its complete text replaces that beginning, even one of which every word
-    was shown before (all of it ``carried``); over any other line such a text only repeats what was said."""
-    abandoned = {(mark.get("actor", ""), mark.get("key")) for mark in activity.get("speech_abandoned") or []
-                 if isinstance(mark, dict)}
-    for part in reversed(activity.get("parts") or []):
-        if part.get("kind") != "message" or not _words(part):
-            continue
-        speech = part.get("speech") if isinstance(part.get("speech"), dict) else {}
-        actor, key, piece = part.get("actor", ""), speech.get("key"), speech.get("op") == "fragment"
-        utterance = json.dumps([activity.get("run_id"), actor, key]) if key else ""
-        if piece and utterance == standing:
-            break
-        repeated = 0 < part.get("carried", 0) == part.get("chars") and utterance != standing
-        if not repeated and not (piece and (actor, key) in abandoned):
-            return part["text"], utterance
-    return "", ""
-
-
 def activity_lines(activity: Dict[str, Any], *, message_chars: int, recap: bool, log: bool = False) -> List[str]:
     """Speech first, then problems, then counts, then gaps — one plain line each."""
     lines: List[str] = []

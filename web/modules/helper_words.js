@@ -7,7 +7,8 @@
  * `record.collapsedActivity` holds the words and `record.helperWords` whose they are: when they were said (`at`, microseconds)
  * and in which attempt (null until the card knows one); `dated`, that only their time tells their attempt (a saved line
  * names none); `ending`, that its ending said them, so nothing said before or after it takes their place; `answer`, that
- * they are its report. `record.wordsSince` is when the attempt at work began, as the state dates it.
+ * they are its report; `message` and `before`, the draft of its executor's they are a part of and the line it took, which
+ * comes back if the draft is withdrawn. `record.wordsSince` is when the attempt at work began, as the state dates it.
  */
 import { boundActivityPreview, observedCauseOf, renderCollapsedActivity } from './chat_activity.js';
 import { placedAttempt } from './chat_row_placement.js';
@@ -32,17 +33,17 @@ function put(record, words, lead, held, at = '') {
 
 /** Offers a helper's line the words `text` said at `at` (an ISO instant) in `attempt`; `saved`, they are a stored last line,
  *  which names no attempt of its own and is the very line a frame of the same time already told. Refused: no words, words
- *  older than those that stand, an earlier attempt's, and any on a finished card that has its report or its cause.
- *  Returns whether the line changed. */
-export function offerWords(record, { text = '', at = '', attempt, saved = false } = {}) {
+ *  older than those that stand, an earlier attempt's, and any on a finished card that has its report or its cause. `message`,
+ *  they are a part of that draft (`newestMessage`). Returns whether the line changed. */
+export function offerWords(record, { text = '', at = '', attempt, saved = false, message } = {}) {
     if (!record?.isSubagent || !text) return false;
     const now = attemptNow(record), stamp = isoMicros(at), time = Number.isFinite(stamp) ? stamp : -Infinity;
     const held = record.collapsedActivity ? record.helperWords : null, dated = saved || attempt === undefined;
     if (record.finished && (held?.ending || record.childFailure?.attempt >= (now ?? -1))) return false;
     if (now !== null && attempt < now || dated && time < record.wordsSince) return false;
     if (held && (time < held.at || saved && time === held.at)) return false;
-    const words = boundActivityPreview(text);
-    return Boolean(words) && put(record, words, '', { at: time, attempt: attempt ?? now, dated }, at);
+    const words = boundActivityPreview(text), before = held?.message === message ? held?.before : [record.collapsedActivity || '', held];
+    return Boolean(words) && put(record, words, '', { at: time, attempt: attempt ?? now, dated, ...(message && { message, before }) }, at);
 }
 
 /** The card goes on as another attempt, or learns when its attempt began: what an earlier one said, or reported, leaves the
@@ -69,12 +70,18 @@ export function hearHelper(record, summary, at) {
 }
 
 /** The newest message of the session a helper watches, once its records on this card are read together: a range read again
- *  or a draft told whole is no newer word (delegated_activity.js). Returns whether the line changed. */
+ *  or a draft told whole is no newer word, and a draft withdrawn gives the line back (delegated_activity.js). Returns
+ *  whether the line changed. */
 export function executorWords(record) {
     if (!record.executorSpoke) return false;
     record.executorSpoke = false;
-    const said = newestMessage(record);
-    return Boolean(said) && offerWords(record, said);
+    const { withdrawn, ...said } = newestMessage(record);
+    let left = false;
+    while (withdrawn.has(record.helperWords?.message)) {
+        const [words, held] = record.helperWords.before;
+        left = put(record, words, '', held) || left;
+    }
+    return offerWords(record, said) || left;
 }
 
 /** What a state body says of a live helper: when its attempt began and its newest saved line (`gateway/work_status.py`).
