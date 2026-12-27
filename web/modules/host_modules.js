@@ -73,6 +73,11 @@ export function createHostModules({ store, draft = null, win = globalThis.window
     const factListeners = new Set();
     const disposers = [];
     const announced = new Set();  // `key@revision` of held modules a notice already named
+    // The last page's looks early_looks.js put back before the first paint, until their modules ask for them.
+    const earlyLooks = new Set(doc?.querySelectorAll?.('link[data-look]'));
+    const places = new Map([...earlyLooks].map((link, place) => [link, place]));  // a sheet's place in the cascade
+    let nextPlace = places.size;
+    let leaving = false;  // the page is going away: nobody sees what a repaint would draw
     const heldToasts = new Set();  // held notices still offering Start it: this page's Panic withdraws the offer
     // The held notices still on the page: one that left (its time ran out, closed or pressed) is let go.
     const shownHeldToasts = () => {
@@ -96,6 +101,20 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         toldFacts = facts;
         for (const listener of [...factListeners]) {
             try { listener(); } catch (error) { console.error('page-module fact listener failed', error); }
+        }
+    }
+
+    /** The colours moved: charts, diagrams and app cards on screen read them again (theme.js). */
+    const repainted = () => { if (!leaving) win?.ouroTheme?.repainted?.(); };
+
+    /** Take the early looks `unwanted(key)` names off the page: no module of this page asked for them. */
+    function dropEarlyLooks(unwanted) {
+        for (const link of earlyLooks) {
+            if (!unwanted(link.dataset.look)) continue;
+            earlyLooks.delete(link);
+            const applied = Boolean(link.sheet);
+            link.remove();
+            if (applied) repainted();
         }
     }
 
@@ -169,13 +188,24 @@ export function createHostModules({ store, draft = null, win = globalThis.window
                 const module = new URL(item.render.url, win.location.href).href, href = new URL(String(path), module).href;
                 const folder = module.match(/^.*?\/ui\/[^/]+\/ui\//)?.[0];  // this revision's own: …/<skill>/ui/<revision>/ui/
                 if (!folder || !href.startsWith(folder)) throw new Error(`${path} is not a file of this skill's ui folder`);
+                // On the page since before the first paint (its own load told the charts), or added now.
+                const early = [...earlyLooks].find((node) => node.isConnected && node.dataset.look === moduleHoldKey(item) && node.href === href);
+                earlyLooks.delete(early);
+                if (rec.status === 'mounting') rec.looks.push({ href, place: early ? places.get(early) : nextPlace++ });
                 return new Promise((resolve, reject) => {
-                    const end = (why) => { link.remove(); reject(new Error(why)); };  // whatever ends it, no start waits for it
-                    const link = Object.assign(doc.createElement('link'), { rel: 'stylesheet', href, onload: () => resolve(),
-                        onerror: () => end(`${path} did not load`) });
+                    const link = early || Object.assign(doc.createElement('link'), { rel: 'stylesheet', href });
+                    let applied = Boolean(early?.sheet);
+                    const end = (why) => {  // whatever ends it, no start waits for it
+                        link.remove();
+                        if (applied) repainted();
+                        reject(new Error(why));
+                    };
                     if (!live(rec)) { end('the module was let go'); return; }
                     controller.signal.addEventListener('abort', () => end('the module was let go'), { once: true });
-                    doc.head.append(link);
+                    if (applied) { resolve(); return; }
+                    link.onload = () => { applied = true; if (!early) repainted(); resolve(); };
+                    link.onerror = () => end(`${path} did not load`);
+                    if (!early) doc.head.append(link);
                 });
             },
             theme: Object.freeze({
@@ -191,7 +221,8 @@ export function createHostModules({ store, draft = null, win = globalThis.window
     function mount(item) {
         // The ledger entry stands before the module's first byte runs and goes a second after its start settled.
         const rec = { item, controller: new AbortController(), status: 'mounting', stage: 'import', handle: null,
-            settle: holds.starting(moduleHoldKey(item), item.revision) };
+            looks: [],  // the stylesheets its start asked for: the next page paints with them, once this start settled
+            settle: holds.starting(moduleHoldKey(item), item.revision, () => (rec.status === 'mounted' ? rec.looks : [])) };
         mounts.set(item.key, rec);
         let timer = 0;
         const starting = Promise.resolve().then(async () => {
@@ -213,6 +244,7 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             fail(rec, error);
         }).finally(() => {
             clearTimeout(timer);
+            dropEarlyLooks((key) => key === moduleHoldKey(item));  // its start is over: what it did not ask for is not its look
             setTimeout(rec.settle, settleMs);
         });
     }
@@ -267,6 +299,10 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         const fresh = [...wanted.values()].filter((item) => !mounts.has(item.key) && !store.fault(item.key));
         const held = fresh.filter((item) => holds.reason(moduleHoldKey(item), item.revision));
         fresh.filter((item) => !held.includes(item)).forEach(mount);
+        if (earlyLooks.size && store.status().loaded) {
+            const starting = new Set([...mounts.values()].map((rec) => moduleHoldKey(rec.item)));
+            dropEarlyLooks((key) => !starting.has(key));
+        }
         announce(held);
         notifyFacts();
     }
@@ -276,13 +312,16 @@ export function createHostModules({ store, draft = null, win = globalThis.window
         if (mode === 'stopped') return;
         mode = 'stopped';
         for (const rec of [...mounts.values()]) retire(rec);
+        dropEarlyLooks(() => true);
         for (const toast of shownHeldToasts()) toast.dispose?.();
         heldToasts.clear();
         notifyFacts();
     }
 
     function onPageHide(event) {
-        if (!event?.persisted) stop();
+        if (event?.persisted) return;
+        leaving = true;
+        stop();
     }
 
     const api = {

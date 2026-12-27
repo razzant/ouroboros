@@ -47,7 +47,7 @@ const seeded = (entries) => {
 };
 
 async function setup({ items = [], modules = {}, href = 'http://127.0.0.1:8765/#chat', local = storage(),
-    session = storage(), now = 1_000_000, start = true } = {}) {
+    session = storage(), now = 1_000_000, start = true, page = {} } = {}) {
     let payload = { contributions: items };
     const reads = [];
     const store = createContributionsStore({ client: { uiContributions: async () => { reads.push(1); return payload; } } });
@@ -57,7 +57,7 @@ async function setup({ items = [], modules = {}, href = 'http://127.0.0.1:8765/#
         navigations: [], localStorage: local, sessionStorage: session, isSecureContext: true,
         matchMedia: (query) => ({ matches: query.includes('reduce') }),
     });
-    const doc = Object.assign(events(), { documentElement: { dataset: { theme: 'dark' } } });
+    const doc = Object.assign(events(), { documentElement: { dataset: { theme: 'dark' } } }, page);
     const imported = [];
     const ledgerAtImport = [];
     const notices = [];
@@ -160,6 +160,89 @@ test('a page module\'s stylesheet is on the page with it and gone with it; only 
         assert.deepEqual([left, notices.length], [0, 1], path);
         assert.ok(notices[0].includes(reason), notices[0]);
     }
+});
+
+// The page a look lives in: its sheets in order, how often the host told the charts, and what the last page left.
+async function lookPage({ early = [], local = storage(), href, items = [hostItem('my-look:look')], mount, loads = true } = {}) {
+    const sheets = [], page = { repaints: 0, sheets, hrefs: () => sheets.map((node) => node.href.split('/ui/').pop()) };
+    const node = (init = {}) => ({ dataset: {}, isConnected: true, sheet: null, ...init,
+        remove() { if (sheets.includes(this)) sheets.splice(sheets.indexOf(this), 1); this.isConnected = false; } });
+    for (const [key, file, sheet = {}] of early) {
+        sheets.push(node({ dataset: { look: key }, sheet, href: `http://127.0.0.1:8765/api/extensions/my-look/ui/r1/ui/${file}` }));
+    }
+    const h = await setup({ items, local, ...(href ? { href } : {}), start: false,
+        page: { querySelectorAll: () => [...sheets], createElement: () => node(),
+            head: { append(link) { sheets.push(link); setTimeout(() => { if (loads) { link.sheet = {}; link.onload(); } else link.onerror(); }); } } },
+        modules: Object.fromEntries(items.map((item) => [item.render.url, { mount: mount || ((ctx) => ctx.style('./look.css')) }])) });
+    h.win.ouroTheme = { repainted: () => { page.repaints += 1; } };
+    h.runtime.start();
+    await tick(5);
+    return Object.assign(page, h, { looks: () => JSON.parse(local.map.get(HOLDS_KEY) || 'null')?.looks });
+}
+const OWN = 'http://127.0.0.1:8765/api/extensions/my-look/ui/r1/ui/look.css';
+
+test('a stylesheet that comes or goes tells the charts once, and one that never applied tells nothing', async () => {
+    const page = await lookPage();
+    assert.equal(page.repaints, 1, 'it came');
+    await page.publish([]);
+    assert.deepEqual([page.repaints, page.sheets.length], [2, 0], 'it went');
+    assert.equal((await lookPage({ loads: false })).repaints, 0);
+    const leaving = await lookPage();
+    leaving.win.emit('pagehide');
+    assert.deepEqual([leaving.repaints, leaving.sheets.length], [1, 0], 'a page that goes away redraws nothing');
+    const stopped = await lookPage();
+    stopped.win.emit('ouro:panic');
+    assert.equal(stopped.repaints, 2, 'Panic leaves the page on screen');
+});
+
+test('a start the page outlived leaves its stylesheets to the next page; a failed or a later one does not', async () => {
+    const page = await lookPage();
+    assert.equal(page.looks(), undefined, 'not before the start settled');
+    await tick(20);
+    assert.deepEqual(page.looks(), { 'module:my-look:look': [{ href: OWN, place: 0 }] });
+    const failed = await lookPage({ mount: async (ctx) => { await ctx.style('./look.css'); throw new Error('broke'); } });
+    await tick(20);
+    assert.equal(failed.looks(), undefined);
+    let late;
+    const slow = await lookPage({ mount: (ctx) => { late = ctx; } });
+    await late.style('./look.css');
+    await tick(20);
+    assert.deepEqual([slow.looks(), slow.sheets.length], [undefined, 1], 'a sheet asked for after the start is no part of it');
+});
+
+test('a sheet is remembered at its place among the looks, not at the moment its start settled', async () => {
+    const [slow, quick] = [hostItem('my-look:slow'), hostItem('my-look:quick')];
+    const page = await lookPage({ items: [slow, quick], mount: async (ctx) => {
+        await ctx.style(`./${ctx.key.split(':')[1]}.css`);
+        if (ctx.key === slow.key) await tick(20);
+    } });
+    await tick(45);
+    assert.deepEqual(page.hrefs(), ['slow.css', 'quick.css']);
+    assert.deepEqual(Object.entries(page.looks()).map(([key, [{ place }]]) => [key, place]),
+        [['module:my-look:quick', 1], ['module:my-look:slow', 0]]);
+});
+
+test('the module takes over the sheet the page opened with: no second one, no repaint; off removes it as usual', async () => {
+    for (const sheet of [{}, null]) {
+        const page = await lookPage({ early: [['module:my-look:look', 'look.css', sheet]] });
+        const [link] = page.sheets;
+        if (!sheet) { assert.deepEqual(page.runtime.mounted(), [], 'its start waits for it'); link.sheet = {}; link.onload(); await tick(); }
+        assert.deepEqual([page.runtime.mounted(), page.sheets.length, page.repaints], [['my-look:look'], 1, 0]);
+        await page.publish([]);
+        assert.deepEqual([page.sheets.length, page.repaints], [0, 1]);
+    }
+});
+
+test('an early sheet no module asks for leaves the page: another file, a skill that is off, a held module, Panic', async () => {
+    const early = [['module:my-look:look', 'old.css']];
+    assert.deepEqual((await lookPage({ early })).hrefs(), ['look.css'], 'the module asked for another file');
+    assert.deepEqual((await lookPage({ early, items: [] })).hrefs(), [], 'the skill is off');
+    const held = await lookPage({ early, href: 'http://127.0.0.1:8765/?hold=all#chat' });
+    assert.deepEqual([held.hrefs(), held.imported], [[], []]);
+    const stopped = await lookPage({ early, mount: () => new Promise(() => {}) });
+    assert.deepEqual(stopped.hrefs(), ['old.css'], 'it stays while its module starts');
+    stopped.win.emit('ouro:panic');
+    assert.deepEqual(stopped.hrefs(), []);
 });
 
 test('page-module facts stay observable after a producer failure', async () => {

@@ -19,7 +19,7 @@ Replies, search and actions on a message
 Writing
   composer.js, composer_model.js, chat_model_routes.js, composer_subagents.js, capsule_fit.js — the input and its choices
   swarm_presentation.js, window_file_drop.js — the label Swarm; dropped files
-  contributions.js, composer_plus.js, composer_chips.js, host_modules.js, holds.js — what skills add; modules held after a crash
+  contributions.js, composer_plus.js, composer_chips.js, host_modules.js, holds.js, web/early_looks.js — what skills add; modules held after a crash; their stylesheets back before the first paint
 Voice
   media_capture.js — microphone, camera, shared screen
   speech_providers.js, voice_recorder.js, dictation.js, voice_controls.js, dictation_chooser.js, read_aloud.js — dictation and reading aloud
@@ -93,9 +93,11 @@ Code: `pages.js`, `projects_nav.js`, `panel_widths.js`, `layout.js`, `web/style.
 
 My human chooses Light, Dark or System, and only that choice decides the palette. As a rule a cookie named after the installation keeps the choice, so it survives a change of port. A skill's frame gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
 
+A skill's page module can lay its own stylesheet over the palette. When one comes or goes, charts, diagrams and app cards on screen repaint as they do for Light and Dark. A reload asks for the stylesheets of the last start ahead of its first paint, unless their module is held or the page was opened with `?hold=all`; one record serves one load, and a browser that cannot hold its first paint may show my own colours for a moment.
+
 One subscription for the whole page raises the alerts. It hears only live messages, so neither history nor a reconnect raises one. The desktop app offers each alert to the system first; if the system certainly did not take it, the page shows it. An accepted alert does not prove that it was shown, because macOS can accept one that it hides.
 
-Code: `web/theme.js`, `theme_palette.js`, `notifications.js`, `web/app.js`.
+Code: `web/theme.js`, `web/early_looks.js`, `theme_palette.js`, `host_modules.js`, `notifications.js`, `web/app.js`.
 
 ### Files
 

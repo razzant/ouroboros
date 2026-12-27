@@ -275,6 +275,25 @@ test('a mounted diagram redraws from its parked source, in the new ink', async (
     } finally { dom.restore(); }
 });
 
+test('a skill\'s stylesheet moves a diagram\'s ink within one theme; a repaint that moved nothing sets nothing up again', async () => {
+    const dom = installDom();
+    const mermaid = installMermaid();
+    const { enhanceChatMarkdown } = await import(`../modules/chat_markdown.js?look=${Date.now()}`);
+    const shipped = TOKENS.dark['--diagram-primary'];
+    try {
+        const dispose = enhanceChatMarkdown(mountRoot(dom, mermaidFence('graph TD; A-->B')));
+        await flush();
+        for (const colour of ['#1d2229', '#1d2229', shipped]) {
+            TOKENS.dark['--diagram-primary'] = colour;
+            dom.announce();
+            await flush();
+        }
+        assert.deepEqual(mermaid.inits, [shipped, '#1d2229', shipped]);
+        assert.equal(mermaid.renders.length, 4);
+        dispose();
+    } finally { TOKENS.dark['--diagram-primary'] = shipped; dom.restore(); }
+});
+
 test('diagrams drawn at once each keep their own drawing under their own name', async () => {
     const dom = installDom();
     const mermaid = installMermaidNames();

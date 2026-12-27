@@ -290,7 +290,8 @@ address whose older choice has not carried over yet. A browser that refuses cook
 keeps the choice for its address only and says so; refusing storage as well, it lasts
 until the window reloads. The installation scope is the theme's alone: a touch screen's
 Interface size and the notification choices (§9) stay with each address. Switching repaints
-mounted charts and diagrams without rebuilding views or losing drafts. A chart the host
+mounted charts and diagrams without rebuilding views or losing drafts, and so does a skill's
+stylesheet that comes or goes ("Skills in the page"). A chart the host
 draws (widgets, living cards) gives its series four default colours in one order,
 deeper in Light (#474); Markdown charts and iframe interiors keep their author's
 colours. Keeping the choice through a desktop quit needs an app (launcher) from
@@ -2485,7 +2486,10 @@ least) only while a room shows it on a visible page; a source that fails says
 capsule, lists what folds; with no room even for it (a phone's row, which Ouroboros's picture
 leads), each chip is listed in "+" under its skill's name. A skill's trusted page module works
 only through its small context (its provider, a notice, words into the draft,
-its own stylesheet) and never draws into the composer or the feed. A module that fails is off for
+its own stylesheet) and never draws into the composer or the feed. A reload paints with that stylesheet from the
+first frame. The shipped colours can still show briefly where that is not possible: a browser that cannot hold its
+first paint for the sheet (Firefox), a page opened before the last one's modules had started, a server that has not
+loaded its skills yet. A module that fails is off for
 this page and the rest of the page keeps working. One ordinary notice names it
 once and leaves by itself; the module stands as a case: a row on the card that
 starts Extensions › Skills and an entry on Ouroboros's card in Settings, each
@@ -2509,7 +2513,7 @@ Code that stops the page later than a second after its start is not held; Close,
 Stop or the skill's switch stops it. The way out of a page that froze is the
 surface's own: quit or close it and open it again. Opened with `?hold=all`, a page holds every such item for that
 load (`Held back: this page was opened with everything held.`), each released by
-its own control. Ouroboros reads the fact in one System row in the chat that
+its own control, and shows no skill's stylesheet: the way back from a look that makes the page unusable. Ouroboros reads the fact in one System row in the chat that
 owns the item.
 
 ### Sign-ins on a skill's card

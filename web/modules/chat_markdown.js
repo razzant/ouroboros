@@ -453,26 +453,25 @@ function hardenMermaidLinks(node) {
 }
 
 function initializeMermaid(api) {
-    const theme = typeof document !== 'undefined' ? document.documentElement.dataset.theme || 'dark' : 'dark';
-    if (mermaidInitialized === theme) return;
     const rootStyle = typeof getComputedStyle === 'function' && typeof document !== 'undefined'
         ? getComputedStyle(document.documentElement)
         : null;
     const diagramToken = (name, fallback) => rootStyle?.getPropertyValue(name).trim() || fallback;
-    api.initialize({
-        ...MERMAID_CONFIG,
-        themeVariables: {
-            fontFamily: diagramToken('--diagram-font', 'Inter, system-ui, sans-serif'),
-            background: diagramToken('--diagram-bg', '#131415'),
-            primaryColor: diagramToken('--diagram-primary', '#212223'),
-            primaryTextColor: diagramToken('--diagram-primary-text', '#efeff2'),
-            primaryBorderColor: diagramToken('--diagram-border', '#717171'),
-            lineColor: diagramToken('--diagram-line', '#989898'),
-            secondaryColor: diagramToken('--diagram-secondary', '#28292a'),
-            tertiaryColor: diagramToken('--diagram-tertiary', '#151617'),
-        },
-    });
-    mermaidInitialized = theme;
+    const themeVariables = {
+        fontFamily: diagramToken('--diagram-font', 'Inter, system-ui, sans-serif'),
+        background: diagramToken('--diagram-bg', '#131415'),
+        primaryColor: diagramToken('--diagram-primary', '#212223'),
+        primaryTextColor: diagramToken('--diagram-primary-text', '#efeff2'),
+        primaryBorderColor: diagramToken('--diagram-border', '#717171'),
+        lineColor: diagramToken('--diagram-line', '#989898'),
+        secondaryColor: diagramToken('--diagram-secondary', '#28292a'),
+        tertiaryColor: diagramToken('--diagram-tertiary', '#151617'),
+    };
+    // The colours themselves, not the theme's name: a skill's stylesheet moves them within one theme.
+    const painted = JSON.stringify(themeVariables);
+    if (mermaidInitialized === painted) return;
+    api.initialize({ ...MERMAID_CONFIG, themeVariables });
+    mermaidInitialized = painted;
 }
 
 const diagramFailureWords = reason => reason === 'library'

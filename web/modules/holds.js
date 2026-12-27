@@ -9,6 +9,8 @@
 // presses it or the item's code changes (a new revision). The same record keeps the owner's Stop on a Widgets card
 // and Close on a card in a message, so they survive a reload on this device. The page that opens with `?hold=all`
 // holds every item for that load. Read once per page: this page's own starts in flight are never its holds.
+// Beside the holds stand the stylesheets a page module's start put on the page (`looks`), written when that start
+// settles: web/early_looks.js puts them back before the next page's first paint, under the same holds.
 
 import { isTelegramHost } from './host_telegram.js';
 
@@ -61,24 +63,25 @@ function forgetHoldAll(win) {
  */
 export function createHolds({ win = globalThis.window, now = () => Date.now() } = {}) {
     const store = pickStore(win);
+    const record = (value) => (value && typeof value === 'object' ? value : {});
     const read = () => {
-        try {
-            const parsed = JSON.parse(store?.getItem(HOLDS_KEY) || 'null');
-            return parsed && typeof parsed.entries === 'object' && parsed.entries ? parsed.entries : {};
-        } catch { return {}; }
+        let parsed = null;
+        try { parsed = JSON.parse(store?.getItem(HOLDS_KEY) || 'null'); } catch { /* unreadable: an empty ledger */ }
+        return { entries: record(parsed?.entries), looks: record(parsed?.looks) };
     };
-    const write = (entries) => {
+    const write = ({ entries, looks }) => {
         // Each reason keeps its newest MAX_ENTRIES: a start passing through never pushes out an owner's Stop / Close.
         const byAge = Object.entries(entries).sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0));
         const kept = ['owner', 'start'].flatMap((reason) => byAge.filter(([, entry]) => entry?.reason === reason)
             .slice(0, MAX_ENTRIES));
-        try { store?.setItem(HOLDS_KEY, JSON.stringify({ v: 1, entries: Object.fromEntries(kept) })); } catch { /* full or refused */ }
+        const ledger = { v: 1, entries: Object.fromEntries(kept), ...(Object.keys(looks).length ? { looks } : {}) };
+        try { store?.setItem(HOLDS_KEY, JSON.stringify(ledger)); } catch { /* full or refused */ }
     };
-    const update = (change) => { const entries = read(); change(entries); write(entries); };
+    const update = (change) => { const ledger = read(); change(ledger.entries, ledger.looks); write(ledger); };
     for (const key of RETIRED_KEYS) {
         try { store?.removeItem(key); } catch { /* blocked */ }
     }
-    const initial = read();
+    const initial = read().entries;
     const prior = new Map();
     const unreported = new Set();
     const owners = new Set();
@@ -101,7 +104,9 @@ export function createHolds({ win = globalThis.window, now = () => Date.now() } 
             if (prior.has(key) && prior.get(key) === String(rev ?? '')) return 'start';
             return holdAll ? 'all' : '';
         },
-        starting(key, rev = '') {
+        /** `look()` answers, when the start settles, the stylesheets it put on the page, each `{href, place}` with its
+         *  place among the looks there (page modules only). */
+        starting(key, rev = '', look = () => []) {
             starts += 1;
             const entry = { reason: 'start', rev: String(rev ?? ''), at: now(), n: starts };
             update((entries) => { if (entries[key]?.reason !== 'owner') entries[key] = entry; });
@@ -110,7 +115,9 @@ export function createHolds({ win = globalThis.window, now = () => Date.now() } 
                 if (settled) return;
                 settled = true;
                 pending.delete(settle);
-                update((entries) => {
+                const sheets = look();
+                update((entries, looks) => {
+                    if (sheets.length) looks[key] = sheets;
                     const held = entries[key];
                     if (held?.reason === 'start' && held.at === entry.at && held.n === entry.n && held.rev === entry.rev) {
                         delete entries[key];

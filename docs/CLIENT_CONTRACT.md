@@ -1030,6 +1030,8 @@ Like `module/`, a GET under `ui/<revision>/` is host-owned, never the skill's ow
 route. These modules are distinct from the opaque-origin widget frame protocol.
 The builtin client records each module's start in its start ledger (Living cards above) and does not import a
 module again by itself after a start of that revision the page did not outlive; one notice names it with Start it.
+The ledger also keeps the stylesheets that start put on the page. The next load asks for them ahead of its first
+paint, once per record, unless the module is held or the address says `?hold=all`.
 
 `GET`/`POST /api/ui/preferences` persist `voice: {stt:"", tts:"", tts_voice:""}`
 (`tts_voice`: the chosen tts provider's voice id, empty for its own pick),
