@@ -1006,6 +1006,7 @@ test('a wake held by the total budget is said under that card: raising it alone 
     assert.equal(totalBudgetHoldLine(null, { monthly: true }), null);
     // The month's own money stopped it: it needs nobody's press, and the line says what it waits for.
     const returning = totalBudgetHoldLine(state({ ...HELD, live_wake_hold: { cause: 'total_budget', returns_on: '2026-12-31T21:00:00+00:00' } }), { monthly: true });
+    assert.deepEqual([returning.tone, returning.text], ['muted', 'The consciousness wake-up stopped when the monthly limit was reached.'], 'no move of a person, so no amber');
     assert.equal(returning.note, 'It goes on by itself when the month starts over, or as soon as you raise the limit.');
 });
 

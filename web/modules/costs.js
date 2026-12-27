@@ -234,12 +234,13 @@ export function allowancePresentation(snapshot, { now = Date.now(), timeZone, re
 export function totalBudgetHoldLine(snapshot, { monthly = false } = {}) {
     const wake = snapshot ? heldWake(snapshot) : '';
     if (!wake || snapshot.holdCause !== 'total_budget') return null;
+    if (snapshot.holdReturnsOn) return { wake, tone: 'muted', text: 'The consciousness wake-up stopped when the monthly limit was reached.',
+        note: 'It goes on by itself when the month starts over, or as soon as you raise the limit.' };
     return { wake, tone: 'warn',
         text: monthly ? 'The consciousness wake-up stopped when the spending limit was reached.'
             : 'The consciousness wake-up stopped when the total budget was spent.',
-        note: snapshot.holdReturnsOn ? 'It goes on by itself when the month starts over, or as soon as you raise the limit.'
-            : monthly ? 'Raising the limit alone does not resume it; Resume or Stop now on its card.'
-                : 'Raising Total budget alone does not resume it; Resume or Stop now on its card.' };
+        note: monthly ? 'Raising the limit alone does not resume it; Resume or Stop now on its card.'
+            : 'Raising Total budget alone does not resume it; Resume or Stop now on its card.' };
 }
 
 /** The consciousness limit as a meter: its spend of the 24-hour limit in the limit's money, the share, what is left,
