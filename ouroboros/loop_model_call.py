@@ -105,7 +105,7 @@ def _run_cross_model_fallback_chain(
     *, llm, ctx, tools, messages, active_model, active_use_local, tool_schemas,
     active_effort, max_retries, drive_logs, task_id, round_idx, event_queue,
     accumulated_usage, task_type, emit_progress, context_fit_plan,
-    active_context_mode,
+    active_context_mode, passive_move: bool = False,
 ) -> tuple:
     """Try the configured routes other than the acting binding ahead of any further wait. An eligible unknown
     outcome moves on with facts-only recovery input (a real, possibly charged generation); an ineligible
@@ -232,7 +232,7 @@ def _run_cross_model_fallback_chain(
         return model, local, plan, mode
 
     rows = _route_candidates(tools._ctx, active_model, active_use_local, str(getattr(context_fit_plan, "model_role", "") or ""), waiter)
-    recovery = RecoveryRoutes(accumulated_usage, round_idx)
+    recovery = RecoveryRoutes(accumulated_usage, round_idx, passive_move=passive_move)
     tried, skipped, recovering_output = [], [], output_recovery.ready_for_fallback(accumulated_usage)  # skips: this walk's
     previous_model, previous_use_local, kept = active_model, active_use_local, turn_reason(accumulated_usage)
     msg, adopted, fresh, restore_cause, skip, mixed = None, False, True, False, None, False
@@ -296,7 +296,8 @@ def _run_cross_model_fallback_chain(
         else:
             announce()  # one-shot fallback when a stub transport answered without calling physical_fit_predicate
         previous_model, previous_use_local = candidate_call.active_model, candidate_call.active_use_local
-        if msg is None and not recovering_output and (refusal := getattr(slot, "_deferred_resource_refusal", None)):
+        refusal, slot._deferred_resource_refusal = getattr(slot, "_deferred_resource_refusal", None), None
+        if msg is None and not recovering_output and refusal:
             quota_held.append((refusal, candidate_call, kept_route_binding(candidate_call.active_model, candidate_call.active_use_local, fallback_role, overrides=waiter.overrides if waiter else None)))
         # A model that declined on another account has no wait to cure that; another model's eligible wait stays.
         first_refusal, deferred, deferred_candidate = held_refusal(accumulated_usage, quota_held, waiter, round_idx)
@@ -389,7 +390,8 @@ def _run_cross_model_fallback_chain(
 
 
 def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode: Any, *,
-                          context_fit_plan: Any, active_context_mode: str, emit_progress: Callable[..., None]) -> tuple:
+                          context_fit_plan: Any, active_context_mode: str, emit_progress: Callable[..., None],
+                          passive_move: bool = False) -> tuple:
     """The recovery order of one round's outcome.
 
     Each observed failure can use configured alternatives, including during an existing
@@ -434,7 +436,7 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
             max_retries=limit_ctx.max_retries, drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id,
             round_idx=limit_ctx.round_idx, event_queue=limit_ctx.event_queue, accumulated_usage=usage,
             task_type=limit_ctx.task_type, emit_progress=emit_progress, context_fit_plan=context_fit_plan,
-            active_context_mode=active_context_mode)
+            active_context_mode=active_context_mode, **({"passive_move": True} if passive_move else {}))
         outstanding = usage.get("_pending_transport_outcome") or pending
         exhausted = usage.get("_last_llm_error_kind") == "llm_output_exhausted"
         if (msg is None and not _walk_fenced(ctx, usage) and (outstanding or not exhausted)

@@ -7,9 +7,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import route_choice
-from tests._native_model_testing import live_wait as live_wait, MODEL, setup as setup  # noqa: F401 -- the shared scripted engine and its fixtures
+from ouroboros import claudexor_credit_dispatch, claudexor_credits, route_choice
+from ouroboros.failure_classification import RecoveryRoutes, held_acting_refusal
+from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+from ouroboros.model_wait import ModelWaitInterrupted
+from tests._native_model_testing import live_wait as live_wait, MODEL, result, setup as setup  # noqa: F401 -- the shared scripted engine and its fixtures
 from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _DENIED, _FILTERED, _LOST, _QUOTA, _says, _scripted_round, REPLACED, UNKNOWN, _edit_settings, main_call as main_call  # noqa: F401 -- the shared scripted engine and its fixtures
+
+FOURTH = "claudexor::codex=fourth-model"
+D = "fourth-model"
 
 def _replaced_spare(main_call, monkeypatch, *, during_card, **options):
     """The primary declines, the first spare reports quota and the second refuses; the first spare's refusal is kept for
@@ -157,3 +163,160 @@ def test_passive_edit_during_quota_card_after_400_primary_and_content_refusal_ne
     assert run.models == [A, C], (run.models, run.sent, uploads)
     assert (B, "account-e") not in uploads and (C, "account-e") not in uploads and (C, "account-d") not in uploads
     assert run.text not in ("never-primary", "never-spare")
+
+
+@pytest.mark.parametrize("refusal", [_DENIED, _FILTERED], ids=["codex-denial", "content-filter"])
+def test_passive_edit_replacing_quota_spare_with_fresh_fourth_model_completes_without_resending_primary(
+    main_call, monkeypatch, refusal,
+):
+    """Settings replaces the quota-exhausted spare B with a brand-new fourth model D while B's card is open:
+    primary A (400) is never resent, declined C is skipped, and fresh D answers cleanly."""
+    polls, real = [], route_choice.wait_watch_change
+
+    def watching(waiter, *args, **kwargs):
+        passive = real(waiter, *args, **kwargs)
+        polls.append(1)
+        if len(polls) == 1:
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{FOURTH},{THIRD}")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-e", "account-c"]}))
+        return passive
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", watching)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_BAD, _says("never-a")], B: [_QUOTA, _says("never-b")], C: [refusal], D: [_says("fourth")]},
+                          accounts=("account-b", "account-c"))
+    assert run.cards == 1 and run.models == [A, C, D] and run.text == "fourth", (run.cards, run.models, run.text)
+
+
+@pytest.mark.parametrize("refusal", [_DENIED, _FILTERED], ids=["codex-denial", "content-filter"])
+def test_stale_deferred_quota_from_later_spare_never_leaks_to_primary_account_after_passive_move(
+    main_call, monkeypatch, refusal,
+):
+    """A -> 400, B -> quota, C -> content refusal, D -> quota. On B's card, Settings removes both B and D, leaving
+    only C. Skipping A on re-entry must clear D's stale deferred refusal so no card opens for removed D and no send
+    or credit approval ever goes out for D under account-a."""
+    _ctx, gateway, _owner, _events, _decide, _observations = main_call
+    client = "ouroboros-" + "a" * 32
+    gateway.operation_catalog = [{"method": m, "path": "/v2/account-credits"} for m in ("GET", "PATCH")]
+    monkeypatch.setattr(claudexor_credits, "credit_client", lambda: client)
+    monkeypatch.setattr(claudexor_credits, "read_credits", lambda _gw, **_kw: {"client": client, "accounts": [{
+        "harnessId": "codex", "profileId": "account-a", "mode": "native_credits", "payerId": "payer-a",
+        "payerLabel": "Fixture A", "enabled": True, "revision": "rev-a", "eligible": True, "reason": None}]})
+    monkeypatch.setattr(claudexor_credit_dispatch, "paid_dispatch_allowed", lambda _ctx=None: True)
+
+    polls, real = [], route_choice.wait_watch_change
+
+    def watching(waiter, *args, **kwargs):
+        passive = real(waiter, *args, **kwargs)
+        polls.append(1)
+        if len(polls) == 1:
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", THIRD)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-c"]}))
+        return passive
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", watching)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD, FOURTH],
+                          {A: [_BAD, _says("never-a")], B: [_QUOTA, _says("never-b")], C: [refusal],
+                           D: [_QUOTA, _says("never-d")]},
+                          accounts=("account-b", "account-c", "account-d"))
+    uploads = [(payload["model"], payload["account"].get("profileId")) for payload, _key in gateway.uploads]
+    by_key = {key: payload for payload, key in gateway.uploads}
+    paid_models = [by_key[key]["model"] for key, opts in zip(gateway.creates, gateway.capture_requests)
+                   if opts.get("credit_approval")]
+    assert run.cards == 1 and len(polls) >= 1, (run.cards, polls)
+    assert run.models == [A, C], (run.models, run.sent, uploads)
+    assert (D, "account-a") not in uploads and uploads.count((D, "account-d")) == 1, uploads
+    assert paid_models == [A], paid_models
+    assert run.usage.get("execution_status") == "infra_failed" and run.usage.get("reason_code") == "provider_unavailable"
+
+
+def test_passive_edit_with_non_primary_acting_route_never_resends_acting_or_refused_primary(main_call, monkeypatch):
+    """Round 1: A -> 400, B answers with a tool call so B becomes the acting route. Round 2: acting B -> 400,
+    primary A -> 400, C -> quota, D -> content refusal. Removing C during C's card must not resend B OR A."""
+    polls, real = [], route_choice.wait_watch_change
+
+    def watching(waiter, *args, **kwargs):
+        passive = real(waiter, *args, **kwargs)
+        polls.append(1)
+        if len(polls) == 1:
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{SIBLING},{FOURTH}")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-d"]}))
+        return passive
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", watching)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD, FOURTH],
+                          {A: [_BAD, _BAD, _says("never-a")],
+                           B: [lambda: (result(), "response_received"), _BAD, _says("never-b")],
+                           C: [_QUOTA, _says("never-c")],
+                           D: [_FILTERED]},
+                          accounts=("account-b", "account-c", "account-d"))
+    assert run.cards == 1 and len(polls) >= 1
+    assert run.models == [A, B, B, A, D], (run.models, run.sent)
+    assert run.text not in ("never-a", "never-b", "never-c")
+
+
+def test_passive_move_hold_excludes_auth_and_resource_refusals_so_api_key_cards_stay_reachable(monkeypatch):
+    """In a denial round, passive_move holds settled non-access refusals (400 bad_request) on both acting and
+    fallback routes, but NEVER skips auth_error / 401 / resource_refusal rows so direct API Retry cards remain
+    reachable, and never skips settled refusals when passive_move=False (cold Resume)."""
+    api_model = "openai/gpt-5"
+    monkeypatch.setattr("ouroboros.failure_classification.live_retry_binding", lambda b: (*b[:3], "rev-1"))
+    monkeypatch.setattr("ouroboros.loop_transport._acting_binding", lambda _ctx, model: (model, False, ""))
+
+    def _usage(primary_row):
+        return {"execution_id": "e", "llm_call_refs": [
+            primary_row,
+            {"round_id": "e:round:1", "model": SIBLING, "use_local": False, "failure_code": "content_filter",
+             "attempt_custody_state": "settled", "attempt_end_known": True, "ts": "2026-12-26T10:00:02+00:00"},
+        ]}
+
+    base = {"round_id": "e:round:1", "model": api_model, "use_local": False, "connection_revision": "rev-1",
+            "attempt_custody_state": "settled", "attempt_end_known": True, "ts": "2026-12-26T10:00:01+00:00"}
+    auth_row = {**base, "failure_code": "auth_error", "status_code": 401, "resource_refusal": "api_key_auth"}
+    raw_401 = {**base, "failure_code": "provider_error", "status_code": 401, "resource_refusal": ""}
+    billing_row = {**base, "failure_code": "bad_request", "status_code": 400, "resource_refusal": "api_key_billing"}
+    bad_row = {**base, "failure_code": "bad_request", "status_code": 400, "resource_refusal": ""}
+    ctx = SimpleNamespace()
+    binding = (api_model, False, "")
+
+    for access_row in (auth_row, raw_401, billing_row):
+        u = _usage(access_row)
+        assert held_acting_refusal(None, ctx, u, api_model, 1, passive_move=True) == {}
+        assert RecoveryRoutes(u, 1, passive_move=True).holds(binding) == (0.0, {})
+
+    u_bad = _usage(bad_row)
+    assert held_acting_refusal(None, ctx, u_bad, api_model, 1, passive_move=True) == bad_row
+    assert RecoveryRoutes(u_bad, 1, passive_move=True).holds(binding) == (0.0, bad_row)
+    assert held_acting_refusal(None, ctx, u_bad, api_model, 1, passive_move=False) == {}
+    assert RecoveryRoutes(u_bad, 1, passive_move=False).holds(binding) == (0.0, {})
+
+
+def test_passive_route_moved_survives_owner_launch_authority_contention_without_resending_primary(main_call, monkeypatch):
+    """After a passive route_moved wake replaces B with fresh D, a transient owner_launch_authority_unavailable
+    contention yield on D must preserve passive_route_moved so primary A (400) is still not resent."""
+    _ctx, gateway, _owner, _events, _decide, _observations = main_call
+    polls, real = [], route_choice.wait_watch_change
+
+    def watching(waiter, *args, **kwargs):
+        passive = real(waiter, *args, **kwargs)
+        polls.append(1)
+        if len(polls) == 1:
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{FOURTH},{THIRD}")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-e", "account-c"]}))
+        return passive
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", watching)
+    contended = []
+
+    def fourth_step():
+        if not contended:
+            contended.append(1)
+            raise ModelWaitInterrupted("owner_launch_authority_unavailable", role="fallback:0")
+        return _says("fourth")
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_BAD, _says("never-a")], B: [_QUOTA, _says("never-b")], C: [_FILTERED],
+                           D: [fourth_step]},
+                          accounts=("account-b", "account-c"))
+    assert len(contended) == 1 and run.cards == 1
+    assert run.models == [A, C, D] and run.text == "fourth", (run.models, run.sent, run.text)

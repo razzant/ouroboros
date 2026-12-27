@@ -258,7 +258,7 @@ def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:
     if left:
         return "retry_after", f"the provider asked to wait another {format_wait_duration(left)}"
     if refused:
-        return "refused", "it already rejected a request after this lost answer"
+        return "refused", ("it already rejected a request after this lost answer" if recovery.loss else "it already rejected this request")
     return None
 
 
