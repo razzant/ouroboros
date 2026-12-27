@@ -20,7 +20,7 @@ A skill can give its message an id. The same message sent again under that id in
 
 If I crash after a message was handed to me and neither work nor answer is found, the message reads `lost`. The skill must not send it again, because its work may already have acted. A cancel stops the work the message started, with its helpers, and `unresolved` means that their end is not certain; a message I have not begun cannot be cancelled and is still handled.
 
-A connector, or an unmodified skill that came with the app, may answer a tool call from Main or an open Project later (`POST /late_result`), if the tool declares `late_result: true`. The answer goes to the root of the work that asked. If that has ended normally, it starts one turn that can only answer or stay silent; if it was stopped or failed, or its time or its Project has ended, the answer starts nothing and is at most saved in the room.
+A connector, or an unmodified skill that came with the app, may answer a tool call from Main or an open Project later (`POST /late_result`), if the tool declares `late_result: true`. The answer goes to the root of the work that asked. If that has ended normally, it starts one turn that can only answer or stay silent; after a Stop, a failure, an expiry or the closing of the Project it starts nothing and is at most saved in the room. Desktop grants recheck task revisions without loading operation histories.
 
 Code: `supervisor/message_ingress.py`, `extension_late_result.py`, `gateway/host_late_result.py`.
 
