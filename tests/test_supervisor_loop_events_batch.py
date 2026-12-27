@@ -3,7 +3,7 @@
 A starvation class of a live incident: a producer that keeps the worker event queue
 non-empty used to hold the loop inside its drain until the queue was empty, so an owner
 message waited behind every queued event. One events pass now drains at most N events or
-T seconds (``runtime_limits``), FIFO, the remainder next turn; bridge intake runs every
+T seconds (``runtime_limits``), FIFO, the remainder in one more pass or the next turn; bridge intake runs every
 turn and only polls when the pass stopped at its bound (its 1 s wait would idle a turn
 that has work). The compatibility projection the drained ``llm_usage`` events mark is
 written once per marked pass, off the loop (tests/test_display_projections.py).
@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import server_liveness as sl
+from supervisor.event_observation import ProgressRetryWait
 
 
 def _ctx(dispatched: list):
@@ -165,14 +166,14 @@ class _InboxBridge:
 
 def _ticks(monkeypatch, tmp_path, backlogs, *, queued=(), real_sleep=False):
     """Run the REAL ``server._run_supervisor`` (its collaborators stubbed by the shutdown suite's
-    harness) for one tick per scripted drain verdict; returns the bridge and the idle sleeps."""
+    harness) for one tick per entry, the verdicts of that tick's passes; returns the bridge and the idle sleeps."""
     import server
     from supervisor import message_bus as bus_mod
     from tests.test_server_shutdown import _run, _supervisor_harness
 
     intake = server._process_bridge_updates
     rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * len(backlogs) + ["stop"])
-    bridge, verdicts, sleeps = _InboxBridge(queued), list(backlogs), []
+    bridge, verdicts, sleeps = _InboxBridge(queued), [verdict for tick in backlogs for verdict in tick], []
     monkeypatch.setattr(bus_mod, "LocalChatBridge", lambda _settings: bridge)
     monkeypatch.setattr(server, "_dialogue_bridge", None)
     monkeypatch.setattr(server, "_process_bridge_updates", intake)
@@ -181,23 +182,95 @@ def _ticks(monkeypatch, tmp_path, backlogs, *, queued=(), real_sleep=False):
         sleep=lambda sec: (sleeps.append(sec), time.sleep(sec) if real_sleep else None),
         monotonic=time.monotonic, time=time.time, thread_time=time.thread_time))
     _run(rec, server)
-    assert not verdicts, "one tick per scripted drain verdict"
+    assert not verdicts, "every scripted pass ran"
     return bridge, sleeps
 
 
 def test_a_tick_whose_drain_stopped_at_its_bound_polls_intake_and_an_idle_tick_keeps_its_wait(monkeypatch, tmp_path):
     """Under a backlog the owner message is still taken in the same tick, without the 1 s wait;
     an idle tick keeps today's wait, and only it pays the idle sleep."""
-    bridge, sleeps = _ticks(monkeypatch, tmp_path, [True, False, True], queued=["owner message"])
+    bridge, sleeps = _ticks(monkeypatch, tmp_path, [[True, True], [False], [True, False]], queued=["owner message"])
     assert [(timeout, taken) for timeout, taken, *_ in bridge.calls] == [
         (0, "owner message"), (1, None), (0, None)], bridge.calls
     assert sleeps == [0.5]
 
 
+RETRY = ProgressRetryWait(0.05)
+
+
+@pytest.mark.parametrize("verdicts, during, passes, wait, busy", [
+    ([True, True], "", 2, 0, True),               # events still wait: a second pass before the rest of the turn
+    ([True, False], "", 2, 0, True),              # and no idle wait after a turn that had more than one pass of work
+    ([True, RETRY], "", 2, 0.05, True),
+    ([RETRY], "", 1, 0.05, True),                 # only a busy room holds the next step: its short wait, no second pass
+    ([False], "", 1, 1, False),
+    ([True], "message waits", 1, 0, True),        # my human's message goes before a second pass
+    ([True], "message taken", 1, None, True),     # and so it does when a step's write let it in
+    ([True], "stop", 1, None, True),
+    ([True], "restart", 1, None, True),
+])
+def test_a_turn_gives_waiting_events_one_more_pass_unless_somebody_goes_first(verdicts, during, passes, wait, busy):
+    """The rest of a loaded turn lasts longer than one pass, so progress lines came minutes late. The second pass finds
+    a fresh stamp of the same phase and keeps the turn's worst lag."""
+    state, waits, stamps = {"now": ""}, [], []
+    bridge = SimpleNamespace(has_pending_inbox=lambda: state["now"] == "message waits")
+
+    def one_pass(_event_q, _ctx, liveness, *, progress_intake, **_kw):
+        stamps.append((liveness[0], liveness[1].get("phase")))
+        liveness[0] = 0.0
+        state["now"] = during
+        if during == "message taken":
+            progress_intake()
+            waits.clear()
+        return verdicts[len(stamps) - 1]
+
+    server = SimpleNamespace(drain_worker_events=one_pass,
+                             _process_bridge_updates=lambda _b, at, _c, *, timeout, **_kw: waits.append(timeout) or at)
+    liveness = [5.0, {"phase": "events"}, time.thread_time(), 7.0]
+    turn_busy = sl.drain_foreground(
+        server, None, SimpleNamespace(bridge=bridge, progress_writer=object()), liveness, [0],
+        stopping=lambda: state["now"] == "stop", restart_requested=lambda: state["now"] == "restart",
+        on_restart=lambda *_: None)
+    assert (len(stamps), waits, turn_busy) == (passes, [] if wait is None else [wait], busy)
+    assert stamps[0] == (5.0, "events") and all(at > 5.0 and phase == "events" for at, phase in stamps[1:])
+    assert liveness[3] == 7.0
+
+
+@pytest.mark.parametrize("arrives", [False, True])
+def test_a_message_that_arrives_as_the_second_pass_begins_comes_before_its_first_event(monkeypatch, dispatch_spy, arrives):
+    """A first event of the second pass can be a restart, after which nobody would answer the message."""
+    from supervisor.event_observation import ObservedEventQueue
+
+    monkeypatch.setattr(sl, "SUPERVISOR_EVENT_BATCH_MAX_EVENTS", 2)
+    bus, ctx, inbox, order = ObservedEventQueue(), _ctx([]), [], []
+    for n in range(2):
+        bus.put({"type": "worker_event", "n": n})
+    bus.put({"type": "restart_request", "n": 2})
+    bus.put({"type": "worker_event", "n": 3})
+    ctx.bridge = SimpleNamespace(has_pending_inbox=lambda: bool(inbox))
+    take = bus.drain_pass_batch
+
+    def taken(*args, **kwargs):
+        if arrives and len(ctx.dispatched) == 2 and not inbox:
+            inbox.append("owner message")
+        return take(*args, **kwargs)
+
+    monkeypatch.setattr(bus, "drain_pass_batch", taken)
+    server = SimpleNamespace(drain_worker_events=sl.drain_worker_events,
+                             _process_bridge_updates=lambda _b, at, _c, **_kw: order.append(("intake", list(inbox))) or at)
+    assert sl.drain_foreground(server, bus, ctx, _liveness(), [0], stopping=lambda: False,
+                               on_restart=lambda evt, _c: order.append(("restart", evt["n"]))) is True
+    if arrives:
+        assert ctx.dispatched == [0, 1] and order == [("intake", ["owner message"])]
+        assert [bus.get_nowait()["n"] for _ in range(bus.qsize())] == [2, 3]
+    else:
+        assert ctx.dispatched == [0, 1, 3] and order == [("restart", 2), ("intake", [])] and bus.empty()
+
+
 def test_an_idle_loop_waits_on_its_inbox_without_spinning(monkeypatch, tmp_path):
     """One idle tick, intake to intake, is the inbox wait plus the idle sleep, and the loop
     thread spends that time blocked: its CPU over the tick stays far below the wall."""
-    bridge, sleeps = _ticks(monkeypatch, tmp_path, [False, False], real_sleep=True)
+    bridge, sleeps = _ticks(monkeypatch, tmp_path, [[False], [False]], real_sleep=True)
     (_t0, _x0, wall0, cpu0), (_t1, _x1, wall1, cpu1) = bridge.calls
     assert [call[0] for call in bridge.calls] == [1, 1] and sleeps == [0.5, 0.5]
     assert wall1 - wall0 >= 1.4, "the idle wait and the idle sleep both ran"
