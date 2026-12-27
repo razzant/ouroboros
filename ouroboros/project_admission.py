@@ -17,8 +17,8 @@ from ouroboros.project_facts import (
     project_name_key, same_project_name, sanitize_project_id,
 )
 from ouroboros.project_registry_recovery import (
-    PROJECT_ACTIVE, could_be_first_registry, read_document, registry_path, routing_row as _routing_row,
-    validated_registry,
+    PROJECT_ACTIVE, PROJECT_DELETING, could_be_first_registry, read_document, registry_path,
+    routing_row as _routing_row, validated_registry,
 )
 
 
@@ -543,7 +543,8 @@ def project_scope_admission(drive_root: Any, *, project_id: str = "", workspace_
 
 
 @contextmanager
-def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[tuple[dict, bool]] = None):
+def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[tuple[dict, bool]] = None,
+                            admitted: bool = False, bound: bool = False):
     """Final strict read while the caller holds Q continuously through append.
 
     Opening the committed file is the admission linearization point. Assignment,
@@ -552,6 +553,12 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     resource basis. No registry lock, stat shortcut or provisional queue row.
     This removes lock waits, not the O(registry size) read/parse cost under Q,
     nor a derived census's filesystem resolution of each active folder.
+
+    ``admitted``: the host takes back work it accepted on this view (a saved row, a crash retry, a republished
+    occurrence, a released hold). An id with no Project then stays so for that work: one registered since, often by the
+    work itself, changes neither its chat nor its folder, and nothing is recaptured (yields ``None``, as then, so a
+    retry takes no model or helper mode from that room). A preparation still compares it, for it chose both without
+    that room. ``bound``: a binding names this room, so it has to exist.
     """
     validate_project_admission(view)
     pid, prior = view["project_id"], view["project"]
@@ -569,14 +576,24 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     current = indexed.get(pid)
     current = None if current is None else _routing_row(current)
     if current is not None and current["lifecycle"] != PROJECT_ACTIVE:
-        raise ProjectAdmissionError("project_routing_fence", "The Project no longer accepts new work.",
+        gone = "is being" if current["lifecycle"] == PROJECT_DELETING else "was"
+        raise ProjectAdmissionError("project_routing_fence", f"The Project no longer accepts new work: it {gone} deleted.",
                                     current["lifecycle"])
+    if prior is None and current is None and bound:
+        raise ProjectAdmissionError("project_routing_fence_changed", "The registered Project is missing.")
+    if prior is None and admitted:
+        yield None
+        return
     keys = ("id", "chat_id", "lifecycle", "routing_incarnation", "created_at")
     if not view.get("frozen"):
         keys += ("routing_generation", "working_dir")
-    if ((prior is None) != (current is None)
-            or prior is not None and any(prior.get(key) != current.get(key) for key in keys)):
-        raise ProjectAdmissionError("project_routing_fence_changed", "The Project changed during task preparation.")
+    if prior is None or current is None:
+        change = "" if prior is current else "it was not registered then" if prior is None else "it is no longer registered"
+    else:
+        change = ", ".join(key for key in keys if prior.get(key) != current.get(key))  # the names, never the values
+    if change:
+        raise ProjectAdmissionError("project_routing_fence_changed",
+                                    f"The Project changed since this task was prepared: {change}.")
     if "workspace_claims" in view:
         from ouroboros.project_facts import _normalized_workspace
 

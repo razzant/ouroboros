@@ -264,16 +264,21 @@ def test_related_works_first_room_lookup_waits_a_pass_when_busy_and_is_held_with
     assert load_task_result(q.root, claimed)["schedule_admission"]["token"] == token
 
 
-def test_a_republished_occurrence_keeps_the_assignment_it_was_accepted_with(q, tmp_path, monkeypatch):
-    """Accepted while a room was read for it (an earlier body), its frozen receipt publishes it again unchanged."""
+@pytest.mark.parametrize("room", ["room-x", "room-later"])
+def test_a_republished_occurrence_keeps_the_assignment_it_was_accepted_with(q, tmp_path, monkeypatch, room):
+    """Accepted while a room was read for it (an earlier body), its frozen receipt publishes it again unchanged; so
+    does one accepted under an id that no room had (``room-later``) and that a room took since."""
     place = _folders(q, tmp_path)
     _old_root(q.root, "acting-root", door=False)
     _place_followup(q, place, "acting-root", intent=ROOM)
     with monkeypatch.context() as earlier:
-        earlier.setattr(registry, "task_project_membership", lambda *_a, **_k: ("room-x", True))
+        earlier.setattr(registry, "task_project_membership", lambda *_a, **_k: (room, room == "room-x"))
         accepted = copy.deepcopy(_fire(q))
-    assert accepted["project_id"] == "room-x" and accepted["_project_admission"]["legacy_basis"] is True
+    assert accepted["project_id"] == room and accepted["_project_admission"]["legacy_basis"] is True
+    assert bool(accepted["_project_admission"]["project"]) is (room == "room-x")
     q.pending.clear()  # its queue row did not survive a restart
+    if room == "room-later":
+        registry.create_project(q.root, room)
 
     q.queue.check_scheduled_tasks()
     [again] = q.pending

@@ -270,6 +270,29 @@ def test_stop_during_project_hold_wins_recovery(host, tmp_path, monkeypatch):  #
     assert load_task_result(host.root, "held")["status"] == "cancelled"
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_held_row_admitted_before_its_project_existed_is_released_unless_that_project_closed(
+        host, monkeypatch, closed):  # noqa: F811
+    registry.create_project(host.root, "unrelated")
+    basis = registry.project_scope_admission(host.root, project_id="scope-only")
+    assert not queue.enqueue_task({"id": "held", "type": "task", "text": "work", "chat_id": 1, "root_task_id": "held",
+                                   "project_id": "scope-only"}, project_admission=basis).get("_admission_blocked")
+    write_task_result(host.root, "held", "scheduled", project_id="scope-only", chat_id=1)
+    path, original = restore_unreadable(host)
+    path.write_bytes(original)
+    registry.create_project(host.root, "scope-only")
+    if closed:
+        registry.begin_project_deletion(host.root, "scope-only")
+    sent = worker(host, monkeypatch)
+    workers.assign_tasks()
+    if closed:
+        assert not sent and host.pending[0]["_terminalization_retry"]["trigger"] == "project_routing_fence"
+        return
+    resume_after_app_stop(host, "held")
+    workers.assign_tasks()
+    assert [row["id"] for row in sent] == ["held"] and sent[0]["_project_admission"]["project"] is None
+
+
 @pytest.mark.parametrize("stamp", ["2000-01-01T00:00:00Z", "invalid", None])
 def test_first_restore_of_old_project_row_keeps_original_custody(host, tmp_path, monkeypatch, stamp):  # noqa: F811
     accepted(host, tmp_path)

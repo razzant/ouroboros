@@ -797,7 +797,7 @@ TASK_CAUSE_PHRASES = {
     "preparation_interrupted_by_generation_exit": "This subagent could not start because the preparation of its working folder was interrupted; it is not retried by itself",
     "root_owner_paused": "This subagent could not start because its work is paused; that work takes no new subagents until it is resumed",
     "delegation_rights_may_fan_out": "This subagent could not start because its parent may have only one",
-    "project_routing_fence_changed": "This work could not start because its Project changed while it was being prepared",
+    "project_routing_fence_changed": "This work could not go on because its Project changed after it was prepared",
     "consciousness_task_limit": "This task could not start because the limit on tasks Ouroboros runs on its own initiative was reached",
     # #869: the provider-death rail's terminal words; the amount of retained text is
     # said by the notice, this clause only names why the task ended.

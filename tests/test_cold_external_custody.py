@@ -182,11 +182,13 @@ def test_exact_cold_transfer_park_wake_and_same_author_restore(tmp_path, monkeyp
     assert not current.run(tmp_path, "run-one").settled, "return never invents collection or stop"
 
 
-@pytest.mark.parametrize(("door", "recovery"), [
-    ("wake", "live"), ("explicit", "live"), ("wake", "restore"), ("explicit", "restore"), ("explicit", "damaged"),
+@pytest.mark.parametrize(("door", "recovery", "registered"), [
+    ("wake", "live", True), ("explicit", "live", True), ("wake", "restore", True), ("explicit", "restore", True),
+    ("explicit", "damaged", True), ("wake", "restore", False),
 ])
-def test_moved_cold_api_work_returns_on_its_retained_folder(tmp_path, monkeypatch, door, recovery):
-    """A Project-scoped API task has no task-to-room binding until conversion; keep its already-retained lane."""
+def test_moved_cold_api_work_returns_on_its_retained_folder(tmp_path, monkeypatch, door, recovery, registered):
+    """A Project-scoped API task has no task-to-room binding until conversion; keep its already-retained lane. So does
+    one admitted under an id no Project had (not ``registered``) and moved into the Project registered under it since."""
     import asyncio
     from pathlib import Path
 
@@ -218,11 +220,12 @@ def test_moved_cold_api_work_returns_on_its_retained_folder(tmp_path, monkeypatc
         monkeypatch.setattr(q, "persist_queue_snapshot", lambda **_k: True)
     monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _event: None))
     old_room = create_project(root, "project", working_dir=str(old))
-    new_room = create_project(root, "new-room", working_dir=str(new))
+    new_room = create_project(root, "new-room", working_dir=str(new)) if registered else {"id": "new-room"}
+    scope = old_room["id"] if registered else new_room["id"]
     inbox = []
     _idle_worker(workers, inbox)
     worker = workers.WORKERS[0]
-    request = _request(root, {"task_id": "sleeper", "description": "keep the bound run", "project_id": old_room["id"],
+    request = _request(root, {"task_id": "sleeper", "description": "keep the bound run", "project_id": scope,
                               "workspace_root": str(old), "memory_mode": "empty"})
     request.app.state.repo_dir = repo
     created = asyncio.run(api_tasks_create(request))
@@ -231,7 +234,7 @@ def test_moved_cold_api_work_returns_on_its_retained_folder(tmp_path, monkeypatc
     workers.assign_tasks()
     [first] = inbox
     inbox.clear()
-    assert first["project_id"] == old_room["id"] and first["workspace_root"] == str(old)
+    assert first["project_id"] == scope and first["workspace_root"] == str(old)
     assert custody.emit(root, custody.STARTED, {"run_id": "run-one", "invocation_id": "invoke-one",
         "task_id": "sleeper", "root_task_id": "sleeper", "route": "route", "source": "delegate_start",
         "access": "workspace_write"})
@@ -251,11 +254,13 @@ def test_moved_cold_api_work_returns_on_its_retained_folder(tmp_path, monkeypatc
     receipt = sc.carrier_receipt(parked)
     assert receipt == pause["external_custody"] and receipt["retains_project_lane"]
 
+    if not registered:
+        create_project(root, "new-room", working_dir=str(new))
     moved = asyncio.run(api_project_from_task(_request(root, {"task_id": "sleeper", "id": new_room["id"]})))
     assert moved.status_code == 200, moved.body
     assert project_binding_for_task(root, "sleeper")["project_id"] == new_room["id"]
     assert sc.carrier_receipt(parked) == receipt
-    assert not sc.carrier_receipt({**parked, "project_id": new_room["id"]})
+    assert not sc.carrier_receipt({**parked, "project_id": "another-room"})
     assert not sc.carrier_receipt({**parked, "id": "peer"})
     if recovery != "live":
         registry = _registry_path(root)
@@ -346,7 +351,7 @@ def test_moved_cold_api_work_returns_on_its_retained_folder(tmp_path, monkeypatc
     launch()
     [packet] = inbox
     assert (packet["id"], packet["_attempt"], packet["project_id"], packet["chat_id"]) == (
-        "sleeper", first["_attempt"], old_room["id"], old_room["chat_id"])
+        "sleeper", first["_attempt"], scope, first["chat_id"])
     for key in ("workspace_root", "workspace_mode", "task_contract", "_project_admission"):
         assert packet[key] == first[key]
     assert packet["_phase_generation"] == workers.RUNNING["sleeper"]["phase_generation"]
