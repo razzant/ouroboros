@@ -137,6 +137,47 @@ def test_a_place_opens_over_everything_and_closed_everything_is_as_it_was(shell_
         assert seen['focus'] == (size == DESK), ('the message has its caret again, never under a finger', place, seen)
 
 
+def test_a_key_a_menu_and_a_reload_meet_the_window_as_it_stands(shell_ui, tmp_path):
+    """Tab does not wait for the motion and never walks into what is leaving; the press on × that closed a menu closed the menu;
+    a page loaded anew owes no Back that does nothing."""
+    page, facts = seed_page(shell_ui, *DESK), {}
+    rows(page)
+    at = """() => { const node = document.activeElement; return {inside: Boolean(node.closest('#place-window')), room: Boolean(node.closest('#page-chat')),
+        name: node.id || node.className, moving: Boolean(document.querySelector('.place-window[data-leaving]')), free: !document.querySelector('#content').inert}; }"""
+    try:
+        enter(page, shell_ui, DESK, 'main')
+        press_icon(page, DESK, 'files')
+        page.keyboard.press('Escape')
+        page.keyboard.press('Tab')
+        facts['closing'] = page.evaluate(at)
+        page.locator('.nav-rail [data-nav-page="files"]').click()
+        page.keyboard.press('Tab')
+        facts['opening'] = page.evaluate(at)
+        page.wait_for_timeout(500)
+        page.locator('#files-list').click(button='right', position={'x': 30, 'y': 300})
+        page.locator('.files-context-menu:visible').wait_for()
+        page.locator('.place-close').click()
+        page.wait_for_timeout(500)
+        facts['menu'] = [page.evaluate("document.documentElement.dataset.placeOpen"), page.locator('.files-context-menu:visible').count()]
+        page.locator('.place-close').click()
+        page.wait_for_function(CLOSED)
+        press_icon(page, DESK, 'files')
+        assert page.evaluate('history.state')
+        page.reload()
+        page.wait_for_function("() => window.__ouroLayers && document.querySelector('#chat-input')")
+        page.wait_for_function("() => !history.state && !window.__ouroLayers.historyArmed()", timeout=10_000)
+        page.wait_for_timeout(500)
+        facts['again'] = page.evaluate(SHOWN)
+    finally:
+        evidence(tmp_path, f'place-meets-{shell_ui["engine"]}', facts)
+        page.close()
+    assert [facts['closing'][name] for name in ('inside', 'room', 'moving', 'free')] == [False, True, False, True], facts
+    assert facts['closing']['name'] != 'chat-input', ('the key went on from the message, which had the focus', facts)
+    assert [facts['opening'][name] for name in ('inside', 'free')] == [True, False], facts
+    assert facts['menu'] == ['files', 0], facts
+    assert facts['again']['layers'] == [], facts
+
+
 def test_a_press_outside_only_closes(shell_ui, tmp_path):
     """Not the second click of a double one, whose first opened the window under it; and what lies under the veil hears nothing."""
     page = seed_page(shell_ui, *DESK)

@@ -575,6 +575,11 @@ def test_a_scrollbar_that_takes_width_settles_inside_a_bounded_frame(direct_serv
             shown = child(page, "scrollbar")
             assert shown["overflow"] == "hidden" and shown["innerWidth"] == shown["clientWidth"], shown
             assert shown["scrollHeight"] <= shown["innerHeight"] + 1, shown
+            # Escape pressed inside the widget, which leaves it unused, closes the window over the room as anywhere else in it.
+            page.frame_locator(f"{card('scrollbar')} iframe").locator("body").click(position={"x": 20, "y": 20})
+            assert page.evaluate("document.activeElement?.matches('iframe.widgets-frame')"), "the frame has the keyboard"
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => !document.querySelector('.place-window:is(.open, [data-leaving])')", timeout=5_000)
             assert errors == [], errors
         finally:
             context.close()
