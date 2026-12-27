@@ -21,7 +21,7 @@ import { readBand } from './project_read_state.js';
 import { bindExcerptAction, clearExcerptHighlight, excerptRange, highlightExcerpt } from './chat_reply_excerpt.js';
 import { createChatSearch } from './chat_search.js';
 import { foldHides } from './project_answer.js';
-import { focusWaits, takesTyping } from './selection_lifecycle.js';
+import { focusWaits, onceUncovered, takesTyping } from './selection_lifecycle.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { letterLocator, letterRef } from './peer_letter_card.js';
 
@@ -204,15 +204,12 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         return matches.find(node => node.matches('[data-reply-tile]')) || matches[0] || null;
     };
 
-    // `free` says whether the focus may go to the row. A room that a closing window still covers can take none yet: the
-    // row has it once the room is uncovered (room_retire.js `cover`).
+    // `free` says whether the focus may go to the row.
     function markTarget(target, free) {
         void target.offsetWidth;
         target.classList.add('is-quote-target');
         if (target.tabIndex < 0) target.tabIndex = -1;
-        const land = () => { if (free()) target.focus({ preventScroll: true }); };
-        const cover = target.closest?.('[data-covered]');
-        if (cover) cover.addEventListener('ouro:room-covered', land, { once: true }); else land();
+        onceUncovered(target, () => { if (free()) target.focus({ preventScroll: true }); });
         targetTimer = setTimeout(() => target.classList.remove('is-quote-target'), TARGET_MS);
     }
 

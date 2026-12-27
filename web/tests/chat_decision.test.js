@@ -198,6 +198,21 @@ test('a question read late takes the focus from nowhere or from its own room, ne
         document.activeElement = message;
         assert.equal(await fx.decision.revealQuestion(`late-${asked}`, 'qz-1', 'p1', 23, () => assert.fail('drawn already'), () => true), true);
         assert.equal(document.activeElement, answer());
+        // Opened from a place whose window still folds away over the room (room_retire.js `cover`), which can take no focus yet.
+        card.closest = (selector) => (selector === '[data-covered]' && 'covered' in room.dataset ? room : null);
+        const uncover = () => { delete room.dataset.covered; room.emit('ouro:room-covered'); return document.activeElement; };
+        const over = async (meanwhile = () => {}) => {
+            room.dataset.covered = '';
+            document.activeElement = row;
+            assert.equal(await fx.decision.revealQuestion(`late-${asked}`, 'qz-1', 'p1', 23, () => assert.fail('drawn already'), () => true), true);
+            assert.equal(document.activeElement, row, 'nothing is asked of a covered field');
+            document.activeElement = nowhere;
+            await meanwhile();
+            return uncover();
+        };
+        assert.equal(await over(), answer(), 'the answer has the caret once the window has gone');
+        assert.equal(await over(() => { document.activeElement = find; }), find, 'a field the person took meanwhile keeps it');
+        assert.equal(await over(() => fx.decision.revealQuestion('', '', 'p1', 23, () => {}, () => true)), nowhere, 'so does a later navigation');
     } finally { fx.restore(); }
 });
 

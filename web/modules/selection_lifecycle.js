@@ -20,6 +20,13 @@ export function focusWaits(doc = globalThis.document) {
     return () => doc?.activeElement === from || !takesTyping(doc?.activeElement);
 }
 
+/** A room that a closing window still covers can take no focus yet: `land` runs once it is uncovered (room_retire.js
+ * `cover`), else at once. */
+export function onceUncovered(target, land) {
+    const cover = target.closest?.('[data-covered]');
+    if (cover) cover.addEventListener('ouro:room-covered', land, { once: true }); else land();
+}
+
 function chromeTarget(doc, target) {
     const element = target?.nodeType === 1 ? target : target?.parentElement;
     if (!element) return false;
