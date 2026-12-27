@@ -116,6 +116,7 @@ def test_the_line_stays_one_line_whatever_the_writer_is_called_and_no_words_are_
     assert head.startswith("[Forwarded by my human; not my human's words; ") and head.endswith("]") and words == WORDS
     assert 'Link behind "publish": "https://example.org/plan"' in facts[-1]
     assert forwarded_text(_row(text="(photo)", text_placeholder=True)) == f"{ORIGIN}]"
+    assert forwarded_text(_row(text="Plan\nof the day\n ")).splitlines()[0] == f"{ORIGIN}; its text is the next 2 lines]"
     raw, link = "plan \udcff", {"type": "text_link", "offset": 0, "length": 4, "url": "https://example.org/plan"}  # a file name's raw byte
     assert door_message_facts(_row(None, raw)) == ""
     assert 'Link behind "plan": "https://example.org/plan"' in door_message_facts(_row(None, raw, message={"entities": [link]}))

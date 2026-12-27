@@ -310,7 +310,7 @@ def forwarded_text(row: Any) -> str:
     whose = ("their own words from elsewhere" if writer not in (None, "") and str(writer) == str(row.get("user_id") or "")
              else "not my human's words")
     words = "" if row.get("text_placeholder") else str(row.get("text") or "")
-    lines = words.count("\n") + 1
+    lines = words.rstrip().count("\n") + 1  # a goal keeps no blank end of it
     extent = f"; its text is the next {f'{lines} lines' if lines > 1 else 'line'}" if words else ""
     head = f"[Forwarded by my human; {whose}; reported text origin: {_origin(origin)}{extent}]"
     after = str(entry.get("text") or "").removeprefix(words) if entry is not row else ""
