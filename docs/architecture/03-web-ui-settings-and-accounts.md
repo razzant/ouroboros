@@ -12,7 +12,7 @@ The first start is in §2. As a rule a choice is saved on the press and a text o
 
 **Models.** A list of models only suggests: it does not prove access, and an unknown id can be typed. A role that my human never chose follows the server's changing proposal or another role (§7). Rules can choose the model for new work, and each skill can have one model for its own tools; before confirming, my human sees which provider would receive which text. If web search goes through a skill that has changed, or to an address my human has not confirmed, Save asks first.
 
-**Test** beside a key sends a real, small request, which may cost something. It uses no fallback, repeats no failed request and saves nothing it learns. With a direct OpenAI key up to two more requests may follow, each because the provider refused the format of the last.
+**Test** beside a key sends a real, small request, which may cost something. It uses no fallback, repeats no failed request and saves nothing it learns. Setup sends the same request by itself for a key typed there (§2). With a direct OpenAI key up to two more requests may follow, each because the provider refused the format of the last.
 
 **Forms for providers** fill in what is known of QwenCloud, Kimi and Hopscotch (§7.1). The two plans of Kimi, Membership and Pay as you go, are separate keys, and the label says which plan pays.
 

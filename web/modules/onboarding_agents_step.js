@@ -92,11 +92,12 @@ const READ_WORDS = { not_read: 'is not available yet', partial: 'is incomplete',
 
 /**
  * What the Accounts step's access row and its API section badge say for the current reads: facts in, words out.
- * `continueBlocked` is the Continue button's own state, so the note never offers a step the button refuses.
+ * `continueBlocked` is the Continue button's own state, so the note never offers a step the button refuses; `proven`:
+ * the `configured` access answered or was saved, which alone the badge calls so.
  */
 export function accessRowState({ connected = [], models = connected, sources = [], read = 'ok', checking = false, readErrors = '',
-    previewError = '', configured = false, continueBlocked = false } = {}) {
-    const agentsOnly = !configured && agentsOnlyAccess(connected, sources, models);
+    previewError = '', configured = false, proven = configured, continueBlocked = false } = {}) {
+    const agentsOnly = agentsOnlyAccess(connected, sources, models);
     const list = `The model list ${READ_WORDS[read] || 'could not be read'}. ${readErrors && '{errors}'} Your choices are kept.`;
     const note = [checking ? 'Checking model sources…' : '',
         !checking && read !== 'ok' && connected.length ? (readErrors ? fmt(list, { errors: readErrors }) : list) : '',
@@ -105,10 +106,10 @@ export function accessRowState({ connected = [], models = connected, sources = [
     return {
         note: saidMetaParts(note, ' '),
         // A healthy read that names the connected accounts agents only leaves discovery nothing to retry.
-        retryHidden: (!connected.length || (agentsOnly && read === 'ok')) && !previewError,
+        retryHidden: (!connected.length || (!configured && agentsOnly && read === 'ok')) && !previewError,
         // Accounts the engine names agents only leave this section the way forward, not "Optional"; while the list is
         // unread it stays one of the ways the reason beside Continue names, as with nothing connected.
-        badge: configured ? 'Configured' : agentsOnly ? '' : 'Optional',
+        badge: proven ? 'Configured' : agentsOnly ? '' : 'Optional',
     };
 }
 

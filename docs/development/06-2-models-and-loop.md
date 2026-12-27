@@ -105,7 +105,7 @@ The mechanism is in ARCHITECTURE §5.1 (waits, limits, the return after a crash)
 
 **A wait for reviewers may end before they do.** The reviewers go on, the host keeps track of their requests, and nobody else is asked. Give each review a `retry_key` that names the material and the round, so that after a crash the paid review is found and not bought again. Without one, a changed prompt buys a new review.
 
-**Not sent and not answered are different.** `not_dispatched` means that a request to a reviewer provably never left and cost nothing. `pending_dispatch` means that this is not proven: the request may be running and may cost money. Neither is a verdict, nor is a reviewer still at work an answer. In a result review only `_unsent` in `ouroboros/tools/review_result.py` proves that nothing was sent, not the word `NOT_DISPATCHED`.
+**Unsent and unanswered.** A reviewer's `not_dispatched` request is proven unsent (§6.9) and costs nothing. At `pending_dispatch` that is not proven: work and charges may continue. Neither counts as a verdict or an answer. For result review only `_unsent` in `ouroboros/tools/review_result.py` proves non-dispatch, never `NOT_DISPATCHED` alone.
 
 **Silence ends nothing.** A task that reports no progress is not ended or repeated for it, because quiet work is often alive. The host only tells the task itself and one task above it that waits for it. A call that can go on after its wait has to report its start and its end as `cognitive_operation` events, or a healthy task would be called silent. These reports postpone no deadline, no budget and no Stop.
 

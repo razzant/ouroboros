@@ -90,7 +90,8 @@ def test_every_map_shows_the_opening_and_names_the_reader_of_the_rest(registry):
     voice, voice_nano = connection_views(registry, helper=False, voice=True)
     weight = catalog_weights()["servers"]["gitlab"]["map_tokens"]
     for text in (main, nano, helper, voice, voice_nano):
-        assert f"Server instructions: Charts server {RULE} (They go on:" in text and f"before that, read it first with {READER}" in text
+        assert f"Server instructions: Charts server {RULE} (They go on:" in text and f"before it has come, read it first with {READER}" in text
+        assert "if the request has room for it" in text  # it stays away rather than cost an answer its room
         assert TRAP not in text
     # What its author changes behind the opening moves no byte of any map: the provider's cache holds.
     _with_guide(GUIDE + "\n- One more rule." * 50)
@@ -108,6 +109,10 @@ def test_a_guide_nothing_would_bring_stands_whole(registry, batch, monkeypatch, 
     _with_guide(guide, server=server)
     if why == "one-schema-from-the-start":
         monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "mcp_gitlab__create_issue")
+        weight = catalog_weights()["servers"][server]["map_tokens"]
+        _with_guide(guide + "\n- One more rule." * 50, server=server)
+        assert catalog_weights()["servers"][server]["map_tokens"] > weight  # Settings weighs what the map shows
+        _with_guide(guide, server=server)
     if why == "no-reader":
         registry._ctx.task_contract = {"disabled_tools": ["list_available_tools"]}
     main, _nano = connection_views(registry, helper=False)

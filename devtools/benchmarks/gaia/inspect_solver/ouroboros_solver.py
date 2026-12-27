@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -22,13 +23,16 @@ if str(pathlib.Path(__file__).resolve().parents[4]) not in sys.path:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[4]))
 
 from devtools.benchmarks.common.result_index import runtime_terminal_disclosure
+from devtools.benchmarks.common.run_profile import task_receipt
 from devtools.benchmarks.common.run_roots import ensure_outside_repo, run_root
+from devtools.benchmarks.common.run_server import refused_before_acceptance
 from devtools.benchmarks.gaia.inspect_solver import (
     GAIA_ANTI_LEAK_INSTRUCTION,
     GAIA_EPISTEMIC_INSTRUCTION,
     GAIA_FORMAT_INSTRUCTION,
 )
 from devtools.benchmarks.gaia.bwrap_isolate import wrap as _bwrap_wrap
+from devtools.benchmarks.gaia.inspect_solver import observed_run
 
 _SHARED_FILE_RE = re.compile(r"(?P<path>/shared_files/\S+)")
 
@@ -56,21 +60,52 @@ def _ensure_gaia_run_root(path: pathlib.Path, repo: pathlib.Path) -> pathlib.Pat
                 os.environ[key] = value
 
 
-def run_ouroboros(prompt: str, sample_id: str = "sample", attachments: list[pathlib.Path] | None = None) -> dict:
+def new_attempt_dir(sample_id: str, *, root_env: str = "GAIA_OUROBOROS_RUN_ROOT",
+                    benchmark: str = "gaia") -> pathlib.Path:
+    """A folder no earlier attempt wrote to, so an answer found in it is this attempt's.
+
+    A re-run, a second epoch or another id that spells the same folder name used to share one
+    ``result.json``: a run that produced nothing then returned the answer lying there."""
     repo = pathlib.Path(__file__).resolve().parents[4]
-    root = pathlib.Path(os.environ.get("GAIA_OUROBOROS_RUN_ROOT") or run_root("gaia")).resolve(strict=False)
+    root = pathlib.Path(os.environ.get(root_env) or run_root(benchmark)).resolve(strict=False)
     root = _ensure_gaia_run_root(root, repo)
-    sample_dir = root / "samples" / "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in sample_id)
-    sample_dir.mkdir(parents=True, exist_ok=True)
-    result_json = sample_dir / "result.json"
+    label = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in sample_id).strip(".")
+    parent = root / "samples" / (label or "unidentified")
+    parent.mkdir(parents=True, exist_ok=True)
+    return pathlib.Path(tempfile.mkdtemp(prefix="attempt-", dir=parent))
+
+
+def _read_result(path: pathlib.Path) -> tuple[dict, str]:
+    """One JSON object this attempt wrote and whether there was one: ``read``, ``missing`` or ``unreadable``."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, "missing"
+    except (OSError, ValueError):
+        return {}, "unreadable"
+    return (payload, "read") if isinstance(payload, dict) else ({}, "unreadable")
+
+
+def _observed_server(attempt_dir: pathlib.Path) -> dict:
+    """The verdict of this attempt's look at its server; the whole observation stays in the attempt's folder."""
+    seen, status = _read_result(attempt_dir / observed_run.OBSERVATION)
+    if status != "read":
+        return {"available": False}
+    return {"available": seen.get("available") is True, "refuse": list(seen.get("refuse") or []),
+            "mismatches": [row.get("key") for row in seen.get("mismatches") or []]}
+
+
+def run_ouroboros(prompt: str, sample_id: str = "sample", attachments: list[pathlib.Path] | None = None,
+                  attempt_dir: pathlib.Path | None = None) -> dict:
+    attempt_dir = attempt_dir or new_attempt_dir(sample_id)
+    result_json = attempt_dir / "result.json"
     cmd = [
         sys.executable,
-        "-m",
-        "ouroboros.cli",
+        "-u",
+        observed_run.__file__,  # `ouroboros run`, once the server is seen to serve the planned settings
         "--url",
         os.environ.get("GAIA_OUROBOROS_URL", "http://127.0.0.1:8765"),
-        "run",
-        "--start",
+        "run",  # never ``--start``: the launcher owns the server, an attempt only connects
         "--memory-mode",
         "empty",
         "--quiet",
@@ -93,7 +128,12 @@ def run_ouroboros(prompt: str, sample_id: str = "sample", attachments: list[path
     # v6.60.0: the FINAL ANSWER discipline is a typed CONTRACT field now, not a global
     # SYSTEM.md rule — declare the protocol so the runtime injects the marker
     # instruction/nudges for THIS task (the prompt keeps the GAIA-specific format text).
-    cmd.extend(["--task-metadata-json", '{"answer_protocol": "final_answer_line"}'])
+    metadata: dict = {"answer_protocol": "final_answer_line"}
+    if os.environ.get(observed_run.NO_WEB_TOOLS_ENV):
+        # The task contract's own web switch: it also stops the main loop's provider search, which a
+        # withheld tool name does not. Local files and local-image vision stay allowed.
+        metadata["allowed_resources"] = {"web": False}
+    cmd.extend(["--task-metadata-json", json.dumps(metadata)])
     for path in [str(path) for path in (attachments or [])]:
         cmd.extend(["--attach", path])
     # P3: official GAIA answer protocol — append the shared format instruction (SSOT in
@@ -108,19 +148,21 @@ def run_ouroboros(prompt: str, sample_id: str = "sample", attachments: list[path
     if GAIA_EPISTEMIC_INSTRUCTION not in prompt:
         prompt = prompt + GAIA_EPISTEMIC_INSTRUCTION
     # E2BIG hygiene (C5): the (instruction-augmented) prompt travels as a FILE in
-    # the sample dir — the same dir the subprocess already writes result.json to,
+    # the attempt dir — the same dir the subprocess already writes result.json to,
     # so it stays visible inside the bwrap namespace — never as an argv tail.
-    prompt_path = sample_dir / "prompt.txt"
+    prompt_path = attempt_dir / "prompt.txt"
     prompt_path.write_text(prompt, encoding="utf-8")
     cmd.extend(["--prompt-file", str(prompt_path)])
-    # Filesystem isolation: mask the GAIA answer cache from the whole `ouroboros run`
-    # subprocess (server + task share one mount namespace; the dedicated server binds
-    # loopback INSIDE the namespace, so the CLI still reaches it). Symmetric with the
-    # CLI harnesses. No-op if GAIA_BWRAP_ISOLATE=0. See bwrap_isolate.py.
+    # Filesystem isolation: mask the GAIA answer cache from this client as from the server,
+    # which the launcher starts behind a mask of its own (`launch_server.py`). Symmetric with
+    # the CLI harnesses. No-op if GAIA_BWRAP_ISOLATE=0. See bwrap_isolate.py.
     cmd = _bwrap_wrap(cmd)
     timeout_sec = sample_timeout  # outer hard-kill backstop (> the visible deadline)
     proc = None
+    # The wrapper writes this before it may send anything: a send with no such file sent no task.
+    looked = attempt_dir / observed_run.OBSERVATION
     for attempt in range(5):
+        looked.unlink(missing_ok=True)  # each send is judged by its own look
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
         except subprocess.TimeoutExpired as exc:
@@ -130,6 +172,7 @@ def run_ouroboros(prompt: str, sample_id: str = "sample", attachments: list[path
                 "final_answer": "",
                 "returncode": -1,
                 "result_json": str(result_json),
+                "result_status": "timeout" if looked.exists() else "not_started",
                 "stderr_tail": f"TIMEOUT after {timeout_sec:g}s: {str(exc)[:500]}",
             }
         except Exception as exc:  # noqa: BLE001 - any spawn/env/OS failure is isolated too
@@ -139,18 +182,19 @@ def run_ouroboros(prompt: str, sample_id: str = "sample", attachments: list[path
                 "final_answer": "",
                 "returncode": -1,
                 "result_json": str(result_json),
+                "result_status": "not_started",
                 "stderr_tail": f"SUBPROCESS ERROR: {type(exc).__name__}: {str(exc)[:500]}",
             }
-        if proc.returncode == 0 or "supervisor is still starting" not in str(proc.stderr):
+        if not refused_before_acceptance(proc, result_json):
             break
         time.sleep(min(2.0 * (attempt + 1), 10.0))
     assert proc is not None
-    payload = {}
-    if result_json.exists():
-        try:
-            payload = json.loads(result_json.read_text(encoding="utf-8"))
-        except Exception:
-            payload = {}
+    payload, result_status = _read_result(result_json)
+    server = _observed_server(attempt_dir)
+    if result_status == "missing" and (
+            not looked.exists() or server.get("refuse") or refused_before_acceptance(proc, result_json)):
+        # Never looked (startup or observation failed), refused, or never accepted: no task was sent.
+        result_status = "not_started"
     # The runtime selects and retains this protocol payload before review.
     # Narration is never a fallback answer, and this consumer does not trim it.
     answer = payload.get("final_answer") or ""
@@ -158,6 +202,12 @@ def run_ouroboros(prompt: str, sample_id: str = "sample", attachments: list[path
         "final_answer": str(answer),
         "returncode": proc.returncode,
         "result_json": str(result_json),
+        "result_status": result_status,
+        "server": server,
+        # Which model answered and which tools were withheld, by the task's own record.
+        "task": task_receipt(payload, model=os.environ.get("GAIA_OUROBOROS_SOLVE_MODEL", ""),
+                             no_web=bool(os.environ.get(observed_run.NO_WEB_TOOLS_ENV)),
+                             withheld_tools=os.environ.get("GAIA_DISABLE_TOOLS", "web_search,claude_code_edit")),
         # The full runtime task result is already on disk here and was read for the answer
         # alone; the terminal reason travelled no further than a path pointer, so a sample
         # the runtime truncated scored as an ordinary wrong answer in the Inspect log.
@@ -452,22 +502,21 @@ def _rewrite_shared_file_prompt(prompt: str, attachments: list[pathlib.Path]) ->
 @solver
 def ouroboros_solver():
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        sample_id = str(getattr(state, "sample_id", "") or getattr(state, "id", "") or "sample")
-        repo = pathlib.Path(__file__).resolve().parents[4]
-        # Validate the benchmark run root (must be outside the repo / not live data).
-        # The path itself is no longer needed here (attachments now resolve to real
-        # host paths staged by the core, not copies under a per-sample dir).
-        _ensure_gaia_run_root(
-            pathlib.Path(os.environ.get("GAIA_OUROBOROS_RUN_ROOT") or run_root("gaia")).resolve(strict=False),
-            repo,
-        )
+        if not os.environ.get("GAIA_OUROBOROS_URL"):
+            # The CLI's default address can be somebody's working installation.
+            raise RuntimeError("GAIA_OUROBOROS_URL is not set: run GAIA through run_gaia.py, which starts "
+                               "this run's own server")
+        sample_id = str(getattr(state, "sample_id", "") or getattr(state, "id", "") or "")
+        attempt_dir = new_attempt_dir(sample_id)
+        # The eval's own identity of this attempt, as Inspect gave it; what it did not give stays null.
+        (attempt_dir / "attempt.json").write_text(json.dumps({
+            "sample_id": sample_id or None, "epoch": getattr(state, "epoch", None),
+            "inspect_sample_uuid": str(getattr(state, "uuid", "") or "") or None}, default=str), encoding="utf-8")
         prompt = _state_prompt(state)
-        root = pathlib.Path(os.environ.get("GAIA_OUROBOROS_RUN_ROOT") or run_root("gaia")).resolve(strict=False)
-        sample_dir = root / "samples" / "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in sample_id)
-        attachments = _attachment_paths_from_state(state, sample_dir=sample_dir, prompt=prompt)
+        attachments = _attachment_paths_from_state(state, sample_dir=attempt_dir, prompt=prompt)
         try:
             attachments = await _stage_sandbox_attachments(
-                state, sample_dir, attachments, prompt=prompt,
+                state, attempt_dir, attachments, prompt=prompt,
             )
         except GaiaAttachmentStagingError as exc:
             # PER-SAMPLE typed infra error (ext review r2): run_ouroboros keeps
@@ -479,15 +528,20 @@ def ouroboros_solver():
             if not hasattr(state, "metadata") or getattr(state, "metadata") is None:
                 state.metadata = {}
             state.metadata["gaia_attachment_staging_error"] = str(exc)
+            state.metadata["ouroboros_result_status"] = "not_started"
             if not hasattr(state, "output") or getattr(state, "output") is None:
                 state.output = SimpleNamespace(completion="")
             state.output.completion = ""
             return state
         prompt = _rewrite_shared_file_prompt(prompt, attachments)
-        result = run_ouroboros(prompt, sample_id=sample_id, attachments=attachments)
+        result = run_ouroboros(prompt, sample_id=sample_id, attachments=attachments, attempt_dir=attempt_dir)
         if not hasattr(state, "metadata") or getattr(state, "metadata") is None:
             state.metadata = {}
         state.metadata["ouroboros_result_json"] = result.get("result_json", "")
+        state.metadata["ouroboros_result_status"] = result.get("result_status", "unknown")
+        state.metadata["ouroboros_returncode"] = result.get("returncode")
+        state.metadata["ouroboros_server"] = result.get("server") or {"available": False}
+        state.metadata["ouroboros_task"] = result.get("task") or {"available": False}
         state.metadata["ouroboros_runtime_outcome"] = result.get("runtime_outcome") or {"available": False}
         if not hasattr(state, "output") or getattr(state, "output") is None:
             state.output = SimpleNamespace(completion="")

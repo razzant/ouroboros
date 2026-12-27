@@ -69,6 +69,9 @@ COST_RESULT_FIELDS = (
 )
 
 
+OBSERVE_REFUSED_EXIT = 3  # ``run_profile.REFUSED_EXIT``, held equal by a test
+
+
 class EngineFailure(RuntimeError):
     """An adapter-stage failure with a typed infrastructure reason."""
 
@@ -188,6 +191,7 @@ def build_task_body(
         "actor_id": "cowork-bench",
         "source": "cowork-bench",
         "metadata": {"source": "cowork-bench", "delegation_role": "root"},
+        "allowed_resources": {"web": False},
         "disabled_tools": [str(name) for name in (bench_config.get("disabled_tools") or [])],
     }
     if timeout_sec > 0:
@@ -283,6 +287,25 @@ def _terminate(proc: subprocess.Popen | None, grace_sec: float = 10.0) -> None:
             return
         except subprocess.TimeoutExpired:
             continue
+
+
+def observe_server(base_url: str, settings_path: pathlib.Path, output: pathlib.Path, env: Mapping[str, str],
+                   *, disabled_tools=()) -> None:
+    """Have the install's own interpreter compare what the started server serves with its settings file.
+
+    The task is sent only when the server reads as configured. ``output`` holds no credential and
+    leaves the container with the task dump; a refusal names settings, never their private values."""
+    argv = [OUROBOROS_PYTHON, "-m", "devtools.benchmarks.common.run_profile", "observe", "--url", base_url,
+            "--settings", str(settings_path), "--data-root", OUROBOROS_DATA, "--output", str(output),
+            "--no-web", ",".join(disabled_tools), "--task-mcp"]
+    try:
+        done = subprocess.run(argv, cwd=OUROBOROS_SRC, env=dict(env), capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EngineFailure("server_not_observed", type(exc).__name__) from exc
+    if done.returncode:
+        last = (done.stderr.strip().splitlines() or [""])[-1]
+        reason = "server_settings_refused" if done.returncode == OBSERVE_REFUSED_EXIT else "server_not_observed"
+        raise EngineFailure(reason, f"exit {done.returncode}: {last}"[:500])
 
 
 def _wait_http(url: str, proc: subprocess.Popen, *, timeout_sec: float, accept) -> None:
@@ -564,6 +587,8 @@ def run_agent_phase(task_dir: str, max_steps: int) -> str:
             )
         except EngineFailure as exc:
             raise EngineFailure("server_start_failed", str(exc)) from exc
+        observe_server(base_url, settings_path, task_root / "server_observation.json", server_env,
+                       disabled_tools=bench_config.get("disabled_tools") or ())
 
         summary["adapter_stage"] = "task"
         overhead = time.monotonic() - entry_started

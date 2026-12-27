@@ -12,7 +12,7 @@ Which tools I have, the places a call can name (`root`) and the files I may chan
 
 **Other tasks' folders** can be read along recorded ties, never written: a helper reads those of the tasks above it, a continuation only the scratch and results of the one task it continues, scheduled work those of the task that scheduled it. An old work of an outside chat with a saved grant reads and hands on only what the grant allows, and cannot stop a kept service.
 
-**Files that may be run and not read.** A task's contract can protect files, such as a script that grades the work (`resource_policy.protected_artifacts`). Unless it says otherwise, they can be run but not read, copied or changed; in Cyber Pro commands do not check this, my own tools do.
+**Files that may be run and not read.** By default my tools allow running a grader protected by `resource_policy.protected_artifacts` but refuse reads, copies and edits. File permissions stay the same. In Cyber Pro the command itself goes unchecked.
 
 **What a person's file held before.** Before my file tools change a file of my human's, the host keeps the old content with the task's records, and the answer names the copy. If it cannot, as a rule nothing is written (`PREVIOUS_VERSION_ERROR`); in Cyber Pro the change goes on and the answer says that nothing was kept. No copy is made before an append, nor of bytes that this task wrote itself or that are committed in the project's Git. For a command the host keeps only declared files that lie outside its Git checkout, and a failed copy does not stop it. The copies stay until my human frees them in Storage.
 

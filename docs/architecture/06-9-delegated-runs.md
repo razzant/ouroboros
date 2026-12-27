@@ -26,9 +26,11 @@ Code: `remote_workspace.py`, `remote_directory.py` (sending), `remote_collector.
 
 ### The records of starts and runs
 
-A change of a run is saved first in my store, `state/current.sqlite`, and only then in the history `logs/events.jsonl`. An unreadable store means unknown, not empty: a new start is refused (`replacement_custody_unknown`), and my context warns `CUSTODY UNAVAILABLE`.
+Run changes reach `state/current.sqlite` before `logs/events.jsonl`. An unreadable store means unknown: new starts fail (`replacement_custody_unknown`); my context warns `CUSTODY UNAVAILABLE`.
 
-**After a lost answer** a paid run may be at work. The host asks the engine whether it accepted the start, but not finding it proves nothing, so outcome and cost stay unknown, and until the run is found no Stop can reach it. As a rule the request is not sent again: it could begin a second run. But if the record of an ordinary start proves which engine store got it, `retry_of` or the sweep may send it there again under the same key, and a review may repeat its own continuation. A claimed start, one asking for paid credits, one whose unknown outcome my human accepted at a Resume and one sent to another computer are never sent again. A start closes without a run only on proof that none began or a final refusal of the engine, never for its age.
+**After a lost answer** the host asks the engine whether it accepted the start. A miss leaves outcome and cost unknown: a paid run may be working, beyond Stop until found. A repeat could start a second run. Only the proven receiving store may get the same ordinary request under its key (`retry_of` or sweep); on an engine naming no store, only `retry_of` may repeat it. A review may repeat its own continuation. Never repeat a claimed start, one asking for credits, one accepted at Resume despite its unknown outcome or one sent to another computer.
+
+Closing without a run takes proof none began or a final engine refusal, never age. For a first unclaimed local create, failure to connect or `WriteTimeout` proves the request incomplete: the engine needs it whole. A recorded replay bars this proof. After a same-store miss the sweep accepts only connection failures from an ended sender's receipt; rollback to pre-7.11 can hide a repeat.
 
 An **incident** notes that a run may still work although it should not. A confirmed Stop removes it, age never does; if the run ended by itself, my `delegate_cancel` clears it. An unconfirmed Stop of a Panic on another computer is sent again when its engine answers.
 

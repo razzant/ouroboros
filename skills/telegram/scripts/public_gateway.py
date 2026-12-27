@@ -6,15 +6,13 @@ import enum
 import ipaddress
 import json
 import socket
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Collection
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
-
 from cloudflare_tunnel import QuickTunnel
 from sidecar import GATEWAY_MARKER_HEADER
-
 
 _TRYCLOUDFLARE_SUFFIX = ".trycloudflare.com"
 _DOH_ENDPOINT = "https://1.1.1.1/dns-query"
@@ -24,8 +22,9 @@ _MAX_DOH_ANSWERS = 64
 _MAX_DOH_ADDRESSES = 4
 _MAX_GATEWAY_RESPONSE_BYTES = 64 * 1024
 _PUBLIC_OPERATION_TIMEOUT_SEC = 4.0
-_DOH_RETRY_INTERVAL_SEC = 2.0
-_MAX_DOH_ROUNDS = 8
+# One limit for the whole slower pass, Cloudflare's DNS and every address together: a working link needed 12.58 s
+# of it on a reporter's computer (#6563).
+_PUBLIC_RECOVERY_TIMEOUT_SEC = 20.0
 _T = TypeVar("_T")
 
 
@@ -37,16 +36,21 @@ class _PublicHostAbsentError(_PublicProbeError):
     """The public resolver returned NXDOMAIN for the queried name itself."""
 
 
+# Failures to observe: they say nothing about the link itself.
+_OBSERVER_ERRORS = (httpx.HTTPError, asyncio.TimeoutError, OSError, _PublicProbeError)
+
+
 class PublicGatewayError(RuntimeError):
     pass
 
 
-CompanionError = PublicGatewayError
+class ShutdownRequested(PublicGatewayError):
+    pass
 
 
-def require_running(stop_event: asyncio.Event) -> None:
-    if stop_event.is_set():
-        raise PublicGatewayError("Companion shutdown was requested.")
+def require_running(stop_event: asyncio.Event | None) -> None:
+    if stop_event is not None and stop_event.is_set():
+        raise ShutdownRequested("Companion shutdown was requested.")
 
 
 class PublicProbeOutcome(enum.Enum):
@@ -62,7 +66,7 @@ def _quick_tunnel_host(public_url: str) -> str:
         parsed = urlsplit(str(public_url or "").strip())
         port = parsed.port
     except ValueError as exc:
-        raise CompanionError("Public tunnel URL is invalid.") from exc
+        raise PublicGatewayError("Public tunnel URL is invalid.") from exc
     host = str(parsed.hostname or "").lower()
     label = host[: -len(_TRYCLOUDFLARE_SUFFIX)] if host.endswith(_TRYCLOUDFLARE_SUFFIX) else ""
     if (
@@ -79,7 +83,7 @@ def _quick_tunnel_host(public_url: str) -> str:
         or label.endswith("-")
         or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789-" for character in label)
     ):
-        raise CompanionError("Public tunnel URL is not an exact Cloudflare Quick Tunnel origin.")
+        raise PublicGatewayError("Public tunnel URL is not an exact Cloudflare Quick Tunnel origin.")
     return host
 
 
@@ -97,40 +101,31 @@ def _is_dns_resolution_error(exc: BaseException) -> bool:
     return False
 
 
-async def _run_startup_operation(
+async def cancel_and_drain(tasks: Collection[asyncio.Task[Any]]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def run_startup_operation(
     operation: Awaitable[_T],
     *,
     stop_event: asyncio.Event | None,
     timeout_sec: float,
 ) -> _T:
-    """Bound one startup operation and make graceful shutdown win every race."""
+    """Bound one operation, make graceful shutdown win every race, and leave no task behind however it ends."""
     operation_task = asyncio.create_task(operation)
-    stop_task = asyncio.create_task(stop_event.wait()) if stop_event is not None else None
-    waiters: set[asyncio.Task[Any]] = {operation_task}
-    if stop_task is not None:
-        waiters.add(stop_task)
+    tasks: set[asyncio.Task[Any]] = {operation_task}
+    if stop_event is not None:
+        tasks.add(asyncio.create_task(stop_event.wait()))
     try:
-        done, _pending = await asyncio.wait(
-            waiters,
-            timeout=max(0.01, float(timeout_sec)),
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if stop_task is not None and stop_task in done:
-            operation_task.cancel()
-            await asyncio.gather(operation_task, return_exceptions=True)
-            require_running(stop_event)
-        if operation_task in done:
-            result = await operation_task
-            if stop_event is not None:
-                require_running(stop_event)
-            return result
-        operation_task.cancel()
-        await asyncio.gather(operation_task, return_exceptions=True)
-        raise asyncio.TimeoutError
+        await asyncio.wait(tasks, timeout=max(0.01, float(timeout_sec)), return_when=asyncio.FIRST_COMPLETED)
+        require_running(stop_event)
+        if not operation_task.done():
+            raise asyncio.TimeoutError
+        return operation_task.result()
     finally:
-        if stop_task is not None:
-            stop_task.cancel()
-            await asyncio.gather(stop_task, return_exceptions=True)
+        await cancel_and_drain(tasks)
 
 
 async def _gateway_response_ready(response: httpx.Response) -> bool:
@@ -295,116 +290,79 @@ async def _probe_gateway_via_ipv4(
             return await _gateway_response_ready(response)
 
 
+async def _probe_ordinary_path(public_url: str, stop_event: asyncio.Event | None) -> PublicProbeOutcome | None:
+    """The quick look every check starts with; None when it timed out or this computer's DNS failed."""
+    limit = _PUBLIC_OPERATION_TIMEOUT_SEC
+    async with httpx.AsyncClient(timeout=limit, follow_redirects=False, trust_env=False, http2=False) as client:
+        try:
+            ready = await run_startup_operation(
+                _probe_gateway_normally(client, public_url, timeout_sec=limit),
+                stop_event=stop_event,
+                timeout_sec=limit,
+            )
+        except (httpx.TimeoutException, asyncio.TimeoutError):  # first: from Python 3.11 it is an OSError too
+            return None
+        except (httpx.HTTPError, OSError) as exc:
+            return None if _is_dns_resolution_error(exc) else PublicProbeOutcome.OBSERVER_UNAVAILABLE
+    return PublicProbeOutcome.READY if ready else PublicProbeOutcome.UNHEALTHY_RESPONSE
+
+
+async def _probe_through_cloudflare(
+    host: str, tunnel: QuickTunnel, stop_event: asyncio.Event | None,
+) -> PublicProbeOutcome:
+    """The one slower pass: Cloudflare's DNS, then its addresses at once. The first marker wins; an answer without it
+    is kept as evidence even when the limit ends the wait for the rest."""
+    limit = _PUBLIC_RECOVERY_TIMEOUT_SEC
+    outcome = PublicProbeOutcome.OBSERVER_UNAVAILABLE
+
+    async def race() -> None:
+        nonlocal outcome
+        addresses = await _resolve_public_ipv4_via_doh(host, timeout_sec=limit)
+        require_running(stop_event)
+        if tunnel.returncode is not None:
+            return
+        attempts = [
+            asyncio.create_task(_probe_gateway_via_ipv4(host, address, timeout_sec=limit)) for address in addresses
+        ]
+        try:
+            for attempt in asyncio.as_completed(attempts):
+                try:
+                    ready = await attempt
+                except _OBSERVER_ERRORS:
+                    continue
+                outcome = PublicProbeOutcome.READY if ready else PublicProbeOutcome.UNHEALTHY_RESPONSE
+                if ready:
+                    return
+        finally:
+            await cancel_and_drain(attempts)
+
+    try:
+        await run_startup_operation(race(), stop_event=stop_event, timeout_sec=limit)
+    except _PublicHostAbsentError:
+        return PublicProbeOutcome.HOST_ABSENT
+    except _OBSERVER_ERRORS:
+        pass
+    return outcome
+
+
 async def probe_public_gateway_once(
     public_url: str,
     tunnel: QuickTunnel,
     *,
-    timeout_sec: float = _PUBLIC_OPERATION_TIMEOUT_SEC,
     stop_event: asyncio.Event | None = None,
 ) -> PublicProbeOutcome:
-    if stop_event is not None:
-        require_running(stop_event)
+    """One check of the public link, for startup, menu retries and health alike. Only a timeout or a DNS failure of
+    this computer earns the slower pass; a tunnel that exited meanwhile outranks whatever was seen."""
+    require_running(stop_event)
     if tunnel.returncode is not None:
         return PublicProbeOutcome.TUNNEL_EXITED
     host = _quick_tunnel_host(public_url)
-    async with httpx.AsyncClient(
-        timeout=timeout_sec,
-        follow_redirects=False,
-        trust_env=False,
-        http2=False,
-    ) as client:
-        try:
-            ready = await _run_startup_operation(
-                _probe_gateway_normally(client, public_url, timeout_sec=timeout_sec),
-                stop_event=stop_event,
-                timeout_sec=timeout_sec,
-            )
-        except httpx.HTTPError as exc:
-            if not _is_dns_resolution_error(exc):
-                return PublicProbeOutcome.OBSERVER_UNAVAILABLE
-        except (asyncio.TimeoutError, OSError):
-            return PublicProbeOutcome.OBSERVER_UNAVAILABLE
-        else:
-            return (
-                PublicProbeOutcome.READY
-                if ready and tunnel.returncode is None
-                else PublicProbeOutcome.UNHEALTHY_RESPONSE
-            )
-
-    try:
-        addresses = await _run_startup_operation(
-            _resolve_public_ipv4_via_doh(host, timeout_sec=timeout_sec),
-            stop_event=stop_event,
-            timeout_sec=timeout_sec,
-        )
-    except _PublicHostAbsentError:
-        return PublicProbeOutcome.HOST_ABSENT
-    except (httpx.HTTPError, asyncio.TimeoutError, OSError, _PublicProbeError):
-        return PublicProbeOutcome.OBSERVER_UNAVAILABLE
-    saw_response = False
-    for address in addresses:
-        if tunnel.returncode is not None:
-            return PublicProbeOutcome.TUNNEL_EXITED
-        try:
-            ready = await _run_startup_operation(
-                _probe_gateway_via_ipv4(host, address, timeout_sec=timeout_sec),
-                stop_event=stop_event,
-                timeout_sec=timeout_sec,
-            )
-        except (httpx.HTTPError, asyncio.TimeoutError, OSError, _PublicProbeError):
-            continue
-        saw_response = True
-        if ready and tunnel.returncode is None:
-            return PublicProbeOutcome.READY
-    return (
-        PublicProbeOutcome.UNHEALTHY_RESPONSE
-        if saw_response
-        else PublicProbeOutcome.OBSERVER_UNAVAILABLE
-    )
-
-
-async def verify_public_gateway(
-    public_url: str,
-    tunnel: QuickTunnel,
-    *,
-    timeout_sec: float = 35.0,
-    stop_event: asyncio.Event | None = None,
-) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(0.01, float(timeout_sec))
-    doh_rounds = 0
-    while True:
-        if stop_event is not None:
-            require_running(stop_event)
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise CompanionError("Public tunnel did not reach the authentication sidecar.")
-        outcome = await probe_public_gateway_once(
-            public_url,
-            tunnel,
-            timeout_sec=min(_PUBLIC_OPERATION_TIMEOUT_SEC, remaining),
-            stop_event=stop_event,
-        )
-        if outcome is PublicProbeOutcome.READY:
-            return
-        if outcome is PublicProbeOutcome.TUNNEL_EXITED:
-            raise CompanionError(
-                f"Cloudflared exited before public verification (exit {tunnel.returncode})."
-            )
-        if outcome is PublicProbeOutcome.OBSERVER_UNAVAILABLE:
-            doh_rounds += 1
-            if doh_rounds >= _MAX_DOH_ROUNDS and loop.time() >= deadline:
-                raise CompanionError("Public tunnel could not be observed safely.")
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise CompanionError("Public tunnel did not reach the authentication sidecar.")
-        if stop_event is None:
-            await asyncio.sleep(min(_DOH_RETRY_INTERVAL_SEC, remaining))
-        else:
-            try:
-                await asyncio.wait_for(
-                    stop_event.wait(),
-                    timeout=min(_DOH_RETRY_INTERVAL_SEC, remaining),
-                )
-            except asyncio.TimeoutError:
-                pass
+    outcome = await _probe_ordinary_path(public_url, stop_event)
+    require_running(stop_event)
+    if tunnel.returncode is not None:
+        return PublicProbeOutcome.TUNNEL_EXITED
+    if outcome is not None:
+        return outcome
+    outcome = await _probe_through_cloudflare(host, tunnel, stop_event)
+    require_running(stop_event)
+    return PublicProbeOutcome.TUNNEL_EXITED if tunnel.returncode is not None else outcome

@@ -829,7 +829,8 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 
 What a server sends as `instructions` stands in a request only up to the first blank line after
 a finished sentence, unless the person has the server's schemas ready from the start. The rest
-reaches the mind with the schemas or the first answer, so begin with the rule that changes a call.
+reaches the mind with the schemas or the first answer, if the request has room for it, so begin with
+the rule that changes a call.
 
 - `id` (required) names every tool as `mcp_<id>__<tool>`. Use up to 24 lowercase
   letters and digits joined by single underscores.
@@ -2423,7 +2424,8 @@ Companion framing and call doors: `CLIENT_CONTRACT.md`, “Live Conversation”.
 ```python
 def register(api):
     # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. Unpinned extension tools
-    # appear in Block B `## Connections` with full descriptions and are callable from round one via
+    # appear in Block B `## Connections` with full descriptions (a small window that needs the room for memory
+    # shows their names) and are callable from round one via
     # call_tool(name, arguments); enable_tools("<skill name>") returns their full schemas in text
     # without changing the request's tools array (owners may pin a skill via OUROBOROS_STANDING_TOOLS).
     api.register_tool(

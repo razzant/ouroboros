@@ -3,6 +3,7 @@
 from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import math
+import random
 
 import pytest
 
@@ -397,6 +398,76 @@ def test_a_message_of_my_humans_that_the_whole_room_would_hold_never_stands_by_a
         assert tokens(snapshot, level) <= least + room
         replies = max(replies, sum(row["line"] in mv.render_room(snapshot, level) for row in snapshot.room["lane1"]))
     assert replies > 3
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_whatever_else_a_start_holds_no_message_of_my_humans_it_could_hold_whole_sinks_to_a_bare_address(seed):
+    """The promise itself, on installs drawn at random: the length of my human's messages, of my last reply and of my story,
+    the room and the room for the work. Before the room was shared, their words from other conversations had all of it, from
+    the newest; what stood whole then may go to its first words, never to a bare address."""
+    rng = random.Random(seed)
+    groups = [syn.conversation(20 + i, notes=1, words=rng.choice((1, 3, 6)), word_chars=rng.choice((90, 200, 700, 3_000)), owner=True)
+              for i in range(rng.choice((6, 18)))]
+    lane = [syn.spoken(100 + n, "ouroboros", rng.choice((300, 2_000, 6_000))) for n in range(12)]
+    lane[-1] = {**syn.spoken(111, "ouroboros", rng.choice((500, 12_000, 40_000))), "protected_reply": True}
+    base = ordinary_install(gist_chars=rng.choice((0, 700)))
+    snapshot = syn.snapshot(room_facts={**base.room, "lane1": [*base.room["lane1"], *lane]}, conversations=groups, story=(
+        *[account(n, rng.choice((2_000, 9_000))) for n in range(rng.choice((0, 3)))], *base.story))
+    words = sorted((word for group in groups for word in group["rooms"][0]["words"]), key=lambda word: -word["pos"])
+    low = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0, 0)))
+    for _n in range(5):
+        margin = low + rng.randrange(200, 9_000)
+        assert sinks(snapshot, words, margin, margin + rng.choice((0, 3_000, 20_000))) == [], margin - low
+
+
+def sinks(snapshot, words, margin, physical):
+    """Of my human's ``words`` elsewhere, newest first, those that all of the room holds whole, the newer ones whole too,
+    beside the shortest form of all that yields before them, and that stand by a bare address all the same."""
+    least = mf.fit_memory_view(snapshot, frame(0, 0)).addressed
+    def holds(count):
+        held = {word["id"] for word in words[:count]}
+        left = tuple(ident for ident in dict(least)["F7"] if ident.removeprefix("bare:") not in held and not ident.startswith(("row:", "quote:")))
+        return tokens(snapshot, mv.FloorLevel(tuple(
+            (step, left if step == "F7" else ids) for step, ids in least if step != "F7" or left))) <= margin
+    count = len(words) if holds(len(words)) else next(n for n in range(len(words)) if not holds(n + 1))
+    bare = dict(mf.fit_memory_view(snapshot, frame(margin, physical)).addressed).get("F7", ())
+    return [n for n, word in enumerate(words[:count]) if "bare:" + word["id"] in bare]
+
+
+@pytest.mark.parametrize("sizes", [(131,) * 6, (254,) * 4 + (110,) * 10], ids=["all fit together", "the newest fit to a token"])
+def test_at_the_very_edge_of_the_room_a_message_that_fits_whole_does_not_sink_for_the_way_it_is_priced(sizes):
+    """The first address brings the line that says how to read one, which weighs as much as three short messages save: lifted
+    one by one, the last three of six did not fit beside it, though all six whole did. And a price rounds each line up: four
+    that fitted to a token were counted as three. Both stood by addresses at every start again."""
+    groups = [syn.conversation(20 + i, words=1, notes=0, word_chars=size, owner=True) for i, size in enumerate(sizes[::-1])]
+    words = [group["rooms"][0]["words"][0] for group in groups[::-1]]
+    for word in words:  # named by its address alone, as a row of theirs is
+        head = f"[Owner; {word['address']}]"
+        word.update(mark=word["address"], line=word["line"].replace(word["head"], head), head=head)
+    snapshot = syn.snapshot(conversations=groups)
+    low = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0, 0)))
+    assert [(room, sunk) for room in range(420) if (sunk := sinks(snapshot, words, low + room, low + room))] == []
+
+
+def test_a_long_last_reply_takes_nothing_from_my_humans_words_elsewhere_nor_from_the_other_sides():
+    """The reply my human answers takes its turn among my replies here, and where a long one gets none, the room kept for the
+    work pays for it. Counted before all others into the room they share, it left them nothing: every message of theirs from
+    other conversations stood by a bare address, whole ones too."""
+    groups = [syn.conversation(20 + i, notes=1, words=4, word_chars=(200, 900)[i % 2], owner=True) for i in range(20)]
+    lane, seen = [syn.spoken(n, "ouroboros", 1_200) for n in range(20)], set()
+    for chars in (1_000, 8_000, 24_000, 60_000):
+        last = {**syn.spoken(20, "ouroboros", chars), "protected_reply": True}
+        snapshot = syn.snapshot(room_facts=syn.room(lane1=[*lane, last]), conversations=groups, story=syn.placed_pages(20, 1_500))
+        level = mf.fit_memory_view(snapshot, frame(8_000, 38_000))
+        room, gone = mv.render_room(snapshot, level), dict(level.addressed)
+        paid = 0 if chars == 1_000 else mf.tokens_of(mv.json_chars(last["line"])) + 1  # a short one needs nothing of that room
+        assert last["line"] in room and tokens(snapshot, level) <= 8_000 + paid
+        if paid:
+            seen.add((frozenset(gone["F7"]), len(gone.get("F6a", ())), len(gone["F2"]), frozenset(gone.get("F5w", ())), len(gone["F5"])))
+        assert sum(ident.startswith("bare:") for ident in gone["F7"]) < 10  # of eighty: the older order left 44 so
+    assert len(seen) == 1, [(len(words), *rest) for words, *rest in seen]
+    held = {word["id"] for group in groups for word in group["rooms"][0]["words"]} - {ident.removeprefix("bare:") for ident in gone["F7"]}
+    assert len(held) > 36  # what the older order, which gave them the whole room, kept
 
 
 def test_a_view_that_narrows_keeps_what_stood_whole_before_the_first_words_of_newer_messages():

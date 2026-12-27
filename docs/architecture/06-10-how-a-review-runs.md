@@ -111,7 +111,7 @@ A price is `measured`, `subscription` or `unknown`, and unknown is not $0:
 | What happened to a seat without an answer | Cost |
 |---|---|
 | still at work | not known yet |
-| refused before the send (`not_dispatched`) | $0, once it is confirmed that nothing was sent |
+| unsent (§6.9, `not_dispatched`) | $0 once confirmed |
 | the engine refused a claimed start (§6.9) | unknown |
 | the host stopped a native seat's request with credits before the engine created it | nothing for that request |
 
@@ -159,7 +159,7 @@ Code: `gateways/claudexor_identity.py`.
 | `FAIL` | enough of them answered, and one found something critical |
 | `QUORUM_FAILED` | too few of those chosen answered |
 | `NOT_PERFORMED` | the round is open or was stopped, a question lacks its answers, words without a verdict hold a critical finding, only advisers sat, or no verdict was asked for |
-| `NOT_DISPATCHED` | no counted reviewer was sent; an adviser may have been |
+| `NOT_DISPATCHED` | the send was refused, or no counted reviewer was sent; an adviser may have been |
 
 While a counted seat is open, too few have answered or Part 2 has no answer, a critical finding stands in the record but does not make the verdict `FAIL`.
 

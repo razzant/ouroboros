@@ -665,23 +665,35 @@ def test_the_hosts_facts_of_a_finished_work_go_with_its_end_and_a_told_conversat
     """No view draws the host's facts of a work as rows, so no writer was ever shown one: where the work left no gist they stayed
     open after all of a conversation had been told, and its line stood among my other conversations for good (a sixth of them on
     a large install). They go beside what the record tells, each work named with how it ended. What somebody said stays open with
-    its reader until I read it: a helper's report, and the row that holds a gist I was not shown."""
+    its reader until I read it: a helper's report, the row that holds a gist I was not shown, and what the host's own rows
+    quote: my reason for closing a question or stopping a work, what a pause was for, a draft that was saved."""
     from ouroboros.projects_registry import create_project
     from tests._store_shared import seed_result
     _install(tmp_path)
     store = ChronicleStore(tmp_path)
-    for n, name in enumerate(("told", "silent", "report", "gist", "asleep")):
+    for n, name in enumerate(("told", "silent", "report", "gist", "asleep", "words")):
         chat = int(create_project(tmp_path, name, name=name)["chat_id"])
-        work, at, how = f"{name:0<8}", 30 + 10 * n, "failed" if name == "silent" else "completed"
+        work, at, how = f"{name:0<8}", 30 + 10 * n, "completed"
         asked, said, unread = say(tmp_path, at, f"Count the crates, {name}.", room=chat), [], []
         if name == "report":
             unread = [shared.msg(_ts(at + 1), "Hall 2 holds forty crates.", chat_id=chat, direction="out", task_id="kid00001",
                                  parent_task_id=work, root_task_id=work, subagent_task_id="kid00001", delegation_role="subagent")]
             _append(tmp_path, *unread)
+        if name == "words":
+            host = dict(chat_id=chat, direction="system", root_task_id=work)
+            unread = [
+                shared.msg(_ts(at + 1), "The question was closed.", **host, task_id=work, type="quiz_closed", quiz={
+                    "quiz_id": "q1", "question": "Which hall first?", "options": ["One", "Two"], "state": "closed",
+                    "closed_actor": "model", "closed_by_task_id": work, "closed_reason": "Both are counted already."}),
+                shared.msg(_ts(at + 1), "You paused this task: wait for the new shelves.", **host, task_id=work, type="task_pause_notice"),
+                shared.msg(_ts(at + 1), "The task was stopped. Its last text: hall 1 holds", **host, task_id=work, type="cancel_receipt"),
+                {**_finish(at + 1, chat, "kid00002", outcome_phase="cancelled"), "root_task_id": work, "parent_task_id": work,
+                 "status": "cancelled", "text": "Stopped. scout (child kid00002). Stopped by Ouroboros · Hall 2 is counted already."}]
+            _append(tmp_path, *unread)
         if name != "silent":
             said = [say(tmp_path, at + 2, "All forty crates are counted.", room=chat, direction="out", task_id=work,
                         root_task_id=work, task_terminal_status="completed")]
-        end = {**_finish(at + 3, chat, work, **({"wake_summary": "Forty crates."} if name == "gist" else {})), "status": how}
+        end = _finish(at + 3, chat, work, **({"wake_summary": "Forty crates."} if name == "gist" else {}))
         _append(tmp_path, end)
         if name == "asleep":  # it closed one turn and sleeps: the host's facts of a work that goes on are not over
             seed_result(tmp_path, work, {"status": "scheduled"})
@@ -751,7 +763,7 @@ def test_an_act_that_digests_a_room_never_makes_the_replies_it_left_stand_whole_
     done = tell(ctx, text=text, over=[upto], told=told) if kind == "telling" else old(ctx, "page", text=text, covers=upto, told=told)
     through = store.get(done["node_id"])["over" if kind == "telling" else "covers"]["through_gist"]
     assert done["ok"] and (through["count"], through["task_ids"]) == (3, ["hall0000", "hall0001", "hall0002"])
-    assert through["host_facts"]["works"] == {"root1": "completed", "root6": "cancelled"}  # not of root2, which has not ended
+    assert through["host_facts"]["works"] == {"root6": "cancelled"}  # its custody notice, not the draft its cancel receipt saved
     sealed = store.sealed_row_refs("1")
     assert {sha(row) for row in (*asked, *finishes)} <= sealed and not {sha(row) for row in replies} & sealed
     assert gate()[3] < need - 200  # the words of my human alone are more than that

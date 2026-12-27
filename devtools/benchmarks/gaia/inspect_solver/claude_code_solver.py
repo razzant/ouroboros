@@ -4,10 +4,8 @@ Part of the multi-harness GAIA comparison rig. Like ``ouroboros_solver``, this i
 thin shim: official GAIA task construction/scoring stays in inspect_evals; this shim
 only obtains a structured final answer from the external Claude Code CLI.
 
-Auth: Claude Code headless needs credentials. We inject ANTHROPIC_API_KEY (resolved
-from the environment, then ``data/settings.json``, then ``~/file1.txt``) into the
-subprocess env so a non-interactive run does not hit "Not logged in". The key is
-never logged.
+Claude Code keeps its own authentication. For direct API access the adapter
+can supply ANTHROPIC_API_KEY from saved settings or the legacy key file.
 
 Run it directly for a driver self-test:
     OUROBOROS skip -- python3.11 claude_code_solver.py "What is 7 times 8?"
@@ -19,7 +17,7 @@ import json
 import os
 import pathlib
 import re
-import subprocess
+import subprocess  # noqa: F401 - callers also stub subprocess.run through this module
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -27,21 +25,23 @@ from typing import Any
 if str(pathlib.Path(__file__).resolve().parents[4]) not in sys.path:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[4]))
 
+from devtools.benchmarks.gaia.inspect_solver.harness_auth import prepare_api_key  # noqa: E402
 from devtools.benchmarks.gaia.inspect_solver import (  # noqa: E402
     GAIA_ANTI_LEAK_INSTRUCTION,
     GAIA_EPISTEMIC_INSTRUCTION,
     GAIA_FORMAT_INSTRUCTION,
+    invoke_harness,
+    trace_metadata,
+    write_trace,
 )
 
 # Reuse the proven, hardened staging + prompt extraction from the Ouroboros solver
 # (it stages GAIA attachments and filters repo/data/secret paths — identical needs here).
 from devtools.benchmarks.gaia.inspect_solver.ouroboros_solver import (  # noqa: E402
     _attachment_paths_from_state,
-    _ensure_gaia_run_root,
     _state_prompt,
+    new_attempt_dir,
 )
-from devtools.benchmarks.common.run_roots import run_root  # noqa: E402
-from devtools.benchmarks.gaia.bwrap_isolate import wrap as _bwrap_wrap  # noqa: E402
 
 try:
     from inspect_ai.solver import Generate, TaskState, solver
@@ -72,28 +72,6 @@ def _clean_answer(s: str) -> str:
     s = s.splitlines()[0].strip()
     s = s.replace("**", "").replace("*", "").strip()
     return s.strip().rstrip(".").strip()
-
-
-def _resolve_anthropic_key() -> str:
-    """Env first, then data/settings.json, then ~/file1.txt. Never logged."""
-    key = os.environ.get("ANTHROPIC_API_KEY")
-    if key:
-        return key
-    repo = pathlib.Path(__file__).resolve().parents[4]
-    try:
-        s = json.loads((repo.parent / "data" / "settings.json").read_text(encoding="utf-8"))
-        for k in ("ANTHROPIC_API_KEY", "anthropic_api_key"):
-            if s.get(k):
-                return str(s[k])
-    except Exception:
-        pass
-    try:
-        for line in (pathlib.Path.home() / "file1.txt").read_text(encoding="utf-8").splitlines():
-            if line.strip().lower().startswith("anthropic:"):
-                return line.split(":", 1)[1].strip()
-    except Exception:
-        pass
-    return ""
 
 
 def _extract_final_answer(text: str) -> str:
@@ -173,27 +151,19 @@ def run_claude_code(
         "--dangerously-skip-permissions",
     ]
     env = dict(os.environ)
-    key = _resolve_anthropic_key()
-    if key:
-        env["ANTHROPIC_API_KEY"] = key
-    env.pop("ANTHROPIC_AUTH_TOKEN", None)  # avoid OAuth path stealing precedence
+    client_auth = ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+                   "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+    if not any(env.get(name, "").strip() for name in client_auth):
+        if refusal := prepare_api_key(env, "anthropic"):
+            return refusal
 
-    try:
-        proc = subprocess.run(
-            _bwrap_wrap(cmd), capture_output=True, text=True, timeout=timeout_sec, cwd=str(work), env=env
-        )
-    except subprocess.TimeoutExpired as exc:  # crash isolation: one hang never aborts the eval
-        return {"final_answer": "", "returncode": -1, "raw": "", "stderr_tail": f"TIMEOUT: {str(exc)[:300]}"}
-    except Exception as exc:  # noqa: BLE001
-        return {"final_answer": "", "returncode": -1, "raw": "", "stderr_tail": f"SPAWN ERROR: {type(exc).__name__}: {str(exc)[:300]}"}
+    proc = invoke_harness(cmd, timeout=timeout_sec, cwd=str(work), env=env)
+    if isinstance(proc, dict):
+        return proc
 
     raw = proc.stdout or ""
-    if trace_path is not None and raw:
-        try:  # pure NDJSON dump for audit_leakage (stderr stays in stderr_tail)
-            trace_path.parent.mkdir(parents=True, exist_ok=True)
-            trace_path.write_text(raw, encoding="utf-8")
-        except Exception:
-            pass
+    # pure NDJSON dump for audit_leakage (stderr stays in stderr_tail)
+    trace_sha256 = write_trace(trace_path, raw) if trace_path is not None and raw else ""
     result_text = ""
     cost_usd = 0.0
     usage: dict = {}
@@ -209,6 +179,7 @@ def run_claude_code(
         usage = env_obj.get("usage") or {}
         if env_obj.get("is_error"):
             return {"final_answer": "", "returncode": proc.returncode, "raw": raw[:2000],
+                    "trace_sha256": trace_sha256,
                     "cost_usd": cost_usd, "usage": usage,
                     "stderr_tail": f"claude is_error: {result_text[:300]}"}
     else:
@@ -217,6 +188,7 @@ def run_claude_code(
         "final_answer": _extract_final_answer(result_text),
         "returncode": proc.returncode,
         "raw": result_text[:4000],
+        "trace_sha256": trace_sha256,
         "cost_usd": cost_usd,
         "usage": usage,
         "stderr_tail": (proc.stderr or "")[-2000:],
@@ -227,13 +199,8 @@ def run_claude_code(
 def claude_code_solver():
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         sample_id = str(getattr(state, "sample_id", "") or getattr(state, "id", "") or "sample")
-        repo = pathlib.Path(__file__).resolve().parents[4]
-        root = _ensure_gaia_run_root(
-            pathlib.Path(os.environ.get("GAIA_HARNESS_RUN_ROOT") or run_root("gaia_harness")).resolve(strict=False),
-            repo,
-        )
-        safe = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in sample_id)
-        sample_dir = root / "samples" / safe
+        # A folder per attempt: a re-run or another epoch must not read this one's files or trace.
+        sample_dir = new_attempt_dir(sample_id, root_env="GAIA_HARNESS_RUN_ROOT", benchmark="gaia_harness")
         workdir = sample_dir / "workdir"
         prompt = _state_prompt(state)
         attachments = _attachment_paths_from_state(state, sample_dir, prompt)
@@ -249,10 +216,12 @@ def claude_code_solver():
                     dest.write_bytes(a.read_bytes())
             except Exception:
                 pass
+        trace = sample_dir / "claude_code_trace.jsonl"
         result = run_claude_code(prompt, sample_id=sample_id, attachments=attachments, workdir=workdir,
-                                 trace_path=sample_dir / "claude_code_trace.jsonl")
+                                 trace_path=trace)
         if getattr(state, "metadata", None) is None:
             state.metadata = {}
+        state.metadata.update(trace_metadata(trace, result))  # what audit_leakage.py reads for this answer
         state.metadata["claude_code_raw"] = result.get("raw", "")
         state.metadata["claude_code_stderr"] = result.get("stderr_tail", "")
         state.metadata["claude_code_cost_usd"] = result.get("cost_usd", 0.0)

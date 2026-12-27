@@ -1013,6 +1013,28 @@ def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: 
     working_checkpoint.save_ready(limit)  # then the content mail it holds is ACKed
 
 
+def _skip_acting_round_call(transport_wait: Any, limit_ctx: _RoundLimitContext, tools: ToolRegistry, *,
+                            active_model: str, active_use_local: bool, passive_move: bool) -> bool:
+    """Skip the acting call on a held refusal or uncontinued unknown transport, clearing stale deferral residue."""
+    ctx, usage = tools._ctx, limit_ctx.accumulated_usage
+    held = held_acting_refusal(transport_wait, ctx, usage, active_model, limit_ctx.round_idx, passive_move=passive_move)
+    if not held and not (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
+                         and not _continue_unknown_transport(transport_wait, llm=limit_ctx.llm, tools=tools, messages=limit_ctx.messages,
+                             accumulated_usage=usage, drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id,
+                             model=active_model, use_local=active_use_local, emit_progress=limit_ctx.emit_progress)):
+        return False
+    ctx._deferred_resource_refusal = None
+    usage.pop(RESOURCE_REFUSAL_KEY, None)
+    if held:
+        usage.update(_last_llm_failure=held, _last_llm_error_kind=held["failure_code"])
+    return True
+
+
+def _passive_move_after_yield(error: Any, passive_move: bool) -> bool:
+    reason = getattr(error, "control_reason", "")
+    return reason == "route_moved" or (passive_move and reason in {"owner_launch_authority_unavailable", "owner_model"})
+
+
 @avoid_profiles_scoped
 @task_timing_scope(reuse=True)
 def run_llm_loop(
@@ -1125,8 +1147,7 @@ def run_llm_loop(
                 limit_ctx, context_fit_plan, active_context_mode, _preferred_context_mode, _controls)
             if _controls.get("owner_carried_addressed") or _controls.get("place_event") or owner_input_revision(ctx) != _pre_owner_rev:
                 passive_route_moved = False
-            _held = _delegate_hold_round_top(tools, limit_ctx, _controls, emit_progress,
-                                             new_input=transcript_growth_signature(messages) != _pre_drain_sig)
+            _held = _delegate_hold_round_top(tools, limit_ctx, _controls, emit_progress, new_input=transcript_growth_signature(messages) != _pre_drain_sig)
             if _held in ("park", "redrain"):  # no model call: the next top drains first (a parked hold's wake too)
                 free_redial = True
                 continue
@@ -1174,18 +1195,9 @@ def run_llm_loop(
                 if timeout_repeat_blocked(accumulated_usage) or legacy_resume_held(accumulated_usage, task_id, round_idx):
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
                 passive_move, passive_route_moved = passive_route_moved, False
-                if held := held_acting_refusal(transport_wait, ctx, accumulated_usage, active_model, round_idx, passive_move=passive_move):
-                    ctx._deferred_resource_refusal = None
-                    accumulated_usage.pop(RESOURCE_REFUSAL_KEY, None)
-                    accumulated_usage.update(_last_llm_failure=held, _last_llm_error_kind=held["failure_code"])
-                    msg, cost = None, 0.0  # revisit configured alternatives without resending the refused request
-                elif (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
-                        and not _continue_unknown_transport(transport_wait, llm=llm, tools=tools, messages=messages,
-                            accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id,
-                            model=active_model, use_local=active_use_local, emit_progress=emit_progress)):
-                    ctx._deferred_resource_refusal = None
-                    accumulated_usage.pop(RESOURCE_REFUSAL_KEY, None)
-                    msg, cost = None, 0.0
+                if _skip_acting_round_call(transport_wait, limit_ctx, tools,
+                        active_model=active_model, active_use_local=active_use_local, passive_move=passive_move):
+                    msg, cost = None, 0.0  # revisit configured alternatives without resending the skipped route
                 else:
                     deliver_owed_task_wait(limit_ctx)  # a woken native task wait answers in this very request
                     _inject_round_checkpoints(
@@ -1229,8 +1241,7 @@ def run_llm_loop(
                     (msg, active_model, active_use_local, context_fit_plan, active_context_mode,
                      transport_wait) = _recover_failed_round(
                         limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan,
-                        active_context_mode=active_context_mode, emit_progress=emit_progress,
-                        **({"passive_move": True} if passive_move else {}))
+                        active_context_mode=active_context_mode, emit_progress=emit_progress, **({"passive_move": True} if passive_move else {}))
             except ModelWaitInterrupted as error:
                 transport_wait = _wait_to_park(limit_ctx, error, transport_wait)
                 controlled = _handle_model_wait_control(limit_ctx, error, transport_episode=transport_wait)
@@ -1240,9 +1251,7 @@ def run_llm_loop(
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
                 transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
-                reason = getattr(error, "control_reason", "")
-                passive_route_moved = reason == "route_moved" or (
-                    passive_move and reason in {"owner_launch_authority_unavailable", "owner_model"})
+                passive_route_moved = _passive_move_after_yield(error, passive_move)
                 continue
             finally:  # an answer, a leaf's hold, a moved route: whatever closed the wait, its mark goes with it
                 settle_wait_mark(ctx, transport_wait)

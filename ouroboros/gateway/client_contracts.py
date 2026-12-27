@@ -207,6 +207,7 @@ class SetupInitialState(TypedDict):
 
     connections: List[Dict[str, Any]]  # masked OUROBOROS_CONNECTIONS rows, keyed by kind/name
     legacyCompatibleBaseUrl: str  # saved OPENAI_BASE_URL, display only: completion never writes it
+    ownAddressKinds: List[str]  # kinds whose built-in key goes to this install's own address: not tried unasked
     safetyModel: str
     providerProfile: str
     runtimeMode: str
