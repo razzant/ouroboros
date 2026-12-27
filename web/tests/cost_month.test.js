@@ -1,0 +1,303 @@
+// Dashboard › Costs under a monthly limit: the month's calendar (cost_month.js) and the two levels it makes of the page (costs.js).
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { dayRows, mindRow, monthDays, monthLead, mountCostMonth, roundedParts } from '../modules/cost_month.js';
+import { initCosts } from '../modules/costs.js';
+import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
+import { setup } from './dashboard_dom_fixture.js';
+import { inZone } from './helpers/time_zone.js';
+
+const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+const settle = async (rounds = 10) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+const plain = (text) => String(text).replace(/\u00a0/g, ' ');
+const [MONTH, MIND] = ['OUROBOROS_MONTHLY_BUDGET_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD'];
+// `accounting.month` of a state body, and the server's view of that month's days.
+const facts = (more = {}) => ({ key: '2026-12', zone: 'Europe/Moscow', limit_usd: 40000, counting: false, spent_usd: 27800, left_usd: 12200, unpriced: 3,
+    lasts_until: '2026-12-31T02:24:00+00:00', starts_at: '2026-11-30T21:00:00+00:00', resets_at: '2026-12-31T21:00:00+00:00', since: '2026-11', ...more });
+const row = (day, spent_usd, more = {}) => ({ day, spent_usd, unpriced: 0, pending_usd: 0, ...more });
+const DAYS = [row('2026-12-01', 950), row('2026-12-02', 0), row('2026-12-03', 3530), row('2026-12-04', null, { unpriced: 2 }), row('2026-12-05', 12.4)];
+const view = (more = {}) => ({ cost_month: { available: true, month: '2026-12', today: '2026-12-05', now: facts(), spent_usd: 4492.4, unpriced: 2, days: DAYS, no_days: null, earlier_usd: 66133, ...more } });
+const awake = { enabled: true, status: 'scheduled', dailyUsd: 300, spentUsd: 122.2, allowanceStatus: 'ok', liveWakeHeld: false, liveWakeTaskId: '' };
+
+test('the month leads with what is left, until when, and what lets the stopped work go on', (t) => {
+    inZone(t, 'Europe/Moscow');
+    const said = (more) => { const lead = monthLead(facts(more)); return [lead.figure, plain(lead.line), lead.side, lead.tone, lead.ends, lead.out]; };
+    assert.deepEqual(said(), ['$12,200', 'Lasts until about Dec 31. Starts over on January 1', 'Spent $27,800 so far', '', '2026-12-31', false]);
+    assert.deepEqual(said({ lasts_until: '2026-12-31T21:00:00+00:00' }).slice(1, 5), ['Enough for all of December. Starts over on January 1', 'Spent $27,800 so far', '', '']);
+    assert.equal(said({ lasts_until: null })[1], 'Starts over on January 1', 'no pace yet, so no day is foreseen');
+    assert.deepEqual(said({ spent_usd: 40000, left_usd: 0, lasts_until: null, waiting: 7 }),
+        ['$0', 'Starts over on January 1. 7 paid tasks wait and go on by themselves then.', 'Spent $40,000 so far', 'warn', '', true]);
+    assert.equal(said({ spent_usd: 40000.2, left_usd: 0, waiting: 1 })[1], 'Over the limit by less than $1. Starts over on January 1. 1 paid task waits and goes on by itself then.');
+    assert.equal(said({ spent_usd: 40001, left_usd: 0 })[1], 'Over the limit by $1. Starts over on January 1');
+    assert.equal(said({ left_usd: 0.4 })[0], 'Less than $1');
+    assert.deepEqual(said({ spent_usd: null, left_usd: null }).slice(0, 3), ['Unavailable', 'Starts over on January 1', ''], 'an amount nobody knows is never $0');
+    assert.equal(monthLead(null).figure, 'Reading…');
+});
+
+test('the zone is named only to a reader whose own month turns at another midnight, and every date stays the month\'s own', (t) => {
+    inZone(t, 'America/New_York');
+    const lead = monthLead(facts());
+    assert.deepEqual([plain(lead.line), lead.ends], ['Lasts until about Dec 31. Starts over on January 1 (Europe/Moscow)', '2026-12-31']);
+});
+
+test('Consciousness says its state, its day and what that day can take of the month', () => {
+    const say = (more, context = {}) => { const mind = mindRow({ ...awake, ...more }, { facts: facts(), key: '2026-12', room: '10:51', ...context }); return [mind.text, mind.tone, mind.spent, mind.share]; };
+    assert.deepEqual(say({}), ['Awake, $177 left now', '', '$123', 'At most $9,300 of the $40,000 a month']);
+    assert.deepEqual(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }).slice(0, 3), ['Resting until about 10:51', 'warn', '$323']);
+    assert.equal(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }, { room: '' })[0], 'Resting: its 24 hours are spent', 'no time is guessed');
+    assert.equal(say({}, { out: true })[0], 'Rests with the month until January 1');
+    assert.equal(say({ dailyUsd: 2000 })[3], 'Could take all of the $40,000 a month');
+    assert.deepEqual([say({ dailyUsd: 0 })[0], say({ enabled: false })[0], say({ enabled: false })[3]], ['Does not wake by itself', 'Off', '']);
+    assert.deepEqual([mindRow(null, { facts: facts(), key: '2026-12' }).text, mindRow(null).spent], ['Not checked', '—']);
+});
+
+test('every day of the month stands with its own kind: spent, nothing, no price, today, to come, the day the money runs out and after', () => {
+    const days = monthDays('2026-12', { days: DAYS, today: '2026-12-05', lead: { ends: '2026-12-29' } });
+    assert.equal(days.length, 31);
+    assert.deepEqual(days.slice(0, 6).map(({ kind, words }) => [kind, words]), [['spent', '$950'], ['none', ''], ['spent', '$3,530'], ['spent', '—'], ['today', 'Today'], ['open', '']]);
+    assert.deepEqual(days.slice(27).map(({ kind, words }) => [kind, words]), [['open', ''], ['ends', 'Runs out'], ['dry', ''], ['dry', '']]);
+    assert.equal(days[2].share, 1, 'a day is filled by its share of the dearest');
+    assert.deepEqual(monthDays('2026-12', { days: DAYS, today: '2026-12-05', lead: { out: true } }).slice(4, 6).map(({ kind }) => kind), ['out', 'dry']);
+    const cents = monthDays('2026-02', { days: [row('2026-02-01', 1.5), row('2026-02-02', 0.004)], today: '2026-02-03' });
+    assert.deepEqual([cents.length, cents[0].words, cents[1].words], [28, '$1.50', '<$0.01'], 'an install that spends cents sees cents');
+});
+
+test('a day\'s rows add up to its cell in the words shown, the rest and Consciousness among them', () => {
+    assert.deepEqual(roundedParts([1.4, 1.4, 1.2], 4, 1), [2, 1, 1]);
+    const work = (task_id, spent_usd, more = {}) => ({ task_id, name: `Work ${task_id}`, chat_id: 1, spent_usd, unpriced: 0, ...more });
+    const rows = dayRows({ spent_usd: 3530, unpriced: 1, works: [work('a', 1060.6), work('b', 705.5), work('c', 100.3, { chat_id: null, name: null }), work('d', null)],
+        consciousness: { spent_usd: 300.4 }, outside: { spent_usd: 4.2 }, more: { works: 6, spent_usd: 1359 } }, 1);
+    assert.deepEqual(rows.map(({ name, say, sum, task }) => [name || say, sum, Boolean(task)]), [['Work a', '$1,061', true], ['Work b', '$706', true], ['Consciousness', '$300', false],
+        ['A task without a name', '$100', false], ['Outside any task', '$4', false], ['Work d', 'No price', true], ['and 6 more', '$1,359', false]]);
+    const dollars = rows.map(({ sum }) => Number(sum.replace(/[^\d]/g, '')) || 0).reduce((a, b) => a + b, 0);
+    assert.equal(dollars, 3530);
+});
+
+/** The page beside a server that knows the limit: `month` is its state's, `posts` what was sent to /api/settings. */
+async function costs(t, { month = facts(), days = view(), stored = {}, app = {} } = {}) {
+    inZone(t, 'Europe/Moscow');
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-05T09:00:00Z') });
+    forgetSettingRows();
+    const env = setup(t), snapshots = createStateSnapshotSequencer(() => {});
+    const server = { month, days, posts: [], stored: { TOTAL_BUDGET: 94800, OUROBOROS_PER_TASK_COST_USD: 50, [MONTH]: month?.limit_usd ?? 'unlimited', [MIND]: 300, OUROBOROS_MAX_ROUNDS: 'unlimited', ...stored } };
+    env.routes.set('/api/cost-breakdown', response({}, 503));
+    env.routes.set('/api/cost-breakdown?view=month', () => response(server.days));
+    env.routes.set('/api/consciousness', () => response({ enabled: true, status: 'scheduled', spent_24h_usd: 122.2, daily_usd: server.stored[MIND], allowance_status: 'ok' }));
+    env.routes.set('/api/state', () => response({ accounting: { available: true, month: server.month } }));
+    env.routes.set('/api/settings', (_url, init = {}) => {
+        if (init.method !== 'POST') return response({ ...server.stored, _meta: { effects: { [MONTH]: 'now', [MIND]: 'now' } } });
+        const body = JSON.parse(init.body);
+        server.posts.push(body);
+        const changes = Object.fromEntries([MONTH, MIND].filter((key) => key in body).map((key) => [key, { old: server.stored[key], new: body[key], token: `${key}@${server.posts.length}` }]));
+        for (const key of Object.keys(changes)) server.stored[key] = body[key];
+        if (MONTH in body) server.month = facts(body[MONTH] === 'unlimited' ? { limit_usd: null, left_usd: null, lasts_until: null } : { limit_usd: body[MONTH], left_usd: body[MONTH] - 27800 });
+        return response({ status: 'saved', changes });
+    });
+    const poll = async () => { await readStateSnapshot(snapshots, await snapshots.gate()); await settle(); };
+    if (month) await poll();
+    const handle = initCosts({ mount: env.mount, state: { activePage: 'dashboard', dashboardActiveSubtab: 'costs' }, stateSnapshots: snapshots, ...app });
+    const [full, calendar] = env.mount.querySelectorAll('[data-costs-view]');
+    const at = (selector) => calendar.querySelector(selector);
+    const node = (key) => at(`[data-setting-row="${key}"]`);
+    const page = { ...env, handle, server, poll, full, calendar, at, node, text: (selector) => plain(at(selector).textContent),
+        asked: () => env.calls.filter((url) => url.startsWith('/api/cost-breakdown') || url.startsWith('/api/claudexor')),
+        now: (key) => node(key).querySelector('[data-costs-number]'), field: (key) => node(key).querySelector('[data-setting-control]'),
+        async press(target) { await calendar.fire('click', { target }); await settle(); },
+        async key(target, key) { let spent = false; await calendar.fire('keydown', { target, key, preventDefault() { spent = true; } }); await settle(); return spent; },
+        async type(key, words) {
+            await page.press(page.now(key));
+            page.field(key).value = words;
+            await calendar.fire('input', { target: page.field(key) });
+        },
+        // What an engine does as the field is left: its change, then its focus going.
+        async leaveField(key) {
+            const target = page.field(key);
+            page.document.activeElement = null;
+            await calendar.fire('change', { target });
+            await calendar.fire('focusout', { target });
+            await settle();
+        } };
+    env.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    return page;
+}
+
+test('under a monthly limit the page opens on the month and asks for its own view alone; Full breakdown reads the rest when it is opened', async (t) => {
+    const page = await costs(t);
+    assert.deepEqual([page.handle.level(), page.handle.hasLevels(), page.full.hidden, page.calendar.hidden], ['month', true, true, false]);
+    assert.deepEqual(page.asked(), ['/api/cost-breakdown?view=month']);
+    assert.deepEqual([page.text('[data-costs-figure]'), page.text('[data-costs-of]'), page.now(MONTH).textContent, page.text('[data-costs-name]')], ['$12,200', 'left of', '$40,000', 'December']);
+    assert.deepEqual([page.text('[data-costs-mind]'), page.text('[data-costs-mind-spent]'), page.now(MIND).textContent], ['Awake, $177 left now', '$123 of', '$300']);
+    assert.equal(page.at('[data-costs-days]').children.length, 31);
+    assert.match(page.at('[data-costs-days]').children[0].getAttribute('style'), /--day-start:2;/, 'December 2026 begins on a Tuesday');
+    assert.equal(page.text('[data-costs-note]'), '3 calls without a price.');
+    await page.poll();
+    assert.deepEqual(page.asked(), ['/api/cost-breakdown?view=month'], 'the state\'s word asks for no day again');
+    const levels = [];
+    page.window.addEventListener('ouro:costs-level', (event) => levels.push(event.detail.level));
+    await page.press(page.at('[data-costs-full]'));
+    assert.deepEqual([page.handle.level(), page.full.hidden, page.calendar.hidden, levels], ['breakdown', false, true, ['breakdown']], 'without a door of the app the page turns by itself');
+    assert.ok(['/api/cost-breakdown', '/api/claudexor/status?view=quota'].every((url) => page.asked().includes(url)));
+    page.handle.showLevel('month');
+    assert.deepEqual([page.full.hidden, page.calendar.hidden], [true, false]);
+});
+
+test('the app\'s own door opens Full breakdown, and a row searched for is the one of the limits card', async (t) => {
+    const opened = [];
+    const page = await costs(t, { app: { openBreakdown: (opener) => opened.push(opener) } });
+    await page.press(page.at('[data-costs-full]'));
+    assert.deepEqual([opened, page.handle.level()], [[page.at('[data-costs-full]')], 'month'], 'the level is the app\'s to turn');
+    assert.ok(page.full.contains(page.mount.querySelector(`[data-setting-row="${MONTH}"]`)), 'the first row of that name in the page');
+});
+
+test('a press on the number turns it into its field; leaving it saves through the one writer, and Undo stands beside it', async (t) => {
+    const page = await costs(t);
+    await page.press(page.now(MONTH));
+    assert.deepEqual([page.now(MONTH).hidden, page.field(MONTH).value, page.document.activeElement === page.field(MONTH), page.at('[data-costs-lift]').hidden], [true, '40000', true, false]);
+    await page.type(MONTH, '50000');
+    await page.leaveField(MONTH);
+    assert.deepEqual(page.server.posts, [{ [MONTH]: 50000, OUROBOROS_BUDGET_TIMEZONE: 'Europe/Moscow' }]);
+    assert.deepEqual([page.now(MONTH).hidden, page.now(MONTH).textContent, page.text('[data-costs-figure]'), page.at('[data-costs-lift]').hidden], [false, '$50,000', '$22,200', true]);
+    assert.equal(page.node(MONTH).querySelector('[data-setting-result]').textContent, 'Saved · was 40000 · Undo');
+    await page.press(page.node(MONTH).querySelector('[data-setting-undo]'));
+    assert.deepEqual([page.server.posts[1][MONTH], page.now(MONTH).textContent], [40000, '$40,000']);
+    await page.type(MIND, '500');
+    await page.leaveField(MIND);
+    assert.deepEqual([page.server.posts[2], page.now(MIND).textContent, page.text('[data-costs-mind]')], [{ [MIND]: 500 }, '$500', 'Awake, $377 left now']);
+});
+
+test('Escape gives the old number back and is spent on that; an emptied field saves nothing', async (t) => {
+    const page = await costs(t);
+    await page.type(MONTH, '5');
+    assert.equal(await page.key(page.field(MONTH), 'Escape'), true, 'the window does not hear this press');
+    assert.deepEqual([page.now(MONTH).hidden, page.now(MONTH).textContent, page.document.activeElement === page.now(MONTH)], [false, '$40,000', true]);
+    await page.type(MONTH, ' ');
+    await page.leaveField(MONTH);
+    assert.deepEqual([page.now(MONTH).textContent, page.server.posts], ['$40,000', []]);
+});
+
+test('a sum that is none is refused where it was typed: `40k` and `+500` stand in the field with the reason, until it is changed or taken back', async (t) => {
+    const page = await costs(t);
+    for (const words of ['40k', '+500']) {
+        await page.type(MONTH, words);
+        await page.leaveField(MONTH);
+        assert.deepEqual([page.now(MONTH).hidden, page.field(MONTH).value], [true, words]);
+        assert.match(page.node(MONTH).querySelector('[data-setting-result]').textContent, /^Not saved\. Enter a number/);
+        await page.key(page.field(MONTH), 'Escape');
+        assert.deepEqual([page.now(MONTH).textContent, page.node(MONTH).querySelector('[data-setting-result]').textContent], ['$40,000', '']);
+    }
+    assert.deepEqual(page.server.posts, []);
+});
+
+test('Remove the monthly limit gives today\'s page back at once, at the limit\'s row where Undo stands; a new sum opens the month', async (t) => {
+    const page = await costs(t);
+    await page.press(page.now(MONTH));
+    await page.press(page.at('[data-setting-no-limit]'));
+    assert.deepEqual(page.server.posts, [{ [MONTH]: 'unlimited' }]);
+    assert.deepEqual([page.handle.hasLevels(), page.full.hidden, page.calendar.hidden], [false, false, true]);
+    const field = page.mount.querySelector(`#setting-${MONTH}`), button = page.mount.querySelector('[data-costs-set-month]');
+    assert.deepEqual([page.document.activeElement === field, page.mount.querySelector(`#setting-${MONTH}-result`).textContent], [true, 'Saved · was 40000 · Undo']);
+    assert.deepEqual([button.hidden, button.textContent], [false, 'Set a limit for each month']);
+    assert.ok(page.asked().includes('/api/cost-breakdown'), 'the one page reads all it shows');
+    page.document.activeElement = null;
+    await button.fire('click');
+    assert.equal(page.document.activeElement, field, 'the button leads to the row');
+    field.value = '30000';
+    const card = page.mount.querySelector('.costs-budget');
+    await card.fire('input', { target: field });
+    await card.fire('change', { target: field });
+    await settle();
+    assert.deepEqual([page.full.hidden, page.calendar.hidden, page.now(MONTH).textContent, page.document.activeElement === page.now(MONTH)], [true, false, '$30,000', true]);
+});
+
+test('without a monthly limit, and beside a server that knows none, the page is today\'s and never asks for the month', async (t) => {
+    const none = await costs(t, { month: facts({ limit_usd: null, left_usd: null, lasts_until: null }) });
+    assert.deepEqual([none.handle.hasLevels(), none.full.hidden, none.calendar.hidden, none.mount.querySelector('[data-costs-set-month]').hidden], [false, false, true, false]);
+    assert.equal(none.asked().includes('/api/cost-breakdown?view=month'), false);
+    none.handle.showLevel('breakdown');
+    assert.deepEqual([none.full.hidden, none.calendar.hidden], [false, true]);
+});
+
+test('the arrows stop at the first counted month and one month ahead; a past month says what was spent and never of what limit', async (t) => {
+    const page = await costs(t);
+    const [back, on] = page.calendar.querySelectorAll('[data-costs-turn]');
+    const november = { cost_month: { available: true, month: '2026-11', today: '2026-12-05', now: facts(), spent_usd: 5480, unpriced: 1, no_days: null, earlier_usd: 66133,
+        days: Array.from({ length: 30 }, (_, i) => row(`2026-11-${String(i + 1).padStart(2, '0')}`, i ? 0 : 5480)) } };
+    page.routes.set('/api/cost-breakdown?view=month&month=2026-11', response(november));
+    await page.press(back);
+    assert.deepEqual([page.text('[data-costs-name]'), page.text('[data-costs-figure]'), page.text('[data-costs-of]'), page.node(MIND).hidden, back.disabled], ['November', '$5,480', 'spent in November', true, true]);
+    assert.equal(page.text('[data-costs-note]'), '1 call without a price. Counted by day from November 1. $66,133 was spent before that.');
+    await page.press(on);
+    await page.press(on);
+    assert.deepEqual([page.text('[data-costs-name]'), page.text('[data-costs-figure]'), page.text('[data-costs-of]'), on.disabled], ['January', '$40,000', 'for January', true]);
+    assert.equal(page.text('[data-costs-line]'), 'Starts over on January 1, whatever is left before it');
+    assert.equal(page.asked().length, 2, 'a month to come has nothing to ask for');
+});
+
+test('days that could not be read, or are not counted yet, say so; the month\'s own sum stands', async (t) => {
+    const page = await costs(t, { days: { cost_month: { available: false, month: '2026-12', error_code: 'ledger_unavailable' } } });
+    assert.deepEqual([page.text('[data-costs-status]'), page.at('[data-costs-again]').hidden, page.text('[data-costs-figure]')], ['The days could not be read.', false, '$12,200']);
+    page.server.days = view({ days: null, no_days: 'counting', spent_usd: null, unpriced: null });
+    await page.press(page.at('[data-costs-again]'));
+    assert.deepEqual([page.text('[data-costs-status]'), page.at('[data-costs-again]').hidden], ['Counting this month…', true]);
+    page.server.days = view();
+    page.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'logs' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    assert.equal(page.at('.costs-month-status').hidden, true, 'the next visit reads them again');
+});
+
+test('when the day turns while the page stands, the days are read once more, and a failed read is not asked for again and again', async (t) => {
+    const page = await costs(t);
+    page.routes.set('/api/cost-breakdown?view=month', response({}, 503));
+    t.mock.timers.setTime(Date.parse('2026-12-05T21:00:30Z'));  // past midnight in Moscow
+    await page.poll();
+    await page.poll();
+    assert.deepEqual(page.asked(), ['/api/cost-breakdown?view=month', '/api/cost-breakdown?view=month']);
+    assert.equal(page.at('[data-costs-days]').children[0].querySelector('span').textContent, '$950', 'the days read before stand');
+});
+
+test('leaving the page ends its read, closes a field and comes back to the running month', async (t) => {
+    const page = await costs(t);
+    let signal;
+    page.routes.set('/api/cost-breakdown?view=month&month=2026-11', (_url, init) => { signal = init.signal; return new Promise(() => {}); });
+    await page.press(page.calendar.querySelector('[data-costs-turn]'));
+    await page.press(page.now(MIND));
+    page.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'logs' } }));
+    assert.deepEqual([signal.aborted, page.now(MIND).hidden], [true, false]);
+    page.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    assert.equal(page.text('[data-costs-name]'), 'December');
+});
+
+test('the calendar\'s sentences go through the page\'s dictionary: a language change says them again and asks nothing', async (t) => {
+    const { applyPayload, setMissTransport } = await import('../modules/i18n.js');
+    setMissTransport(() => Promise.resolve(null));
+    const page = await costs(t), asked = page.calls.length;
+    const language = (payload) => { const kept = globalThis.document; globalThis.document = undefined; try { applyPayload(payload); } finally { globalThis.document = kept; } };
+    language({ language: 'ru', english: false, revision: 81, entries: { 'left of': { text: 'осталось из' }, December: { text: 'декабрь' }, 'Lasts until about {date}.': { text: 'Хватит примерно до {date}.' }, 'Dec 31': { text: '31 дек.' } } });
+    try {
+        page.window.dispatchEvent(new CustomEvent('ouro:language-changed'));
+        assert.deepEqual([page.text('[data-costs-of]'), page.text('[data-costs-name]')], ['осталось из', 'декабрь']);
+        assert.match(page.text('[data-costs-line]'), /^Хватит примерно до 31 дек\./);
+        assert.equal(page.calls.length, asked);
+    } finally {
+        language({ language: '', english: true, revision: 82, entries: {} });
+    }
+});
+
+test('a number is not to be pressed before the settings say it', async (t) => {
+    inZone(t, 'Europe/Moscow');
+    forgetSettingRows();
+    const env = setup(t), host = env.document.createElement('div');
+    env.routes.set('/api/settings', response({ [MONTH]: 40000, [MIND]: 300, _meta: {} }));
+    const page = mountCostMonth(host, { read: async () => view() });
+    const number = host.querySelector('[data-costs-number]');
+    assert.deepEqual([number.textContent, number.disabled], ['—', true]);
+    await readSettings();
+    page.paintLimits();
+    assert.deepEqual([number.textContent, number.disabled], ['$40,000', false]);
+    page.destroy();
+});

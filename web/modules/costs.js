@@ -972,9 +972,10 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (!byPage && returned) { returned = false; return; }
         returned = byPage && pageDrawn();
         if (returned) queueMicrotask(() => { returned = false; });
+        const stood = !monthView.hidden;
         takeMonth();
         for (const [kind, load] of [['limits', loadLimits], ['allowance', loadAllowance]]) if (!reads.has(kind)) load();
-        if (fullShown()) showFull(); else if (pageDrawn()) void calendar.show({ again: true });
+        if (fullShown()) showFull(); else if (stood && pageDrawn()) void calendar.show({ again: true });  // else `takeMonth` has just turned to it
     }
     // The one body both lists show (live_pages.js), the control a band took from it (`setControls`), which goes with it,
     // and what must end before the body may move: a frame told to stop stays in its card until it has answered

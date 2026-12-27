@@ -74,7 +74,7 @@ export function monthLead(facts) {
     const again = date(resets);
     const over = !again ? '' : turnsHere(starts) ? fmt('Starts over on {date}.', { date: { own: again } })
         : fmt('Starts over on {date} ({zone}).', { date: { own: again }, zone });
-    if (spent === null || limit === null) return { ...none, state: 'unavailable', figure: tx('Unavailable'), line: sentence(over) };
+    if (spent === null || limit === null) return { ...none, state: 'unavailable', figure: tx('Unavailable'), line: sentence(over).replace(/\.$/, '') };
     const left = Math.max(0, optionalFiniteNumber(facts.left_usd) ?? limit - spent), out = spent >= limit;
     const n = Math.trunc(optionalFiniteNumber(facts.waiting) || 0);
     const short = Boolean(lasts) && Date.parse(lasts) < Date.parse(resets);
