@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from tests._shell_navigation import open_nav
 from tests.settings_browser_helpers import HOME, SETTLED, open_settings
 from tests.test_segmented_layout_browser import _MEASURE as STRIP_MEASURE
 from tests.test_subscription_setup_browser import PROFILE_FRAME, capture, subscription_ui as subscription_ui
@@ -54,11 +55,8 @@ def ui(request, monkeypatch):
     return request.getfixturevalue("subscription_ui")
 
 
-def _nav(page, place, width):
-    if width < 720:
-        page.locator(".page.active [data-mobile-nav-toggle]:visible").click()
-    page.click(f'[data-nav-page="{place}"]')
-    page.wait_for_selector(f"#page-{place}.active")
+def _nav(page, place, _width=None):
+    open_nav(page, place)  # an open place is a window over the icons: closed first, and the next one stands before a key goes in
 
 
 def _quota():
