@@ -122,11 +122,10 @@ def binding_is_current(data_dir, binding) -> bool:
 
 def wait_for_ready_endpoint(read_ready, first_failure, abort_event, lifecycle_thread, *, sleep, native_child=None):
     """``(True, the proven (host, port))`` or ``(False, None)``. No clock: wait for the lifecycle's proof, initial
-    failure (if supplied), or abort.
+    failure, or abort.
 
     Native host preparation has its own bounded operation before server.py exists. Its thread
     observes shutdown and reaps before finishing; there is no HTTP readiness window to spend there.
-    After Setup, an individual failed replacement is not terminal: the lifecycle may still retry.
     """
     if native_child is not None and lifecycle_thread is not None:
         while lifecycle_thread.is_alive() and native_child() is None:
@@ -138,7 +137,7 @@ def wait_for_ready_endpoint(read_ready, first_failure, abort_event, lifecycle_th
             return True, ready
         if lifecycle_thread is not None and not lifecycle_thread.is_alive():
             break
-        if first_failure is not None and first_failure.is_set():
+        if first_failure.is_set():
             break
         sleep(0.1)
     return False, None

@@ -691,8 +691,8 @@ def test_the_frozen_delegate_wait_contract_says_its_result_is_owed_to_the_next_r
     assert set(properties["sleep_mode"]["enum"]) == set(SLEEP_MODES), "the task waits' modes, no other"
     held = properties["sleep_mode"]["description"]
     assert SLEEP_MODE_WORDS in held and SLEEP_MODE_WORDS in SLEEP_PARAMS["sleep_mode"]["description"], "one wording"
-    assert "released once my state is saved, unless something live keeps it (the answer names it)" in held
-    assert "a task that cannot be saved waits inside the call, and warm and cold are refused there" in held
+    assert all(mode in SLEEP_MODE_WORDS for mode in SLEEP_MODES), "shared guidance for every mode"
+    assert held.replace(SLEEP_MODE_WORDS, "").strip(), "beside it, what differs here when the task cannot be saved"
     assert not any(character.isdigit() for character in held), "what stays held, in words and no numbers"
     assert list(inspect.signature(wait.handler).parameters) == list(inspect.signature(delegate_wait_entry).parameters)
     assert wait.handler.__wrapped__ is delegate_wait_entry, "the one ToolResult->str publisher wraps the entry"

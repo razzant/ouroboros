@@ -599,11 +599,11 @@ def mind_tool_entries() -> list:
 
     return [ToolEntry("continue_in_background", {
         "name": "continue_in_background",
-        "description": "Continue THIS work, same id and card, in a pooled worker after this tool batch; "
-            "capacity, leases and holds may keep it queued. "
-            "Running children go on by themselves; delegated runs go with it where their custody can be handed over. "
-            "A live service, an open question to my human, an owed task wait, or a run whose outcome or custody is "
-            "unknown keeps the work here, and the answer says which; in the pool already, nothing changes. "
+        "description": "Move this work to a pooled worker after this batch, same id and card. "
+            "Capacity, leases and holds may queue it. No change if pooled. "
+            "Running children go on by themselves; delegated runs follow if custody transfers. "
+            "A live service, a local review in progress (including preparation), an open question to my human, "
+            "an owed task wait or a run whose outcome or custody is unknown keeps the work here. The reply says which. "
             + LOST_HANDLES,
         "parameters": {"type": "object", "properties": {"reason": {"type": "string"}},
                        "required": ["reason"]},

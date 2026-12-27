@@ -38,3 +38,16 @@ test('each navigation tells the rooms on screen what covers them, and Main rests
             [covered, resting], what);
     }
 });
+
+test('a room under setup earns no read, and the shell is asked of the cover it has to give the read back for', () => {
+    // Setup makes the whole app inert (onboarding_overlay.js). The shell offers a withheld read again only when it was
+    // the one that withheld it (shell_motion.js `modalCovers`), so it is asked first.
+    let up = true, asked = 0;
+    const page = { isConnected: true, hidden: false, closest: () => (up ? {} : null) };
+    const context = vm.createContext({ state: { activePage: 'chat' }, navState: {}, mainChat: { page }, projectPanel: null,
+        shellMotion: { coversReading: () => { asked += 1; return up; } } });
+    vm.runInContext(lift('isReadExposed'), context);
+    assert.deepEqual([context.isReadExposed(page), asked], [false, 1]);
+    up = false;
+    assert.equal(context.isReadExposed(page), true);
+});

@@ -11,7 +11,7 @@ from tests.test_onboarding_complete_endpoint import _stub_setup_read
 @pytest.mark.parametrize(("existing", "surface"), [(False, "page"), (True, "readiness")])
 def test_wizard_freshness_comes_from_settings_file(surface, existing, monkeypatch, tmp_path):
     from ouroboros import config
-    from ouroboros.gateway import onboarding_host, settings
+    from ouroboros.gateway import onboarding_host
 
     path = tmp_path / "settings.json"
     content = '{"OUROBOROS_MODEL":"google/gemini-3.8-flash"}'
@@ -19,7 +19,7 @@ def test_wizard_freshness_comes_from_settings_file(surface, existing, monkeypatc
         path.write_text(content, encoding="utf-8")
     monkeypatch.setattr(config, "SETTINGS_PATH", path)
     # Both surfaces read the one live Setup derivation in onboarding_host.
-    handler = onboarding_host.onboarding_page if surface == "page" else settings.api_onboarding
+    handler = onboarding_host.onboarding_page if surface == "page" else onboarding_host.api_onboarding
     _stub_setup_read(monkeypatch, {"OUROBOROS_MODEL": "google/gemini-3.8-flash"})
     with TestClient(Starlette(routes=[Route("/wizard", handler)])) as client:
         response = client.get("/wizard")
