@@ -413,8 +413,11 @@ file. `store.py` supplies connection, tier, identity and transaction mechanics.
 A busy usage lease entry confirms non-entry (`UsageLockUnavailable`). A handoff
 refusal after COMMIT never confirms rollback; failed writes keep their error.
 
-Per-thread leases (`store_connections`) open with full durability and roll back
-on return. On a published store, a cold usage hold shares one allowance across
+Per-thread cached leases (`store_connections`) open with full durability, a
+512 KiB page cache (`SHARED_CACHE_SIZE_KIB`) with a 500-page spill threshold
+(`SHARED_CACHE_SPILL_PAGES`), and roll back on return; a nested lease opens its
+own connection with SQLite's defaults. On a published store,
+a cold usage hold shares one allowance across
 readiness (process lock and metadata), any name sidecar, inode close, setup and
 transaction entry. Warm leases get their own requested allowance. Name-tier
 SQLite waits zero; enforced writers keep a separate COMMIT allowance.
