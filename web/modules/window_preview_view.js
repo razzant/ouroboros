@@ -31,12 +31,12 @@
  * `[data-window-preview-command="enlarge|point|clear|take|give|reply|crop|close"]`; what a command came to
  * `[data-window-preview-said]` (`data-tone`, `data-reason`); the tray `[data-window-preview-located]` (`data-match`
  * pending|control|none|observed|unchecked, `data-picture` live|guide, `data-seq`) with its crop `[data-window-preview-crop]`,
- * the frame, time and pixel `[data-window-preview-where]` and why it could not say `[data-window-preview-reason]`
- * (`data-reason`).
+ * the frame, time and pixel `[data-window-preview-where]` and why `[data-window-preview-reason]` (`data-reason`).
  */
-import { fmt, tr } from './i18n.js';
+import { catalogLabel, fmt, tr, withPassiveLookups } from './i18n.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { bindScrollFade, restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
+import { writeTextInPlace as writeText } from './selection_lifecycle.js';
 import { WINDOW_PREVIEW_TIMING } from './window_preview_wire.js';
 import { captureMoment, cropFileName, cropRect, framePixel, movePin, windowPointText } from './window_preview_point.js';
 
@@ -45,13 +45,13 @@ const ACTION_MS = 1_600;  // how long an action is named in the caption
 const ageWords = (ms) => {
     const seconds = Math.floor(Math.max(0, ms || 0) / 1000);
     if (seconds < 1) return tr('window_preview.age.now', 'just now');
-    if (seconds < 60) return fmt('window_preview.age.seconds', { n: seconds }, '{n} s ago');
-    return fmt('window_preview.age.minutes', { n: Math.floor(seconds / 60) }, '{n} min ago');
+    if (seconds < 60) return fmt('code:window_preview.age.seconds', { n: seconds }, '{n} s ago');
+    return fmt('code:window_preview.age.minutes', { n: Math.floor(seconds / 60) }, '{n} min ago');
 };
 const clockWords = (moment) => {
     if (!moment) return '';
     const time = new Date(moment.ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    return moment.estimated ? fmt('window_preview.time.estimated', { time }, 'about {time}') : time;
+    return moment.estimated ? fmt('code:window_preview.time.estimated', { time }, 'about {time}') : time;
 };
 
 const STATUS_WORDS = Object.freeze({
@@ -109,7 +109,7 @@ const holdKey = (app, active, wait, generation) => JSON.stringify([app, Boolean(
  * A window's view. `target` is its stream's target (`{taskId, attempt, room, session}`); `host` gives it the rest:
  * `command(op, fields)` (the stream's, resolving `{status, answer}`), `memberTitle()`, `reply(text)` and
  * `attach(file)` (each answering `ok`, `other` or `unavailable`; `attach` also `refused`, when the composer did not
- * take the file and has said why), `confirmTake(control, signal, app)` (a promise of the owner's yes; `signal`
+ * take the file and has said why), `confirmTake(returnFocus, signal, app)` (a promise of the owner's yes; `signal`
  * withdraws the question, `app` names the window's app in it, '' when not known),
  * `viewport(write)` for writes that change the card's height and `clock()`.
  */
@@ -120,13 +120,25 @@ export function createWindowView({ doc, target, host }) {
         for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
         return node;
     };
-    const button = (command, words, className = 'btn btn-default btn-sm ui-hit-area') => {
-        const node = make('button', `chat-live-window-command ${className}`, { type: 'button', 'data-window-preview-command': command });
-        node.textContent = words;
-        return node;
-    };
+    const button = (command, className = 'btn btn-default btn-sm ui-hit-area') => make('button',
+        `chat-live-window-command ${className}`, { type: 'button', 'data-window-preview-command': command });
     const write = (run) => (host.viewport ? host.viewport(() => { run(); return true; }) : run());
-    const dot = () => doc.createTextNode(' · ');  // between a caption's parts
+    let retained;  // Only the synchronous resay borrows the room's selection.
+    const writeTextInPlace = (node, value) => writeText(node, value, retained);
+    // A caption's parts, ` · ` between them. The same parts said again keep their nodes, and a selection in their words.
+    const caption = (node, parts) => {
+        const said = parts.filter(([, words]) => words), stand = node.childNodes;
+        if (stand.length === 2 * said.length - 1 && said.every(([name], i) => stand[2 * i].className === name)) {
+            return said.forEach(([, words], i) => writeTextInPlace(stand[2 * i], words));
+        }
+        node.replaceChildren(...said.flatMap(([name, words, skip], i) => {
+            const part = make('span', name, skip ? { 'data-i18n-skip': '' } : {});
+            part.textContent = words;
+            return i ? [doc.createTextNode(' · '), part] : [part];
+        }));
+    };
+    const liveName = () => tr('window_preview.name.live', 'The task’s window');
+    const guideName = () => tr('window_preview.name.guide', 'Snapshot where Ouroboros points without clicking');
 
     const root = make('section', 'chat-live-window-view', { 'data-window-preview-session': target.session,
         'data-state': 'opening', role: 'group', 'aria-label': tr('window_preview.panel', 'The task’s window') });
@@ -144,19 +156,19 @@ export function createWindowView({ doc, target, host }) {
         stage.append(canvas);
         box.append(stage);
         node.append(box);
-        const unfade = bindScrollFade(box, { axis: 'both', region: label, sideways: true });  // it scrolls once enlarged
+        // It scrolls once enlarged. Its name is read in a later frame, which asks for no translation: sayNames does.
+        const unfade = bindScrollFade(box, { axis: 'both', region: () => withPassiveLookups(label), sideways: true });
         // `keyPin` is the pixel the keyboard points at; `keyed` says the keyboard is pointing, so its pin shows.
-        return { name, node, box, stage, canvas, pin, unfade, keyPin: null, keyed: false };
+        return { name, label, node, box, stage, canvas, pin, unfade, keyPin: null, keyed: false };
     };
-    const live = picture('live', { 'data-figure': 'live' }, 'data-window-preview-frame',
-        tr('window_preview.name.live', 'The task’s window'));
+    const live = picture('live', { 'data-figure': 'live' }, 'data-window-preview-frame', liveName);
     const action = make('span', 'chat-live-window-action', { 'data-window-preview-action': '', 'aria-hidden': 'true' });
     action.hidden = true;
     live.stage.append(action, live.pin);
     const status = make('figcaption', 'chat-live-window-status', { 'data-window-preview-status': '' });
     live.node.append(status);
-    const guided = picture('guide', { 'data-window-preview-guide': '', 'data-figure': 'guide' }, 'data-window-preview-guide-frame',
-        tr('window_preview.name.guide', 'Snapshot where Ouroboros points without clicking'));
+    const guided = picture('guide', { 'data-window-preview-guide': '', 'data-figure': 'guide' },
+        'data-window-preview-guide-frame', guideName);
     guided.node.hidden = true;
     const point = make('span', 'chat-live-window-point', { 'data-window-preview-point': '', 'aria-hidden': 'true' });
     point.append(make('span', 'chat-live-window-point-ring'));
@@ -164,19 +176,18 @@ export function createWindowView({ doc, target, host }) {
     guided.stage.append(point, guided.pin);
     const guideCaption = make('figcaption', 'chat-live-window-guide-caption');
     const guideStatus = make('span', 'chat-live-window-status chat-live-window-guide-status', { 'data-window-preview-guide-status': '' });
-    const clear = button('clear', tr('window_preview.clear', 'Clear'), 'btn btn-ghost btn-sm ui-hit-area');
-    clear.setAttribute('aria-label', tr('window_preview.clear_name', 'Clear the guide'));
+    const clear = button('clear', 'btn btn-ghost btn-sm ui-hit-area');
     guideCaption.append(guideStatus, clear);
     guided.node.append(guideCaption);
     figures.append(live.node, guided.node);
 
     const commands = make('div', 'chat-live-window-commands');
-    const pointButton = button('point', tr('window_preview.point', 'Point'));
+    const pointButton = button('point');
     pointButton.setAttribute('aria-pressed', 'false');
-    const enlarge = button('enlarge', tr('window_preview.expand', 'Expand'));
+    const enlarge = button('enlarge');
     enlarge.setAttribute('aria-expanded', 'false');
-    const take = button('take', tr('window_preview.take', 'Take control'));
-    const give = button('give', tr('window_preview.give', 'Give back'));
+    const take = button('take');
+    const give = button('give');
     give.hidden = true;
     commands.append(pointButton, enlarge, take, give);
     const controlStatus = make('p', 'chat-live-window-status chat-live-window-control-status',
@@ -191,8 +202,7 @@ export function createWindowView({ doc, target, host }) {
     const tray = make('div', 'chat-live-window-located', { 'data-window-preview-located': '', 'data-match': 'pending' });
     tray.hidden = true;
     const cropBox = make('div', 'chat-live-window-crop');
-    const crop = make('canvas', 'chat-live-window-crop-frame', { 'data-window-preview-crop': '', role: 'img',
-        'aria-label': tr('window_preview.crop_name', 'Around your point') });
+    const crop = make('canvas', 'chat-live-window-crop-frame', { 'data-window-preview-crop': '', role: 'img' });
     const cropPin = make('span', 'chat-live-window-crop-pin', { 'aria-hidden': 'true' });
     const cropBounds = make('span', 'chat-live-window-crop-bounds', { 'aria-hidden': 'true' });
     cropBounds.hidden = true;
@@ -206,11 +216,10 @@ export function createWindowView({ doc, target, host }) {
     why.hidden = true;
     const where = make('p', 'chat-live-window-located-meta', { 'data-window-preview-where': '' });
     const trayActions = make('div', 'chat-live-window-located-actions');
-    const reply = button('reply', tr('window_preview.reply', 'Add to reply'));
-    const attach = button('crop', tr('window_preview.attach', 'Attach crop'));
-    const close = button('close', '', 'btn btn-ghost btn-sm btn-glyph ui-hit-area chat-live-window-unpoint');
-    close.innerHTML = SHELL_ICONS.close;  // the one ×, named below
-    close.setAttribute('aria-label', tr('window_preview.unpoint', 'Remove this point'));
+    const reply = button('reply');
+    const attach = button('crop');
+    const close = button('close', 'btn btn-ghost btn-sm btn-glyph ui-hit-area chat-live-window-unpoint');
+    close.innerHTML = SHELL_ICONS.close;  // the one ×, named in sayNames
     trayActions.append(reply, attach, close);
     trayText.append(match, why, where, trayActions);
     tray.append(cropBox, trayText);
@@ -220,6 +229,7 @@ export function createWindowView({ doc, target, host }) {
     let held = false, pending = false, holdFresh = false, holdGeneration = -1, handoffNotice = false;
     let holdApp = '', giveUnconfirmed = false;
     let unsent = null;  // the holdKey a standing “Take control wasn’t sent” was pressed over
+    let saidWords = null;  // looks up the sentence `said` last showed, in the language of the moment
     let shown = null;        // the live frame: {seq, width, height, meta, receivedAt}
     let guideShown = null;   // the guide snapshot: {seq, width, height, point, meta, age, receivedAt}
     let located = null;      // the owner's point, its frozen frame and the window's answer
@@ -232,17 +242,32 @@ export function createWindowView({ doc, target, host }) {
         root.dataset.state = code;
         status.dataset.state = code;
     };
+    // The words and accessible names that no caption, syncCommands or sayTray writes.
+    function sayNames() {
+        writeTextInPlace(pointButton, tr('window_preview.point', 'Point'));
+        writeTextInPlace(enlarge, expanded ? tr('window_preview.collapse', 'Collapse') : tr('window_preview.expand', 'Expand'));
+        writeTextInPlace(clear, tr('window_preview.clear', 'Clear'));
+        clear.setAttribute('aria-label', tr('window_preview.clear_name', 'Clear the guide'));
+        crop.setAttribute('aria-label', tr('window_preview.crop_name', 'Around your point'));
+        close.setAttribute('aria-label', tr('window_preview.unpoint', 'Remove this point'));
+        for (const { box, label } of [live, guided]) {
+            const name = label();  // looked up here, though the box has it only while it scrolls (scroll_fade.js)
+            if (box.getAttribute('role') === 'region') box.setAttribute('aria-label', name);
+        }
+    }
     function syncCommands() {
         pointButton.disabled = stopped;
         clear.disabled = stopped || Boolean(effect);
         take.disabled = give.disabled = clear.disabled || !holdFresh;
         const takeWords = pending
-            ? (holdApp ? fmt('window_preview.verify_app', { app: holdApp }, 'Check control · {app}') : tr('window_preview.verify', 'Check control'))
-            : (holdApp ? fmt('window_preview.take_app', { app: holdApp }, 'Take control · {app}') : tr('window_preview.take', 'Take control'));
-        const giveWords = holdApp ? fmt('window_preview.give_app', { app: holdApp }, 'Give back · {app}')
-            : tr('window_preview.give', 'Give back');
-        if (take.textContent !== takeWords) take.textContent = takeWords;
-        if (give.textContent !== giveWords) give.textContent = giveWords;
+            ? (holdApp ? fmt('code:window_preview.verify_app', { app: holdApp }, 'Check control · {app}')
+                : catalogLabel(take, 'window_preview.verify', 'Check control'))
+            : (holdApp ? fmt('code:window_preview.take_app', { app: holdApp }, 'Take control · {app}')
+                : catalogLabel(take, 'window_preview.take', 'Take control'));
+        const giveWords = holdApp ? fmt('code:window_preview.give_app', { app: holdApp }, 'Give back · {app}')
+            : catalogLabel(give, 'window_preview.give', 'Give back');
+        writeTextInPlace(take, takeWords);
+        writeTextInPlace(give, giveWords);
         take.hidden = held && !pending;
         give.hidden = !held;
         if (effect) root.dataset.effect = effect;
@@ -256,7 +281,7 @@ export function createWindowView({ doc, target, host }) {
             : pending ? tr('window_preview.hold_pending', 'Wait to type: this task hasn’t confirmed the hold')
                 : held ? tr('window_preview.hold_confirmed', 'You can type. This task’s window actions are paused for this app run.') : '';
         if (words !== controlStatus.textContent) write(() => {
-            controlStatus.textContent = words;
+            writeTextInPlace(controlStatus, words);
             controlStatus.hidden = !words;
         });
     }
@@ -284,64 +309,46 @@ export function createWindowView({ doc, target, host }) {
         picturesWithheld();
     }
 
-    function sayLive() {
+    function sayLive(nameOnly = false) {
         if (!shown) return;
-        const meta = shown.meta;
-        const age = shown.age;
+        const { meta, age } = shown;
+        const name = meta.app ? fmt('code:window_preview.name.live_app', { app: meta.app }, 'The task’s window, {app}') : liveName();
+        if (nameOnly) return live.canvas.setAttribute('aria-label', name);
         const behind = age !== null && age >= WINDOW_PREVIEW_TIMING.behindMs;
-        const lead = behind ? fmt('window_preview.behind', { age: ageWords(age) }, 'Last frame {age}')
+        const lead = behind ? fmt('code:window_preview.behind', { age: ageWords(age) }, 'Last frame {age}')
             : tr('window_preview.live', 'Live');
         let doing = '';
         if (acting) {
             const { here, label, seq } = acting;
-            if (seq === null) doing = label ? fmt('window_preview.acting_on', { label }, 'Acting on “{label}”') : '';
-            else doing = here ? (label ? fmt('window_preview.acting_on', { label }, 'Acting on “{label}”') : tr('window_preview.acting', 'Acting here'))
-                : label ? fmt('window_preview.acted_on', { label, seq }, 'Acted on “{label}” · frame {seq}')
-                    : fmt('window_preview.acted', { seq }, 'Acted · frame {seq}');
+            if (seq === null) doing = label ? fmt('code:window_preview.acting_on', { label }, 'Acting on “{label}”') : '';
+            else doing = here ? (label ? fmt('code:window_preview.acting_on', { label }, 'Acting on “{label}”') : tr('window_preview.acting', 'Acting here'))
+                : label ? fmt('code:window_preview.acted_on', { label, seq }, 'Acted on “{label}” · frame {seq}')
+                    : fmt('code:window_preview.acted', { seq }, 'Acted · frame {seq}');
         }
-        const words = [lead, meta.app, doing,
-            pointing ? tr('window_preview.point_hint', 'Press a spot to check what is there') : ''];
-        const key = words.join('\u0000');
+        const hint = pointing ? tr('window_preview.point_hint', 'Press a spot to check what is there') : '';
+        const key = [lead, meta.app, doing, hint, name].join('\u0000');
         if (key === liveSaid) return;
         liveSaid = key;
-        const span = (className, text, skip = false) => {
-            const node = make('span', className, skip ? { 'data-i18n-skip': '' } : {});
-            node.textContent = text;
-            return node;
-        };
-        const parts = [span('chat-live-window-lead', lead)];
-        if (meta.app) parts.push(dot(), span('chat-live-window-app', meta.app, true));
-        if (doing) parts.push(dot(), span('chat-live-window-acting', doing, true));
-        if (pointing) parts.push(dot(), span('chat-live-window-hint', words[3]));
-        status.replaceChildren(...parts);
+        caption(status, [['chat-live-window-lead', lead], ['chat-live-window-app', meta.app, true],
+            ['chat-live-window-acting', doing, true], ['chat-live-window-hint', hint]]);
         setState(behind ? 'behind' : 'live');
-        live.canvas.setAttribute('aria-label', meta.app
-            ? fmt('window_preview.name.live_app', { app: meta.app }, 'The task’s window, {app}')
-            : tr('window_preview.name.live', 'The task’s window'));
+        live.canvas.setAttribute('aria-label', name);
     }
 
     function sayGuide() {
         if (!guideShown) return;
         const { age } = guideShown;
         const label = guideShown.point?.label || '';
-        const words = [tr('window_preview.guide', 'Guide'), age === null ? ''
-            : fmt('window_preview.guide_age', { age: ageWords(age) }, 'snapshot {age}'), label];
-        const key = words.join('\u0000');
+        const lead = tr('window_preview.guide', 'Guide');
+        const taken = age === null ? '' : fmt('code:window_preview.guide_age', { age: ageWords(age) }, 'snapshot {age}');
+        const name = label ? fmt('code:window_preview.name.guide_label', { label },
+            'Snapshot where Ouroboros points at “{label}” without clicking') : guideName();
+        const key = [lead, taken, label, name].join('\u0000');
         if (key === guideSaid) return;
         guideSaid = key;
-        const lead = make('span', 'chat-live-window-lead');
-        lead.textContent = words[0];
-        const parts = [lead];
-        if (words[1]) parts.push(dot(), doc.createTextNode(words[1]));
-        if (label) {
-            const quoted = make('span', 'chat-live-window-guide-label', { 'data-i18n-skip': '' });
-            quoted.textContent = `“${label}”`;
-            parts.push(dot(), quoted);
-        }
-        guideStatus.replaceChildren(...parts);
-        guided.canvas.setAttribute('aria-label', label
-            ? fmt('window_preview.name.guide_label', { label }, 'Snapshot where Ouroboros points at “{label}” without clicking')
-            : tr('window_preview.name.guide', 'Snapshot where Ouroboros points without clicking'));
+        caption(guideStatus, [['chat-live-window-lead', lead], ['', taken],
+            ['chat-live-window-guide-label', label && `“${label}”`, true]]);
+        guided.canvas.setAttribute('aria-label', name);
     }
 
     // Return each accepted read to the card, even when the controls already show it.
@@ -580,7 +587,8 @@ export function createWindowView({ doc, target, host }) {
     function say(words, tone = '', reason = '', aboutHold = false) {
         handoffNotice = aboutHold;
         unsent = null;
-        said.textContent = words;
+        saidWords = words;
+        said.textContent = words();
         if (tone) said.dataset.tone = tone;
         else delete said.dataset.tone;
         if (reason) said.dataset.reason = reason;
@@ -602,13 +610,13 @@ export function createWindowView({ doc, target, host }) {
 
     function sayOutcome(result) {
         const { status: code, answer } = result || {};
-        if (code === 'declined') return say(tr('window_preview.declined', 'The window didn’t take this'), 'warn', answer?.reason || '');
+        if (code === 'declined') return say(() => tr('window_preview.declined', 'The window didn’t take this'), 'warn', answer?.reason || '');
         if (code === 'busy' || code === 'unreachable' || code === 'failed') {
-            return say(tr('window_preview.try_again', 'The window didn’t answer. Try again.'), 'warn', code);
+            return say(() => tr('window_preview.try_again', 'The window didn’t answer. Try again.'), 'warn', code);
         }
-        if (code === 'invalid') return say(tr('window_preview.invalid', 'The window didn’t accept that request'), 'warn', code);
-        if (code === 'refused' && !stopped) return say(tr('window_preview.try_again', 'The window didn’t answer. Try again.'), 'warn', code);
-        if (code === 'closed') return say(tr('window_preview.closed', 'This view is closed'), 'warn', code);
+        if (code === 'invalid') return say(() => tr('window_preview.invalid', 'The window didn’t accept that request'), 'warn', code);
+        if (code === 'refused' && !stopped) return say(() => tr('window_preview.try_again', 'The window didn’t answer. Try again.'), 'warn', code);
+        if (code === 'closed') return say(() => tr('window_preview.closed', 'This view is closed'), 'warn', code);
         // ended and refused are said by the view's own caption
     }
 
@@ -635,13 +643,13 @@ export function createWindowView({ doc, target, host }) {
         } else if (!holdFresh && result?.status !== 'ok') {
             // A receipt speaks only for the generation in its request. Even success cannot grant readiness.
             const reason = result?.answer?.reason || result?.status || 'failed';
-            const words = reason === 'not_held' || reason === 'given_back'
+            const words = () => (reason === 'not_held' || reason === 'given_back'
                 ? tr('window_preview.handoff_released', 'Control was given back. Wait for Live to update.')
                 : reason === 'take_unconfirmed'
                     ? tr('window_preview.handoff_wait', 'The hold is still awaiting confirmation.')
                     : reason === 'stale_hold_generation'
                         ? tr('window_preview.handoff_changed', 'The hold changed. Check the current controls before typing.')
-                        : tr('window_preview.handoff_unknown', 'Control change unconfirmed. Wait for Live before typing.');
+                        : tr('window_preview.handoff_unknown', 'Control change unconfirmed. Wait for Live before typing.'));
             say(words, 'warn', reason, true);
         }
         syncCommands();
@@ -651,7 +659,7 @@ export function createWindowView({ doc, target, host }) {
 
     function renderTray() {
         if (!located) return;
-        const { frozen, width, height, x, y, state, control, observation } = located;
+        const { frozen, width, height, x, y, state, control } = located;
         const bounds = state === 'control' ? control?.bounds : null;
         const rect = cropRect(width, height, { x, y }, bounds);
         located.rect = rect;
@@ -668,39 +676,46 @@ export function createWindowView({ doc, target, host }) {
         tray.dataset.match = state;
         tray.dataset.picture = located.source;
         tray.dataset.seq = String(located.seq);
+        sayTray();
+    }
+
+    // The tray's words alone: another language leaves its crop as it was drawn.
+    function sayTray() {
+        if (!located) return;
+        const { x, y, state, control, observation } = located;
         const named = observation ? observation.control : control;
         const describe = named ? [named.role, named.label ? `“${named.label}”` : named.identifier].filter(Boolean).join(' ') : '';
         if (observation) {
             const time = clockWords({ ms: observation.ms });
-            matchLead.textContent = fmt('window_preview.read_at_selection', { time }, 'Read at selection · {time}:');
+            writeTextInPlace(matchLead, fmt('code:window_preview.read_at_selection', { time }, 'Read at selection · {time}:'));
             const description = describe || (named ? tr('window_preview.observed_control', 'Control found')
                 : tr('window_preview.observed_no_control', 'No control found'));
-            matchWords.textContent = ` ${description}`;
+            writeTextInPlace(matchWords, ` ${description}`);
         } else {
-            matchLead.textContent = {
+            writeTextInPlace(matchLead, {
                 pending: tr('window_preview.locating', 'Checking this point…'),
                 control: describe ? tr('window_preview.matched', 'Matched:')
                     : tr('window_preview.matched_control', 'Matched a control at this point'),
                 none: tr('window_preview.no_match', 'No confirmed control here'),
                 unchecked: tr('window_preview.unchecked', 'Couldn’t check this point'),
-            }[state];
-            matchWords.textContent = state === 'control' && describe ? ` ${describe}` : '';
+            }[state]);
+            writeTextInPlace(matchWords, state === 'control' && describe ? ` ${describe}` : '');
         }
         why.hidden = !located.reason && !observation;
         if (located.reason) {
-            why.textContent = reasonWords(located.reason);
+            writeTextInPlace(why, reasonWords(located.reason));
             why.dataset.reason = located.reason.code || located.reason.kind;
         } else {
             delete why.dataset.reason;
-            why.textContent = observation ? tr('window_preview.reason.observed', 'The selected frame couldn’t be checked.') : '';
+            writeTextInPlace(why, observation ? tr('window_preview.reason.observed', 'The selected frame couldn’t be checked.') : '');
         }
-        where.textContent = [located.source === 'guide' ? tr('window_preview.on_guide', 'Guide snapshot') : '',
-            fmt('window_preview.frame', { seq: located.seq }, 'Frame {seq}'), clockWords(located.moment),
-            fmt('window_preview.pixel', { x, y }, 'x {x}, y {y}')].filter(Boolean).join(' · ');
+        writeTextInPlace(where, [located.source === 'guide' ? tr('window_preview.on_guide', 'Guide snapshot') : '',
+            fmt('code:window_preview.frame', { seq: located.seq }, 'Frame {seq}'), clockWords(located.moment),
+            fmt('code:window_preview.pixel', { x, y }, 'x {x}, y {y}')].filter(Boolean).join(' · '));
         reply.disabled = state === 'pending' || located.added;
-        reply.textContent = located.added ? tr('window_preview.replied', 'Added to reply') : tr('window_preview.reply', 'Add to reply');
+        writeTextInPlace(reply, located.added ? tr('window_preview.replied', 'Added to reply') : tr('window_preview.reply', 'Add to reply'));
         attach.disabled = state === 'pending' || located.attached || located.attaching;
-        attach.textContent = located.attached ? tr('window_preview.attached', 'Crop attached') : tr('window_preview.attach', 'Attach crop');
+        writeTextInPlace(attach, located.attached ? tr('window_preview.attached', 'Crop attached') : tr('window_preview.attach', 'Attach crop'));
     }
 
     function dropPoint() {
@@ -765,9 +780,9 @@ export function createWindowView({ doc, target, host }) {
         if (outcome === 'ok') {
             located.added = true;
             renderTray();
-            return say(tr('window_preview.replying', 'Added to your reply. Nothing is sent until you send it.'));
+            return say(() => tr('window_preview.replying', 'Added to your reply. Nothing is sent until you send it.'));
         }
-        say((handoffWords[outcome] || handoffWords.unavailable)(), 'warn', outcome);
+        say(handoffWords[outcome] || handoffWords.unavailable, 'warn', outcome);
     }
 
     async function attachCrop() {
@@ -787,14 +802,14 @@ export function createWindowView({ doc, target, host }) {
         current.attaching = false;
         if (!blob) {
             renderTray();
-            return say(tr('window_preview.crop_failed', 'The crop couldn’t be made'), 'warn');
+            return say(() => tr('window_preview.crop_failed', 'The crop couldn’t be made'), 'warn');
         }
         const outcome = host.attach(new File([blob], cropFileName(seq, rect), { type: 'image/png', lastModified: host.clock() }));
         if (outcome === 'ok') current.attached = true;
         renderTray();
-        if (outcome === 'ok') return say(tr('window_preview.cropped', 'Crop attached to your reply'));
+        if (outcome === 'ok') return say(() => tr('window_preview.cropped', 'Crop attached to your reply'));
         if (outcome === 'refused') return;  // the composer has said why
-        say((handoffWords[outcome] || handoffWords.unavailable)(), 'warn', outcome);
+        say(handoffWords[outcome] || handoffWords.unavailable, 'warn', outcome);
     }
 
     // ---- Events ------------------------------------------------------------------------------------------------
@@ -812,7 +827,7 @@ export function createWindowView({ doc, target, host }) {
             if (expanded) root.dataset.expanded = '1';
             else delete root.dataset.expanded;
             enlarge.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-            enlarge.textContent = expanded ? tr('window_preview.collapse', 'Collapse') : tr('window_preview.expand', 'Expand');
+            sayNames();
         });
         for (const { box } of [live, guided]) box.scrollLeft = box.scrollTop = 0;  // a fitted picture shows whole
         follow(guided, point);  // the enlarged snapshot opens at its mark
@@ -827,19 +842,26 @@ export function createWindowView({ doc, target, host }) {
         const question = new AbortController();
         asking = question;
         const app = holdApp, pressed = holdKey(holdApp, held, pending, holdGeneration);
-        let yes = false;
-        try { yes = await host.confirmTake(take, question.signal, app); } catch { yes = false; }
+        let yes = false, restore = false;
+        // The dialog can offer focus back before the answer reaches us and re-enables Take.
+        const returnFocus = () => { restore = true; return null; };
+        try { yes = await host.confirmTake(returnFocus, question.signal, app); } catch { yes = false; }
         if (asking === question) asking = null;
         if (disposed || question.signal.aborted) return;
         // Checked again after the owner's answer: the window may have ended, or its hold changed, meanwhile.
         if (yes && !stopped && !holdFresh) {
-            say(tr('window_preview.take_unsent', 'Take control wasn’t sent: the control status became unknown. Try again.'),
+            say(() => tr('window_preview.take_unsent', 'Take control wasn’t sent: the control status became unknown. Try again.'),
                 'warn', 'hold_unknown');
             unsent = pressed;
         }
         if (!yes || stopped || !holdFresh || held || app !== holdApp) {
             effect = '';
-            return syncCommands();
+            syncCommands();
+            if (!yes && restore && !take.disabled && doc.activeElement === doc.body
+                && pressed === holdKey(holdApp, held, pending, holdGeneration)) {
+                restoreFocusWithoutReveal(take);
+            }
+            return;
         }
         await runEffect('take');
     });
@@ -909,6 +931,7 @@ export function createWindowView({ doc, target, host }) {
             follow(fig, fig.pin);
         });
     }
+    sayNames();
     syncCommands();
 
     return {
@@ -921,17 +944,30 @@ export function createWindowView({ doc, target, host }) {
         /** The owner's point is on a Guide: a stream opened anew must still be able to say that this Guide is gone. */
         holdsGuidePoint: () => located?.source === 'guide',
         /** Its place among the card's windows: a heading only when there are several. */
-        setIndex(index, total) {
+        setIndex(index, total, ranges) {
             const several = total > 1;
-            const words = several ? fmt('window_preview.window_n', { n: index + 1 }, 'Window {n}') : '';
-            if (heading.textContent !== words) heading.textContent = words;
+            const words = several ? fmt('code:window_preview.window_n', { n: index + 1 }, 'Window {n}') : '';
+            writeText(heading, words, ranges);
             if (heading.hidden === several) heading.hidden = !several;
             root.setAttribute('aria-label', several
-                ? fmt('window_preview.window_of', { n: index + 1, total }, 'Window {n} of {total}')
+                ? fmt('code:window_preview.window_of', { n: index + 1, total }, 'Window {n} of {total}')
                 : tr('window_preview.panel', 'The task’s window'));
         },
-        /** The stream went away for a while (a hidden page): its pictures go, the next stream asks for the guide it
-         *  names anew; the owner's point stays. */
+        /** Reword in place without fetching, moving focus or disturbing the pictures and point. */
+        resay(ranges) {
+            const prior = retained; retained = ranges;
+            try {
+                sayNames(); syncCommands(); syncPointable();
+                const words = STATUS_WORDS[root.dataset.state];
+                if (words) writeTextInPlace(status, tr(words[0], words[1]));
+                sayLive(Boolean(words));
+                sayGuide();
+                if (saidWords) writeTextInPlace(said, saidWords());
+                cleared.textContent = '';  // already announced: a changed text would announce it again
+                sayTray();
+            } finally { retained = prior; }
+        },
+        /** A hidden page keeps the owner's point. The next stream asks for the guide it names anew. */
         rest() {
             if (disposed || stopped) return;
             blankLive();

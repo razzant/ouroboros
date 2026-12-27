@@ -1,10 +1,9 @@
 # SWE-bench Pro E1v2
 
-> ⚠️ **The post-task EVOLUTION branch of this harness is DEPRECATED** (unmaintained,
-> historically buggy). Do not rely on `--evolution` / `--self-improve` / the
-> `prompt_e1v2.txt` evolution-mode prompt. The **supported path is the fixed-version
-> baseline solve**: `run_pro.py` (default `--baseline`, post-task evolution off) with
-> `prompt_baseline.txt`. The evolution code/prompt are kept for reference only, not deleted.
+The default is a fixed-version solve with `prompt_baseline.txt`. Use `--evolution`
+only for an explicit post-task experiment, on an evolution-capable runtime and
+benchmark-owned volumes without a sticky owner stop. `--self-improve` is its old
+alias. `prompt_e1v2.txt` is historical and is not a current solve prompt.
 
 This directory is the cleaned repo-tracked port of the colleague `bench_kit`
 E1v2 harness.
@@ -14,11 +13,27 @@ E1v2 measures a persistent Ouroboros agent across a SWE-bench Pro task order:
 - the task repository lives at `/app` inside each Pro image;
 - Ouroboros state and Ouroboros source are carried across tasks through
   `obo-data` and `obo-repo` volumes;
-- each solve task is followed by native post-task evolution
-  (`OUROBOROS_POST_TASK_EVOLUTION=true`, cadence `every_n:1`);
+- the optional post-task arm asks the native chooser after a solve
+  (default cadence `every_n:1`); an evolution cycle is not guaranteed;
 - patches are captured from `/app` with Method C (`git add -A` then
   `git diff --cached <base_commit>`, with validated junk/binary filters);
 - grading remains offline through the official SWE-bench Pro evaluator.
+
+For direct OpenAI, set `OPENAI_API_KEY` alone and use `openai::<model>`.
+With `OPENAI_BASE_URL` the key belongs to that gateway. Choose
+`openai-compatible::<model>`. The container receives the pair only in its
+dedicated compatible settings. A slash id such as `openai/m` can use
+OpenRouter with its own key. The private run configuration binds a compatible
+route to a digest of the address. Rotate the key at that address freely.
+For a different address or a run that predates the digest, choose a new output directory.
+
+`run_pro.py` and `auto_run.py` exit 75 with `stop_reason: budget_exhausted`
+when cumulative shard spend prevents starting the next solve. `auto_run.py`
+keeps the ledger and volumes and does not restore or retry the stopped task.
+Automatic retries roll back the source and `memory/` only. The current data
+volume holds all provider charges. A failed or interrupted rollback leaves
+`.restore_pending` and blocks both drivers. Preserve the volumes and the run
+directory for recovery. An explicit reset starts a new cohort with a new budget.
 
 Dangling evolution transactions between tasks are healed two ways, which
 compose safely. (1) The current Ouroboros core handles them through boot
@@ -62,15 +77,24 @@ predictions/timeline schemas are exactly the baseline ones.
 Files:
 
 - `run_pro.py` - one task in one Pro image (optional host image cache via `OBO_SWEPRO_IMG_CACHE`).
-- `orchestrate_probe.py` - parallel fixed-version probe orchestrator: N workers over `--run-csv` with isolated `obo-repo-w{N}`/`obo-data-w{N}` volumes + per-task reset, inline official grading, image `rmi`, and a per-run `manifest.json`. Requires `OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS=1` (audited opt-in); `--out-dir` is forced outside `repo/`.
+- `orchestrate_probe.py` - parallel probe: each worker resets its own volumes per task. Inline grading and image cleanup. Requires `OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS=1` and an empty `--out-dir` outside `repo/`.
 - `auto_run.py` - sequential orchestrator over `task_order_pro_70.csv`.
 - `entrypoint_pro.sh` - in-container solve/evolution/capture flow.
 - `prompt_baseline.txt` - solve prompt (CURRENT; clean fixed-version baseline, read by run_pro.py).
 - `prompt_e1v2.txt` - DEPRECATED evolution-mode solve prompt (reference only; not read).
 - `prompt_evolution_steer.txt` - benchmark-only evolution steer (DEPRECATED branch).
-- `settings_base.json` / `_run_settings.example.json` - non-secret settings
-  template and example materialized settings.
-- `build_predictions.py` - build predictions from consolidated E1v2 patches.
+- `settings_base.json` / `_run_settings.example.json` - compact, reasoned
+  settings choices compiled with the current fresh-install defaults.
+- `build_predictions.py` - rebuild one range from recorded attempts and save
+  its assignment ledger alongside it. `--model-name` asserts the recorded label.
+
+New `--out-dir`, fresh volumes. Resume in the same folder keeps its volumes and
+verified answers. Name `--volume-suffix` to choose other volumes (use
+`--volume-suffix=` for the old unsuffixed pair). A fresh suffix keeps the answers
+and drops carried evolution; `--reset-state` archives the answers under
+`reset_results-*` and recreates the volumes even for an empty selection. Rerun
+an interrupted reset. Unknown spend stops dispatch. The solve profile does not
+attest separate [evolution tasks](../METHODOLOGY.md#3-streaming-or-evolutionary-runs).
 
 Bench-only steer caveat: `prompt_evolution_steer.txt` limits churn (at most one
 reviewed commit plus one restart per cycle) AND, in this benchmark environment

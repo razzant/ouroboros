@@ -17,7 +17,7 @@ OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_EXPECT_BROWSER_ENGINES=chromium,webkit SEPARA
   python -I -S scripts/safe_test.py -- .venv/bin/python -m pytest tests/ -m ui_browser --require-ui-browser
 ```
 
-The last command runs the whole lane of the web interface, and `--require-ui-browser` makes its green end mean that every test of the lane ran or skipped for a reviewed reason. For one change use `--whose --screens` ("Checking a change before its merge" below). Outside agents that change Ouroboros's own code are sent to this section by its heading, so keep the heading and these commands.
+The last command runs the whole lane of the web interface, and `--require-ui-browser` makes its green end mean that every test of the lane ran or skipped for a reviewed reason. For one change use `--whose --screens` ("Checking a change before its merge" below). Outside agents are sent to this section by its heading, so keep the heading and these commands.
 
 A browser test that needs the server takes the fixture `direct_server_with_data`. It serves a copy of your checkout with uncommitted and new files but without ignored ones. Do not edit the checkout while the lane runs: a difference fails the test with `CANDIDATE_CHANGED`.
 
@@ -25,11 +25,11 @@ Code: `scripts/safe_test.py`, `tests/candidate_checkout.py`, `tests/browser_lane
 
 #### What a run leaves and how it ends
 
-The folder printed as `SAFE_TEST_EVIDENCE` keeps the output, the tested source, the result and what a test declared with `diagnostic_directory`; never declare a whole data folder or checkout. `--evidence-dir` chooses its place.
+The folder printed as `SAFE_TEST_EVIDENCE` keeps the output, your changes against `HEAD`, the result and what a test declared with `diagnostic_directory`; never declare a whole data folder or checkout. `--evidence-dir` chooses its place.
 
 After the command, green or red, the launcher ends the processes it left behind and as a rule removes what was declared temporary, so save nothing in the temporary folder; `--keep` keeps it. The launcher exits with the command's own status even if it could not end every process, so look for `containment_error` before you call a run clean. `--timeout SECONDS` ends the command with every process it started and exits with 124, while killing only the test runner would leave its children running.
 
-`--temp-parent DIR` chooses the place of the temporary folder. A DIR inside a Git tree is refused, because a `git` started there would find that tree. Keep the path short, because the path of a socket may have only 104 bytes on macOS and 108 on Linux. `OUROBOROS_TEST_MIN_FREE_BYTES` makes the launcher refuse a run when the temporary folder or the evidence has less free space.
+`--temp-parent DIR` chooses the place of the temporary folder. A DIR inside a Git tree is refused, because a `git` started there would find that tree. Keep the path short, because a socket's path holds only about 100 bytes. `OUROBOROS_TEST_MIN_FREE_BYTES` makes the launcher refuse a run when the temporary folder or the evidence has less free space.
 
 Code: `scripts/safe_test.py`, `test_evidence.py`.
 
@@ -49,13 +49,13 @@ The launcher and the commit gate drop the settings, keys and test switches that 
 
 `--evidence-dir DIR` puts the results of each pass into `DIR/<pass>`. Never pass the pytest option behind it, `--ci-evidence-dir`, through `PYTEST_ADDOPTS`, because a pytest that a test starts could inherit it and overwrite the outer results.
 
-**Checks for context changes.** A pull request that touches context, memory, prompts, the books, tools or provider code starts `.github/workflows/context-gate.yml`. Run its checks yourself first: `python scripts/context_gate.py` for the tests chosen for such changes, and `python scripts/nano_reference_capacity.py --cache DIR --fetch`, which measures the request of the smallest context mode, Nano, with real tokenizers. The workflow has the command of one more test, which sizes the first message of a voice call.
+**Checks for context changes.** A pull request that touches a listed file of context, memory, prompts, the books, tools or provider code starts `.github/workflows/context-gate.yml`. Run its checks yourself first: `python scripts/context_gate.py` for the tests chosen for such changes, and `python scripts/nano_reference_capacity.py --cache DIR --fetch`, which measures the request of the smallest context mode, Nano, with real tokenizers (install the packages its docstring names). The workflow has the commands of the other tests, for the first message of a voice call and the memory meter of Main.
 
 Code: `scripts/run_tests.py`, `test_parallelism.py` (worker slots), `test_bytecode.py` (the compile step).
 
 ### Checking a change before its merge
 
-A branch or an ordinary pull request starts no general tests in the cloud. When a pushed change is worth it, start `.github/workflows/change-check.yml`, as a rule beside the first review. It runs the tests your change affects, or those you name, on Linux and Windows, and the browser tests of the interface it touches on Linux, in Chromium and WebKit. The merge does not wait for it, and after the merge `post-merge.yml` tests what landed. Never add a workflow file for one change, since this one runs whatever you name.
+A branch or an ordinary pull request starts no general tests in the cloud. When a pushed change is worth it, start `.github/workflows/change-check.yml`, as a rule beside the first review. It runs the tests your change affects, or those you name, on Linux and Windows, and the browser tests of the interface it touches on Linux, in Chromium and WebKit. No merge waits for it, and in the official repository `post-merge.yml` tests what landed. Never add a workflow file for one change, since this one runs any default, web or `ui_browser` test you name.
 
 **Start.** Call `github_write(method="api", route="repos/{owner}/{repo}/actions/workflows/change-check.yml/dispatches", input={"ref": BRANCH, "inputs": {"base": SHA, "tests": "tests/test_change_check.py tests/test_browser_select.py", "systems": "linux"}})`. Every input is optional, and `base` is `ouroboros` by default. Your branch must already contain the workflow file. A new request for the same branch cancels the one before it.
 
@@ -63,9 +63,9 @@ A branch or an ordinary pull request starts no general tests in the cloud. When 
 
 **What it leaves out:**
 
-- The whole suite, even where the commit gate would run it. To have it before the merge, start `ci.yml` on a branch with the input `scope=tests`. Its default scope also starts paid jobs, and on a `v*` tag even `scope=tests` starts the builds and Apple's signing.
+- The whole suite, even where the commit gate would run it. To have it first, start `ci.yml` on a branch with the input `scope=tests`. Its default scope also starts paid jobs, and on a `v*` tag even `scope=tests` starts the builds and Apple's signing.
 - The comparison with the starting commit, when the change moves packages in `uv.lock`: a test that stays red is then reported as not established.
-- Most screens of a widely used interface file, such as `web/style.css` or `web/app.js`. The full lane has them, `ui-browser-push.yml` with the input `diagnostic: full`. It takes hours, you decide whether to start it, and no merge waits. So a break of a shared style may go unseen until a release, as the owner of the repository has chosen.
+- Most screens of a widely used interface file, such as `web/style.css` or `web/app.js`. The full lane has them, `ui-browser-push.yml` with the input `diagnostic: full`. It takes hours, and no merge waits for it. So a break of a shared style may go unseen until a release, as the owner of the repository has chosen.
 
 **On your own computer** `python scripts/run_tests.py --whose --base REF [TESTS]` gives the same kind of answer and counts uncommitted work. Add `--defer-full` to choose nearly as the check does, or `--screens` to take the browser tests instead.
 
@@ -75,7 +75,7 @@ Code: `.github/workflows/change-check.yml`, `scripts/browser_select.py`.
 
 A lane is a group of tests that carry the same pytest mark. The mark alone decides, not the name or the folder of the file. Seven lanes are left out of an ordinary `pytest` run and of the commit gate, because they cost money, take long, need something an ordinary computer may lack or, as `size_ratchet`, are meant to block only in CI. All other tests in `tests/` form the default suite. To run a lane yourself, name its mark: `python scripts/run_tests.py tests/ -m browser`. This command drops provider keys, so a test that needs one fails or skips there.
 
-- **`integration`** sends real requests to model providers. Keep the job for the providers a release needs apart from the job for the optional ones, or a forgiven optional failure hides a required one. A quota, a timeout or an outage only skips a test, so a green job does not prove that every provider answered; read the report of `tests/provider_release_floor.py` before you tag. The scenarios in `tests/system_e2e/` carry the same mark but need no keys. So do tests in several modules directly in `tests/`, such as `tests/test_s1_lifecycle_process.py`, but no CI job runs those: run them yourself after a change to what they cover.
+- **`integration`** sends real requests to model providers. Keep the job for the providers a release needs apart from the job for the optional ones, or a forgiven optional failure hides a required one. A quota, a timeout or an outage only skips a test, so a green job does not prove that every provider answered. On a tag of the official repository a skipped required test blocks the release; read the report of `tests/provider_release_floor.py` before you tag. The scenarios in `tests/system_e2e/` carry the same mark but need no keys. So do tests in several modules directly in `tests/`, such as `tests/test_s1_lifecycle_process.py`, but no CI job runs those: run them yourself after a change to what they cover.
 - **`ui_browser`** tests the web interface in Chromium, in WebKit or in both. Without `OUROBOROS_RUN_UI_SMOKE=1` most of these tests skip, and the run can end green though it has tested nothing, unless `--require-ui-browser` refuses it. Record page errors with `PageErrors` (`tests/ui_console_errors.py`) and assert on its `unexpected()`.
 - **`browser`** holds other tests in a real browser. CI runs only three of its modules: `tests/test_browser_tools_smoke.py`, `tests/test_browser_download.py` and, on Windows, `tests/test_tracked_chromium_smoke.py`. Run the others yourself after a change to what they cover, and mark a new test of the interface `ui_browser`, or no CI job will run it.
 - **`ui_browser_docker`** tests the interface served by the image `ouroboros-web:test`, only with `OUROBOROS_RUN_DOCKER_UI_SMOKE=1`, which the launcher drops.
@@ -100,24 +100,24 @@ Before you remove, merge or rewrite a test or a whole kind of tests, answer four
 - `delete: obsolete (<what ended it>)`.
 - `delete: review owns (<item>)`: the test pinned wording, which reviewers judge. Name their CHECKLISTS item.
 
-A kind of tests retires by a rule that anyone can run again, `devtools/test_census.py`, which only lists candidates, and by an independent reader who checks a sample. The rule and its list go into the evidence of the pull request, never into the tree.
+A kind of tests retires by a rule that anyone can run again, `devtools/test_census.py`, which only lists candidates, and by an independent reader who checks a sample. The rule and its list go into the evidence of the pull request, the list never into the tree.
 
-Do not trim or delete a test that an issue labelled `post-merge-red` or a `FLAKY` or `ACCEPTED` record names in the current release cycle, because a real run has failed on it. `tests/protected_tests.json` lists them; refresh it first with `devtools/protected_tests.py`.
+Do not trim or delete a test that an issue labelled `post-merge-red` or a `FLAKY` or `ACCEPTED` record names in the current release cycle, because a real run has failed on it. `tests/protected_tests.json` lists those that issues name (other `FLAKY` ones stand only in CI reports); refresh it first with `devtools/protected_tests.py`.
 
 When you fold several cases into one test, keep every case and every real process that a claim is about. Never replace such a process by an imitation inside the test's own process, because the imitation leaves out exactly what the test claims (CHECKLISTS item 11(d)).
 
 ### Parallel CI and the `serial` marker
 
-CI, the commit gate and the local battery run the default suite in two passes, with commands from the same constants in `ouroboros/preflight_runner.py`, so that a test meets the same rules everywhere. The first pass runs everything except tests marked `serial("exclusive")` on several worker processes; the second runs those alone in one process. To these commands a workflow may add test paths or a file of tests to repeat, and options for quiet output, reports and shards; `run_tests.py --lane-pass` refuses others.
+CI, the commit gate and the local battery run the default suite in two passes, with commands from the same constants in `ouroboros/preflight_runner.py`, so that a test meets the same rules everywhere. The first pass runs everything except tests marked `serial("exclusive")` on several worker processes; the second runs those alone in one process. To these commands a workflow may add test paths, or a file of them, and options for output, reports and shards; `run_tests.py --lane-pass` refuses others.
 
-In the first pass, tests whose `serial` mark names the same resource run on one worker, one after another. The tests of one file or class also stay together, except in a file marked `spread`; give this mark only to a file of long tests that share nothing. A test may run for 300 seconds unless it sets a limit of its own.
+In the first pass, tests whose `serial` mark names the same resource run on one worker, one after another. The tests of one class, or of a file outside its classes, also stay together, except in a file marked `spread`; give this mark only to a file of long tests that share nothing. A test may run for 300 seconds unless it sets a limit of its own.
 
 CI spreads the suite over several machines, and each gets a shard, a set of whole files. The tests of the benchmark tools in `devtools/benchmarks` are in neither pass; a CI job of their own runs them.
 
 **Marking a test:**
 
 - `@pytest.mark.serial("<resource>")` names the one thing of the computer that a test cannot have for itself: a fixed port, a real daemon, or a value of the whole process that its fixture cannot restore. A child process of its own, a private folder or port 0 is no such thing. `serial("exclusive")` is for a test that harms those running beside it or cannot bear them; list a whole module of that kind, with its reason, in `_SERIAL_RESOURCES`. A test that is only slow is made faster or split.
-- Every other test must pass in any order and beside any other. Use `tmp_path`, never a fixed path, and `monkeypatch` for the environment and for attributes. Let a fixture restore any other shared value. Tests that share something without saying so fail by chance or kill their worker.
+- Every other test must pass in any order and beside any other. Use `tmp_path`, never a fixed path, and `monkeypatch` for the environment and for attributes. Let a fixture restore any other shared value.
 
 Code: `scripts/run_tests.py`, `preflight_runner.py`, `tests/default_lane.py` (the shards), `tests/conftest.py`.
 
@@ -129,7 +129,7 @@ Build a Git checkout or a small installation once per run, never change it after
 
 An imitated process has a made-up number, which a real program can have too. So replace the function that stops a process, under every name by which the product calls it.
 
-**Hermetic preflight isolation.** A test must never reach the owner's real data. Setting `OUROBOROS_DATA_DIR` alone is not isolation, because a module that is already imported keeps the path it has read. `tests/conftest.py` points the main modules at a disposable folder before each test; a test with a folder of its own must rebind every path it uses. While pytest runs, the shared writers of whole files and JSONL rows refuse the real data folder unless `OUROBOROS_ALLOW_LIVE_DATA_TESTS=1` allows it, but a direct write elsewhere can pass unnoticed.
+**Hermetic preflight isolation.** A test must never reach the owner's real data. Setting `OUROBOROS_DATA_DIR` alone is not isolation, because a module that is already imported keeps the path it has read. `tests/conftest.py` points the main modules at a disposable folder before each test; a test with a folder of its own must rebind every path it uses. In a bare `pytest` the shared writers of whole files and JSONL rows refuse the real data folder unless `OUROBOROS_ALLOW_LIVE_DATA_TESTS=1` allows it. Under the launcher they do not know where that folder is, and a direct write always passes unnoticed.
 
 Code: `tests/conftest.py`, `tests/_test_folders.py`, `tests/_own_signals.py`, `utils.py`; `tests/test_hermetic_data_root.py`.
 
@@ -137,10 +137,10 @@ Code: `tests/conftest.py`, `tests/_test_folders.py`, `tests/_own_signals.py`, `u
 
 Before you open a pull request, freeze its final committed range `base..head` and give it to an independent reviewer who does not touch it; a reviewer's session with write access works in a private copy. A review in the conversation that wrote the change does not count, and a review that could not be had is `NOT_RUN`, never clean (the procedure is in `CONTRIBUTING.md` §5). `scripts/run_external_review.py` makes such evidence in two ways:
 
-- **The operator lane**, the default, reviews what is staged in the checkout you start it in, by the cycle of `commit_reviewed` without a commit. The review code and the rules come from the same checkout, so a change of them that lies there takes part in its own review.
-- **The contributor lane**, `--contributor`, is a tool for maintainers and gives `base..head` to `review_change`. The review code and the rules must come from a clean checkout without the proposal, because no proposal may be judged by its own copy of them. The proposal's tests run first, unless `OUROBOROS_PRE_PUSH_TESTS` turns them off, and if they fail, nothing is spent. The lane has a data folder and a spending limit of its own, `--run-cap-usd`, but reads the installation's settings; reviewers that run in the engine need `--attach-host-engine`.
+- **The operator lane**, the default, reviews what is staged in the checkout that holds the script, by the cycle of `commit_reviewed` without a commit. The review code and the rules come from the same checkout, so a change of them that lies there takes part in its own review.
+- **The contributor lane**, `--contributor`, is a tool for maintainers and gives `base..head` to `review_change`. The review code and the rules must come from a clean checkout without the proposal, because no proposal may be judged by its own copy of them. The proposal's tests run first, unless `OUROBOROS_PRE_PUSH_TESTS` turns them off, and if they fail, nothing is spent. The lane has a data folder and a spending limit of its own, `--run-cap-usd`. Set `OUROBOROS_DATA_DIR` to the installation's data folder, or a separate checkout may take the default reviewers; reviewers that run in the engine need `--attach-host-engine`.
 
-A session's model counts only by its exact id, or by a label that the engine's account catalog ties to an id for that very run, never by a label alone (ARCHITECTURE §6.10 "Session identity"). If proof is missing, a passing review is reported as `INCOMPLETE`. A reviewer who has not answered yet leaves the record `pending`, never a verdict.
+A session's model counts only by its exact id, or by a label that the engine's account catalog ties to an id for that very run, never by a label alone (ARCHITECTURE §6.10 "Session identity"). If proof is missing, the packet's `result` is `INCOMPLETE` even beside a passing `review_verdict`. A reviewer who has not answered yet leaves the record `pending`, never a verdict.
 
 The evidence packet says whether a proposal is ready. It never permits a commit, push, merge or publication: maintainers choose the parent it lands on, preserve authorship and run the final gate on the very commit they publish, because another parent alone makes it a different change.
 
@@ -150,9 +150,9 @@ Code: `scripts/run_external_review.py`; `tests/test_external_review_script.py`, 
 
 **The exit status decides.** Judge a job by the exit status of its test step, never by the number of passed tests, because a session can stop half way. Never read an outcome that its summary calls unknown as a pass.
 
-**What leaves the CI machine.** Never upload the raw JUnit file of a test run, because it holds the full text of failures and such a text can contain a key. Write it to `ci-private`, which no step uploads; the export that `tests/ci_evidence.py` makes for upload masks keys. Two workflows break this rule, though in jobs that hold no provider key: `desktop-window.yml` and `claudexor-platform-gate.yml`. The browser jobs upload screenshots, server logs and what a test declared with `publish=True` as `ui-diagnostics-*`.
+**What leaves the CI machine.** Never upload the raw JUnit file of a test run, because it holds the full text of failures and such a text can contain a key. Write it to `ci-private`, which no step uploads; the export that `tests/ci_evidence.py` makes for upload masks keys. Two workflows break this rule, though in jobs that hold no provider key: `desktop-window.yml` and `claudexor-platform-gate.yml`. The browser jobs upload the whole `ui/` folder and what a test declared with `publish=True` as `ui-diagnostics-*`.
 
-**Shards are judged together.** The jobs `full-test` and `ui-smoke` compare the reports of all shards with a list of their tests that was made apart from them. The job is red if a report is missing or red, if a shard ran other tests than it was given, or if a test ran twice or not at all.
+**Shards are judged together.** The jobs `full-test` and `ui-smoke` compare the reports of all shards with a list of their tests that was made apart from them. The job is red if a report is missing or still red after the retry, if a shard ran other tests than it was given, or if a test ran twice or not at all.
 
 **Time limits.** Give each long test step a time limit of its own, and the job one above their sum, because only a job that is still running can name the tests that hung.
 
@@ -160,9 +160,9 @@ Code: `tests/ci_evidence.py`, `test_evidence.py` (`run_diagnostics`), `.github/a
 
 ### Flaky and accepted tests
 
-**One retry.** In most test jobs of CI `scripts/ci_retry.py` gives each failed test one more run. If it passes, it is `FLAKY`: it is listed and blocks nothing. If it fails again or is skipped, it blocks unless it is accepted, and so does a test that never ran. The paid reviews of skills run only once, because a second verdict would be a new opinion and not a retry.
+**One retry.** In most test jobs of CI `scripts/ci_retry.py` gives each failed test one more run. If it passes, it is `FLAKY`: it is listed and blocks nothing. If it fails again or is skipped, it blocks unless it is accepted, and so does a test that never ran. The tests with paid reviews of skills run only once, because a second verdict would be a new opinion; the author task inside may buy a second review.
 
-**An accepted failure.** A test that failed twice is `ACCEPTED`, listed and not blocking, only while the owner of the repository vouches for it. `tests/accepted_failures.json` must name this very test, an issue and the systems on which it fails. The issue must be open, and the last change of its label `not-a-product-bug` must be that this owner added it. If any of this cannot be read, nothing is accepted, and the check of context changes accepts no failure. So an entry or a label of your own turns no red job green.
+**An accepted failure.** A test that failed twice is `ACCEPTED`, listed and not blocking, only while the owner of the repository vouches for it. `tests/accepted_failures.json` must name this very test, an issue and the systems on which it fails. The issue must be open, and the last change of its label `not-a-product-bug` must be that this owner added it. If any of this cannot be read, nothing is accepted, and the check of context changes accepts no failure. So a label of your own turns no red job green. CI does not check that an entry fits its issue: you must.
 
 **Before you add a case to `tests/test_cost_contract.py`,** which measures how work grows with history, measure its whole run, because the check after a merge stops it after eight minutes.
 
@@ -172,41 +172,41 @@ Code: `scripts/ci_retry.py`, `tests/ci_accepted.py`; `tests/test_ci_accepted.py`
 
 The commit gate of `commit_reviewed` has two tiers: `selected`, the tests that your change is likely to affect, and `full`, the whole default suite.
 
-**It runs twice:** on your files before any reviewer is paid, and on the finished commit, because a test can read Git, so a result holds only for the exact `HEAD` it was made on. A saved proof of exactly the same files and environment can stand in for either. The argument `skip_tests` leaves out both runs of a call, and `OUROBOROS_PRE_PUSH_TESTS` those of every commit when it is set to anything but 1, `true` included. A skipped run proves nothing. Neither switch works for the merge of an official update that a task had to resolve (chapter 07), or for the second run of a commit of Evolution, the cycles in which Ouroboros improves itself.
+**It runs twice:** on your files, first before any reviewer is paid and once more right before the commit, and then on the finished commit, because a test can read Git, so a result holds only for the exact `HEAD` it was made on. A saved proof of exactly the same `HEAD`, files, index, tests and environment can stand in for either. The argument `skip_tests` leaves out both runs of a call, and `OUROBOROS_PRE_PUSH_TESTS` those of every commit when it is set to anything but 1, `true` included. A skipped run proves nothing. Neither switch works for the merge of an official update that a task had to resolve (chapter 07), or for the second run of a commit of Evolution, the cycles in which Ouroboros improves itself.
 
-**When a run does not pass** before the review, the call ends. Once the commit exists, an ordinary commit stays with a warning, a commit of Evolution stays but is not pushed, and the merge of an official update is rolled back or, if that fails, held as `gate_blocked` until the next boot. In the access mode Cyber Pro the author decides: the call goes on with the failure on record, and a red merge stays with its warning.
+**When a run does not pass** before the commit, the call ends. Once the commit exists, an ordinary commit stays with a warning, a commit of Evolution stays but is not pushed, and the merge of an official update is rolled back or, if that fails, held as `gate_blocked` until the next boot. In the access mode Cyber Pro the author decides: the call goes on with the failure on record, and a red merge stays with its warning.
 
 #### What a commit runs
 
-The gate compares your files with `HEAD`, new files included and ignored ones not, and the finished commit with its parent. For a body candidate, a private copy in which a task changes Ouroboros's own code, the finished commit is compared with the point where the copy left the serving checkout, because an adoption puts that whole difference in place. The selection holds:
+The gate compares your files, new ones included and ignored ones not, with `HEAD`, and after the commit with its parent. For a body candidate, a private copy in which a task changes Ouroboros's own code, the finished commit is compared with the point where the copy left the serving checkout, because an adoption puts that whole difference in place. The selection holds:
 
 - The contract floor `FLOOR_TESTS`, a few modules for what every installation relies on.
 - The test modules you changed and every test module that itself imports a changed module.
-- Tests that read files as data, which no import shows: for the web files, the constitution, the prompts, the books and the Python of the core.
+- Some tests that read files as data, which no import shows: for the web files, the constitution, the prompts, the books and the Python of the core.
 - The web tests that read Python sources, or every web test after a change in `web/`, `skills/` or `tests/fixtures/` or of what picks the Node version.
 
-**What you add.** Imports do not show every test that depends on your change. Name in `extra_tests` those that reach it through another module, a dynamic import, a prompt, a skill or another language, and ask for `full_tests` if you cannot tell how far the change reaches. Both need a `test_reason`, which the reviewers read.
+**What you add.** Imports do not show every test that depends on your change. Name in `extra_tests` the Python test modules that reach it through another module, a dynamic import, a prompt, a skill or another language, and ask for `full_tests` if you cannot tell how far the change reaches. Both need a `test_reason`, which the reviewers read.
 
-**What makes the run full.** A selection cannot vouch for what selects, runs or adopts. So the run is full after a change of the code that runs or selects tests, the floor, pytest's configuration, fixture data, a test helper that this configuration loads or nothing imports, a dependency, or the code that starts, switches or restores the body. The number of tests that import a changed module never makes a run full.
+**What makes the run full.** A selection cannot vouch for what selects, runs or adopts. So the run is full after a change of the floor, pytest's configuration, fixture data, a test helper that this configuration loads or nothing imports, or a file that `test_selection.py` lists: for the test runs, the dependencies, or starting, switching or restoring the body.
 
 **The resolution of an official update** gets the tests chosen by how this installation differs from the official version, and one real start of the server. No file makes this run full, as the owner of the repository has chosen, so that an update beside a few local edits takes minutes. A break far away from your own edits may show only after the update.
 
 #### When a full run is needed
 
-The host asks for a full run of the approved commit before two automatic pushes, because a push reaches others: that of a finished commit of Evolution, and the one that boot makes after an adoption. An ordinary commit is pushed without this check, even after a red run, and `promote_to_stable` does not ask for it either. The commits of a body candidate are never pushed before its adoption.
+The host asks for a full run of the approved commit before two automatic pushes, because a push reaches others: that of a finished commit of Evolution, and the one that boot makes after an adoption. An ordinary commit is pushed without this check, even after a red run, and `promote_to_stable` does not ask for it either. The commits of a body candidate are never pushed automatically before its adoption.
 
 **Adopting a body candidate** takes a run of exactly the commit it switches to. A full run qualifies. A selected one is enough if every commit came through `commit_reviewed`, and if the run was compared with the `HEAD` that serves now, used the selection rules loaded now, and covered every changed file and every test the commits asked for. In Cyber Pro an adoption without qualifying tests goes ahead and says so. After an adoption without a full run boot pushes neither branch nor tag, but the next ordinary push takes its commits along.
 
 #### Whose a red test is
 
-A test can be red because of the computer or the commit the change started from. If every such test stopped the call, nobody on that computer could commit anything. So the gate finishes its passes, runs the red tests once more, and runs those that are red again on the commits the change started from: its own base, for a body candidate the point where it left the serving checkout, for the resolution of an official update both parents. Each red test gets one of four answers, named here with the heading under which a run prints it:
+A test can be red because of the computer or the commit the change started from. If every such test stopped the call, nobody on that computer could commit. So the gate finishes its passes, runs the red tests once more, and runs those that are red again on the commits the change started from: its own base, for a body candidate the point where it left the serving checkout, for the resolution of an official update both parents. Each red test gets one of four answers, named here with the heading under which a run prints it:
 
 - `broken` (`BROKEN BY THIS CHANGE`): without your change the test passes, is skipped, fails in another way or does not exist. The run stops.
 - `before` (`RED WITHOUT THIS CHANGE TOO`): the test fails in the same way without your change. It is named and stops nothing.
 - `flaky` (`SEEN ONCE`): the test passed when it ran again. It stops nothing. A break that shows only beside other tests ends up here too, so read the text.
 - `unsettled` (`NOT ESTABLISHED WHOSE`): a question got no answer, for example because a worker process died. The run stops without blaming the change, and repeating the call asks again.
 
-**Two failures are the same** when case, phase, types of exception and the statements of this repository on the way to them agree. Name a case in `subtests.test` by a word or a number, because an object that prints differently in each process looks like a new failure. If only the text of the failure differs, the test is `before`, and you and the reviewers are shown both texts, because only a reader can tell whether your change has added a failure of its own.
+**Two failures are the same** when case, phase, types of exception and the statements of this repository on the way to them agree. Name a case in `subtests.test` by a word or a number, because an object that prints differently in each process looks like a new failure. If only the text of the failure differs, the test is `before`. The commit's reply only names it; the reviewers are shown both texts, because only a reader can tell whether your change has added a failure of its own.
 
 **What such a run is worth.** A run that red tests did not stop is recorded as `no_new_red`, never as `passed`. Where a test was red without the change, the run counts only together with the commits where it was red: for an adoption the serving `HEAD` must be the only one of them, and for a push of Evolution all must be published.
 
@@ -226,13 +226,13 @@ Code: `test_selection.py`, `preflight_runner.py`, `preflight_inventory.py`, `pre
 
 ### Python dependency locks
 
-`pyproject.toml` declares the direct dependencies, and `uv.lock` fixes the exact version of every package but one, `llama-cpp-python[server]`, which the Windows build adds (`scripts/download_python_standalone.ps1`). Two files follow from them, so do not edit those by hand. `requirements-runtime.lock` is exported from `uv.lock`, because the packaged app carries pip and no uv; the builds and Update install from it. `requirements.txt` only points old updaters to it.
+`pyproject.toml` declares the direct dependencies, and `uv.lock` fixes the exact version of every package but one, `llama-cpp-python[server]`, which the Windows build adds if it can (`scripts/download_python_standalone.ps1`). Two files follow from them, so do not edit those by hand. `requirements-runtime.lock` is exported from `uv.lock`, because the packaged app carries pip and no uv; the builds and Update install from it. `requirements.txt` only points old updaters to it.
 
 To change a dependency, edit `pyproject.toml`, run `uv lock`, then the `uv export` command from README "Run Tests", and commit both files and the export together. CI repeats the export and fails on a difference. A new version of uv itself (`tool.uv.required-version`) also has to be entered in the CI files, the Dockerfile, the build scripts and the install instructions.
 
 `uv tool install` with a Git address resolves `pyproject.toml` without `uv.lock`. So cap incompatible major versions there, and let no documentation promise locked packages or a release package for this command.
 
-**The Python wheel.** Declare new shipped folders under `[tool.hatch.build.targets.wheel]`, new root files in `packaging/wheel/build_hook.py`. For Git reads of the serving body, use `work_domain.run` or check `launch_roots.packaged_body` first: no Git should start in the installed folder.
+**The Python wheel.** Declare new shipped folders under `[tool.hatch.build.targets.wheel]`, new root files in `packaging/wheel/build_hook.py`. For Git reads of the serving body, use `work_domain.run` with the folder as `cwd`, or check `launch_roots.packaged_body` first: no Git should start in the installed folder.
 
 Code: `pyproject.toml`, `.github/actions/setup-python-env/action.yml`; `tests/test_packaging_sync.py`, `tests/test_wheel_layout.py`, `tests/test_packaged_installation.py`.
 
@@ -268,9 +268,9 @@ Code: `scripts/sign_windows_release.ps1`, `scripts/pack_windows_setup.ps1`, `scr
 
 ARCHITECTURE §8 describes the release pipeline. A release carries its own proof: checksums, `release-evidence.json`, and for each package a receipt of its check and an SBOM. Whoever changes the pipeline keeps these promises:
 
-- **Builds do not wait for the tests.** A valid tag starts builds, notarization and signing beside the tests, so that a green release is out sooner. A tag whose tests fail has already spent its notarizations and signatures, although nothing is published, so be sure of the commit before the tag.
+- **Builds do not wait for the tests.** A valid tag starts builds, notarization and signing beside the tests, so a green release is out sooner. A tag whose required tests fail has already spent its notarizations and signatures, although nothing is published, so be sure of the commit before the tag.
 - **Every required job must succeed,** and no tag waives one (`RELEASE_GATES`). The Android build may fail without holding up the desktop release.
-- **Gaps in the tests are named.** A `FAILED` test and one that never ran refuse the release. If a shard of `full-test` or `ui-smoke` left no report, that job is red and refuses it; any other missing report is only named in the evidence and the notes.
+- **Gaps in the tests are named.** A required test that is `FAILED` or never ran refuses the release. If a shard of `full-test` or `ui-smoke` left no report, that job is red and refuses it; any other missing report is only named in the evidence and the notes.
 - **A release begins as a draft.** Before the draft and again before it is published, the remote tag must still be annotated and point to the commit that was built, because somebody could have moved it meanwhile. A rerun may repair a draft and never changes a published release.
 - **The check of the installed Mac app needs a Mac that can be thrown away,** because it could end somebody's running Ouroboros; `scripts/macos_release_smoke.py` runs only on a Mac hosted by GitHub or, with `--isolated-guest`, on a virtual one. To try a change of this check, of the launcher, of Update or of Panic before a tag, start `desktop-window.yml` on your branch with the input `installed_macos_app=true`.
 - **A release publishes the sources of the window libraries it bundles for Linux,** GTK and WebKit, exactly those of this build. Its check of the AppImage has no display, so it does not show that the window opens (`packaging/appimage/README.md`).

@@ -18,7 +18,110 @@ from ouroboros.usage_ledger import (
 from ouroboros.utils import utc_now_iso
 
 _ROW_TEXTS = ("attempt_id", "run_id", "task_id", "expected_ts_last")
+# A stored copy of these changes with a cost debt or while it says it is unread, never otherwise.
 _REPORTED = ("subscription_cost_usd", "subscription_cost_estimated", "subscription_cost_partial", "subscription_cost_unread")
+_COUNTED = "delegated_runs_settled"  # moves only with the cost read for it: another count is a settlement nobody read
+
+
+def _stored_evidence(result: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    envelope = result.get("subagent_envelope")
+    stored = envelope.get("execution_evidence") if isinstance(envelope, Mapping) else None
+    return stored if isinstance(stored, Mapping) else None
+
+
+def _cost_of(evidence: Mapping[str, Any]) -> Dict[str, Any]:
+    return {key: evidence[key] for key in _REPORTED if key in evidence}
+
+
+def _reading_of(evidence: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The cost EVIDENCE states and the settled runs it was read for."""
+    return {**_cost_of(evidence), _COUNTED: evidence.get(_COUNTED) or 0} if evidence is not None else {_COUNTED: 0}
+
+
+def _with_reading_of(evidence: Mapping[str, Any], other: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    return {**{key: value for key, value in evidence.items() if key not in _REPORTED}, **_reading_of(other)}
+
+
+def awaits_cost_reading(result: Mapping[str, Any]) -> bool:
+    """Whether a terminal RESULT says its cost is unread: the receipt that brings the next refresh must stay."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+
+    return result.get("status") in _TRULY_TERMINAL_STATUSES and bool(
+        (_stored_evidence(result) or {}).get("subscription_cost_unread"))
+
+
+def refreshed_evidence(root: Any, task_id: str, result: Mapping[str, Any], debt: str, *,
+                       report_store_failure: bool = False) -> tuple[Dict[str, Any], Any]:
+    """What an evidence refresh may write over RESULT, and the field projector of that write.
+
+    DEBT is what became of the task's cost debt. ``none``: RESULT's own cost stays, a corrected ``None`` included, and
+    no ledger is read unless it says unread, counts other settled runs than custody, or is still due its first evidence
+    block: no payment stated that settlement (an import, an earlier release). ``owed``: its cost and settled count stay
+    for the payment to restate; an unread ledger still says so. ``paid``: the ledger answers. A reading restated while
+    the refresh ran is a later one, a correction's included, and stays too; one that says unread or counts fewer runs
+    takes the refresh's, if the refresh read the ledger. One that counts more runs than the refresh saw in custody
+    keeps its whole block: the refresh's other counters and substrate are the older ones."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_terminal import _stored_evidence_stale
+    from ouroboros.task_results import load_task_result
+
+    seen = load_task_result(root, task_id) or {} if debt == "paid" else result
+    stored = _stored_evidence(seen)
+    before = _reading_of(stored)
+    read = debt == "paid" or (debt == "none" and bool(before.get("subscription_cost_unread")))
+
+    def evidence(kept: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+        return custody.task_execution_evidence(root, task_id, report_store_failure=report_store_failure, kept_cost=kept)
+
+    live = evidence(_cost_of(before) if debt == "none" and not read else None)
+    if debt == "none" and not read and (
+            _stored_evidence_stale(result, live) if stored is None else live[_COUNTED] != before[_COUNTED]):
+        live, read = evidence(None), True
+    observed = live[_COUNTED]  # custody's own count; an owed cost puts the stored one in its place below
+    if debt == "owed" and not live.get("subscription_cost_unread"):
+        live = _with_reading_of(live, stored)
+
+    def project(latest: Mapping[str, Any], patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        stated, envelope = _stored_evidence(latest), patch["subagent_envelope"]
+        reading = _reading_of(stated)
+        if reading != before and reading[_COUNTED] > observed:
+            return None
+        if reading == before or (read and (
+                reading.get("subscription_cost_unread") or live[_COUNTED] > reading[_COUNTED])):  # settlements only add up
+            return patch
+        return {**patch, "subagent_envelope": {
+            **envelope, "execution_evidence": _with_reading_of(envelope["execution_evidence"], stated)}}
+
+    return live, project
+
+
+def _state_first_evidence(root: Any, task_id: str, result: Mapping[str, Any]) -> bool:
+    """State the first evidence block a terminal RESULT is still due; False while its money may not be acknowledged.
+
+    A payment has no copy to restate then, yet another writer may hold the block from an earlier ledger reading. With
+    this one in place first, that writer finds a cost stated since and leaves it. False too, and nothing is written,
+    when a block landed after RESULT was read: it may be the earlier reading, a copy the next payment restates."""
+    from ouroboros.delegate_terminal import _rewrite_execution_evidence, _stored_evidence_stale
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+
+    status = result.get("status")
+    if (_stored_evidence(result) is not None or not result.get("actual_substrate")  # without one no block is ever due
+            or status not in _TRULY_TERMINAL_STATUSES):  # a refresh states no cost on an interrupted attempt
+        return True
+    live, projected = refreshed_evidence(root, task_id, result, "none", report_store_failure=True)
+    if live.get("evidence_read_failed") or live.get("subscription_cost_unread"):
+        return False
+    if not _stored_evidence_stale(result, live):
+        return True
+    stated = False
+
+    def project(latest: Mapping[str, Any], patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal stated
+        stated = _stored_evidence(latest) is None and latest.get("status") == status
+        return projected(latest, patch) if stated else None
+
+    _rewrite_execution_evidence(root, task_id, result, live, project)
+    return stated
 
 
 def _listed(value: Any) -> Optional[Decimal]:
@@ -134,12 +237,10 @@ def _restated(result: Mapping[str, Any], evidence: Mapping[str, Any], costs: Map
     from ouroboros.owner_stop_receipt import FIELD, restate_run_costs
 
     fields: Dict[str, Any] = {}
-    envelope = result.get("subagent_envelope")
-    stored = envelope.get("execution_evidence") if isinstance(envelope, Mapping) else None
-    if isinstance(stored, Mapping) and evidence and any(stored.get(key) != evidence.get(key) for key in _REPORTED):
-        fields["subagent_envelope"] = {**envelope, "execution_evidence": {
-            **{key: value for key, value in stored.items() if key not in _REPORTED},
-            **{key: evidence[key] for key in _REPORTED if key in evidence}}}
+    stored = _stored_evidence(result)
+    if stored is not None and evidence and any(stored.get(key) != evidence.get(key) for key in (*_REPORTED, _COUNTED)):
+        fields["subagent_envelope"] = {
+            **result["subagent_envelope"], "execution_evidence": _with_reading_of(stored, evidence)}
     audit = result.get("delegate_terminal_reconciliation")
     if isinstance(audit, Mapping) and (receipt := restate_run_costs(audit.get(FIELD), costs)) != audit.get(FIELD):
         fields["delegate_terminal_reconciliation"] = {**audit, FIELD: receipt}
@@ -149,7 +250,10 @@ def _restated(result: Mapping[str, Any], evidence: Mapping[str, Any], costs: Map
 def restate_stored_session_costs(root: Any, task_id: str, current: Optional[Mapping[str, Any]] = None) -> bool:
     """Bring a settled result's own copies of booked session costs to the ledger rows; False while those are unread.
 
-    A result keeps two: its delegated-execution evidence and, on a root, Wrap up's receipt."""
+    A result keeps two: its delegated-execution evidence and, on a root, Wrap up's receipt. False too, and nothing
+    is written, when another writer restated either after CURRENT was read: a correction may be newer than this reading.
+    Both payers, the ledger's cost pass and the custody refresh, acknowledge only a True: a first block still due is
+    stated here before either does, for afterwards no debt is left to correct an earlier reading that lands late."""
     from ouroboros.delegate_custody_current import runs as custody_runs
     from ouroboros.delegate_custody_usage import stated_session_costs
     from ouroboros.delegate_evidence import task_execution_evidence
@@ -159,25 +263,36 @@ def restate_stored_session_costs(root: Any, task_id: str, current: Optional[Mapp
 
     if current is None:
         current = load_task_result(root, task_id, strict=True) or {}
-    envelope, audit = current.get("subagent_envelope"), current.get("delegate_terminal_reconciliation")
-    stored = envelope.get("execution_evidence") if isinstance(envelope, Mapping) else None
+    stored, audit = _stored_evidence(current), current.get("delegate_terminal_reconciliation")
     evidence: Dict[str, Any] = {}
-    if isinstance(stored, Mapping) and stored.get("delegated_runs_settled"):
+    if stored is not None:
         evidence = task_execution_evidence(root, task_id, report_store_failure=True)
         if evidence.get("subscription_cost_unread"):
             return False
+        # A copy that counts no settled run yet takes the cost as well: paying the debt ends every later ledger read.
+        if not (evidence[_COUNTED] or stored.get(_COUNTED)):
+            evidence = {}
     runs = booked_run_ids(audit.get(FIELD)) if isinstance(audit, Mapping) else []
     costs = stated_session_costs(root, custody_runs(
         root, "run_id IN (SELECT value FROM json_each(?))", (json.dumps(runs),)).values()) if runs else {}
     if any(cost.get("cost_unread") for cost in costs.values()):
         return False
     if not _restated(current, evidence, costs):
-        return True
+        return _state_first_evidence(root, task_id, current)
 
-    def project(latest: Dict[str, Any], _patch: Dict[str, Any]) -> Dict[str, Any]:
+    def copies(result: Mapping[str, Any]) -> tuple:
+        receipt = result.get("delegate_terminal_reconciliation")
+        return _reading_of(_stored_evidence(result)), receipt.get(FIELD) if isinstance(receipt, Mapping) else None
+
+    overtaken = False
+
+    def project(latest: Dict[str, Any], _patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal overtaken
         if latest.get("status") not in SETTLED_STATUSES:
             raise UsageAccountingError("session cost restatement lost terminal task ownership")
-        return {"status": latest["status"], **_restated(latest, evidence, costs)}
+        fields = _restated(latest, evidence, costs)
+        overtaken = bool(fields) and copies(latest) != copies(current)
+        return None if overtaken else {"status": latest["status"], **fields}
 
     write_task_result(root, task_id, current["status"], strict_existing_dict=True, _field_projector=project)
-    return True
+    return not overtaken and _state_first_evidence(root, task_id, current)

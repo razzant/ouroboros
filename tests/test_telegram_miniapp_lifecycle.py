@@ -35,6 +35,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import companion  # noqa: E402
+import public_gateway  # noqa: E402
 
 
 class _Status:
@@ -73,6 +74,20 @@ class _Clock:
 def _bridge(state_dir: Path) -> Any:
     return type("Bridge", (), {"state_dir": state_dir, "owner_chat_id": lambda self: 12345,
                                "safe_for_exposure": lambda self, _owner=None: True})()
+
+
+def _sidecar(url: str | None = None) -> companion.TelegramProxySidecar:
+    sidecar = companion.TelegramProxySidecar("fixture", 12345, 8765)
+    if url:
+        sidecar.set_public_url(url)
+    return sidecar
+
+
+def _verification_context(observer: Any, status: Any) -> companion._GenerationContext:
+    return companion._GenerationContext(
+        object(), observer, 12345, "Ouroboros", 8765, status, asyncio.Event(),
+        asyncio.create_task(asyncio.Event().wait()), _sidecar("https://abc.trycloudflare.com/"),
+    )
 
 
 def test_owner_change_revokes_sidecar_before_monitor_tick(tmp_path: Path) -> None:
@@ -137,11 +152,12 @@ def test_disable_propagates_through_all_long_lifecycle_waits(
             status=status,  # type: ignore[arg-type]
             stop_event=stop,
             server_task=server_task,
+            sidecar=_sidecar(),
         )
         assert await companion._wait_for_core_and_owner(observer, 12345, 8765, status, stop) is companion._GenerationResult.DISABLED
         assert await companion._wait_for_cloudflared(state_dir, status, stop) is companion._GenerationResult.DISABLED
         assert await companion._wait_for_public_verification(
-            "https://abc.trycloudflare.com/", Tunnel(), observer, 12345, status, stop, server_task
+            "https://abc.trycloudflare.com/", Tunnel(), context
         ) is companion._GenerationResult.DISABLED
         assert await companion._sync_menu_until_confirmed(
             "https://abc.trycloudflare.com/", Tunnel(), context,
@@ -198,11 +214,7 @@ def test_public_observer_outage_keeps_same_tunnel(monkeypatch: pytest.MonkeyPatc
         assert await companion._wait_for_public_verification(
             "https://abc.trycloudflare.com/",
             _RunningTunnel(),
-            settings_observer,  # type: ignore[arg-type]
-            12345,
-            status,  # type: ignore[arg-type]
-            asyncio.Event(),
-            asyncio.create_task(asyncio.Event().wait()),
+            _verification_context(settings_observer, status),
         ) is None
         assert status.transitions.count(("degraded", "public_observer_unavailable")) == 2
 
@@ -238,11 +250,7 @@ def test_confirmed_bad_markers_rotate_after_grace(monkeypatch: pytest.MonkeyPatc
         result = await companion._wait_for_public_verification(
             "https://abc.trycloudflare.com/",
             _RunningTunnel(),
-            settings_observer,  # type: ignore[arg-type]
-            12345,
-            _Status(),  # type: ignore[arg-type]
-            asyncio.Event(),
-            asyncio.create_task(asyncio.Event().wait()),
+            _verification_context(settings_observer, _Status()),
         )
         assert result is companion._GenerationResult.RECONNECT
         assert calls == companion._VERIFY_CONFIRMED_BAD
@@ -281,11 +289,7 @@ def test_fresh_tunnel_can_verify_during_registration(
         result = await companion._wait_for_public_verification(
             "https://abc.trycloudflare.com/",
             _RunningTunnel(),
-            _bridge(tmp_path),
-            12345,
-            status,  # type: ignore[arg-type]
-            asyncio.Event(),
-            asyncio.create_task(asyncio.Event().wait()),
+            _verification_context(_bridge(tmp_path), status),
         )
         assert result is None
         assert calls == 6
@@ -295,12 +299,16 @@ def test_fresh_tunnel_can_verify_during_registration(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("check_sec", "checks"), [
+    pytest.param(0.0, 63, id="quick"),  # 60 begin inside 0..118 s, then 120, 122 and 124 s
+    pytest.param(15.0, 11, id="slow"),  # 8 begin inside 0..119 s, the last ending at 134 s, then 136, 153 and 170 s
+])
 @pytest.mark.parametrize(("outcome_name", "reason"), _REGISTRATION_FAILURES)
 def test_confirmations_start_at_the_registration_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome_name: str, reason: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome_name: str, reason: str, check_sec: float, checks: int,
 ) -> None:
-    """Answers inside the 120 s grace are not counted, and neither a probe nor a wall-clock jump moves its one
-    monotonic deadline; after it, three confirmed answers 2 s apart rotate the link, the count starting at zero."""
+    """Checks begun inside the 120 s grace are not counted, and neither a probe nor a wall-clock jump moves its one
+    monotonic deadline; after it, three confirmed answers in a row rotate the link, the count starting at zero."""
     outcome = companion.PublicProbeOutcome[outcome_name]
 
     async def scenario() -> None:
@@ -313,6 +321,7 @@ def test_confirmations_start_at_the_registration_deadline(
             if len(probes) == 10:
                 clock.wall += 3 * 3600
             assert len(probes) <= 200, "the link was never rotated"
+            clock.advance(check_sec)
             return outcome
 
         async def wait(delay: float, *_args: Any, **_kwargs: Any) -> None:
@@ -324,11 +333,10 @@ def test_confirmations_start_at_the_registration_deadline(
         monkeypatch.setattr(companion, "_wait_or_stop", wait)
         status = _Status()
         result = await companion._wait_for_public_verification(
-            "https://abc.trycloudflare.com/", _RunningTunnel(), _bridge(tmp_path), 12345,
-            status, asyncio.Event(), asyncio.create_task(asyncio.Event().wait()),  # type: ignore[arg-type]
+            "https://abc.trycloudflare.com/", _RunningTunnel(), _verification_context(_bridge(tmp_path), status),
         )
         assert result is companion._GenerationResult.RECONNECT
-        assert probes == [2.0 * index for index in range(63)]  # 60 inside 0..118 s, then 120, 122 and 124 s
+        assert probes == [(2.0 + check_sec) * index for index in range(checks)]
         assert status.transitions.count(("verifying", "public_marker_pending")) == 1
         assert [(item["state"], item["attempt"]) for item in status.details if item["reason_code"] == reason] == [
             ("verifying", 1), ("verifying", 2), ("reconnecting", 3),
@@ -363,8 +371,7 @@ def test_the_grace_keeps_process_death_immediate_and_an_outage_without_rotation(
         monkeypatch.setattr(companion, "_wait_or_stop", wait)
         status = _Status()
         result = await companion._wait_for_public_verification(
-            "https://abc.trycloudflare.com/", _RunningTunnel(), _bridge(tmp_path), 12345,
-            status, asyncio.Event(), asyncio.create_task(asyncio.Event().wait()),  # type: ignore[arg-type]
+            "https://abc.trycloudflare.com/", _RunningTunnel(), _verification_context(_bridge(tmp_path), status),
         )
         if case == "process_dies_inside_the_grace":
             assert (result, calls) == (companion._GenerationResult.RECONNECT, 2)
@@ -380,6 +387,7 @@ def test_the_grace_keeps_process_death_immediate_and_an_outage_without_rotation(
     pytest.param("served", False, id="serving-name-evicted"),
     pytest.param("served", True, id="stable-serving-name-evicted"),
     pytest.param("fresh", False, id="new-name-never-registers"),
+    pytest.param("withdrawn", False, id="new-link-withdrawn-during-its-first-check"),
     pytest.param("unknown", False, id="observer-outage-on-serving-name"),
 ])
 def test_public_dns_recovery_updates_the_menu_only_after_verification(
@@ -396,10 +404,11 @@ def test_public_dns_recovery_updates_the_menu_only_after_verification(
         # 60 observations inside grace. Past it, both kinds of confirmed failure share the count.
         "fresh": ["absent"] * 60 + ["absent", "servfail", "unmarked", "absent"],
         "unknown": ["marker"] + ["servfail"] * 5 + ["marker"],
+        "withdrawn": ["withdrawn"],
     }[case]}
     if case != "unknown":
         plans[new] = ["unmarked", "marker"]
-    expected_menu = {"served": [old, new], "fresh": [new], "unknown": [old]}[case]
+    expected_menu = {"served": [old, new], "fresh": [new], "unknown": [old], "withdrawn": [new]}[case]
     final = expected_menu[-1]
     clock = _Clock()
     settings = tmp_path / "settings.json"
@@ -458,9 +467,14 @@ def test_public_dns_recovery_updates_the_menu_only_after_verification(
         assert plans[url], f"unexpected extra probe of {url}"
         result = plans[url].pop(0)
         try:
-            if result == "marker":
+            if result in {"marker", "withdrawn"}:
                 response = await local_gateway.handle_async_request(request)
                 assert response.status_code == 200 and response.headers["X-Ouroboros-Telegram-Gateway"] == "1"
+                if result == "withdrawn":  # another request meets a brief Off before this answer arrives
+                    for switch in ("off", "on"):
+                        saved = {"TELEGRAM_CHAT_ID": "12345", "TELEGRAM_MINIAPP_ENABLED": switch}
+                        settings.write_text(json.dumps(saved), encoding="utf-8")
+                        assert sidecar._exposure_is_authorized() is (switch == "on")
                 return response
             if result == "unmarked":
                 return httpx.Response(200, text="Cloudflare is registering this link")
@@ -490,9 +504,10 @@ def test_public_dns_recovery_updates_the_menu_only_after_verification(
     async def scenario() -> None:
         server = asyncio.create_task(asyncio.Event().wait())
         menu = companion.TelegramMenuManager("fixture-token", 12345, tmp_path, api_root="https://telegram.test")
-        context = companion._GenerationContext(menu, observer, 12345, "Ouroboros", 8765, status, asyncio.Event(), server)
+        context = companion._GenerationContext(
+            menu, observer, 12345, "Ouroboros", 8765, status, asyncio.Event(), server, sidecar=sidecar)
         try:
-            result = await companion._run_tunnel_generations(tmp_path / "cloudflared", tmp_path, 45678, sidecar, context)
+            result = await companion._run_tunnel_generations(tmp_path / "cloudflared", tmp_path, 45678, context)
             assert result is companion._GenerationResult.DISABLED
         finally:
             server.cancel()
@@ -504,10 +519,10 @@ def test_public_dns_recovery_updates_the_menu_only_after_verification(
     assert started == stopped == list(plans)
     assert telegram.set_calls == [web_app(url) for url in expected_menu]
     ready = [item["public_url"] for item in status.details if item["state"] == "ready"]
-    assert ready == {"served": [old, old, new], "fresh": [new], "unknown": [old, old]}[case]
+    assert ready == {"served": [old, old, new], "fresh": [new], "unknown": [old, old], "withdrawn": [new]}[case]
     if case == "unknown":
         assert [reason for state, reason in status.transitions if state == "degraded"] == ["public_observer_unavailable"]
-    else:
+    elif case != "withdrawn":
         waiting = "verifying" if case == "fresh" else "degraded"
         assert (waiting, "public_host_absent") in status.transitions
         assert ("reconnecting", "public_host_absent") in status.transitions
@@ -556,6 +571,44 @@ class _Cloudflared:
     kill = terminate
 
 
+def test_monitor_interrupts_hung_recovery_on_cloudflared_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        url = "https://abc.trycloudflare.com/"
+        tunnel = companion.QuickTunnel(tmp_path / "cloudflared", tmp_path, 45678)
+        process = _Cloudflared([], exited=False)
+        tunnel._process = process  # use the real wait(), including the join of the tunnel's watcher
+        tunnel._watch_task = asyncio.create_task(process.wait())
+        entered, drained = asyncio.Event(), asyncio.Event()
+
+        async def timeout(*_args: Any, **_kwargs: Any) -> None:
+            raise httpx.ConnectTimeout("slow")
+
+        async def hang(*_args: Any, **_kwargs: Any) -> None:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                drained.set()
+
+        monkeypatch.setattr(public_gateway, "_probe_gateway_normally", timeout)
+        monkeypatch.setattr(public_gateway, "_resolve_public_ipv4_via_doh", hang)
+        monkeypatch.setattr(companion, "_PUBLIC_HEALTH_INTERVAL_SEC", 0)
+        monkeypatch.setattr(companion, "_MONITOR_TICK_SEC", 0)
+        status = _Status()
+        context = _verification_context(_bridge(tmp_path), status)
+        monitor = asyncio.create_task(companion._monitor_generation(url, tunnel, context))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        process.terminate()  # no DNS answer or marker arrives to wake the monitor
+        assert await asyncio.wait_for(monitor, timeout=1) == (companion._GenerationResult.RECONNECT, False)
+        assert drained.is_set() and not status.transitions
+        assert not context.server_task.done() and not tunnel._watch_task.cancelled()
+        context.server_task.cancel()
+        await asyncio.gather(context.server_task, return_exceptions=True)
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(scenario())
+
+
 def test_a_refusal_cloudflared_logs_paces_the_next_request_through_the_real_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -595,7 +648,8 @@ def test_a_refusal_cloudflared_logs_paces_the_next_request_through_the_real_stre
         async def value(result: Any) -> Any:
             return result
 
-        async def monitored(*_args: Any) -> Any:
+        async def monitored(url: str, _tunnel: Any, context: Any) -> Any:
+            assert context.sidecar.public_url == url
             raise companion.ShutdownRequested("test complete")
 
         monkeypatch.setattr(companion, "time", clock)
@@ -610,6 +664,14 @@ def test_a_refusal_cloudflared_logs_paces_the_next_request_through_the_real_stre
         pacing = companion.CreationPacing(wall=clock.time, monotonic=clock.monotonic)
         status = _Status()
         server_task = asyncio.create_task(asyncio.Event().wait())
+        sidecar = _sidecar()
+        expose = sidecar.set_public_url
+
+        def publish(url: str) -> str:
+            published.append(url)
+            return expose(url)
+
+        monkeypatch.setattr(sidecar, "set_public_url", publish)
         context = companion._GenerationContext(
             menu=object(),  # type: ignore[arg-type]
             settings_observer=companion.TelegramSettingsObserver(state, 9012),
@@ -619,12 +681,13 @@ def test_a_refusal_cloudflared_logs_paces_the_next_request_through_the_real_stre
             status=status,  # type: ignore[arg-type]
             stop_event=asyncio.Event(),
             server_task=server_task,
+            sidecar=sidecar,
             pacing=pacing,
         )
-        sidecar = types.SimpleNamespace(set_public_url=published.append, clear_public_url=lambda: None)
         refused_at = clock.wall
         with pytest.raises(companion.ShutdownRequested, match="test complete"):
-            await companion._run_tunnel_generations(binary, state, 45678, sidecar, context)  # type: ignore[arg-type]
+            await companion._run_tunnel_generations(binary, state, 45678, context)
+        assert context.sidecar.public_url is None
         server_task.cancel()
         await asyncio.gather(server_task, return_exceptions=True)
         assert [request - requests[0] for request in requests] == [0, 3600, 9000]
@@ -658,15 +721,30 @@ def test_public_verification_fails_closed_when_owner_binding_is_unreadable(
         result = await companion._wait_for_public_verification(
             "https://abc.trycloudflare.com/",
             _RunningTunnel(),
-            Bridge(),  # type: ignore[arg-type]
-            12345,
-            _Status(),  # type: ignore[arg-type]
-            asyncio.Event(),
-            asyncio.create_task(asyncio.Event().wait()),
+            _verification_context(Bridge(), _Status()),
         )
         assert result is companion._GenerationResult.SETTINGS_BLOCKED
 
     asyncio.run(scenario())
+
+
+def test_unreadable_settings_stay_blocked_until_a_paced_reread(tmp_path, monkeypatch):
+    settings = tmp_path / "settings.json"
+    settings.write_text("{", encoding="utf-8")
+    status, waits = _Status(), []
+
+    async def wait(delay, *_args, **_kwargs):
+        assert status.transitions[-1] == ("blocked", "telegram_settings_drift")
+        waits.append(delay)
+        assert len(waits) <= 2
+        if len(waits) == 2:
+            settings.write_text('{"TELEGRAM_CHAT_ID":"12345"}', encoding="utf-8")
+
+    monkeypatch.setattr(companion, "_wait_or_stop", wait)
+    observer = companion.TelegramSettingsObserver(tmp_path, 8765)
+    result = asyncio.run(companion._wait_blocked_state(
+        companion._GenerationResult.SETTINGS_BLOCKED, object(), observer, 12345, status, asyncio.Event(), None))
+    assert result is companion._GenerationResult.RECONNECT and waits == [30, 30]
 
 
 def test_owner_unobservable_fails_closed_before_menu_install(
@@ -679,7 +757,7 @@ def test_owner_unobservable_fails_closed_before_menu_install(
                 raise companion.TelegramSettingsError("unreadable")
 
         class Menu:
-            async def install(self, *_args: Any) -> bool:
+            async def install(self, *_args: Any, **_kwargs: Any) -> bool:
                 raise AssertionError("menu must not be installed without fresh owner binding")
 
         async def no_wait(*_args: Any, **_kwargs: Any) -> None:
@@ -697,6 +775,7 @@ def test_owner_unobservable_fails_closed_before_menu_install(
             status=_Status(),  # type: ignore[arg-type]
             stop_event=asyncio.Event(),
             server_task=server_task,
+            sidecar=_sidecar("https://abc.trycloudflare.com/"),
         )
         result = await companion._sync_menu_until_confirmed(
             "https://abc.trycloudflare.com/",
@@ -718,10 +797,11 @@ def test_menu_sync_retries_a_transport_error_and_a_timeout_in_their_own_words(
         installed: list[str] = []
 
         class Menu:
-            async def install(self, url: str, _text: str) -> bool:
+            async def install(self, url: str, _text: str, *, before_mutation: Any) -> bool:
                 error = next(failures, None)
                 if error is not None:
                     raise error
+                before_mutation()
                 installed.append(url)
                 return True
 
@@ -745,6 +825,7 @@ def test_menu_sync_retries_a_transport_error_and_a_timeout_in_their_own_words(
             status=status,  # type: ignore[arg-type]
             stop_event=asyncio.Event(),
             server_task=server_task,
+            sidecar=_sidecar("https://abc.trycloudflare.com/"),
         )
         assert await companion._sync_menu_until_confirmed(
             "https://abc.trycloudflare.com/", _RunningTunnel(), context,
@@ -780,7 +861,8 @@ def test_delayed_menu_install_needs_a_fresh_marker_without_resetting_grace(tmp_p
             calls.append((outcome, clock.monotonic() - start))
             return outcome
 
-        async def install(candidate_url, _text):
+        async def install(candidate_url, _text, *, before_mutation):
+            before_mutation()
             assert candidate_url == url
             if not calls:  # the first attempt uses its just-verified marker but Telegram is down
                 calls.append(("install", clock.monotonic() - start))
@@ -799,7 +881,7 @@ def test_delayed_menu_install_needs_a_fresh_marker_without_resetting_grace(tmp_p
         status = _Status()
         server_task = asyncio.create_task(asyncio.Event().wait())
         context = companion._GenerationContext(types.SimpleNamespace(install=install), _bridge(tmp_path), 12345,
-                                               "Ouroboros", 8765, status, asyncio.Event(), server_task)
+                                               "Ouroboros", 8765, status, asyncio.Event(), server_task, _sidecar(url))
         try:
             result = await companion._sync_menu_until_confirmed(url, _RunningTunnel(), context, grace_until=start + grace)
         finally:
@@ -815,6 +897,107 @@ def test_delayed_menu_install_needs_a_fresh_marker_without_resetting_grace(tmp_p
             assert result is companion._GenerationResult.RECONNECT
             assert calls[4:] == [(probe.HOST_ABSENT, grace + 2 * interval), (probe.HOST_ABSENT, grace + 3 * interval)]
             assert status.transitions[-1] == ("reconnecting", "public_host_absent")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("awaited", "outcome_name", "change"), [
+    # Each wait must observe withdrawal, including when the settings have already recovered.
+    ("verification", "READY", "new_owner"),
+    ("verification", "READY", "unreadable_undone"),
+    ("verification", "UNHEALTHY_RESPONSE", "off"),
+    ("install", "", "new_owner_undone"),
+    ("install", "", "tunnel_exit"),
+    ("install", "", "sidecar_ended"),
+    ("failed_install", "", "off"),
+    ("failed_install", "", "off_undone"),
+    ("install_retry", "READY", "new_owner"),
+    ("install_retry", "READY", "off_undone"),
+    ("health", "READY", "unreadable_undone"),
+    ("health", "READY", "stop"),
+    ("health", "UNHEALTHY_RESPONSE", "unreadable"),
+    ("menu_check", "", "new_owner_undone"),
+    ("menu_check", "", "tunnel_exit"),
+])
+def test_a_change_during_a_slow_await_outranks_its_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, awaited: str, outcome_name: str, change: str,
+) -> None:
+    """A check can take 24 s and a menu call 15 s: what changed meanwhile decides, and nothing stale is published.
+    A change undone in time counts too: the request it refused has cost the sidecar its address."""
+    async def scenario() -> None:
+        settings, saved = tmp_path / "settings.json", '{"TELEGRAM_CHAT_ID":"12345"}'
+        settings.write_text(saved, encoding="utf-8")
+        observer = companion.TelegramSettingsObserver(tmp_path, 8765)
+        sidecar = companion.TelegramProxySidecar("fixture", 12345, 8765, seams=companion.SidecarSeams(
+            exposure_guard=lambda: observer.safe_for_exposure(12345)))
+        url, tunnel = "https://abc.trycloudflare.com/", _RunningTunnel()
+        sidecar.set_public_url(url)
+        stop, sidecar_end = asyncio.Event(), asyncio.Event()
+        server_task = asyncio.create_task(sidecar_end.wait())
+        status, installs, published = _Status(), [], []
+
+        async def happen() -> None:
+            if change == "tunnel_exit":
+                tunnel.returncode = 1
+            elif change in {"stop", "sidecar_ended"}:
+                sidecar_end.set()  # the signal that requests a stop ends the sidecar's server as well
+                if change == "stop":
+                    stop.set()
+                await asyncio.wait({server_task})
+            else:
+                settings.write_text({"off": '{"TELEGRAM_CHAT_ID":"12345","TELEGRAM_MINIAPP_ENABLED":"off"}',
+                                     "new_owner": '{"TELEGRAM_CHAT_ID":"54321"}',
+                                     "unreadable": "{"}[change.removesuffix("_undone")], encoding="utf-8")
+                assert not sidecar._exposure_is_authorized()  # what every request asks
+                if change.endswith("_undone"):
+                    settings.write_text(saved, encoding="utf-8")
+            published.extend(status.transitions)
+
+        async def probe(*_args: Any, **_kwargs: Any) -> companion.PublicProbeOutcome:
+            await happen()
+            return companion.PublicProbeOutcome["TUNNEL_EXITED" if tunnel.returncode else outcome_name]
+
+        async def install(*_args: Any, before_mutation: Any) -> bool:
+            before_mutation()
+            installs.append(change)
+            if awaited != "install_retry":
+                await happen()
+            if awaited != "install":
+                raise companion.TelegramMenuTransportError("Telegram API is unreachable.")
+            return True
+
+        async def check_owned(*_args: Any) -> None:
+            await happen()
+
+        for name, seconds in (("_MONITOR_TICK_SEC", 0.0), ("_VERIFY_CONFIRMED_BAD", 1),
+                              ("_PUBLIC_HEALTH_INTERVAL_SEC", 0.0 if awaited == "health" else 60.0),
+                              ("_MENU_HEALTH_INTERVAL_SEC", 0.0 if awaited == "menu_check" else 60.0)):
+            monkeypatch.setattr(companion, name, seconds)
+        monkeypatch.setattr(companion, "_retry_delay", lambda _count: 0.0)
+        monkeypatch.setattr(companion, "probe_public_gateway_once", probe)
+        context = companion._GenerationContext(
+            types.SimpleNamespace(install=install, check_owned=check_owned), observer, 12345, "Ouroboros", 8765,
+            status, stop, server_task, sidecar=sidecar)
+        if awaited == "verification":
+            waiting = companion._wait_for_public_verification(url, tunnel, context, grace_until=0.0)
+        elif "install" in awaited:
+            waiting = companion._sync_menu_until_confirmed(url, tunnel, context)
+        else:
+            waiting = companion._monitor_generation(url, tunnel, context)
+        raised = {"stop": companion.ShutdownRequested, "sidecar_ended": companion.SidecarStoppedError}.get(change)
+        if raised:
+            with pytest.raises(raised):
+                await waiting
+        else:
+            result = await waiting
+            expected = {"off": "DISABLED", "new_owner": "OWNER_CHANGED", "unreadable": "SETTINGS_BLOCKED"}
+            assert (result if isinstance(result, tuple) else (result, False)) == (
+                companion._GenerationResult[expected.get(change, "RECONNECT")], False)
+        assert status.transitions == published
+        assert len(installs) == ("install" in awaited)
+        server_task.cancel()
+        await asyncio.gather(server_task, return_exceptions=True)
+        await sidecar.aclose()
 
     asyncio.run(scenario())
 
@@ -1095,11 +1278,6 @@ def test_generation_loop_survives_more_than_five_tunnel_failures(
         monkeypatch.setattr(companion, "_monitor_generation", monitored)
         monkeypatch.setattr(companion, "_wait_or_stop", no_wait)
         monkeypatch.setattr(companion, "_retry_delay", lambda _count: 0.0)
-        sidecar = type(
-            "Sidecar",
-            (),
-            {"set_public_url": lambda self, _url: None, "clear_public_url": lambda self: None},
-        )()
         server_task = asyncio.create_task(asyncio.Event().wait())
         context = companion._GenerationContext(
             menu=object(),  # type: ignore[arg-type]
@@ -1110,13 +1288,13 @@ def test_generation_loop_survives_more_than_five_tunnel_failures(
             status=_Status(),  # type: ignore[arg-type]
             stop_event=asyncio.Event(),
             server_task=server_task,
+            sidecar=_sidecar(),
         )
         with pytest.raises(companion.SidecarStoppedError, match="test complete"):
             await companion._run_tunnel_generations(
                 tmp_path / "cloudflared",
                 tmp_path,
                 45678,
-                sidecar,  # type: ignore[arg-type]
                 context,
             )
         server_task.cancel()
@@ -1166,14 +1344,13 @@ def test_generation_backoff_preserves_tunnel_failure_detail(
             status=status,  # type: ignore[arg-type]
             stop_event=asyncio.Event(),
             server_task=server_task,
+            sidecar=_sidecar(),
         )
-        sidecar = type("Sidecar", (), {"clear_public_url": lambda self: None})()
         with pytest.raises(companion.ShutdownRequested, match="test complete"):
             await companion._run_tunnel_generations(
                 tmp_path / "cloudflared",
                 tmp_path,
                 45678,
-                sidecar,  # type: ignore[arg-type]
                 context,
             )
         assert status.transitions[-1] == ("reconnecting", "tunnel_generation_failed")
@@ -1183,10 +1360,22 @@ def test_generation_backoff_preserves_tunnel_failure_detail(
     asyncio.run(scenario())
 
 
-def test_shutdown_cancels_hung_tunnel_start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("step", ["tunnel_start", "public_check", "recovery"])
+def test_shutdown_cancels_a_hung_step_and_reports_no_reconnect(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step: str,
+) -> None:
     async def scenario() -> None:
         entered = asyncio.Event()
         stopped = asyncio.Event()
+
+        async def hang(*_args: Any, **_kwargs: Any) -> Any:
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def quick(*_args: Any, **_kwargs: Any) -> None:
+            if step == "recovery":
+                raise httpx.ConnectTimeout("slow")
+            await hang()
 
         class Tunnel:
             returncode = None
@@ -1195,39 +1384,47 @@ def test_shutdown_cancels_hung_tunnel_start(monkeypatch: pytest.MonkeyPatch, tmp
                 pass
 
             async def start(self) -> None:
-                entered.set()
-                await asyncio.Event().wait()
+                if step == "tunnel_start":
+                    await hang()
+
+            async def wait_url(self, **_kwargs: Any) -> str:
+                return "https://abc.trycloudflare.com/"
 
             async def stop(self) -> None:
                 stopped.set()
 
         monkeypatch.setattr(companion, "QuickTunnel", Tunnel)
+        monkeypatch.setattr(public_gateway, "_probe_gateway_normally", quick)
+        monkeypatch.setattr(public_gateway, "_resolve_public_ipv4_via_doh", hang)
         stop = asyncio.Event()
+        status = _Status()
         server_task = asyncio.create_task(asyncio.Event().wait())
         context = companion._GenerationContext(
             menu=object(),  # type: ignore[arg-type]
-            settings_observer=type("Settings", (), {"state_dir": tmp_path})(),  # type: ignore[arg-type]
+            settings_observer=_bridge(tmp_path),
             owner=12345,
             button_text="Ouroboros",
             core_port=9012,
-            status=_Status(),  # type: ignore[arg-type]
+            status=status,  # type: ignore[arg-type]
             stop_event=stop,
             server_task=server_task,
+            sidecar=_sidecar(),
         )
         task = asyncio.create_task(
             companion._run_tunnel_generations(
                 tmp_path / "cloudflared",
                 tmp_path,
                 45678,
-                type("Sidecar", (), {"clear_public_url": lambda self: None})(),  # type: ignore[arg-type]
                 context,
             )
         )
-        await asyncio.wait_for(entered.wait(), timeout=0.5)
+        await asyncio.wait_for(entered.wait(), timeout=5)
         stop.set()
         with pytest.raises(companion.ShutdownRequested):
             await asyncio.wait_for(task, timeout=0.5)
         assert stopped.is_set()
+        assert not server_task.done() and context.sidecar.public_url is None
+        assert "reconnecting" not in {state for state, _reason in status.transitions}
         server_task.cancel()
         await asyncio.gather(server_task, return_exceptions=True)
 
@@ -1626,7 +1823,7 @@ def test_a_replacement_bot_syncs_its_menu_past_a_record_its_predecessor_could_no
             status = types.SimpleNamespace(transition=lambda state, *_args, **_kwargs: transitions.append(state))
             server_task = asyncio.create_task(asyncio.Event().wait())
             context = companion._GenerationContext(new, observer, 42, "Ouroboros", 8765, status, asyncio.Event(),
-                                                   server_task)
+                                                   server_task, _sidecar("https://new-menu.trycloudflare.com/"))
             try:
                 outcome = await companion._sync_menu_until_confirmed(
                     "https://new-menu.trycloudflare.com/", types.SimpleNamespace(returncode=None), context)
@@ -2063,7 +2260,8 @@ def test_off_owner_and_sidecar_reentries_request_no_tunnel_before_the_limit_ends
             events.append(("owner_verified", self.owner))
             return "@bot"
 
-        async def install(self, url: str, _text: str) -> bool:
+        async def install(self, url: str, _text: str, *, before_mutation: Any) -> bool:
+            before_mutation()
             events.append(("menu_install", self.owner, url))
             return True
 
@@ -2096,10 +2294,11 @@ def test_off_owner_and_sidecar_reentries_request_no_tunnel_before_the_limit_ends
             return {}
 
         def set_public_url(self, url: str) -> None:
+            self.public_url = url
             events.append(("public_url", url))
 
         def clear_public_url(self) -> None:
-            return None
+            self.public_url = None
 
     class Client:
         async def aclose(self) -> None:
@@ -2234,11 +2433,11 @@ def test_a_change_in_the_short_wait_that_reaches_the_deadline_requests_no_tunnel
             status=_Status(),  # type: ignore[arg-type]
             stop_event=asyncio.Event(),
             server_task=server_task,
+            sidecar=_sidecar(),
             pacing=pacing,
         )
-        sidecar = types.SimpleNamespace(set_public_url=lambda _url: None, clear_public_url=lambda: None)
         result = await companion._run_tunnel_generations(
-            tmp_path / "cloudflared", tmp_path, 45678, sidecar, context)  # type: ignore[arg-type]
+            tmp_path / "cloudflared", tmp_path, 45678, context)
         server_task.cancel()
         await asyncio.gather(server_task, return_exceptions=True)
         assert sum(waited) == 5 and pacing.remaining() == 0  # the change came in the wait that reached the deadline
@@ -2284,6 +2483,7 @@ def test_a_creation_limit_wait_keeps_the_heartbeat_and_one_deadline(
             status=status,
             stop_event=asyncio.Event(),
             server_task=server_task,
+            sidecar=_sidecar(),
             pacing=pacing,
         )
         stop_heartbeat = asyncio.Event()

@@ -4,34 +4,22 @@ from __future__ import annotations
 
 from typing import Any
 
+from devtools.benchmarks.common.run_profile import with_no_web_tools
+
 # Official ProgramBench per-task budget (6h). Flows through the task body's
 # ``timeout_sec`` (the gateway turns it into ``deadline_at``), not the contract.
 PROGRAMBENCH_TIMEOUT_SEC = 21600.0
 
 
 def programbench_budget_profile() -> dict[str, Any]:
-    """Improvement-pacing block mapped onto ``task_contract.budget_profile``.
-
-    Exactly the five keys ``normalize_budget_profile`` accepts. The original
-    prototype's per-round footer keys (max_llm_rounds, show_every_round,
-    urgency_show_every_round_below_pct, ...) were rejected — per-round user-turn
-    churn breaks prompt caching — so they are deliberately absent: round caps
-    come from settings (OUROBOROS_MAX_ROUNDS in settings_base.json) and the 6h
-    wall clock from ``timeout_sec``.
-    """
+    """Budget metadata normalized by the gateway; the actual clock comes from ``timeout_sec``."""
     return {
         # No in-task cost stop for ProgramBench runs (owner decision, v6.56.0):
         # the 6h deadline and the run's own key/budget caps own the bounds;
         # cost milestones stay informational against the start snapshot.
         "cost_hard_stop_pct": 0,
-        # ABI 7.0 (Q10=A): the legacy until_deadline alias is removed. The
-        # explicit task-local cap below was ALWAYS authoritative over the count
-        # axis (an explicit cap binds under every policy), so "fixed" + cap 6
-        # reproduces the run behavior exactly; the deadline/reserve rails still
-        # stop the loop earlier when time runs out.
+        # Retained metadata. Result review uses the server's review settings.
         "improvement_policy": "fixed",
-        # Historical: up to six acceptance/improvement passes. The result review reads no
-        # task-local pass count (the run pins OUROBOROS_REVIEW_MAX_CYCLES=unlimited): inert.
         "max_improvement_passes": 6,
         # 0-100 percentage of the total budget kept for finalization
         # (15% of 6h ≈ the last ~54 minutes).
@@ -80,8 +68,13 @@ def task_body(
         "resource_policy": protected_reference_policy(protected_paths),
         "executor_ref": executor_ref,
         # House rule: benches measure the single-model Ouroboros harness, so the
-        # external coding-agent gateway is withheld from the solve task.
-        "disabled_tools": ["claude_code_edit", "schedule_subagent"],  # operator 2026-07-23: subagents=0
+        # external coding-agent gateway is withheld from the solve task (operator 2026-07-23:
+        # subagents=0). The cleanroom forbids the web, so every tool that reads a page or could
+        # install a skill that does is withheld by name as well: ``allowed_resources`` above
+        # refuses such a call, this keeps the tool out of the task altogether and lets the
+        # task's own record prove it. Tool admission only; the container's ``--network none``
+        # is what closes a shell command's egress.
+        "disabled_tools": with_no_web_tools(["claude_code_edit", "schedule_subagent"]).split(","),
         "actor_id": "programbench",
         "source": "programbench",
         # Advisory Observable Acceptance Claims (task-general vocabulary; the

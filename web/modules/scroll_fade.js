@@ -86,6 +86,7 @@ const regionAttrs = ['tabindex', 'role', 'aria-label'];
 
 /** Follow actual scroll travel on the named axis (x, y or both), never a settled edge. An optional `region` names
  * an otherwise-unlabelled body while it scrolls: WebKit gives no keyboard entry to a short or non-focusable box.
+ * A function is asked for that name each time the body is marked: the language can have changed since the last one.
  * `stop` lends only that entry, while it scrolls, to a body whose own role says what it is (a failed Send's alert).
  * `sideways` marks a strip [data-scroll-x] exactly while it travels sideways: the drawer's drag leaves it its own
  * finger then (drawer_drag.js), and passes over it while it fits. */
@@ -127,7 +128,7 @@ export function bindScrollFade(scroller, { axis = 'y', region = '', stop = false
         if (!marks.length) return;
         if (x?.scrolls || y?.scrolls) {
             if (!marks.some(attr => scroller.hasAttribute(attr))) {
-                markRegion(scroller, region);
+                markRegion(scroller, typeof region === 'function' ? region() : region);
                 ownsRegion = true;
             }
         } else if (ownsRegion) {

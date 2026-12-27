@@ -300,14 +300,13 @@ for (const inBeforeAbort of [false, true]) test(`a widget updated while its fram
 });
 
 test('a module that cannot load keeps its words and Start, never an empty frame', async (t) => {
-    const { widgets, card } = stand(t, { tabs: [placed('quota')], mountTab: async (_state, mount) => {
-        mount.innerHTML = '<div class="skills-load-error">module load failed: HTTP 500</div>';
-        return undefined;
+    const { widgets, card } = stand(t, { tabs: [placed('quota')], mountTab: async () => {
+        throw Object.assign(new Error('the entry is not served'), { status: 409, body: { error: 'the entry is not served' } });  // widget_module.js
     } });
     widgets.show();
     await flush();
     assert.equal(card('quota').querySelector('iframe'), null);
-    assert.match(card('quota').querySelector('[data-widget-mount]').textContent, /module load failed: HTTP 500/);
+    assert.match(card('quota').querySelector('[data-widget-mount]').textContent, /The widget could not start: The entry is not served\./);
     assert.equal(card('quota').querySelector('[data-widget-power]').textContent, 'Start');
     assert.equal(card('quota').querySelector('[data-widget-power]').disabled, false);
 });

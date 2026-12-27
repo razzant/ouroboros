@@ -648,7 +648,7 @@ async def complete(cfg: Any, *, state: str, code: str = "", iss: Optional[str] =
                                                     "error_description": error_description})
     from ouroboros import mcp_catalog  # after the sign-in lock: the two locks never nest
 
-    mcp_catalog.clear_sign_in_refusal(cfg)
+    mcp_catalog.end_unanswered(cfg, code="MCP_AUTH_REQUIRED")
     return {"ok": True, "server": cfg.id, "scope": doc["tokens"]["scope"] or ""}, oauth_engine.consent_ref(doc)
 
 

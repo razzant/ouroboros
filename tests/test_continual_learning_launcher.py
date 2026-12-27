@@ -7,13 +7,16 @@ import inspect
 import io
 import json
 import os
+import subprocess
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from devtools.benchmarks.common import run_roots
+from devtools.benchmarks.common import run_profile, run_roots
 from devtools.benchmarks.continual_learning import run_clb
+from ouroboros.provider_models import ALL_PROVIDER_CREDENTIAL_KEYS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_BASE = REPO_ROOT / "devtools" / "benchmarks" / "continual_learning" / "settings_base.json"
@@ -50,14 +53,20 @@ def test_settings_template_contract():
     assert settings["OUROBOROS_MAX_WORKERS"] == 4
     assert settings["OUROBOROS_SAFETY_MODE"] == "light"
     assert "OUROBOROS_REVIEW_ENFORCEMENT" not in settings  # retired: a FAIL is shown to the agent, which decides
-    assert settings["OUROBOROS_POST_TASK_EVOLUTION"] == "false"
+    # Evolution is the run's own choice (--evolution), so the template names it no more; the
+    # compiled document still carries it, because an absent key would read as an older install's.
+    assert "OUROBOROS_POST_TASK_EVOLUTION" not in settings
+    assert run_clb.setting_choices(settings, solve_model=settings["OUROBOROS_MODEL"], evolution=False,
+                                   total_budget=None)["OUROBOROS_POST_TASK_EVOLUTION"][0] == "false"
     actors = json.loads(settings["OUROBOROS_SUBAGENTS"])
     assert actors["enabled"] is True
-    # One actor row plus the three packet review seats, all on the solve model.
+    # One actor row plus the three review seats, all on the solve model.
     rows = {marked: [row["route"]["target_id"] for row in actors["items"]
                      if bool(row.get("review_eligible")) is marked] for marked in (False, True)}
     assert rows == {False: [settings["OUROBOROS_MODEL"]], True: [settings["OUROBOROS_MODEL"]] * 3}
-    assert all(row["delivery"] == "packet" for row in actors["items"] if row.get("review_eligible"))
+    # Packet reviewers are an explicit choice: the template names no delivery, so the product's
+    # own default rides (`test_bench_gaia_cl_cowork_profiles` holds both halves of that contract).
+    assert not any("delivery" in row for row in actors["items"])
     assert "OUROBOROS_REVIEWER_SLOTS" not in settings
     assert "claude_code_edit" in settings["CLBENCH_SOLVE_DISABLED_TOOLS"]
     # The declared solve denylist must cover the registry's REAL web-tool set
@@ -124,7 +133,8 @@ def test_context_mode_template_and_child_env_carry_false_tombstone(tmp_path):
         "TOTAL_BUDGET": 1.0,
         "OUROBOROS_CONTEXT_MODE": "low",
         "OUROBOROS_CONTEXT_MODE_AUTO_LOW": False,
-        "OUROBOROS_SUBAGENTS": run_clb.single_model_subagents_setting("openai/gpt-5.5"),
+        "OUROBOROS_SUBAGENTS": run_clb.pin_single_model(
+            "openai/gpt-5.5", review_slots=3, target={})["OUROBOROS_SUBAGENTS"],
     }, args)
     assert child_env["OUROBOROS_CONTEXT_MODE"] == "low"
     assert child_env["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] == "false"
@@ -153,6 +163,35 @@ def test_rendered_settings_blank_the_template_connection_rows(tmp_path):
     assert rendered["OUROBOROS_CONNECTIONS"] == rendered["OPENROUTER_API_KEY"] == ""
     written = (run_dir / "_run_settings.json").read_text(encoding="utf-8")
     assert "FAKE-template-row-key" not in written and "FAKE-template-flat-key" not in written
+
+
+def test_provider_env_lends_only_whole_saved_connections(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "settings.json"
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(path))
+    for name in (*ALL_PROVIDER_CREDENTIAL_KEYS, "OPENROUTER_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    saved = {"MINIMAX_REGION": "cn_zh", "MINIMAX_API_KEY": "fixture-cn",
+             "ZAI_PLAN": "coding", "ZAI_API_KEY": "fixture-coding",
+             "OPENAI_BASE_URL": "https://saved.invalid/v1", "OPENAI_API_KEY": "fixture-saved"}
+    path.write_text(json.dumps({**saved, "GITHUB_TOKEN": "fixture-github", "ANTHROPIC_API_KEY": "fixture-off",
+                                "OUROBOROS_CONNECTIONS": [{"kind": "anthropic", "name": "default", "enabled": False}]}))
+    env = run_clb._provider_env()
+    assert saved.items() <= env.items()
+    assert not {"ANTHROPIC_API_KEY", "OUROBOROS_CONNECTIONS", "GITHUB_TOKEN"} & env.keys()
+    monkeypatch.setenv("MINIMAX_REGION", "global_en")
+    monkeypatch.setenv("ZAI_PLAN", "payg")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://other.invalid/v1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-gateway")
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://gateway.invalid/v1")
+    env = run_clb._provider_env()
+    assert not {"MINIMAX_API_KEY", "ZAI_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"} & env.keys()
+    assert "fixture-" not in capsys.readouterr().err
+    monkeypatch.setenv("MINIMAX_API_KEY", "fixture-global")
+    monkeypatch.setenv("ZAI_API_KEY", "fixture-default")
+    monkeypatch.delenv("ZAI_PLAN")
+    env = run_clb._provider_env()
+    assert (env["MINIMAX_API_KEY"], env["MINIMAX_REGION"]) == ("fixture-global", "global_en")
+    assert env["ZAI_API_KEY"] == "fixture-default" and "ZAI_PLAN" not in env
 
 
 def test_help_exits_zero():
@@ -210,6 +249,40 @@ def test_dry_run_writes_manifest_and_blanked_settings(tmp_path, monkeypatch):
     assert manifest["available_subagents"]["items"][0]["route"]["target_id"] == \
         rendered["OUROBOROS_MODEL"]
     assert "test-not-a-real-key" not in (run_dir / "run_manifest.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("key, typed, served", [
+    ("OPENAI_API_KEY", "openai/gpt-5.5", "openai::gpt-5.5"),
+    ("ANTHROPIC_API_KEY", "anthropic/claude-opus-5.5", "anthropic::claude-opus-5-5"),
+    ("OPENROUTER_API_KEY", "openai/gpt-5.5", "openai/gpt-5.5"),
+])
+def test_every_role_and_the_record_use_the_name_the_server_gives_the_model(tmp_path, monkeypatch, key, typed, served):
+    """With one direct provider's key the server respells Main, Light and Fallbacks alone: a role left as
+    typed has no key to run on, and an answer by the measured model reads as another one's."""
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(tmp_path / "no-installation" / "settings.json"))
+    for name in ALL_PROVIDER_CREDENTIAL_KEYS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(key, "FAKE-key")
+    monkeypatch.setattr(run_clb, "repo_provenance", lambda _repo: {})
+    argv = ["--runner-path", str(_fake_runner(tmp_path)), "--ouroboros-clone", str(_fake_clone(tmp_path)),
+            "--allow-dirty-seed", "--dry-run", "--model", typed, "--out-dir"]
+
+    def planned(name: str, *flags: str) -> tuple[dict, dict]:
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert run_clb.main([*argv, str(tmp_path / name), *flags]) == 0
+        return tuple(json.loads((tmp_path / name / file).read_text(encoding="utf-8"))
+                     for file in ("_run_settings.json", "run_manifest.json"))
+
+    settings, manifest = planned("host", "--no-docker")
+    serving = run_profile.expected_values(settings, {key: "FAKE-key"})
+    roles = {name: serving[name] for name in serving if name.startswith("OUROBOROS_MODEL")}
+    assert set(roles.values()) == {served}, roles
+    assert {row["route"]["target_id"] for row in json.loads(settings["OUROBOROS_SUBAGENTS"])["items"]} == {served}
+    recorded = manifest["extra"]["solve_model"].removeprefix("openrouter/")
+    assert run_profile.task_receipt({"model_execution": {"used_model": served}}, model=recorded)[
+        "used_model_is_the_pinned_one"] is True
+    # A container is given the OpenRouter key alone, so no other key respells its model.
+    assert planned("container", "--docker")[0]["OUROBOROS_MODEL"] == typed
 
 
 def test_bridge_dry_run_plans_one_invocation_per_phase(tmp_path):
@@ -535,6 +608,7 @@ def test_patch_probe_ignores_bare_env_name_mentions(tmp_path):
         "clb_env_campaign_overrides.v6745": False,
         "clb_host_available_subagents.phase1d": False,
         "clb_disabled_tools_env.v6745": False,
+        "clb_server_profile.v7149": False,
     }
     assert probe["evidence"] == "static_source_scan"
 
@@ -856,12 +930,292 @@ def test_collect_results_normalizes_bridge_traces(tmp_path):
                    "success": reward == 1.0, "ouroboros_status": "completed", "cost_usd": 0.5}
             (qdir / "task_outcome.json").write_text(json.dumps(row), encoding="utf-8")
     results = run_clb.collect_results(run_dir)
-    assert results["conditions"]["stateless"]["mean_reward"] == 0.3
+    assert results["conditions"]["stateless"]["mean_reward"] == 0.2  # the unscored question earned nothing
+    assert results["conditions"]["stateless"]["mean_reward_of_scored"] == 0.3
     assert results["conditions"]["stateless"]["n_scored"] == 2
     assert results["conditions"]["stateless"]["missing_reward_indices"] == [2]
     assert results["conditions"]["stateful_noevo"]["mean_reward"] == 0.8
-    assert results["memory_effect"] == 0.5
+    assert results["memory_effect"] == 0.6
     assert (run_dir / "results.json").exists()
     ledger = [json.loads(line) for line in (run_dir / "result_index.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(ledger) == 6  # denominator-preserving: the reward-less row is still recorded
     assert {row["condition"] for row in ledger} == {"stateless", "stateful_noevo"}
+
+
+def test_results_and_differences_stand_on_every_assigned_question_of_every_domain(tmp_path):
+    """Equal question numbers of two domains are two questions, and one that never arrived earned nothing."""
+    run_dir = tmp_path / "run"
+    arrived = {"stateless": {("web_research", 0): 1.0, ("sales_prediction", 0): 0.0},
+               "stateful_noevo": {("web_research", 0): 1.0, ("web_research", 7): 1.0}}  # q007: closed beyond the window
+    for condition, rewards in arrived.items():
+        for (domain, index), reward in rewards.items():
+            path = run_dir / "traces" / condition / domain / f"q{index:03d}" / "task_outcome.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"domain": domain, "instance_index": index, "reward": reward}), encoding="utf-8")
+    (run_dir / "run_manifest.json").write_text(json.dumps({
+        "requested_task_ids": [f"{domain}:q{index:03d}" for domain in ("sales_prediction", "web_research") for index in (0, 1)],
+        "extra": {"phases": "stateless,stateful_noevo,stateful_evo"}}), encoding="utf-8")
+
+    results = run_clb.collect_results(run_dir)
+    baseline, memory, evolution = (results["conditions"][name] for name in ("stateless", "stateful_noevo", "stateful_evo"))
+    assert (baseline["n_assigned"], baseline["n_outcomes"], baseline["mean_reward"]) == (4, 2, 0.25)
+    assert baseline["mean_reward_of_scored"] == 0.5
+    assert (memory["n_assigned"], memory["mean_reward"], memory["mean_reward_of_scored"]) == (5, 0.4, 1.0)
+    assert (evolution["n_assigned"], evolution["n_scored"], evolution["mean_reward"]) == (4, 0, None)
+    # Both conditions were assigned the same four questions; the one only a single condition met is no difference.
+    assert (results["memory_effect"], results["evolution_effect"]) == (0.0, None)
+
+
+# ------------------------------------------------ the adapter's own check of its servers
+#
+# The external runner starts the servers and sends the tasks, so a tracked adapter patch carries this
+# run's settings and tool list to them. The saved adapter source is patched by git and read, never
+# executed; the one module run here is what this repository's own patch adds.
+
+PATCHES = REPO_ROOT / "devtools" / "benchmarks" / "continual_learning" / "operator_patches"
+RUN_PROFILE = Path("devtools") / "benchmarks" / "common" / "run_profile.py"
+SEEN = {"schema": "ouroboros.benchmark.server_observation.v1", "available": True, "mismatches": [], "refuse": []}
+
+
+def _module_in(patch: str, filename: str) -> str:
+    """An adapter file that a tracked patch creates, whole."""
+    sections = ("\n" + (PATCHES / f"{patch}.patch").read_text(encoding="utf-8")).split("\ndiff --git ")[1:]
+    created = next(part for part in sections if part.splitlines()[0].endswith(f"/{filename}"))
+    assert "\nnew file mode" in created
+    return "".join(line[1:] + "\n" for line in created.splitlines()
+                   if line.startswith("+") and not line.startswith("+++"))
+
+
+def _saved_adapter(runner: Path, filename: str) -> None:
+    target = runner / run_clb.ADAPTER_REL / filename
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(_module_in("adapter_official_submission.v681", filename), encoding="utf-8", newline="\n")
+
+
+def _provable(tmp_path: Path) -> tuple[Path, Path]:
+    """The saved adapter source with the profile patch applied, and a clone that has the check it calls."""
+    runner, clone = _fake_runner(tmp_path), _fake_clone(tmp_path)
+    for filename in ("_launcher.py", "_docker_launcher.py", "docker/Dockerfile"):
+        _saved_adapter(runner, filename)
+    assert run_clb.adapter_patch_probe(runner)["patches"][run_clb.SERVER_PROFILE_PATCH] is False
+    for command in (["init", "-q"], ["apply", str(PATCHES / f"{run_clb.SERVER_PROFILE_PATCH}.patch")]):
+        subprocess.run(["git", *command], cwd=runner, check=True)
+    assert run_clb.adapter_patch_probe(runner)["patches"][run_clb.SERVER_PROFILE_PATCH] is True
+    (clone / RUN_PROFILE).write_text("# stub\n", encoding="utf-8")
+    return runner, clone
+
+
+def test_only_a_path_that_proves_its_server_may_launch(tmp_path):
+    runner, clone = _provable(tmp_path)
+
+    def blockers(path="standard", no_resume=True, evolution=False):
+        patches = run_clb.adapter_patch_probe(runner)["patches"]
+        args = SimpleNamespace(path=path, no_resume=no_resume, evolution=evolution)
+        return list(run_clb.launch_blockers(args, patches, clone))
+
+    assert blockers() == []
+    assert blockers(no_resume=False) == ["conversation_resume_not_supported"]
+    assert blockers(path="bridge") == ["bridge_transport_not_installed"]
+    assert blockers(evolution=True) == []  # an experiment of its own, named in its records
+    _saved_adapter(runner, "_launcher.py")  # one module short is not applied, whichever engine runs
+    (clone / RUN_PROFILE).unlink()
+    assert blockers() == ["adapter_without_server_profile_patch", "clone_without_run_profile"]
+
+
+def test_a_launch_that_cannot_prove_its_server_starts_nothing(tmp_path, monkeypatch, capsys):
+    """The default flags on an unpatched adapter: refused with a durable record, while the dry run still plans."""
+    monkeypatch.setattr(run_clb, "repo_provenance", lambda _repo: {})
+    monkeypatch.setattr(run_clb, "subprocess", None)  # starting anything would raise
+    argv = ["--runner-path", str(_fake_runner(tmp_path)), "--ouroboros-clone", str(_fake_clone(tmp_path)),
+            "--allow-dirty-seed", "--out-dir"]
+    blockers = ["conversation_resume_not_supported", "adapter_without_server_profile_patch", "clone_without_run_profile"]
+
+    with pytest.raises(SystemExit) as refused:
+        run_clb.main([*argv, str(tmp_path / "real")])
+    assert str(refused.value).startswith("[clb] nothing was started: ")
+    assert all(f"{reason}: " in str(refused.value) for reason in blockers)
+    manifest = json.loads((tmp_path / "real" / "run_manifest.json").read_text(encoding="utf-8"))
+    assert (manifest["extra"]["outcome"], manifest["extra"]["exit_code"]) == ("refused", 1)
+    assert manifest["extra"]["refusal"]["blockers"] == list(manifest["extra"]["launch_blockers"]) == blockers
+    assert manifest["server_observation"]["servers"] == {}
+
+    assert run_clb.main([*argv, str(tmp_path / "dry"), "--dry-run"]) == 0
+    assert list(json.loads(capsys.readouterr().out)["launch_blockers"]) == blockers
+
+
+@pytest.mark.parametrize("engine, seen, code, outcome, reason", [
+    ("--docker", SEEN, 0, "completed", ""),
+    ("--no-docker", SEEN, 0, "completed", ""),
+    ("--evolution", SEEN, 0, "completed", ""),
+    ("--no-docker", {**SEEN, "mismatches": [{"key": "MCP_ENABLED"}], "refuse": ["MCP_ENABLED", "web:mcp_servers"]},
+     1, "refused", "served_settings_mismatch"),
+    ("--docker", None, 1, "refused", "server_not_observed"),
+])
+def test_a_provable_launch_carries_the_profile_and_reports_what_was_served(
+        tmp_path, monkeypatch, engine, seen, code, outcome, reason):
+    """The runner exits 0 every time: only the adapter's record says whether its server could be used.
+
+    The folder already holds a finished launch, whose server record and answers are not this one's."""
+    runner, clone = _provable(tmp_path)
+    requested, started = tmp_path / "run", []
+    answer = {"domain": "database_exploration", "instance_index": 0, "reward": 1.0, "success": True}
+    earlier = {requested / name: json.dumps(text) for name, text in {
+        "runner_state/obo_clbench_1/server_observation.json": {**SEEN, "refuse": ["OLD_LAUNCH_REFUSAL"]},
+        "traces/stateless/database_exploration/q000/task_outcome.json": answer, "run_manifest.json": {}}.items()}
+    for path, text in earlier.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_MODEL", "ambient/other-model")
+
+    def runner_finishes(argv, *, cwd, env):
+        started.append(env)
+        saved = json.loads((Path(env["CLBENCH_RUN_SETTINGS"]).parent / "run_manifest.json").read_text(encoding="utf-8"))
+        # A launch killed from here on still says what it started, and claims nothing about its servers.
+        assert (saved["extra"]["outcome"], saved["official_command"]) == ("running", argv)
+        assert saved["extra"]["fidelity"] and saved["settings_source"]["deviations"]
+        assert saved["server_observation"]["reason"] != "no server was started"
+        root = Path(env["OUROBOROS_BENCH_RUNS_ROOT"]) / "obo_clbench_1"
+        root.mkdir(parents=True)
+        if seen:
+            (root / "server_observation.json").write_text(json.dumps(seen), encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(run_clb, "repo_provenance", lambda _repo: {})
+    monkeypatch.setattr(run_clb, "subprocess", SimpleNamespace(run=runner_finishes))
+    assert run_clb.main(["--runner-path", str(runner), "--ouroboros-clone", str(clone), "--allow-dirty-seed",
+                         "--no-resume", engine, "--out-dir", str(requested)]) == code
+    [env], [out] = started, list(requested.glob("attempt_*"))
+    settings = json.loads(Path(env["CLBENCH_RUN_SETTINGS"]).read_text(encoding="utf-8"))
+    assert all(settings[key] == value for key, (value, _why) in run_profile.no_web_deviations().items())
+    assert set(run_profile.NO_WEB_TOOLS) <= set(env[run_clb.DISABLED_TOOLS_KEY].split(","))
+    # The check reads the file beside these exports and a container never gets them: both mean one profile.
+    assert run_profile.expected_values(settings, env) == run_profile.expected_values(settings, {})
+
+    manifest = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))
+    served, extra = manifest["server_observation"], manifest["extra"]
+    assert (extra["outcome"], extra["exit_code"], extra.get("refusal", {}).get("reason", "")) == (outcome, code, reason)
+    assert (served["available"], served["refuse"]) == ((True, seen["refuse"]) if seen else (False, ["server_not_observed"]))
+    assert served["mismatches"] == [row["key"] for row in (seen or SEEN)["mismatches"]]
+    fidelity = extra["fidelity"]
+    assert fidelity["declared_only_pinned_adapter_gap"] == fidelity["exported_but_not_confirmed"] == {}
+    name, sent = (("self_evolution", "sent with every benchmark task") if engine == "--evolution"
+                  else ("memory", "sent with every task"))
+    assert sent in fidelity["enforced_via_operator_patch"][run_clb.DISABLED_TOOLS_KEY]["status"]
+    assert "ambient/other-model" not in json.dumps(manifest["model_slots"])
+    results = json.loads((out / "results.json").read_text(encoding="utf-8"))  # collected either way
+    assert extra["experiment"]["name"] == results["experiment"]["name"] == name
+    assert extra["requested_out_dir"] == str(requested) and "OLD_LAUNCH_REFUSAL" not in json.dumps(manifest)
+    assert not any(row.get("mean_reward") for row in results["conditions"].values())
+    assert {path: path.read_text(encoding="utf-8") for path in earlier} == earlier
+    assert run_clb.main(["--collect-only", str(requested)]) == 0  # the earlier folder is still readable
+    assert json.loads((requested / "results.json").read_text(encoding="utf-8"))["conditions"]["stateless"]["mean_reward"] == 1.0
+
+
+def test_patched_engine_keeps_environment_connections_intact(tmp_path, monkeypatch):
+    runner, _ = _provable(tmp_path)
+    helper = {}
+    exec((runner / run_clb.ADAPTER_REL / "_run_profile.py").read_text(), helper)
+    env = {"GIGACHAT_USER": "fixture-account", "GIGACHAT_PASSWORD": "fixture-password",
+           "GIGACHAT_BASE_URL": "https://giga.invalid/v1", "GIGACHAT_SCOPE": "GIGACHAT_API_CORP",
+           "MINIMAX_REGION": "cn_zh", "MINIMAX_API_KEY": "fixture-cn",
+           "ZAI_PLAN": "coding", "ZAI_API_KEY": "fixture-coding",
+           "OPENAI_BASE_URL": "https://saved.invalid/v1", "OPENAI_API_KEY": "fixture-key"}
+    template = {key: "  " for key in env}
+    source = tmp_path / "_run_settings.json"
+    rendered = run_clb.render_run_settings(source, tmp_path, solve_model="minimax::model", evolution=False,
+                                           total_budget=1.0, template=template)
+    monkeypatch.setattr(os, "environ", {**env, "CLBENCH_RUN_SETTINGS": str(source)})
+    for document in (rendered, {**rendered, **template}):  # launcher and hand-exported profile
+        source.write_text(json.dumps(document))
+        settings = helper["run_settings"](SimpleNamespace(_run_root=tmp_path), {"OUROBOROS_POST_TASK_EVOLUTION": "false"})
+        assert not settings.keys() & env.keys()
+        assert env.items() <= run_profile.expected_view(settings, env).items()
+    source.write_text(json.dumps({**rendered, "MINIMAX_REGION": "global_en"}))
+    with pytest.raises(ValueError, match="conflicts"):
+        helper["run_settings"](SimpleNamespace(_run_root=tmp_path), {"OUROBOROS_POST_TASK_EVOLUTION": "false"})
+
+
+def test_both_patched_engines_check_their_server_before_the_first_submission(tmp_path):
+    runner, _clone = _provable(tmp_path)
+    for filename, up, send in (("_launcher.py", "self._server.start(", "self._submit("),
+                               ("_docker_launcher.py", "self._attest_runtime(clone)", "self._server.submit(")):
+        source = (runner / run_clb.ADAPTER_REL / filename).read_text(encoding="utf-8")
+        steps = [source.index(step) for step in (up, "_run_profile.confirm_server(self", "self._started = True", send)]
+        assert steps == sorted(steps), filename
+    # Only a direct run-all still takes the engine's own default budget; the run's file keeps the one it names.
+    [budget] = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.If) and "TOTAL_BUDGET" in ast.unparse(node)
+                and "profile_requested" in ast.unparse(node.test)]
+    assert source.count('cfg["TOTAL_BUDGET"] =') == 1
+    for named, kept in ((True, 60.0), (False, 25.0)):
+        cfg = {"TOTAL_BUDGET": 60.0}
+        exec(compile(ast.Module([budget], []), "<docker launcher>", "exec"), {
+            "cfg": cfg, "os": SimpleNamespace(environ={}), "_run_profile": SimpleNamespace(profile_requested=lambda named=named: named)})
+        assert cfg == {"TOTAL_BUDGET": kept}
+
+
+@pytest.mark.parametrize("answer", [
+    SEEN, {**SEEN, "refuse": ["web:mcp_servers"]}, {**SEEN, "available": False, "refuse": ["server_not_observed"]},
+    OSError("no interpreter")], ids=["served", "refused", "unread", "not_run"])
+def test_the_adapter_starts_on_the_runs_file_and_sends_no_task_unless_it_is_served(tmp_path, monkeypatch, answer):
+    """The added module against this repository's own ``run_profile observe``; only the server is made up."""
+    helper: dict = {}
+    exec(compile(_module_in(run_clb.SERVER_PROFILE_PATCH, "_run_profile.py"), "<clb_server_profile>", "exec"), helper)
+    root, closed, asked = tmp_path / "obo_clbench_1", [], {}
+    (root / "data").mkdir(parents=True)
+    engine = SimpleNamespace(_run_root=root, _data_root=root / "data", repo=tmp_path, close=lambda: closed.append(True),
+                             _server=SimpleNamespace(base_url="http://127.0.0.1:8899"))
+    overrides = {"OUROBOROS_POST_TASK_EVOLUTION": "false", "OUROBOROS_POST_TASK_EVOLUTION_CADENCE": "llm",
+                 "OUROBOROS_SERVER_PORT": "8899", "OUROBOROS_SAFETY_MODE": "full"}
+    monkeypatch.delenv("CLBENCH_RUN_SETTINGS", raising=False)
+    assert helper["run_settings"](engine, overrides) == {}  # no launcher: the adapter chooses, as before
+    helper["confirm_server"](engine, launch_env={})
+
+    run_file = tmp_path / "_run_settings.json"
+    run_file.write_text(json.dumps({
+        "OUROBOROS_SAFETY_MODE": "light", "OUROBOROS_POST_TASK_EVOLUTION": "true",
+        "OUROBOROS_POST_TASK_EVOLUTION_CADENCE": "every_n:1", run_clb.DISABLED_TOOLS_KEY: ["web_search"],
+        "OPENROUTER_API_KEY": "", "OPENAI_API_KEY": "", "GIGACHAT_CREDENTIALS": "", "GIGACHAT_PASSWORD": None}), encoding="utf-8")
+    monkeypatch.setenv("CLBENCH_RUN_SETTINGS", str(run_file))
+    monkeypatch.setenv(run_clb.DISABLED_TOOLS_KEY, "web_search,browse_page")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "FAKE-key")
+    planned = {"OUROBOROS_SAFETY_MODE": "light", "OUROBOROS_POST_TASK_EVOLUTION_CADENCE": "every_n:1",  # the run's
+               "OUROBOROS_POST_TASK_EVOLUTION": "false", "OUROBOROS_SERVER_PORT": "8899"}  # this condition's, the engine's
+    assert helper["run_settings"](engine, overrides) == planned  # the key stays in the environment
+    assert json.loads((root / "planned_settings.json").read_text(encoding="utf-8")) == planned
+    assert helper["withheld_tools"]() == ["web_search", "browse_page"]
+    monkeypatch.setenv("CLB_PASSED_BY_NAME", "host value")
+    assert helper["launch_environment"](["-e", "A=1=2", "-e", "CLB_PASSED_BY_NAME", "-e", "CLB_NOT_SET", "-e", "B="]) == {
+        "A": "1=2", "CLB_PASSED_BY_NAME": "host value", "B": ""}
+
+    def observe(url, **kwargs):
+        asked.update(kwargs, url=url)
+        return dict(answer)
+
+    def run_check(command, *, cwd, env, **_kwargs):
+        if isinstance(answer, OSError):
+            raise answer
+        assert (command[1:3], cwd) == (["-m", "devtools.benchmarks.common.run_profile"], str(engine.repo))
+        with monkeypatch.context() as patch:
+            patch.delenv("OUROBOROS_MAX_WORKERS", raising=False)
+            for key, value in env.items():
+                patch.setenv(key, value)
+            return SimpleNamespace(returncode=run_profile.main(command[3:]), stderr="refused\n")
+
+    monkeypatch.setattr(run_profile, "observe_server", observe)
+    helper["subprocess"] = SimpleNamespace(run=run_check, SubprocessError=subprocess.SubprocessError)
+    if answer != SEEN:
+        with pytest.raises(RuntimeError, match="no task was sent"):
+            helper["confirm_server"](engine, launch_env={}, same_host=True)
+        assert closed == [True]
+        return
+    monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "99")  # unrelated launcher env
+    helper["confirm_server"](engine, launch_env={"OUROBOROS_MAX_WORKERS": "3"}, same_host=True)
+    assert (asked["url"], asked["data_root"], asked["skills_root"]) == ("http://127.0.0.1:8899", root / "data", root / "data")
+    assert (asked["no_web"], asked["expected"]["OUROBOROS_SAFETY_MODE"]) == ("web_search,browse_page", "light")
+    assert json.loads((root / "server_observation.json").read_text(encoding="utf-8")) == SEEN
+    assert int(asked["expected"]["OUROBOROS_MAX_WORKERS"]) == 3
+    helper["confirm_server"](engine, launch_env={"OUROBOROS_MAX_WORKERS": "7"})
+    assert asked["data_root"] is None and not closed  # a container names its data root by its own path
+    assert int(asked["expected"]["OUROBOROS_MAX_WORKERS"]) == 7
+    helper["confirm_server"](engine, launch_env={})
+    assert asked["expected"]["OUROBOROS_MAX_WORKERS"] == run_profile.expected_values(planned)["OUROBOROS_MAX_WORKERS"]

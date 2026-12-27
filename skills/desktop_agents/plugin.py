@@ -172,12 +172,14 @@ def register(api: Any) -> None:
         """The host's return door for this exact send's later answer (``POST /late_result``)."""
         return host("/late_result", report)
 
-    def origin(record: dict) -> str:
+    def origin(record: dict, *, room_matches=None) -> str:
         """Would the work that sent a letter still take its answer? The host's one reading, as a later report of the
-        same send is read: '' yes, 'held' (Pause, another hold, anything unreadable), 'gone'."""
+        same send is read: '' yes, 'busy' (store), 'held' (Pause or unreadable), 'gone'."""
         from ouroboros.extension_late_result import letter_source_state
-        return letter_source_state(data_dir, str(record.get("call_ref") or ""),
-                                   str(record.get("origin_task_id") or "")) if data_dir else "held"
+        if not data_dir:
+            return "held"
+        return letter_source_state(data_dir, str(record.get("call_ref") or ""), str(record.get("origin_task_id") or ""),
+                                   distinguish_busy=True, room_matches=room_matches)
 
     def room(task_id: str) -> dict:
         """The host's current placement of a work (its open Project and that room's incarnation, or Main); ``{}``

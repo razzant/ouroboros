@@ -7,11 +7,13 @@ import socket
 import sys
 import tempfile
 import time
+import types
 import uuid
 from pathlib import Path
 from typing import Any
 
 import anyio
+import httpx
 import pytest
 
 
@@ -342,100 +344,140 @@ def test_gateway_response_requires_exact_marker_status_and_bounded_body() -> Non
     asyncio.run(scenario())
 
 
-def test_public_gateway_normal_success_never_calls_doh(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args: Any) -> None:
-            return None
-
-    class Tunnel:
-        returncode = None
-
-    async def success(*_args: Any, **_kwargs: Any) -> bool:
-        return True
-
-    async def forbidden(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
-        raise AssertionError("DoH must not run after a normal successful probe")
-
-    monkeypatch.setattr(gateway.httpx, "AsyncClient", lambda **_kwargs: Client())
-    monkeypatch.setattr(gateway, "_probe_gateway_normally", success)
-    monkeypatch.setattr(gateway, "_resolve_public_ipv4_via_doh", forbidden)
-    asyncio.run(
-        gateway.verify_public_gateway(
-            "https://fresh-name.trycloudflare.com/",
-            Tunnel(),
-            timeout_sec=1,
-        )
-    )
+_LINK = "fresh-name.trycloudflare.com"
+_EDGES = ["104.16.230.132", "104.16.231.132", "104.16.232.132", "104.16.233.132"]
+_HANGS = None
 
 
-def test_public_gateway_dns_failure_uses_doh_but_marker_failure_does_not(
-    monkeypatch: pytest.MonkeyPatch,
+def _answer(status: int = 200, *, marker: bool = False) -> httpx.Response:
+    return httpx.Response(status, headers={gateway.GATEWAY_MARKER_HEADER: "1"} if marker else {}, text="page")
+
+
+def _dns(*edges: str) -> httpx.Response:
+    """Cloudflare's DNS answer for the link: its addresses, or a strict NXDOMAIN without any."""
+    packet = {"Status": 0 if edges else 3, "TC": False, "Question": [{"name": _LINK, "type": 1}],
+              "Answer": [{"name": _LINK, "type": 1, "data": edge} for edge in edges]}
+    return httpx.Response(200, headers={"content-type": "application/dns-json"}, json=packet)
+
+
+def _lookup_failure() -> httpx.ConnectError:
+    error = httpx.ConnectError("lookup failed")
+    error.__cause__ = socket.gaierror("no address")
+    return error
+
+
+@pytest.mark.parametrize(("link", "slower", "outcome", "asked"), [
+    pytest.param(_answer(marker=True), {}, "READY", 1, id="marker"),
+    pytest.param(_answer(), {}, "UNHEALTHY_RESPONSE", 1, id="unmarked"),
+    pytest.param(httpx.ConnectError("refused"), {}, "OBSERVER_UNAVAILABLE", 1, id="refused"),
+    pytest.param(httpx.ConnectTimeout("slow"),
+                 {"1.1.1.1": _dns(_EDGES[0]), _EDGES[0]: httpx.ConnectError("certificate verify failed")},
+                 "OBSERVER_UNAVAILABLE", 3, id="certificate-error-on-recovery"),
+    pytest.param(_lookup_failure(),
+                 {"1.1.1.1": _dns(*_EDGES[:2]), _EDGES[0]: _answer(530), _EDGES[1]: _answer(marker=True)},
+                 "READY", 4, id="dns-failure"),
+    pytest.param(httpx.ConnectTimeout("slow"), {"1.1.1.1": _dns(_EDGES[0]), _EDGES[0]: _answer(marker=True)},
+                 "READY", 3, id="httpx-timeout"),
+    pytest.param(_HANGS, {"1.1.1.1": (6.0, _dns(_EDGES[0])), _EDGES[0]: (6.58, _answer(marker=True))},
+                 "READY", 3, id="asyncio-timeout-then-the-reported-12.58-s"),
+    pytest.param(_HANGS, {"1.1.1.1": (12.0, _dns(_EDGES[0])), _EDGES[0]: (12.0, _answer(marker=True))},
+                 "OBSERVER_UNAVAILABLE", 3, id="dns-spends-the-same-20-s"),
+    pytest.param(httpx.ReadTimeout("slow"), {"1.1.1.1": _dns()}, "HOST_ABSENT", 2, id="name-absent"),
+    pytest.param(httpx.ReadTimeout("slow"), {"1.1.1.1": _dns(*_EDGES), _EDGES[1]: _answer(530)},
+                 "UNHEALTHY_RESPONSE", 6, id="unmarked-kept-at-the-limit"),
+    pytest.param(httpx.ReadTimeout("slow"), {"1.1.1.1": _dns(*_EDGES)},
+                 "OBSERVER_UNAVAILABLE", 6, id="nobody-answers"),
+])
+def test_only_a_timeout_or_dns_failure_earns_the_one_slower_pass(
+    monkeypatch: pytest.MonkeyPatch, link: Any, slower: dict[str, Any], outcome: str, asked: int,
 ) -> None:
-    class Client:
-        async def __aenter__(self):
-            return self
+    """The real HTTP path and limits over scripted hosts, on a clock that only the loop moves; a host without a
+    script never answers, one with a number answers after that many seconds."""
+    hosts: list[str] = []
 
-        async def __aexit__(self, *_args: Any) -> None:
-            return None
+    async def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        answer = {_LINK: link, **slower}.get(request.url.host, _HANGS)
+        delay, answer = answer if isinstance(answer, tuple) else (0.0, answer)
+        await (asyncio.Event().wait() if answer is _HANGS else asyncio.sleep(delay))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
-    class Tunnel:
-        returncode = None
+    async def scenario() -> tuple[str, float]:
+        loop = asyncio.get_running_loop()
+        now = began = loop.time()
 
-    doh_calls: list[str] = []
-    direct_calls: list[str] = []
+        async def tick() -> None:
+            nonlocal now
+            while True:
+                now += 0.01
+                await asyncio.sleep(0)
 
-    async def dns_failure(*_args: Any, **_kwargs: Any) -> bool:
-        request = gateway.httpx.Request("GET", "https://fresh-name.trycloudflare.com/")
-        try:
-            raise socket.gaierror(8, "name unavailable")
-        except socket.gaierror as exc:
-            raise gateway.httpx.ConnectError("dns failed", request=request) from exc
+        monkeypatch.setattr(loop, "time", lambda: now)
+        clock = asyncio.create_task(tick())
+        seen = await gateway.probe_public_gateway_once(f"https://{_LINK}/", types.SimpleNamespace(returncode=None))
+        clock.cancel()
+        return seen.name, now - began
 
-    async def resolve(host: str, **_kwargs: Any) -> tuple[str, ...]:
-        doh_calls.append(host)
-        return "104.16.230.132", "104.16.231.132"
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    seen, spent = asyncio.run(scenario())
+    assert (seen, hosts) == (outcome, [_LINK, "1.1.1.1", *_EDGES][:asked])
+    assert spent < 25, "a check outlived its two limits, 4 s and 20 s"
 
-    async def direct(_host: str, address: str, **_kwargs: Any) -> bool:
-        direct_calls.append(address)
-        return address.endswith("231.132")
 
-    monkeypatch.setattr(gateway.httpx, "AsyncClient", lambda **_kwargs: Client())
-    monkeypatch.setattr(gateway, "_probe_gateway_normally", dns_failure)
-    monkeypatch.setattr(gateway, "_resolve_public_ipv4_via_doh", resolve)
-    monkeypatch.setattr(gateway, "_probe_gateway_via_ipv4", direct)
-    asyncio.run(
-        gateway.verify_public_gateway(
-            "https://fresh-name.trycloudflare.com/",
-            Tunnel(),
-            timeout_sec=1,
-        )
-    )
-    assert doh_calls == ["fresh-name.trycloudflare.com"]
-    assert direct_calls == ["104.16.230.132", "104.16.231.132"]
+@pytest.mark.parametrize(("ending", "expected"), [
+    ("marker", gateway.PublicProbeOutcome.READY),
+    ("exit_during_dns", gateway.PublicProbeOutcome.TUNNEL_EXITED),
+    ("tunnel_exit", gateway.PublicProbeOutcome.TUNNEL_EXITED),
+    ("stop", gateway.ShutdownRequested),
+    ("cancel", asyncio.CancelledError),
+    ("error", LookupError),
+])
+def test_the_slower_pass_asks_every_address_at_once_and_leaves_no_task_behind(
+    monkeypatch: pytest.MonkeyPatch, ending: str, expected: Any,
+) -> None:
+    async def scenario() -> None:
+        tunnel, stop = types.SimpleNamespace(returncode=None), asyncio.Event()
+        waiting: set[str] = set()
+        all_waiting, answer = asyncio.Event(), asyncio.Event()
 
-    doh_calls.clear()
+        async def quick(*_args: Any, **_kwargs: Any) -> bool:
+            raise httpx.ConnectTimeout("slow")
 
-    async def marker_failure(*_args: Any, **_kwargs: Any) -> bool:
-        return False
+        async def resolve(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
+            if ending == "exit_during_dns":
+                tunnel.returncode = 0
+            return tuple(_EDGES)
 
-    async def forbidden_resolve(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
-        doh_calls.append("unexpected")
-        return ("104.16.230.132",)
+        async def direct(_host: str, address: str, **_kwargs: Any) -> bool:
+            assert ending != "exit_during_dns", "asked an address after the tunnel exited"
+            waiting.add(address)
+            if len(waiting) == len(_EDGES):
+                all_waiting.set()
+            try:
+                await (answer if address == _EDGES[-1] else asyncio.Event()).wait()
+                if ending == "error":
+                    raise LookupError("not a failure to observe")
+                return True
+            finally:
+                waiting.discard(address)
 
-    monkeypatch.setattr(gateway, "_probe_gateway_normally", marker_failure)
-    monkeypatch.setattr(gateway, "_resolve_public_ipv4_via_doh", forbidden_resolve)
-    with pytest.raises(gateway.PublicGatewayError, match="did not reach"):
-        asyncio.run(
-            gateway.verify_public_gateway(
-                "https://fresh-name.trycloudflare.com/",
-                Tunnel(),
-                timeout_sec=0.02,
-            )
-        )
-    assert doh_calls == []
+        monkeypatch.setattr(gateway, "_probe_gateway_normally", quick)
+        monkeypatch.setattr(gateway, "_resolve_public_ipv4_via_doh", resolve)
+        monkeypatch.setattr(gateway, "_probe_gateway_via_ipv4", direct)
+        probe = asyncio.create_task(gateway.probe_public_gateway_once(f"https://{_LINK}/", tunnel, stop_event=stop))
+        if ending != "exit_during_dns":
+            await asyncio.wait_for(all_waiting.wait(), timeout=5)
+            if ending == "tunnel_exit":
+                tunnel.returncode = 1
+            {"stop": stop.set, "cancel": probe.cancel}.get(ending, answer.set)()
+        result, = await asyncio.wait_for(asyncio.gather(probe, return_exceptions=True), timeout=1)
+        assert result is expected or type(result) is expected
+        assert not waiting and asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(scenario())
 
 
 def test_probe_once_splits_confirmed_absence_from_observer_failure(
@@ -528,53 +570,6 @@ def test_is_dns_resolution_error_reads_the_installed_client_pair(
     asyncio.run(scenario())
 
 
-def test_public_gateway_retries_doh_after_initial_dns_propagation_miss(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args: Any) -> None:
-            return None
-
-    class Tunnel:
-        returncode = None
-
-    attempts = 0
-
-    async def dns_failure(*_args: Any, **_kwargs: Any) -> bool:
-        request = gateway.httpx.Request("GET", "https://fresh-name.trycloudflare.com/")
-        try:
-            raise socket.gaierror(8, "name unavailable")
-        except socket.gaierror as exc:
-            raise gateway.httpx.ConnectError("dns failed", request=request) from exc
-
-    async def resolve(_host: str, **_kwargs: Any) -> tuple[str, ...]:
-        nonlocal attempts
-        attempts += 1
-        if attempts < 3:
-            raise gateway._PublicProbeError("record not propagated")
-        return ("104.16.230.132",)
-
-    async def direct(*_args: Any, **_kwargs: Any) -> bool:
-        return True
-
-    monkeypatch.setattr(gateway.httpx, "AsyncClient", lambda **_kwargs: Client())
-    monkeypatch.setattr(gateway, "_probe_gateway_normally", dns_failure)
-    monkeypatch.setattr(gateway, "_resolve_public_ipv4_via_doh", resolve)
-    monkeypatch.setattr(gateway, "_probe_gateway_via_ipv4", direct)
-    monkeypatch.setattr(gateway, "_DOH_RETRY_INTERVAL_SEC", 0.01)
-    asyncio.run(
-        gateway.verify_public_gateway(
-            "https://fresh-name.trycloudflare.com/",
-            Tunnel(),
-            timeout_sec=2,
-        )
-    )
-    assert attempts == 3
-
-
 def test_public_gateway_stop_cancels_active_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     class Client:
         async def __aenter__(self):
@@ -600,10 +595,9 @@ def test_public_gateway_stop_cancels_active_probe(monkeypatch: pytest.MonkeyPatc
         monkeypatch.setattr(gateway.httpx, "AsyncClient", lambda **_kwargs: Client())
         monkeypatch.setattr(gateway, "_probe_gateway_normally", slow_probe)
         task = asyncio.create_task(
-            gateway.verify_public_gateway(
+            gateway.probe_public_gateway_once(
                 "https://fresh-name.trycloudflare.com/",
                 Tunnel(),
-                timeout_sec=5,
                 stop_event=stop,
             )
         )
@@ -675,7 +669,8 @@ def test_legacy_lifecycle_ordering(
             events.append("owner_verified")
             return "@bot"
 
-        async def install(self, url: str, text: str) -> bool:
+        async def install(self, url: str, text: str, *, before_mutation: Any) -> bool:
+            before_mutation()
             events.append(("menu_install", url, text))
             return True
 
@@ -740,10 +735,11 @@ def test_legacy_lifecycle_ordering(
         return companion.PublicProbeOutcome.READY
 
     async def fake_monitor(
-        _url: str,
+        url: str,
         _tunnel: FakeTunnel,
         context: companion._GenerationContext,
     ) -> tuple[Any, bool]:
+        assert context.sidecar.public_url == url  # what tells a generation that its address was withdrawn
         events.append("ready_monitor")
         context.stop_event.set()
         return companion._GenerationResult.RECONNECT, False

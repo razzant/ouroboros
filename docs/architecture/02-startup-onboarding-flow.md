@@ -8,13 +8,13 @@ I read my boot path before I change launch, onboarding or first settings, becaus
 
 1. **The launcher**, the desktop app around the server, prepares Git, Python and my checkout, may hand over to newer code of itself and starts the server.
 2. **The server** answers first and does the rest in the background.
-3. **The supervisor**, a thread in the server, starts once a model provider is configured. It brings the checkout into order, which as a rule resets the tree ("Rescue and dependency sync"), reads the saved queue, starts the workers, resumes what may be resumed and starts Consciousness.
+3. **The supervisor**, a thread in the server, starts once a model provider is configured. It brings the checkout into order, which as a rule resets the tree ("Rescue and dependency sync"), reads the saved queue, starts the workers, resumes what may be resumed and starts Consciousness if it was on.
 
 If neither the system's Git nor the bundled one runs, a page tells my human how to install one and installs nothing.
 
-**The first server** may take any time to answer while it lives, because stores may have to be imported first. If it fails before it answers, the page Startup Failed names the logs (`launcher.log`, `agent_stdout.log`) and, if it can, shows the last output with secrets masked; my human repairs the cause and reopens the app. **A later server** that ends unasked is started again. At the fifth such end within 120 seconds the launcher stops trying and shows the page of a stopped server. A restart I asked for (exit code 42) does not count.
+**The first server** may take any time to answer while it lives. If it fails before it answers, the page Startup Failed names the logs (`launcher.log`, `agent_stdout.log`) and, if it can, shows the last output; my human repairs the cause and reopens the app. **A later server** that ends unasked is started again. At the fifth such end within 120 seconds the launcher stops trying and shows the page of a stopped server. A restart I asked for (exit code 42) does not count.
 
-**When Setup is due,** the launcher opens `/onboarding`, the wizard of a first start. Neither the start nor opening Setup writes `settings.json`, because its absence marks a new installation. A new access mode needs a new server: after Setup in its window the launcher starts one; in a browser the page asks once for the restart of a first setup, and on an installation in use my human is told to restart.
+**When Setup is due,** the launcher opens `/onboarding`, the wizard of a first start. Neither the start nor opening Setup creates `settings.json`, because its absence marks a new installation. A new access mode needs a new server: after Setup in its window the launcher starts one; in a browser the page asks once for the restart of a first setup, and on an installation in use my human is told to restart.
 
 Code: `launcher.py`, `launcher_readiness.py`, `launcher_bootstrap.py` (who may start), `git_selection.py`, `desktop_renderer.py` (when the page's process dies on Linux).
 
@@ -34,7 +34,7 @@ Code: `server.py`, `server_liveness.py`, `server_boot.py`, `gateway/health_contr
 
 After an update the new code has to prove itself before it stays (DEVELOPMENT §7). It is rolled back at the second start in which it does not get ready. A merge with conflicts goes to the **resolver**, a task of mine, once a model provider is set up; the update is rolled back at the fourth start in a row that finds it no further along. A start under a Pause, or one that puts the check off (`boot_deferred`), does not count. When the state of the merge cannot be read, nothing is rolled back or counted, and the next start tries again.
 
-My human ends that wait with Stop or by withdrawing the update. If they stopped the resolver before it could be queued again, the update is rolled back, and the resolver's edits stay in the rescue. A rollback needs no model, so an installation without access can still go back.
+My human ends the wait for the resolver with Stop or by withdrawing the update. If they stopped the resolver before it could be queued again, the update is rolled back, and the resolver's edits stay in the rescue. A rollback needs no model, so an installation without access can still go back.
 
 Before an emergency rollback the resolver's edits are rescued once more. Neither a gap in that copy nor a danger to ignored files stops the rollback, because the way back to working code must stay open; it then deletes the untracked files that the copy left out.
 
@@ -42,11 +42,11 @@ Code: `server_boot.py`, `gateway/update_progress.py`, `supervisor/update_merge.p
 
 ### Onboarding wizard and completion
 
-Setup is the page `/onboarding` (CLIENT_CONTRACT §2 and §4). My human can sign in to a subscription there. The **preview** proposes models, helpers and reviewers for the draft, says which costs the spending limits cannot count, and saves nothing.
+Setup is the page `/onboarding` (CLIENT_CONTRACT §2 and §4). My human can sign in to a subscription there. The **preview** proposes models, helpers and reviewers for the draft and saves nothing.
 
 **A key typed in Setup** is tried with its provider before Continue. Only a key that the provider calls invalid stops my human; after any other answer, or none, they go on. A key that this installation sends to an address of its own is not tried, because Setup does not show that address.
 
-**Finish** (`POST /api/onboarding/complete`) saves in one write the checked form, the access mode for the next start, the proposed helpers and the fact that Setup is complete. Values in force but never saved may belong to this launch alone, so it leaves them out, except the built-in keys the form shows. If the settings, the connections or the source of a ticked skill have changed meanwhile, it saves nothing. When a step after the write fails, the answer says that the settings are saved and names the step. After a timeout the button Check status tells what became of the attempt.
+**Finish** (`POST /api/onboarding/complete`) saves in one write the checked form, the access mode for the next start, the proposed helpers and the fact that Setup is complete. Values in force but never saved may belong to this launch alone, so it leaves them out, except those the form shows. If something Setup checks, such as the connections, the saved helpers or the source of a ticked skill, has changed since it was read, it saves nothing; other values of the form replace what was saved meanwhile. When a step after the write fails, the answer says that the settings are saved and names the step. After a timeout the button Check status tells what became of the attempt.
 
 **A first meeting:** when Finish has created a new installation, I write to my human first, in Main, at most once.
 
@@ -56,7 +56,7 @@ Code: `gateway/onboarding.py`, `gateway/onboarding_host.py`, `gateway/secret_row
 
 From the subscriptions my human has connected, a **preset** proposes models and helpers, reviewers among them. Finish applies it only on a first installation without settings or a ready provider, so it never replaces helpers that somebody has chosen. An account counts when it is a subscription, switched on and verified, whatever its quota, because a spent window comes back.
 
-Each connected coding agent gives one helper, not tied to an account, with the first model on a preferred list that the live catalog offers. If it has none, Finish saves nothing, and Setup stays open until my human tries again or presses Skip agent defaults; without a saved list of helpers the reviewers then run on Main, if it can take them. Finish adds no reviewers once my human has confirmed that nobody shall review. A connection that only runs agents never gives me a Main.
+Each connected coding agent gives one helper, not tied to an account, with the first model on a preferred list that the live catalog offers. If it has none, Finish saves nothing, and Setup stays open until my human tries again or presses Skip agent defaults and then Finish; the reviewers then run on Main, if it can take them. If my human has confirmed an empty list of reviewers, Finish adds none, and Main reviews alone. A connection that only runs agents never gives me a Main.
 
 Code: `subscription_install_presets.py`, `gateway/onboarding.py`.
 
@@ -70,7 +70,7 @@ Main, Light and Fallbacks that nobody has set get a proposal at every read, so t
 - Main on a subscription: Light and Fallbacks take its defaults.
 - Otherwise the defaults of §7 count.
 
-Saved values win over the environment, even a blank or a route that cannot be reached; a blank Main still runs the shipped model. A proposal becomes a saved choice only through an edit in Settings, the wizard or Colab.
+Saved values win over the environment, even a blank or a route that cannot be reached; a blank Main still runs the shipped model. A proposal becomes a saved choice only through Settings, the wizard, Colab or `switch_model`.
 
 Code: `server_runtime.py`, `subscription_install_presets.py`.
 
@@ -78,7 +78,7 @@ Code: `server_runtime.py`, `subscription_install_presets.py`.
 
 **The seed** is the copy of a release that a packaged app carries, a Git bundle with a manifest (§8). Every start checks it; if that fails, the launcher ends and `launcher.log` names the reason. `ensure_managed_repo()` makes the checkout from it only when there is none.
 
-**A restart picks no code of its own.** It puts in place what was decided before: an approved commit of an official version (`supervisor/git_ops.checkout_and_reset`, §8) or a change of my body awaiting adoption. Only when my code cannot be imported does a start go back to my recovery point (`ouroboros-stable`) by itself. If pip fails under a launcher, the server starts all the same, because a computer without a network may already have its packages, but it confirms no update and no adoption.
+**A restart picks no code of its own.** It puts in place what was decided before: an approved commit of an official version (`supervisor/git_ops.checkout_and_reset`, §8) or a change of my body awaiting adoption. Only when my code cannot be imported does a start go back to my recovery point (`ouroboros-stable`) by itself. If pip fails under a launcher, the server starts all the same, because a computer without a network may already have its packages; a change of my body is adopted only if the server's own check of them passes.
 
 **The launcher hands over** to newer code of itself in the checkout, after a trial has imported it. A new download repairs what this cannot: an old launcher that cannot adopt newer code, or a macOS app without the signed entry that the newer code needs.
 
@@ -86,15 +86,15 @@ Code: `launcher_bootstrap.py`, `launcher.py`, `server.py`, `launcher_window_chro
 
 ### Built-in skills at boot
 
-A new installation gets the starter skills chosen in Setup that run on its system. An upgrade installs each new default once, without asking, and switches it on as soon as its review, permissions and packages allow it; what was switched off or removed stays so. When a built-in changes, the version in its manifest must rise, because only a new version makes a start replace the copies nobody edited; permissions carry over only if the new one asks for the same. An edited copy waits for my human's choice, unless it is so old that its original was never noted: then it can be replaced. The server, never the launcher, prepares the skills in the background of every start; what fails is tried again at the next (§13).
+A new installation gets the starter skills chosen in Setup, or the defaults without Setup, if they run on its system. An upgrade installs each new default once, without asking, and switches it on as soon as its review, permissions and packages allow it; what was switched off or removed stays so. When a built-in changes, the version in its manifest must rise, because only a new version makes a start replace the copies nobody edited; permissions carry over only if the new one asks for the same. An edited copy waits for my human's choice, unless it is so old that its original was never noted: then it can be replaced. The server, never the launcher, prepares the skills in the background of every start; what fails is tried again at the next (§13).
 
 Code: `skill_builtin.py`.
 
 ### Rescue and dependency sync
 
-**Unsaved edits.** In a checkout the launcher manages, an ordinary start copies them into a **rescue** and puts the tree back to the last commit of my local branch, so they live on only in the copy. Then it installs packages if something changed and tests the imports; a failed test leads back to `ouroboros-stable`, and my human is told. If that version cannot read my present stores, the start fails and points to Restore in Updates. While an update or an uncommitted change of Evolution (§6.13) is under way, the edits are copied but stay in the tree.
+**Unsaved edits.** In a checkout the launcher manages, an ordinary start copies them into a **rescue** and puts the tree back to the last commit of my local branch, so they live on only in the copy. Then it installs packages if something changed and tests the imports; a failed test leads back to `ouroboros-stable`, and my human is told. If that version cannot read my present stores, that version is not started, and the message points to Restore in Updates. While an update or an uncommitted change of Evolution (§6.13) is under way, the edits stay in the tree.
 
-**The rescue** lies in `archive/rescue/` in my data: `changes.diff` with all changes, the status, a stash if one can be made, and untracked files up to 200 files and 12 MB. If the changes or the untracked files cannot be copied whole, the reset is refused and the start goes on with the files as they are; my human is told until the files in the way are moved or committed. Only the way back from a failed update and setting up its merge anew go on in spite of a gap. Without a stash a staged version that differs from its file can be lost.
+**The rescue** lies in `archive/rescue/` in my data: `changes.diff` with the changes to tracked files, the status, and untracked files up to 200 files and 12 MB. A stash, if one can be made, stays in Git. If the changes or the untracked files cannot be copied whole, the reset is refused and the start goes on with the files as they are; my human is told until the files in the way are moved or committed. Only the way back from a failed update and setting up its merge anew go on in spite of a gap. Without a stash a staged version that differs from its file can be lost.
 
 **Ignored files** are in no rescue. A move of the checkout can overwrite them, or expose them when an ignore rule changes, so the host refuses a move that risks this or that it cannot judge, with the same two exceptions.
 
@@ -106,13 +106,13 @@ Code: `server.py`, `supervisor/git_ops_rescue.py`, `supervisor/git_ops_reset.py`
 
 ### Which checkout may be changed at a start
 
-A start may throw files away only when the launcher has marked its server so (`OUROBOROS_MANAGED_BY_LAUNCHER=1`) and the checkout is the one it manages. Everything else counts as a development checkout: a start from source resets nothing. Of the programs I start only my own workers may inherit this right. Before Git changes anything, the working folder and Git's own folder must prove that they belong together, because I could otherwise reset somebody else's project; without the proof the server still starts, and Updates says that nothing was checked. A second checkout needs a data folder of its own. Under a deployment policy there is no checkout, reset or fallback (DEPLOYMENT).
+An ordinary start may throw files away only when the launcher has marked its server so (`OUROBOROS_MANAGED_BY_LAUNCHER=1`) and the checkout is the one it manages. Everything else counts as a development checkout: a start from source resets nothing, unless an update or a Restore is still open. Of the programs I start only my own workers may inherit this right. Before Git changes anything, the working folder and Git's own folder must prove that they belong together, because I could otherwise reset somebody else's project; without the proof the server still starts, and Updates says that nothing was checked. A second checkout needs a data folder of its own. Under a deployment policy there is no checkout, reset or fallback (DEPLOYMENT).
 
 Code: `git_selection.py`, `launch_roots.py`.
 
 ### Interpreters
 
-A bare `python` in a command of a task is resolved once, before the rules look at it, so that the tool runs exactly what they have checked: for a reviewed skill the Python of its own packages, in a project that of its virtual environment, in a container or on another computer `python3`, elsewhere the server's own. Without a usable one the tool as a rule refuses the command. A bare `node` is looked for only after the rules have let the command through, because testing it runs it; the bundled one steps in when the `PATH` has none that works.
+A bare `python` in a command of a task is resolved once, before the rules look at it, so that the tool runs exactly what they have checked: for a reviewed skill the Python of its own packages, in a container or on another computer `python3`, in a project that of its virtual environment or else the one on the `PATH`, elsewhere the server's own. Without a usable one the tool as a rule refuses the command. A bare `node` is looked for only after the rules have let the command through, because testing it runs it; on this computer the bundled one steps in when the `PATH` has none that works.
 
 Code: `process_interpreters.py`, `server.py`.
 

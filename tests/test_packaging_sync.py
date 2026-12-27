@@ -401,7 +401,7 @@ def test_architecture_module_tree_lists_all_live_extension_http_endpoints():
     architecture = architecture_text(REPO)
 
     # Module map entry for ``gateway/extensions.py``.
-    assert re.search(r"^ouroboros/gateway/extensions\.py — ", architecture, re.MULTILINE)
+    assert re.search(r"^gateway/extensions\.py\b[^\n]* — skills: ", architecture, re.MULTILINE)
     for route in ("toggle", "delete", "review"):
         assert f"| POST | `/api/skills/{{skill}}/{route}` |" in architecture
 
@@ -414,19 +414,17 @@ def test_architecture_doc_lists_valid_extension_route_methods_in_frozen_contract
     plugin_api exports so the doc/code mirror is accurate."""
     architecture = architecture_text(REPO)
 
-    assert "VALID_EXTENSION_ROUTE_METHODS" in architecture
-    assert "test_extension_route_methods_contract_matches_server_dispatch" in architecture
+    assert "`VALID_EXTENSION_ROUTE_METHODS` (`tests/test_extensions_api.py`)" in architecture
+    assert "set(dispatch.methods) == VALID_EXTENSION_ROUTE_METHODS" in (REPO / "tests/test_extensions_api.py").read_text(encoding="utf-8")
 
 
 def test_architecture_doc_describes_extension_staging_surface():
-    """Phase 4's ``_stage_extension_import_tree`` creates a new durable
-    runtime subdirectory under ``data/state/skills/<name>/``. The
-    architecture doc's skills data-layout section must describe it so the
-    doc/code mirror is accurate."""
+    """``_stage_extension_import_tree`` copies a skill's code to a durable
+    subdirectory under ``data/state/skills/<name>/``. The architecture book
+    names that place where it tells how code is imported (§13)."""
     architecture = architecture_text(REPO)
 
     assert "__extension_imports/" in architecture
-    assert "_stage_extension_import_tree" in architecture
 
 
 def test_pyproject_includes_provider_svgs():

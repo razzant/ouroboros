@@ -32,7 +32,7 @@ from devtools.benchmarks.common.server_runner import (
     STALE_INHERITED_ENV_KEYS,
     build_isolated_settings,
 )
-from ouroboros.config import SETTINGS_DEFAULTS
+from devtools.benchmarks.common import run_profile
 from ouroboros.configured_subagents import (
     REVIEW_DELIVERY_NATIVE as DEFAULT_DELIVERY,
     parse_configured_subagents,
@@ -238,7 +238,7 @@ def test_a_launcher_that_rebuilds_its_template_roster_keeps_the_declared_packet_
             "cl-bench": run_clb.render_run_settings(
                 template, tmp_path, solve_model=model, evolution=False, total_budget=1.0),
             "swe-bench pro": read(run_pro.derive_run_settings(str(template), tmp_path, model, 10.0, 5.0)),
-            "cowork": run_cowork_bench.render_settings(read(template), run_cowork_bench.parse_args(["--model", model]))[0],
+            "cowork": run_cowork_bench.compile_profile(read(template), run_cowork_bench.parse_args(["--model", model]))[0],
         }
         for launcher, settings in rendered.items():
             assert {seat[:2] for seat in _pool(settings["OUROBOROS_SUBAGENTS"])} == {(model, expected)}, launcher
@@ -421,7 +421,7 @@ def test_second_check_is_optional_and_only_the_saved_model_is_an_actor(tmp_path,
     settings[model] = "other/checker"
     assert any(model in error for error in runtime_actor_snapshot(settings, expected_model=measured)["mismatches"])
     # The isolated Terminal-Bench adapter never forwards these settings from the host.
-    config = types.SimpleNamespace(model=measured, light_model="", settings_path=path)
+    config = types.SimpleNamespace(model=measured, light_model="", settings_named=True, settings_path=path)
     assert not set(SAFETY_RECHECK_KEYS).intersection(run_tb.resolved_model_slots(config))
 
 
@@ -602,9 +602,11 @@ def test_committed_single_model_profiles_use_one_canonical_actor(subtests):
             payload = json.loads((REPO / relative).read_text(encoding="utf-8"))
             raw = payload["OUROBOROS_SUBAGENTS"]
             assert _only_target(raw) == expected == payload["OUROBOROS_MODEL"]
-            # The review pool rides the roster: packet seats on the measured model only.
+            # Fixed-model trials use the product delivery except where the method isolates host files.
             pool = _pool(raw)
-            assert pool and {(target, delivery) for target, delivery, _effort in pool} == {(expected, "packet")}
+            delivery = (DEFAULT_DELIVERY if relative.split("/")[2] in {"gaia", "continual_learning", "swe_bench_pro"}
+                        else CLEANROOM_REVIEW_DELIVERY)
+            assert pool and {(target, mode) for target, mode, _effort in pool} == {(expected, delivery)}
             assert REVIEWER_SLOTS_ENV not in payload  # the lane-era panel key is gone from templates
             assert serialize_configured_subagents(parse_configured_subagents(raw)) == raw
             assert "OUROBOROS_MODEL_HEAVY" not in payload
@@ -630,12 +632,11 @@ def test_target_attached_profiles_override_foreign_runtime_defaults(relative, ex
     )
     assert len(_pool(payload["OUROBOROS_SUBAGENTS"])) == seat_count
     assert "CLAUDE_CODE_MODEL" not in payload  # retired setting: dropped from templates
-    assert all(payload[key] is False for key in (
-        "USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK",
-        "USE_LOCAL_CONSCIOUSNESS",
+    choices, _ = run_profile.profile_choices(payload, "shipped template")
+    effective = run_profile.expected_view(run_profile.fresh_settings(choices)[0])
+    assert all(str(effective[key]).lower() == "false" for key in (
+        "USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK", "USE_LOCAL_CONSCIOUSNESS",
     ))
-    effective = dict(SETTINGS_DEFAULTS)
-    effective.update(payload)
     actor = runtime_actor_snapshot(effective, expected_model=expected)
     assert actor["mismatches"] == []
     assert not any(actor["local_routes"].values())
@@ -766,15 +767,15 @@ def test_programbench_preflight_refuses_a_review_seat_on_another_model(tmp_path,
 def test_gaia_review_pool_is_three_seats_or_the_explicit_panel(tmp_path, monkeypatch):
     """GAIA renders its review pool into the roster (the lane comma keys are
     gone): three seats on the solve model, or one seat per model of
-    ``--review-models``, packet as its template declares; a settings file
-    without a roster gets the product's default."""
+    ``--review-models``. The stock template and a file without a roster
+    both use the product's default; a declared packet panel remains opt-in."""
     import devtools.benchmarks.gaia.run_gaia as run_gaia
 
     monkeypatch.setattr(run_gaia, "_resolve_provider_keys", lambda _needed: {})
     base = pathlib.Path(run_gaia.__file__).parent / "settings_base.json"
     rendered = run_gaia._render_run_settings(base, "openai/gpt-5.5", tmp_path)
     doc = json.loads(rendered.read_text(encoding="utf-8"))
-    assert _pool(doc["OUROBOROS_SUBAGENTS"]) == [("openai/gpt-5.5", "packet", "")] * 3
+    assert _pool(doc["OUROBOROS_SUBAGENTS"]) == [("openai/gpt-5.5", DEFAULT_DELIVERY, "")] * 3
     assert not any(key.startswith("OUROBOROS_SCOPE_REVIEW") or key == "OUROBOROS_REVIEW_MODELS" for key in doc)
     panel = run_gaia._render_run_settings(
         base, "openai/gpt-5.5", tmp_path / "panel", review_models="openai/gpt-5.5,anthropic/claude-sonnet-4.6")
@@ -906,6 +907,7 @@ def test_programbench_target_actor_is_durable_before_discovery_and_first_task_cr
     monkeypatch.setattr(e2e, "admit_benchmark_run", fake_admit)
     monkeypatch.setattr(e2e, "preflight_model_slots", lambda *_a, **_k: target_settings)
     monkeypatch.setattr(e2e, "ouroboros_api_request", lambda *_a, **_k: target_settings)
+    monkeypatch.setattr(e2e, "served_profile", lambda *_a, **_k: {"available": True, "refuse": []})
     monkeypatch.setattr(e2e, "runtime_attestation", lambda *_a, **_k: {"ok": True})
     monkeypatch.setattr(e2e, "_load_instances", load_instances)
     monkeypatch.setattr(e2e, "_process_instance", crash_first_task)
@@ -1043,10 +1045,13 @@ def test_harness_and_harbor_manifests_use_exact_cli_model(tmp_path, monkeypatch)
 
     hbf_root = tmp_path / "hbf"
 
+    def repeated_launch():
+        """The refused launch keeps its folder; the next one writes into an ``attempt_*`` of its own."""
+        [path] = hbf_root.glob("attempt_*/run_manifest.json")
+        return json.loads(path.read_text(encoding="utf-8"))
+
     def discover_hbf(*_a, **_k):
-        assert_complete_actor(json.loads(
-            (hbf_root / "run_manifest.json").read_text(encoding="utf-8")
-        ))
+        assert_complete_actor(repeated_launch())
         return ["task_1"]
 
     monkeypatch.setattr(hbf, "_read_task_ids", discover_hbf)
@@ -1077,7 +1082,7 @@ def test_harness_and_harbor_manifests_use_exact_cli_model(tmp_path, monkeypatch)
     original = settings.read_bytes()
     settings.write_text("{}", encoding="utf-8")
     assert hbf.main() == 0
-    hbf_manifest = json.loads((hbf_root / "run_manifest.json").read_text(encoding="utf-8"))
+    hbf_manifest = repeated_launch()
     assert set(hbf_manifest["model_slots"].values()) == {measured}
     assert "OUROBOROS_MODEL_HEAVY" not in hbf_manifest["model_slots"]
     assert _only_target(json.dumps(hbf_manifest["available_subagents"])) == measured
@@ -1116,8 +1121,8 @@ def test_harness_and_harbor_manifests_use_exact_cli_model(tmp_path, monkeypatch)
 def test_cli_wrapper_and_launcher_record_the_pool_read_by_the_server(tmp_path, monkeypatch, saved, ambient, expected):
     from devtools.benchmarks.harness_bench_fast import ouroboros_cli_wrapper as wrapper
     from devtools.benchmarks.harness_bench_fast import run_harness_bench_fast as hbf
-    from ouroboros.config import settings_of_document
-    from ouroboros.settings_integrity import settings_read_environ
+    from tests._benchmark_servers import OwnServer
+    from devtools.benchmarks.common import server_runner
 
     model = "openai/gpt-5.5"
     path, root = tmp_path / "operator" / "settings.json", tmp_path / "run"
@@ -1134,7 +1139,7 @@ def test_cli_wrapper_and_launcher_record_the_pool_read_by_the_server(tmp_path, m
     monkeypatch.setenv("OUROBOROS_SUBAGENTS", "{bad" if ambient is None else
                        single_model_subagents_setting(model, review_delivery=ambient))
     monkeypatch.setattr(sys, "argv", ["hbf", "--model", model, "--data-dir", str(tmp_path / "data"),
-                                     "--run-root", str(root), "--task", "example",
+                                     "--run-root", str(root), "--task", "example", "--settings-path", path.name,
                                      "--allow-dirty-seed", "--dry-run"])
     assert hbf.main() == 0
     manifest = json.loads((root / "run_manifest.json").read_text(encoding="utf-8"))
@@ -1142,12 +1147,16 @@ def test_cli_wrapper_and_launcher_record_the_pool_read_by_the_server(tmp_path, m
     monkeypatch.chdir(root)
     assert pathlib.Path(command[command.index("--settings-path") + 1]).samefile(path)
     monkeypatch.setattr(wrapper, "_ensure_workspace_git_root", lambda _path: {})
+    monkeypatch.setattr(OwnServer, "started", [])
+    monkeypatch.setattr(server_runner, "IsolatedServer", OwnServer)
+    monkeypatch.setattr(run_profile, "clone_checkout", lambda _repo, clone: clone.mkdir(parents=True) or 0)
     seen = []
 
     def cli(_cmd, *, env, **kwargs):
-        assert ("OUROBOROS_SUBAGENTS" in env) == (saved is None)
-        with settings_read_environ(env):
-            actual = settings_of_document(json.loads(pathlib.Path(env["OUROBOROS_SETTINGS_PATH"]).read_text()))
+        server = OwnServer.started[-1]
+        assert _cmd[_cmd.index("--url") + 1] == server.base_url
+        assert "OUROBOROS_SUBAGENTS" not in env and "OUROBOROS_SETTINGS_PATH" not in env
+        actual = run_profile.expected_view(server.document)
         if ambient is None:
             assert not parse_configured_subagents(actual["OUROBOROS_SUBAGENTS"]).enabled
         seen.extend(review_pool_projection(actual["OUROBOROS_SUBAGENTS"]))
@@ -1163,10 +1172,11 @@ def test_cli_wrapper_and_launcher_record_the_pool_read_by_the_server(tmp_path, m
         assert record.get("harness", record)["fixed_model_actor"]["review_pool"] == seen
     assert path.read_text(encoding="utf-8") == before
 
-    # The standalone invocation has no driver to pass the env-selected profile as an explicit argument.
+    # A standalone invocation also selects the profile explicitly, relative to its caller.
     monkeypatch.chdir(path.parent)
     seen.clear()
-    assert wrapper.main(["--model", model, "--data-dir", str(tmp_path / "standalone"), "sample"]) == 0
+    assert wrapper.main(["--model", model, "--settings-path", path.name, "--log-root", str(tmp_path / "logs"),
+                         "--data-dir", str(tmp_path / "standalone"), "sample"]) == 0
     assert seen == manifest["harness"]["fixed_model_actor"]["review_pool"]
 
 
@@ -1177,6 +1187,7 @@ def test_fixed_launchers_refuse_invalid_rosters_before_discovery(tmp_path, monke
 
     root = tmp_path / "run"
     monkeypatch.setenv("OUROBOROS_SUBAGENTS", "{bad")
+    (tmp_path / "absent").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(sys, "argv", [which, "--run-root", str(root), "--allow-dirty-seed",
                                      "--model", "openai/gpt-5.5", "--settings-path", str(tmp_path / "absent")])
     monkeypatch.setattr(hbf, "_read_task_ids", lambda *_: pytest.fail("undisclosed discovery"))
@@ -1205,14 +1216,13 @@ def test_swe_pro_derived_profile_overrides_actor_without_heavy(tmp_path):
 
 
 def test_swe_pro_all_resume_manifest_keeps_exact_actor_and_slots(tmp_path, monkeypatch):
+    from devtools.benchmarks.common.run_profile import with_no_web_tools
+    from devtools.benchmarks.swe_bench_pro import run_records
     from devtools.benchmarks.swe_bench_pro.e1v2 import run_pro
 
     out = tmp_path / "run"
+    out.mkdir()
     ids = ["inst__a", "inst__b"]
-    for cid in ids:
-        task_dir = out / cid
-        task_dir.mkdir(parents=True)
-        (task_dir / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
     settings = tmp_path / "settings.json"
     settings.write_text(
         json.dumps({
@@ -1235,6 +1245,8 @@ def test_swe_pro_all_resume_manifest_keeps_exact_actor_and_slots(tmp_path, monke
         cadence="off",
         reset_state=False,
         model_name="ouroboros-test",
+        memory_mode="empty",
+        disable_tools=with_no_web_tools(""),
         review_slots=3,
         review_effort="medium",
         runtime_mode="",
@@ -1244,21 +1256,38 @@ def test_swe_pro_all_resume_manifest_keeps_exact_actor_and_slots(tmp_path, monke
         pretask_evolution=False,
         pause_on_api_err=-1,
     )
-    row = {"dockerhub_tag": "unused"}
+    row = {"dockerhub_tag": "unused", "base_commit": "1" * 40}
+    # Bind each synthetic capture to the same source, actor and method as the resumed request.
+    requested_run = run_pro.requested_run
+
+    def with_captures(request, source):
+        profile = requested_run(request, source)
+        folder = run_records.RunFolder(out, profile[-1])
+        folder.open({})
+        folder.assign(ids)
+        for cid in ids:
+            folder.begin(cid, row["base_commit"])
+            task_dir = out / cid
+            patch = f"diff --git a/{cid} b/{cid}\n"
+            (task_dir / "patch.diff").write_bytes(patch.encode())
+            capture = {"attempt_id": run_records.attempt_id(task_dir), **run_records.patch_digest(patch)}
+            (task_dir / run_records.CAPTURE).write_text(json.dumps(capture), encoding="utf-8")
+            folder.finish(cid, {"n_events": 2})
+        return profile
+
+    monkeypatch.setattr(run_pro, "requested_run", with_captures)
     monkeypatch.setattr(run_pro, "read_full_order", lambda: ids)
     monkeypatch.setattr(run_pro, "load_pro_rows", lambda selected: {i: row for i in selected})
     monkeypatch.setattr(run_pro, "assert_seed_is_git_directory", lambda _path: None)
-    monkeypatch.setattr(run_pro, "ensure_util_image", lambda: None)
-    monkeypatch.setattr(
-        run_pro,
-        "derive_run_settings",
-        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("resume derived settings")),
-    )
-    monkeypatch.setattr(
-        run_pro.subprocess,
-        "run",
-        lambda *_a, **_k: types.SimpleNamespace(returncode=0, stdout="", stderr=""),
-    )
+    for name in ("ensure_util_image", "derive_run_settings", "run_instance", "docker_pull_if_missing"):
+        monkeypatch.setattr(run_pro, name, lambda *_a, **_k: pytest.fail("resumed a captured task as a new one"))
+    original_run = run_pro.subprocess.run
+
+    def no_docker(cmd, **kwargs):
+        assert cmd[0] != "docker"
+        return original_run(cmd, **kwargs)
+
+    monkeypatch.setattr(run_pro.subprocess, "run", no_docker)
     assert run_pro._run_schedule(args, out, "", "key") == 0
     manifest = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest["model_slots"]["OUROBOROS_MODEL"] == "openai/gpt-5.6-sol"
@@ -1268,6 +1297,7 @@ def test_swe_pro_all_resume_manifest_keeps_exact_actor_and_slots(tmp_path, monke
     )
     assert _pool(manifest["available_subagents"]) == [("openai/gpt-5.6-sol", "packet", "medium")] * 3
     assert manifest["harness"]["available_subagents_basis"] == "current_request"
+    assert [p["instance_id"] for p in run_records.read_rows(out / "predictions.jsonl")] == ids
     timeline = (out / "timeline.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["original_review_pool"] for line in timeline] == ["unknown"] * len(ids)
 
@@ -1282,13 +1312,13 @@ def test_editbench_seed_disables_but_records_effective_main_actor(tmp_path, monk
         encoding="utf-8",
     )
     monkeypatch.setattr(run_editbench.pathlib.Path, "home", lambda: fake_home)
-    settings_path = run_editbench._seed_settings(tmp_path / "data")
+    settings_path = run_editbench._seed_settings(tmp_path / "data", model="vendor/measured")
     payload = json.loads(settings_path.read_text(encoding="utf-8"))
     config = parse_configured_subagents(payload["OUROBOROS_SUBAGENTS"])
     assert config.enabled is False
     assert {row.route.target_id for row in config.items} == {payload["OUROBOROS_MODEL"]}
     assert _pool(payload["OUROBOROS_SUBAGENTS"]) == [(payload["OUROBOROS_MODEL"], DEFAULT_DELIVERY, "")]
-    assert payload["OUROBOROS_MODEL"] == "anthropic/claude-fable-5"
+    assert payload["OUROBOROS_MODEL"] == "vendor/measured"
     assert "OUROBOROS_MODEL_HEAVY" not in payload
 
 
@@ -1324,8 +1354,11 @@ def test_editbench_seed_omits_installation_routing_record(tmp_path, monkeypatch)
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert "OUROBOROS_MODEL_ROUTING" not in payload
     assert payload["OUROBOROS_MODEL"] == payload["OUROBOROS_MODEL_FALLBACKS"] == model
-    for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_EFFORT_TASK", "TOTAL_BUDGET"):
-        assert payload[key] == live_settings[key]
+    assert payload["OUROBOROS_MODEL_LIGHT"] == model
+    effective = run_profile.expected_view(payload)
+    fresh = run_profile.expected_view(run_profile.fresh_settings({})[0])
+    for key in ("OUROBOROS_EFFORT_TASK", "TOTAL_BUDGET"):
+        assert effective[key] == fresh[key]
 
 
 @pytest.mark.parametrize("effort", ["", "low", "max"])

@@ -4689,6 +4689,78 @@ def test_antigravity_paths_closed_chats_and_the_turn_boundary(skill, home, tmp_p
     assert ag.progress({"path": str(cut), "offset": 0}, "dag-0123456789ab", "live-1")[0] == "queued"  # no proof
 
 
+def test_old_sidecar_and_ping_can_reach_the_watcher_while_the_default_pool_is_full(skill, home, tmp_path, monkeypatch):
+    """Real three-second client and watcher. Only the socket route and agentapi are synthetic."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    state, calls, events = tmp_path / "state", [], []
+    sidecar = _hook_module("antigravity_sidecar")
+    _register_test_sidecar(skill.connect, state)
+    monkeypatch.setattr(sidecar, "_agentapi", lambda: (["agentapi"], "path"))
+    monkeypatch.setattr(sidecar, "_run", lambda argv, *_: calls.append(argv) or ("exit_0", _receipt(argv)))
+    service = skill.service.Service(state, log=lambda level, message: events.append((threading.get_ident(), message)))
+    service.epoch, service.secret = "synthetic-epoch", "synthetic-secret"
+    service._live.set()
+    service._epoch_run = service._live
+    handler, pending = [], []
+
+    async def listen(callback, **kwargs):
+        handler.append(callback)
+        return SimpleNamespace(sockets=[SimpleNamespace(getsockname=lambda: ("test", 1))], close=lambda: None)
+
+    async def serve(sock):
+        reader, writer = await asyncio.open_connection(sock=sock)
+        await handler[0](reader, writer)
+        await writer.wait_closed()
+
+    async def test():
+        loop = asyncio.get_running_loop()
+        gate, started = threading.Event(), threading.Event()
+
+        def occupy():
+            started.set()
+            gate.wait(10)
+
+        def connect(address, *, timeout):
+            assert timeout == 3.0 and address == ("127.0.0.1", 1)
+            client, server = socket.socketpair()
+            pending.append(asyncio.run_coroutine_threadsafe(serve(server), loop))
+            return client
+
+        monkeypatch.setattr(asyncio, "start_server", listen)
+        monkeypatch.setattr(socket, "create_connection", connect)
+        listener = await service._serve_authority()
+        service._publish()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        busy = asyncio.create_task(asyncio.to_thread(occupy))
+        with ThreadPoolExecutor(max_workers=1) as client:
+            try:
+                assert await loop.run_in_executor(client, started.wait, 3)
+                assert await loop.run_in_executor(client, service._live_epoch) == service.epoch
+                ref = service.outbox.begin(program="antigravity", session_id="c-1", authority_epoch=service.epoch,
+                                           expires_at="2999-01-01T00:00:00+00:00")["corr_id"]
+                text = f"[Message from Ouroboros · room: Main · ref: {ref} · hop: 1]\nprivate words"
+                request = {"op": "send", "conversation_id": "c-1", "text": text, "corr_id": ref,
+                           "epoch": service.epoch, "protocol": sidecar.PROTOCOL}
+                assert (await loop.run_in_executor(client, sidecar.handle, request, state))["ok"]
+                assert (await loop.run_in_executor(client, sidecar.handle, request, state))["refused"]
+                _, waiting = await asyncio.wait([asyncio.wrap_future(task) for task in pending], timeout=1)
+                assert not waiting
+                assert events and all(thread != threading.get_ident() for thread, _ in events)
+                assert not busy.done() and len(calls) == 1 and service.outbox.get(ref)["granted_at"]
+            finally:
+                gate.set()
+                listener.close()
+                await busy
+                await asyncio.gather(*(asyncio.wrap_future(task) for task in pending))
+
+    asyncio.run(test())
+    events = [line for _, line in events]
+    assert any("desktop ping" in line and "elapsed_ms=" in line for line in events)
+    assert any("grant ref=dag-" in line and "stage=reply" in line for line in events)
+    assert all("private words" not in event and service.secret not in event for event in events)
+
+
 def test_the_antigravity_sidecar_sends_only_a_granted_signed_letter_once(skill, home, long_state, monkeypatch):
     sidecar = _hook_module("antigravity_sidecar")
     _register_test_sidecar(skill.connect, long_state)
@@ -5956,7 +6028,9 @@ def test_agy_transcript_replaced_while_the_letter_was_prepared_is_ambiguous(skil
     _append_peer_rows(log, {"type": "USER_INPUT", "content": "A fresh transcript."}, AGY_LETTER, AGY_FINAL)
     mark = {**skill.antigravity.watermark(chosen), "letter_sha256": skill.common.letter_digest(PEER_LETTER)}
     state, reply, mark = skill.antigravity.progress(mark, PEER_CORR, SID)
-    assert (state, reply, mark.get("took")) == ("ambiguous", None, None)
+    # The exact system record proves receipt. The other input rules out a separate answer.
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("ambiguous", None, True, "unknown")
+    assert "said" not in mark and not mark.get("steered")
 
 
 def _plugin_tools(skill, monkeypatch, state, stop):

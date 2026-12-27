@@ -1,7 +1,7 @@
 """Retire review checking copies whose review is over; the same pass migrates older copies.
 
-A copy needs proof of release: its operation's receipt, or fresh custody showing a terminal run here and no live or
-pending one here. For an unaccounted local copy past retention, its task must be proven over with every run ended
+A copy needs proof of release: its operation's receipt, or fresh custody showing the current holder's terminal run
+and no live or pending one. For an unaccounted local copy past retention, its task must be proven over with every run ended
 and no pending start in any folder. Without a receipt, save the whole copy, read it back and record that save first.
 An interrupted ``materializing`` copy with its lock free was never handed out: it needs no save and can go at once
 unless a possibly open run names its folder. Only unmarked copies expire by age. A missing answer from the engine
@@ -168,10 +168,11 @@ def _custody_hold(starts: Any, runs: Any) -> tuple:
 
 def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Mapping[str, Any], snapshot: Any = None) -> tuple:
     """One custody read (or the caller's ``snapshot`` of the task's custody): (runs over, continuation window
-    open). False/None terminality retains; only runs born in this copy (``marker``) prove completion. A read that found
-    a run dates it by the finding: it counts when its start names this copy's holder or none, or was made after the copy
-    was (one handed on in place), so never when it names the earlier turn whose folder this copy took. Their recorded
-    start/cap bound continuation; no new deadline is invented for unbounded or unknown timing."""
+    open). False/None terminality retains; only runs born in this copy (``marker``) prove completion. A handed-on
+    one-shot copy requires its explicit holder's operation: the predecessor's start can be newer than the physical
+    copy without proving anything about the successor. Otherwise a late-found run dates by the finding, and its start
+    must name the turn or none, or date from after this copy was made. Their recorded start/cap bound continuation;
+    no new deadline is invented for unbounded or unknown timing."""
     from ouroboros import delegate_custody_current as current
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
@@ -188,6 +189,8 @@ def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Ma
         start, cap = parse_deadline_ts(entry.window_origin), int(getattr(entry, "max_seconds", 0) or 0)
         if start is not None and cap > 0:
             ends.append(start + timedelta(seconds=cap))
+    if marker.get("holder_operation_id"):
+        own = [entry for entry in own if entry.request_event.get("operation_id") == turn]
     return (True if own else None), (not ends or min(ends) > utc_now())
 
 
