@@ -355,7 +355,8 @@ def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch,
     ctx, gateway, owner, events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
-    ctx.active_model = "openai::primary-test"
+    ctx.active_model = ctx.tools._ctx.active_model = "openai::primary-test"
+    monkeypatch.setenv("OUROBOROS_MODEL", ctx.active_model)  # Settings name the route this work follows: it has not moved
     ctx.context_fit_plan = replace(ctx.context_fit_plan, model=ctx.active_model, provider="openai", model_route={})
     ctx.tools._ctx.context_fit_plan = ctx.context_fit_plan
     ctx.tools._ctx.primary_route = {"model": ctx.active_model, "use_local": False, "role": "main"}

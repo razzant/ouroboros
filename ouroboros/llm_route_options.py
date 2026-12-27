@@ -227,7 +227,8 @@ from ouroboros.compatible_profiles import (  # noqa: E402
     carried_ignored_slot, carry_excluded_pin, check_active_forced_retry_after, clear_carried_excluded_pin,
     drain_owed_custody, exclusion_slots, exclusion_stands, is_acting_round_call, merge_exclusions,
     publish_wait_entry as publish_wait_entry, reconcile_dispatch_pin, resolve_wait_exit as resolve_wait_exit,
-    same_route_binding, settings_pin, slot_is_excluded, standing_carried_pin as standing_carried_pin, watch_guard_slot,
+    same_route_binding, settings_pin, slot_is_excluded, standing_carried_pin as standing_carried_pin,
+    task_binding_or_fallback, watch_guard_slot,
 )
 
 
@@ -917,8 +918,7 @@ def deferred_retry_account(task: dict, context_fit_plan: Any, waiter: Any, resum
                            slot: Any, llm: Any, model: str, local: bool, role: str, recovery: Any) -> Optional[str]:
     """Resolve the deferred retry's checked account in one Settings snapshot, preserving exclusions and provenance."""
     from ouroboros.failure_classification import unheld_account
-    from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.model_slots import prepared_model_binding, task_model_binding
+    from ouroboros.model_slots import prepared_model_binding
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.route_choice import ROUTE_MOVED_WAKE, live_route_scope
     from ouroboros.supervisor_route import supervisor_binding
@@ -939,10 +939,10 @@ def deferred_retry_account(task: dict, context_fit_plan: Any, waiter: Any, resum
                     carry_excluded_pin(slot, role, (model, local), resumed_pin)
                 raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
             else:
-                try:
-                    _, account = task_model_binding(task, context_fit_plan=context_fit_plan,
-                                                    overrides=waiter.overrides, send_route=(model, local))
-                except ConnectionUnavailable:
+                account, ok = task_binding_or_fallback(
+                    task, context_fit_plan=context_fit_plan, overrides=waiter.overrides,
+                    send_route=(model, local), fallback=resumed_pin)
+                if not ok:
                     return resumed_pin
         else:
             _, account = prepared_model_binding(task, context_fit_plan=context_fit_plan,

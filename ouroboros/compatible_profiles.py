@@ -910,8 +910,16 @@ def forced_acting_account(ctx: Any, model: str, use_local: bool, role: str, acco
     return account
 
 
-def forced_acting_account_fn(ctx: Any):
-    return functools.partial(forced_acting_account, ctx)
+def task_binding_or_fallback(task: dict, *, context_fit_plan: Any, overrides: dict | None,
+                             send_route: tuple[str, bool], fallback: Any) -> tuple[Any, bool]:
+    """Resolve ``task_model_binding``; return ``(fallback, False)`` on ``ConnectionUnavailable``."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import task_model_binding
+    try: return task_model_binding(task, context_fit_plan=context_fit_plan, overrides=overrides, send_route=send_route)[1], True
+    except ConnectionUnavailable: return fallback, False
+
+
+def forced_acting_account_fn(ctx: Any): return functools.partial(forced_acting_account, ctx)
 
 
 def serialize_carried_excluded_pins(ctx: Any) -> dict:
@@ -922,14 +930,11 @@ def serialize_carried_excluded_pins(ctx: Any) -> dict:
         route, pin = entry
         if not exclusion_slots(getattr(pin, "ignored_slot", ())): continue
         binding = getattr(pin, "settings_binding", None)
-        out[str(role)] = {
-            "route": [str(route[0] or ""), bool(route[1])], "pin": str(pin or ""),
-            "settings_binding": [str(binding[0] or ""), bool(binding[1]), str(binding[2] or "")] if binding is not None else None,
-            "restore_none": bool(getattr(pin, "restore_none", False)), "ignored_slot": _serialize_slot_list(getattr(pin, "ignored_slot", ())),
-        }
+        out[str(role)] = {"route": [str(route[0] or ""), bool(route[1])], "pin": str(pin or ""),
+                          "settings_binding": [str(binding[0] or ""), bool(binding[1]), str(binding[2] or "")] if binding is not None else None,
+                          "restore_none": bool(getattr(pin, "restore_none", False)), "ignored_slot": _serialize_slot_list(getattr(pin, "ignored_slot", ()))}
     waiter = getattr(ctx, "model_wait_context", None) if ctx is not None else None
-    unsettled = [dict(v) for bucket in (getattr(waiter, "_unsettled_wait_exits", None), getattr(ctx, "_unsettled_wait_exits", None))
-                 if isinstance(bucket, Mapping) for v in bucket.values() if isinstance(v, Mapping) and v.get("from_settings")]
+    unsettled = [dict(v) for bucket in (getattr(waiter, "_unsettled_wait_exits", None), getattr(ctx, "_unsettled_wait_exits", None)) if isinstance(bucket, Mapping) for v in bucket.values() if isinstance(v, Mapping) and v.get("from_settings")]
     if unsettled: out["__unsettled_waits__"] = unsettled
     return out
 
@@ -943,16 +948,14 @@ def restore_carried_excluded_pins(ctx: Any, saved: Any) -> None:
             if not isinstance(bucket, dict): bucket = ctx._unsettled_wait_exits = {}
             for entry in item:
                 if isinstance(entry, Mapping) and entry.get("wait_id"): bucket[str(entry["wait_id"])] = dict(entry)
-            _reconcile_staged_unsettled(ctx)
-            continue
+            _reconcile_staged_unsettled(ctx); continue
         if not isinstance(role, str) or not role or role.startswith("helper:") or not isinstance(item, Mapping): continue
         raw_route = item.get("route")
         if not isinstance(raw_route, (list, tuple)) or len(raw_route) < 2: continue
         route, raw_binding = (str(raw_route[0] or ""), bool(raw_route[1])), item.get("settings_binding")
         binding = ((str(raw_binding[0] or ""), bool(raw_binding[1]), str(raw_binding[2] or "")) if isinstance(raw_binding, (list, tuple)) and len(raw_binding) == 3 else None)
         if not (ignored := _deserialize_slot_list(item.get("ignored_slot"))): continue
-        pin = settings_pin(str(item.get("pin") or ""), binding, verified_retry=True, restore_none=bool(item.get("restore_none", False)), ignored_slot=ignored, unresolved_hold=False)
-        carry_excluded_pin(ctx, role, route, pin, acting=True)
+        carry_excluded_pin(ctx, role, route, settings_pin(str(item.get("pin") or ""), binding, verified_retry=True, restore_none=bool(item.get("restore_none", False)), ignored_slot=ignored, unresolved_hold=False), acting=True)
 
 
 def serialize_waiter_exclusions(waiter: Any) -> dict:
