@@ -117,7 +117,7 @@ After a further refusal, or at once if the first pass saved nothing, the second 
 
 **What a refusal teaches.** A limit that the provider states in tokens becomes, as a rule, the window of this route for up to 24 hours. A refusal without a number proves no window. It can confirm that a stated window counts the reply too; otherwise it leaves at most a guess at the limit, which ends after 24 hours or when a larger request is accepted.
 
-**Claude Code never names a number.** After its refusal the window that it stated, or else the one the host plans within, stands in for the number until the round ends. A request that counts clearly above it is then not sent. If a reply had already begun, the retry leaves space for one of that length. A pass sized in this way may take too little, so after a further refusal both start over on what is left.
+**Claude Code never names a number.** After its refusal the window that it stated, or else the one the host plans within, stands in for the number until the round ends. A request that counts clearly above it is then not sent. If a reply had already begun, the retry tries to leave space for one of that length. A pass sized in this way may take too little, so after a further refusal both start over on what is left.
 
 Code: `loop_model_call.py` (the passes), `context_budget.py` and `size_refusal.py` (reading a refusal), `window_learning.py` and `context_window.py` (what it teaches).
 
