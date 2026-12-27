@@ -665,18 +665,24 @@ def test_the_hosts_facts_of_a_finished_work_go_with_its_end_and_a_told_conversat
     """No view draws the host's facts of a work as rows, so no writer was ever shown one: where the work left no gist they stayed
     open after all of a conversation had been told, and its line stood among my other conversations for good (a sixth of them on
     a large install). They go beside what the record tells, each work named with how it ended. What somebody said stays open with
-    its reader until I read it: a helper's report, and the row that holds a gist I was not shown."""
+    its reader until I read it: a helper's report, my own reason for closing a question, and the row that holds a gist I was not
+    shown."""
     from ouroboros.projects_registry import create_project
     from tests._store_shared import seed_result
     _install(tmp_path)
     store = ChronicleStore(tmp_path)
-    for n, name in enumerate(("told", "silent", "report", "gist", "asleep")):
+    for n, name in enumerate(("told", "silent", "report", "gist", "asleep", "reason")):
         chat = int(create_project(tmp_path, name, name=name)["chat_id"])
         work, at, how = f"{name:0<8}", 30 + 10 * n, "failed" if name == "silent" else "completed"
         asked, said, unread = say(tmp_path, at, f"Count the crates, {name}.", room=chat), [], []
         if name == "report":
             unread = [shared.msg(_ts(at + 1), "Hall 2 holds forty crates.", chat_id=chat, direction="out", task_id="kid00001",
                                  parent_task_id=work, root_task_id=work, subagent_task_id="kid00001", delegation_role="subagent")]
+            _append(tmp_path, *unread)
+        if name == "reason":  # a line of the host's about a question of mine, with the words I closed it with
+            unread = [shared.msg(_ts(at + 1), "The question was closed.", chat_id=chat, direction="system", type="quiz_closed", task_id=work,
+                                 root_task_id=work, quiz={"quiz_id": "q1", "question": "Which hall first?", "options": ["One", "Two"], "state": "closed",
+                                                          "closed_actor": "model", "closed_by_task_id": work, "closed_reason": "Both are counted already."})]
             _append(tmp_path, *unread)
         if name != "silent":
             said = [say(tmp_path, at + 2, "All forty crates are counted.", room=chat, direction="out", task_id=work,

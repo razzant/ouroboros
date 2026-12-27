@@ -254,7 +254,8 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
       stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read, nor
       one another attempt of that work wrote (a Retry): that gist does not tell it;
     - ``unread``: the rest, a human row of such a work among them;
-    - ``ended``: of these, the host's facts about a work that has ended (``ends`` says how), but the row that holds its gist.
+    - ``ended``: of these, the host's facts about a work that has ended (``ends`` says how), but the row that holds its gist
+      and one with my reason for closing a question.
       Nobody retells them and no view draws them as rows, so nobody was ever shown one: they stayed open for good after all
       of their conversation had been told, and its line with them (``with_facts`` says where they go)."""
     from ouroboros.dialogue_provenance import row_class
@@ -285,7 +286,8 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
         else:
             name = UNREAD
         out[name].append((room, entry))
-        if name == UNREAD and cls["lane"] != 1 and cls["author"].get("kind") == "host" and not row.get("wake_summary"):
+        if name == UNREAD and cls["lane"] != 1 and cls["author"].get("kind") == "host" and not (
+                row.get("wake_summary") or (row.get("quiz") or {}).get("closed_actor") == "model"):  # words of mine in a host's row
             facts.append(out[name][-1])
     ends, live = _ended(root, {_work(entry[1]) for _room, entry in facts})
     return {**out, ENDED: [placed for placed in facts if _work(placed[1][1]) in ends and str(placed[1][1].get("task_id")) not in live],
