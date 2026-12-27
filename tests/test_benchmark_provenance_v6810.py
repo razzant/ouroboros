@@ -75,6 +75,8 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "model_wake_failed": (False, "owner_model.py: primary saved, wake unconfirmed; the same request can repair delivery"),
     "settings_undo_unavailable": (False, "gateway/owner_settings.py: Undo refused with HTTP 409 before a write, no task ends"),
     "settings_unreadable": (False, "gateway/onboarding_host.py: HTTP 409, the setup page is refused over a settings file nobody could read; no task ends"),
+    "setup_restart_not_due": (False, "gateway/onboarding_host.py: HTTP 409, no first setup is waiting for its restart; nothing restarts and no task ends"),
+    "setup_restart_unavailable": (False, "gateway/onboarding_host.py: HTTP 409, a server without a restart door refuses the one a first setup asks for; no task ends"),
     "main_binding_invalid": (False, "gateway/owner_settings.py and task_model_wait.py: a Main model/account binding refused with HTTP 400 before it is saved or served; no execution is truncated"),
     "provider_response_failed": (False, "tools/search.py: a web-search provider's failed or incomplete response is reported to the calling tool as its own error; the task continues, never a task terminal"),
     "authoring_handover_incomplete": (False, "loop_nudges.py: after a handover reminder the successor returned text without doing work or selecting the result; a degraded outcome, not a runtime cutoff"),
