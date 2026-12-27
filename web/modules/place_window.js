@@ -202,10 +202,15 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
 
     /** The room is uncovered (app.js): the focus goes back to the very element that had it; if that is gone, to the unsent
      * message, never under a finger, where the keyboard would rise; else to the place's icon. A focus the person has placed
-     * elsewhere since stays there, and `selected` words of a room take neither of the last two. */
+     * elsewhere since stays there, and `selected` words of a room take neither of the last two. Answers once whether the
+     * window closed as it was opened (true) or for a way into a conversation (false); null: it did not close. */
     function giveBack(selected = false) {
-        const closing = settle(true), at = doc.activeElement;
-        if (!closing?.back || (at && at !== doc.body && !box.contains(at) && !at.closest('[inert]'))) return;
+        const closing = settle(true);
+        if (closing?.back) focusBack(closing, selected);
+        return closing && closing.back;
+    }
+    function focusBack(closing, selected, at = doc.activeElement) {
+        if (at && at !== doc.body && !box.contains(at) && !at.closest('[inert]')) return;
         const draft = field(), icon = iconOf(closing.row);
         for (const target of [closing.to, before, ...(selected ? [] : [!isCoarsePointer() && draft?.value.trim() && draft, icon])]) {
             if (!target || !usable(target)) continue;

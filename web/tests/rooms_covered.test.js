@@ -56,6 +56,32 @@ test('each navigation tells the rooms on screen what covers them, and which of t
         'each hears once a rest what it rests under: a place keeps more of the room than a Project does (chat.js)');
 });
 
+test('what came to a living Main under a window is met once as the window has gone: the start\'s landing, or a return', async () => {
+    for (const [what, { closed, unread = 2, opening = false, project = null, sheet = false }, entered, stillOpening] of [
+        ['a revision came', { closed: true }, ['return'], false],
+        ['the start\'s own landing waited', { closed: true, opening: true }, ['land'], true],  // enterMain ends it
+        ['nothing came: nothing is asked', { closed: true, unread: 0, opening: true }, [], true],
+        ['a jump lands by itself', { closed: false, opening: true }, [], false],
+        ['no window closed', { closed: null, opening: true }, [], true],
+        ['a Project over Main', { closed: true, project: 'nova' }, [], false],
+        ['a sheet, under which Main rested and has returned', { closed: true, sheet: true }, [], false],
+    ]) {
+        const mainChat = { id: 'main', page: { dataset: {} } }, nova = { id: 'nova' }, how = [], projectInstances = new Map([['nova', nova]]);
+        const context = vm.createContext({ state: { activePage: 'chat' }, navState: { mobileDrawerOpen: false, activeProjectId: project }, mainChat, projectInstances,
+            enterMain: (each) => how.push(each), mainUnreadCount: () => unread, roomCoversMain: () => false,
+            placeWindow: { isOpen: () => false, covers: () => false, asSheet: () => sheet, gone: () => null, arrived: () => null, giveBack: () => closed },
+            document: { hidden: false, body: { classList: { toggle() {} } }, querySelectorAll: () => [] },
+            shellMotion: { syncRoom: () => false, settled: () => null, afterExposure() {} }, layers: { batch() {} }, projectsNav: { markPinGroup() {} },
+            rooms: { exits: () => [], rememberSelection() {}, restoreSelection() {} }, isStackLayout: () => false, syncMainLifetime() {}, syncProjectLifetime() {}, coverRooms() {},
+            syncDrawerScrim() {}, syncSidebarInert() {}, updateUnreadBadge() {}, shownRoom: () => (project ? nova : mainChat), focusAfterProjectClosed() {},
+            primarySidebar: null, projectPanel: null });
+        vm.runInContext(`let shownProjectId = null, mainOpening = ${opening}; globalThis.opening = () => mainOpening;\n${lift('syncNavigationState')}`, context);
+        context.syncNavigationState();
+        await new Promise((done) => setImmediate(done));
+        assert.deepEqual([how, context.opening()], [entered, stillOpening], what);
+    }
+});
+
 test('a room under setup earns no read, and the shell is asked of the cover it has to give the read back for', () => {
     // Setup makes the whole app inert (onboarding_overlay.js). The shell offers a withheld read again only when it was
     // the one that withheld it (shell_motion.js `modalCovers`), so it is asked first.

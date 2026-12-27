@@ -400,8 +400,10 @@ test('Tab waits for no motion: the way in or out ends there, with all that waits
         'the window stands, its page laid out for the key');
     await w.close();
     assert.deepEqual([w.covers(), w.box.inert, s.content.inert], [true, false, true]);
-    void w.gone().then(() => w.giveBack());  // app.js, once the rooms are released
+    const said = [];
+    void w.gone().then(() => said.push(w.giveBack(), w.giveBack()));  // app.js, once the rooms are released
     await tab();
     assert.deepEqual([w.covers(), w.box.inert, w.box.hasAttribute('data-leaving'), s.content.inert, s.doc.activeElement === s.input], [false, true, false, false, true],
         'the window has gone, the room is free and has its focus: the key goes on from there');
+    assert.deepEqual(said, [true, null], 'closed as it was opened, and that is said once');
 });

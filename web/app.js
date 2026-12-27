@@ -345,12 +345,11 @@ function observeMainRevision(revision, reconcile = true) {
     if (reconcile && (!state.mainSeenLoaded || unread || (state.mainSeenRevision === null && (!focused || !ownerReads())))) {
         refreshSharedProjectSeen();
     }
-    if (!focused || !state.mainSeenLoaded) return void updateUnreadBadge();
-    if (state.mainSeenRevision === null) void seedMainCursor();
-    else if (unread) {
-        if (mainOpening) enterMain('land'); else void acknowledgeMainAfterPaint();
+    if (focused && state.mainSeenLoaded) {
+        if (state.mainSeenRevision === null) void seedMainCursor();
+        else if (unread) void (mainOpening ? enterMain('land') : acknowledgeMainAfterPaint());
+        if (state.activePage === 'chat' || !unread) mainOpening = false;  // else it waits until Main can be seen, or its reader moves
     }
-    mainOpening = false;
     updateUnreadBadge();
 }
 
@@ -366,7 +365,7 @@ function enterMain(how = 'return') {
     if (!lands) void mainChat?.resume?.(unread);
     else if (unread || how === 'notification') void mainChat?.showLatest?.({ arrive: unread, automatic: true });
     // Its read is offered only while Main is the room on screen.
-    if (shown) void acknowledgeMainAfterPaint();
+    if (shown) { mainOpening = false; void acknowledgeMainAfterPaint(); }
 }
 
 // The shared cursor only moves forward here (a stale answer never revives a read number). Only an answer that
@@ -537,8 +536,11 @@ function syncNavigationState(resample = false) {
         syncSidebarInert();
         coverRooms();
         const room = shownRoom(), selected = room?.keptRanges || roomCoversMain() ? room : mainChat;
-        placeWindow.giveBack(Boolean(selected?.keptRanges));
+        const closed = placeWindow.giveBack(Boolean(selected?.keptRanges));
         rooms.restoreSelection(selected);
+        // What came to a Main that went on living under the window is met now, as on any return; a jump lands by itself.
+        if (closed && room === mainChat && !placeWindow.asSheet() && mainUnreadCount() > 0) enterMain(mainOpening ? 'land' : 'return');
+        else if (closed === false) mainOpening = false;
         room?.showHistoryNotice?.();
     });
     if (exposureChanged || leaving || uncovering || resample) shellMotion.afterExposure([settled, exit, arrived, uncovering]);
@@ -546,8 +548,7 @@ function syncNavigationState(resample = false) {
     projectsNav.markPinGroup();
     if (shownProjectId && !activeProjectId) focusAfterProjectClosed(shownProjectId, focused);
     shownProjectId = activeProjectId;
-    // Main's count and ☰'s dot follow whether Main is the room on screen, which an open or a close just changed; a
-    // room's composer mounted since the last paint carries its ☰ too.
+    // Main's count and ☰'s dot follow the room chosen; a composer mounted since the last paint carries its ☰ too.
     updateUnreadBadge();
 }
 

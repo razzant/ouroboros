@@ -308,6 +308,18 @@ test('the shared cursor only moves forward, and a write keeps what the server an
     assert.equal(h.api.mainUnreadCount(), 2);
 });
 
+test('the start\'s landing on an unread Main waits under an open place, and is spent once Main is seen or read', () => {
+    const landed = (h) => h.landings.length;
+    const covered = harness({ revision: 9, seen: 6, page: 'files' });
+    covered.api.observeMainRevision(9);
+    assert.equal(landed(covered), 0, 'nothing lands off screen');
+    covered.context.state.activePage = 'chat';
+    covered.api.observeMainRevision(9);
+    assert.equal(landed(covered), 1, 'and it was not spent there');
+    covered.api.observeMainRevision(9);
+    assert.equal(landed(covered), 1, 'the start opens Main once');
+});
+
 test('a failed write changes nothing', async () => {
     const h = harness({ revision: 10, seen: 6, answer: () => { throw new Error('offline'); } });
     assert.equal(await h.api.markMainViewed(10), false);
