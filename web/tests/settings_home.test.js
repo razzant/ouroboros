@@ -1059,6 +1059,21 @@ test('Ask Ouroboros puts the words into Main as an unsent draft and replaces no 
     assert.equal(await askOuroboros('x', { showPage: async () => false, doc }), false, 'a vetoed leave shows nothing');
 });
 
+test('Ask Ouroboros gives Main the caret once the closing window has uncovered it, and never under a place opened again', async () => {
+    for (const free of [true, false]) {
+        const log = [];
+        const input = { value: 'half a thought', dispatchEvent() {}, focus: () => log.push('caret') };
+        const doc = { querySelector: () => input };
+        let answer;
+        const done = askOuroboros('quiet', { doc, showPage: async () => true, uncovered: () => new Promise((resolve) => { answer = resolve; }) });
+        await settle();
+        assert.deepEqual([log, input.value], [[], 'half a thought'], 'while the window is on its way out Main is inert');
+        answer(free);
+        assert.equal(await done, true);
+        assert.deepEqual(log, free ? ['caret'] : []);
+    }
+});
+
 test('a choice of this device made beside the list is its row\'s answer at once, read after its own module stored it', async (t) => {
     const { env, content } = world(t);
     const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });

@@ -96,7 +96,7 @@ export function initSettings(ctx = {}) {
     const beside = () => levels.length > 0 && visible(homeEl);
     const pageCtx = { openSettings: (path, options) => go(path, options), openDashboardTab, showPage, layers, ws, state, readSettings,
         onScreen: (path) => sectionLevels.onScreen(path), pageHandle: (path) => sectionLevels.handleFor(path),
-        releaseAside: (path) => sectionLevels.releasePage(path), stateSnapshots };
+        releaseAside: (path) => sectionLevels.releasePage(path), stateSnapshots, uncovered: ctx.uncovered };
     // A page both lists show is a level Settings holds and never draws: its one body stands in it while Settings shows it.
     const liveLevels = new Map();
     function liveLevel(path) {

@@ -311,8 +311,9 @@ export function searchSettings(query, entries = searchEntries(), translate = tra
         && (fold(word).includes(needle) || fold(translate(String(word))).includes(needle))));
 }
 
-/** The words as an unsent draft in Main: Main is shown, and a draft that is already there stays as it is. */
-export async function askOuroboros(words, { showPage, doc = globalThis.document } = {}) {
+/** The words as an unsent draft in Main: Main is shown, and a draft that is already there stays as it is. The caret goes
+ *  into it once the closing window has uncovered Main (`uncovered`, place_window.js), unless a place opened again. */
+export async function askOuroboros(words, { showPage, uncovered = () => null, doc = globalThis.document } = {}) {
     if (await showPage?.('chat') === false) return false;
     const input = doc?.querySelector?.('#page-chat #chat-input');
     if (!input) return false;
@@ -320,7 +321,7 @@ export async function askOuroboros(words, { showPage, doc = globalThis.document 
         input.value = String(words);
         input.dispatchEvent(new Event('input', { bubbles: true }));
     }
-    input.focus?.({ preventScroll: true });
+    if (await (uncovered() || true)) input.focus?.({ preventScroll: true });
     return true;
 }
 
@@ -739,7 +740,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             paintList();
             if (held) listEl.querySelector('[aria-current="page"]')?.focus?.({ preventScroll: true });
         };
-        if (hit('[data-settings-ask]')) { void askOuroboros(shownQuery, { showPage: ctx.showPage }); spend(); return; }
+        if (hit('[data-settings-ask]')) { void askOuroboros(shownQuery, { showPage: ctx.showPage, uncovered: ctx.uncovered }); spend(); return; }
         const row = hit('[data-settings-open]');
         if (!row || !root.contains(row)) return;
         // By its id: a result outlives the language whose words found it.
