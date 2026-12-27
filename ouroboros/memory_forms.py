@@ -525,21 +525,22 @@ def _equal_part(room, needs):
 
 
 def by_turns(snapshot, table, taken, added, target, current, level, measure, price, late=(), work_room=None, missing=None, laid=()):
-    """How a view that had to step down gives back what the room still holds. The replies my human's words need come first
-    and may spend the room kept for the work (``work_room``: the window's own bound). Then the first words of each message of
-    theirs elsewhere, which else stands as a bare address, take turns with all the rest together: they weigh little, and
-    this first pass gives them no more than one half of the room, or as much as a text needs for each message that all the
-    room would hold whole. The sides (``_sides``) share the rest by turns, each from
-    its newest end, and my human's words elsewhere once more from those that need the least room. Always the piece that
-    leaves its side with the least, so each may have an equal part and what one does not need goes to the others. A piece
-    that does not fit is passed over, and one larger than an equal part comes after all of its side: a huge paste holds up
-    nothing. Inside my story alone no older telling goes before a newer one. What stood by a telling of mine (whole replies
-    of a finished work, accounts, earlier results elsewhere) takes no more than was ``missing`` when what is told nowhere
-    began to go: at the edge of a window almost nothing changes, and the tighter it is, the more of the fresh talk stands
-    beside old words. The other forms come back last (``restore``), but below my tellings none of my story while a side
-    still waits: its crumbs would change the beginning of every request (``missing`` is None where my tellings fit). No day,
-    no count and no share anyone set: a part follows from the room and from what there is. ``late``: my human's words here
-    and on my records, which yield last of all, and only as many as it takes."""
+    """How a view that had to step down gives back what the room still holds. First a text for each message of my human's
+    elsewhere that stood whole and that all the room would hold whole: none of these is left to a bare address. Then the
+    replies my human's words need, which the room kept for the work pays for (``work_room``: the window's own bound), so that
+    a long one takes nothing from all the rest. Then the first words of each message of theirs elsewhere, which else stands
+    as a bare address, take turns with all the rest together: they weigh little, and this pass gives them no more than one
+    half of the room. The sides (``_sides``) share the rest by turns, each from its newest end, and my human's words
+    elsewhere once more from those that need the least room. Always the piece that leaves its side with the least, so each
+    may have an equal part and what one does not need goes to the others. A piece that does not fit is passed over, and one
+    larger than an equal part comes after all of its side: a huge paste holds up nothing. Inside my story alone no older
+    telling goes before a newer one. What stood by a telling of mine (whole replies of a finished work, accounts, earlier
+    results elsewhere) takes no more than was ``missing`` when what is told nowhere began to go: at the edge of a window
+    almost nothing changes, and the tighter it is, the more of the fresh talk stands beside old words. The other forms come
+    back last (``restore``), but below my tellings none of my story while a side still waits: its crumbs would change the
+    beginning of every request (``missing`` is None where my tellings fit). No day, no count and no share anyone set: a part
+    follows from the room and from what there is. ``late``: my human's words here and on my records, which yield last of
+    all, and only as many as it takes."""
     for step in ("F7", "F6a"):  # a few of a kind can weigh less than what their shorter form needs beside them
         group = [pair for pair, _saving in added if pair[0] == step]
         for pair in group:
@@ -552,25 +553,28 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     if current > target:
         take_shortest_prefix(late, taken, current, target, level, measure)
         current = measure(level(taken))
-    needed = work_room_replies(snapshot, table)
+    needed, begun = work_room_replies(snapshot, table), current
+    held = [entry for entry in added if entry[0] in taken and entry[0] not in needed]
+    first = {pair: saving for pair, saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}
+    rest, left, firm = dict(held), target - current, set()
+    for pair in reversed(first):  # what stood whole and all this room would hold whole never stands as a bare address
+        if (whole := ("F7", pair[1].removeprefix("bare:"))) not in taken.old:
+            firm.add(pair)
+            left -= first[pair] + rest.get(whole, 0)
+        if left < 0:
+            break
+    current = restore(snapshot, table, taken, added, target, current, level, measure, price, firm)
+    texts = current - begun
     current = restore(snapshot, table, taken, added, target if work_room is None else max(target, work_room), current, level,
                       measure, price, needed)
+    if work_room is not None:  # which pays for these replies: a long last one takes nothing from all the rest
+        target = max(target, min(work_room, target + current - begun - texts))
     if current > target:
         return current
     fits, apart, missing, lifted = missing is None, missing not in (None, math.inf), math.inf if missing is None else missing, _Lifted(taken)
-    held = [entry for entry in added if entry[0] in taken and entry[0] not in needed]
-    if first := {pair: saving for pair, saving in held if pair[0] == "F7" and pair[1].startswith("bare:")}:  # no bound where both fit
-        half = _equal_part(target - current, [sum(first.values()), sum(saving for pair, saving in held if pair not in first)])
-        rest, left, firm = dict(held), target - current, set()
-        for pair in reversed(first):  # what stood whole and all this room would hold whole never stands as a bare address
-            if (whole := ("F7", pair[1].removeprefix("bare:"))) not in taken.old:
-                firm.add(pair)
-                left -= first[pair] + rest.get(whole, 0)
-            if left < 0:
-                break
-        half += current
-        current = restore(snapshot, table, taken, added, target, current, level, measure, price, firm)
-        current = restore(snapshot, table, taken, added, min(target, half), current, level, measure, price, first)
+    if first:  # no bound where both fit
+        half = _equal_part(target - current + texts, [sum(first.values()), sum(saving for pair, saving in held if pair not in first)])
+        current = restore(snapshot, table, taken, added, min(target, current - texts + half), current, level, measure, price, first)
     queues = _sides(snapshot, table, taken, [entry for entry in held if entry[0] in taken], price, laid, fits or apart, apart)
     def in_order(piece):  # a telling that comes back inside my story
         step, ident = piece[0][0]

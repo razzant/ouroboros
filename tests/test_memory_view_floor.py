@@ -399,6 +399,23 @@ def test_a_message_of_my_humans_that_the_whole_room_would_hold_never_stands_by_a
     assert replies > 3
 
 
+def test_a_long_last_reply_takes_nothing_from_my_humans_words_elsewhere_nor_from_the_other_sides():
+    """The reply my human answers may spend the room kept for the work. Counted into the shared room instead, a long one left
+    nothing for all the rest: every message of theirs from other conversations stood by a bare address, whole ones too."""
+    groups = [syn.conversation(20 + i, notes=1, words=4, word_chars=(200, 900)[i % 2], owner=True) for i in range(20)]
+    lane, seen = [syn.spoken(n, "ouroboros", 1_200) for n in range(20)], set()
+    for chars in (1_000, 8_000, 24_000, 60_000):
+        last = {**syn.spoken(20, "ouroboros", chars), "protected_reply": True}
+        snapshot = syn.snapshot(room_facts=syn.room(lane1=[*lane, last]), conversations=groups, story=syn.placed_pages(20, 1_500))
+        level = mf.fit_memory_view(snapshot, frame(8_000, 38_000))
+        room, gone = mv.render_room(snapshot, level), dict(level.addressed)
+        assert last["line"] in room and tokens(snapshot, level) <= 8_000 + mf.tokens_of(mv.json_chars(last["line"])) + 1
+        seen.add((frozenset(gone["F7"]), len(gone.get("F6a", ())), len(gone["F2"])))
+    assert len(seen) == 1, [(len(words), chats, replies) for words, chats, replies in seen]
+    held = {word["id"] for group in groups for word in group["rooms"][0]["words"]} - {ident.removeprefix("bare:") for ident in gone["F7"]}
+    assert len(held) > 36  # what the older order, which gave them the whole room, kept
+
+
 def test_a_view_that_narrows_keeps_what_stood_whole_before_the_first_words_of_newer_messages():
     """A running work shows eight old short messages whole and two newer long ones by their first words. When it narrows to
     what holds the eight and no more, the two go to their addresses: first words came back first, and three of the eight,
