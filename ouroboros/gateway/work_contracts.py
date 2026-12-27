@@ -561,6 +561,7 @@ class WorkMemberState(TypedDict):
     window_previews: NotRequired[Optional[List[str]]]  # local window offers, no right to look; None: the host could not look
     standard_retry: NotRequired[Literal[True]]  # that attempt's provider answered the host's Standard resend
     last_resume: NotRequired[LastResume]
+    returns_on: NotRequired[str]  # when this task, stopped by the monthly limit, goes on by itself; past: it is due
     close_expired: NotRequired[WorkControl]
 
 

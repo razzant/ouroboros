@@ -400,7 +400,7 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
         if task.get("_presence_turn"):  # a Presence turn parks as its own built record, never the lane seed (#2566)
             from ouroboros.presence_carrier import park_record
             resumed_task = park_record(task, ctx.DRIVE_ROOT, evt.get("task"))
-        resumed_task["_budget_pause"] = dict(pause)
+        resumed_task["_budget_pause"] = {"paused_at": utc_now_iso(), **pause}
         if prestart:
             resumed_task["_attempt"] = attempt  # the fresh attempt this event was just checked against
             resumed_task["_execution_handoff_sec"] = pause["execution_consumed_sec"]

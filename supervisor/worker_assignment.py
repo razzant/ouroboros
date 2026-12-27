@@ -86,6 +86,12 @@ def _tick_parked_work(queue: Any) -> None:
         wake_ready_sleepers(queue)
     except Exception:
         log.warning("Sleep-wake pass failed; sleepers keep sleeping", exc_info=True)
+    try:
+        from supervisor import month_return
+
+        month_return.tick(queue)
+    except Exception:
+        log.warning("Works the monthly limit stopped keep waiting this pass", exc_info=True)
     # External stop/readback belongs to the generation's off-loop maintenance
     # owner. Assignment only advances source-backed sleep readiness here.
 
@@ -1283,10 +1289,8 @@ def _assign_before_capacity():
                 )
                 if st.get("owner_chat_id"):
                     from ouroboros.host_notice import phrase
-                    text, said = phrase(
-                        "dispatch_budget_pause", "Model budget reached. Queued tasks that need paid model calls are paused before "
-                        "dispatch; work whose next call can still run free continues. Raising the limit does not "
-                        "resume them automatically: Resume continues each one.")
+                    from supervisor.month_return import paused_words
+                    text, said = phrase("dispatch_budget_pause", paused_words())
                     _pool().send_with_budget(
                         int(st["owner_chat_id"]), f"🚫 {text}", progress_meta=said,
                         role="system", system_type="budget_notice")

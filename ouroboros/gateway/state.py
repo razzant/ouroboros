@@ -281,6 +281,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         decision_owners=decision_owners, work_facts=work_facts, park_clock=(observed_at, park_limits),
         folder_waits=folder_waits,
     )
+    accounting["month"]["waiting"] = sum(bool((row.get("stop") or {}).get("returns_on")) for row in decision_owners)
     panic_recovery, panic_complete = _panic_recovery(decision_owners, work_facts)
     close_unconfirmed = any(facts.get("close_unconfirmed") for facts in work_facts.values())  # ``_expired_parks``
     census_complete = activity_availability["complete"] and not activity_availability["explained"]
@@ -893,6 +894,10 @@ def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *
         copy_activity_inputs(drive_root, direct_turns=direct_turns, availability=availability,
                              owners_only=owners_only, note_waits=work_facts is not None, authors=authors,
                              folder_waits=folder_waits))
+    if not owners_only:
+        from supervisor.month_return import told_when
+
+        pending_rows = told_when(pending_rows)
     owners = [(str(row.get("activity_id") or ""), row) for row in direct_rows]
     owners += [(str(row.get("id") or ""), row) for row in pending_rows]
     owners += [(tid, row) for tid, row, _started in running_rows]

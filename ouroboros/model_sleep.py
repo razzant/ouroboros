@@ -1142,6 +1142,8 @@ def resumer_words(by: Any) -> str:
     actor = str(by.get("actor") or "") if isinstance(by, dict) else ""
     if actor == "owner":
         return "an explicit Resume by your human"
+    if actor == "host":  # its own act, in its own words (``control_actor.host_control``)
+        return str(by.get("text") or "")
     if actor != "ouroboros":
         return ""
     reason = " ".join(str(by.get("text") or "").split())  # whole: a resumer's reason is never cut

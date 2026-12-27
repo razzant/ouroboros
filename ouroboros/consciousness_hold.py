@@ -214,7 +214,7 @@ def held_wake_cause(drive_root, task_id: str, *, window=None) -> dict:
             # nothing: unknown, never a queue position, and no stored fact (an old pause, a fence) is read as its hold.
             if row is None:
                 return {"cause": "", "ceiling_usd": None}
-            metadata = dict(row.get("metadata") or {})
+            row, metadata = dict(row), dict(row.get("metadata") or {})
             held, veto = queue_hold(row, q.BUDGET_ROOT_FENCES), queue_veto(row, q.BUDGET_ROOT_FENCES)
         facts = controls(drive_root, task_id)
         own = facts.get("budget_pause") or {}
@@ -243,6 +243,11 @@ def held_wake_cause(drive_root, task_id: str, *, window=None) -> dict:
     result = {**hold_cause(metadata, own, members, held, veto), **started}
     if window is not None and allowance_stopped(metadata, own, witnesses):
         result.update(_resume_room(drive_root, task_id, metadata, own))
+    if result["cause"] == "total_budget":
+        from supervisor.month_return import returning
+
+        if returns := returning([row]).get(task_id):  # the monthly limit stopped it: it goes on without a press
+            result["returns_on"] = returns
     return result
 
 

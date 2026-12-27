@@ -31,7 +31,7 @@ supervisor/events_schedule_task.py, events_subagent_admission.py, workspace_prep
 supervisor/events_runtime_controls.py, events_evolution_done.py, consciousness_carriers.py — Evolution, consciousness, rollback (§6.13)
 supervisor/events_budget.py, budget_resume.py, budget_resume_unstarted.py, exact_resume_publication.py — usage, the money limit and the return of paused work (§6.8)
 supervisor/owner_pause_control.py, owner_pause_resume.py, events_mind_controls.py, ouroboros/tools/control_mind.py — Pause and Resume of a whole tree, by my human or me (§6.8)
-supervisor/worker_owner_wait.py, park_confirmation.py, sleep_wake.py, ended_work_helpers.py — tasks that wait or sleep: the kept worker, wake and close (§5.1, §6.8)
+supervisor/worker_owner_wait.py, park_confirmation.py, sleep_wake.py, month_return.py, ended_work_helpers.py — tasks that wait or sleep: the kept worker, wake, the return on the first of the month and close (§5.1, §6.8)
 supervisor/continuation_admission.py, tree_census.py, ouroboros/local_custody_repair.py, custody_owed.py — Continue after an interruption (§6.8)
 supervisor/queue_schedules.py, schedule_lifecycle.py, schedule_occurrence.py, schedule_time.py, schedule_watch.py, schedule_notes.py, schedule_view.py, followup_policy.py — schedules: the table, due times, watches and notes (§5)
 tools/followup.py, followup_trigger.py, ouroboros/schedule_contract.py, ouroboros/gateway/schedules.py — making schedules, tool and API (§5)
