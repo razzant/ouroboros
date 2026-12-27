@@ -397,9 +397,10 @@ def _shelf_addresses(address: KnowledgeAddress, *, after: str = "", limit: int |
             topic = "/".join(parts)[:-3]
             try:
                 item = replace(address, topic=sanitize_topic(topic))
-                # The walk enters no link, so what is not one stands in the shelf; Windows' junctions are not told from folders.
-                resolved = (item.path.resolve() if os.name == "nt" or os.path.islink(item.path)
-                            else resolved_shelf / f"{item.topic}.md")
+                # The walk enters no link, so the note it met stands in the shelf unless it is one itself. A name that was
+                # trimmed is another path, and Windows does not tell a junction from a folder: both are resolved.
+                resolved = (item.path.resolve() if item.topic != topic or os.name == "nt" or os.path.islink(item.path)
+                            else resolved_shelf / f"{topic}.md")
                 resolved.relative_to(resolved_shelf)
             except ValueError:
                 continue

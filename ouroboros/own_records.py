@@ -41,6 +41,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
+import yaml
+
 from ouroboros import dialogue_words as dw
 
 KINDS = ("telling", "page", "part", "account", "note", "legacy", "mark")
@@ -50,9 +52,6 @@ _WAIT = 0.25  # seconds a read beside messages gives a publisher's commit; a lon
 _AT_ONCE = 8  # files read side by side: thousands of small ones wait for the disk one by one, not for the processor
 _EXCERPT = 240  # as a message's excerpt (``dialogue_recall.EXCERPT_CHARS``)
 _ORDER = "newest first"
-_HEADINGS = re.compile(r"""\A---\r?\n.*?^---[ \t\r]*$                      # not a heading: the metadata,
- |^[ \t>]*(`{3,}(?![^\n]*`)|~{3,}).*?(?:^[ \t>]*\1[`~]*[ \t\r]*$|\Z)  # and what stands between fences
- |(?P<heading>^[ ]{0,3}\#{1,6}(?=\s|\Z)|^(?=[ ]{0,3}[^\s\#>|+*-][^\n]*\n[ ]{0,3}(?:=+|-{2,})[ \t\r]*$))""", re.M | re.S | re.X)
 _SCRATCHPAD = "scratchpad"  # the address of its notes, as ``project:<id>`` is of a Project's files without a room
 _HOST_ROW = re.compile(r"Task finished \([a-z_]*\)|\[swarm mirror gap\] \(")  # a journal's milestones the host wrote itself
 _KEPT = "records, journals, workpads and scratchpad"  # what the list of ``memory_read`` holds besides notes
@@ -80,12 +79,11 @@ class Hit(NamedTuple):
 
 class NoteHit(NamedTuple):
     """One knowledge note with the words: ``sections`` are ``(start, end, text)`` of each section that holds them."""
-    scope: str
+    address: Any
     topic: str
-    revision: str
+    raw: bytes
     written: str
-    archived: bool
-    sections: Tuple[Tuple[int, int, str], ...]
+    sections: List[Tuple[int, int, str]]
 
 
 class Found(NamedTuple):
@@ -98,8 +96,13 @@ class Found(NamedTuple):
 
 def _side_by_side(read: Callable[[Any], Any], items: Iterable[Any]) -> Iterator[Any]:
     """``read`` of each, in the order of ``items``."""
+    items = list(items)
     with ThreadPoolExecutor(_AT_ONCE, thread_name_prefix="own-records") as threads:
-        yield from threads.map(read, items)
+        try:
+            results = threads.map(read, items)
+        except RuntimeError:  # no thread to start (a PID-limited container)
+            results = map(read, items)
+        yield from results
 
 
 def readable(ctx: Any, tool: str, args: Mapping[str, Any]) -> bool:
@@ -141,8 +144,9 @@ def _open(store: Any, catch_up: bool, *, any_offset: bool = False) -> Iterator[s
 
 def _read(db: sqlite3.Connection, where: str, *given: Any) -> List[List[Any]]:
     """The records ``where`` selects, in their order, handed over as one row: after each row SQLite gives, a thread that
-    computes beside this one takes its turn."""
-    return sorted(json.loads(db.execute(_SQL + where, given).fetchone()[0]))
+    computes beside this one takes its turn. A value that is an object stays its text."""
+    rows = json.loads(db.execute(_SQL + where, given).fetchone()[0])
+    return [[json.dumps(each) if isinstance(each, (dict, list)) else each for each in row] for row in sorted(rows)]
 
 
 def _maybe(query: dw.WordQuery) -> Callable[[str], bool]:
@@ -212,13 +216,13 @@ class Bound(NamedTuple):
     first: str
     last: str
 
-    def takes(self, written: Iterable[Any], spans: Iterable[Optional[Mapping[str, Any]]]) -> bool:
+    def takes(self, written: Iterable[Any], spans: Iterable[Optional[str]]) -> bool:
         """A record written or corrected inside, or one over rows of it: an end inside, or the bound within its span."""
         from ouroboros.memory import chat_history_period
 
         if any(self.has(ts) for ts in written):
             return True
-        for start, end in ((span.get("start"), span.get("end")) for span in filter(None, spans)):
+        for start, end in ((span.get("start"), span.get("end")) for span in map(json.loads, filter(None, spans))):
             if start and end and (self.has(start) or self.has(end) or any(
                     chat_history_period({"date_from": start, "date_to": end})(edge) for edge in (self.first, self.last) if edge)):
                 return True
@@ -250,27 +254,41 @@ def _shelves(root: Path, gaps: List[str]) -> Iterator[Any]:
         yield replace(shelf, shelf=shelf.canonical_root / "projects" / project / "knowledge", project_id=project)
 
 
-def _sections(text: str) -> List[Tuple[int, int, str]]:
+def _sections(raw: bytes, path: Path) -> List[Tuple[int, int, str]]:
     """The note cut at each heading, whatever its level: ``(start_char, end_char, text)``; what stands before the first
-    heading, its title and summary included, is a section too."""
-    cuts = sorted({0, len(text), *(found.start() for found in _HEADINGS.finditer(text) if found["heading"] is not None)})
-    return [(a, b, text[a:b]) for a, b in zip(cuts, cuts[1:])]
+    heading, its title and summary included, is a section too. A note that does not parse is one section."""
+    from ouroboros.knowledge_versions import _char_offsets
+    from ouroboros.markdown_source import markdown_heading_starts
+
+    try:
+        starts = markdown_heading_starts(raw, str(path))
+    except (yaml.YAMLError, ValueError):
+        starts = []
+    cuts = sorted({0, len(raw), *starts})
+    chars = _char_offsets(raw, set(cuts))
+    return [(chars[a], chars[b], raw[a:b].decode("utf-8")) for a, b in zip(cuts, cuts[1:])]
+
+
+def _with_words(query: dw.WordQuery, maybe: Callable[[str], bool], raw: bytes, path: Path) -> List[Tuple[int, int, str]]:
+    """The note's sections that hold the words; one that lacks them as a whole is not parsed."""
+    return [each for each in _sections(raw, path) if _holds(query, maybe, each[2])] if (
+        maybe(dw.normalize(raw.decode("utf-8")))) else []
 
 
 def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: List[str]) -> Tuple[List[NoteHit], int]:
     from datetime import datetime, timezone
 
-    from ouroboros.knowledge import GLOBAL_ADDRESS_TOPICS, _navigation_descriptor, _shelf_addresses
+    from ouroboros.knowledge import GLOBAL_ADDRESS_TOPICS, _shelf_addresses
 
     maybe, listed, unread = _maybe(query), [], []  # type: ignore[var-annotated]
-    holds = lambda text: _holds(query, maybe, text)  # noqa: E731
     since = bound_of({"date_from": bound.first}) if bound is not None and bound.first else None
 
     def topics(shelf: Any) -> Tuple[List[Tuple[Any, str]], str]:
         skipped, found = [], []  # type: ignore[var-annotated]
-        try:  # an old Project's copy of a global note is left out: every reader of that name opens the global one
-            found = [(address, topic) for address, topic, _resolved in _shelf_addresses(shelf, gaps=skipped) or ()
-                     if shelf.scope == "global" or address.topic not in GLOBAL_ADDRESS_TOPICS]
+        try:
+            for address, topic, _resolved in _shelf_addresses(shelf, gaps=skipped) or ():
+                if shelf.scope == "global" or address.topic not in GLOBAL_ADDRESS_TOPICS:
+                    found.append((address, topic))  # not an old Project's copy: every reader of that name opens the global note
         except OSError as exc:
             skipped.append(exc)
         return found, f"part of the {shelf.scope} shelf was not read" if skipped else ""
@@ -278,20 +296,18 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
     def note(item: Tuple[Any, str]) -> Optional[NoteHit]:
         address, topic = item
         try:
-            text = (raw := address.path.read_bytes()).decode("utf-8")
-            held = tuple(each for each in _sections(text) if holds(each[2])) if maybe(dw.normalize(text)) else ()
-            if not held:
-                return None
-            written = datetime.fromtimestamp(address.path.stat().st_mtime, timezone.utc).isoformat()
+            raw, stamp = address.path.read_bytes(), address.path.stat().st_mtime
+            held = _with_words(query, maybe, raw, address.path)
         except (OSError, UnicodeDecodeError):
             unread.append(topic)
             return None
-        archived = _navigation_descriptor(address, raw).get("state") == "archived"
-        return NoteHit(address.scope, topic, hashlib.sha256(raw).hexdigest(), written, archived, held)
+        return NoteHit(address, topic, raw, datetime.fromtimestamp(stamp, timezone.utc).isoformat(), held) if held else None
 
-    for found, gap in _side_by_side(topics, _shelves(root, gaps)):
+    unlisted: List[str] = []
+    for found, gap in _side_by_side(topics, _shelves(root, unlisted)):
         listed += found
         gaps.extend([gap] if gap else [])
+    gaps += unlisted
     notes = [each for each in _side_by_side(note, listed) if each is not None]
     if unread:
         gaps.append(f"{len(unread)} {'note was' if len(unread) == 1 else 'notes were'} not read")
@@ -306,26 +322,28 @@ def is_file_room(room: str) -> bool:
     return room == _SCRATCHPAD or room.startswith("project:")
 
 
-def _journal_hits(path: Path, pid: str, room: str, holds: Callable[[str], bool]) -> Tuple[List[Hit], int]:
+def _journal_hits(path: Path, pid: str, room: str, query: dw.WordQuery, maybe: Callable[[str], bool]) -> Tuple[List[Hit], int]:
     from ouroboros.tools.project_journal_reader import journal_rows
 
     rows, unreadable, snapshot = journal_rows(path, pid)
     said = [(at, row, str(row.get("text") or "")) for at, row in enumerate(reversed(rows))]
+    if not maybe(dw.normalize("\n".join(text for _at, _row, text in said))):
+        return [], unreadable
     return [Hit(0, str(row.get("kind") or "note"), "journal row", room, str(row.get("ts") or ""), text, reader=(
         f"journal_read(project_id='{pid}', limit=1, offset={at}, snapshot='{snapshot}')"))
-        for at, row, text in said if holds(text) and not (row.get("type") == "work_location" or _HOST_ROW.match(text))], unreadable
+        for at, row, text in said if _holds(query, maybe, text) and not (row.get("type") == "work_location" or _HOST_ROW.match(text))], unreadable
 
 
-def _workpad_hits(path: Path, pid: str, room: str, holds: Callable[[str], bool]) -> Tuple[List[Hit], int]:
+def _workpad_hits(path: Path, pid: str, room: str, query: dw.WordQuery, maybe: Callable[[str], bool]) -> Tuple[List[Hit], int]:
     from datetime import datetime, timezone
 
     raw, stamp = path.read_bytes(), path.stat().st_mtime
-    held = [each for each in _sections(text) if holds(each[2])] if holds(text := raw.decode("utf-8")) else []
+    held = _with_words(query, maybe, raw, path)
     return [Hit(0, pid, "workpad", room, datetime.fromtimestamp(stamp, timezone.utc).isoformat(), held[0][2], "as it reads now", reader=(
         f"memory_read(source='workpad:{pid}', version='{hashlib.sha256(raw).hexdigest()}', start={held[0][0]})"))] if held else [], 0
 
 
-def _scratchpad_hits(path: Path, shown: str, holds: Callable[[str], bool]) -> Tuple[List[Hit], int]:
+def _scratchpad_hits(path: Path, shown: str, query: dw.WordQuery, maybe: Callable[[str], bool]) -> Tuple[List[Hit], int]:
     """The scratchpad's journal keeps every note as it was added and every fold with the notes it replaced."""
     hits, unread = [], 0
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):  # ``read_file`` counts lines so
@@ -338,7 +356,7 @@ def _scratchpad_hits(path: Path, shown: str, holds: Callable[[str], bool]) -> Tu
         except (AttributeError, KeyError, TypeError, ValueError):
             unread += 1
             continue
-        if holds(text):
+        if _holds(query, maybe, text):
             at = max(0, line.find(f'"{block}":'))  # a fold stands after the notes it replaced
             hits.append(Hit(0, f"on line {number}", "scratchpad note", _SCRATCHPAD, str(row.get("ts") or ""), text,
                             "a fold of earlier ones" if block == "fold_block" else "", reader=(
@@ -369,7 +387,6 @@ def _file_hits(ctx: Any, root: Path, query: dw.WordQuery, room: str, bound: Opti
     from ouroboros.tool_access_roots import scoped_read_actor
 
     maybe, found, closed, unread = _maybe(query), [], [], 0  # type: ignore[var-annotated]
-    holds = lambda text: _holds(query, maybe, text)  # noqa: E731
     names, passes = _project_dirs(root)[0], []  # type: ignore[var-annotated]
     chats = {str(row.get("id")): str(row.get("chat_id") or "") for row in list_reserved_projects(root, require_readable=bool(names))}
     projects = [pid for pid in names if room in ("", chats.get(pid), f"project:{pid}")]
@@ -393,7 +410,7 @@ def _file_hits(ctx: Any, root: Path, query: dw.WordQuery, room: str, bound: Opti
     def one(step: Tuple[Path, Callable[..., Tuple[List[Hit], int]], Tuple[str, ...]]) -> Tuple[List[Hit], int]:
         path, read, args = step
         try:
-            return read(path, *args, holds)
+            return read(path, *args, query, maybe)
         except FileNotFoundError:
             return [], 0
         except (OSError, ValueError):
@@ -457,11 +474,14 @@ def _record_line(query: dw.WordQuery, hit: Hit) -> str:
 
 
 def _note_line(query: dw.WordQuery, note: NoteHit) -> str:
+    from ouroboros.knowledge import _navigation_descriptor
+
     start, end, text = note.sections[0]
+    scope, archived = note.address.scope, _navigation_descriptor(note.address, note.raw).get("state") == "archived"
     more = f", {len(note.sections)} sections hold the words, the first" if len(note.sections) > 1 else ""
-    return (f"- knowledge note {note.topic} ({note.scope}{', archived' if note.archived else ''}), written {note.written[:10]}"
-            f"{more}: «{dw.excerpt(query, text, _EXCERPT)}»; knowledge_read(topic={note.topic!r}, scope={note.scope!r}, "
-            f"version='{note.revision}', start_char={start}, end_char={end})")
+    return (f"- knowledge note {note.topic} ({scope}{', archived' if archived else ''}), written {note.written[:10]}"
+            f"{more}: «{dw.excerpt(query, text, _EXCERPT)}»; knowledge_read(topic={note.topic!r}, scope={scope!r}, "
+            f"version='{hashlib.sha256(note.raw).hexdigest()}', start_char={start}, end_char={end})")
 
 
 def _place_lines(root: Path, query: dw.WordQuery, found: Found, dated: bool = False) -> List[Callable[[], str]]:
