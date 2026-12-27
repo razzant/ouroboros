@@ -56,6 +56,21 @@ def test_each_boundary_replaces_one_attempt_file_with_the_one_serializer(tmp_pat
     assert not list(_file(tmp_path).parent.glob("working_checkpoint-a*"))
 
 
+def test_half_a_surrogate_pair_in_a_calls_arguments_never_stops_a_save(tmp_path):
+    """A model may escape half a surrogate pair in any argument, and the trace keeps the call. A state that could not be
+    encoded held the work before its next tool until Stop; a pause and an owner's wait store the same state whole."""
+    from ouroboros.owner_wait import store_continuation_source
+    from ouroboros.utils import sanitize_tool_args_for_log as recorded
+
+    ctx, limit_ctx = _loop_ctx(tmp_path)
+    limit_ctx.llm_trace = {"tool_calls": [{"tool": "write_file", "args": recorded("write_file", {"content": "half \ud83d a pair"})}]}
+    assert wc.save_round(limit_ctx, "pre_effect") is True
+    saved = wc.read_working(tmp_path, "pause-task", 1)[1]
+    assert saved["trace"]["tool_calls"][0]["args"] == {"content": r"half \ud83d a pair"}
+    assert store_continuation_source(ctx, saved, "pause")
+    assert recorded("write_file", {"content": "\ud83d" * 4_000})["content"].startswith("<TRUNCATED:content:")  # hashed too
+
+
 @pytest.mark.parametrize('failure,cause', [
     ({'failure_code': 'quota_exhausted'}, 'quota_exhausted'),
     ({'failure_code': 'transport_unavailable', 'provider_code': 'remote_scope_unconfirmed'}, 'remote_scope_unconfirmed')])

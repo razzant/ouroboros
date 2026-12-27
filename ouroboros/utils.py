@@ -1530,7 +1530,8 @@ def sanitize_tool_args_for_log(
             return {"_depth_limit": True}
         if key.lower() in _SECRET_KEYS:
             return "*** REDACTED ***"
-        if isinstance(value, str):
+        if isinstance(value, str):  # half a surrogate pair stays the escape it came as: what keeps this copy must encode
+            value = value.encode("utf-8", "backslashreplace").decode("utf-8")
             if len(value) > threshold:
                 return f"<TRUNCATED:{key}:{len(value)}ch:sha={sha256_text(value)[:12]}>"
             return value
