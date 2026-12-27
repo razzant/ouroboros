@@ -174,7 +174,7 @@ def test_architecture_registers_each_new_public_metadata_surface():
     architecture = architecture_text(REPO)
 
     for path in (
-        ".github/workflows/scorecard.yml",
+        "scorecard.yml",
         "CODE_OF_CONDUCT.md",
         "CITATION.cff",
         "docs/benchmarks/evidence.json",

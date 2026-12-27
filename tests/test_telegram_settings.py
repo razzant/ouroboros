@@ -800,7 +800,7 @@ def test_server_notes_agree_on_timing_and_the_move_with_ouroboros_quit(tmp_path)
              "With Ouroboros still quit, edit only these two keys", "Start Ouroboros."]
     positions = [runbook.index(step) for step in steps]
     assert positions == sorted(positions)
-    row = next(line for line in book.splitlines() if line.startswith("- `skills/telegram/SKILL.md`"))
+    row = next(line for line in book.splitlines() if line.startswith("`skills/telegram/SKILL.md` "))
     assert "`TELEGRAM_API_BASE`" in row and "`TELEGRAM_API_FILES_DIR`" in row
 
 
