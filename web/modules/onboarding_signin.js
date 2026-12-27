@@ -655,7 +655,7 @@ export function createSigninStep(env) {
             if (entry && use) {
                 const waits = keyChecks.waiting;
                 use.disabled = !trim(form[entry.key.stateKey]) || Boolean(keyChecks.refusal()) || waits;
-                use.toggleAttribute('aria-busy', waits);
+                if (waits) use.setAttribute('aria-busy', 'true'); else use.removeAttribute('aria-busy');
                 const hint = root.querySelector('[data-key-hint]'), line = root.querySelector(`[data-key-check="${entry.key.id}"]`);
                 keyChecks.paint();
                 if (hint) hint.hidden = Boolean(line && !line.hidden && line.querySelector('.ui-status')?.textContent);
