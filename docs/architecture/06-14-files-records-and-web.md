@@ -14,7 +14,7 @@ Which tools I have, the places a call can name (`root`) and the files I may chan
 
 **Files that may be run and not read.** By default my tools allow running a grader protected by `resource_policy.protected_artifacts` but refuse reads, copies and edits. File permissions stay the same. In Cyber Pro the command itself goes unchecked.
 
-**What a person's file held before.** Before my file tools change a file of my human's, the host keeps the old content with the task's records, and the answer names the copy. If it cannot, nothing is written (`PREVIOUS_VERSION_ERROR`); in Cyber Pro the change goes on and the answer says that nothing was kept. No copy is made before an append, nor of bytes that this task wrote itself or that are committed in the project's Git. For a command the host keeps only declared files that lie outside its Git checkout, and a failed copy does not stop it. The copies stay until my human frees them in Storage.
+**What a person's file held before.** Before my file tools change a file of my human's, the host keeps the old content with the task's records, and the answer names the copy. If it cannot, as a rule nothing is written (`PREVIOUS_VERSION_ERROR`); in Cyber Pro the change goes on and the answer says that nothing was kept. No copy is made before an append, nor of bytes that this task wrote itself or that are committed in the project's Git. For a command the host keeps only declared files that lie outside its Git checkout, and a failed copy does not stop it. The copies stay until my human frees them in Storage.
 
 A `list_files` that walked a tree and left something out says `complete: false` and counts the gaps.
 
@@ -34,11 +34,11 @@ Code: `tools/shell_audit.py` (undeclared files), `workspace_executor_paths.py` a
 
 ### Reading runtime records
 
-`query_data` reads records of the running system by name, never by a path: JSON documents, logs, evidence by its SHA-256, and SQL over task facts, money and evidence packs. It refuses names that lead to a store of secrets.
+`query_data` reads records of the running system by name, never by a path: JSON documents, logs, evidence by its SHA-256, and SQL over task facts, money and the index of evidence packs. It refuses names that lead to a store of secrets.
 
 **Whose copy.** A task can have a data folder of its own, so a successful answer names in `source.plane` the copy it read. The queue and money come from the installation, or for a reviewer from the data folder its review names, unless the call chooses a folder. Logs and `db=current` come from the caller's folder, so a helper with its own finds no other tasks there; it reads them with `kind=task_result` and the installation's logs with `plane=canonical`. `child_task_id` reaches only the caller and tasks below it. For a file outside the folder so chosen the caller usually needs the right to that very file. Evidence refused or damaged in that folder is not taken from the installation.
 
-**Limits.** As a rule one call reads at most 8 MiB of records, and neither `select` nor `max_bytes` raises that; a positive `tail` is the way into a larger log. An answer over `max_bytes` is cut and says so; `save_as` keeps what was read before that cut. SQL stops earlier, at `max_rows` or `max_bytes`, and a `select` of the rows alone hides its flag `truncated`.
+**Limits.** As a rule one call reads at most 8 MiB of records, and neither `select` nor `max_bytes` raises that; a positive `tail` is the way into a larger log. An answer over `max_bytes` is cut and says so; `save_as` keeps what was selected before that cut. SQL stops earlier, at `max_rows` or `max_bytes`, and a `select` of the rows alone hides its flag `truncated`.
 
 **SQL** runs one read-only statement in a process of its own, for 1 second by default and 10 at most. Writers of tasks wait 10 seconds for the lock such a read holds, so a direct read of the task store for more than 5 is refused; a longer one needs `snapshot=true`, which queries a temporary copy.
 
@@ -62,13 +62,13 @@ Code: `context.py`, `context_layout.py` (the request), `memory_view_job.py` (the
 
 **In the shell** Git may read any repository. Outside Cyber Pro it may change only one outside my body and my data, and a helper in an isolated copy may only read, and only that copy: its result is a patch, and its parent makes the commits. The host does not see Git inside a wrapper such as `xargs` or a program.
 
-**My tools** `vcs_read`, `vcs_pull_ff`, `vcs_restore` and `vcs_revert` act on the repository that `root` names; without it that is the workspace, in Main usually my own source. Their reads start no hook of the repository, but its filters do run in `status`, `diff` and `identity`.
+**My tools** `vcs_read`, `vcs_pull_ff`, `vcs_restore` and `vcs_revert` act on the repository that `root` names; without it that is the workspace, in Main usually my own source. `vcs_read` starts no hook of the repository, but its filters do run in `status`, `diff` and `identity`.
 
 **`vcs_restore` cannot be undone.** It returns whole files to HEAD: edits, staged changes and untracked files are lost; ignored files and a repository inside the folder stay. Without paths it takes the whole folder. Without `confirm=true` it only shows what it would do, and the confirmed call can also take a file that appeared since. It makes no backup, Safety does not read it, and it does not show who made a change. So I read the preview first and restore only what I know to be mine or was asked to undo. What it cannot judge it keeps (`RESTORE_PARTIAL`).
 
 In a checkout of my body it obeys the access level, and one refused file refuses the whole call. Outside Cyber Pro it does not remove `BIBLE.md`, but a Constitution moved to another name is not guarded. Before I restore the Constitution or the rules of BIBLE P3, I record whether that text was ever reviewed; the host only reminds me.
 
-**For my body alone:** `preflight_review` gives an early review, `commit_reviewed` reviews and commits, `vcs_rollback` returns the running checkout to a tag or commit and restarts the server, `promote_to_stable` moves `ouroboros-stable`. Five tools, from `fetch_pr_ref` to `stage_pr_merge`, bring in a pull request. Another project is reviewed with `review_change` and committed with ordinary Git.
+**For my body alone:** `preflight_review` gives an early review, `commit_reviewed` reviews and commits, `vcs_rollback` returns the running checkout to a tag or commit and restarts the server, `promote_to_stable` moves `ouroboros-stable`; the last two only send a request that can still be refused. Five tools, from `fetch_pr_ref` to `stage_pr_merge`, bring in a pull request. Another project is reviewed with `review_change` and committed with ordinary Git.
 
 Code: `git_shell_policy.py`, `tools/vcs_read.py`, `tools/git_vcs_ops.py`.
 
@@ -86,7 +86,7 @@ When I report a finding from the web, I say which of the three ways brought it. 
 
 A task that sets the web or the network to false stops all three. One that disables only the tool `web_search` still has native search.
 
-**Which source answers `web_search`.** On Auto the host tries OpenAI, OpenRouter, Anthropic and DDGS, without those that lack a key or package; sources that can use a Model saved in Settings come first. A Source that my human names is the only one used, and DeepSeek or a skill is reached only that way. A model named in the call is not replaced. If the outcome is unknown or the answer arrived broken, Auto does not go on to the next source, because that query may have been paid for.
+**Which source answers `web_search`.** On Auto the host tries OpenAI, OpenRouter, Anthropic and DDGS, without those that lack a key or package; a Model saved in Settings can change the order and leave sources out. A Source that my human names is the only one used, and DeepSeek or a skill is reached only that way. A model named in the call is not replaced. If the outcome is unknown or the answer arrived broken, Auto does not go on to the next source, because that query may have been paid for.
 
 **A skill as the source** (`plugin:<skill>`) needs my human's confirmation of the exact recipient, and a new release, installation or address needs a new one, so that no update can send my queries elsewhere unseen. The host does not see what the skill then sends; its review checks that in the code. Such a query is never repeated or sent to another source.
 
@@ -104,13 +104,13 @@ Code: `search_routes.py`, `search_sources.py` (a skill as the source), `tools/co
 
 **If a provider refuses the pictures,** my round is usually tried once more on the same route, with notes, or in Auto captions, in place of the pictures new to that route. A refusal about money, access, policy or length, an unknown outcome, the last answer of a forced ending and a call of an image tool are not repeated.
 
-**The image tools** `vlm_query` and `analyze_screenshot` refuse when they have no pixels or no model, because an answer without the picture would be invented. First comes the model my human chose on the work's card during a wait (§6.8), then the one the call names, which has no substitute, then the Vision setting, which follows Main when blank. If that setting's model cannot be used, the host asks my current model, Main, Light or a Fallback, unless the work is restricted to this computer.
+**The image tools** `vlm_query` and `analyze_screenshot` refuse when they have no pixels or no model, because an answer without the picture would be invented. First comes the model my human chose on the work's card during a wait (§6.8), then the one the call names, which has no substitute, then the Vision setting. If that is blank or its model cannot be used, the host asks my current model, Main, Light or a Fallback, unless the work is restricted to this computer.
 
 Code: `tools/vision.py`, `vision_routing.py`, `image_preparation.py` and `vision_image_limits.py` (the fitted copy), `tools/vision_process.py`, `context.py`, `llm_messages.py`.
 
 ### Original video, audio and PDF files
 
-**Such a file goes to a model unconverted,** at most 20 MiB of them in one request; a larger one is never sent whole. The model and connection that may receive it are fixed when my human sends it, because the same model name could later mean another account, and the file would go to somebody they did not choose. For a Reply to a work it is that work's main model. If routing rules chose the model, my human has to pick one by name and attach the file again. Among other conditions, a fresh catalog of the route must list this kind of input, unless the same route has already read the file. Otherwise the request, also one to a fallback model, carries the text, the path and a note with the reason.
+**Such a file goes to a model unconverted,** at most 20 MiB of them in one request; a larger one is never sent whole. The model and connection that may receive it are fixed when my human sends it, because the same model name could later mean another account, and the file would go to somebody they did not choose. For a Reply to a work it is that work's main model. For new work under routing rules my human has to pick a model by name and attach the file again. Among other conditions, a fresh catalog of the route must list this kind of input, unless the same route has already read the file. Otherwise the request, also one to a fallback model, carries the text, the path and a note with the reason.
 
 **`vlm_query(file_path=…)`** sends such a file only to the Vision model my human chose, and tries no fallback. For a PDF through public OpenRouter it asks for the model's own file input, or else the gateway would use paid text recognition.
 
@@ -124,11 +124,11 @@ Every accepted `generate_video` is a new paid order, even with the same argument
 
 **Keep** forbids deleting the materials of exactly this task, not those of its helpers or successors.
 
-**A disposable copy,** such as the folder a helper worked in, stays while a task, process or run uses it, and also for a Pause, a Keep, a retention marker, a result nobody has taken over or a fact that cannot be read. Before removing it, the host takes over the helper's result, unless the helper was cancelled, saves commits, differences and new files, and checks what it saved. Files that Git ignores are only listed, and are lost with the copy. If its work cannot be saved, the copy stays, unless my human accepts the counted loss with Discard in Storage and nothing else holds it.
+**A disposable copy,** such as the folder a helper worked in, stays while a task, process or run uses it, and also for a Pause, a Keep, a retention marker, work not yet saved from it or a fact that cannot be read. Before removing it, the host saves commits, differences and new files and checks what it saved. Files that Git ignores are only listed, and are lost with the copy. If its work cannot be saved, the copy stays, unless my human accepts the counted loss with Discard in Storage and nothing else holds it.
 
 **A helper's session scratch** stays until its parent has settled the result or cancelled the helper, or until the parent and its successors are over. A Keep that comes after the saved decision to delete is too late.
 
-**In the engine** the thread of a plan's reviewer is released only when the whole work is over and a complete export is in the task's archive. A Keep prevents it only if it is saved before the release is recorded; a later one can come too late.
+**In the engine** the thread of a plan's reviewer is released only when the whole work is over and a complete export is in the task's archive. A Keep surely prevents it only if it is saved before the release is recorded; a later one can come too late.
 
 Storage shows what each cleanup released and still holds, and `docs/PERSISTENCE.md` says what removes each stored thing.
 
@@ -136,7 +136,7 @@ Code: `owner_keep.py`, `storage_free.py` (Discard), `workspace_residual.py` (sav
 
 ### Removing the folder of a finished task
 
-A task's own data folder, `state/headless_tasks/<id>/`, and a task's scratch in the installation's own `task_drives/<id>/` are called drives. They outlive the task because related work may still use their files, and usually become due `OUROBOROS_GC_RETENTION_DAYS` after the last ending in the work. Remove on the Storage page skips that wait, but not the checks.
+The folder `state/headless_tasks/<id>/`, which holds a task's own `data/`, and a task's scratch in the installation's own `task_drives/<id>/` are called drives. They outlive the task because related work may still use their files, and usually become due `OUROBOROS_GC_RETENTION_DAYS` after the last ending in the work. Remove on the Storage page skips that wait, but not the checks.
 
 A drive goes only when no task, process, delegated run or unfinished step of the work can still use it; what cannot be read counts as in use. The host first saves what the drive still owes, such as results, unread messages and logs; if something is missing or damaged and no verified copy exists, the drive stays. After a last check under the locks the drive moves to the trash, from which another job deletes it. If something of this work changed meanwhile, it waits for a later pass, and Storage shows why.
 

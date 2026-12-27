@@ -8,15 +8,15 @@ Where settings are kept, how a value is chosen and which key a call uses: §7.1.
 
 For Main, Light and the fallbacks the host proposes models that fit the access an installation has. A saved role, even a blank one, and a variable of the launch that is not blank come before a proposal, so a new key replaces no chosen model. A blank saved in Settings means no fallback, or a Light that follows Main.
 
-**A new key can still change who serves and is paid.** If my human adds an OpenRouter key only for web search, an unchosen Light and unchosen fallbacks as a rule run on it from then on; choosing them, even as blanks, prevents it. And a chosen `openai/…` runs on OpenAI's own key only while no other provider has a key; once one has, it is a model of OpenRouter, even without a key there.
+**A new key can still change who serves and is paid.** If my human adds an OpenRouter key only for web search, an unchosen Main, Light or fallback as a rule runs on it from then on. Choosing all three prevents it. And a chosen `openai/…` runs on OpenAI's own key only while no other provider is connected; once one is, it is as a rule a model of OpenRouter, even without a key there.
 
 **Main on a subscription,** that is Claudexor or a membership of Kimi Code: an unchosen Light as a rule follows Main, and no paid fallback is proposed, whatever keys there are. This rule ends if my human ticks Local on this Main.
 
-**Which models are proposed.** With OpenRouter, the shipped ones. With one direct provider alone (its own API with its own key), models of that provider. With several, with a compatible server or with the built-in model alone, as a rule Light follows Main and there is no fallback. If Main names a removed connection, no other key starts to pay for these roles; if a key is cleared or switched off, another key may.
+**Which models are proposed.** With OpenRouter, the shipped ones. With one direct provider alone (its own API with its own key), models of that provider. With several, with a compatible server or with the built-in model alone, as a rule Light follows Main and there is no fallback; with the first two my human also has to choose Main. If Main names a removed connection, no other key starts to pay for these roles; if a key is cleared or switched off, another key may.
 
-**The box Local,** not the model's name, says where a model runs, because the id of a network model may itself end in ` (local)`. Only places that hold a plain text, such as a row of the catalog of helpers, read that ending as the built-in model. With Main on a subscription, the only fallback may have Local ticked and no model; it is then the built-in model.
+**The box Local,** not the model's name, says where a model runs, because the id of a network model may itself end in ` (local)`. Only places that hold a plain text, such as a row of the catalog of helpers, read that ending as the built-in model.
 
-**Consent to an engine on another computer** is given for each purpose. If Light or Safety follow Main there without it, their requests are refused before anything is sent (`remote_scope_unconfirmed`), and none moves to a paid route instead. A check of Safety then holds its action. My human consents on the engine's page, under Review what goes there.
+**Consent to an engine on another computer** is given for each purpose. If Light or Safety follow Main there without it, their requests are refused before anything is sent (`remote_scope_unconfirmed`), and none moves to a paid route instead. A check of Safety then as a rule holds its action. My human consents on the engine's page, under Review what goes there.
 
 Code: `server_runtime.py` (the proposals), `provider_models.py`, `model_slots.py` and `route_choice.py` (the box Local).
 
@@ -26,10 +26,10 @@ My reviewers are the rows of the catalog of helpers (`OUROBOROS_SUBAGENTS`) that
 
 - **Effort:** the level in the model's name, else the one fixed on the row, else the one I order within the range of the room, else the top of that range. In Cyber Pro my order comes before the fixed one and may leave the range.
 - **Delivery:** a reviewer reads the work with its own tools, unless its row says `packet`: then, except in `/review`, the host puts a text together, for models that cannot call tools. Only my human chooses this, never a failure. An answer already paid for in the other form no longer fits, so the next review may cost again. If all reviewers get packets, every review of a change ends `NOT_PERFORMED`.
-- **Naming one:** I can name any row that is on, for example in `review_change(reviewers=[…])`. An unmarked one is heard but does not count, so outside Cyber Pro a review also needs one of the pool. A name that is off or unknown is refused.
+- **Naming one:** I can name any row that is on, for example in `review_change(reviewers=[…])`. An unmarked one is heard but does not count, so outside Cyber Pro a review of a change, a result or a skill also needs one of the pool. A name that is off or unknown is refused.
 - **Saving:** Settings asks before a save leaves helpers but no reviewer.
 
-**An installation that never set up a pool** gets one from its access until a pool is saved: three shipped models on OpenRouter, two on MiniMax, elsewhere as a rule Main alone, because copies of one model cost more and give no second opinion. These rows have a fixed effort, as a rule `high`, which the range does not move. As a rule such an installation gets helpers too: a generalist on Main, a scout on Light and shipped models.
+**An installation that never set up a pool** gets one from its access until a pool is saved: three shipped models on OpenRouter, three rows on MiniMax, elsewhere as a rule Main alone, because copies of one model cost more and give no second opinion. These rows have a fixed effort, as a rule `high`, which the range does not move. As a rule such an installation gets helpers too: a generalist on Main, a scout on Light and shipped models.
 
 Code: `reviewer_slot_config.py`, `subscription_install_presets.py` (the proposed rows), `subagent_runtime.py`.
 
@@ -83,10 +83,10 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | GIGACHAT_ACCESS_TOKEN | unset | Temporary GigaChat token |
 | ANTHROPIC_API_KEY | "" | Anthropic key |
 | MINIMAX_API_KEY | "" | MiniMax key |
-| MINIMAX_REGION | "" | `global_en` or `cn_zh`. Blank: the launch's, else `global_en` |
+| MINIMAX_REGION | "" | `global_en` or `cn_zh`. Unset: the launch's, else `global_en`; cleared in Settings: `global_en` |
 | DEEPSEEK_API_KEY | "" | Key for `deepseek::…` |
 | ZAI_API_KEY | "" | Key for `zai::…` |
-| ZAI_PLAN | "" | Who pays: `payg`, by use, or `coding`, the plan. Blank: the launch's, else `payg` |
+| ZAI_PLAN | "" | Who pays: `payg`, by use, or `coding`, the plan. Unset: the launch's, else `payg`; cleared in Settings: `payg` |
 | AIMLAPI_API_KEY | "" | Key for `aimlapi::…` |
 | OUROBOROS_CONNECTIONS | [] | Named API keys; a skill's grant for it covers the whole list |
 | OUROBOROS_OR_PROVIDER | "" | Whom OpenRouter may use: `resilience` lets another provider take over, `repro` does not; `off` or JSON; an unreadable one stops sends there (§6.2) |
@@ -99,9 +99,9 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_ENGINE_CONNECTIONS | [] | Claudexor engines on other computers (§6.9) |
 | OUROBOROS_ENGINE_TRUST | "{}" | Store, host key and login my human confirmed; a change stops new work there |
 | OUROBOROS_ENGINE_SILENT_PERIODS | "{}" | How long a new session there runs on after I fall silent: 15 minutes, or 1, 2, 4 hours |
-| OUROBOROS_ENGINE_SCOPES | "[]" | Which roles may send content to which engine; checked before each upload |
-| OUROBOROS_SUBAGENT_COMPUTERS | "{}" | On which computer a catalog row runs |
-| OUROBOROS_NEW_SESSIONS_COMPUTER | "" | Where a helper's session starts if nothing else says it; never for reviewers |
+| OUROBOROS_ENGINE_SCOPES | "[]" | Which roles may send content to which engine, checked before each upload; a room or work can have its own |
+| OUROBOROS_SUBAGENT_COMPUTERS | "{}" | Computer of a catalog row that uses Claudexor |
+| OUROBOROS_NEW_SESSIONS_COMPUTER | "" | Where a helper's work through Claudexor runs if nothing else says it; never for reviewers |
 | OUROBOROS_NETWORK_PASSWORD | "" | Password for everyone not on this computer; without it the server only warns |
 | OUROBOROS_SERVER_HOST | 127.0.0.1 | Address to listen on, `0.0.0.0` for every network; from a restart |
 | OUROBOROS_CLI_START_TIMEOUT | 90 | Env: wait of the command line for the app it opened |
@@ -115,7 +115,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_UPDATE_CHANNEL | `stable` | `stable`, `qa` or `development` (§8) |
 | OUROBOROS_MANAGED_UPDATE_FETCH_TIMEOUT_SEC | 300 | Fetching an update, 30–1,800 |
 | OUROBOROS_RESCUE_GIT_TIMEOUT_SEC | 300 | Each Git process that saves unfinished work, 30–1,800 |
-| OUROBOROS_DISABLE_MANAGED_UPDATES | unset | `1`: no start changes the version, no check for updates; an update my human asks for still runs |
+| OUROBOROS_DISABLE_MANAGED_UPDATES | unset | `1`: no start changes the version, no regular check for updates; an update my human asks for still runs |
 | OUROBOROS_RESTART_DRAIN_MAX_SEC | 120 | How long my own restart waits for work, 0–1,800; my human's never waits |
 | OUROBOROS_DESKTOP_KEEP_RUNNING | false | Consent that the app runs on when its window closes, on Windows and macOS |
 
@@ -128,13 +128,13 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_MODEL_VISION | "" | Looks at pictures; blank: Main or another of my models that can (§6.14) |
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | My own life; blank follows Main |
 | OUROBOROS_MODEL_SAFETY | (empty) | Checks actions; blank follows Light, then Main. The launch sets it only while no settings file exists. My human only; as a rule a save of Main or Light that would change the model of a blank Safety is refused |
-| OUROBOROS_MODEL_SAFETY_RECHECK | (empty) | Second checker, never on an engine elsewhere; its verdict, if it gives one, replaces the first; blank is off as a rule. My human only |
+| OUROBOROS_MODEL_SAFETY_RECHECK | (empty) | Second checker of flagged actions, never on an engine elsewhere; its verdict, if it gives one, replaces the first; blank is off as a rule. My human only |
 | OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT | (empty) | Its account. My human only |
 | OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING | (empty) | Its tier: `standard`, `fast`, `economy`. My human only |
 | OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Asked in this order when a model fails, as a rule for Safety too (§6.1), but unlike Safety's own model any save can change them |
 | OUROBOROS_MODEL_ACCOUNTS | {} | Subscription account of each role; without one the engine chooses, but Safety takes that of the role it follows |
 | OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Price tier of each role; only Main can be set to `ultrafast` |
-| OUROBOROS_PROCESSING_PREFERENCE | (retired) | The single tier, used where the map names none, never for a fallback |
+| OUROBOROS_PROCESSING_PREFERENCE | (retired) | The single tier, used where the map names none |
 | OUROBOROS_MODEL_CONTEXT_WINDOWS | {} | My human's limit for each role's window, in tokens; 0 is Auto |
 | OUROBOROS_MAIN_CHAT_MODEL | "" | New work in the Main chat; blank follows Main |
 | OUROBOROS_MAIN_CHAT_PROCESSING | "" | Its tier; `ultrafast` ends if model, account or connection change |
@@ -178,23 +178,23 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | Key | Default | Meaning |
 |---|---|---|
 | OUROBOROS_MAX_WORKERS | "" | Tasks at once; chat turns, wakes and sleeping tasks do not count, one waiting for its model does; blank: memory decides |
-| OUROBOROS_SUBAGENTS_MODE | auto | Handing out work: `off`, `auto`, or `swarm`, which costs more (§6.3) |
+| OUROBOROS_SUBAGENTS_MODE | auto | Handing out work in Main: `off`, `auto`, or `swarm`, which costs more (§6.3) |
 | OUROBOROS_SUBAGENTS | "" | The catalog of helpers and reviewers (`configured_subagents.py`) |
 | OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT | "" | Helpers of one root at once, as a rule; no root has more than 500 (`runtime_limits.py`) |
 | OUROBOROS_MAX_SUBAGENT_DEPTH | 3 | Levels of helpers, 0–10; 0 allows none |
-| OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS | "" | Whether helpers may change files; blank follows Access |
+| OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS | "" | Whether new helpers may change files; blank follows Access |
 | OUROBOROS_SUBAGENT_HARNESS | "" | Agent program of older versions; becomes a row |
 | OUROBOROS_SUBAGENT_PROFILE | "" | Its account |
 | OUROBOROS_HELPER_INPUT_RESERVE_BYTES | unset | Env: disk space kept free when files are copied for a helper |
 | OUROBOROS_MAX_ROUNDS | unlimited | Most rounds of a task |
-| OUROBOROS_TASK_ABS_CEILING_SEC | unlimited | Longest working time of a task; chat turns, pauses and waits for quota or others do not count |
+| OUROBOROS_TASK_ABS_CEILING_SEC | unlimited | Longest working time of a task; chat turns, pauses, sleep and waits for quota do not count |
 | OUROBOROS_TASK_IDLE_TIMEOUT_SEC | 900 | Silence that draws attention (§5.1) |
 | OUROBOROS_TOOL_TIMEOUT_SEC | 600 | One tool call; a tool's own longer time wins |
 | OUROBOROS_FINALIZATION_GRACE_SEC | 120 | Time for a last answer, 0–300; 0 ends without one |
 | OUROBOROS_DIRECT_TURN_STOP_WAIT_SEC | 2 | How long Stop waits for a chat round, 0–10 |
 | OUROBOROS_SUPERVISOR_LIVENESS_DEADLINE_SEC | 90 | Silence of the supervisor before the watchdog reports it, ending nothing; 0 is off |
 | OUROBOROS_PRESENCE_MAX_ACTIVE | 2 | Turns in outside chats at once |
-| OUROBOROS_GC_RETENTION_DAYS | 7 | Days until what may be deleted is deleted, 1–365 (`retention.py`, PERSISTENCE) |
+| OUROBOROS_GC_RETENTION_DAYS | 7 | Days until what may be deleted is, as a rule, deleted, 1–365 (`retention.py`, PERSISTENCE) |
 | TOTAL_BUDGET | 200.0 | Known spending of the installation, checked before every paid call but those of a contributor's separate review (§6.4); zero is no limit, but Settings refuses to save zero |
 | OUROBOROS_PER_TASK_COST_USD | 50.0 | A new work with its helpers; zero is no limit; requests under way may end above it; once spent, no delegated run starts either |
 | OUROBOROS_MANUAL_PRICING | "" | My human's prices, JSON per million tokens (`manual_pricing.py`) |
@@ -214,7 +214,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_MAIN_WEB_SEARCH_MAX_TOTAL_RESULTS | 10 | Its results in one answer; zero is no limit |
 | OUROBOROS_SEARCH_CODE_WALL_SEC | 45 | `search_code` and structural `query_code`, at least 5 |
 | OUROBOROS_USER_FILES_ROOT | "" | Env: my human's files, instead of the home folder; as a rule a Project's existing folder must lie in it |
-| OUROBOROS_DELIVERABLES_ROOT | "" | Files I make without a named place; blank: `Deliverables` (§7.1) |
+| OUROBOROS_DELIVERABLES_ROOT | "" | Files I make by name alone, unless my human's home already has that name; blank: `Deliverables` (§7.1) |
 | OUROBOROS_SUBAGENT_WORKTREE_ROOT | "" | My own working copies, which I clean up; must not overlap my code or data |
 | OUROBOROS_SUBAGENT_PROJECTS_ROOT | "" | Folders of new Projects; must not overlap my code or data |
 
@@ -227,7 +227,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_SAFETY_OWNER_RULES | (empty) | My human's standing rules, given to every acting mind and check from the next task. My human only |
 | OUROBOROS_SAFETY_MAX_TOKENS | 2000 | One answer of Safety, up to 16,384; if none is readable, the action is held as a rule (§6.1) |
 | OUROBOROS_SAFETY_CALL_TIMEOUT_SEC | 60 | One call of Safety, 5–600; if it runs out, the action is held as a rule |
-| OUROBOROS_TASK_REVIEW_MODE | auto | Review of results: `auto` when I ask, `required` also by the host for an unreviewed result of a root, `off` never |
+| OUROBOROS_TASK_REVIEW_MODE | auto | Review of results: `auto` when I ask, `required` also by the host, once, for an unreviewed result of a root, `off` never |
 | OUROBOROS_REVIEW_MAX_CYCLES | "2" | Paid reviews of a work, apart for changes, results and skills, or `unlimited`; plan talks and `/review` not counted (§6.4) |
 | OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC | unset | Wait for one reviewer; a later answer is kept. Unset, one that reads for itself has only the task's own limits |
 | OUROBOROS_REVIEW_MAX_TOKENS | 65536 | Env: a reviewer's reply, 8,192–65,536; only at 65,536 may a large window give more |
@@ -276,7 +276,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_LOCAL_CACHE_MAX_MIB | 160 | Env: memory for saved states; 0 is off (§6.16) |
 | USE_LOCAL_MAIN | false | Main runs on it |
 | USE_LOCAL_LIGHT | false | Light runs on it |
-| USE_LOCAL_CONSCIOUSNESS | false | My own life runs on it |
+| USE_LOCAL_CONSCIOUSNESS | false | My own life runs on it, not the tasks it starts |
 | USE_LOCAL_FALLBACK | false | The fallbacks run on it |
 | USE_LOCAL_HEAVY | false | Read for old helpers |
 
@@ -286,14 +286,14 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 |---|---|---|
 | OUROBOROS_BG_WAKEUP_MIN | 900 | Shortest time between wakes, at least 60 |
 | OUROBOROS_BG_WAKEUP_MAX | "" | Longest; blank leaves it to me (`set_next_wakeup`, §6.13) |
-| OUROBOROS_CONSCIOUSNESS_AUTONOMY | act | On my own I may: `observe` only research and note; `act` also work, run commands, speak in outside chats; my tools then change none of my code or settings, but the side effects of a command are not stopped; `full` what Access allows (`consciousness_authority.py`, §6.13) |
+| OUROBOROS_CONSCIOUSNESS_AUTONOMY | act | On my own I may: `observe` only research, note and end or restore schedules; `act` also work, run commands, speak in outside chats; my tools then change none of my code or settings, but the side effects of a command are not stopped; `full` what Access allows (`consciousness_authority.py`, §6.13) |
 | OUROBOROS_CONSCIOUSNESS_DAILY_USD | 15.0 | Known spending of my wakes, outside chats and own work in any 24 hours; `0` admits nothing new |
 | OUROBOROS_CONSCIOUSNESS_MAX_TASKS | 2 | Tasks of my own accord at once, 0–32; `0` forbids new ones |
 | OUROBOROS_POST_TASK_EVOLUTION | false | My human's consent that I propose one evolution cycle after a task; their stop holds until they start it again. Outside Cyber Pro my browser cannot set it |
 | OUROBOROS_POST_TASK_EVOLUTION_CADENCE | llm | When I am asked: `llm` each time, `every_n:k`, `off` |
 | OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD | 0.0 | Total budget that must be left to start one; does not limit its spending |
-| OUROBOROS_EVOLUTION_AUTO_RESTART | true | Env: the restart after a committed cycle; `false` waits for my human |
-| OUROBOROS_EVOLUTION_CYCLE_CLEANUP | true | Env: puts the checkout back after a cycle that landed nothing |
+| OUROBOROS_EVOLUTION_AUTO_RESTART | true | Env: the restart after a committed cycle; `false` waits for my human's or, after a commit in a copy, for my `request_restart(adopt_commit=<sha>)` |
+| OUROBOROS_EVOLUTION_CYCLE_CLEANUP | true | Env: as a rule puts the checkout back after a cycle that landed nothing |
 | OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE | "" | My human's direction for every cycle, beside its own objective. Outside Cyber Pro my browser cannot change it |
 
 #### GitHub
@@ -301,7 +301,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | Key | Default | Meaning |
 |---|---|---|
 | GITHUB_TOKEN | "" | GitHub tools; without it `GH_TOKEN`, then the sign-in of `gh`; publishing a skill needs this one |
-| GITHUB_REPO | "" | Receives a copy of my code (§8) |
+| GITHUB_REPO | "" | My code's copy; pushes follow Git's `origin` (§8) |
 
 #### First setup and the launcher
 
