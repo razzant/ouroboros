@@ -982,7 +982,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
                 door = not same_opening(row, opening_ref, original_address, original, words, index)
             # A typed form or answer may itself be the opening, but only under the opening's retained identity.
             form = isinstance(row.get("reply_to"), dict) and row["reply_to"].get("card_id")
-            opening = bool(original and opening_ref and (source in CARD_ANSWER_SOURCES | {OWNER_CARD_INPUT} or form)
+            opening = bool(original and opening_ref and (source in CARD_ANSWER_SOURCES | {OWNER_CARD_INPUT, OWNER_FORWARD} or form)
                            and same_opening(row, opening_ref, original_address, original, words, index, typed=True))
             if opening and original.get("quiz_id") and not has_living_card(original):
                 continue  # the opening's exact quiz match was already checked, not just its corpus address
@@ -999,7 +999,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
                         original.update(input_source=source, words=words,
                                         **({"reply_to": row["reply_to"]} if row.get("reply_to") else {}))
                     elif form is None:
-                        if source in (OWNER_PRESS, OWNER_CARD_INPUT, "owner_mailbox", "owner_quiz_answer"):
+                        if source in (OWNER_PRESS, OWNER_CARD_INPUT, OWNER_FORWARD, "owner_mailbox", "owner_quiz_answer"):
                             original.setdefault("input_source", source)
                         original.setdefault("words", words)
                     for key in (*ROW_IDS, *(accepted_answer_stamp(row, retained=True) if form is None else {}), "basis", "cited"):

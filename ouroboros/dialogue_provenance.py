@@ -916,6 +916,7 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
     from entered words. Beside a quiz answer's kept frame, written to the task that asked, say whom it calls "you"."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
     from ouroboros.owner_quiz import answer_row_reader, relayed_answer_reader
+    from ouroboros.presence_message_facts import writer_named
 
     def reference(ref: Mapping[str, Any]) -> str:
         from ouroboros.chat_uploads import attachment_ref_delivery_block
@@ -948,7 +949,8 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
             if frame and (source == OWNER_PRESS or not source):
                 frame = "[Retained card frame; which fields were typed is not recorded]\n" + frame
             source = OWNER_CARD_INPUT
-        label = "card input" if source == OWNER_CARD_INPUT else "forward" if source == OWNER_FORWARD else "words quoted"
+        forward = f"forward, written by {writer_named(quote.get('forwarded_from'))}," if source == OWNER_FORWARD else ""
+        label = "card input" if source == OWNER_CARD_INPUT else forward or "words quoted"
         # Files sent alone hold no words, and older quiz envelopes kept the frame without a separate act/words type.
         if source == OWNER_PRESS or (frame and not source):
             location += relayed_answer_reader(quote, place.get("client_message_id"))
@@ -1085,7 +1087,7 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
         return {"kind": "human", "label": "Owner", "via": "quiz"}
     direction = _direction(row)
     if direction == "in":
-        from ouroboros.places import forwarded_row  # D15->D20 is lazy-only
+        from ouroboros.presence_message_facts import forwarded_by  # D15->D20 is lazy-only
 
         transport = _mapping(row.get("transport"))
         actor = _mapping(transport.get("actor"))
@@ -1095,17 +1097,16 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
             return {"kind": "place_fact", "label": dialogue_author(row),
                     "actor_kind": AGENT_AUTHOR if machine else _text(actor.get("kind")), **bot}
         place = row_provenance(row) == "place"
-        # A forward keeps who sent it (my human's account stays confirmed); its words are another author's.
-        forward = {"forwarded": True} if forwarded_row(row) else {}
-        lead = "Forwarded by " if forward else ""
+        # A forward keeps who sent it (my human's account stays confirmed); its words are another author's, in Main named first.
+        writer = forwarded_by(row)
+        forward, lead = ({"forwarded": True}, "Forwarded by " if place else writer) if writer else ({}, "")
         if machine:
             return {"kind": AGENT_AUTHOR, "label": lead + dialogue_author(row), "via": "place_machine", **forward, **bot}
         fact = _place_speaker(row, owner_accounts) if place else ""
         if fact == "the account I send as" and owner_accounts is not None:  # my own account's event, no recorded
             return {"kind": "ouroboros", "label": f"{lead}{fact}: {dialogue_author(row)}", "via": "own_account",
                     **forward, **bot}  # sender work
-        label = dialogue_author(row)
-        return {"kind": "human", "label": lead + (f"{fact}: {label}" if fact else label),
+        return {"kind": "human", "label": lead + (f"{fact}: " if fact else "") + dialogue_author(row),
                 **({"owner_confirmed": True} if fact == "my human" else {}),  # no speaker recorded: no person either
                 **({"unattributed": True} if place and not recorded_speaker(row) else {}), **forward, **bot}
     if direction == "system":

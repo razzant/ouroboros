@@ -606,6 +606,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     ``render_memory_row``'s (``memory_view_conversations._write_lines`` alone sets these two). ``person``: ``recorded_person``."""
     from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, recorded_person, wordless_reaction
     from ouroboros.memory_view_work import speech_facts, spoken_chars
+    from ouroboros.presence_message_facts import forwarded_by
     from ouroboros.tools.plan_dialogue import late_act
 
     row = texts.get(entry[0]["row_sha256"])
@@ -620,7 +621,10 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     line = (f"{head} (row unreadable by its address)" if row is None else render_memory_row(entry[0], late_act(row), author=heading,
             indent=INDENT, model_reply=True, reaction_excerpt=reaction_excerpt, root=root, named=named))
     owner_side = owner_speech(entry[1], author, forwards=True)
-    return {**facts, "owner_side": owner_side, "person": recorded_person(author), **({"mark": "; ".join(named) or chat_chain.format_address(entry[0])} if owner_side else {}),
+    # The shortest form drops the head: a forward keeps there whose words follow.
+    writer = f"{lead}my human; " if owner_side and (lead := forwarded_by(entry[1])) else ""
+    return {**facts, "owner_side": owner_side, "person": recorded_person(author),
+            **({"mark": writer + ("; ".join(named) or chat_chain.format_address(entry[0]))} if owner_side else {}),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
             "text_sha256": sha256_text(str(row.get("text") or "")) if row else "",
             "line": line, "head": head, "kind": author.get("kind"),

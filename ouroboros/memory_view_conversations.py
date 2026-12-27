@@ -471,18 +471,19 @@ def _repeats(rows: List[Entry]) -> Dict[str, Dict[str, Any]]:
     """``row_sha256 -> the earlier copy's address`` of a room's later deliveries of words it already holds, its rows
     (sealed and open) in position order, the same non-empty words (``text_sha256``, whitespace aside): a row with no
     recorded speaker repeats the room's earliest copy, a recorded speaker's row only that speaker's own earliest copy
-    (never an unrecorded one), and the same connector-facts digest from row_meta. Differing facts keep their own
-    row and reader; edited words and wordless rows are none. No similarity, prefix or length."""
+    (never an unrecorded one), and the same connector-facts digest from row_meta, in Main the same writer of a forward.
+    Differing facts keep their own row and reader; edited words and wordless rows are none. No similarity, prefix or length."""
     first: Dict[Tuple[str, str, str], Dict[str, Any]] = {}  # (words, speaker or "" for any, facts) -> earliest copy
     found: Dict[str, Dict[str, Any]] = {}
     from ouroboros.dialogue_provenance import non_owner_author
+    from ouroboros.presence_message_facts import forwarded_by
 
     for address, meta, _pos in rows:
         if non_owner_author(meta):  # the neutral receipt's text is not the letter's identity or words
             continue  # repeated appearances of one letter are already covered by _once
         digest = meta.get("text_sha256") if int(meta.get("text_chars") or 0) else ""
         if digest:
-            speaker, facts = recorded_speaker(meta), str(meta.get("message_facts_sha256") or "")
+            speaker, facts = recorded_speaker(meta), str(meta.get("message_facts_sha256") or forwarded_by(meta))
             earlier = first.get((digest, speaker, facts))
             if earlier is not None and earlier["row_sha256"] != address["row_sha256"]:
                 found[address["row_sha256"]] = earlier

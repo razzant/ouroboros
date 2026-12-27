@@ -344,7 +344,7 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
     from ouroboros.owner_quiz import late_answer_ref, recorded_answer_frame, resolved_late_quiz
     from ouroboros.owner_words import answered_card_source
     from ouroboros import peer_letter_reply as peer_reply
-    from ouroboros.presence_message_facts import feed_facts
+    from ouroboros.presence_message_facts import feed_facts, owner_forward
     from ouroboros.projects_registry import list_reserved_projects
     root = row.get("_owner_source_root") or root
     labels = {int(p["chat_id"]): p["name"] for p in list_reserved_projects(root)}
@@ -356,7 +356,7 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
                         "address": address or owner_row_address(row),
                         "client_message_id": str(row.get("client_message_id") or "")},
              "owner_row": copy.deepcopy(_uncarried(row)),
-             **({"input_source": OWNER_FORWARD, **told} if (told := feed_facts(row)) else {})}  # the words stay exact
+             **({"input_source": OWNER_FORWARD, **feed_facts(row)} if owner_forward(row) else {})}  # the words stay exact
     reply = row.get("_owner_reply_target") or row.get("reply_to")
     peer = isinstance(reply, dict) and peer_reply.is_key(reply.get("address"))
     if root and (any(row.get(k) for k in ("late_answer", "card_press", "card_delivery")) or peer or isinstance(reply, dict) and reply.get("excerpt")):
@@ -1306,7 +1306,7 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     elif (whole := row.get(REPLY_ADDRESS)) and "answer_input" not in row:
         body = (targets or {}).get(_reply_body_key(whole)) or {}
         pristine["_owner_reply_target"] = peer_reply.restored_target(whole, copy.deepcopy(body))
-    if "answer_input" in row or row["source"] in ("owner_press", "owner_card_input"):
+    if "answer_input" in row or row["source"] in ("owner_press", "owner_card_input", "owner_forward"):
         fact = row.get("answer_input") or {}
         address = fact.get("reply_address")
         target = (targets or {}).get(_reply_body_key(address)) or {}

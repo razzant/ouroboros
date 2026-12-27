@@ -63,6 +63,27 @@ test('a user quote can be filled only by the first exact history row of a named 
     } finally { env.restore(); }
 });
 
+test('a forward shown before its row could be read takes its writer from the first history copy, once', () => {
+    const env = installDomDouble();
+    const { doc, el } = env;
+    doc.parseHtml = true;
+    const feed = el('div', { className: 'chat-messages' });
+    doc.body.append(feed);
+    const draw = createTextBubbles({ feed, replies: { decorate() {}, stamp() {} }, chatMedia: { attachCopyControl() {}, own() {} } });
+    const address = `row:1@2026-12-01T10:00:00Z#${'b'.repeat(12)}`, meta = { senderLabel: 'Telegram (owner)' };
+    const read = () => draw.revise(bubble, 'Yes, publish it', 'user', { meta, opts: { historyId: 'chat:11', readOrder: nextRevisionOrder(),
+        reply: { role: 'user', row_address: address, forwarded_from: 'Vera' } } });
+    const { bubble } = draw('Yes, publish it', 'user', { meta, opts: { reply: { pending_row: `pending:chat:1@2026-12-01T10:00:00Z#${'b'.repeat(64)}` } } });
+    try {
+        feed.append(bubble);
+        Object.assign(bubble.dataset, { rowAddress: address, storedHistoryId: 'chat:11' });
+        assert.equal(bubble.querySelector('.sender-forwarded'), null);
+        assert.deepEqual([read(), read()], [true, false]);
+        assert.equal(bubble.querySelector('.sender').textContent, 'Telegram (owner) · forwarded from Vera');
+        assert.equal(bubble.querySelectorAll('.sender-forwarded').length, 1);
+    } finally { env.restore(); }
+});
+
 test('a forward keeps the owner as its sender and names the writer after them; its words and Copy stay the words alone', () => {
     const env = installDomDouble();
     const { doc, el } = env;

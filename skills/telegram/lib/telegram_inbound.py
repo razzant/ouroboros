@@ -75,9 +75,10 @@ def told_with(message: Mapping[str, Any], address: str) -> tuple[Dict[str, Any],
     typed = str(message.get("text") or "")
     lead = len(typed) - len(typed.lstrip())  # the bridge hands typed words on without their outer blanks
     for key, skipped in (("entities", lead), ("caption_entities", 0)):
-        links = [{"type": "text_link", "offset": entity["offset"] - skipped, "length": entity.get("length"), "url": entity.get("url")}
+        links = [{"type": "text_link", "offset": start, "length": end - start, "url": entity.get("url")}
                  for entity in message.get(key) or () if isinstance(entity, Mapping) and entity.get("type") == "text_link"
-                 and type(entity.get("offset")) is int]
+                 and type(entity.get("offset")) is int and type(entity.get("length")) is int
+                 and (start := max(0, entity["offset"] - skipped)) < (end := entity["offset"] + entity["length"] - skipped)]
         if links:
             facts[key] = links
     return excerpt, facts

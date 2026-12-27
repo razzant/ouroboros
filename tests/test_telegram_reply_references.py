@@ -756,6 +756,12 @@ def test_relay_quotes_the_owners_words_and_files_above_the_note_verbatim(bridge)
                             "Your message in Alpha:\nAttached: config.json\n\nApply this constraint.")
     assert not data.get("parse_mode"), "his words are sent verbatim, never re-read as markup"
     bridge.calls.clear()
+    passed = [{**first, "input_source": "owner_forward", "forwarded_from": name} for name in ("Vera", "")]  # another's words
+    asyncio.run(bridge.plugin._make_outbound(bridge.api)({**event, "relay": {"relay_id": "r3", **passed[0], "quotes": passed}}))
+    [(_method, data)] = bridge.calls
+    assert data["text"] == ("The message from Vera you forwarded in Main:\nPlease deploy *now*\n\n"
+                            "The message you forwarded in Main:\nPlease deploy *now*\n\nApply this constraint.")
+    bridge.calls.clear()
     asyncio.run(bridge.plugin._make_outbound(bridge.api)({**event, "relay": {"relay_id": "r2", "text": "", "quotes": []}}))
     assert not bridge.calls, "a note between works without his words stays in its room, off the phone"
 
@@ -1525,6 +1531,8 @@ def test_a_forward_reaches_the_host_word_for_word_with_its_origin_and_runs_no_co
 
 @one_mirror
 def test_a_passage_he_selected_of_a_held_message_is_his_replys_excerpt_and_costs_no_message(owner_bot):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_references import reply_target
     from supervisor.message_bus import send_with_budget
 
     chain = owner_bot
@@ -1540,6 +1548,12 @@ def test_a_passage_he_selected_of_a_held_message_is_his_replys_excerpt_and_costs
     send_with_budget(42, "Restarted after the update.", role="system", system_type="restart_notice")
     row = chain.says(64, "Which update?", reply=chain.calls[-1][2], quote={"text": "the update", "is_manual": True})
     assert (row["text"], row["reply_to"]["role"], row["reply_to"]["excerpt"]["text"]) == ("Which update?", "system", "the update")
+    step, target = _mirror_pending(chain, chain.project["chat_id"], stream="progress", text="Checking the harbor logs now.")
+    dialogue_store.append(chain.data, "progress", step, idempotent=True)
+    plain, picked = (chain.says(mid, "Why?", reply=target, **more)["reply_to"] for mid, more in (
+        (65, {}), (66, {"quote": {"text": "harbor logs", "is_manual": True}})))
+    assert picked == {**plain, "excerpt": {"text": "harbor logs", "start_utf16": None}}, "the same Reply, with the passage beside it"
+    assert reply_target(chain.data, picked, with_source=True)["text"] == step["text"]
 
 
 @one_mirror
@@ -1553,8 +1567,11 @@ def test_another_chats_message_and_links_behind_words_travel_in_telegrams_own_fi
     assert row["transport"]["message"] == {"external_reply": {"origin": _VERA, "chat": garden, "message_id": 5},
                                            "quote": {"text": "Publish it?"}} and not row.get("reply_to")
     link = {"type": "text_link", "offset": 10, "length": 4, "url": "https://example.org/plan"}
-    linked = chain.says(62, "  \U0001f33f see  plan  ", entities=[{"type": "bold", "offset": 5, "length": 3}, link])
-    assert linked["text"] == "\U0001f33f see  plan" and 'Link behind "plan": "https://example.org/plan"' in door_message_facts(linked)
+    early = {**link, "offset": 0, "url": "https://example.org/leaf"}  # begins in the blanks the stored text no longer has
+    linked = chain.says(62, "  \U0001f33f see  plan  ", entities=[{"type": "bold", "offset": 5, "length": 3}, link, early])
+    facts = door_message_facts(linked)
+    assert linked["text"] == "\U0001f33f see  plan" and 'Link behind "plan": "https://example.org/plan"' in facts
+    assert 'Link behind "\U0001f33f": "https://example.org/leaf"' in facts
     assert "message" not in chain.says(63, "plan", entities=[{"type": "bold", "offset": 0, "length": 4}])["transport"]
 
 

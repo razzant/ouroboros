@@ -194,7 +194,7 @@ def _first_user_content(task: Dict[str, Any], env: Any, *, attachment_facts=None
         return content
     if isinstance(content, list):
         return [*content, {"type": "text", "text": fact}]
-    return f"{content}\n\n{fact}" if task.get("text") else fact
+    return f"{content}\n\n{fact}" if task.get("text") or (metadata.get("origin_message_snapshot") or {}).keys() & {"input", "message_facts"} else fact
 
 
 def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[Dict[str, Any]]:

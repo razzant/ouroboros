@@ -671,10 +671,10 @@ def row_source(row: Any, words_source: str, root: Any = None) -> str:
     shows exactly that press, ``owner_quiz_answer`` for a quiz answer row's words, else ``words_source``."""
     from ouroboros.owner_quiz import late_answer_owner_text
     from ouroboros.owner_relay import owner_text
-    from ouroboros.places import forwarded_row
+    from ouroboros.presence_message_facts import owner_forward
 
     if isinstance(row, Mapping) and isinstance(answer := row.get("corpus_answer"), Mapping):
-        if answer.get("source") in (OWNER_CARD_INPUT, OWNER_PRESS, "owner_quiz_answer", "owner_mailbox", "initial_user", "origin_message"):
+        if answer.get("source") in (OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, "owner_quiz_answer", "owner_mailbox", "initial_user", "origin_message"):
             return carried_form_reading(row).get("source", answer["source"])
     if submitted := card_input(row, root, words_source):
         return submitted["source"]
@@ -682,7 +682,7 @@ def row_source(row: Any, words_source: str, root: Any = None) -> str:
     if wordless_press(block) and owner_text(row) == late_answer_owner_text(block):
         return OWNER_PRESS
     return ("owner_quiz_answer" if isinstance(row, Mapping) and row.get("type") == "quiz_answer"
-            else OWNER_FORWARD if forwarded_row(row) else words_source)
+            else OWNER_FORWARD if owner_forward(row) else words_source)
 
 
 def _submitted_words(submitted: Mapping) -> str:

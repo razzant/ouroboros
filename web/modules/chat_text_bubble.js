@@ -366,6 +366,9 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
             body.classList.toggle('ui-rich-content', richMarkdown);
             keepNotice(node, hostRow, noticePhrase, options, body, richMarkdown ? rendered : null, shown);
             writeLeadingText(node.querySelector('.sender'), sender(node, role, isProgress, systemType, meta), retainedRanges());
+            if (role === 'user' && typeof opts.reply?.forwarded_from === 'string' && !node.querySelector('.sender-forwarded')) {
+                markForwarded(node, opts.reply.forwarded_from);  // a bubble shown before its row could be read
+            }
             const authored = ['user', 'assistant'].includes(role) && !isProgress && opts.textPlaceholder !== true && Boolean(shown)
                 && !unparsed;
             if (authored) body.dataset.replyBody = '';
