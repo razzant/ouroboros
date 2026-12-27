@@ -67,7 +67,7 @@ export async function reconnect(id, line, { mends, ask, paint, seen }) {
  *  would ask the saved server, while a Save has every server asked again by itself. */
 export function mendLine(move, mend, seen, { name = '', unsaved = false } = {}) {
     if (mend?.asking) return { ...mend.asking, why: 'asking again...', asking: true };
-    if (unsaved && move?.act === 'reconnect') return { fact: move.fact, why: `${move.why} · save your changes first, then it is asked again` };
+    if (unsaved && move?.act === 'reconnect') return { fact: move.fact, why: `${move.why} · save your changes first` };
     const told = mend && String(mend.seen) === String(seen);
     if (move) return told && mend.tone !== 'ok' && move.act === 'reconnect' ? { ...move, why: mend.text, details: mend.details } : move;
     return told && mend.answers ? { said: fmt('{name} answers again', { name }), fact: 'Answers again', why: mend.text, details: mend.details, tone: mend.tone } : null;

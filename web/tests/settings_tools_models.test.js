@@ -7106,7 +7106,7 @@ test('the words of a Reconnect end with what follows on its page: a Refresh, a S
     const button = find('[data-mcp-lead-act]'), asked = sent.length;
     assert.deepEqual([says(), button.hidden], ['Stopped · no answer in time', false]);
     await typeInto(find('[data-mcp-field="url"]'), 'https://mcp.example.test/notes-moved');
-    assert.deepEqual([says(), button.hidden], ['Stopped · no answer in time · save your changes first, then it is asked again', true]);
+    assert.deepEqual([says(), button.hidden], ['Stopped · no answer in time · save your changes first', true]);
     assert.equal(find('[data-mcp-sign-in-unsaved]').hidden, false);
     await press(button);
     assert.equal(sent.length, asked, 'nothing is asked');

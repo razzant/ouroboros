@@ -92,7 +92,7 @@ test('a server\'s line: asked, still stopped with the reason and the button, ans
     // Beside changes not saved yet the button would ask the saved server: a Save has it asked, and a press under way goes on.
     const unsaved = mendLine(STOPPED, told(FAILED), NOW, { unsaved: true });
     assert.deepEqual([unsaved.fact, unsaved.why, unsaved.act, unsaved.button],
-        ['Stopped', 'its tools could not be listed · save your changes first, then it is asked again', undefined, undefined]);
+        ['Stopped', 'its tools could not be listed · save your changes first', undefined, undefined]);
     assert.equal(mendLine(STOPPED, { asking: STOPPED }, NOW, { unsaved: true }).asking, true);
     assert.equal(mendLine(signIn, undefined, NOW, { unsaved: true }), signIn);
     // The line of the list carries one button, by its cause, named with its server; a correction is no press there.
