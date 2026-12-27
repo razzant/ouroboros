@@ -1,7 +1,7 @@
 // Chat activity projections and census hydration; work_status.js owns the room's status word.
 import { META_PART_SEPARATOR, compactModel, executorIdentityMarkup, executorTitle, harnessPresentation, modelWords, selectionLane } from './harness_presentation.js';
 import { cardCoordinatorLine, executorModelFact, modelText, requestedFact } from './executor_card_facts.js';
-import { effortChipMarkup, effortFact } from './effort_chip.js';
+import { effortChipMarkup, effortChipText, effortFact } from './effort_chip.js';
 import { resultFilesItemHtml } from './result_files.js';
 import { modelHandoverFact } from './model_handover.js';
 import { taskSourceDownloadUrl, taskReviewSourceUrl, readState } from './api_client.js';
@@ -1112,10 +1112,10 @@ export function resayIngressSaved(root) {
 
 // Full narration stays in the timeline, not a mouse-only title.
 // How many lines a COLLAPSED card's activity line shows (the CSS clamps say the same: a child 1, a Main portal
-// 2); a root card and an expanded card show the whole line (0).
+// 2); a root card, a helper's card in its place (task_map_face.js) and an expanded card show the whole line (0).
 export function collapsedActivityLines(record) {
     const root = record?.root;
-    if (!root || root.dataset?.expanded === '1') return 0;
+    if (!root || record.face || root.dataset?.expanded === '1') return 0;
     if (record.isSubagent || root.dataset?.subagent === '1') return 1;
     return root.dataset?.portal === '1' ? 2 : 0;
 }
@@ -1292,7 +1292,7 @@ function withTrailingSeparator(part) {
     return part + META_SEP_HTML;
 }
 
-function metaLineHtml(parts) {
+export function metaLineHtml(parts) {
     const kept = parts.filter(Boolean);
     return kept.map((part, index) => `<span class="chat-live-meta-part">${index < kept.length - 1
         ? withTrailingSeparator(part) : part}</span>`).join('');
@@ -1342,6 +1342,9 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     // facts that change what the owner may trust. Executor, model and effort details stay on the room's card.
     // A root whose subagent map stands open beside it (task_map.js) says its money in its Details, by its explanation.
     const mapped = !portal && /^(fork|team)$/.test(record.root?.dataset?.taskMap || ''), cost = mapped ? [] : spent;
+    // A helper's card that shows in its task's place says how long, how many tokens and how much beside its chip
+    // (task_map_face.js), so its line keeps who runs it and what changes trust; the rest is a row of its Details.
+    const face = Boolean(record.face);
     // Its external runs, which its chip's line leaves to the map meanwhile, said here while its chip confirms its work.
     const external = (record.runsSaid = mapped ? mappedRuns(record) : '');
     const clock = clockLabel(record);
@@ -1381,7 +1384,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         toolCalls, ...cost, clock,
     ].filter(Boolean).map(text)) : metaLineHtml([
         chip ? executorIdentityMarkup(chip, { model: fact }) : (lineModel.model && !record.lead ? text(key ? `${modelWords(lineModel)} · ${key}` : modelWords(lineModel)) : ''),
-        effortChipMarkup(record.effort),
+        face ? '' : effortChipMarkup(record.effort),
         // A proven repeat on Standard stands with the model in the facts row, live and settled alike (standard_retry.js).
         retried ? `<span class="chat-live-meta-text chat-live-meta-retried">${escapeHtml(retriedOnStandardWords())}</span>` : '',
         ...[
@@ -1390,14 +1393,14 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
             // Under a Done chip the block's own rows name the errors; this line does not repeat them (DESIGN principle 7).
             toolErrors > 0 && !(record.finished && record.phaseEl?.dataset?.phase === 'done')
                 ? `<span class="chat-live-meta-text chat-live-meta-error">${escapeHtml(fmt(toolErrors === 1 ? '{n} error' : '{n} errors', { n: toolErrors }))}</span>` : '',
-            ...[
+            ...(face ? [] : [
                 Number.isFinite(record.durationSec) ? formatLogDuration(record.durationSec) : '',
                 external,
                 !supervision && count > 0 ? toolCalls : '',
                 ...(Array.isArray(record._lastFrameMeta) ? record._lastFrameMeta : []),
                 ...cost,
                 headClock ? '' : clock,
-            ].filter(Boolean).map(text),
+            ]).filter(Boolean).map(text),
         ].filter(Boolean),
     ]);
     const clockChanged = paintHeadClock(record, headClock ? clock : '');
@@ -1418,10 +1421,11 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         ...(!record.isSubagent && record.originRows || []).map((row, index) => [`origin:${index}`, ...row]),
         ['continue', tx('Continued by'), escapeHtml(record.continueRequester === 'ouroboros' ? 'Ouroboros'
             : record.continueRequester === 'owner' ? tx('You') : record.continueRequester === 'unknown' ? tx('Not recorded') : '')],
-        ['tools', tx('Tool calls'), !supervision && count === 0 ? '0' : ''],
+        ['effort', tr('task.fact.effort', 'Effort'), face ? escapeHtml(effortChipText(record.effort)) : ''],
+        ['tools', tx('Tool calls'), !supervision && (count === 0 || face && count > 0) ? `${count === record.toolCallsAtLeast ? '≥' : ''}${count}` : ''],
         ['rounds', tx('Rounds'), !supervision && rounds ? escapeHtml(fmt(n === 1 ? '{n} · usable solve response' : '{n} · usable solve responses', { n })) : ''],
         ['supervision', tx('Supervision'), supervision && (rounds || toolCalls) ? escapeHtml(fmt('{counts} (supervising agent; executor session counts are not reported)', { counts: [rounds, toolCalls].filter(Boolean).join(META_PART_SEPARATOR) })) : ''],
-        ['updated', tx('Updated'), escapeHtml(updated)],
+        ['updated', tx('Updated'), escapeHtml(updated || (face ? updatedTime(record) : ''))],
         // Its tier and what its newest call was asked, sent and served as (card_model.js; CLIENT_CONTRACT works[].processing).
         // A settled card keeps its last call from the ending's own receipt, whether or not the repeat was said (`model_execution.processing`).
         ['processing', tx('Processing'), processingDetail ? `<span data-i18n-skip>${escapeHtml(processingDetail)}</span>` : ''],
@@ -1430,12 +1434,13 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         // success and no charge: the provider refused the requested tier before generation and the call ran again on Standard.
         ['retry', tr('task.fact.retried', 'Retry'), retried ? escapeHtml(tr('task.fact.retried_standard',
             'A call in this work (possibly a web search) was retried on Standard after the provider refused the requested tier before generation.')) : ''],
-        ['cost', tr('task.fact.cost', 'Cost'), mapped && spent.length ? escapeHtml(spent.join(META_PART_SEPARATOR)) : ''],
+        ['cost', tr('task.fact.cost', 'Cost'), (mapped || face) && spent.length ? escapeHtml(spent.join(META_PART_SEPARATOR)) : ''],
         ...(record.costBreakdownRows || []).map((row, index) => [`breakdown:${index}`, ...row]),
     ], kept, retained);
     const detailChanged = paintLiveDetail(record, 'liveCostDetail', String(record.costMeta?.detail || ''));
     const lineChanged = paintCardFactMarkup(record.metaEl, html, { kept, retained });
     signalStandardRetry(record, retried && !record.isSubagent);
+    record.face?.paint();
     return (lineChanged || detailChanged || factsChanged || clockChanged) && Boolean(record.metaEl.isConnected);
 }
 
@@ -1451,12 +1456,15 @@ function paintHeadClock(record, text) {
 // A root card's name stands on its own line under its status row. A child docks its name in its identity row after the
 // chip's own group (found as that group, never as the chip's parent) and its Reviews door in its foot before its controls
 // (DESIGN "Reviews inside task cards"): the same nodes move, never copies, the words selected and keyboard kept (chat.js).
+// While its card is the face of its task's (task_map_face.js) its name stands on its own line, as the root's does.
 export function dockChildParts(record) {
     if (!record?.isSubagent) return;
     const door = record.reviewSummaryEl, end = ownFootEnd(record), title = record.titleEl;
-    const main = record.summaryButtonEl?.querySelector?.('.chat-live-summary-main');
-    const moves = main && title && title.previousElementSibling !== main, saved = moves && title.isConnected ? keepSelection(title.ownerDocument) : null;
-    if (moves) { main.after(title); if (saved) restoreSelection(title.ownerDocument, title, saved); }
+    const main = record.summaryButtonEl?.querySelector?.('.chat-live-summary-main'), after = record.face ? main?.parentElement : main;
+    // The map may stand between a face's status row and its name (task_map.js seat).
+    const moves = after && title && title.parentElement !== after.parentElement;
+    const saved = moves && title.isConnected ? keepSelection(title.ownerDocument) : null;
+    if (moves) { after.after(title); if (saved) restoreSelection(title.ownerDocument, title, saved); }
     if (door && end && door.parentElement !== end) end.prepend(door);
 }
 

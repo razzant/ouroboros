@@ -39,12 +39,12 @@ const TILE = `.chat-bubble.is-multiple ${REPLY_TILE}`;
 const GROUP = '.chat-bubble.is-multiple[data-media-group]';
 const ROW = `.chat-bubble, .chat-live-card[data-task-id], .chat-live-line, [data-work-reply-row], ${TILE}`;
 const BARE_LINE = '.chat-live-line:not([data-work-reply-row])';  // a timeline line the host gave no row address
-// A member on a root's map (task_map.js), its way back up and its team's list are no row: no gesture there is about the
+// A member on a root's map (task_map.js), the way back from it (on the map or its card's `‹`) and its team's list are no row: no gesture there is about the
 // root's card, a press only picks or goes back; nor is a lead's Team door, which lists that member's team. The root's own
 // token, its own team's door and the map's empty place at home stay that card's; away from home (a member read, a list
 // open) the whole map is the reader's way. A map belongs to the root it is for: an earlier Continue episode's map rides
 // in its successor's card (task_episodes.js) and is none of that card's rows.
-const MAP_PICK = '.task-map:not([data-kind="root"]), .task-map [data-kind]:not([data-kind="root"]), [data-team]:not([data-kind="root"])';
+const MAP_PICK = '.task-map:not([data-kind="root"]), .task-map [data-kind]:not([data-kind="root"]), [data-team]:not([data-kind="root"]), [data-back]';
 const mapOtherThan = (node, row) => {
     const owner = node.closest('.task-map')?.dataset.mapFor;
     return Boolean(owner) && owner !== row.dataset.taskId;

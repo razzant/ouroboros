@@ -215,6 +215,24 @@ test('a visible card heading does not pin unrelated pages; a clipped row is prot
     } finally { env.restore(); }
 });
 
+test('a task whose helper is read in its place holds its own rows while its card is on screen', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), root = env.el('div', { className: 'chat-live-card' }), head = env.el('div');
+        env.doc.body.append(feed); feed.append(root); root.append(head);
+        const boxed = (node, top, bottom) => Object.assign(node, { getBoundingClientRect: () => ({ top, bottom }), getClientRects: () => [1] });
+        boxed(feed, 100, 400); boxed(root, 120, 300);
+        Object.assign(head, { getBoundingClientRect: () => ({ top: 0, bottom: 0 }), getClientRects: () => [] });   // put away
+        const records = new Map([['task', { root, summaryButtonEl: head, items: [], historyIds: new Set(['progress:9']) }]]);
+        env.doc.getSelection = () => ({ isCollapsed: true });
+        assert.deepEqual([...protectedHistoryRows(feed, records)], []);
+        root.dataset.readingHelper = '1';
+        assert.deepEqual([...protectedHistoryRows(feed, records)], ['progress:9']);
+        boxed(root, 500, 700);
+        assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'off the screen it can retire');
+    } finally { env.restore(); }
+});
+
 test('Back to a heading prefers a page of its own, can revisit its live borrowed placement, and rejects a retired stamp', async () => {
     const env = installDomDouble();
     try {
@@ -548,6 +566,30 @@ test('a quote landing in a map member opens that member and an earlier episode\'
             'the member and its successor');
         assert.equal(reveal.exact(later), cold.line);
         assert.deepEqual([opened, hydrated], [['c-b'], ['c-b']], 'a line drawn by its opening: still the member alone');
+    } finally { env.restore(); }
+});
+
+test('a landing among the words of a task whose helper is read asks its map for them before it asks whether they show', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), address = 'row:7@then#dddddddddddd', helpers = 'row:7@then#eeeeeeeeeeee';
+        env.doc.body.append(feed);
+        const line = env.el('div', { className: 'chat-live-line', dataset: { rowAddress: address } });
+        const inner = env.el('div', { className: 'chat-live-line', dataset: { rowAddress: helpers } });
+        const kid = env.el('div', { className: 'chat-live-card subagent', dataset: { taskId: 'k', expanded: '1' } }, inner);
+        const root = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't', expanded: '1', readingHelper: '1' } },
+            env.el('div', { className: 'chat-live-timeline' }, line),
+            env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: 't' } }, kid));
+        feed.append(root);
+        line.getClientRects = () => (root.dataset.readingHelper ? [] : [1]);
+        const records = new Map([['t', { groupId: 't', root }], ['k', { groupId: 'k', root: kid, parentGroupId: 't', isSubagent: true }]]);
+        const asked = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: {}, pager: {}, expand() {}, hydrate() {},
+            surface(node) { asked.push(node); if (node === line) delete root.dataset.readingHelper; return node; } });
+        assert.equal(reveal.exact(helpers), inner);
+        assert.deepEqual([asked.splice(0), root.dataset.readingHelper], [[inner], '1'], 'the helper read stays');
+        assert.equal(reveal.exact(address), line);
+        assert.equal(asked[0], line);
     } finally { env.restore(); }
 });
 

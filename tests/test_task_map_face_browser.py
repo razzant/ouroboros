@@ -1,0 +1,327 @@
+"""A helper read on its task's card (docs/DESIGN.md §5 "The subagent map"), in the real shell and chat module over static
+gateway data: its own card takes the place of the task's words and the graph stands still.
+
+A press moves no token, row, name or curve by a pixel on a wide card and leaves the pressed row under the finger on a
+narrow one, and the card is never lower for it. `‹`, Escape, the same row and the centre bring the task's own words back
+in one step, after several siblings too; a pick made in the list goes back to that list with its words. A lead pressed
+moves nothing either: its own team opens from `Team N` on its card, and out of that team `‹` leads to the lead, Escape
+and the centre home. What the reader held in the words put away, their selection and the line of the open Details, is
+there again on the return; a quote of the task brings its words back first. The last helper's end folds nothing under its
+reader. Time, tokens and price stand beside the state, so the facts line leaves them to Details."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import tests.test_task_map_browser as maps
+from tests._work_projection_shared import with_work_fields
+from tests.test_task_card_b_browser import _at, _done, _evidence, _say, _settle, _skip_without_smoke, card_room
+
+pytestmark = pytest.mark.ui_browser
+
+ROOT = "p-root"
+WIDE, NARROW = ("chromium", 1100, 750, False), ("webkit", 390, 844, True)
+ENGINES = [WIDE, ("webkit", 1100, 750, False), NARROW, ("chromium", 390, 844, True)]
+CARD = f'#chat-messages > .chat-live-card[data-task-id="{ROOT}"]'
+FACE = f"{CARD} .chat-live-card.subagent[data-task-map]"
+BACK = f"{FACE} > .chat-live-summary-button > .chat-live-summary > [data-back]"
+
+# What stands on the task's card: every drawn part of the graph and the card in page pixels, whose words the card shows,
+# whether any of the task's own parts is drawn, and where the graph stands among the shown card's parts.
+STANDS = """root => {
+    const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${root}"]`);
+    const map = card.querySelector(`.task-map[data-map-for="${root}"]`), n = (v) => Math.round(v * 100) / 100;
+    const at = (el) => { const b = el.getBoundingClientRect(); return [n(b.left), n(b.top), n(b.width), n(b.height)]; };
+    const drawn = (el) => el.getClientRects().length > 0, graph = {};
+    for (const row of [...map.querySelectorAll('.task-map-hub, .task-map-row')].filter(drawn)) {
+        const key = row.matches('.task-map-hub') ? 'hub' : row.dataset.member || row.dataset.kind;
+        graph[key] = at(row);
+        for (const part of ['token', 'name', 'line']) { const el = row.querySelector(`.task-map-${part}`); if (el) graph[`${key} ${part}`] = at(el); }
+    }
+    for (const p of map.querySelectorAll('.task-map-wires path')) if (drawn(p)) graph[`${p.dataset.for} curve`] = at(p);
+    const face = card.querySelector('.chat-live-card.subagent[data-task-map]'), shown = face || card;
+    const head = shown.querySelector(':scope > .chat-live-summary-button'), title = head.querySelector('[data-live-title]');
+    const own = [...card.children].filter((el) => !el.matches('.chat-subagents') && drawn(el)).map((el) => el.className);
+    const row = title.parentElement.matches('.chat-live-summary');
+    return {graph, card: at(card), says: title.textContent, nameInRow: row, own: face ? own : [], taskShown: drawn(card.querySelector(':scope > .chat-live-summary-button')),
+        face: face?.dataset.taskId || '', reading: card.dataset.readingHelper || '', lit: [...map.querySelectorAll('.task-map-wires [data-lit]')].map((p) => p.dataset.for),
+        current: map.querySelector('.task-map-hub').hasAttribute('data-current'), pressed: map.querySelector('.task-map-row[aria-pressed="true"]')?.dataset.member || '',
+        left: [...card.querySelectorAll('.chat-live-card.subagent')].filter((el) => el !== face && (el.dataset.taskMap || el.dataset.band
+            || el.querySelector(':scope > .chat-live-summary-button .shell-back'))).length,
+        overflow: card.scrollWidth - card.clientWidth};
+}"""
+
+# From now on: how many of the graph's parts any gesture sets in motion.
+FLYING = """root => { const map = document.querySelector(`.task-map[data-map-for="${root}"]`), animate = Element.prototype.animate;
+    window.flown = 0;
+    Element.prototype.animate = function (...how) { if (map.contains(this)) window.flown += 1; return animate.apply(this, how); }; }"""
+
+
+def _stands(page):
+    maps._at_rest(page, ROOT)
+    return page.evaluate(STANDS, ROOT)
+
+
+def _moved(was, now):
+    """How far the graph's parts moved, and the parts that came or went."""
+    far = max(abs(a - b) for key in was["graph"].keys() & now["graph"].keys() for a, b in zip(was["graph"][key], now["graph"][key]))
+    return far, sorted(was["graph"].keys() ^ now["graph"].keys())
+
+
+def _row(page, member):
+    return maps._row(page, ROOT, member)
+
+
+def _press(page, at, coarse):
+    at.tap() if coarse else at.click()
+
+
+def _open_room(room, n=6, extra=()):
+    """The root and its first `n` readers at work, `extra` frames after them."""
+    page = room["page"]
+    frames, state = maps._readers(n)
+    room["state"].update(state)
+    room["emit"]([*frames, *extra])
+    page.evaluate("giveState", with_work_fields(room["state"]))
+    drawn = min(n, 4) + 1
+    page.wait_for_function("([root, n]) => (" + maps.MAP + ")(root)?.drawn.length === n", arg=[ROOT, drawn])
+    page.evaluate("() => { const f = document.querySelector('#chat-messages'); f.scrollTop = f.scrollHeight; }")
+    maps._at_rest(page, ROOT)
+    return page
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", ENGINES)
+def test_a_helper_pressed_moves_nothing_and_every_way_home_brings_the_task_back(engine, width, height, coarse):
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
+        page = _open_room(room)
+        homes = {"back": lambda: _press(page, page.locator(BACK), coarse), "escape": lambda: page.keyboard.press("Escape"),
+                 "row": lambda: _press(page, _row(page, "p-b"), coarse),
+                 "centre": lambda: _press(page, page.locator(f"{CARD} .task-map-hub"), coarse)}
+        for way, home in homes.items():
+            rest = _stands(page)
+            assert rest["current"] and not rest["pressed"] and rest["taskShown"] and rest["says"] == "Shores of Lake Orla", (way, rest)
+            page.evaluate(FLYING, ROOT)
+            _press(page, _row(page, "p-b"), coarse)
+            read = _stands(page)
+            assert page.evaluate("() => window.flown") == 0, way   # no token travels, and none starts elsewhere
+            far, changed = _moved(rest, read)
+            assert far <= (1 if coarse else 0.01) and not changed, (way, far, changed)
+            assert read["card"][3] >= rest["card"][3] - 0.1 and read["overflow"] <= 0, (way, rest["card"], read["card"])
+            assert read["face"] == read["pressed"] == "p-b" and read["reading"] and not read["taskShown"] and not read["own"], (way, read)
+            assert not read["current"] and read["lit"] == ["p-b"] and not read["nameInRow"] and read["left"] == 0, (way, read)
+            if way == "back":
+                if shot := _evidence(f"task-map/{engine}-{width}-helper-face.png"):
+                    page.locator(CARD).screenshot(path=shot)
+                # Another helper takes the place of the first, and is no step on the way back.
+                for sibling in ("p-c", "p-a"):
+                    _press(page, _row(page, sibling), coarse)
+                    other = _stands(page)
+                    assert other["face"] == sibling and other["left"] == 0, other
+                    assert _moved(read, other)[0] <= (1 if coarse else 0.01), _moved(read, other)
+            home()
+            back = _stands(page)
+            assert back["current"] and not back["reading"] and not back["face"] and back["taskShown"] and back["left"] == 0, (way, back)
+            assert back["card"][3] == pytest.approx(rest["card"][3], abs=0.1), (way, rest["card"], back["card"])
+            assert back["nameInRow"] is False and page.locator(f"{CARD} .chat-live-card.subagent[data-task-id='p-b'] .chat-live-summary > .chat-live-title").count() == 1
+            if way != "back" or not coarse:   # on a narrow card `‹` keeps the card's top, where the finger is, not the graph
+                assert _moved(rest, back)[0] <= (1.5 if coarse else 0.01), (way, _moved(rest, back))
+            assert page.evaluate(maps.KEYS_AT) == {"back": "row p-a", "centre": f"centre {ROOT}"}.get(way, "row p-b"), way
+
+
+def test_heights_that_no_written_style_says_exactly_settle_in_one_paint():
+    """The room kept over a narrow card's graph is a fraction of a pixel no style reads back as written (a text size of the
+    reader's own): the press lands at once and the graph stands still, up and home again."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 390, 844, coarse=True) as room:
+        page = _open_room(room, n=4)
+        page.add_style_tag(content=".chat-live-activity { font-size: 13.37px !important; } .chat-live-foot { line-height: 1.2345 !important; }")
+        rest = _stands(page)
+        for member in ("p-a", "p-c"):
+            _press(page, _row(page, member), True)
+            read = _stands(page)
+            assert read["face"] == member and _moved(rest, read)[0] <= 1, _moved(rest, read)
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
+def test_a_pick_in_the_list_goes_back_to_that_list_and_then_to_the_task(engine, width, height, coarse):
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "dark", width, height, coarse=coarse) as room:
+        page = _open_room(room)
+        rest = _stands(page)
+        _press(page, _row(page, "p-b"), coarse)
+        page.wait_for_selector(BACK)
+        # The last row opens the list at the card's whole width, under the task's own words.
+        _press(page, page.locator(f'{CARD} .task-map-row[data-kind="more"]'), coarse)
+        listed = _stands(page)
+        roster = page.locator(f"{CARD} .task-map-roster")
+        assert roster.is_visible() and listed["taskShown"] and not listed["reading"], listed
+        roster.locator("input").fill("reader")
+        page.wait_for_timeout(100)
+        wanted = roster.locator(".task-map-member").nth(3)
+        member = wanted.get_attribute("data-member")
+        _press(page, wanted, coarse)
+        read = _stands(page)
+        assert read["face"] == read["pressed"] == member and read["card"][3] >= rest["card"][3] - 0.1, (rest["card"], read)
+        # Its card comes into view, whatever the list had scrolled away.
+        feed = page.evaluate(maps.FEED)
+        assert page.locator(BACK).bounding_box()["y"] >= feed["t"], feed
+        _press(page, page.locator(BACK), coarse)
+        again = _stands(page)
+        assert roster.is_visible() and roster.locator("input").input_value() == "reader" and not again["reading"], again
+        assert page.evaluate(maps.KEYS_AT) == f"row {member}"
+        _press(page, roster.locator("[data-back]"), coarse)
+        assert _stands(page)["face"] == "p-b"   # where the list was opened from
+        page.keyboard.press("Escape")
+        assert _stands(page)["current"]
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
+def test_a_lead_pressed_moves_nothing_and_its_own_team_opens_from_its_card(engine, width, height, coarse):
+    playwright = _skip_without_smoke()
+    team = [maps._kid(f"p-b{i}", "p-b", ROOT, f"Page reader {i}", "running", f"Reading page {i}.", _at(f"22:42:0{i}"), model="glm-5.3")
+            for i in range(3)]
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
+        page = _open_room(room, n=3, extra=team)
+        page.wait_for_function("root => (" + maps.MAP + ")(root).nodes['p-b'].buds === 3", arg=ROOT)
+        rest = _stands(page)
+        _press(page, _row(page, "p-b"), coarse)
+        lead = _stands(page)
+        far, changed = _moved(rest, lead)
+        assert lead["face"] == "p-b" and far <= (1 if coarse else 0.01) and not changed, (far, changed)
+        door = page.locator(f"{FACE} > .chat-live-foot [data-team]")
+        assert door.get_attribute("aria-label") == "Team, 3 subagents" and door.get_attribute("data-kind") == "team"
+        _press(page, door, coarse)
+        roster = page.locator(f"{CARD} .task-map-roster")
+        roster.wait_for()
+        assert roster.locator(".task-map-member").count() == 3 and roster.locator("[data-all]").text_content() == "All 6"
+        _press(page, roster.locator('.task-map-member[data-member="p-b1"]'), coarse)
+        deep = _stands(page)
+        assert deep["face"] == "p-b1" and {"p-b0", "p-b1", "p-b2"} <= deep["graph"].keys() and "p-a" not in deep["graph"], deep
+        assert page.locator(f"{CARD} .task-map-lead").text_content().startswith(maps.READERS[1][1]), deep
+        # The centre is the task's own token, and it says so.
+        assert page.locator(f"{CARD} .task-map-hub").get_attribute("aria-label").startswith("Root: Shores of Lake Orla")
+        _press(page, page.locator(BACK), coarse)
+        up = _stands(page)
+        assert up["face"] == "p-b" and "p-a" in up["graph"] and page.evaluate(maps.KEYS_AT) == "row p-b", up
+        _press(page, page.locator(BACK), coarse)
+        assert _stands(page)["current"]
+        # Escape and the centre pass the lead.
+        for home in (lambda: page.keyboard.press("Escape"), lambda: _press(page, page.locator(f"{CARD} .task-map-hub"), coarse)):
+            _press(page, _row(page, "p-b"), coarse)
+            _stands(page)
+            _press(page, door, coarse)
+            _press(page, roster.locator('.task-map-member[data-member="p-b2"]'), coarse)
+            assert _stands(page)["face"] == "p-b2"
+            home()
+            assert _stands(page)["current"]
+
+
+SCROLLED = """([sel, by]) => { const t = document.querySelector(sel); if (by != null) t.scrollTop = by;
+    const top = t.getBoundingClientRect().top, line = [...t.children].find((c) => c.getBoundingClientRect().bottom > top + 1);
+    return [Math.round(t.scrollTop), line?.dataset.liveLineKey || '', Math.round(line.getBoundingClientRect().top - top)]; }"""
+SELECT = """sel => { const n = document.createTreeWalker(document.querySelector(sel), NodeFilter.SHOW_TEXT).nextNode();
+    getSelection().setBaseAndExtent(n, 2, n, 12); return String(getSelection()); }"""
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
+def test_the_words_put_away_keep_their_readers_line_and_selection(engine, width, height, coarse):
+    """The task's Details stand open and scrolled, some of its words selected. A finger or the keyboard reads a helper
+    meanwhile, more notes come to the task, and on the way back the same line and the same words are there."""
+    playwright = _skip_without_smoke()
+    notes = [_say(ROOT, f"Note {i}: the ledger of shore {i} agrees with its page in full, line by line.", _at(f"22:43:{i:02d}")) for i in range(24)]
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
+        page = _open_room(room, n=4, extra=notes)
+        page.locator(f"{CARD} > .chat-live-summary-button [data-live-disclosure]").click()
+        timeline = f"{CARD} > .chat-live-timeline"
+        page.wait_for_selector(timeline)
+        _settle(page)
+        held = page.evaluate(SCROLLED, [timeline, 200])
+        assert held[0] == 200 and held[1], held
+        picked = page.evaluate(SELECT, f"{CARD} > .chat-live-summary-button > .chat-live-title")
+        assert len(picked) == 10, picked
+        if coarse:
+            _row(page, "p-b").tap()
+        else:
+            _row(page, "p-b").focus()
+            page.keyboard.press("Enter")
+        assert _stands(page)["face"] == "p-b" and not page.locator(timeline).is_visible()
+        room["emit"]([_say(ROOT, f"A later note {i}.", _at(f"22:44:{i:02d}")) for i in range(3)])
+        _settle(page)
+        page.keyboard.press("Escape")
+        assert _stands(page)["taskShown"]
+        now = page.evaluate(SCROLLED, [timeline, None])
+        assert now[1:] == held[1:], (held, now)
+        assert page.evaluate("() => String(getSelection())") == picked
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
+def test_a_quote_of_the_task_brings_its_words_back_while_a_helper_is_read(engine, width, height, coarse):
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
+        page = _open_room(room, n=3)
+        page.locator(f"{CARD} > .chat-live-summary-button [data-live-title]").click(button="right", position={"x": 20, "y": 8})
+        page.locator('.chat-row-menu [data-row-action="reply"]').click()
+        quote = page.locator(".chat-quote-main").first
+        quote.wait_for()
+        assert "Shores of Lake Orla" in quote.text_content()
+        _press(page, _row(page, "p-c"), coarse)
+        read = _stands(page)
+        assert read["face"] == "p-c" and quote.is_visible(), read   # the staged Reply stays the task's
+        # A long press or a right press on `‹` offers nothing about the helper: it is the way back.
+        page.locator(BACK).click(button="right")
+        page.wait_for_timeout(150)
+        assert page.locator(".chat-row-menu").count() == 0
+        _press(page, quote, coarse)
+        back = _stands(page)
+        assert back["taskShown"] and not back["reading"] and back["current"], back
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
+def test_the_last_end_folds_nothing_under_its_reader_and_the_face_says_each_fact_once(engine, width, height, coarse):
+    """Two readers, one read. Both end, then the task: the reader keeps the ended helper, its open Details and the graph;
+    home, the settled team waits behind its door. The helper's time and price stand once, by its state or in its Details,
+    never on its facts line; its Details say its tool calls and effort."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
+        page = _open_room(room, n=2)
+        _press(page, _row(page, "p-a"), coarse)
+        page.locator(f"{FACE} > .chat-live-summary-button [data-live-disclosure]").click()
+        cost = maps._cost(1.07)
+        room["emit"]([maps._reader(i, "Every page agrees.", "22:50", "completed", status="completed", result="Every page agrees.",
+                                   effort_level="high") for i in range(2)]
+                     + [_done(kid, _at("22:50"), tool_calls=12, duration_sec=240, effort_level="high", **cost) for kid in ("p-a", "p-b")]
+                     + [_done(ROOT, _at("22:51"))])
+        room["state"].update(maps._ferry_state(root="none"))
+        page.evaluate("giveState", with_work_fields(room["state"]))
+        page.wait_for_function("sel => document.querySelector(sel)?.dataset.finished === '1'", arg=CARD)
+        read = _stands(page)
+        assert read["face"] == read["pressed"] == "p-a" and page.locator(f"{FACE} > .chat-live-timeline").is_visible(), read
+        meta = page.locator(f"{FACE} > .chat-live-foot > .chat-live-meta").text_content()
+        facts = page.locator(f"{FACE} > .chat-live-details").text_content()
+        assert "glm-5.3" in meta and "$" not in meta and "tool calls" not in meta and "Effort" not in meta and "4m" not in meta, meta
+        assert "$1.07" in facts and "Tool calls12" in facts.replace("\n", "").replace(" 12", "12"), facts
+        page.keyboard.press("Escape") if page.evaluate("sel => document.querySelector(sel).contains(document.activeElement)", FACE) else page.locator(BACK).click()
+        home = _stands(page)
+        assert home["taskShown"] and page.evaluate(maps.MAP, ROOT)["open"] is False, home
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_escape_on_the_helpers_card_is_the_way_back_and_no_ones_else(engine):
+    """The helper's own Details pressed with a mouse, which in Safari takes the keyboard nowhere: Escape is the way back to
+    the task, taken, so a Project's panel around the card stays open (layers.js leaves a taken key alone). At home the card
+    takes no Escape."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750) as room:
+        page = _open_room(room, n=3)
+        _row(page, "p-b").click()
+        _stands(page)
+        page.evaluate("""() => { window.heard = []; document.addEventListener('keydown', (e) => window.heard.push([e.key, e.defaultPrevented])); }""")
+        page.locator(f"{FACE} > .chat-live-summary-button [data-live-disclosure]").click()
+        page.keyboard.press("Escape")
+        assert page.evaluate("() => window.heard") == [["Escape", True]]
+        assert _stands(page)["current"]
+        page.locator(f"{CARD} > .chat-live-summary-button [data-live-disclosure]").focus()
+        page.keyboard.press("Escape")
+        assert page.evaluate("() => window.heard.at(-1)") == ["Escape", False], json.dumps(page.evaluate("() => window.heard"))
