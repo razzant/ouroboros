@@ -1462,11 +1462,10 @@ function paintHeadClock(record, text) {
 export function dockChildParts(record) {
     if (!record?.isSubagent) return;
     const door = record.reviewSummaryEl, end = ownFootEnd(record), title = record.titleEl;
-    const main = record.summaryButtonEl?.querySelector?.('.chat-live-summary-main'), after = record.face ? main?.parentElement : main;
-    // The map may stand between a face's status row and its name (task_map.js seat).
-    const moves = after && title && title.parentElement !== after.parentElement;
+    const main = record.summaryButtonEl?.querySelector?.('.chat-live-summary-main'), named = record.face?.name;  // a face's own line for it
+    const moves = main && title && title.parentElement !== (named || main.parentElement);
     const saved = moves && title.isConnected ? keepSelection(title.ownerDocument) : null;
-    if (moves) { after.after(title); if (saved) restoreSelection(title.ownerDocument, title, saved); }
+    if (moves) { if (named) named.prepend(title); else main.after(title); if (saved) restoreSelection(title.ownerDocument, title, saved); }
     if (door && end && door.parentElement !== end) end.prepend(door);
 }
 

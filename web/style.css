@@ -4569,8 +4569,15 @@ button.chat-live-window-toggle.btn-ghost {
     background: none;
     box-shadow: none;
 }
-/* `‹` and its facts share the row with its state: a long one wraps inside its chip before Details leaves that row. */
+/* `‹`, its state and its facts share a row, so Details stands on the next one, at the end of its name's. */
+.chat-live-card.subagent[data-task-map]:not([data-portal="1"]) > .chat-live-summary-button > .chat-live-summary { column-gap: var(--space-3); }
 .chat-live-card.subagent[data-task-map] > .chat-live-summary-button .chat-live-phase { min-width: min-content; white-space: normal; }
+.chat-live-name { display: flex; align-items: flex-start; gap: var(--space-2); }
+.chat-live-card.subagent[data-task-map]:not([data-portal="1"]) > .chat-live-summary-button > .chat-live-name > .chat-live-title {
+    flex: 1 1 0;
+    min-width: 0;
+    margin-block-start: 0;
+}
 /* The room kept for the words it has fewer of on a narrow card (task_map_face.js stand) lies under them, over its foot. */
 .chat-live-card.subagent[data-task-map] > .chat-live-summary-button > * { flex: none; }
 /* Its way home has the height of the card's commands at every width; a finger's reach is the shared hit area's. */

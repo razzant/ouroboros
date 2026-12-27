@@ -367,6 +367,10 @@ def test_the_face_says_time_tokens_price_and_two_steps_of_the_helper_read_and_mo
         page.wait_for_function("sel => document.querySelector(sel)", arg=STEPS)
         read = _stands(page)
         assert page.locator(HEAD).inner_text().replace("\xa0", " ") == "46 min · 1.2M tokens · $4.10"
+        # They stand in the row of its state, and `Details` at the end of the row of its name.
+        rows = page.evaluate("""sel => { const mid = (s) => { const b = document.querySelector(`${sel} > .chat-live-summary-button ${s}`).getBoundingClientRect();
+            return b.top + b.height / 2; }; return [mid('[data-live-phase]'), mid('.chat-live-run'), mid('[data-live-title]'), mid('[data-live-disclosure]')]; }""", FACE)
+        assert abs(rows[2] - rows[3]) < 6 and rows[0] < rows[2] and (not coarse or abs(rows[0] - rows[1]) < 3), rows
         assert page.locator(STEPS).all_inner_texts() == ["Read queue.py"]
         assert page.locator(STEPS).first.get_attribute("aria-label") == "Read ouroboros/queue.py" and asked == ["p-a"]
         room["emit"]([("log", {"chat_id": 1, "data": _call("p-a", "run_command", {"cmd": "npm test"}, 5, status="non_zero_exit", is_error=True, exit_code=1)})])
@@ -417,3 +421,26 @@ def test_the_face_stops_its_own_helper_and_escape_closes_its_menu_first(engine, 
         assert _moved(read, after)[0] <= (1 if coarse else 0.01), _moved(read, after)
         page.keyboard.press("Escape")
         assert _stands(page)["taskShown"] and "Cancelling" not in page.locator(f"{CARD} > .chat-live-summary-button [data-live-phase]").inner_text()
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
+def test_the_tasks_own_access_wait_is_reached_while_a_helper_is_read(engine, width, height, coarse):
+    """The task waits for an access and a helper is read in the place of its words: what waits for the owner stands in those
+    words, so going to it from the composer brings them back with its controls."""
+    playwright = _skip_without_smoke()
+    wait = {"wait_id": "w-own", "revision": 1, "task_attempt": 1, "role": "main", "reason": "quota", "model": "claudexor::source-a=same-model",
+            "source": "source-a", "credential_harness": "codex", "credential_profile_id": "personal", "auto_continue": False,
+            "state": "waiting", "worker_slot_held": True}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
+        page = _open_room(room, n=3)
+        room["state"]["active_chat_activities"][0]["model_waits"] = {"w-own": wait}
+        page.evaluate("giveState", with_work_fields(room["state"], room["raw"], **room["reads"]))
+        own = page.locator(f"{CARD} .model-waits").first
+        own.wait_for()
+        _press(page, _row(page, "p-b"), coarse)
+        read = _stands(page)
+        assert read["face"] == "p-b" and not own.is_visible(), read
+        _press(page, page.locator(".chat-question-nav"), coarse)
+        own.wait_for()
+        back = _stands(page)
+        assert back["current"] and back["taskShown"] and not back["face"], back

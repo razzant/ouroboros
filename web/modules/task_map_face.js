@@ -4,9 +4,9 @@
  * moves into the card that shows (`seat`), and the root's own parts are put away by its `data-reading-helper`
  * (style.css), never the root's card, which holds its helpers'. The map stays the root's (task_map.js).
  *
- * A helper's card takes the root's form there (`openFace`): the way home before its state, its name on a line of its own
- * (chat_activity.js dockChildParts), how long it has worked with its tokens and price (helper_facts.js) and its last two
- * steps (tool_steps.js). They are written with the card's facts line (`record.face`, chat_activity.js
+ * A helper's card takes the root's form there (`openFace`): the way home before its state, how long it has worked with its
+ * tokens and price beside that (helper_facts.js), then its name on a line of its own with its doors (`Details`) at the end
+ * (chat_activity.js dockChildParts), so the row of its state has the room for them, and its last two steps (tool_steps.js). They are written with the card's facts line (`record.face`, chat_activity.js
  * renderLiveCardMeta), so each paint of the card says them again and no timer does. What the card put away would lose is
  * kept for its return: where its Details were scrolled to, and the words its reader had selected.
  */
@@ -27,19 +27,22 @@ function openFace(record, onBack) {
     const row = record.phaseEl.closest('.chat-live-summary');
     row.insertAdjacentHTML('afterbegin', renderBackControl({ attrs: 'data-back data-kind="back"' }));
     const back = row.firstElementChild, run = node('span', 'chat-live-run'), steps = node('div', 'chat-live-steps');
+    const name = node('div', 'chat-live-name'), doors = record.disclosureEl.parentElement;
     steps.setAttribute('role', 'list');
     back.classList.add('ui-hit-area');
     back.addEventListener('click', () => onBack(back));
     record.phaseEl.parentElement.append(run);
-    record.face = { back, run, steps, paint() {
+    record.face = { back, run, steps, name, doors, paint() {
         const words = tr('task.map.back', 'Back');
         if (back.title !== words) { back.title = words; back.setAttribute('aria-label', words); }
         write(run, metaLineHtml(runWords(record).map((part) => `<span class="chat-live-meta-text">${escapeHtmlText(part)}</span>`)));
         write(steps, stepsOf(record).map(({ text, label }) =>
             `<div role="listitem" aria-label="${escapeHtmlAttr(label || text)}">${escapeHtmlText(text)}</div>`).join(''));
     } };
+    row.after(name);
     dockChildParts(record);
-    record.titleEl.after(steps);
+    name.append(doors);
+    name.after(steps);
     refitCollapsedActivity(record);
     record.paintMeta?.();
 }
@@ -49,6 +52,8 @@ function closeFace(record) {
     const face = record?.face;
     if (!face) return;
     record.face = null;
+    face.back.parentElement.append(face.doors);
+    face.name.replaceWith(record.titleEl);
     for (const el of [face.back, face.run, face.steps]) el.remove();
     record.summaryButtonEl.style.minHeight = '';
     dockChildParts(record);
@@ -160,12 +165,13 @@ export function createFaces({ records, onBack, onFaceOpen }) {
      *  so the keyboard walks it so. */
     function seat(I, root, card) {
         const own = owns(I, root), el = I.el, flows = own && I.beside && I.view === 'fork' && !I.compact;
-        const placed = !own ? I.box.firstElementChild === el : flows ? el.nextElementSibling === card.titleEl
+        const name = card?.face?.name || card?.titleEl;
+        const placed = !own ? I.box.firstElementChild === el : flows ? el.nextElementSibling === name
             : el.previousElementSibling === card.footEl;
         if (placed) return;
         // A shown map that moves keeps the keyboard and the words its reader holds in it (chat_render_batch.js).
         const saved = el.isConnected ? keepSelection(document) : null;
-        if (!own) I.box.prepend(el); else if (flows) card.titleEl.before(el); else card.footEl.after(el);
+        if (!own) I.box.prepend(el); else if (flows) name.before(el); else card.footEl.after(el);
         if (saved) restoreSelection(document, el, saved);
     }
     return { owns, show, hold, under, stand, flowing, banded, seat };
