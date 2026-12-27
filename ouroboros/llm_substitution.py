@@ -283,29 +283,23 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
     A role's pin belongs to its configured source on its engine (``model_role_option`` with the actual send model).
     """
+    from ouroboros.compatible_profiles import check_active_forced_retry_after
     from ouroboros.llm_observability import answered_on_auto
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    from ouroboros.llm_route_options import send_account_pin
 
     override = parameters.get("model_account_override")
-    if override is not None and not isinstance(override, str):
-        raise ValueError("model_account_override must be a profile name, empty Auto, or None")
+    if override is not None and not isinstance(override, str): raise ValueError("model_account_override must be a profile name, empty Auto, or None")
     role, plan = parameters.get("model_role", ""), getattr(work, "context_fit_plan", plan)
-    pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
-        MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
+    pin = send_account_pin(role, target.get("usage_model"), override)  # a network send: no label makes it local
+    if not parameters.get("prospective"): check_active_forced_retry_after(role, str(target.get("usage_model") or ""), False, pin, account=override)
     avoided = avoided_account_profiles(target, parameters, consume=consume)
-    answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
-                                         for message in reversed(messages) if isinstance(message, dict))
-                     if route.get("source") == target["source"] and route.get("model") == target["resolved_model"]), None)
+    answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {}) for message in reversed(messages) if isinstance(message, dict)) if route.get("source") == target["source"] and route.get("model") == target["resolved_model"]), None)
     if pin:
         held = answered if answered is not None else getattr(plan, "model_route", None)
         return {"mode": "pin", "profileId": pin}, (_identity(held) if (held or {}).get("credentialProfileId") == pin else {})
-    route = {} if parameters.get("_no_account_preference") else (
-        answered if answered is not None else {} if getattr(plan, "account_pin", "")
-        else plan_account(plan, target, role, require_window_proof=False) or answered_on_auto(work, target, role))
+    route = {} if parameters.get("_no_account_preference") else (answered if answered is not None else {} if getattr(plan, "account_pin", "") else plan_account(plan, target, role, require_window_proof=False) or answered_on_auto(work, target, role))
     profile = str(route.get("credentialProfileId") or "")
-    if not profile or profile in avoided:
-        return {"mode": "auto"}, {}
-    return {"mode": "auto", "preferredProfileId": profile}, _identity(route)
+    return ({"mode": "auto"}, {}) if not profile or profile in avoided else ({"mode": "auto", "preferredProfileId": profile}, _identity(route))
 
 
 def says_nothing_about_the_account(error: Any) -> bool:

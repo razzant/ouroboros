@@ -257,8 +257,9 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
                                task_id: str, model: str, emit_progress: Callable, use_local: Optional[bool] = None) -> bool:
     """Grant one NEW attempt only after upstream recovery, retaining old custody."""
     from ouroboros.deadline_utils import dispatch_window_remaining_sec
-    from ouroboros.failure_classification import attempt_retry_binding, live_retry_binding, same_retry_binding
+    from ouroboros.failure_classification import attempt_retry_binding, same_retry_binding
     from ouroboros.llm import LLMClient
+    from ouroboros.llm_route_options import continuation_probe_binding
     previous = dict(accumulated_usage.get("_pending_transport_outcome") or episode.outcome_custody)
     if previous.get("retain_partial_reply"):
         return False
@@ -270,18 +271,13 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
     timeout = float(LLMClient._no_proxy_timeout().connect)
     if remaining is not None:
         timeout = min(timeout, remaining)
-    from ouroboros.model_slots import task_model_binding
+    from ouroboros.model_slots import task_model_role
     from ouroboros.model_wait import current_model_wait
     ctx, waiter = tools._ctx, current_model_wait()
-    if use_local is None:
-        use_local = bool(getattr(ctx, "active_use_local", False))
-    if transport_repeat_stop_requested(ctx) or (waiter is not None and waiter.control_reason()):
-        return False
-    role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""),
-        "task_metadata": getattr(ctx, "task_metadata", {})},
-        context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=waiter.overrides if waiter else None,
-        send_route=(model, use_local))
-    live = live_retry_binding(_acting_binding(ctx, model, use_local=use_local))
+    if use_local is None: use_local = bool(getattr(ctx, "active_use_local", False))
+    if transport_repeat_stop_requested(ctx) or (waiter is not None and waiter.control_reason()): return False
+    if not (live := continuation_probe_binding(ctx, model, use_local, llm)): return False  # moved or foreign pin
+    role, account = task_model_role({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})}, context_fit_plan=getattr(ctx, "context_fit_plan", None)), live[2]
     expected = previous.get("route") or {}
     matches = (previous.get("model", model) == model and previous.get("model_role", role) in ("", role)
                and (same_retry_binding(attempt_retry_binding(previous), live) if "requested_profile" in previous
@@ -293,7 +289,7 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
         emit_network_wait_event(drive_logs, task_id=task_id, phase="continued", elapsed_sec=episode.waited_sec,
                                 redials=episode.redials, model=model, detail="upstream_not_observed")
     if (not observed or remaining == 0.0 or transport_repeat_stop_requested(ctx)
-            or live != live_retry_binding(_acting_binding(ctx, model, use_local=use_local))
+            or live != continuation_probe_binding(ctx, model, use_local, llm)
             or (waiter is not None and waiter.control_reason())):
         return False
     # The latest loss may be a configured route's, not the one that opened this episode.
@@ -650,18 +646,23 @@ def _last_recorded_round(usage: dict) -> Optional[int]:
 
 
 def _acting_binding(ctx: Any, model: str, *, use_local: Optional[bool] = None) -> tuple:
+    from ouroboros.compatible_profiles import standing_carried_pin
     from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.model_slots import kept_route_binding, task_model_binding
+    from ouroboros.model_slots import kept_route_binding, task_model_binding, task_model_role
     from ouroboros.model_wait import current_model_wait
+    from ouroboros.route_choice import live_route_scope
 
     overrides = getattr(current_model_wait(), "overrides", None)
     local = bool(getattr(ctx, "active_use_local", False)) if use_local is None else use_local
-    try:
-        role, pin = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})},
-            context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=overrides, send_route=(model, local))
-    except ConnectionUnavailable:
-        return ()
-    return kept_route_binding(model, local, role, overrides={role: {"model_account_override": pin}} if pin is not None else overrides)
+    task, plan = {"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})}, getattr(ctx, "context_fit_plan", None)
+    with live_route_scope():
+        try: role, pin = task_model_binding(task, context_fit_plan=plan, overrides=overrides, send_route=(model, local))
+        except ConnectionUnavailable:
+            role = task_model_role(task, context_fit_plan=plan)
+            if role in (overrides or {}) or (pin := standing_carried_pin(ctx, role, (model, local))) is None: return ()
+        else:
+            if role not in (overrides or {}) and (carried := standing_carried_pin(ctx, role, (model, local))) is not None: pin = carried
+        return kept_route_binding(model, local, role, overrides={role: {"model_account_override": pin}} if pin is not None else overrides)
 
 
 def _arm_redial(episode: TransportWaitEpisode, usage: dict, round_idx: Optional[int], route: tuple,

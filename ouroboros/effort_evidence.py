@@ -4,7 +4,8 @@
 task's captured setting and the engine catalog for the already chosen route, and adds
 ``promptCacheTtl`` to a fresh session request only where that route advertises the tier.
 ``asked_and_sent_effort`` and ``asked_and_sent_effort_words`` carry an answered call's own
-``request_wire`` efforts to the next round's previous-call fact.
+``request_wire`` efforts to the next round's previous-call fact; ``asked_and_confirmed_cache_ttl`` keeps that
+call's two cache lifetimes apart for the round's record.
 """
 from __future__ import annotations
 
@@ -236,6 +237,23 @@ def asked_and_sent_effort(usage: Any) -> dict:
     if not (isinstance(asked, str) and isinstance(sent, str) and asked and sent) or asked == sent:
         return {}
     return {"asked_effort": asked, "sent_effort": sent}
+
+
+def asked_and_confirmed_cache_ttl(usage: Any) -> dict:
+    """The cache lifetime one answered Claudexor call asked for by option, and the one its engine confirmed, asked for
+    or not; each only where that call's own options name it."""
+    from ouroboros.llm_attempt import cache_ttl_seconds
+
+    call = usage.get("claudexor") if isinstance(usage, Mapping) else None
+    if not isinstance(call, Mapping):
+        return {}
+    named = {"requested_cache_ttl": call.get("requested_options"), "confirmed_cache_ttl": call.get("applied_options")}
+    result = {}
+    for key, options in named.items():
+        ttl = options.get("promptCacheTtl") if isinstance(options, Mapping) else None
+        if isinstance(ttl, str) and cache_ttl_seconds(normalized := ttl.strip().lower()) is not None:
+            result[key] = normalized
+    return result
 
 
 def asked_and_sent_effort_words(record: Mapping[str, Any]) -> str:

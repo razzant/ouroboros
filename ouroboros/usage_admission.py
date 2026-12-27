@@ -1227,7 +1227,7 @@ def task_route(task: Mapping[str, Any]) -> Tuple[str, bool, str, bool]:
     from ouroboros import route_choice
     from ouroboros.extension_late_result import return_processing_preference
     from ouroboros.loop_budget import _server_web_allowed_by_task
-    from ouroboros.model_slots import route_binding, task_model_binding, task_processing_preference
+    from ouroboros.model_slots import kept_route_binding, task_model_role, task_processing_preference
     from ouroboros.provider_models import provider_for_model
 
     metadata = dict(task.get("metadata") or {}) if isinstance(task.get("metadata"), Mapping) else {}
@@ -1245,10 +1245,10 @@ def task_route(task: Mapping[str, Any]) -> Tuple[str, bool, str, bool]:
     model, local, _choice = route_choice.open_route(ctx, None)
     local = provider_for_model(model, use_local=local) == "local"
     work = {**task, "task_metadata": metadata}
-    role = task_model_binding(work)[0]
+    role = task_model_role(work)
     late = return_processing_preference(SimpleNamespace(tools=SimpleNamespace(_ctx=ctx)))
     tier = late if late is not None else task_processing_preference(
-        work, model_role=role, route=lambda: route_binding(model, local, role))
+        work, model_role=role, route=lambda: kept_route_binding(model, local, role))
     contract = task.get("task_contract") or metadata.get("task_contract") or {}
     return model, local, tier, _server_web_allowed_by_task(SimpleNamespace(task_contract=contract))
 

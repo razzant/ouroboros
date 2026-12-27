@@ -413,6 +413,81 @@ def test_granted_repeat_binds_the_same_account_choice_through_settings_edits(set
         ["continuation_route_moved"] if timing == "backoff" else [])
 
 
+@pytest.mark.parametrize("timing", ["before_send", "backoff"])
+def test_granted_continuation_wakes_route_moved_when_main_moves_to_another_source_with_pin(
+        setup, monkeypatch, loop_env, timing):
+    """After a recovery probe succeeds on Codex, moving Main to Claude Code + a Claude pin must wake with
+    ROUTE_MOVED_WAKE (never raise ConnectionUnavailable) and never dial Codex with Claude's pin."""
+    from datetime import datetime, timezone
+    from ouroboros import config, llm_claudexor
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.utils import atomic_write_json
+
+    CLAUDE_MODEL = "claudexor::claude=claude-opus-5-6"
+    CLAUDE_ROUTE = {"source": "claude", "model": "claude-opus-5-6", "credentialProfileId": "claude-acct"}
+    root, gateway, llm = setup
+    settings = root / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+
+    def save(model_id, pin):
+        atomic_write_json(settings, {"OUROBOROS_MODEL": model_id, "USE_LOCAL_MAIN": False,
+                                    MODEL_ACCOUNTS_KEY: {"main": pin}, "OUROBOROS_MODEL_FALLBACKS": ""})
+
+    save(MODEL, "account-a")
+    old = result(outcome="unknown", problem={"code": "transport_unknown", "message": "Lost provider outcome."})
+    released = result(outcome="failed", problem={"code": "transport_not_delivered", "message": "Upload was not delivered.",
+                                                 "context": {"generationStarted": False}})
+    failures = (old,) if timing == "before_send" else (old, released)
+    gateway.results = [{**row, "message": None, "usage": None, "cost": None} for row in failures]
+    gateway.results.append(_reply(CLAUDE_ROUTE, {"role": "assistant", "content": "claude answered"}))
+    gateway.dispatch = ["unknown"] + ([] if timing == "before_send" else ["not_started"]) + ["response_received"]
+    _bounded_creates(monkeypatch, gateway, len(gateway.results))
+
+    probed = []
+
+    def catalog(source, account, **_kwargs):
+        probed.append((source, account))
+        active = CLAUDE_ROUTE if source == "claude" else ROUTE
+        return {**active, "observedAt": datetime.now(timezone.utc).isoformat(), "provenance": "provider_http",
+                "models": [{"id": active["model"]}]}
+
+    monkeypatch.setattr(llm_claudexor, "model_catalog", catalog)
+    orig_continue = loop_mod._continue_unknown_transport
+    moved = []
+
+    def continue_then_move(*args, **kwargs):
+        granted = orig_continue(*args, **kwargs)
+        if timing == "before_send" and granted and not moved:
+            save(CLAUDE_MODEL, "claude-acct")
+            moved.append(True)
+        return granted
+
+    monkeypatch.setattr(loop_mod, "_continue_unknown_transport", continue_then_move)
+
+    def wait(sec, wake):
+        loop_env.append(sec)
+        assert len(loop_env) <= 3, "old outage kept waiting after Main moved to Claude"
+        if timing == "backoff" and len(gateway.creates) == 2:
+            save(CLAUDE_MODEL, "claude-acct")
+        return wake()
+
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", wait)
+    monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_args, **_kwargs: (plan, "max"))
+    tools = ToolRegistry(repo_dir=root, drive_root=root)
+    logs = root / "logs"
+    kwargs = _loop_kwargs(logs, tools, [], llm=llm) | {"drive_root": root, "task_id": "task-move"}
+    text, usage, _trace = run_llm_loop(**kwargs)
+
+    assert text == "claude answered"
+    assert moved == ([True] if timing == "before_send" else [])
+    if timing == "before_send":
+        assert probed == [("codex", "account-a"), ("claude", "claude-acct")]
+    uploads = [(p["source"], p["account"]) for p, _ in gateway.uploads]
+    expected_codex = [("codex", {"mode": "pin", "profileId": "account-a"})] * (1 if timing == "before_send" else 2)
+    assert uploads == [*expected_codex, ("claude", {"mode": "pin", "profileId": "claude-acct"})]
+    assert usage["transport_recovery"]["old_outcome"] == "unknown"
+
+
 @pytest.mark.parametrize("different", [
     {"model": "claudexor@other::codex=exact-model"},
     {"model": "claudexor::other-source=exact-model"},
