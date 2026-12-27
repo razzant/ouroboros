@@ -1,13 +1,14 @@
 // Contributed chips (composer_chips.js): the value a source answers as its chip shows it, the page's one reader of
 // sources (its own refresh of 15 seconds at least, only while a room shows chips on a visible page, backing off after
-// failures, never a hidden chip), and one room's chips: words, tone and description, a press doing the chip's action
-// on this room's draft, and the chips that do not fit folding into one "+N" whose list holds them.
+// failures, never a hidden chip or a covered room's), and one room's chips: words, tone and description, a press doing the
+// chip's action on this room's draft, and the chips that do not fit folding into one "+N" whose list holds them.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createContributionsStore } from '../modules/contributions.js';
 import { bindComposerChips, chipFace, chipValue, createChipFeed } from '../modules/composer_chips.js';
 import { installDomDouble } from './dom_double.js';
 import { overlayPage } from './helpers/overlay_page.js';
+import { coverRoom } from './helpers/room_cover.js';
 
 const chip = (key, extra = {}) => {
     const [skill, id] = key.split(':');
@@ -131,7 +132,8 @@ function roomFixture({ room: initialRoom = 300, widths = {} } = {}) {
     const { doc, el } = env;
     const slot = el('span', { className: 'chat-composer-chips', attrs: { 'data-composer-chips': '' } });
     slot.hidden = true;
-    doc.body.append(el('div', { className: 'chat-toolbar-row' }, slot));
+    const page = el('div', { className: 'page active' }, el('div', { className: 'chat-toolbar-row' }, slot));
+    doc.body.append(page);
     const width = (node) => (node.hidden ? 0 : widths[node.dataset.chipKey] ?? (node.classList.contains('chat-chip-more') ? 30 : 80));
     for (const prop of ['offsetWidth']) {
         Object.defineProperty(Object.getPrototypeOf(slot), prop, { configurable: true, get() { return width(this); } });
@@ -146,7 +148,7 @@ function roomFixture({ room: initialRoom = 300, widths = {} } = {}) {
         lists.push(list);
         return list;
     };
-    return { ...env, slot, composer, menu, lists, setRoom: (next) => { room = next; },
+    return { ...env, slot, page, composer, menu, lists, setRoom: (next) => { room = next; },
         chipsShown: () => slot.children.filter((node) => !node.hidden
         && !node.classList.contains('chat-chip-more')).map((node) => node.dataset.chipKey),
     more: () => slot.children.find((node) => node.classList.contains('chat-chip-more')),
@@ -194,6 +196,34 @@ test('a room shows its chips after the capsules: the name, the value in its tone
         assert.equal(f.slot.children.length, 0);
         assert.equal(f.slot.hidden, true);
         assert.equal(f.lists[0].destroyed, true);
+    } finally { f.restore(); }
+});
+
+test('a covered room\'s sources are not asked, though its chips keep their box; uncovered they are asked at once', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 3_000_000 });
+    const { store } = await storeOf({ contributions: [chip('quota:chip', { source: { url: '/q', refresh_s: 15 } })] });
+    const f = roomFixture();
+    try {
+        let reads = 0, sees = null;
+        const feed = createChipFeed({ store, doc: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
+            now: () => Date.now(), read: async () => { reads += 1; return { text: '38%' }; } });
+        const dispose = bindComposerChips({ composer: f.composer, menu: f.menu, feed,
+            observe: (_slot, onChange) => { sees = onChange; return () => {}; }, resize: () => () => {} });
+        const asked = async (seconds) => { const before = reads; t.mock.timers.tick(seconds * 1000); await flush(); return reads - before; };
+        sees(true);
+        assert.deepEqual([await asked(0), await asked(15)], [1, 1], 'on screen: at once, then on its refresh');
+        coverRoom(f.page);
+        sees(true);  // an observer goes on seeing a box that something lies over
+        assert.equal(await asked(600), 0, 'covered: nobody sees the chip');
+        assert.deepEqual(f.chipsShown(), ['quota:chip'], 'it stands as it was');
+        coverRoom(f.page, false);
+        assert.equal(await asked(0), 1, 'uncovered: the overdue chip at once');
+        coverRoom(f.page); sees(false); coverRoom(f.page, false);
+        assert.equal(await asked(60), 0, 'uncovered while off screen: nothing');
+        sees(true); dispose();
+        assert.equal(await asked(60), 0, 'a room taken down asks for nothing');
+        assert.equal(f.page.listenerCount(), 0, 'and leaves nothing listening on its root');
+        feed.destroy();
     } finally { f.restore(); }
 });
 

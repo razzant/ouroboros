@@ -242,7 +242,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
     function notResent(view, why = 'unconfirmed') {
         dropResend(view); view.phase = 'unknown'; [view.note, view.noteCode] = notResentNotes[why]; paint(view);
     }
-    // A hide, show, blur or focus ends a waiting Retry at once, as a `broken` room or socket does; a first press outlives them.
+    // A hide, show, blur, focus or cover ends a waiting Retry at once, as a `broken` room or socket does; a first press outlives them.
     function look(broken) { for (const view of views.values()) if (view.resend) notResent(view, broken ? 'unconfirmed' : 'away'); }
     function confirmation(view, body, response) {
         if (!body || !terminal(body.state)) return false;
