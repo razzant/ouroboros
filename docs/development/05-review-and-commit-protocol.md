@@ -8,7 +8,7 @@ A review informs and never decides: on every install the author has the last wor
 
 **When the change runs.** A commit in a candidate is not pushed and does not run until a restart adopts it. A commit on the serving checkout, the folder the server runs from, runs from the next restart on, and outside Cyber Pro it must be a numbered release unless the task resolves an official update (chapter 06, "Own-body candidates and adoption"). An ordinary restart keeps a commit there but may reset uncommitted edits.
 
-**An early look is optional.** Name one enabled row of `OUROBOROS_SUBAGENTS` as `preflight_reviewer`, or call `preflight_review(reviewer=…)`. It never answers for the panel, the reviewers who judge the commit together, but is paid from the same allowance. `commit_reviewed` drops the look if the panel still needs the last paid round, `preflight_review` may spend that round (ARCHITECTURE §6.4 "Commit preflight"; `tests/test_preflight_as_review_change.py`).
+**An early look is optional.** Name an enabled `OUROBOROS_SUBAGENTS` row as `preflight_reviewer` or use `preflight_review(reviewer=…)`. Both share the panel's allowance but never its vote. Only the latter can spend the panel's last needed round. A task stop or deadline during copying ends the call; a seat timeout affects only that seat (ARCHITECTURE §6.4 "Commit preflight"; `tests/test_preflight_as_review_change.py`).
 
 ### From edits to a commit
 

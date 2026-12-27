@@ -54,7 +54,7 @@ Three things carry this name: the free checks, the test run ("Hermetic preflight
 
 **The diff pulse** tells me and, as a rule, the reviewers how large the change is, which manuals own the touched files and how much prose was taken out. It stops nothing.
 
-**An early look** is my choice: `commit_reviewed(preflight_reviewer="<row>")` or, alone, `preflight_review(reviewer=…)`, by any one enabled agent. It is paid from the allowance for code and never counts as the panel's answer. Inside a commit it leaves the last paid round, as a rule, to the panel; taken alone it may use it. `review_status` says whether the files have changed since, or that this is unknown.
+**An early look** by one enabled agent is optional (`commit_reviewed(preflight_reviewer="<row>")` or `preflight_review(reviewer=…)`). It shares the code allowance, never the panel's vote. Only the standalone look may spend the panel's last needed round. `review_status` reports later file changes or an unknown state.
 
 Code: `tools/commit_gate.py`, `tools/preflight_review.py`, `review.py` (the pulse), `reference_books.py`.
 
@@ -144,7 +144,7 @@ Code: `review_cycles.py`, `deadline_utils.py`.
 
 ### Subject operation
 
-**What is reviewed is fixed once:** the parent commit, the reviewed tree and the hash of their difference. The reviewers read a separate copy of that tree in `state/review_checkouts/`, so I can go on editing. The rules come from the running checkout, not from the candidate, but an edit in place is judged by its own edited rules. Only the staged index of my body is sometimes read live; if it changes before the send, nobody is asked, and I cannot commit over that refusal. While a reviewer may still read live files, a second commit review of that checkout sends nobody new (`REVIEWED_ATTEMPT_IN_PROGRESS`).
+**What is reviewed is fixed once:** parent commit, tree and diff hash. Reviewers read a separate copy in `state/review_checkouts/` (§6.10), so I can keep editing. The running checkout supplies the rules, including edits made there. Only my body's index may be read live. A change before dispatch then bars both review and commit. While a live reader may remain, `REVIEWED_ATTEMPT_IN_PROGRESS` prevents another dispatch. Interrupting the shared write ends the call without switching to live files; partial copies are never read.
 
 **The same question is not paid for twice.** The subject, all that I ask and say about it, the pictures and the panel make one question; the rules in the manuals do not belong to it. Its settled PASS or FAIL is given again at $0, a call joins a round that is still open, and a round that ended without a verdict is as a rule bought again. An answer counts only once its exact question is saved; if the process dies before that, the answer is lost to the review.
 

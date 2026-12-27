@@ -1,20 +1,16 @@
 """Retire review checking copies whose review is over; the same pass migrates older copies.
 
-A copy goes only on positive evidence that nobody can use it any more: a receipt of its operation; custody, read fresh
-for that seat, showing that a run started in this copy is terminal and none still runs or is pending there; or, past
-the retention term and for a local copy that neither describes (a start never sent, a worker that died, a turn moved
-aside), the end of its whole task: a real task proven over, with no start pending and no run without a terminal in its
-custody, whatever folder they name. A copy without a receipt goes only once its one save, whole and read back, has a
-receipt of its own. Only a copy whose making broke off (still marked ``materializing``, its lock free) has nothing to
-save, for nobody was given its path: it goes at once, unless a run that may still be open names its folder. Age, an
-empty lookup or another operation's receipt releases nothing. Each seat is decided under its cross-process lock, which
-workers also take to prepare, refresh, hand on and capture it, so a pass never removes a copy in the middle of these;
-the custody row of a review's start is written after them, outside that lock. Threads live with their task. A held
-one-shot copy stays for a live author or the Skills continuation door, within recorded run limits. Failed captures
-retry; what no proof and no save covers stays regardless of age, with its typed reason, one of its own where the
-engine was asked and cannot say what became of the run (``run_fate_unknown``). Only a copy without any marker expires;
-a refresh's staging goes once its seat's lock is free, and an older body's staging inside a seat at once (a pristine
-copy). Evidence, markers and the frozen views needed by uncaptured copies stay.
+A copy needs proof of release: its operation's receipt, or fresh custody showing a terminal run here and no live or
+pending one here. For an unaccounted local copy past retention, its task must be proven over with every run ended
+and no pending start in any folder. Without a receipt, save the whole copy, read it back and record that save first.
+An interrupted ``materializing`` copy with its lock free was never handed out: it needs no save and can go at once
+unless a possibly open run names its folder. Only unmarked copies expire by age. A missing answer from the engine
+keeps the copy (``run_fate_unknown``); other holds keep their reasons too. Failed captures retry. Evidence, markers
+and views needed by uncaptured copies stay. Threads live with their task; a live author or Skills continuation can
+hold a one-shot copy within recorded run limits.
+
+Preparation, refresh, handoff, capture and retirement share the seat lock. Start custody is written outside it.
+One-time staging (``.next-*``) goes first, outside the lock once seen free. Staging inside an old seat goes under it.
 
 Copies are judged in name order, in turns: a pass ends at the first copy past its time (``enough``) and names where it
 stood (``cursor``) and what it kept so far (``lap``), which the job row carries to the next pass, a restarted server's
@@ -71,6 +67,7 @@ from ouroboros.review_checking import (
     _receipt,
     _release_area,
     _seat_locked,
+    next_area_home,
     seat_dir,
 )
 from ouroboros.review_continuation import _holder
@@ -866,12 +863,6 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             # capture keeps the copy and its basis while its task lives, or where the save above cannot take it.
             return stays("capture_failed" if receipt else "capture_unproven")
 
-        def staging(entry: pathlib.Path) -> None:
-            """``.next-<home>.<nonce>``: a refresh holds its home's lock while it builds one."""
-            with _seat_locked(seats / entry.name[len(".next-"):].rsplit(".", 1)[0], wait=False) as held:
-                if held:
-                    remove(entry)
-
         def seat(home: pathlib.Path, judge: bool) -> set:
             """One seat home; returns the views it still needs. JUDGE: a copy this pass decides; any other stays."""
             nonlocal unknown_source
@@ -895,19 +886,17 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         holds.note("seat_busy", home.name)
                     busy.append(home.name)
                     return set()
+                for leftover in home.glob(".next-*"):  # an older body's staging: never a reviewer's work
+                    remove(leftover)
                 try:
                     source = json.loads((home / "checking.json").read_text(encoding="utf-8")).get("source") or {}
                 except FileNotFoundError:
                     if _last_use(area) < cutoff:  # a materialization that never wrote its marker
                         remove(area)
-                    for leftover in home.glob(".next-*"):  # an older body's staging: never a reviewer's work
-                        remove(leftover)
-                    return set()  # any other failure to read it is the caller's: an unknown basis keeps every view
+                    return set()  # any other unread basis raises: it must keep the possible frozen views too
                 views_of = _view_containers(view_root, source)
                 named.update(views_of)
                 try:
-                    for leftover in home.glob(".next-*"):  # an older body's interrupted thread refresh
-                        remove(leftover)
                     if not _checking_area_present(area):
                         if not thread:  # a copy already gone holds no scratch (a handoff a crash interrupted)
                             scratch(home, str(task_id or ""))
@@ -927,15 +916,25 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
         def visit(home: pathlib.Path, judge: bool = False) -> None:
             seen.add(home.name)
             try:
-                if home.name.startswith(".next-"):
-                    staging(home)
-                elif home.is_symlink() or home.is_dir():  # a stray file (.DS_Store) is not a seat
+                if home.is_symlink() or home.is_dir():  # a stray file (.DS_Store) is not a seat
                     kept_views.update(seat(home, judge))
             except Exception as exc:  # a seat whose views are unknown never stops the pass; it keeps every view
                 unread.append(home.name)
                 report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
 
         homes, seen = sorted(seats.iterdir()) if seats.is_dir() else [], set()
+        for number, entry in enumerate(entry for entry in homes if entry.name.startswith(".next-")):
+            if stopped() or number and enough is not None and enough():
+                break  # the pass still judges one copy: a removal that keeps failing never holds the seats up
+            home = seats / next_area_home(entry.name)  # its writer makes this home first and holds its lock
+            try:
+                with _seat_locked(home, wait=False) if home.is_dir() else contextlib.nullcontext(True) as free:
+                    pass
+                if free:  # a one-time name is never written again: free once is free
+                    remove(entry)
+            except OSError as exc:
+                report["errors"].append(f"{entry.name}: {type(exc).__name__}: {exc}")
+        homes = [home for home in homes if not home.name.startswith(".next-")]
         for home in homes:
             if home.name <= after or not _copy_present(home):
                 continue
