@@ -155,6 +155,36 @@ def test_saved_work_held_for_days_goes_on_with_the_time_it_had(month, monkeypatc
     assert ran <= execution_elapsed_seconds(clock, time.time()) < ran + 60
 
 
+def test_saved_work_that_kept_no_start_of_its_clock_gains_no_days(month, monkeypatch):
+    """An older version's saved work: its clock starts when a worker takes it, so there is nothing to take out of it."""
+    from ouroboros.model_wait import execution_elapsed_seconds
+
+    row = _saved_work(month, monkeypatch)
+    month.save(since=time.time() - 8 * 86_400)
+    month.assign()
+    row["_budget_pause"]["paused_at"] = _iso(time.time() - 4 * 86_400)
+    month.first()
+    assert month.tick()["ok"] is True
+    now = time.time()
+    assert execution_elapsed_seconds({**row["_working_recovery"], "started_at": now, "task": row}, now + 800) == 800
+
+
+def test_a_saved_helper_its_root_resumes_goes_on_with_the_time_it_had(month, monkeypatch):
+    """The root's own Resume of it closes the days at the limit as the host's does."""
+    from ouroboros.model_wait import execution_elapsed_seconds
+
+    month.parked("root")
+    helper, days, ran = _saved_work(month, monkeypatch, "helper", root_task_id="root", parent_task_id="root"), 4 * 86_400, 120
+    month.assign()
+    helper["_working_recovery"]["started_at"] = time.time() - days - ran
+    helper["_budget_pause"]["paused_at"] = _iso(time.time() - days)  # before the sum was set: the pass leaves it to its root
+    month.first()
+    assert month.tick()["task_id"] == "root" and month.tick() is None
+    assert month.queue.resume_budget_paused_task("helper", selected_by="root")["ok"] is True
+    clock = {**helper["_working_recovery"], "task": helper}
+    assert ran <= execution_elapsed_seconds(clock, time.time()) < ran + 60
+
+
 def test_the_assignment_pass_itself_sends_a_returned_work_to_a_worker(month):
     month.queued("never")
     month.assign()
@@ -490,19 +520,25 @@ def test_the_hold_of_an_own_wake_says_that_it_goes_on(month):
     assert "returns_on" not in held_wake_cause(month.root, "own-wake")
 
 
-def test_a_first_call_refused_before_anything_was_sent_is_dated(month):
+@pytest.mark.parametrize("dated", [True, False])
+def test_a_first_call_refused_before_anything_was_sent_bears_the_time_of_the_refusal(month, dated):
+    from ouroboros.task_results import load_task_result
     from supervisor.events_budget import _handle_budget_pause
     from tests._budget_pause_exact_helpers import _supervisor_ctx
 
     task = {"id": "work", "type": "task", "chat_id": 1, "root_task_id": "work", "_attempt": 1}
     month.workers.RUNNING["work"] = {"task": task, "worker_id": 0, "attempt": 1}
     began = time.time()
-    _handle_budget_pause({"type": "budget_pause", "task_id": "work", "worker_id": 0, "resource_limit": {
+    _handle_budget_pause({"type": "budget_pause", "task_id": "work", "worker_id": 0, **({"ts": _iso(began - 3)} if dated else {}), "resource_limit": {
         "status": "paused_before_dispatch", "scope": "global", "root_task_id": "work", "physical_calls": 0,
         "replay_safe": True, "auto_resume": False}}, _supervisor_ctx(month.root, month.workers, month.queue, [], []))
-    assert began <= dt.datetime.fromisoformat(month.row("work")["_budget_pause"]["paused_at"]).timestamp() <= time.time()
+    paused_at = month.row("work")["_budget_pause"]["paused_at"]
+    assert paused_at == _iso(began - 3) if dated else began <= dt.datetime.fromisoformat(paused_at).timestamp() <= time.time()
+    assert load_task_result(month.root, "work")["resource_limit"]["paused_at"] == paused_at
+    month.save(200, raised=began - 1)  # before the word of a dated refusal came, and before an undated one can have been
+    assert (month.tick() or {}).get("task_id") == ("work" if dated else None)
     month.first()
-    assert month.tick()["task_id"] == "work"
+    assert dated or month.tick()["task_id"] == "work"
 
 
 @pytest.mark.parametrize("limit, returns, said", [

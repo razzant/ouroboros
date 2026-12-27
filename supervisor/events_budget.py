@@ -395,12 +395,13 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
                 str(pause.get("root_task_id") or evt.get("root_task_id") or ""), pause, revoked=revoked)
             pause = {**pause, **root_row, "status": "paused_before_dispatch",
                      "replay_safe": True, "physical_calls": 0}
+        pause = {"paused_at": evt.get("ts") or utc_now_iso(), **pause}  # when it was refused, not when the word came
         ctx.RUNNING.pop(task_id, None)
         resumed_task = dict(task)
         if task.get("_presence_turn"):  # a Presence turn parks as its own built record, never the lane seed (#2566)
             from ouroboros.presence_carrier import park_record
             resumed_task = park_record(task, ctx.DRIVE_ROOT, evt.get("task"))
-        resumed_task["_budget_pause"] = {"paused_at": utc_now_iso(), **pause}
+        resumed_task["_budget_pause"] = dict(pause)
         if prestart:
             resumed_task["_attempt"] = attempt  # the fresh attempt this event was just checked against
             resumed_task["_execution_handoff_sec"] = pause["execution_consumed_sec"]
@@ -1275,15 +1276,14 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
     points = ("_budget_pause", "_owner_wait_resume", "_working_recovery", SELECTION_KEY, BUDGET_HOLD_KEY,
               "metadata", "root_cost_ceiling_usd")
     prior_points = {key: copy.deepcopy(task[key]) for key in points if key in task}
+    from ouroboros.model_wait import end_queue_pause
     from ouroboros.presence_carrier import owner_resume_lift
     from supervisor.budget_resume import take_back_owner_resume_lift
-
     # Every other refusal has passed and only the stop is on disk: the owner's own Resume of a moved Presence turn
     # (#2566) decides now, or there was no Resume, so a refusal has nothing to withdraw whatever a crash restores.
     if refusal := owner_resume_lift(task, result_root):
         return refusal
-    task.pop("_budget_pause", None)
-
+    end_queue_pause(task)
     rebound, invalidated = [], []
     if not native_read_gap and actor and not q.BUDGET_ROOT_FENCES.get(root_task_id):
         from supervisor.budget_resume import revoke_exact_budget_resume
