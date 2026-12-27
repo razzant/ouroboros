@@ -880,6 +880,7 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
 
     if not isinstance(result, dict):
         return {}
+    from ouroboros.artifacts import public_file_field
     public: Any = {}
     stack: List[tuple[Any, Any, Any]] = [(result, None, None)]
     while stack:
@@ -898,7 +899,7 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
                 parent[key] = clone
             for child_key, child_value in list(clone.items()):
                 if isinstance(child_value, (dict, list)):
-                    stack.append((child_value, clone, child_key))
+                    stack.append((public_file_field(child_key, child_value), clone, child_key))
         elif isinstance(value, list):
             clone = list(value)
             parent[key] = clone  # the root was validated as a dictionary
@@ -908,9 +909,8 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     if isinstance(stop := public.get("current_stop"), dict) and stop:
         from ouroboros.work_stop import stop_for_reader
         public["current_stop"] = stop_for_reader(stop, task={}, reader_id="")
-    # ABI-3 publishes no retired cost alias. The same normalizer as write_task_result
-    # resolves legacy pairs (deprecated wins) under the current names only, leaving
-    # internal evidence blobs in their own schemas.
+    # ABI-3 publishes no retired cost alias. The same normalizer as write_task_result resolves legacy pairs
+    # (deprecated wins) under the current names only, leaving internal evidence blobs in their own schemas.
     from ouroboros.cost_projection import normalize_task_result_cost_planes
 
     public = normalize_task_result_cost_planes(public)

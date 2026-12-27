@@ -45,7 +45,11 @@ An API child and a nanny are my own mind. A delegated run is not me: it gets a w
 
 **How much of my memory comes along** I decide with `input_sources`. The ordinary choice, `shared`, adds the opening texts of fitting knowledge notes. An API child and a nanny also get my identity and, by default, the page of the room without its open conversation. An API child as a rule also gets my story, what I remember of all time and rooms (§6.11). Under `declared` my story, identity and room stay out and what I name comes along, for the helper and whatever it starts in turn; it still gets the rules and the outline of my knowledge. I use it where a helper must not be led by my view. My human's words and the marks come along either way. It proves no independence: such a helper can still open my memory.
 
-Code: `context_input_selection.py`, `owner_words.py`, `owner_relay.py`, `held_note_relay.py`, `delegate_documents.py`, `gateways/claudexor_uploads.py`.
+**Files sent to an Agent** are selected by the caller. [DELEGATED_ADMISSION §§3a–3b](../DELEGATED_ADMISSION.md#3a-selected-task-attachments) describes their order, checked copies and Git ranges, and how imports are recognized, continued and released (`delegate_documents.py`, `gateways/claudexor_uploads.py`).
+
+**Inline model audio and PDF** need a different proof. The engine's input classes (`includeInputClasses`) give MIME types, roles and byte and count limits; the account's catalog must name the exact model with that input. Claude Code declares PDF itself (`base64_stream`): a PDF-only call needs no `inputRequirements`, and its pin compares the profile name. Other pins keep the witnessed account fingerprint; Auto lets the engine choose. The host rechecks the proof before upload and the engine checks sealed requirements at dispatch. Missing proof leaves a note in Main and refuses `vlm_query`. A positive pre-send refusal can retry without the input (§6.14); an unknown upload or create stays unknown. A reply publishes a recipient only when it establishes who answered, including a fuller name with no reported mismatch. Remote media consent is checked just before upload, also for recorded cuts of owner attachments.
+
+Code: `context_input_selection.py`, `owner_words.py`, `owner_relay.py`, `held_note_relay.py`, `llm_claudexor_inputs.py`, `remote_recipients.py`.
 
 ### Live room Subagents mode
 

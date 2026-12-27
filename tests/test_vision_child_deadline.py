@@ -293,8 +293,8 @@ def test_a_child_starting_just_past_that_window_sends_nothing(vlm, slow_parent, 
 @pytest.mark.parametrize("owned,spent,capture,ledger,gateway", [
     # Start-up alone outlasts the window: nothing is reserved or uploaded.
     (False, {"child_start": NOW + 130}, None, [], []),
-    # Recording its candidate spends the rest: the claim refuses and the reservation is released.
-    (False, {"child_start": NOW + 5, "recording_sec": 120}, "released", ["released"], ["upload"]),
+    # Recording its candidate spends the rest: nothing is uploaded any more and the reservation is released.
+    (False, {"child_start": NOW + 5, "recording_sec": 120}, "released", ["released"], []),
     # The owner boundary is a separate witness; after the claim the custody receipt spends the window.
     (True, {"child_start": NOW + 5, "claim_sec": 120}, "released", ["released"], ["upload"]),
 ], ids=["startup-bare", "recording-bare", "before-create-owner"])

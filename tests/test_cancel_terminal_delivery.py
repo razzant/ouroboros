@@ -23,6 +23,7 @@ from ouroboros.task_results import (
 )
 
 from tests._cancel_intents_shared import _CaptureQueue
+from tests._cancel_intents_shared import _reap_spawned_live_procs  # noqa: F401  (autouse fixture applies on import)
 
 from tests._cancel_intents_shared import qenv as _qenv
 

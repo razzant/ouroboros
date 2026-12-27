@@ -57,7 +57,7 @@ _POINTER = ' list_available_tools(namespace="<namespace>") lists any namespace w
 # A namespace, not a skill's name: a skill may be named like a built-in tool, which a bare name loads instead.
 _NANO_NATIVE_LOADER = (', and enable_tools loads more ("mcp_<server>" a whole MCP server, an extension namespace all '
                        'its skill\'s tools)')
-_NANO_POINTER = ' list_available_tools(namespace="<namespace>") lists any namespace (MCP and skill descriptions in full).'
+_NANO_POINTER = ' list_available_tools(namespace="<namespace>") lists tools (full MCP/skill descriptions).'
 _MCP_READER = (' Each MCP tool line holds the first sentence of its description; '
                'list_available_tools(namespace="mcp_<server>") lists the server\'s current catalog with every description in full.')
 

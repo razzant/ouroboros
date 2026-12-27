@@ -1,7 +1,8 @@
-"""Exact direct-route tariffs from the public LiteLLM catalog.
+"""Exact direct-route tariffs and input kinds from the public LiteLLM catalog.
 
 The cache retains the fetched bytes, timestamp and digest under the data root;
-an attempt keeps just its exact entry as price evidence. Expired or malformed
+an attempt keeps just its exact entry as price evidence, and an official model's entry also answers
+which originals it takes (``vision_image_limits.documented_media_input``). Expired or malformed
 data is unknown, including after a failed refresh. Every process reads the record
 currently published there, decoding it again only when its file identity changes
 (another worker's refresh). No model family inherits a tariff and no provider
@@ -179,17 +180,23 @@ def _snapshot(*, drive_root=None, allow_live_fetch: bool = True) -> dict | None:
     return snapshot
 
 
+def catalog_entry(entry_id: str, owner: str, *, drive_root=None, allow_live_fetch: bool = True) -> tuple[dict, dict]:
+    """The exact id's entry whose ``litellm_provider`` is ``owner`` and the snapshot stating it, to read and not to
+    change; two empty dicts when the fresh catalog has none."""
+    snapshot = _snapshot(drive_root=drive_root, allow_live_fetch=allow_live_fetch)
+    entry = snapshot["entries"].get(entry_id) if snapshot else None
+    return (entry, snapshot) if isinstance(entry, dict) and entry.get("litellm_provider") == owner else ({}, {})
+
+
 def get_catalog_quote(model: str, *, provider: str, drive_root=None,
                       allow_live_fetch: bool = True) -> dict | None:
     entry_id = catalog_id(model, provider)
     if entry_id is None:
         return None
-    snapshot = _snapshot(drive_root=drive_root, allow_live_fetch=allow_live_fetch)
-    entry = snapshot["entries"].get(entry_id) if snapshot else None
-    if not isinstance(entry, dict) or entry.get("litellm_provider") != DIRECT_PROVIDERS[provider]:
-        return None
+    entry, snapshot = catalog_entry(entry_id, DIRECT_PROVIDERS[provider], drive_root=drive_root,
+                                    allow_live_fetch=allow_live_fetch)
     return {"url": CATALOG_URL, "fetched_at": snapshot["fetched_at"], "sha256": snapshot["sha256"],
-            "catalog_id": entry_id, "provider": provider, "entry": copy.deepcopy(entry)}
+            "catalog_id": entry_id, "provider": provider, "entry": copy.deepcopy(entry)} if entry else None
 
 
 def rate(quote: Mapping | None, field: str, *, input_tokens: int = 0) -> float | None:

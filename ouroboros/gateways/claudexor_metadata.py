@@ -18,6 +18,7 @@ from typing import Any, Mapping
 STORE_IDENTITY = {"X-Claudexor-Store-Identity": "1"}  # opt-in ``storeId``: handshake, run start, thread turn
 ACCOUNT_CREDITS_DETAIL = {"X-Claudexor-Account-Credits": "1"}  # response fields only; never an approval
 RUN_DETAIL_HEADERS = {**ACCOUNT_CREDITS_DETAIL, "X-Claudexor-Failure-Codes": "4"}  # opt-in v4 failure vocabulary (incl. claude_stdout provider_refused)
+ATTACHMENT_INPUT_LIMITS = {"X-Claudexor-Attachment-Input-Limits": "1"}  # opt-in aggregate attachment bounds
 _lock = threading.Lock()
 _generations = {}  # descriptor path -> [generation key, handshake body, catalog future]
 
@@ -247,6 +248,18 @@ def operation_query_supported(operations: list[dict], *, method: str, path: str,
 def account_catalog_supported(operations: list[dict], path: str) -> bool:
     """Opt in only when this exact operation declares the accounts query view."""
     return operation_query_supported(operations, method="GET", path=path, name="view", value="accounts")
+
+
+def input_classes_declared(operations: list[dict]) -> bool:
+    """Whether the one ``GET /v2/model-sources`` descriptor declares ``includeInputClasses=true`` beside
+    ``view=accounts``: the release that lists each source's inline input classes also checks a request's
+    ``inputRequirements`` before dispatch (``llm_claudexor_inputs``). Values split across duplicate descriptors declare
+    nothing. An older engine gets neither an inline original nor that field."""
+    path = "/v2/model-sources"
+    listed = [operation for operation in operations if isinstance(operation, dict)
+              and operation.get("method") == "GET" and operation.get("path") == path]
+    return len(listed) == 1 and all(operation_query_supported(listed, method="GET", path=path, name=name, value=value)
+                                    for name, value in (("view", "accounts"), ("includeInputClasses", "true")))
 
 
 def account_resource_capabilities(operations: list[dict]) -> dict[str, bool]:

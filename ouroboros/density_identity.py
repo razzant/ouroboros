@@ -119,16 +119,27 @@ def section_scope(price):
     return _key("section", calibration) if (calibration := (price or {}).get("calibration")) else ""
 
 
+def reply_model_confirmed(result: dict, source, model) -> bool:
+    """Whether an engine reply's receipt names the route asked: the same source and model, or for Claude Code, which
+    answers a selector under the model's full name, its engine's own explicit ``modelMismatch: null``. A reply without
+    that field confirms no other name."""
+    from ouroboros.claudexor_model_source import SOURCE_ID
+
+    route = result.get("route") if isinstance(result.get("route"), dict) else {}
+    return (route.get("source"), route.get("model")) == (source, model) or (
+        source == SOURCE_ID == route.get("source") and bool(route.get("model"))
+        and "modelMismatch" in result and result["modelMismatch"] is None)
+
+
 def engine_reply_facts(result: dict, target: dict, engine_ref) -> dict:
     """What one usable engine reply may teach of its tokenizer: whether its receipt names the route its send asked for,
     and for Claude Code the input of its first provider response (None: not stated).
 
-    That source answers an alias or a context selector (``opus``, ``claude-opus-5-6[1m]``) under the model's full name, so
-    where the two differ its engine's own explicit ``modelMismatch: null`` confirms the model, and what the reply teaches
-    stays under the selector that was asked. Its usage is the total of a launch that can hold several provider requests,
-    so only ``firstInputTokens`` counts the bytes sent, where the same result states it of the model that answered (either
-    of the two names may keep its ``[1m]``); a reply without it teaches no density. Billing and ordinary statistics read
-    that total as before."""
+    Where that source answers an alias or a context selector (``opus``, ``claude-opus-5-6[1m]``) under the model's full
+    name (``reply_model_confirmed``), what the reply teaches stays under the selector that was asked. Its usage is the
+    total of a launch that can hold several provider requests, so only ``firstInputTokens`` counts the bytes sent, where
+    the same result states it of the model that answered (either of the two names may keep its ``[1m]``); a reply without
+    it teaches no density. Billing and ordinary statistics read that total as before."""
     from ouroboros.claudexor_model_recovery import stated_limits
     from ouroboros.claudexor_model_source import SOURCE_ID
 
@@ -136,9 +147,7 @@ def engine_reply_facts(result: dict, target: dict, engine_ref) -> dict:
     launch = target.get("source") == SOURCE_ID
     # A route receipt from a newly pointed engine still belongs to that send, not its old fit's key.
     same_engine = not target.get("connection") or (bool(engine) and engine == remote_engine_scope(engine_ref))
-    confirmed = (route.get("source"), route.get("model")) == asked or (
-        launch and route.get("source") == SOURCE_ID and bool(route.get("model"))
-        and "modelMismatch" in result and result["modelMismatch"] is None)
+    confirmed = reply_model_confirmed(result, *asked)
     facts = {"_density_route_confirmed": same_engine and confirmed}
     if launch:
         limits = stated_limits(result) or {}

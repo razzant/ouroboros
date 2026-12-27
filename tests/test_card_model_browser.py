@@ -324,6 +324,11 @@ def test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_
             def task(route):  # registered last, so it answers this test's acts (Playwright's newest route wins)
                 body = json.loads(route.request.post_data or "{}")
                 act = {key: value for key, value in body.items() if key != "request_id"}
+                if act.get("recipient_confirmation", {}).get("preview"):
+                    # Reading media status opens no dialogue, makes no work grant and isn't the model act below.
+                    return route.fulfill(status=409, json={"reason_code": "remote_recipient_preview", "recipients": {
+                        **preview, "recipients": [{**preview["recipients"][0],
+                                                    "sends": [{**preview["recipients"][0]["sends"][0], "media": True}]}]}})
                 stand.writes.append(("task", route.request.url.rstrip("/").split("/")[-2], act))
                 if "recipient_confirmation" not in act:
                     return route.fulfill(status=409, json={"ok": False, "reason_code": "remote_recipient_unconfirmed",

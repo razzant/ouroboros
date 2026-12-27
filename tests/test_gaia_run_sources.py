@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from devtools.benchmarks.gaia import audit_leakage, launch_server, run_gaia, score_gaia
+from ouroboros.safety_config import OWN_LIFE_COVERAGE_KEY, OWNER_COVERAGE_KEY
 
 MODEL = "openai/gpt-5.5"
 LOOKUP = "https://huggingface.co/datasets/gaia-benchmark/GAIA"
@@ -312,9 +313,15 @@ def test_two_launches_whose_servers_were_given_other_settings_are_two_runs(tmp_p
     assert score_gaia.summarize(tmp_path)["raw_accuracy"] == raw
 
 
-def test_a_run_whose_settings_imply_others_scores_with_its_rerun(tmp_path):
-    source = run_gaia._settings_profile({"OUROBOROS_SAFETY_MODE": "off"}, MODEL)[1]
-    assert source["implied_by_deviations"]  # recorded as plain values, unlike the settings somebody chose
+def test_a_historical_run_with_implied_settings_scores_with_its_rerun(tmp_path):
+    source = {
+        "schema": "ouroboros.benchmark.settings_source.v1",
+        "source": "product_fresh_install",
+        "deviations": {OWNER_COVERAGE_KEY: {"value": "off", "reason": "the saved profile",
+                                            "same_as_fresh": False, "set_by": "settings_file"}},
+        "implied_by_deviations": {OWN_LIFE_COVERAGE_KEY: "off"},
+        "carried_first_save_values": {"OUROBOROS_CONTEXT_MODE": "low", "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false"},
+    }
     _began(tmp_path, "one", 1.0, "a,b", [_sample("a", task="t1"), _unsent("b")], record={"settings_source": source})
     _began(tmp_path, "two", 2.0, "b", [_sample("b", task="t2")], record={"settings_source": source})
     assert score_gaia.summarize(tmp_path)["raw_accuracy"] == 1.0

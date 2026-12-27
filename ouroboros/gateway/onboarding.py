@@ -818,7 +818,8 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     kept = {key: held[key] for key in _SETUP_ROLE_KEYS if key in left and key in held and (pending or key not in body)}
     # Main, and a choice about to be saved from the operator's environment, pass the same route checks as a posted one.
     posted = {**body, **{key: value for key, value in kept.items() if key in operator or key == _MAIN_KEY}}
-    fields, error = ({}, error) if error else validate_setup_choices(posted, old_settings)
+    posted_rows = []
+    fields, error = ({}, error) if error else validate_setup_choices(posted, old_settings, posted_out=posted_rows)
     if error:
         return old_settings, {}, set(), {}, str(error)
     fields.update(kept)
@@ -829,10 +830,7 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     prepared.update(defaults)
     disk = {}
     if CONNECTIONS_KEY in fields:
-        from ouroboros.provider_connections import normalize_connections
-
-        # Compare the authored rows and raw placeholders, not the draft with its credentials restored.
-        posted_rows, _ = normalize_connections(body[CONNECTIONS_KEY])  # already validated
+        # Compare the authored rows with every echo still masked, before restoration.
         shown, wanted = read.get(CONNECTIONS_KEY, []), fields.pop(CONNECTIONS_KEY)
         if wanted != shown or typed_connection_secret_fields(posted_rows):
             disk = authored_list(CONNECTIONS_KEY, dict(stored), shown, wanted, posted=posted_rows)

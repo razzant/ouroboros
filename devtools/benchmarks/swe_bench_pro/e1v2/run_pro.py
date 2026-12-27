@@ -744,22 +744,26 @@ def read_outputs(cid: str, out: pathlib.Path, args, *, img: str = "", timed_out:
     _CTX = ("prompt is too long", "input is too long", "context length",
             "maximum context", "context_length", "too many tokens")
     if se.exists():
-        for ln in se.read_text(errors="replace").splitlines():
-            if ln.strip():
-                n_events += 1
-            if '"llm_api_error"' not in ln:
-                continue
-            try:
-                ev = json.loads(ln)
-            except Exception:
-                continue
-            if ev.get("type") != "llm_api_error":
-                continue
-            err = str(ev.get("data", {}).get("error", "")).lower()
-            if any(t in err for t in _CTX):
-                api_ctx += 1
-            else:
-                api_net += 1
+        with se.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if line.strip():
+                    n_events += 1
+                if '"llm_api_error"' not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(ev, dict) or ev.get("type") != "llm_api_error":
+                    continue
+                data = ev.get("data", {})
+                if not isinstance(data, dict):
+                    continue
+                err = str(data.get("error", "")).lower()
+                if any(t in err for t in _CTX):
+                    api_ctx += 1
+                else:
+                    api_net += 1
     def grep1(marker: str) -> str:
         for ln in clog.splitlines():
             if marker in ln:
@@ -833,7 +837,8 @@ def build_timeline_row(order: int, cid: str, res: dict, spent_after: float | Non
     LEGIT last-good. Dropping them here would silently re-break that handoff.
     """
     se = res.get("selfedit") or {}
-    return {"order": order, "instance_id": cid, "patch_bytes": len(res["model_patch"]),
+    return {"order": order, "instance_id": cid,
+            "patch_bytes": len(res["model_patch"].encode("utf-8", "replace")),
             "ts": datetime.now(timezone.utc).isoformat(),
             "spent_after_usd": spent_after, "flags": flags,
             "infra_suspect": bool(res.get("infra_suspect")),
@@ -1155,7 +1160,7 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
                                      "original_review_pool": "unknown"})
                     persist()
                     print(f"[pro] RESUME task {i}/{len(ids)}: {norm(cid)[:50]} recorded answer "
-                          f"({len(res['model_patch'])}B), skipped re-solve (no docker)", file=sys.stderr)
+                          f"({timeline[-1]['patch_bytes']}B), skipped re-solve (no docker)", file=sys.stderr)
                     continue
             if not volumes_ready:
                 ensure_util_image()
@@ -1244,9 +1249,10 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             # Unreadable here stops nothing: the next task reads it again and does not start without it.
             spent_after = read_spent_usd(VDATA)
             timeline[-1] = build_timeline_row(i, cid, res, spent_after, flags)   # accurate spend
+            patch_bytes = timeline[-1]["patch_bytes"]
             se = res.get("selfedit") or {}
             shown_spend = f"${spent_after:.2f}" if spent_after is not None else "unknown"
-            print(f"[pro] {norm(cid)[:50]}: patch={len(res['model_patch'])}B spent={shown_spend} api_err={res['api_errors']} ctx_err={res['api_ctx']} {' '.join(flags) or 'ok'}", file=sys.stderr)
+            print(f"[pro] {norm(cid)[:50]}: patch={patch_bytes}B spent={shown_spend} api_err={res['api_errors']} ctx_err={res['api_ctx']} {' '.join(flags) or 'ok'}", file=sys.stderr)
             if args.pretask_evolution:
                 pe = res.get("pretask_evolution") or {}
                 print(f"[pro]    pretask-evolution: absorbed={pe.get('absorbed', False)} cycles={pe.get('cycles_after', 0)} "
@@ -1262,7 +1268,7 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             if args.pause_on_api_err >= 0 and res["api_errors"] > args.pause_on_api_err:
                 final.update(outcome="stopped_early", stop_reason="api_error_pause")
                 print(f"\n[pro] ⏸ PAUSED_API_ERR: task {i} ({norm(cid)[:46]}) api_errors={res['api_errors']} > {args.pause_on_api_err}, "
-                      f"patch={len(res['model_patch'])}B", file=sys.stderr)
+                      f"patch={patch_bytes}B", file=sys.stderr)
                 print("[pro]    MANUAL CHECK: legitimate recovery (real patch, events appended) or transient interruption (0B/few edits).", file=sys.stderr)
                 print("[pro]    Keep the current data volume. Restoring an earlier data dump would erase spend.", file=sys.stderr)
                 break

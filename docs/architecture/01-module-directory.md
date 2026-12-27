@@ -90,7 +90,7 @@ gateway/call_ws.py, host_call.py, ouroboros/call_peers.py — live calls and who
 gateway/host_service.py, host_service_places.py, host_notify.py, host_project_notice.py, host_late_result.py — the local API by which reviewed skills call back (§12)
 gateway/host_telegram_feed.py, reply_preparation.py, supervisor/message_origin.py — Telegram: reply typing, source labels, my human's own bot (§13.1)
 gateway/contracts.py, client_contracts.py, management_contracts.py, health_contracts.py, update_contracts.py, project_folder_contracts.py — described shapes of the HTTP and WebSocket API (§11.1, CLIENT_CONTRACT)
-gateway/work_contracts.py, history_contracts.py, decision_contracts.py, card_contracts.py, attachment_contracts.py, schedule_contracts.py — described shapes of work and chat data (CLIENT_CONTRACT)
+gateway/work_contracts.py, history_contracts.py, decision_contracts.py, card_contracts.py, attachment_contracts.py, schedule_contracts.py — shapes of work and chat data, including attachment receipts (CLIENT_CONTRACT)
 gateway/local_model_contracts.py, model_route_contracts.py, mcp_contracts.py, mcp_import_contracts.py, claudexor_contracts.py — described shapes of models, the engine and MCP (CLIENT_CONTRACT)
 gateway/skill_source_contracts.py, skill_mcp_contracts.py, sign_in_contracts.py, engine_connection_contracts.py, ui_i18n_contracts.py — described shapes of skills, computers and language (CLIENT_CONTRACT)
 ```

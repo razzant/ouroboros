@@ -528,7 +528,7 @@ def _bounded_prompt_rows(rows):
     """Normalize estimator rows without consulting a provider or touching the source."""
     from ouroboros.anthropic_native_custody import context_custody_proxy, custody_private_key
     from ouroboros.context_budget import IMAGE_BLOCK_CHAR_EQUIVALENT
-    from ouroboros.tools.vision_media import media_token_proxy
+    from ouroboros.media_wire import media_token_proxy
 
     def project(value: Any, *, part: bool = False, envelope: bool = False) -> Any:
         if isinstance(value, list):

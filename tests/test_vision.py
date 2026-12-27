@@ -477,6 +477,11 @@ class TestVlmQueryTool(unittest.TestCase):
         uploads.mkdir()
         return tmpdir, uploads
 
+    @staticmethod
+    def _jail(folder):
+        """A configured home jail: nothing outside it is read (§6.1's wider reach: test_relative_image_paths)."""
+        return patch.dict("os.environ", {"OUROBOROS_USER_FILES_ROOT": str(folder)})
+
     def test_vlm_query_with_file_path(self):
         """vlm_query reads a local PNG from uploads dir and passes base64 to VLM."""
         import base64 as b64mod
@@ -565,7 +570,7 @@ class TestVlmQueryTool(unittest.TestCase):
         outside_path.write_bytes(b'\x89PNG\r\n\x1a\n' + b'\x00' * 50)
 
         try:
-            with patch("ouroboros.tools.vision._allowed_file_roots", return_value=[uploads]):
+            with patch("ouroboros.tools.vision._allowed_file_roots", return_value=[uploads]), self._jail(uploads):
                 result = _vlm_query(ctx, prompt="What is this?", file_path=str(outside_path))
             self.assertIn("⚠️", result)
             self.assertIn("uploads directory", result)
@@ -607,7 +612,7 @@ class TestVlmQueryTool(unittest.TestCase):
                 self.assertEqual(roots[0], pathlib.Path(tmpdir).resolve() / "uploads")
                 self.assertEqual(roots[1], pathlib.Path(tmpdir).resolve() / "state" / "skills")
                 # Attempt to read image from home_uploads_mock — should be rejected
-                with patch("ouroboros.tools.vision._allowed_file_roots", return_value=roots):
+                with patch("ouroboros.tools.vision._allowed_file_roots", return_value=roots), self._jail(tmpdir):
                     result = _vlm_query(ctx, prompt="test", file_path=str(img_path))
             self.assertIn("⚠️", result)
             self.assertIn("uploads directory", result)
@@ -630,7 +635,7 @@ class TestVlmQueryTool(unittest.TestCase):
         symlink.symlink_to(outside)
 
         try:
-            with patch("ouroboros.tools.vision._allowed_file_roots", return_value=[uploads]):
+            with patch("ouroboros.tools.vision._allowed_file_roots", return_value=[uploads]), self._jail(uploads):
                 result = _vlm_query(ctx, prompt="test", file_path=str(symlink))
             # The symlink resolves outside uploads/ so it must be rejected
             self.assertIn("⚠️", result)

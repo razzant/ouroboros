@@ -211,6 +211,7 @@ def _held_display(content, limit_ctx, tools):
     if answer_quiet(tools) or private_control_body(tools, raw):
         return True, content, None
     flags = [(ctx, "_completion_held_sha256"), (ctx, "_completion_pair_appended"), (ctx, "_completion_pair_private"),
+             (ctx, "_completion_held_file_receipt"),
              (ctx, "_delivery_control_required"), (ctx._delivery_candidate, "control_episode_seen"),
              (limit_ctx, "budget_tail"), (limit_ctx, "spent_round"), (ctx, "_delivery_repair"), (ctx, "_display_checked")]
     before, published = [getattr(owner, name, None) for owner, name in flags], trace.get("delivery_candidate")
@@ -325,7 +326,7 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
         if not plain_followup:
             # The resolver already supplied the exact assistant+host pair on a held prose round.
             if not ctx._completion_pair_appended:
-                hold_completion_response(content, tools, limit_ctx, limit_ctx.llm_trace,
+                hold_completion_response(content, tools, limit_ctx, limit_ctx.llm_trace, kept=True,
                                          response_start=response_start, selected=selected)
         if assistant_message is not None and not selected:
             # Enrich only this round's complete held row; earlier equal answers keep their own continuation.
@@ -691,15 +692,18 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
     included, is counted in ``prompt_prefix_breaks``; a seam's
     ``transcript_prefix.sanction_rewrite`` names its origin, never exempts it. Never gated.
     """
+    from ouroboros.attachment_access import note_answered_request, note_exposed_exchanges
     from ouroboros.memory_reading import note_view
     from ouroboros.tools.compact_context import record_context_view
     from ouroboros.tools.vision_media import settle_media_seen
 
+    note_answered_request(ctx, messages, accumulated_usage)  # the owner files' pixels and media it carried
     settle_media_seen(accumulated_usage, ctx, messages)  # what this answer read of each original, before observing it
     # Before the view replaces it: a restored slot's baseline is its context observation.
     fact = _observe_transcript_send(ctx, messages, round_idx=round_idx, tools=tool_schemas, usage=accumulated_usage)
     record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None),
                         answer=(answer, accumulated_usage.get("_model_route")))
+    note_exposed_exchanges(ctx, accumulated_usage)  # the owner files' tool reads its accepted exposure carried
     note_view(ctx, accumulated_usage, messages)  # what this accepted request delivered whole (``memory_reading``)
     from ouroboros.held_note_relay import credit_sent
 
@@ -818,9 +822,10 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._pending_content_acks, ctx._restore_accepted_owner_mail = [], False
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
     ctx._presence_completion, ctx._presence_completion_accepted, ctx._update_quiz_post_answer = None, False, None
-    ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
+    ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = ctx._forced_attachment_access = None
     ctx._completion_request = ctx._completion_selected = ctx._completion_observation = None
     ctx._completion_conflict, ctx._completion_held_sha256, ctx._acceptance_pending_review_choice = False, "", ""
+    ctx._completion_held_file_receipt = ctx._answer_file_receipt = None  # what an answer's writer received of the files
     ctx._result_review_pending, ctx._result_review_shown, ctx._result_review_refused = "", [], {}  # this turn's result review step
     ctx._result_review_request_asked = []
     ctx._owner_reply_revision = ctx._answered_reply_rows = None  # no reply of an earlier turn answers this turn's rows

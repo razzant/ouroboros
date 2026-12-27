@@ -760,6 +760,19 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
     return normalized, binding, refusal or None
 
 
+def reads_outside_roots(ctx: Any, target: pathlib.Path) -> bool:
+    """Whether ``read_file`` opens this absolute path although no finite root holds it (§6.1's reach outside the home):
+    the same root choice and the same admission. The tools that take a picture, PDF or recording ask it after their
+    own roots (``vision._allowed_file_roots``)."""
+    from ouroboros.tool_access_reads import inferred_outside_root
+
+    try:
+        return (ctx is not None and inferred_outside_root(ctx, str(target), "read") == "user_files"
+                and read_admission(ctx, "user_files", str(target))[2] is None)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False  # a context too bare to resolve a profile keeps the finite roots
+
+
 def _root_display_path(root: str, target: pathlib.Path, binding: ResolvedResourceBinding) -> str:
     """The address a read or a search gives what it opened, one that a call takes back: from the root's own folder, or
     whole where that folder does not hold it (outside the home, a file of an earlier task)."""

@@ -272,7 +272,7 @@ def main() -> int:
         tl = tdir / "timeline.jsonl"
         if tl.exists():
             try:
-                row = [json.loads(l) for l in tl.read_text().splitlines() if l.strip()][-1]
+                row = run_records.read_rows(tl)[-1]
                 amount = row.get("spent_after_usd")
                 if row.get("instance_id") == iid and type(amount) in (int, float) and math.isfinite(amount) and amount >= 0:
                     spent = float(amount)

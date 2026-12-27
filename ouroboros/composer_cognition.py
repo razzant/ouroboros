@@ -389,53 +389,80 @@ def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, se
 
 
 def accepted_web_choices(root, chat_id, text, reply, token, attachments, shown=None):
-    """A letter's live sender keeps its model, without spending the room's pick. Still pin the recipient shown for a
-    fresh original at Send: ``work_reply.reply_media_route`` requires that same destination when delivering the words."""
+    """Bind the room choice and the original's recipient when the owner sends. A letter's author can take the words
+    without spending the room's pick; they get the original only if their addressed route matches the displayed one."""
+    from ouroboros.owner_commands import read_command
     from ouroboros.peer_letter_reply import captured
-    from ouroboros.work_reply import answered_elsewhere, letter_author_reads
+    from ouroboros.tools.vision_media_recipient import media_uploads
+    from ouroboros.work_reply import accepted_reply_attachment_route, letter_author, letter_author_reads
 
-    if answered_elsewhere(text, reply) or (token is not None and letter_author_reads(root, reply)):
-        if not captured(reply):
-            return None, None  # an ordinary work Reply uses its addressed route
-        token = None
-    from ouroboros.tools.vision_media import chosen_media_route, media_uploads
+    if read_command(text).name:  # a host command, in a Reply too, chooses neither and waits for no read below
+        return None, None
+    letter = bool(captured(reply))
+    original = media_uploads(attachments, root)
+    quoted = reply.get("work_task_id") if isinstance(reply, dict) else None
+    if not quoted and (token is not None or original) and letter_author_reads(root, reply):
+        quoted = letter_author(reply)
 
-    if not media_uploads(attachments):
-        return new_work_choice(root, chat_id, text, reply, token), None
-    from ouroboros.route_choice import live_route_scope, route_settings_view
+    if not original:
+        return (None if quoted else new_work_choice(root, chat_id, text, reply, token)), None
+    from ouroboros.route_choice import live_route_scope
 
     with live_route_scope() as read:
-        view = route_settings_view()
-        settings = view[0] if view and view[0] else None
-        assigned = new_work_choice(root, chat_id, text, reply, token, settings=settings)
-        if view is None:
-            return assigned, None  # no current route was confirmed from an unreadable Settings document
-        try:
-            saved = assigned or _room_saved_choice(root, chat_id, settings=settings)
-            if saved["model_choice"]["kind"] == "rules":
-                return assigned, {"none": "no model was picked by name in the chat; pick one to send the original"}
-            return assigned, _as_shown(chosen_media_route(saved["model_choice"], read=read), shown)
-        except (OSError, ValueError, RuntimeError):
-            return assigned, None  # unavailable route means no native original, not a lost message
+        if quoted:
+            pin = accepted_reply_attachment_route(root, quoted, attachments, reply=reply)
+            if letter and pin and pin.get("key"):
+                room_pin = _as_shown(accepted_room_attachment_route(root, chat_id, read=read), shown) or {}
+                if (pin["model"], pin["key"]) != (room_pin.get("model"), room_pin.get("key")):
+                    pin = {"task_id": pin["task_id"], "none":
+                           "the letter's author could not be confirmed as the recipient shown at Send"}
+            return None, pin
+        assigned = new_work_choice(root, chat_id, text, reply, token, settings=_route_settings())
+        return assigned, _as_shown(accepted_room_attachment_route(root, chat_id, assigned=assigned, read=read), shown)
+
+
+def _route_settings():
+    from ouroboros.route_choice import route_settings_view
+
+    view = route_settings_view()
+    return view[0] if view is not None else None
+
+
+def accepted_room_attachment_route(root, chat_id, *, assigned=None, read=None):
+    """Recipient in an owner ingress's live settings scope. The door proves which room it accepts for. Under the owner's
+    model rules nobody is named: their plugin may choose the work's lead, never who gets an original."""
+    from ouroboros.tools.vision_media_recipient import chosen_media_route
+
+    if (settings := _route_settings()) is None:
+        return None  # no current route was confirmed from an unreadable Settings document
+    try:
+        saved = assigned or _room_saved_choice(root, chat_id, settings=settings)
+        if saved["model_choice"]["kind"] == "rules":
+            return {"none": "no model was picked by name in the chat; pick one to send the original"}
+        return chosen_media_route(saved["model_choice"], read=read)
+    except (OSError, ValueError, RuntimeError):
+        return None  # unavailable recipient means no native original, not a lost message
 
 
 def _as_shown(pin, shown):
-    """``pin`` when the window showed its model and that model's recipient at Send, else why the original is
-    withheld. The recipient is the host's opaque word for the destination (``vision_media.media_recipient_witness``,
-    published in ``/api/state``): the same model name on another endpoint, key or account is another recipient."""
-    if not isinstance(pin, dict) or not pin.get("model"):
-        return pin
-    from ouroboros.tools.vision_media import media_recipient_witness
+    """``pin`` when the window showed its model and that model's recipient at Send, else why the original is withheld:
+    another one, or none. The recipient is the host's opaque word for one destination (``/api/state``,
+    ``vision_media_recipient.recipient_witnesses``): the same model name on another endpoint, key or account, or sent as
+    another role (Main's, or a chosen model's lead on Auto, read from the room's choice now), is another recipient."""
+    from ouroboros.tools.vision_media_recipient import media_recipient_witness
 
-    said = str(shown.get("model") or "") if isinstance(shown, dict) and shown.get("use_local") is not True else ""
+    shown = shown if isinstance(shown, dict) else {}
+    said = "a local model" if shown.get("use_local") is True else str(shown.get("model") or "")
+    if not isinstance(pin, dict) or not pin.get("model"):  # the rules, our own lane or nothing confirmed
+        if isinstance(pin, dict) and pin.get("none") or not shown.get("witness"):
+            return pin
+        return {"none": f"the window showed {said or 'a recipient'} when it was sent, and the room's own could not be confirmed"}
     if said != pin["model"]:
-        return {"none": (f"the window showed {said or 'no model'} when it was sent, and the room's model is now "
-                         f"{pin['model']}")}
-    witness = str(shown.get("witness") or "")
-    if witness and witness == media_recipient_witness(pin):
+        return {"none": f"the window showed {said or 'no model'} when it was sent, and the room's model is now {pin['model']}"}
+    if (witness := str(shown.get("witness") or "")) and witness == media_recipient_witness(pin):
         return pin
-    return {"none": (f"the connection of {said} the window showed when it was sent was "
-                     f"{'not confirmed' if not witness else 'another'} (endpoint, key or account)")}
+    return {"none": f"the connection of {said} the window showed when it was sent was "
+                    f"{'another' if witness else 'not confirmed'} (endpoint, key or account)"}
 
 
 def read_room(drive_root: Any, project_id: str = "", *, unregistered: bool = False) -> Mapping[str, Any] | None:
@@ -475,16 +502,17 @@ def _update_room(drive_root: Any, project_id: str, change) -> Any:
 
 
 def _apply_project_model_choice(project: dict, current: dict) -> tuple[dict, dict, str, bool]:
-    from ouroboros.remote_recipients import judge_room_choice
+    from ouroboros.remote_recipients import current_answer, judge_room_choice
 
     previous = project_model_choice(project)
+    judge_room_choice(project, current)  # refuses before anything changes
+    if (current_answer() or {}).get("media_scope"):  # the saved model's audio, PDF and video alone: no choice was made
+        return previous, previous, project_processing_choice(project), project.get("processing_choice_copied") is True
     if current["kind"] == "rules":
         current = {"kind": "rules", "fallback": ordinary_model_choice(previous),
                    **({"fallback_copied": True} if project.get("model_choice_copied") is True
                       or previous.get("fallback_copied") is True else {})}
-    else:
-        judge_room_choice(project, current)  # refuses before anything changes
-    project.pop("model_choice_copied", None)  # every write here is a choice made for this room
+    project.pop("model_choice_copied", None)  # every other write here is a choice made for this room
     if current != previous and project.pop("processing_choice_copied", None) is True:
         # A tier copied once from Main drops when the room rejoins Main or moves to another model.
         project.pop("processing_choice", None)

@@ -25,18 +25,10 @@ from ouroboros.context_budget import (
 )
 from ouroboros.context_fit import (
     ContextCore as _ContextCore,
-)
-from ouroboros.context_fit import (
     ContextFitPlan,
     resolve_context_fit_route,
-)
-from ouroboros.context_fit import (
     ContextFitProjection as ContextFitProjection,
-)
-from ouroboros.context_fit import (
     build_context_fit_plan as _build_context_fit_plan,
-)
-from ouroboros.context_fit import (
     estimate_context_prompt_tokens as estimate_context_prompt_tokens,
 )
 from ouroboros.context_input_selection import (
@@ -231,11 +223,14 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
         facts['manifest_path_only'] = sum(isinstance(row, dict) and (not row.get('is_image') or bool(row.get('path_only')))
                                           for row in entries)
     import base64 as _b64
+    from hashlib import sha256
 
     from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.attachment_access import assembled_files
     from ouroboros.context_assembly_trace import AttachmentSelection
     from ouroboros.context_budget import MAX_LIVE_IMAGE_BLOCKS
     from ouroboros.context_images import PAST_LIMIT, image_placeholder
+    from ouroboros.image_preparation import prepare_image_bytes
 
     selection = AttachmentSelection(facts)
     try:
@@ -274,9 +269,8 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
                 failure = "image_byte_limit"
                 raise ValueError("image exceeds the 8 MiB automatic attachment read budget")
             raw = img_path.read_bytes()
-            from hashlib import sha256
-            from ouroboros.image_preparation import prepare_image_bytes
-            if entry.get("sha256") and sha256(raw).hexdigest() != entry["sha256"]:
+            source_sha = sha256(raw).hexdigest()
+            if entry.get("sha256") and source_sha != entry["sha256"]:
                 failure = "source_identity_changed"
                 raise ValueError("staged image no longer matches its captured identity")
             failure = "image_preparation_failed"
@@ -295,20 +289,25 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
             "image_url": {"url": f"data:{mime};base64,{b64}"},
             "_caption": caption,
             "_source_path": str(img_path),
+            "_source_sha256": source_sha,
+            "_attachment_image": "recovered" if prepared.recovered else "prepared" if prepared.data != raw else "original",
         })
         injected += 1
         selection.record(index, "prepared_pixels")
     if facts is not None:
         facts['manifest_pixels'] = injected
+        facts['_files'] = assembled_files(task, entries, blocks, facts, artifact_dir, decisions=selection.decisions)
     return blocks
 
 
 def _attachment_media_block(entry: Dict[str, Any], artifact_dir: pathlib.Path, task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """A staged original's path, digest and admitted recipient, never its bytes."""
+    """A staged original's path, digest and admitted recipient, never its bytes. Beside the recipient this input goes to
+    (``route``), the word of the copy's own acceptance, which lets a part cut from it be read and sends nothing."""
     relpath = str(entry.get("relpath") or "").strip()
     if entry.get("path_only") or entry.get("status", "staged") != "staged" or not relpath:
         return None
-    from ouroboros.tools.vision_media import ADMITTED_ROUTE_KEY, attachment_reference
+    from ouroboros.tools.vision_media import ADMITTED_ROUTE_KEY, MEDIA_REF_KEY, attachment_reference
+    from ouroboros.tools.vision_media_recipient import ADMITTED_TO_KEY
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     admitted = metadata.get(ADMITTED_ROUTE_KEY) or task.get(ADMITTED_ROUTE_KEY)
@@ -318,7 +317,10 @@ def _attachment_media_block(entry: Dict[str, Any], artifact_dir: pathlib.Path, t
         path = (artifact_dir / relpath).resolve(strict=True)
         if not path.is_relative_to(artifact_dir.resolve()) or (artifact_dir / relpath).is_symlink():
             raise ValueError("the original escapes its staged artifact owner")
-        return attachment_reference(path, label, str(entry.get("sha256") or ""), admitted, entry.get("size"))
+        block = attachment_reference(path, label, str(entry.get("sha256") or ""), admitted, entry.get("size"))
+        if block and MEDIA_REF_KEY in block and entry.get(ADMITTED_TO_KEY):
+            block[MEDIA_REF_KEY][ADMITTED_TO_KEY] = entry[ADMITTED_TO_KEY]
+        return block
     except OSError:
         return None  # an unreadable file of unknown kind stays a manifest row, as before
     except ValueError as exc:
@@ -1560,9 +1562,11 @@ def build_llm_messages(
         ctx.context_fit_plan = plan
     messages = plan.messages_for(plan.initial_mode)
     if captured := getattr(plan.core, "initial_attachment_facts", None):
+        from ouroboros.attachment_access import note_files
         from ouroboros.context_assembly_trace import note_contribution
 
         note_contribution(ctx, messages[1], "attachment_manifest", form="opening_input", observation=captured)
+        note_files(ctx, captured, "opening")
     cap_info: Dict[str, Any] = {"context_fit": {
         "core_sha256": plan.core_sha256,
         "preferred_mode": plan.preferred_mode,

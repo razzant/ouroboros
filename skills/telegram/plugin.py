@@ -47,7 +47,7 @@ from .lib.telegram_rich import rich_message_parts
 from .lib import telegram_i18n, telegram_inbound, telegram_mind, telegram_pairing, telegram_places, telegram_quiz
 from .lib.telegram_origin import origin_label
 from .lib.telegram_health import _collect_health, _build_menu_tasks
-from .lib.telegram_notifier import _make_notifier, _notify_enabled, _completion_text, _relay_text, _routing_notice_text
+from .lib.telegram_notifier import _access_text, _make_notifier, _notify_enabled, _completion_text, _relay_text, _routing_notice_text
 from .lib.telegram_outbox import _instruction_chat, _kept_for_restart, _notice_text, outbox_for
 from .lib import telegram_group_wiring as group_wiring
 from .lib.telegram_share import make_prepare_share
@@ -1079,6 +1079,7 @@ def _make_outbound(api, cue: TypingCue | None = None):
             line = event["notice"].get("line") if isinstance(event.get("notice"), dict) else None
             text = line if isinstance(line, str) and line else notice_line(event, lang, drive_root=telegram_i18n.drive_root())
             text = _notice_text(event, text, chat_id == _instruction_chat(_target_chat, local_settings))
+            said, text = text, _access_text(event, text, lang)  # what its model received of the owner's files
             # A relay quotes the owner's own words above Ouroboros's note; they are sent verbatim, as plain text.
             relayed = event.get("system_type") == "relay_entry" and isinstance(event.get("relay"), dict)
             if relayed:
@@ -1100,7 +1101,7 @@ def _make_outbound(api, cue: TypingCue | None = None):
             # about a reply that waits for its model: it names an account as it is.
             parse_mode = "" if completion_summary or relayed or _reply_wait_here(event) or event.get("markdown") is False else "HTML"
             native = (rich_message_parts(text, getattr(client, "text_limit", 4096))
-                      if parse_mode and _native_tables(event, chat_id, text) else [])  # none without a table
+                      if parse_mode and _native_tables(event, chat_id, said) else [])  # none without a table
 
             # Silent mode mutes each authored message and the final answer, each its own message, and technical
             # progress, the host's typed notes included; only a one-message progress note is tracked, for the next

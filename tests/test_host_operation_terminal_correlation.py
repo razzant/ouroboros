@@ -12,6 +12,7 @@ from tests import _dialogue as dialogue_test
 from tests.test_cancel_cascade_v664 import _fake_worker, _install_worker, _isolate_queue
 from tests.test_host_service_operations import CHAT, MSG, _client, _headers, _inbound, _origin_ref, _receipt
 from tests.test_ui_control_commands import _drain, host  # noqa: F401 -- host is a pytest fixture
+from tests.worker_pool_support import double_tree_kill
 
 
 @pytest.mark.parametrize("host_operation", [True, False])
@@ -110,7 +111,7 @@ def test_completed_result_uses_existing_live_cancellation_owner(tmp_path, monkey
         task_queue.RUNNING[running["id"]] = {"task": running}
         worker, physical = _fake_worker(running["id"])
         _install_worker(monkeypatch, worker)
-        monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda *a, **k: physical.__setitem__("alive", False))
+        double_tree_kill(monkeypatch, lambda *a, **k: physical.__setitem__("alive", False))
         monkeypatch.setattr(workers, "get_event_q", __import__("queue").Queue)
     view = client.get(f"/chat/operations/{CHAT}:{MSG}", headers=_headers()).json()
     assert view["status"] == "completed" and view["cancel_supported"] is (kind != "settled")

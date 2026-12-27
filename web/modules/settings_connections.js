@@ -17,7 +17,7 @@ import { QWENCLOUD, QWENCLOUD_NOTE, QWENCLOUD_TEST_NOTE, isQwenCloudRow, qwenClo
 import { KIMI, KIMI_PLANS, kimiDraftProblem, kimiFormCard, kimiPlan, kimiRowPlan } from './kimi_code_preset.js';
 import { HOPSCOTCH, hopscotchDraftProblem, hopscotchFormCard, isHopscotchRow } from './hopscotch_preset.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { CONFIRMS, STALE_DISCARD, bindSettingRows, commitSetting, onSettingsRead, outcomeLine, readSettings, setButtonBusy,
+import { CONFIRMS, MASKED, STALE_DISCARD, bindSettingRows, commitSetting, isKeyMask, onSettingsRead, outcomeLine, readSettings, setButtonBusy,
     settingsReadSnapshot, settingsRow, sinceWords } from './settings_controls.js';
 import { checkerFieldsNote, checkerReads, checkerUses, deploymentOf } from './settings_policy.js';
 import { rowById } from './settings_rows.js';
@@ -1129,6 +1129,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (key.fresh && !label.value.trim()) return { input: label, message: `${card().title}: name the new key.` };
         const lacking = presetProblem();  // QwenCloud's own checks (qwencloud_preset.js)
         if (lacking) return lacking;
+        const mask = card().fields.find((field) => field.secret && changed(field) && isKeyMask(field.settingKey, typed(field)));
+        if (mask) return { input: fieldInput(mask), message: MASKED };
         for (const field of builtin ? [] : card().fields.filter((item) => item.required)) {
             if (!typed(field).trim()) return { input: fieldInput(field), message: `${card().title}: enter the ${field.label}.` };
         }
@@ -1277,13 +1279,20 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
                 : outcome.code === 'settings_unread' ? { text: 'Not saved. Discard changes to check the current key.', tone: 'warn' } : KEY_CONFLICT);
             return;
         }
+        // A rename can land beside a refused key. Rebase on our own receipt, keeping that input as a continuing edit.
+        const partial = outcome.masks && savedRevision(outcome);
+        if (partial) for (const field of card().fields) {
+            if (field.secret && outcome.masks.some((path) => builtin ? path === field.settingKey : path.endsWith(`].${field.rowField}`))) {
+                sent.delete(fieldInput(field));
+            }
+        }
         // A pin can change the connection revision without an effective-value change receipt.
-        const wrote = landed(outcome) || (builtin && outcome.state === 'unchanged' && outcome.connectionEdit);
+        const wrote = partial || landed(outcome) || (builtin && outcome.state === 'unchanged' && outcome.connectionEdit);
         const next = wrote ? await readCurrent() : null;
         if (gone) return;
         const stillTyping = generation !== pressed;
         const savedLine = () => say(sinceWords(outcome, generation !== pressed, editorLine(outcome, 'Saved', keys())));
-        if (!stillTyping && (next || (!wrote && outcome.state === 'unchanged'))) adopt(next || settings, true);
+        if (!partial && !stillTyping && (next || (!wrote && outcome.state === 'unchanged'))) adopt(next || settings, true);
         else if (wrote) {
             if (rebase(next, sent, outcome)) { dirty = true; savedLine(); return; }
             for (const field of card().fields.filter((item) => item.secret)) {
@@ -1298,12 +1307,12 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
             if (!next && savedRevision(outcome)) awaitingSaveRead = (doc) => {
                 if (!rebase(doc, sent, outcome)) return;
                 conflicted = false;
-                if (generation === pressed) adopt(doc, true);
+                if (!partial && generation === pressed) adopt(doc, true);
                 savedLine();
                 paintActions();
             };
             conflicted = dirty = true;
-            say({ text: 'Saved. Check the current key before saving again. Discard changes to read it.', tone: 'warn' });
+            say(partial ? KEY_CONFLICT : { text: 'Saved. Check the current key before saving again. Discard changes to read it.', tone: 'warn' });
             return;
         }
         savedLine();

@@ -10,6 +10,7 @@ from ouroboros.physical_attempt_context import ContextAttemptFact  # noqa: F401 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.gateway.reference_contracts import (  # noqa: F401 -- public contract facade
     ChatInbound, ChatReferenceFields, ConnectionProfileOutbound, HostNoticeField, ReplyExcerpt, SharedRowFrame,
+    TransportMetadata,
 )
 from ouroboros.storage import (  # noqa: F401 -- public re-exports
     StorageAttempt, StorageCount, StorageCounting, StorageError, StorageMeasured, StoragePart, StoragePlace,
@@ -38,7 +39,7 @@ from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsRespon
 from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, ChildEndingFields, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
-    AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
+    AnswerAttachmentFields, AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
 )
 from ouroboros.gateway.contributions import UiContribution, UiContributionsResponse, UiPreferencesResponse
 from ouroboros.gateway.widgets import (
@@ -121,16 +122,10 @@ class ExtensionInbound(TypedDict, total=False):
     data: Any
 
 
-class TransportMetadata(TypedDict, total=False):
-    """Generic external transport provenance for bridge skills."""
-
-    kind: str
-    conversation_id: str
-    sender_label: str
-
-
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields,
-                   ChildEndingFields, ProjectEndingFields, CallEngineField):
+class ChatOutbound(
+    ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields, ChildEndingFields,
+    ProjectEndingFields, CallEngineField, AnswerAttachmentFields,
+):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -823,7 +818,8 @@ class StateResponse(WorkStateFields, ComputersFields):
     main_route: ChatModelRoute  # Main the role's route now: what follows Main runs on it
     processing_tiers: ProcessingTiers  # Main the role's own tier and the default one (Settings values)
     main_chat: MainChatChoice  # the Main chat's own model and tier for new work there; POST /api/owner/chat-model, /chat-processing
-    media_recipients: Dict[str, str]  # "<model>|<0|1>" -> opaque recipient word; Send returns it (ChatInbound.attachment_recipient)
+    media_recipients: Dict[str, str]  # "<model>|<0|1>|<main|model>" (bare: one recipient only) -> opaque word; Send returns it
+    main_account: Optional[str]  # the subscription profile Main's route is pinned to in that same reading ('' Auto, None unread)
     safety_mode: str
     skills_repo_configured: bool
     github_token_configured: bool
@@ -1472,6 +1468,7 @@ class SettingsPostCommitFailureResponse(SettingsReceipt):
     status: str  # saved_with_post_commit_error.
     saved: bool  # always true.
     post_commit_failed: str
+    ignored_keys: NotRequired[Dict[str, str]]  # masked fields the settings write kept
 
 
 class OnboardingPresetFailureResponse(TypedDict):

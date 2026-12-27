@@ -31,6 +31,7 @@ from .telegram_state import (
     TelegramDestinationUnavailable,
 )
 from ..scripts.telegram_settings import telegram_api_base, telegram_files_dir, telegram_proxy
+from ouroboros.attachment_access_rows import PHRASES as _ACCESS_PHRASES, lines as _access_lines
 from ouroboros.chat_uploads import DELIVERY_FAILURES
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_project_chat_id
 from ouroboros import i18n_memory as _memory
@@ -217,6 +218,19 @@ _NOTIFY = Index("notify", {
     "cost_tracked": "Tracked: {cost}",
 }, "push notifications about finished tasks and the budget")
 _PHASE_ICONS = {"done": "✅", "warn": "⚠️", "error": "❌", "cancelled": "🚫"}
+# The answer's own delivery facts, as in the chat and terminal (attachment_access.py).
+_ACCESS = Index("access", _ACCESS_PHRASES, "lines under an answer saying how much of each attached file reached the model")
+
+
+def _access_text(event: Dict[str, Any], text: str, lang: str) -> str:
+    """The answer's words, then what its model received of the owner's files; names as code in Markdown."""
+    if event.get("role") == "system" or event.get("is_progress"):
+        return text  # the Project's status on the phone is separate from the authored answer in the app
+    texts, markdown = _ACCESS[lang], event.get("markdown") is not False
+    found = _access_lines(event.get("attachment_access"), lambda key, **values: texts.format(key, **values),
+                          (lambda name: "`" + name.replace("`", "'") + "`") if markdown else None,
+                          include_whole=True)
+    return f"{text}\n\n" + "\n".join(found) if text and found else text
 
 # The owner's own words Ouroboros passes to another work (a relay, one Ouroboros message): each quoted
 # message under where he wrote it, verbatim, with the names of the files that came with it, then the note.

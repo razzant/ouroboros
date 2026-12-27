@@ -1,4 +1,5 @@
 """In a small window the texts of my tools step aside before my own telling does; in every other they stay whole."""
+import contextlib
 from dataclasses import replace
 import json
 from types import SimpleNamespace
@@ -214,6 +215,35 @@ def test_every_trial_fits_the_window_the_first_start_read(registry, monkeypatch)
     real = cf.route_window
     monkeypatch.setattr(cf, "route_window", lambda *a, **kw: read.append(1) or real(*a, **kw))
     assert start(registry, monkeypatch, 190_000, month(told=False)).tool_frame == "names" and len(read) == 1
+
+
+def test_a_start_with_its_trials_writes_each_host_section_once(registry, monkeypatch):
+    """Every walk takes the same host sections behind their readers, and each write locked and opened the task's store
+    anew: more than half of what a trial cost. The view is the same as with a write in every walk, a write that failed is
+    tried again by the next walk, and the next start writes its own."""
+    from ouroboros import artifacts
+
+    written, real, broken = [], artifacts.store_actor_source_bytes, []
+
+    def store(*args, **kw):
+        written.append((kw["source_id"], kw["data"]))
+        if broken:
+            raise broken.pop()
+        return real(*args, **kw)
+
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", store)
+    snap = month(told=False)
+    plan = start(registry, monkeypatch, 190_000, snap)
+    once = sorted(written)
+    assert plan.tool_frame == "names" and once and len(set(once)) == len(once)
+    assert view(start(registry, monkeypatch, 190_000, snap)) == view(plan) and sorted(written) == sorted(once * 2)
+    del written[:]
+    broken.append(OSError("the store is busy"))
+    assert view(start(registry, monkeypatch, 190_000, snap)) == view(plan)
+    assert written.count(written[0]) == 2 and set(written) == set(once)
+    del written[:]
+    monkeypatch.setattr(cf, "retained_once", contextlib.nullcontext)
+    assert view(start(registry, monkeypatch, 190_000, snap)) == view(plan) and len(written) > len(once)
 
 
 def test_a_work_that_comes_back_keeps_the_frame_it_was_saved_with(registry, monkeypatch):

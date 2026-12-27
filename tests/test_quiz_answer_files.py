@@ -15,6 +15,7 @@ from ouroboros import chat_uploads
 from ouroboros.gateway import task_decision as td
 from ouroboros.owner_quiz import (
     late_answer_owner_text,
+    mailbox_answer_model_text,
     quiz_states,
     reconcile_terminal,
     record_answered,
@@ -239,6 +240,55 @@ def test_the_files_are_copied_before_the_readers_admission_lock(tmp_path, monkey
 
     assert _answer(tmp_path, {"request_id": "r", "decision_id": "quiz:task-1:q1"}, attachments=[ref])[0] == 200
     assert copying == [0], "file I/O never holds the queue's admission lock"
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_an_originals_recipient_is_read_outside_the_loop_and_the_queue_lock(tmp_path, monkeypatch, confirmed):
+    """However long that read takes, Stop, Panic and other mail pass it by; one that fails leaves the answer, its words
+    and its file as they are, only without a recipient."""
+    import threading
+
+    import supervisor.queue as q
+    from ouroboros import chat_references, telegram_owner_bot
+    from ouroboros.owner_mailbox import drain_owner_entries
+
+    ref = _upload(tmp_path, b"synthetic clip", "clip.mp4")
+    _ask(tmp_path)
+    _live(monkeypatch, tmp_path)
+    pin, loop, seen = {"model": "m", "key": "k", "task_id": "task-1"}, threading.get_ident(), []
+
+    def read(*_args):
+        free = q._queue_lock.acquire(blocking=False)
+        if free:
+            q._queue_lock.release()
+        seen.append((free, threading.get_ident() != loop, quiz_states(tmp_path, "task-1")["q1"]["state"]))
+        if not confirmed:
+            raise OSError("the skill's folder is being replaced")
+        return pin
+
+    monkeypatch.setattr(chat_references, "bundled_bridge", lambda _root: True)
+    monkeypatch.setattr(telegram_owner_bot, "accepted_answer_attachment_route", read)
+    status, payload = _answer(tmp_path, {
+        "request_id": "tg:9:m:42:7", "decision_id": "quiz:task-1:q1", "comment": "this one",
+        "surface": {"kind": "telegram", "conversation_id": "42", "bot_id": "9"},
+    }, attachments=[ref], verify_skill=lambda: None)
+
+    assert status == 200 and "_attachment_route" not in json.dumps(payload)
+    assert seen == [(True, True, "open")]
+    letter, = drain_owner_entries(tmp_path, "task-1", set())
+    assert "Verbatim: this one" in letter["text"] and "_clip.mp4 [status=staged, ordinal=0]" in letter["text"]
+    assert letter.get("_attachment_route") == (pin if confirmed else None)
+    assert quiz_states(tmp_path, "task-1")["q1"].get("_attachment_route") == (pin if confirmed else None)
+    staged, = [row for row in letter["attachment_manifest"] if row.get("status") == "staged"]
+    assert staged.get("admitted_to") == ("none" if confirmed else None)  # the original stays with the work it answered
+    # The one question's own read names the file, never that recipient; the letter tells it to whoever took the work over.
+    alone = td.question_response(tmp_path, "task-1", "q1")
+    shown = json.loads(alone.body)["owner_quiz"]["q1"]
+    assert alone.status_code == 200 and b"_attachment_route" not in alone.body
+    assert (shown["comment"], [row["name"] for row in shown["attachments"]]) == ("this one", [ref["name"]])
+    for reader, went_on in (("task-1", "You continued under the assumption: "), ("heir", "Task task-1 did not wait")):
+        told = mailbox_answer_model_text(letter, reader)
+        assert went_on in told and "Verbatim: this one" in told and "_clip.mp4 [status=staged, ordinal=0]" in told
 
 
 def test_an_attempt_whose_reader_ended_keeps_the_copy_another_attempts_letter_names(tmp_path, monkeypatch):

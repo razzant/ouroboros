@@ -206,7 +206,7 @@ def test_a_peer_ready_within_the_allowance_is_attached_by_the_re_probe_after_pre
         server.shutdown()
 
 
-def _timed_re_probe(monkeypatch, tmp_path, *, preparation_sec):
+def _timed_re_probe(monkeypatch, tmp_path, *, preparation_sec, model_turn=False):
     """Drive the real attach, descriptor, gateway and timeout path without spending wall time."""
     from ouroboros import claudexor_runtime, model_wait
 
@@ -243,7 +243,7 @@ def _timed_re_probe(monkeypatch, tmp_path, *, preparation_sec):
     manager = _manager(monkeypatch, tmp_path, SimpleNamespace(server_address=("127.0.0.1", 1)), "tok",
                        silent_wait=0.5, startup_pids=_peer_appears_during_preparation())
     with execution_deadline_scope(deadline), pytest.raises(ClaudexorUnavailable) as caught:
-        owned.ensure_owned_gateway()
+        owned.ensure_owned_gateway(**({"admission_wait_sec": 0.2, "startup_wait_sec": 0.2} if model_turn else {}))
     assert caught.value.code == "daemon_not_answering"
     assert caught.value.observation_reason == "observation_read_timeout"
     assert manager._proc is None
@@ -251,10 +251,12 @@ def _timed_re_probe(monkeypatch, tmp_path, *, preparation_sec):
 
 
 @pytest.mark.parametrize("preparation_sec", [0.0, 0.125], ids=["same-tick", "spent-part-of-allowance"])
+@pytest.mark.parametrize("model_turn", [False, True], ids=["start", "model"])
 def test_the_re_probe_after_preparation_is_bounded_by_the_remainder_not_its_own_five_seconds(
-    monkeypatch, tmp_path, preparation_sec,
+    monkeypatch, tmp_path, preparation_sec, model_turn,
 ):
-    granted, deadline, events, ended = _timed_re_probe(monkeypatch, tmp_path, preparation_sec=preparation_sec)
+    granted, deadline, events, ended = _timed_re_probe(
+        monkeypatch, tmp_path, preparation_sec=preparation_sec, model_turn=model_turn)
     re_probe = granted + preparation_sec
     assert events == [("probe", granted, deadline - granted), ("prepare", granted, None),
                       ("probe", re_probe, deadline - re_probe)]

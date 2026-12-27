@@ -117,15 +117,16 @@ def colleague_verdicts(csv_path: pathlib.Path) -> dict:
 def raw_sample_index(raw_sample: pathlib.Path) -> dict:
     """Return raw official sample rows by instance id for diagnostic inspection."""
     idx = {}
-    for l in raw_sample.read_text(errors="replace").splitlines():
-        if not l.strip():
-            continue
-        try:
-            d = json.loads(l)
-        except Exception:
-            continue
-        if isinstance(d, dict) and isinstance(iid := d.get("instance_id"), str):
-            idx[norm(iid)] = d
+    with raw_sample.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(row, dict) and isinstance(iid := row.get("instance_id"), str):
+                idx[norm(iid)] = row
     return idx
 
 
@@ -161,7 +162,7 @@ def instance_verdict(
         raw_row.get("PASS_TO_PASS") or raw_row.get("pass_to_pass")
     )
     try:
-        out = json.loads(output_path.read_text())
+        out = json.loads(output_path.read_text(encoding="utf-8"))
         # The SHAPE of the parsed output is part of parsing: an unexpected-but-valid JSON body
         # (tests as a dict, rows without `name`) must land in the same `ungraded` bucket, never
         # produce a headline through a raised KeyError/TypeError.

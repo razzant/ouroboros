@@ -552,6 +552,7 @@ def composed(host, tmp_path, monkeypatch, request):  # noqa: F811
     from ouroboros import owner_wait
     from ouroboros.agent import OuroborosAgent
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from supervisor import worker_pool_lifecycle
     from supervisor.restart_retention import prepare_restart_returns
     from tests.test_restart_retention import _queued
     from tests.test_restart_saved_work import _working_run
@@ -589,6 +590,8 @@ def composed(host, tmp_path, monkeypatch, request):  # noqa: F811
     _working_run(host.root, workers, "saved-root")
     write_task_result(host.root, "queued", STATUS_SCHEDULED, chat_id=0)
     host.pending.append(_queued("queued", root_task_id="queued"))
+    for module in (workers, worker_pool_lifecycle):  # an inert handle's fake PID reaches no OS process
+        monkeypatch.setattr(module, "kill_worker_tree", kill_inert)
     monkeypatch.setattr(workers, "WORKERS", {
         wid: workers.Worker(wid, InertProcess(), SimpleNamespace(), busy_task_id=tid, active_capacity=False)
         for wid, tid in enumerate(("child1", "asker", "saved-root"))})
