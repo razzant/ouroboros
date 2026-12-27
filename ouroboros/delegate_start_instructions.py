@@ -42,13 +42,13 @@ HOST_FACTS_INSTRUCTION = (
 
 # Shared by working and reviewer sessions; actual agreements stay in the assignment.
 SHARED_ENVIRONMENT_INSTRUCTION = (
-    "Your workspace may be private while the machine and its resources may be shared. "
-    "Follow applicable sharing agreements and choose effective execution with the least "
-    "unnecessary interference, preserving the conditions the requested verification needs; "
-    "a hidden, headless or isolated stand-in proves only what it preserves. Pass relevant "
-    "conditions to your delegates before they start. Raise material unresolved conflicts "
-    "through available host dialogue; without an answer, continue unblocked work with stated "
-    "assumptions and explicit verification gaps, without assuming the conflict is settled."
+    "Even a private workspace can share a machine and its resources. Honor sharing agreements. "
+    "Minimize disruption while preserving required test conditions. Hidden, headless or isolated "
+    "checks prove only what they preserve. Before launch, prevent speaker output even in headless "
+    "browsers unless the human explicitly asks to hear it. Check audio in files or on a separate "
+    "machine. Pass these conditions to delegates before they start. Raise material conflicts with "
+    "your host if possible. Until resolved, continue unblocked work and state assumptions and "
+    "verification gaps."
 )
 
 UNPROVEN_BOUNDARY_INSTRUCTION = (

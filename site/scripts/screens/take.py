@@ -383,14 +383,20 @@ def take(server: Server, context, options, part: str, screens: dict, device: str
 
 
 def work(jobs: list, done: list, options) -> None:
-    """One browser that takes one part after another until none is left."""
+    """One browser that takes one part after another until none is left. It makes no sound."""
+    quiet = (WEB.parent / "ouroboros/tools/browser_quiet.js").read_text(encoding="utf-8").strip()
+    if not quiet:
+        raise RuntimeError("Empty browser_quiet.js")
     server = Server()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
             executable_path=os.environ.get("OUROBOROS_UI_BROWSER_EXECUTABLE") or None,
-            args=[f"--host-resolver-rules=MAP guide.localhost 127.0.0.1:{server.server_port}, MAP * ~NOTFOUND"])
+            args=["--disable-audio-output", "--mute-audio",
+                  f"--host-resolver-rules=MAP guide.localhost 127.0.0.1:{server.server_port}, MAP * ~NOTFOUND"])
         contexts = {device: browser.new_context(**shape, device_scale_factor=2, locale="en-US", timezone_id="UTC", service_workers="block")
                     for device, shape in DEVICES.items()}
+        for context in contexts.values():
+            context.add_init_script(f'{quiet}("chromium")')
         while True:
             try:
                 part, screens, device, lang = jobs.pop()

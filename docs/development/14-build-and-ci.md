@@ -4,7 +4,9 @@ Read this before you test, package or release a change, or have a pull request r
 
 ### Safe local verification and dirty browser candidates
 
-Run every test through the safe launcher, `scripts/safe_test.py`. The ordinary command, `python scripts/run_tests.py` with the tests you name, does so by itself; put the launcher in front of any other command. The command then gets a temporary home, data folder and temporary folder and none of the settings and keys that the launcher knows by name, so that it does not reach your installation by accident. It is no sandbox: a command that names another folder still reaches it. Let the launcher import nothing of Ouroboros but its one checked helper, because such an import could complete a pending switch to a new version of the code.
+Run every test through `scripts/safe_test.py`. The usual command, `python scripts/run_tests.py`, invokes it for you. The launcher gives tests temporary home, data and temp folders and strips known settings and keys. Explicit paths can still reach your installation. Import only its one checked Ouroboros helper in the launcher, since imports can complete a pending version switch.
+
+Before launch, prevent speaker output unless the owner explicitly asks to hear it. Even headless WebKit can play sound. Use silent fixtures to test mute controls. For other scripts see `skills/ui_design/references/browser.md`. Check audio from files or on a separate machine. Review checks this.
 
 An installed Ouroboros could supply a module from another checkout, or one that your change has deleted. So use a virtual environment that holds the dependencies but not Ouroboros:
 
@@ -17,9 +19,9 @@ OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_EXPECT_BROWSER_ENGINES=chromium,webkit SEPARA
   python -I -S scripts/safe_test.py -- .venv/bin/python -m pytest tests/ -m ui_browser --require-ui-browser
 ```
 
-The last command runs the whole lane of the web interface, and `--require-ui-browser` makes its green end mean that every test of the lane ran or skipped for a reviewed reason. For one change use `--whose --screens` ("Checking a change before its merge" below). Outside agents are sent to this section by its heading, so keep the heading and these commands.
+The last command runs the whole `ui_browser` lane. With `--require-ui-browser`, only reviewed skips pass. For one change use `--whose --screens` ("Checking a change before its merge"). Keep the heading and commands for outside agents.
 
-A browser test that needs the server takes the fixture `direct_server_with_data`. It serves a copy of your checkout with uncommitted and new files but without ignored ones. Do not edit the checkout while the lane runs: a difference fails the test with `CANDIDATE_CHANGED`.
+Browser tests that need a server use the fixture `direct_server_with_data`. It serves a copy including new and uncommitted files, excluding ignored ones. Editing during the run fails it with `CANDIDATE_CHANGED`.
 
 Code: `scripts/safe_test.py`, `tests/candidate_checkout.py`, `tests/browser_lane.py`; `tests/test_session_environment_facts.py`.
 
