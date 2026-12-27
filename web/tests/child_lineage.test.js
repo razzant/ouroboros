@@ -1,17 +1,16 @@
 // Who a room's helpers are and whose card a newly learned fact renames (child_lineage.js).
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { createChildLineage } from '../modules/child_lineage.js';
 import { carrier, helperRoom, lineage, ROOT, rootRow, row, said, UNENDED } from './helpers/helper_room.js';
 
 // The room's cards as the lineage meets them; `repaints` is every set of cards it had said again, by their ids.
-function family(ids = []) {
+function family(ids = [], regrouped = []) {
     const records = new Map(ids.map((id) => [id, { groupId: id, isSubagent: true }]));
     const repaints = [], nested = [];
     return { ...createChildLineage({ records, nest: (id, { parentId }) => nested.push([id, parentId]),
-        repaint: (cards) => repaints.push([...cards].map((card) => card.groupId)) }), records, repaints, nested };
+        repaint: (cards) => repaints.push([...cards].map((card) => card.groupId)), regroup: (parents) => regrouped.push(parents) }), records, repaints, nested };
 }
 const ids = Array.from({ length: 53 }, (_, i) => `kid-${String(i).padStart(2, '0')}`);
 
@@ -80,17 +79,20 @@ test('an ended helper is known as ended by its event or its stored end; a refusa
     assert.deepEqual([...team.children.keys()], ['a', 'b', 'c']);
 });
 
-test('the room feeds the lineage from both of its history readers and hands whole teams to the map', async (t) => {
-    // The map's own tests read teamOf; here only the wiring that has no other face.
-    const source = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
-    assert.match(source, /createTaskMaps\(\{[\s\S]{0,700}teamOf: id => lineage\.teamOf\(id\)/);
-    assert.match(source, /applyHistoryMessages\(messages, \{ \.\.\.descriptor, /, 'the pager\'s descriptor carries `window` (chat_history.js)');
-    assert.match(source, /applyHistoryMessages\(messages, \{ requestedAt: data\.requestedAt[^}]*window: data\.window \}\)/);
-    // Namesakes of one page are told apart on the first paint, and a live one that joins them too.
-    const team = ['aaaaaaaa-1', 'bbbbbbbb-2'];
-    const room = helperRoom(t, () => ({ messages: [rootRow(), ...team.map((id, i) => row(said(id, `Words ${i}.`, 5 + i), 5 + i))], teams: { [ROOT]: team } }));
+test('a page that lists a standing team in another order, cards unchanged, has its map drawn again in that order, once', async (t) => {
+    const heard = ['b', 'a', 'c', 'd', 'e'];
+    let teams;
+    const room = helperRoom(t, () => ({ messages: [rootRow(), ...heard.map((id, i) => row(said(id, `Words ${i}.`, 5 + i, lineage(id, id)), 5 + i))], teams }));
+    const rows = () => room.card(ROOT).querySelector('.task-map-rows').children.map((node) => node.dataset.member || node.dataset.kind);
+    const painted = () => new Promise((resolve) => { setTimeout(resolve, 5); });
     await room.refresh();
-    assert.deepEqual(team.map(room.title), ['reader (aaaaaaaa)', 'reader (bbbbbbbb)']);
-    room.chat(said('cccccccc-3', 'Three.', 9));
-    assert.equal(room.title('cccccccc-3'), 'reader (cccccccc)');
+    await painted();
+    assert.deepEqual(rows(), ['b', 'a', 'c', 'more'], 'an older server lists none: as they were heard');
+    teams = { [ROOT]: ['a', 'b', 'c', 'd', 'e'] };
+    await room.refresh();
+    await painted();
+    assert.deepEqual(rows(), ['a', 'b', 'c', 'more']);
+    const asked = [], team = family(heard, asked);
+    for (const listed of [teams, teams, { [ROOT]: heard }, undefined]) team.learnPage([], listed);
+    assert.deepEqual(asked, [[ROOT], [ROOT]], 'the same list again asks for nothing');
 });

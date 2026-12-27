@@ -869,6 +869,8 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
 
     // ---- the seam -------------------------------------------------------------------------------------------------------
     return {
+        /** The teams of these members have another order or other names: their maps' next paint draws them. */
+        regroup(ids) { for (const I of instances.values()) if (ids.some((id) => I.T?.by.has(id))) schedule(I, 'live'); },
         /** The record's container for its child cards, under what its Details open (its facts and notes), never behind
          *  them; earlier episodes follow it, an episode's disclosure keeping it after its Reviews. A root's container
          *  carries its map. */

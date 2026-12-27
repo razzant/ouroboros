@@ -16,8 +16,8 @@ import { adoptCardAttempt, attemptOf, selectCardAttempt } from './settled_card.j
 const taskKey = (value) => String(value || '').trim();
 
 /** `records` are the room's cards by id; `nest(id, child)` puts a card that stood as a root under its parent; `repaint(cards)`
- *  says the title and the model of those cards again. */
-export function createChildLineage({ records, nest, repaint }) {
+ *  says the title and the model of those cards again; `regroup(ids)` draws the teams of those parents in their new order. */
+export function createChildLineage({ records, nest, repaint, regroup }) {
     const children = new Map();   // child id → { parentId, role, model }; a frame without a model keeps the one known
     const ended = new Set();      // late progress must not revive one of these
     const teams = new Map();      // parent id → its members' ids as the server lists them
@@ -69,7 +69,9 @@ export function createChildLineage({ records, nest, repaint }) {
     /** A page of history, before any of its rows is drawn: the teams it lists, then everyone its rows name. The cards that
      *  stand here are said again once, when all are known, and those the page makes are made under their whole team. */
     function learnPage(rows, listed) {
-        for (const [parentId, ids] of Object.entries(listed || {})) teams.set(parentId, ids);
+        const moved = Object.entries(listed || {}).filter(([parentId, ids]) => String(teams.get(parentId)) !== String(ids));
+        for (const [parentId, ids] of moved) teams.set(parentId, ids);
+        if (moved.length) regroup(moved.map(([parentId]) => parentId));
         renamed = new Set();
         try { rows.forEach(learnSubagentLineage); } finally {
             const cards = renamed;

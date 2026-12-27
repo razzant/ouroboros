@@ -1768,7 +1768,7 @@ export function createChatInstance({
     // Child lineage retains model-less updates; child finality is independent (child_lineage.js).
     const lineage = createChildLineage({ records: liveCardRecords,
         nest: (id, { parentId, role }) => ensureLiveCardVisible(getSubagentCardRecord(id, parentId, role)),
-        repaint: cards => cards.forEach(card => { syncCardHeadline(card); renderLiveCardMeta(card); }) });
+        repaint: cards => cards.forEach(card => { syncCardHeadline(card); renderLiveCardMeta(card); }), regroup: taskMaps.regroup });
     const { children: subagentChildParents, ended: subagentTerminalChildren, registerChild, learnSubagentLineage, childTitle } = lineage;
     const knownChild = id => subagentChildParents.has(id);
     const cardRows = new WeakSet(), childBubbles = createChildBubbles();  // rows replay put in a card: no saved text

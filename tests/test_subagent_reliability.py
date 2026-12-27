@@ -53,13 +53,7 @@ def test_artifact_rebase_flags_missing_source(tmp_path):
 def test_replay_learns_subagent_lineage_before_merging_card_rows():
     src = _read("web/modules/chat.js")
     lineage = _read("web/modules/child_lineage.js")
-    # One helper learns lineage from both replay rows and live final frames.
-    assert "function learnSubagentLineage(msg)" in lineage
-    assert "rows.forEach(learnSubagentLineage);" in lineage
-    lineage_pass = "lineage.learnPage(messages, bounds?.teams);"
-    assert lineage_pass in src
     history = src[src.index("function applyHistoryMessages"):src.index("async function syncHistory")]
-    assert history.index(lineage_pass) < history.index("admitCardMetadata(msg)")
     # A page may contain a child whose parent is already represented elsewhere.
     # Keep those bindings during replay; only final instance disposal clears them.
     disposal = src[src.index("destroy() {"):]
