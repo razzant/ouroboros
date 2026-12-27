@@ -289,11 +289,6 @@ export function enginePhase(status) {
     return daemon?.self_started ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
 }
 
-// The typed refusals of a preview the engine did not answer (`ouroboros/gateway/onboarding.py`
-// resolve_install_preset), read here beside the daemon states so no consumer spells that vocabulary itself.
-const ENGINE_UNANSWERED = new Set(['daemon_unavailable', 'daemon_timeout']);
-export const engineUnanswered = (code) => ENGINE_UNANSWERED.has(code);
-
 export function facetReadState(payload, facet, { transportError = '' } = {}) {
     // The ONE place that decides what an empty collection MEANS, for ONE facet.
     // A request that never arrived outranks whatever the last payload said: the

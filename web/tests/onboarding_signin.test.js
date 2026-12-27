@@ -35,7 +35,7 @@ function host(more = {}) {
             return { body: { ...rest, model_settings: body.subscriptionsConnected && !body.OUROBOROS_MODEL ? model_settings : {} } };
         }
         if (path === '/api/providers/test') return { body: at.test };
-        if (path === '/api/openai-compatible/models') return { body: { models: at.listed } };
+        if (path === '/api/openai-compatible/models') return { body: { models: at.listed, ...(at.windows && { windows: at.windows }) } };
         if (path === '/api/local-model/status') return { body: at.local };
         if (path === '/api/local-model/start') return at.start || { body: { status: 'starting' } };
         if (path === '/api/local-model/install-runtime') { at.local = { status: 'offline', runtime_status: 'installing', runtime_install: 'offered' }; return { body: { status: 'installing' } }; }
@@ -272,6 +272,17 @@ test('an own server: its models are listed, it is asked once, and one that does 
     const { OUROBOROS_CONNECTIONS: [row], OUROBOROS_MODEL } = page.env.draft();
     assert.deepEqual([row.kind, row.base_url, row.label], ['openai-compatible', 'http://lab.test:11434/v1', 'lab.test:11434']);
     assert.equal(OUROBOROS_MODEL, `openai-compatible@${row.name}::big`);
+});
+
+test('an own server that states too small a window says so under the model before it is used', async (t) => {
+    const at = host({ listed: ['big', 'small'], windows: { big: 128000, small: 8192 } }), page = await open(t, at);
+    await page.click('[data-turn="local"]');
+    await page.click('[data-turn="server"]');
+    await page.type('[data-form="url"]', 'http://lab.test:11434/v1');
+    await page.type('[data-form="serverModel"]', 'small');
+    assert.match(page.one('[data-models-said]').textContent, /Too small for Ouroboros: its context window is 8K, it needs about 45K to start/);
+    await page.type('[data-form="serverModel"]', 'big');
+    assert.match(page.one('[data-models-said]').textContent, /Pick one of its 2 models/);
 });
 
 test('Kimi stands among the keys: a fixed address, a key and the model by name', async (t) => {

@@ -227,15 +227,6 @@ const held = (state) => (atLimit(state) ? ' aria-disabled="true"' : '');
 
 export { reviewPoolRows, reviewPoolCopies, reviewCopiesText };
 
-/** `subagent_runtime.PACKET_ONLY_POOL_WARNING`, the save warning of a pool no row of which reads the repository. */
-export const PACKET_ONLY_POOL_WARNING = 'Every reviewer is a Packet row, so none reads the repository and the coupling question (how the change fits the rest of the code) goes unanswered: every review of a commit to Ouroboros itself ends without a verdict. Mark a reviewer that reads the work itself.';
-
-/** A non-empty pool whose every row is Packet (`subagent_runtime.coupling_unanswerable`). */
-export function packetOnlyReviewPool(setting) {
-    const pool = reviewPoolRows(setting);
-    return pool.length > 0 && pool.every((row) => row?.route?.kind === ROUTE_KIND_API_MODEL && row?.delivery === 'packet');
-}
-
 /** The empty-pool refusal of a judged catalog draft (the server applies the same rule). */
 export function reviewPoolErrors(setting, { judged = false, allowEmpty = false } = {}) {
     const items = setting?.items || [];
@@ -1466,10 +1457,6 @@ export function createAvailableSubagentsEditor({
 }
 
 const LOADING_AGENTS = '<div class="available-subagents-empty">Loading Available subagents…</div>';
-export function availableSubagentsEditorHost(hostId = 'available-subagents-editor') {
-    return `<div id="${escapeHtml(hostId)}" class="available-subagents-editor">${LOADING_AGENTS}</div>`;
-}
-
 // What the Reviewer tick means under the SAVED Access, one line each (IMPL_SPEC §5): Cyber Pro
 // composes freely (review_helpers.cyber_review_authority).
 export const REVIEWER_TICK_CAPTIONS = Object.freeze({

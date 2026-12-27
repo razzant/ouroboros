@@ -2,14 +2,12 @@
 
 No seat is asked the coupling part, so every commit-gate review of the body ends NOT_PERFORMED
 (``coupling_not_performed``), in every Access level. Save warns — never refuses — in the Settings save
-``warnings`` and in the wizard's summary, and ``## Review`` carries ``coupling_unanswerable: true``, a block
+``warnings``, and ``## Review`` carries ``coupling_unanswerable: true``, a block
 fact the shrink above four seats keeps. Each rule is pinned in both directions.
 """
 from __future__ import annotations
 
 import json
-import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -17,21 +15,11 @@ from ouroboros.configured_subagents import SUBAGENTS_SETTING
 from ouroboros.subagent_runtime import review_facts_block
 from tests._cases import chosen_rows
 
-REPO = Path(__file__).resolve().parents[1]
 # Spelled out so a missing warning fails on behaviour, not on a missing name.
 WARNING = (
     "Every reviewer is a Packet row, so none reads the repository and the coupling question (how the "
     "change fits the rest of the code) goes unanswered: every review of a commit to Ouroboros itself "
     "ends without a verdict. Mark a reviewer that reads the work itself.")
-JUDGE = """
-import fs from 'node:fs';
-import * as editor from './web/modules/subagents_settings.js';
-const catalogs = JSON.parse(fs.readFileSync(0, 'utf8'));
-console.log(JSON.stringify({
-    warning: editor.PACKET_ONLY_POOL_WARNING ?? null,
-    packetOnly: catalogs.map((catalog) => (editor.packetOnlyReviewPool ? editor.packetOnlyReviewPool(catalog) : null)),
-}));
-"""
 
 
 def _api(row_id: str, target: str, *, packet: bool = False, marked: bool = True, **extra) -> dict:
@@ -211,14 +199,3 @@ def test_review_block_carries_no_coupling_fact_when_a_seat_reads_or_the_pool_is_
     block = _review_block(monkeypatch, catalog)
     assert "coupling_unanswerable" not in block
     assert block["pool_empty"] is (not any(row.get("review_eligible") for row in catalog["items"]))
-
-
-def test_the_wizard_judges_the_pool_and_words_the_warning_as_the_server_does(monkeypatch):
-    catalogs = [*PACKET_ONLY.values(), *READING.values(), _catalog()]
-    result = subprocess.run(["node", "--input-type=module", "-e", JUDGE], cwd=REPO, capture_output=True,
-                            input=json.dumps(catalogs), text=True, encoding="utf-8", check=True)
-    shown = json.loads(result.stdout)
-
-    assert shown["warning"] == WARNING
-    server = [_review_block(monkeypatch, catalog).get("coupling_unanswerable", False) for catalog in catalogs]
-    assert shown["packetOnly"] == server == [True] * len(PACKET_ONLY) + [False] * (len(READING) + 1)

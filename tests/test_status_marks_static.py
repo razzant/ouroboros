@@ -108,6 +108,7 @@ warning | web/onboarding.css | .agent-service-note[data-tone="warn"] | color
 warning | web/onboarding.css | .settings-inline-note[data-tone="warn"] | color
 warning | web/onboarding.css | .settings-inline-status[data-tone="warn"] | color
 warning | web/onboarding.css | .wizard-inline-note[data-tone="warn"] | color
+warning | web/onboarding_signin.css | [data-models-said][data-tone="warn"] | color
 warning | web/onboarding_signin.css | .signin-words > small[data-tone="warn"] | color
 # The System voice: its bubble, sender and text (chat and the Place reader), quotes of a System message, the skill review it shows.
 system | web/style.css | .chat-bubble.system | background

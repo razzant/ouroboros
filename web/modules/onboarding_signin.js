@@ -10,6 +10,7 @@ import { apiClient, fetchJson } from './api_client.js';
 import { CONSENT_CODE, providerTestNetworkErrorStatus, testVerdict } from './connection_server_check.js';
 import { loginWaitWords } from './harness_login_facts.js';
 import { sheetLoginHtml, waitHtml } from './harness_login_steps.js';
+import { smallMainWindow } from './chat_model_routes.js';
 import { fmt } from './i18n.js';
 import { KIMI, KIMI_CODE, kimiPlan, kimiPlanHtml, kimiRowPlan } from './kimi_code_preset.js';
 import { createAgentsStep, readyHtml } from './onboarding_agents_step.js';
@@ -71,7 +72,7 @@ export function createSigninStep(env) {
         ...Object.fromEntries(PROVIDERS.flatMap(({ fields }) => fields.map(({ stateKey }) => [stateKey, state[stateKey] ?? '']))),
         ...Object.fromEntries(LOCAL_KEYS.map((key) => [key, state[key] ?? ''])) };
     // A server that was asked: what it said, for which address, and the models it lists.
-    const server = { said: null, asked: '', busy: false, models: [], listed: '', offersConsent: false, stands: '' };
+    const server = { said: null, asked: '', busy: false, models: [], windows: {}, listed: '', offersConsent: false, stands: '' };
     const suffix = Array.from(crypto.getRandomValues(new Uint8Array(6)), (byte) => (byte % 36).toString(36)).join('');  // a Kimi key's own name (settings_connections.js)
 
     const provider = () => PROVIDERS.find(({ kind }) => kind === form.provider) || null;
@@ -274,13 +275,14 @@ export function createSigninStep(env) {
         const row = serverRow();
         const body = { baseUrl: row.base_url, apiKey: row.api_key || '', connection: row.name }, asked = JSON.stringify(body);
         if (asked === server.listed || !/^https?:\/\/[^/\s]+/i.test(row.base_url) || (row.profile && !row.api_key)) return;
-        Object.assign(server, { listed: asked, models: [] });
+        Object.assign(server, { listed: asked, models: [], windows: {}, words: '' });
         modelsSaid(fmt('Looking for its models'));
         let words = '';
         try {
             const data = await fetchJson('/api/openai-compatible/models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: asked, cache: 'no-store' });
             if (server.listed !== asked) return;
             server.models = (data.models || []).map(trim).filter(Boolean).sort();
+            server.windows = data.windows || {};
             words = server.models.length > 1 ? fmt('Pick one of its {n} models or type a name.', { n: server.models.length }) : server.models.length ? fmt('It lists this one.') : fmt('It lists none. Type the name.');
         } catch { words = fmt('It did not list its models. Type the name.'); }
         if (server.listed !== asked || destroyed) return;
@@ -288,10 +290,16 @@ export function createSigninStep(env) {
         if (!list || !input) return;
         list.innerHTML = server.models.map((id) => `<option value="${escapeHtml(id)}"></option>`).join('');
         if (server.models.length === 1 && !trim(form[name])) input.value = form[name] = server.models[0];
-        modelsSaid(words);
+        server.words = words;
+        sayModel();
         paintServer();
     }
-    const modelsSaid = (words) => { const line = root.querySelector('[data-models-said]'); if (line) line.textContent = words; };
+    const modelsSaid = (words, tone = '') => { const line = root.querySelector('[data-models-said]'); if (line) { line.textContent = words; line.dataset.tone = tone; } };
+    // Under the name: the window its server states, where that is too small for him; else what is known of the list.
+    function sayModel() {
+        const small = smallMainWindow(server.windows[model()]);
+        modelsSaid(small || server.words || '', small ? 'warn' : '');
+    }
 
     /** Ask the server once whether it answers, then use it. A server that does not is said, and the same button uses it all
      *  the same: some answer only the model that was named, and no list or test says which. */
@@ -544,7 +552,7 @@ export function createSigninStep(env) {
         if (plan && plan !== form.plan) { Object.assign(form, { plan, kimiKey: '', kimiModel: '' }); forgetServer(); turn('key', { move: '' }); }
         return undefined;
     }
-    const forgetServer = () => Object.assign(server, { said: null, asked: '', models: [], listed: '', offersConsent: false });
+    const forgetServer = () => Object.assign(server, { said: null, asked: '', models: [], windows: {}, words: '', listed: '', offersConsent: false });
 
     function openProviders(anchor) {
         if (menu) return menu.close({ restoreFocus: true });
@@ -620,6 +628,7 @@ export function createSigninStep(env) {
         if (LOCAL_KEYS.includes(name)) form.localPreset = 'custom';
         if (['url', 'serverKey', 'kimiKey'].includes(name)) Object.assign(server, { said: null, asked: '' });
         else if (server.said && !server.asked) server.said = null;
+        if (['serverModel', 'kimiModel'].includes(name)) sayModel();
         keyError('');
         keyChecks.release();
         env.sync();

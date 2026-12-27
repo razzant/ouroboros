@@ -59,6 +59,7 @@
 .signin-words > small { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.35; }
 .signin-words > small[data-tone="warn"] { color: var(--status-warn-fg); }
 .signin-words > small[data-tone="error"] { color: var(--status-error-fg); }
+[data-models-said][data-tone="warn"] { color: var(--status-warn-fg); }
 .signin-words > .signin-wait { justify-content: flex-start; min-height: 16px; gap: 8px; font-size: var(--type-meta); line-height: 1.35; font-weight: 400; }
 .signin-ready { display: inline-flex; flex: none; align-items: center; gap: 8px; color: var(--status-ok-fg); font-size: var(--type-meta); line-height: 1.35; font-weight: 600; }
 .signin-ready:last-child { padding-inline-end: 8px; }
@@ -101,7 +102,7 @@
     .signin-code b { flex: 1 1 0; max-width: 40px; min-width: 0; font-size: 22px; }
     .signin-alt { align-self: stretch; flex-wrap: nowrap; }
     .signin-alt > .sheet-note { display: none; }
-    .signin-alt > .btn { --control-h: 48px; flex: 1 1 0; min-width: 0; }
+    .signin-alt > .btn { --control-h: 48px; flex: 1 1 0; min-width: 0; padding-inline: 8px; white-space: nowrap; }
     .sheet-row { gap: 10px; }
     .sheet-row > .btn-default { --control-h: 40px; }
     .sheet-row > .btn-ghost { --control-h: 44px; }
