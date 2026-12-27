@@ -10,7 +10,7 @@ import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
 from tests._wizard_walk import at_step, press_step, rail_shows_its_steps, skip_to_review, walk
-from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
+from tests._subscription_browser_shared import subscription_ui as subscription_ui
 
 pytestmark = [pytest.mark.ui_browser]
 

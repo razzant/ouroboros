@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
-from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
+from tests._subscription_browser_shared import subscription_ui as subscription_ui
 
 pytestmark = [pytest.mark.ui_browser]
 

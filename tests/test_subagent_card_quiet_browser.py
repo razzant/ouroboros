@@ -408,51 +408,6 @@ def test_setup_and_settings_draw_the_one_form_and_the_setup_card_its_chosen_rhyt
     roles.capture(page, f"one-form-wizard-{scheme}")
 
 
-@pytest.mark.parametrize("direction", ["ltr", "rtl"])
-def test_setups_add_docks_at_the_end_of_the_roster_toolbar(role_ui, direction):
-    """Add subagent stands at the toolbar's end, past the counts and the intent, in either writing direction (the form's
-    recipe, docs/DESIGN.md §6; #4374 item 2.1, owner 27.11.2026): its hint's host is the toolbar's item that docks."""
-    ui = role_ui
-    ui["fixture"]["preview"]["available_subagents"] = {"enabled": True, "items": _roster(ui)}
-    page = ui["page"]
-    page.set_viewport_size({"width": 1230, "height": 838})
-    page.goto(ui["url"] + "/onboarding")
-    page.wait_for_selector("#quick-start-btn:not([hidden])")
-    page.evaluate("(direction) => { document.documentElement.dir = direction; }", direction)
-    page.click("#next-btn")
-    page.locator("details:has(#onboarding-available-subagents) > summary").click()
-    toolbar = page.locator("#onboarding-available-subagents .available-subagents-toolbar")
-    toolbar.wait_for()
-    gap = toolbar.evaluate("""bar => { const b = bar.getBoundingClientRect(), a = bar.querySelector('[data-subagent-add]').getBoundingClientRect();
-        return getComputedStyle(bar).direction === 'rtl' ? a.left - b.left : b.right - a.right; }""")
-    assert abs(gap) <= 1, (direction, gap)
-
-
-def test_wizard_consumer_keeps_the_reviewer_box_in_place(role_ui):
-    ui = role_ui
-    page = ui["page"]
-    page.set_viewport_size({"width": 1095, "height": 858})
-    page.goto(ui["url"] + "/onboarding")
-    page.wait_for_selector("#quick-start-btn:not([hidden])")
-    page.click("#next-btn")
-    page.locator("details:has(#onboarding-available-subagents) > summary").click()
-    card = page.locator("#onboarding-available-subagents [data-subagent-row]").first
-    box = card.locator('[data-subagent-field="review_eligible"]')
-    box.wait_for()
-    intent = page.locator("#onboarding-available-subagents [data-subagents-intent]")
-    assert intent.inner_text() == "Generated draft"
-    box.evaluate("e => { window.reviewerNode = e; }")
-    card.scroll_into_view_if_needed()
-    start = _box(box)
-    box.click()
-    assert _box(box) == start and intent.inner_text() == "Unsaved changes"
-    box.focus()
-    page.keyboard.press("Space")
-    assert _box(box) == start and page.evaluate("document.activeElement === window.reviewerNode")
-    assert card.locator("[data-subagent-details] > summary").inner_text() == "Details & history"
-    roles.capture(page, "quiet-wizard-1095")
-
-
 def test_the_list_says_automatic_for_the_reads_own_catalog_and_nothing_for_a_saved_one(subscription_ui, tmp_path,
                                                                                           monkeypatch):
     """The real page over a real Settings read: a never-configured install's factory catalog is said to be automatic

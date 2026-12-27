@@ -27,7 +27,7 @@ import socket
 from pathlib import Path
 
 import pytest
-from tests._wizard_walk import past_quick_steps, step_order, walk
+from tests._wizard_walk import skip_to_review, step_order, walk
 
 from ouroboros.kimi_code import BASE_URL as KIMI_URL
 from ouroboros.kimi_payg import BASE_URL as KIMI_PAYG_URL
@@ -300,10 +300,9 @@ def test_a_reopened_wizard_keeps_the_saved_catalog_and_generates_only_an_automat
 def _quick_finish(ui, page, label):
     """Accounts → the Summary through the connected subscription's quick start, then Finish: ``(posted body, the
     error the wizard shows)``; the body is ``None`` when nothing was posted, the error ``""`` once it finished."""
-    page.wait_for_selector("#quick-start-btn:not([hidden])")
+    page.wait_for_selector("#skip-btn:not([hidden])")
     page.wait_for_function("() => !document.querySelector('#onboarding-access-retry')?.disabled")
-    page.click("#quick-start-btn")
-    past_quick_steps(page)  # Review & start passes Consciousness and Skills where offered, then Summary
+    skip_to_review(page)
     page.wait_for_selector(".summary-card")
     return _quick_finish_from_summary(ui, page, label)
 
