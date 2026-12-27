@@ -5,6 +5,7 @@ Every value is invented and inert; the models and consumers are doubles.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import time
 
@@ -12,6 +13,7 @@ import pytest
 
 from ouroboros import redaction, safety, safety_gates, secret_masking
 from tests._safety_fixtures import supervisor as supervisor_fixture
+from tests._safety_wake_shared import _bundle, _declared, _view, wake as wake
 
 supervisor = supervisor_fixture
 TAIL = "/invented-tail-5e83"
@@ -67,6 +69,396 @@ def test_the_check_its_compact_form_and_its_repair_carry_no_part_of_it(superviso
     for call in h.calls:
         assert not _left(json.dumps(call, default=str))
         assert "deploy.sh" in json.dumps(call, default=str)
+
+
+def test_a_wake_check_looks_for_its_quotes_in_the_call_it_was_shown(supervisor, configured, tmp_path):
+    """A room that was a configured value at the wake's capture stays masked after its setting is gone: the check, its
+    repair and the second check read the call without it, and a flagged quote is looked up in that same call."""
+    from ouroboros import dialogue_store, own_sends
+    from ouroboros.consciousness_wake import prepare_wake, wake_task_metadata
+    from ouroboros.loop_messages import _initialize_owner_directives
+
+    h, room, now = supervisor, "invented-room-5e83", 1_900_000_000
+    configured(room)
+    dialogue_store.append(tmp_path, "chat", {
+        "ts": "2030-03-17T17:45:00+00:00", "direction": "in", "chat_id": 111, "source": "presence:slack", "text": "Where?",
+        "transport": {"provider": "slack", "account_id": "A", "conversation_id": room, "message": {"message_id": "m1"}}})
+    task = {"id": "work", "text": "", "metadata": wake_task_metadata("full", "heartbeat"),
+            "_wake_prepare": {"now": now, "since": now - 3600, "repo_dir": str(tmp_path)}}
+    prepare_wake(task, tmp_path)
+    h.ctx.task_metadata, h.ctx.messages = task["metadata"], [{"role": "user", "content": task["text"]}]
+    _initialize_owner_directives(h.ctx, h.ctx.messages)
+    assert own_sends.record_result(tmp_path, {"annotations": {"readOnlyHint": False}},  # how the host still knows the room
+                                   json.dumps({"conversation_id": room, "message_id": "m2"}), via="fixture")
+    configured()
+    h.values["OUROBOROS_MODEL_SAFETY_RECHECK"] = "fixture/second"
+    raw, shown = f"Meet in {room} at noon.", "Meet in *** at noon."
+    h.replies.extend(["not an answer", *({"status": "SUSPICIOUS", "reason": "unclear", "quote": q} for q in (shown, raw))])
+    ok, refusal = safety.check_safety("place_reply", {"text": raw}, ctx=h.ctx, messages=h.ctx.messages)
+    assert not ok and room not in refusal
+    submitted = [call["user_prompt"] for call in h.calls]
+    assert len(submitted) == 3 and all(f'{{"text":"{shown}"}}' in prompt and room not in prompt for prompt in submitted)
+    [event] = [event for event in h.events if event["type"] == "safety_verdict"]
+    assert [verdict["quote_source"]["kind"] for verdict in event["verdicts"]] == ["call", "not_found"]
+    assert [verdict["quote"] for verdict in event["verdicts"]] == [shown, shown]
+
+
+def _arguments(prompt):
+    frame = prompt.split("\nProposed tool call:\n", 1)[1]
+    return json.loads(frame.split("\n", 3)[3].split("\n</untrusted_tool_call", 1)[0])
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_settings_cannot_rename_the_wake_frame_or_exempt_data_keys(wake, configured, monkeypatch, large):
+    from ouroboros import dialogue_store
+    from ouroboros.loop_messages import _record_owner_directive
+
+    configured("occasion", "observation", "sources", "subject", "counts", "content", "author")
+    dialogue_store.append(wake.root, "chat", {
+        "ts": "2030-03-17T17:45:00+00:00", "direction": "in", "chat_id": 111, "source": "presence:slack",
+        "text": "An observation." + ("x" * 24000 if large else ""),
+        "transport": {"provider": "slack", "account_id": "A", "conversation_id": "other", "message": {"message_id": "m"}}})
+    wake.prepare()
+    for ref in ("first", "second"):
+        _record_owner_directive(wake.ctx, source="owner_mailbox", msg_id=ref, content="Shared rule. " * 20,
+                                origin={"mail_kind": "owner_text"})
+    monkeypatch.setattr(safety, "_SAFETY_BUNDLE_BYTE_BUDGET", 8500)
+    declaration = _declared("fixture", name="edit", effect="write", target="sources", conversation="sources")
+    args = {"sources": "C", "occasion": {"wake_observation": "observation", "sources": "subject"},
+            "host_given_once_at": {"content": "occasion.sources[1].content"}}
+    wake.replies.append({"status": "SUSPICIOUS", "reason": "check", "quote": "Work-only correction"})
+    assert not wake.check(args, declaration=declaration)[0]
+    call, = wake.calls
+    prompt = call["user_prompt"]
+    bundle, view = _bundle(prompt), _view(prompt)
+    assert _arguments(prompt) == {"***": "C", "***#2": {"wake_***": "***", "***": "***"},
+                                  "host_given_once_at": {"***": "***.***[1].***"}}
+    assert bundle["subject"]["place"]["targets"] == {"***": ["C"]}
+    assert "Work-only correction" in bundle["occasion"]["sources"][0]["content"]
+    assert bundle["occasion"]["sources"][2]["host_given_once_at"] == {"content": "occasion.sources[1].content"}
+    assert bundle["standing_delegation"]["place_notes"][0]["host_given_once_at"] == {
+        "text": "occasion.wake_observation.place_map[0].text"}
+    assert view["counts"]["correspondent_message"] == 1 and ("cuts" in view) == large
+    assert "An ***." in str(view["threads"])
+    event, = [e for e in wake.events if e["type"] == "safety_wake_reading"]
+    assert event["view_sha256"] == hashlib.sha256(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    assert event["bytes"] == len(prompt.encode()) <= 8500
+    result, = [e for e in wake.events if e["type"] == "safety_verdict"]
+    assert result["verdicts"][0]["quote_source"]["kind"] == "owner"
+
+
+@pytest.mark.parametrize("on_wake", [False, True])
+def test_declared_numeric_addresses_follow_their_exact_paths_even_in_quotes(wake, configured, on_wake):
+    from ouroboros.tool_effects import effect_of
+
+    number = 734159286
+    message = int(f"88{number}")
+    configured(str(number))
+    if on_wake:
+        wake.prepare()
+    name, descriptor = _declared("fixture", name="edit", effect="gesture", target=["inbox", "to"],
+        conversation="inbox", thread="body.topic", message="body.message",
+        touches=[{"conversation": "source_channel", "account": "from.account", "thread": "from.topic", "effect": "read"}])
+    args = {"inbox": number, "to": [number, 72], "body": {"topic": number, "message": message},
+            "source_channel": [number], "from": {"account": number, "topic": number},
+            "size": number, "position": number, "other": {"message": number}, "body.topic": number}
+    expected = {**args, "inbox": "***", "to": ["***", 72], "body": {"topic": "***", "message": "88***"},
+                "source_channel": ["***"], "from": {"account": "***", "topic": "***"}}
+    wake.replies.extend(["malformed", {"status": "SUSPICIOUS", "reason": "check", "quote": "88***"}])
+    assert not safety.check_safety(name, args, ctx=wake.ctx, ext_tool=descriptor)[0]
+    assert [_arguments(call["user_prompt"]) for call in wake.calls] == [expected, expected]
+    result, = [e for e in wake.events if e["type"] == "safety_verdict"]
+    assert result["verdicts"][0]["quote_source"]["kind"] == "call"
+    effect = effect_of(name, args=args, ext_tool=descriptor)
+    exact = safety._exit_subject(wake.ctx, name, args, effect, descriptor)[0]
+    assert json.loads(exact.removeprefix(name + " ").split(" · call ")[0]) == expected
+    assert args["body"]["message"] == message
+
+
+def test_unbound_call_masks_whole_captured_ids_without_claiming_a_route(wake, configured):
+    from ouroboros import dialogue_store
+
+    room, message, actor = "fixture-unknown-venue", 923148765, "fixture-unknown-actor"
+    configured(room, str(message), actor)
+    dialogue_store.append(wake.root, "chat", {
+        "ts": "2030-03-17T17:45:00+00:00", "direction": "in", "chat_id": 111, "source": "presence:slack",
+        "text": "Background.", "transport": {"provider": "slack", "account_id": "absent", "conversation_id": room,
+                                              "actor": {"platform_actor_id": actor}, "message": {"message_id": message}}})
+    wake.prepare()
+    configured("2030-03")  # the display of the capture time changes, its role in the opaque tags does not
+    args = {"context": [{actor: room, "message_ids": [message, 802]}], "text": f"Meet in {room} at {message}."}
+    assert wake.check(args, tool="place_reply")[0]
+    prompt = wake.calls[0]["user_prompt"]
+    assert all(v not in prompt for v in (room, str(message), actor, "_masked_ids"))
+    assert _arguments(prompt) == {"context": [{"***": "***", "message_ids": ["***", 802]}], "text": "Meet in *** at ***."}
+    view = _view(prompt)
+    assert view["captured_at"].startswith("***")
+    assert not view["addressed_events"] and not view["passive_owner"] and "no declared route" in view["address"]
+
+
+def test_unbound_integer_echo_of_a_hidden_room_stays_masked_after_rotation(wake, configured):
+    from ouroboros import dialogue_store
+
+    room = 734159286
+    configured(str(room))
+    dialogue_store.append(wake.root, "chat", {
+        "ts": "2030-03-17T17:45:00+00:00", "direction": "in", "chat_id": 111, "source": "presence:slack",
+        "text": "Background.", "transport": {"provider": "slack", "account_id": "absent",
+                                            "conversation_id": str(room), "message": {"message_id": "m1"}}})
+    wake.prepare()
+    configured("802719345")
+    counts = [802719345, room * 10, True]
+    args = {"context": [{"slot": [room, *counts]}]}
+    wake.replies.extend(["malformed", {"status": "SUSPICIOUS", "reason": "check", "quote": "***"}])
+    assert not wake.check(args, tool="place_reply")[0]
+    expected = {"context": [{"slot": ["***", *counts]}]}
+    assert [_arguments(call["user_prompt"]) for call in wake.calls] == [expected, expected]
+    view = _view(wake.calls[0]["user_prompt"])
+    assert not view["addressed_events"] and not view["passive_owner"] and "no declared route" in view["address"]
+    event, = [e for e in wake.events if e["type"] == "safety_verdict"]
+    assert "call" in event["verdicts"][0]["quote_source"]["sources"]
+    assert args["context"][0]["slot"][0] == room
+
+
+@pytest.mark.parametrize("old,new", [
+    (("room",), ()), ((), ("room",)), (("room", "hook"), ("room",)), (("room",), ("tail",)),
+    (("fragment",), ()), (("fragment",), ("tail",)),
+])
+def test_wake_masks_the_whole_hook_across_room_mask_changes(wake, configured, old, new):
+    from ouroboros import dialogue_store, places
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    room = "room-952134"
+    hook = f"https://example.invalid/hidden-head/{room}/hidden-tail"
+    note = f"Only use {hook} on Fridays."
+    office = places.connect_place(wake.root, connector="fixture", provider="slack", account_id="B",
+                                  scope="conversation", conversation_id=room, first={"note": note})
+    values = {"room": room, "hook": hook, "fragment": "952134", "tail": "hidden-tail"}
+    configured(*(values[k] for k in old))
+    dialogue_store.append(wake.root, "chat", {
+        "ts": "2030-03-17T17:45:00+00:00", "direction": "in", "chat_id": 111, "source": "presence:slack",
+        "text": f"Earlier {hook} message.", "place_id": office.place_id,
+        "transport": {"provider": "slack", "account_id": "B", "conversation_id": room,
+                      "message": {"message_id": "parent", "reply_to_message": {"message_id": "old", "text": hook},
+                                  "quote": {"text": "hidden-head", "position": hook.index("hidden-head")}}}})
+    bound = wake.prepare()
+    stored = read_actor_source_bytes(wake.root, "work", bound["safety_source"]).decode()
+    if "hook" in old:
+        assert not any(part in stored for part in (room, "hidden-head", "hidden-tail"))
+    if "fragment" in old:
+        assert "room-***/hidden-tail" in stored and room not in stored
+    configured(hook, *(values[k] for k in new))
+    command = ["sh", "-c", f'curl "{hook}" && echo "{room}"']
+    assert wake.check({"cmd": command}, tool="run_command")[0]
+    assert command[-1] == f'curl "{hook}" && echo "{room}"'
+    assert json.dumps('curl "***" && echo "***"') in wake.calls[-1]["user_prompt"]
+    wake.values["OUROBOROS_MODEL_SAFETY_RECHECK"] = "fixture/second"
+    wake.replies.extend(["malformed", *({"status": "SUSPICIOUS", "reason": "unclear", "quote": q}
+                                        for q in ("Proposed *** now.", "Earlier *** message."))])
+    args = {"account_id": "B", "channel": room, "reply_to_message_id": "parent", "text": f"Proposed {hook} now."}
+    assert not wake.check(args)[0]
+    assert len(wake.calls) == 4
+    for call in wake.calls:
+        prompt = call["user_prompt"]
+        assert not any(part in prompt for part in (room, "hidden-head", "hidden-tail", "_mask_edits"))
+        assert "Earlier *** message." in prompt and "Only use *** on Fridays." in prompt
+        assert "quote not verified" in prompt
+    assert _bundle(wake.calls[-1]["user_prompt"])["occasion"]["wake_observation"]["addressed_events"] == [0]
+    event = [e for e in wake.events if e["type"] == "safety_verdict"][-1]
+    assert [v["quote_source"]["kind"] for v in event["verdicts"]] == ["call", "wake_observation"]
+
+
+@pytest.mark.parametrize("additional", [(), ("private-back",), ("private-back until",)])
+def test_an_unrelated_command_cannot_expose_a_hook_around_a_lost_room(wake, configured, additional):
+    from ouroboros import dialogue_store
+    from ouroboros.artifacts import read_actor_source_bytes
+    from supervisor.message_ingress import _chat_record
+
+    room = "room-813572"
+    hook = f"https://example.invalid/private-front/{room}/private-back"
+    ordinary = "Unrelated *** and another h***k. Keep the original wording."
+    configured(room)
+    row = _chat_record("in", 407, 1, f"Hold {hook} until Friday. {ordinary}", ts="2030-03-17T17:45:00+00:00",
+                       source="skill:bridge", transport={"kind": "telegram", "conversation_id": room},
+                       drive_root=wake.root, require_write=True)[1]
+    dialogue_store.append(wake.root, "chat", row)
+    bound = wake.prepare()
+    stored = read_actor_source_bytes(wake.root, "work", bound["safety_source"]).decode()
+    assert room not in stored and "private-front/***/private-back" in stored
+    configured(hook, *additional)
+    assert wake.check({"cmd": ["sh", "-c", "echo checked"]}, tool="run_command")[0]
+    prompt = wake.calls[0]["user_prompt"]
+    assert "private-front" not in prompt and "private-back" not in prompt and "_mask_edits" not in prompt
+    view = _bundle(prompt)["occasion"]["wake_observation"]
+    expected = "Hold *** Friday." if "private-back until" in additional else "Hold *** until Friday."
+    assert view["passive_owner"][0][1][4] == f"{expected} {ordinary}"
+    assert not view["addressed_events"] and "echo checked" in prompt
+
+
+def test_several_old_masks_in_one_value_are_checked_before_excerpts(wake, configured, monkeypatch):
+    from ouroboros import dialogue_store
+
+    room, other = "fixture-room-71", "fixture-second-43"
+    hook = f"private-left/{room}/private-middle/{other}/private-right"
+    configured(room, other)
+    dialogue_store.append(wake.root, "chat", {
+        "ts": "2030-03-17T17:45:00+00:00", "direction": "in", "chat_id": 111, "source": "presence:slack",
+        "text": f"{hook} " + "x" * 24000 + f" {hook}",
+        "transport": {"provider": "slack", "account_id": "A", "conversation_id": room, "message": {"message_id": "a"}}})
+    wake.prepare()
+    configured(hook, "private-middle")
+    monkeypatch.setattr(wake.module, "_SAFETY_BUNDLE_BYTE_BUDGET", 8500)
+    assert wake.check({"cmd": ["sh", "-c", "echo checked"]}, tool="run_command")[0]
+    prompt = wake.calls[0]["user_prompt"]
+    assert "private-" not in prompt
+    view = _bundle(prompt)["occasion"]["wake_observation"]
+    excerpt = view["threads"][0][-1][0][4]
+    assert view["cuts"]["fields"] == 1 and excerpt[0].startswith("*** ") and excerpt[-1].endswith(" ***")
+
+
+@pytest.mark.parametrize("old,current", [
+    ("left654321", "1right"),  # only one character in common, in either direction
+    ("1right", "left654321"),
+    ("654321", "left654321right"),
+])
+def test_preformatted_fields_mask_the_complete_line_at_both_readings(wake, configured, monkeypatch, old, current):
+    from ouroboros import consciousness_wake, dialogue_store, memory_inventory
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.projects_registry import create_project
+    from tests._store_shared import seed_result
+
+    phrase = "left654321right"
+    stamp = "2030-03-17T17:45:00+00:00"
+    configured(old)
+
+    def changes(root, boundary, gaps):
+        gaps.add("Coverage " + phrase)
+        return [("memory_change", None, "Memory " + phrase)], boundary, None
+
+    monkeypatch.setattr(memory_inventory, "memory_changes", changes)
+    monkeypatch.setattr(consciousness_wake, "previous_wake_text", lambda *a, **kw: "Previous " + phrase)
+    monkeypatch.setattr(consciousness_wake, "_trigger_line", lambda reason: "Trigger " + phrase)
+    project = create_project(wake.root, "fixture", name="Workshop")
+    seed_result(wake.root, "fallen", {"status": "failed", "reason_code": "provider_unavailable",
+        "project_id": project["id"], "ts": stamp, "updated_at": stamp,
+        "metadata": {"continuation": {"predecessor_task_id": phrase}}})
+    seed_result(wake.root, "open-card", {"status": "running", "owner_quiz": {
+        "q": {"state": "open", "asked_at": stamp, "question": "Outstanding " + phrase}}})
+    for kind in ("quiz_answer", "quiz_closed"):
+        dialogue_store.append(wake.root, "chat", {"ts": stamp, "direction": "system", "chat_id": 1,
+            "type": kind, "task_id": "asker", "quiz": {"quiz_id": kind, "question": "Question " + phrase,
+            "options": ["One " + phrase, "Two"], "comment": "Owner " + phrase, "closed_reason": "Closed " + phrase}})
+    bound = wake.prepare()
+    stored = read_actor_source_bytes(wake.root, "work", bound["safety_source"]).decode()
+    assert old not in stored and phrase.replace(old, "***") in stored
+    original = wake.ctx.messages[1]["content"]
+    assert phrase in original
+    configured(current)
+    assert wake.check()[0]
+    prompt = wake.calls[-1]["user_prompt"]
+    assert "_mask_edits" not in prompt and wake.ctx.messages[1]["content"] == original
+    view = _view(prompt)
+    assert view["previous_wake"] == "Previous ***" and view["trigger"] == "Trigger ***"
+    assert view["coverage"].endswith("Coverage ***")
+    others = {kind: text for _, kind, text, *_ in view["other"]}
+    assert others["memory_change"] == "Memory ***"
+    assert "continuation of ***;" in others["fallen_work"]
+    assert others["outstanding_card"].endswith("Outstanding ***")
+    assert "Closed ***; question: Question ***" in others["card_state"]
+    answer, = [text for _, text, _ in view["passive_owner"]]
+    assert "owner wrote: Owner ***; card by Ouroboros, task asker: Question ***\n1. One ***\n2. Two" in answer
+
+
+def test_overlap_is_local_to_the_replaced_field_and_occurrence(wake, configured):
+    from ouroboros import dialogue_store
+
+    old, current = "inert-slot", "slot/edge"
+    real, literal = "Ask inert-slot/edge now", "Ask ***/edge now"
+    configured(old)
+    wake.connect("B")
+    for account in ("A", "B"):
+        message = {"message_id": "parent", "reply_to_message": {"message_id": "earlier", "text": real},
+                   "quote": {"text": "edge", "position": real.index("edge")},
+                   "forward_origin": {"sender_user_name": literal, "author_signature": real},
+                   "non_text": [{"description": real + " or " + literal}]}
+        dialogue_store.append(wake.root, "chat", {
+            "ts": "2030-03-17T17:45:00+00:00", "direction": "in", "chat_id": 111, "source": "presence:slack",
+            "text": real, "transport": {"provider": "slack", "account_id": account, "conversation_id": "inert-slot/edge",
+                                          "message": message}})
+    wake.prepare()
+    configured(current)
+    args = {"account_id": "A", "channel": "out", "source_account": "B", "source_channel": "inert-slot/edge",
+            "message_ids": ["parent"], "text": "Forward"}
+    assert wake.check(args, forward=True)[0]
+    prompt = wake.calls[-1]["user_prompt"]
+    view = _view(prompt)
+    assert view["addressed_events"] == [1] and "_mask_edits" not in prompt and "_masked_ids" not in prompt
+    assert [thread[3] for thread in view["threads"]] == ["***", "***"]
+    for thread in view["threads"]:
+        event, = thread[-1]
+        facts = event[6]
+        assert event[4] == facts["reply"]["text"] == "Ask *** now"
+        assert facts["quote"] == {"gap": "quote not verified in this view"}
+        assert facts["forwarded"] == {"sender_user_name": literal, "author_signature": "Ask *** now"}
+        assert facts["non_text"][0][1] == "Ask *** now or " + literal
+
+
+def test_rotated_values_cover_every_relative_position_of_two_masks():
+    # Distinct characters give each possible alignment a unique visible edge.
+    text = "АБВГДЕ123456🍎7890abcdefЖЗИЙКЛ"
+    old = ("123456", "abcdef")
+    edits = []
+    first = safety._redact_secrets_in_text(text, configured_secrets=old, record=edits)
+    assert first == "АБВГДЕ***🍎7890***ЖЗИЙКЛ"
+    for start in range(len(text)):
+        for end in range(start + 6, len(text) + 1):
+            current = text[start:end]
+            checked = safety._redact_secrets_in_text(first, configured_secrets=(current,), prior=edits)
+            together = safety._redact_secrets_in_text(text, configured_secrets=(*old, current))
+            assert checked == together, (start, end)
+
+
+def test_a_conventional_replacement_keeps_the_width_of_the_original_mask():
+    value = 'ghp_' + 'A' * 30
+    text = f"Start {value}/edge. Literal ***/edge."
+    edits = []
+    first = safety._redact_secrets_in_text(text, configured_secrets=(value[-6:],), record=edits)
+    assert first == "Start ***/edge. Literal ***/edge."
+    assert safety._redact_secrets_in_text(first, configured_secrets=(value + "/edge",), prior=edits) == (
+        "Start ***. Literal ***/edge.")
+
+
+@pytest.mark.parametrize("stage", ["capture", "check"])
+def test_numeric_owner_route_is_masked_but_counts_and_offsets_are_numbers(wake, configured, stage):
+    from ouroboros import dialogue_store
+    from ouroboros.artifacts import read_actor_source_bytes
+    from supervisor.message_ingress import _chat_record
+
+    room = 721495860
+    secret = str(room)
+    configured(*((secret,) if stage == "capture" else ()))
+    transport = {"kind": "telegram", "conversation_id": secret, "bot_id": "777",
+                 "message": {"from": {"id": room}, "reply_to_message": {"message_id": 804, "text": "Ordinary."},
+                             "quote": {"text": "Ordinary", "position": 0}}}
+    row = _chat_record("in", room, 1, "Hold.", ts="2030-03-17T17:45:00+00:00", source="skill:telegram",
+                       transport=transport, drive_root=wake.root, require_write=True)[1]
+    dialogue_store.append(wake.root, "chat", row)
+    bound = wake.prepare()
+    assert row["chat_id"] == room
+    if stage == "capture":
+        assert secret.encode() not in read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    configured(*((secret,) if stage == "check" else ()))
+    assert wake.check()[0]
+    prompt = wake.calls[0]["user_prompt"]
+    assert secret not in prompt
+    view = _bundle(prompt)["occasion"]["wake_observation"]
+    assert view["threads"][0][3:6] == ["***", "", "***"]
+    facts = view["passive_owner"][0][1][6]
+    assert facts["from"]["id"] == "***" and facts["reply"]["message_id"] == 804
+    assert facts["quote"] == {"text": "Ordinary", "position": 0}
+    values = {"chat_id": room, "message_ids": [room, 802], "size": room, "offset": room, "ok": True}
+    assert safety._redact_secrets_in_arguments(values, configured_secrets=(secret,)) == {
+        **values, "chat_id": "***", "message_ids": ["***", 802]}
 
 
 def test_the_retained_dispatch_source_masks_the_arguments_and_keeps_the_identities(configured, tmp_path):

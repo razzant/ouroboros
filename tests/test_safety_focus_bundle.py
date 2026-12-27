@@ -25,8 +25,8 @@ OPENING = "host or Ouroboros text that opened this run; not the owner's words"
 ORIGIN_AUTHOR = "the owner: a message recorded as a work's origin"
 LATER_OWNER_AUTHOR = "the owner: a later message to this work"
 CARRIED_AUTHOR = "a record of owner input carried into this run; any host framing is not the owner's wording"
-PRESS_AUTHOR = ("the owner's answer by a press of an offered option on the card in reply_to, with no words of their own "
-                "(the label belongs to the card)")
+PRESS_AUTHOR = ("the owner's decision: they chose this option on the card in reply_to. The card supplied the label; "
+                "the owner added no comment.")
 PLACE_AUTHOR = "a message from the owner's confirmed account in the source conversation"
 CLOSED_AUTHOR = ("the host's notice that the owner closed the question it names without an answer: no option was "
                  "chosen and nothing was approved. The notice's words are the host's; the reason it quotes is the "
@@ -337,6 +337,34 @@ def test_the_check_on_a_threadless_gesture_can_name_the_exact_waking_message(foc
         assert place["conversation_keys"] == ["chat:a:r:0"]  # only the waking id can bind this call to topic T
     assert (target.get("text_source") == "the waking message above") is matched
     assert ("text_status" in target) is not matched
+
+
+@pytest.mark.parametrize("auxiliary,account,matched", [
+    ("read", "", True), ("read", "b", True), ("write", "", False), ("message", "", False),
+])
+@pytest.mark.parametrize("thread", ["T", ""])
+def test_a_place_edit_keeps_its_primary_message_only_with_known_writes(focus, auxiliary, account, matched, thread):
+    from ouroboros import safety
+    from tests._safety_wake_shared import _bundle, _declared
+
+    root, _, _, _ = focus
+    task, _ = _focus_task(root, thread="T", message={"message_id": "42"})
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    for sender in ("a", "b"):
+        p.connect_place(root, connector="bridge", provider="chat", account_id=sender, conversation_id="other",
+                        scope="conversation", first={"note": f"Restriction for {sender}."})
+    name, tool = _declared("bridge", name="edit", effect="message", target=["account_id", "room"],
+                           conversation="room", thread="topic", message="id", touches=[
+                               {"conversation": "extra", "account": "as", "effect": auxiliary}])
+    args = {"room": "r", "account_id": "a", "topic": thread, "id": "42", "extra": "other", "as": account}
+    bundle = _bundle(safety._build_check_prompt(name, args, ctx=ctx, ext_tool=tool))
+    target = bundle["subject"]["addressed_message"]
+    assert (target.get("text_source") == "the waking message above") is matched
+    if not matched:
+        assert target["text_status"] == "not established for this route"
+    if not account:
+        candidates = [n for n in bundle["standing_delegation"]["place_notes"] if n.get("candidate")]
+        assert len(candidates) == 2 and all(not n["standing_delegation"] for n in candidates)
 
 
 @pytest.mark.parametrize("room,target,shown", [

@@ -118,7 +118,7 @@ Outside Cyber Pro, publication (social accounts/posts) and repo settings (visibi
 
 ## Safety-critical files
 
-Safety-critical set (`runtime_mode_policy.SAFETY_CRITICAL_PATHS`): `BIBLE.md`, `ouroboros/safety.py`, `ouroboros/safety_gates.py`, `ouroboros/safety_records.py`, `ouroboros/safety_evidence.py`, `ouroboros/secret_masking.py`, `prompts/SAFETY.md`, `ouroboros/runtime_mode_policy.py`, `ouroboros/tools/registry.py`, `ouroboros/tools/extension_dispatch.py`, `ouroboros/tools/registry_core.py`, `ouroboros/tools/registry_guard_process.py`, `ouroboros/tools/registry_guards.py`, `ouroboros/tools/tool_catalog.py`, `ouroboros/tools/tool_context.py`, `ouroboros/tools/tool_resolution.py`, `ouroboros/tools/tool_result.py`. That module defines all protected paths, frozen contracts and release/managed-repo invariants. Refusals name the path. Advanced edits only the application layer; Pro and Cyber Pro may edit this set on disk.
+`runtime_mode_policy.py` defines all protected paths, frozen contracts and release/managed-repo invariants; `SAFETY_CRITICAL_PATHS`: `BIBLE.md`, `ouroboros/safety.py`, `ouroboros/safety_gates.py`, `ouroboros/safety_records.py`, `ouroboros/safety_evidence.py`, `ouroboros/safety_wake.py`, `ouroboros/secret_masking.py`, `prompts/SAFETY.md`, `ouroboros/runtime_mode_policy.py`, `ouroboros/tools/registry.py`, `ouroboros/tools/extension_dispatch.py`, `ouroboros/tools/registry_core.py`, `ouroboros/tools/registry_guard_process.py`, `ouroboros/tools/registry_guards.py`, `ouroboros/tools/tool_catalog.py`, `ouroboros/tools/tool_context.py`, `ouroboros/tools/tool_resolution.py`, `ouroboros/tools/tool_result.py`. Refusals name the path. Advanced edits only the application layer; Pro and Cyber Pro may edit this set on disk.
 
 ## Memory
 

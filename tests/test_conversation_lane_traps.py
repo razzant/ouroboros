@@ -341,9 +341,9 @@ def test_the_clock_admits_with_its_facts_and_the_carrier_prepares_the_wake(monke
     monkeypatch.setattr(consciousness_wake, "render_wake_message", lambda *a, **kw: rendered.append(kw) or f"RENDERED:{kw['events']}")
     monkeypatch.setattr(consciousness_wake, "previous_wake_text", lambda *a, **kw: "prev")
 
-    def bind(root, task, obs, render, *, opening, safety):
-        assert obs is observation and opening == "RENDERED:EVENTS"
-        assert safety[0] is observed[0]["safety_mask"]
+    def bind(root, task, obs, render, *, safety_mask, previous, place_views):
+        assert obs is observation and task["text"] == "RENDERED:EVENTS" and previous == "prev"
+        assert safety_mask is observed[0]["safety_mask"]
         return {"task_id": task["id"], "seq": 4}
 
     monkeypatch.setattr(consciousness_wake, "bind_wake_observation", bind)

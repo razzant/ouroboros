@@ -1076,6 +1076,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/safety_evidence.py" = "D13"
 "ouroboros/safety_gates.py" = "D13"
 "ouroboros/safety_records.py" = "D13"
+"ouroboros/safety_wake.py" = "D13"
 "ouroboros/schedule_contract.py" = "D08"
 "ouroboros/secret_masking.py" = "D12"
 "ouroboros/credential_shapes.py" = "D13"

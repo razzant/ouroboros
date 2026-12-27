@@ -434,6 +434,8 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
         _loop()._record_owner_directive(ctx, source=PLACE_CONFIRMED, content=words, carried=True, **place_row_facts(
             event.get("conversation_id"), event.get("message"), source=event_reader(getattr(ctx, "task_id", ""))),
             msg_id=f"chat {focus.get('room_chat_id')} / {event.get('source_event_id') or ''}")
+    from ouroboros.safety_wake import opening_stamp
+
     target = None
     for message in messages:
         if isinstance(message, dict) and str(message.get("role") or "") == "user":
@@ -464,7 +466,8 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
             _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
                                             origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
                                             if stamped and door.get("row_sha256") else {FOCUS_OPENING: metadata.get(
-                                                "presence_event_identity")} if not stamped and focus else None,
+                                                "presence_event_identity")} if not stamped and focus else
+                                                (opening_stamp(ctx, message) if not stamped else None),
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()

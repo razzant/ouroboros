@@ -39,42 +39,25 @@ def _parse_iso(value: Any) -> Optional[float]:
         return None
 
 
-def _clip_preview(value: Any, limit: int = 100, *, mask=str) -> str:
+def _clip_preview(value: Any, limit: int = 100) -> str:
     raw = str(value or "")
     text = " ".join(raw.split())
-    if (masked := mask(raw)) != raw:
-        # A shorter mask must not bring words the unmasked preview never showed into the checker's copy.
-        return "[preview masked]" if len(text) > limit else " ".join(masked.split())
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 18)].rstrip() + f" …[{len(text) - (limit - 18)} chars omitted]"
 
 
-def _question_line(prefix, question, *, mask=str, question_mask=str):
-    """Keep the card display; bind Safety's mask and any lossy formatting to the question field alone."""
+def _question_line(prefix, question, *, for_safety=False):
+    """Safety masks the completed line before taking any excerpt. The mind keeps its preview."""
     value = str(question or "question text unavailable")
-    if mask is not str:  # the existing addressed view masks the full card line
-        return mask(prefix + _clip_preview(value, mask=mask))
-    preview = _clip_preview(value)
-    line = prefix + preview
-    from ouroboros.consciousness_observation_views import WakeQuestionText
-    from ouroboros.secret_masking import MaskingFailed
-
-    try:
-        shown = preview if question_mask is str else _clip_preview(value, mask=question_mask)
-    except MaskingFailed:
-        shown = "[preview masked]"
-    span = (len(prefix), len(line))
-    masks = ((*span, shown),) if shown != preview else ()
-    lossy = (span,) if preview and (preview != value or masks) else ()
-    return WakeQuestionText(line, masks, lossy) if masks or lossy else line
+    return prefix + (value if for_safety else _clip_preview(value))
 
 
 # --- my human's cards --------------------------------------------------------------------
 
 
 def _card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, now: float, owner_wait: Any = None,
-               closed: Optional[str] = None, question_mask=str) -> str:
+               closed: Optional[str] = None, for_safety=False) -> str:
     """One card's status line; ``closed`` (a transition's own stamp, or none) replaces its asked age and wait."""
     from ouroboros.project_dialogue import owner_wait_projection, question_status
 
@@ -86,21 +69,28 @@ def _card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, now: float,
         asked_ts = _parse_iso(str(block.get("asked_at") or ""))
         age = f", {ago_text(now - asked_ts)}" if asked_ts is not None else ""
     return _question_line(f"- owner card {quiz_id} on task {task_id}: {label}{age}; ", block.get("question"),
-                          question_mask=question_mask)
+                          for_safety=for_safety)
 
 
-def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, now: float, mask=str, question_mask=str) -> str:
+def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, now: float, for_safety=False) -> str:
     """One answered card of the window: stamps, the recorded answer whole (my human's own words verbatim, so in the
     fallback form too; a press on the recorded label and its detail, ``answer_facts.option_answer``), a named
     question preview and no verdict on what the answer meant. A secret request's answer is the
     host's typed outcome: its event, plugin and field ids, never a value."""
-    from ouroboros.answer_facts import option_answer, pressed_index
+    from ouroboros.answer_facts import answered_card_reply, option_answer, pressed_index
     from ouroboros.owner_quiz import secret_outcome_block, secret_outcome_summary
 
     parts = []
     for key, word in (("answered_at", "answered"), ("asked_at", "asked")):
         stamp = _parse_iso(block.get(key))
         parts.append(f"{word} {ago_text(now - stamp)}" if stamp is not None else f"{word} at an unknown time")
+    prefix = f"- owner card {quiz_id} on task {task_id}: {'; '.join(parts)}; "
+    # Even a free answer can refer to any option. Safety gets the captured card
+    # under its own author, including the host's record of a press, if any.
+    if for_safety and (card := answered_card_reply(block, task_id)):
+        words = str(block.get("comment") or "")
+        answer = f"owner wrote: {words}" if words.strip() else "no owner words recorded"
+        return f"{prefix}{answer}; card by {card['author']}: {card['text']}"
     if secret_outcome_block(block) is block:
         answer = f"host outcome {secret_outcome_summary(block)}"
     elif block.get("secret_request"):
@@ -112,11 +102,10 @@ def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, no
         answer = f"answered in own words: {comment}"
     else:
         answer = "answer text unavailable"
-    return _question_line(f"- owner card {quiz_id} on task {task_id}: {'; '.join(parts)}; {answer}; question: ",
-                          block.get("question"), mask=mask, question_mask=question_mask)
+    return _question_line(f"{prefix}{answer}; question: ", block.get("question"), for_safety=for_safety)
 
 
-def _closed_card_line(task_id, quiz_id, block, *, now, question_mask=str):
+def _closed_card_line(task_id, quiz_id, block, *, now, for_safety=False):
     """A card closed without an answer (``quiz_closed``), dated by its own ``closed_at``, which a time-bootstrapped
     window reads too; its actor and reason are never read as an answer."""
     stamp = _parse_iso(block.get("closed_at"))
@@ -126,10 +115,10 @@ def _closed_card_line(task_id, quiz_id, block, *, now, question_mask=str):
         actor += f" task {block['closed_by_task_id']}"
     return _question_line(f"- owner card {quiz_id} on task {task_id}: closed {when} by {actor}, without an owner answer; "
                           f"reason: {block.get('closed_reason') or 'unavailable'}; question: ", block.get("question"),
-                          question_mask=question_mask)
+                          for_safety=for_safety)
 
 
-def outstanding_cards(results: Mapping[str, Dict[str, Any]], *, now: float, question_mask=str) -> Tuple[str, ...]:
+def outstanding_cards(results: Mapping[str, Dict[str, Any]], *, now: float, for_safety=False) -> Tuple[str, ...]:
     """Every answerable card (``open``/``expired_terminal`` — В17a) of the rows read, newest asked first."""
     from ouroboros.owner_quiz import STATE_EXPIRED_TERMINAL, STATE_OPEN
 
@@ -140,7 +129,7 @@ def outstanding_cards(results: Mapping[str, Dict[str, Any]], *, now: float, ques
             if isinstance(block, dict) and not block.get("answered_at") and block.get("state") in (
                     STATE_OPEN, STATE_EXPIRED_TERMINAL):
                 cards.append((str(block.get("asked_at") or ""), _card_line(
-                    task_id, str(quiz_id), block, now=now, owner_wait=row.get("owner_wait"), question_mask=question_mask)))
+                    task_id, str(quiz_id), block, now=now, owner_wait=row.get("owner_wait"), for_safety=for_safety)))
     return tuple(line for _stamp, line in sorted(cards, reverse=True))
 
 
@@ -173,8 +162,7 @@ class StandingFacts:
     registry: Optional[List[Dict[str, Any]]]
     clock: Optional[Mapping[str, Any]] = None
     named_above: frozenset = frozenset()  # tasks this observation's interrupted project work lines name
-    masked: Optional[Dict[str, Optional[Tuple[str, ...]]]] = None
-    mask: Callable[[str], str] = str
+    safety_lines: Optional[Dict[str, Optional[Tuple[str, ...]]]] = None
 
 
 FALLEN_KIND = "fallen_work"
@@ -249,13 +237,21 @@ def continue_offer_words(offer: Mapping[str, Any]) -> str:
     return f"Continue refused ({offer.get('refusal') or 'not offered'}{successor})"
 
 
-def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: bool = False, mask=str) -> str:
+def safety_project_label(project_id: str) -> str:
+    """Both a project's name and its folder id can be clipped from a title before masking."""
+    from ouroboros.contracts.chat_id_policy import project_chat_id
+
+    return f"room {project_chat_id(project_id)}"
+
+
+def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: bool = False, for_safety=False) -> str:
     """One work, card-like: id, its outcome word (beside Stopped, who ended it: ``outcome_ending.told_outcome``) and when
     it ended, its title (else its description, else its request),
     its recorded cause, the Continue offer as ``owner_continue.offer_view`` reads it now, the work it continues when its
     own body records that, its reader; never its summary again (its terminal line carried that once). ``named_above``:
     this observation's interrupted project work line already gives its title, cause, offer and reader, so it stands
-    here without a second copy of them (a later wake lists it whole)."""
+    here without a second copy of them (a later wake lists it whole). Safety gets the facts without a display
+    title, which may already have been clipped, or a fallback to another task's opening."""
     from ouroboros.task_finalization import typed_cause
     from ouroboros.owner_continue import offer_view
     from ouroboros.outcome_ending import told_outcome
@@ -270,21 +266,23 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: b
     if of.get("predecessor_task_id"):
         lineage = f"; continuation of {of['predecessor_task_id']}" + (f", work {of['work_id']}" if of.get("work_id") else "")
     outcome = told_outcome(row)
-    if named_above:
+    if named_above and not for_safety:
         return (f"- task {task_id} {outcome} in project {project}, {ended}: title, cause, Continue and reader on its "
                 f"interrupted project work line above{lineage}")
-    title = _clip_preview(row.get("title") or row.get("description") or row.get("text") or "title not recorded", 100, mask=mask)
+    title = ""
+    if not for_safety:
+        title = _clip_preview(row.get("title") or row.get("description") or row.get("text") or "title not recorded") + "; "
     origin = row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}
     cause = typed_cause(row) or "not recorded"  # a pre-start ceiling or deadline names itself, as on the wake's line
     if origin.get("source"):  # a cancel records its cause as its origin
         cause += f"; cancel source {origin['source']}"
     continuing = continue_offer_words(offer_view(row, task_id) or {})
-    return (f"- task {task_id} {outcome} in project {project}, {ended}: {title}; cause {cause}; {continuing}{lineage}; "
+    return (f"- task {task_id} {outcome} in project {project}, {ended}: {title}cause {cause}; {continuing}{lineage}; "
             f"get_task_result(task_id='{task_id}')")
 
 
 def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]],
-                 named_above: frozenset = frozenset(), masked=None, mask=str) -> List[FallenWork]:
+                 named_above: frozenset = frozenset(), safety_lines=None) -> List[FallenWork]:
     """The works that stand, newest-started first: in each open project its newest-started work root when it ended
     failed or cancelled and ``ended_without_success`` holds. A root's project is its binding when it has one (owner
     B4=A, ``projects_registry.project_id_for_task``; read strictly: a broken store or row raises): the stored
@@ -333,12 +331,13 @@ def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]]
                                                        named_above=task_id in named_above))
             for _known, _ts, task_id, project_id in sorted(candidates, reverse=True)
             if ended_without_success(bodies.get(task_id))]
-    if masked is not None:
+    if safety_lines is not None:
         try:
-            masked[FALLEN_KIND] = tuple(mask(fallen_line(bodies[work.task_id], project=names[work.project_id], now=now,
-                                        named_above=work.task_id in named_above, mask=mask)) for work in works)
-        except Exception:  # this view's masking failure must not hide the mind's standing section
-            masked[FALLEN_KIND] = None
+            safety_lines[FALLEN_KIND] = tuple(
+                fallen_line(bodies[work.task_id], project=safety_project_label(work.project_id), now=now, for_safety=True)
+                for work in works)
+        except Exception:  # this view's failure must not hide the mind's standing section
+            safety_lines[FALLEN_KIND] = None
     return works
 
 
@@ -351,7 +350,7 @@ def _fallen_section(facts: StandingFacts) -> Optional[StandingSection]:
     # validated are the ones listed: a registry repaired after the wake's lenient read still names its projects
     projects = facts.registry or list_reserved_projects(facts.root, require_readable=True)
     works = fallen_works(facts.root, now=facts.now, projects=projects, named_above=facts.named_above,
-                         masked=facts.masked, mask=facts.mask)
+                         safety_lines=facts.safety_lines)
     return StandingSection(FALLEN_KIND, FALLEN_TITLE, FALLEN_WORDS, tuple(work.line for work in works)) if works else None
 
 

@@ -431,24 +431,60 @@ def account_in_place_scope(place: Place, account_id: str) -> bool:
 
 def place_for_target(drive_root: Any, *, connector: str, targets: Mapping[str, list[str]], conversation: str = "",
                      thread: str = "", provider: str = "", match: str = MATCH_SCOPE,
-                     owner_bot: str = "", snapshot=None, witnesses=None) -> tuple[Place | None, bool]:
+                     owner_bot: str = "") -> tuple[Place | None, bool]:
     """Resolve declared target values against stored account/conversation ids.
 
     Multiple destinations must be checked separately by the dispatch caller. An unresolved value inside an account's
     place scopes stays unknown. An explicit account outside every applicable scope is an ordinary, unbound tool
     target. ``match`` selects the matcher (``target_place``).
     """
-    siblings = places_of_connector(drive_root, connector) if snapshot is None else snapshot
-    places = [place for place in siblings if not provider or place.provider == provider]
-    candidates = [] if witnesses is not None else None
-    choice = target_place(places, targets=targets, conversation=conversation, thread=thread, match=match,
-                          owner_bot=owner_bot, **({"candidates": candidates} if candidates is not None else {}))
-    if candidates is not None:
-        # All readings here share the resolver's frozen input. A selected Place alone is not an account census.
-        key = (*(tuple(filter(None, targets.get(field, ()))) for field in (conversation, thread, "account_id")), match)
-        witnesses[key] = {(p.provider, a, p.place_id) for p in candidates for a in (
-            targets.get("account_id") or (p.account_id, (p.destination or {}).get("account_id", p.account_id)))}
-    return choice
+    rows = [p for p in places_of_connector(drive_root, connector) if not provider or p.provider == provider]
+    return target_place(rows, targets=targets, conversation=conversation, thread=thread, match=match, owner_bot=owner_bot)
+
+
+def _target_rooms(targets, thread):
+    return (str(value) for key, group in targets.items() if key not in {thread, "thread_id", "account_id"}
+            for value in group if str(value))
+
+
+def witnessed_target(siblings, witnesses, *, targets, conversation, thread, effect, touch=None,
+                     match=MATCH_SCOPE, owner_bot="") -> tuple[Place | None, bool]:
+    """Safety's view of one lookup, before effects at the same place are joined. Dispatch's winner
+    establishes a binding only if the matching scopes agree on the provider and sending account.
+    Keep every possible route for addressed messages, including a target with no conversation selector."""
+    choices = {}
+    place, known = target_place(siblings, targets=targets, conversation=conversation, thread=thread,
+                                match=match, owner_bot=owner_bot, candidates=choices)
+    rooms = tuple(targets.get(conversation, ()) if conversation else _target_rooms(targets, thread))
+    threads, accounts = tuple(targets.get(thread, ())), tuple(targets.get("account_id", ()))
+    broad = set()
+    if place and not accounts:
+        # A connector-wide fallback names no competing sender. Keep its restrictions when
+        # dispatch chose a named room. A different provider or matched destination still counts.
+        winner = place.provider, place.account_id, place.place_id
+        if (match == MATCH_SCOPE and place.account_id not in ("", "*") and winner in choices
+                and (place.conversation_id in rooms or (place.destination or {}).get("conversation_id") in rooms)):
+            broad = {key for key, p in choices.items() if key[0] == place.provider and key[1] in ("", "*")
+                     and p.account_id in ("", "*") and not p.conversation_id and not p.thread_id}
+        # The guard infers the place's own account. A destination scope alone may have matched another.
+        choices[winner] = place
+    senders = choices.keys() - broad
+    resolved = place is not None and len({route[:2] for route in senders}) == 1
+    key = rooms, threads, accounts, match, touch
+    witnesses.setdefault(key, set()).update(senders if resolved else choices)
+    if not choices:
+        return place, known
+    if not resolved and touch is not None:
+        witnesses.setdefault("possible_touches", {})[touch] = sorted({pid for _, _, pid in choices})
+    for provider, account, pid in sorted(broad if resolved else choices):
+        record = choices[provider, account, pid]
+        row = witnesses.setdefault("possible", {}).setdefault(pid, {
+            "place_id": pid, "place_label": record.label, "place_state": record.state,
+            "provider": provider, "account_id": record.account_id, "candidate": True, "possible_routes": []})
+        if not resolved:
+            row["possible_routes"].append({"effect": effect, "account_id": account, **(
+                {"touch": touch} if touch is not None else {"targets": list(rooms), "threads": list(threads)})})
+    return (place, known) if resolved else (None, False)
 
 
 def _owner_bot_eligible(place: Place, owner_bot: str, accounts: Iterable[str]) -> bool:
@@ -461,21 +497,24 @@ def _owner_bot_eligible(place: Place, owner_bot: str, accounts: Iterable[str]) -
     return is_owner_bot_place(place) == want_owner
 
 
-def _named_rank(place: Place, accounts: set, conversations: set, threads: set, fold: bool) -> tuple | None:
+def _named_rank(place: Place, accounts: set, conversations: set, threads: set, fold: bool, candidates=None) -> tuple | None:
     """How specifically the primary or destination scope naming one of ``conversations`` (casefolded when ``fold``;
     account and thread exact) matches: its own account (``*`` names none, as ``""``), then thread; None if neither."""
     destination = place.destination or {}
     scopes = [(place.account_id, place.conversation_id, place.thread_id),
               *([tuple(destination.get(key, "") for key in ("account_id", "conversation_id", "thread_id"))] if destination else [])]
-    return max([(account not in {"", "*"}, bool(topic)) for account, room, topic in scopes
-                if room and (room.casefold() if fold else room) in conversations
-                and (not accounts or account in {"", "*"} or account in accounts) and (not topic or topic in threads)],
-               default=None)
+    matches = [(account, topic) for account, room, topic in scopes
+               if room and (room.casefold() if fold else room) in conversations
+               and (not accounts or account in {"", "*"} or account in accounts) and (not topic or topic in threads)]
+    if candidates is not None:
+        for account, _ in matches:
+            candidates.update({(place.provider, sender, place.place_id): place for sender in accounts or (account,)})
+    return max(((account not in {"", "*"}, bool(topic)) for account, topic in matches), default=None)
 
 
 def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
                  conversation: str = "", thread: str = "", match: str = MATCH_SCOPE,
-                 owner_bot: str = "", candidates: list[Place] | None = None) -> tuple[Place | None, bool]:
+                 owner_bot: str = "", candidates: dict | None = None) -> tuple[Place | None, bool]:
     """Match outbound targets, including declared destinations, in the supplied scopes.
 
     Dispatch loads the connector's current places; a retained outbox also uses
@@ -483,8 +522,8 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
     ``match=exact`` (an extra address constraint, never a resource) takes only places whose primary or destination scope
     names the conversation, which it needs, ranked by that matched scope, a Silent/Paused one first among equals; none
     is a known absence, never a broad, account-only or unknown fallback (``exact_casefold``: those ids casefolded).
-    Optional ``candidates`` lists every Place whose own scope could match, including the singleton fallback,
-    without changing which Place the ordinary resolver selects.
+    Optional ``candidates`` maps (provider, account, place id) to each matching place, including the singleton
+    fallback. Only the scope that matched contributes its account.
     """
     if match not in MATCHES:
         raise ValueError(f"match is {' or '.join(MATCHES)}, not {match!r}")
@@ -495,14 +534,12 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
         if not conversations:
             raise ValueError("an exact match names its conversation")
         ranked = [((rank, place.state != STATE_ACTIVE), place) for place in places if (rank := _named_rank(
-            place, set(targets.get("account_id", [])), conversations, set(targets.get(thread or "thread_id", [])), fold))]
-        if candidates is not None:
-            candidates.extend(place for _, place in ranked)
+            place, set(targets.get("account_id", [])), conversations, set(targets.get(thread or "thread_id", [])),
+            fold, candidates))]
         return max(ranked, key=lambda item: item[0], default=(None, None))[1], True
     if not places:
         return None, True
-    values = {str(value) for key, group in targets.items() if key not in {thread, "thread_id", "account_id"}
-              for value in group if str(value)}
+    values = set(_target_rooms(targets, thread))
     conversations = set(targets.get(conversation, [])) if conversation else values
     threads = set(targets.get(thread or "thread_id", []))
     accounts = set(targets.get("account_id", []))
@@ -514,17 +551,23 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
                 and (not topic or topic in threads)
                 and ((room and room in conversations)
                      or (not room and account and (account in values or (accounts and account == "*")))))
-    exact = [p for p in places if matches(p.account_id, p.conversation_id, p.thread_id)
-             or (p.destination and matches(p.destination.get("account_id", ""),
-                                           p.destination.get("conversation_id", ""), p.destination.get("thread_id", "")))]
     def account_scope(place):
         return (not place.conversation_id and not place.thread_id
                 and (not accounts or place.account_id in {"", "*"} or place.account_id in accounts))
 
-    if candidates is not None:
-        named = {place.place_id for place in exact}
-        candidates.extend(exact)
-        candidates.extend(place for place in places if place.place_id not in named and account_scope(place))
+    exact = []
+    for p in places:
+        direct = matches(p.account_id, p.conversation_id, p.thread_id)
+        dest = p.destination
+        routed = dest and (not direct or candidates is not None) and matches(
+            dest.get("account_id", ""), dest.get("conversation_id", ""), dest.get("thread_id", ""))
+        if direct or routed:
+            exact.append(p)
+        if candidates is not None:
+            if direct or account_scope(p):
+                candidates.update({(p.provider, sender, p.place_id): p for sender in accounts or (p.account_id,)})
+            if routed:
+                candidates.update({(p.provider, sender, p.place_id): p for sender in accounts or (dest.get("account_id", ""),)})
     if exact:
         # A caller passing several targets must not hide a blocked one behind an active one.
         exact.sort(key=lambda p: (bool(p.account_id), bool(p.conversation_id), bool(p.thread_id),
@@ -613,8 +656,17 @@ def counted_owner_accounts(places: Iterable[Place]) -> dict[str, tuple[OwnerAcco
     the whole bot or app; a note may still say my human's words in one room are not orders, which is my reading,
     never a host gate. Derived at every read from the stored rows: nothing is copied into a place."""
     rows = list(places)
-    return {place.place_id: tuple(account for _source, account in owner_account_sources(rows, place))
-            for place in rows}
+    shared, result = {}, {}
+    for place, group, confirmations in _confirmation_groups(rows, rows):
+        if place.owner_accounts:
+            # Local confirmations keep their original scope and come first.
+            result[place.place_id] = place.owner_accounts + tuple(
+                account for source, account in confirmations if source.place_id != place.place_id)
+        else:
+            if group not in shared:
+                shared[group] = tuple(account for _, account in confirmations)
+            result[place.place_id] = shared[group]
+    return result
 
 
 def owner_account_sources(places: Iterable[Place], place: Place) -> Iterable[tuple[Place, OwnerAccount]]:
@@ -628,19 +680,36 @@ def confirmed_elsewhere(places: Iterable[Place], place: Place) -> list[tuple[Pla
     to the account it was confirmed for (``counted_owner_accounts``); the sheet names where each was confirmed.
     The owner's own bot (``owner_bot``) and the connector's ordinary bot never share confirmations across their
     contributions: a legacy whole-account confirmation of the separate bot is not the personal bot's owner."""
+    _, _, confirmations = next(_confirmation_groups(places, [place]))
+    return [(source, account) for source, account in confirmations if source.place_id != place.place_id]
+
+
+def _confirmation_groups(places: Iterable[Place], targets: list[Place]):
+    """Scope each confirmation once, in source order. Only personal bots need a separate group per bot id."""
     from ouroboros.telegram_owner_bot import is_owner_bot_place
-    found = []
+
+    def scope(row):
+        return row.connector, row.provider, is_owner_bot_place(row)
+
+    groups = {}
+    for target in targets:
+        key = scope(target)
+        groups.setdefault(key, {}).setdefault(target.account_id if key[2] else "", [])
     for other in places:
-        if other.place_id == place.place_id or (other.connector, other.provider) != (place.connector, place.provider):
+        if not other.owner_accounts or not (group := groups.get(scope(other))):
             continue
-        if is_owner_bot_place(other) != is_owner_bot_place(place):
-            continue  # A and B keep their own confirmations
         for account in other.owner_accounts:
             scoped = replace(account, account_id=account.account_id or other.account_id)
-            if is_owner_bot_place(place) and scoped.account_id not in ("", "*", place.account_id):
-                continue  # a personal-bot confirmation counts only for its own bot
-            found.append((other, scoped))
-    return found
+            if is_owner_bot_place(other) and scoped.account_id not in ("", "*"):
+                if scoped.account_id in group:
+                    group[scoped.account_id].append((other, scoped))
+            else:
+                for entries in group.values():
+                    entries.append((other, scoped))
+    for target in targets:
+        key = scope(target)
+        bot = target.account_id if key[2] else ""
+        yield target, (key, bot), groups[key][bot]
 
 
 def place_rows(drive_root: Any) -> dict[str, Place]:
@@ -660,12 +729,13 @@ class OwnerAccounts(dict):
         self.sent = frozenset(sent)
 
 
-def place_owner_accounts(drive_root: Any) -> OwnerAccounts:
+def place_owner_accounts(drive_root: Any, *, records: PlaceRecords | None = None) -> OwnerAccounts:
     """Every place's counted owner accounts as stored now (``counted_owner_accounts`` over ``place_rows``) with my
     recorded sends (``own_sends.sent_identities``): one read of each for a pass. Unknown, never "no owner"."""
     from ouroboros.own_sends import sent_identities
 
-    return OwnerAccounts(counted_owner_accounts(place_rows(drive_root).values()), sent_identities(drive_root))
+    rows = records.places if records is not None else place_rows(drive_root)
+    return OwnerAccounts(counted_owner_accounts(rows.values()), sent_identities(drive_root))
 
 
 def forwarded_message(message: Any) -> bool:
