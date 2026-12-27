@@ -5,13 +5,13 @@ A first create that never connects, or times out before its request is fully wri
 words went to its sender alone, and the start held its tree's Continue like a writer nobody can find. The periodic
 orphan pass settles it here, when its folder was a temporary one, from the answer its ended sender was shown, as the
 task's result retains that author input (``context_input_selection``). A missing run proves nothing and only opens this
-reading. A missing, foreign or contradictory fact, and every other failure, leave the start pending with nothing written.
+reading. A missing, foreign or contradictory fact, and every other failure, leave the start pending.
 
 That answer speaks for the first send alone, and an older build, put back since, may have sent the start again. So the
-engine that does not know the start is made to refuse it for good before anything is closed
-(``delegate_accepted.decide_unclaimed``). What such a build sent to another engine, or into a store since replaced by
-another copy, stays out of sight. That risk is accepted, never proven away: the cost stays unknown, and nothing says
-that the start never ran.
+whole retained history is read for its rows first (``delegate_pending.replays_read``). Then the engine, which does not
+know the start, is made to refuse it before anything is closed (``delegate_accepted.decide_unclaimed``). What such a
+build left no legible row of, sent to another engine or into a store since replaced by another copy, stays out of sight.
+That risk is accepted, never proven away: the cost stays unknown, and nothing says that the start never ran.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import itertools
 import json
 import logging
 import re
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros.gateways.claudexor_observation import UNSENT_CREATE_ERRORS
 from ouroboros.tool_capabilities import load_tool_call_arguments, unique_tool_fields
@@ -156,16 +156,20 @@ def _temporary(scope: Any) -> bool:
             and scope == {"kind": "project", "root": root, "ephemeral": True})
 
 
-def _original(txn: Any, key: str) -> Optional[Tuple[Dict[str, Any], int]]:
-    """``(request event, its ordinal)`` of an ordinary local start still open as its first sender left it, else None.
+def _original(txn: Any, key: str) -> Optional[Tuple[Dict[str, Any], int, bool]]:
+    """``(request event, its ordinal, whether the retained history was read back for it)`` of an ordinary local start
+    still open as its first sender left it, else None.
 
     Such a row names the store its handshake saw, no admitting store and no registered project. The builds that record
     the first, 7.11.0 and later, never send that start again, by a retry or a sweep
-    (``delegate_pending.replay_store_unproven``). One that is on record as sent again (``delegate_invocation.REPLAYED``)
-    is ruled out: its run may be at work whatever the first create met."""
+    (``delegate_pending.replay_store_unproven``). One that is on record as sent again, or as accepted by its engine
+    (``delegate_invocation.REPLAYED``), is ruled out: its run may be at work whatever the first create met. Until that
+    history was read, its record cannot show what only the journal tells of, such as a replay that an older build made
+    (``delegate_pending.replays_read``)."""
     from ouroboros.delegate_continuation import open_pending_request
     from ouroboros.delegate_engine_claims import opted_in
     from ouroboros.delegate_invocation import REPLAYED
+    from ouroboros.delegate_pending import replays_read
     from ouroboros.delegate_resume import address
     from ouroboros.execution_domain import recorded_ref
 
@@ -180,7 +184,7 @@ def _original(txn: Any, key: str) -> Optional[Tuple[Dict[str, Any], int]]:
             or request.get("store_identity_unproven") is not True
             or not all((ordinal, *(request.get(name) for name in ("event_id", "request_ref", "handshake_store_id"))))):
         return None
-    return request, ordinal
+    return request, ordinal, replays_read(txn, ordinal)
 
 
 def unsent_admits(txn: Any, event: Dict[str, Any]) -> bool:
@@ -195,7 +199,7 @@ def unsent_admits(txn: Any, event: Dict[str, Any]) -> bool:
     key, proof = str(event.get("invocation_id") or ""), event.get("unsent_proof") or {}
     if proof.get("request_event_id"):
         found = _original(txn, key)
-        return (found is not None and event.get("definite") is True and not event.get("run_id")
+        return (found is not None and found[2] and event.get("definite") is True and not event.get("run_id")
                 and found[0]["task_id"] == event.get("task_id")
                 and (found[0]["event_id"], found[1]) == (proof["request_event_id"], proof.get("request_ordinal")))
     if event.get("definite") is not True or event.get("start_sent") or event.get("pre_admission_rejected"):
@@ -278,23 +282,32 @@ def _proof(drive_root: Any, request: Dict[str, Any], ordinal: int) -> Optional[D
     return None
 
 
-def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
-                          looked: Dict[str, Any]) -> Optional[Tuple[Any, Dict[str, Any]]]:
+def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any], looked: Dict[str, Any],
+                          admitted: Optional[Callable[[], bool]] = None) -> Optional[Tuple[Any, Dict[str, Any]]]:
     """Have the engine decide a pending start whose ended sender was told that its create never arrived whole:
     ``(custody, receipt)`` of ``delegate_accepted.decide_unclaimed``, or None without that proof.
 
     ``record`` carries the start's resolved body, ``looked`` this pass's read of the store its handshake saw: a found
     command, another store or no read is a veto, and a miss is no proof. The proof is read outside every custody
-    lock. That very request must still be open when the engine is asked to refuse it, and again when its one closing
-    row lands (``unsent_admits``). Where the engine cannot decide, the start stays pending and nothing is sent."""
-    from ouroboros import store
+    lock. That very request must still be open, the pass ADMITTED and the history read, each time the engine is asked;
+    its one closing row asks for the first and the last again (``unsent_admits``). The history is asked for only here,
+    once the engine could refuse this start and no control holds it. Where the engine cannot decide, the start stays
+    pending and nothing is sent; its answer is kept (``start_lookup``), and only another release of it is asked again,
+    for each new asking would cost another read of the history. One that it accepted the start (``claim_resolution``)
+    is a veto for good, whatever a later release says; a run that a lookup finds later is still bound."""
+    from ouroboros import delegate_custody as custody, store
     from ouroboros.delegate_accepted import decide_unclaimed
+    from ouroboros.delegate_custody_reconcile import _engine_cannot_say
+    from ouroboros.delegate_pending import ask_replays
     from ouroboros.subagent_history import session_request_facts
 
-    key, body = record["invocation_id"], record["request"]
+    key, body, unread = record["invocation_id"], record["request"], False
+    serving = {"store_id": looked.get("store_id"), "engine_version": getattr(gateway, "engine_version", ""),
+               "asked": "to_decide"}
     if (looked.get("lookup") != "not_found" or any(looked.get(name) for name in _WORK) or not looked.get("store_id")
             or looked["store_id"] != record.get("handshake_store_id") or not _temporary(body.get("scope"))
-            or any(body.get(name) for name in ("_thread_id", "_use_thread", "continueFrom"))):
+            or any(body.get(name) for name in ("_thread_id", "_use_thread", "continueFrom"))
+            or serving.items() <= (record.get("start_lookup") or {}).items()):
         return None
 
     def original():
@@ -302,24 +315,41 @@ def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
             return _original(txn, key)
 
     def still():
+        nonlocal unread
         try:
-            return original() == found
+            now = original() if admitted is None or admitted() else None
+            if now is None or now[:2] != found[:2]:
+                return False
+            if unread := not now[2]:
+                ask_replays(drive_root, found[1])
+            return now[2]
         except (OSError, RuntimeError):
             return False
 
     try:
         found = original()
         if (found is None or found[0]["request_ref"] != record.get("request_ref")
-                or (proven := _proof(drive_root, *found)) is None):
+                or (proven := _proof(drive_root, *found[:2])) is None):
             return None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
         log.debug("The pending start %s keeps its unknown outcome: its answer could not be read", key, exc_info=True)
         return None
-    # The pending row's reader drops when the start was asked for, and its closing row says whose start it was.
-    return decide_unclaimed(drive_root, gateway, {**record, "requested_at": proven["occurred_at"]}, looked, still, **{
+    # A run it turns out to have keeps when the start was asked for and its row's effort, both of which the pending
+    # row's reader drops; a closing row says whose start it was.
+    asked = {**record, "requested_at": proven["occurred_at"], "row_effort": proven.get("row_effort")}
+    held, read = decide_unclaimed(drive_root, gateway, asked, looked, still, **{
         **session_request_facts(body, selected_subagent_id=record.get("selected_subagent_id", ""), task_id=record["task_id"],
                                 route=record.get("route", ""), processing=record.get("processing") or {},
                                 row_processing=record.get("row_processing")), **proven})
+    if unread:
+        return None, {**read, "reason": "start_history_unread"}
+    if held is None and read["reason"] != looked["reason"] and _engine_cannot_say(read, looked["store_id"]):
+        told = {name: read[kept] for name, kept in (("detail", "lookup_detail"), ("claim_resolution", "claim_resolution"))
+                if read.get(kept)}
+        custody.emit(drive_root, custody.START_LOOKED_UP, {
+            "run_id": "", "invocation_id": key, "task_id": record["task_id"], **serving, "reason": read["reason"],
+            "requested_at": proven["occurred_at"], **told})
+    return held, read
 
 
 __all__ = ["settle_answered_start", "unsent_admits"]

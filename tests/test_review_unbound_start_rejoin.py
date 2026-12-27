@@ -263,7 +263,7 @@ def test_a_settled_change_recovers_an_advisers_lost_ack_without_reposting(lost_r
 def claimed_review(session_wave, monkeypatch, tmp_path):
     """Use the real claim HTTP adapter with the existing review fixture's catalog and answer."""
     from ouroboros import claudexor_daemon
-    from tests.test_delegate_engine_claims import ClaimEngine
+    from tests._claim_engine_shared import ClaimEngine
 
     engine = ClaimEngine(tmp_path)
     engine.create_result = "not_received"
@@ -1052,7 +1052,7 @@ def test_recorded_review_collection_resolves_only_the_admitted_exact_claim(tmp_p
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY, observe_recorded_review_start
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.tools.review_change_custody import collect_recorded_commit_actor
-    from tests.test_delegate_engine_claims import ClaimEngine
+    from tests._claim_engine_shared import ClaimEngine
     from tests.test_review_operation_collection import SURFACE, TASK as COLLECT_TASK, _ctx
 
     token, operation = "original-invocation", "original-review-operation"
@@ -1173,7 +1173,7 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
     from ouroboros.review_session_custody import lookup_recorded_continuation_start, recover_review_start
     from ouroboros.review_state import CommitAttemptRecord, update_state
     from ouroboros.tools.review_change_custody import collect_recorded_commit_actor, repair_held_attempts
-    from tests.test_delegate_engine_claims import ClaimEngine
+    from tests._claim_engine_shared import ClaimEngine
     from tests.test_review_operation_collection import SURFACE, TASK as COLLECT_TASK, _ctx
 
     close_during_send = ending in {"closed", "plan-refused"}

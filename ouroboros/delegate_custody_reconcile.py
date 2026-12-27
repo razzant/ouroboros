@@ -707,7 +707,8 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                 continue
             outcomes.append(_recover_pending_invocation(
                 drive_root, gateway, record, deliberate_terminal=deliberate_terminal, may_read=may_read,
-                may_replay=may_replay, replay_admitted=_replay_admitted, pause_check=pause_checks.get(record["invocation_id"]),
+                may_replay=may_replay, read_admitted=_read_admitted, replay_admitted=_replay_admitted,
+                pause_check=pause_checks.get(record["invocation_id"]),
             ))
         for record in watched:
             if not _read_admitted():  # a stop mid-pass defers the rest; the owner keeps the row either way
@@ -755,7 +756,7 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
     A watcher only reads; it can record an engine decision already made, never seal a new one. Only the lanes that
     know its owner gone, Reset's after the stop and ``look_up_ended_review_starts``, pass ``settle`` to permit a
     decision: for a saved claim, or for a start that has none (``delegate_accepted.decide_unclaimed``, which asks STILL,
-    the lane's proof, once more). About a start that was only reserved they ask nothing: it is given up, or kept for whoever
+    the lane's proof, again). About a start that was only reserved they ask nothing: it is given up, or kept for whoever
     may use it. A miss keeps the owner, retry token and Pause intact. No lane re-sends or cancels;
     the existing owners of an open run still own its fate.
     """
@@ -791,7 +792,7 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
 def _recover_pending_invocation(drive_root: Any, gateway: Any,
                                 record: Dict[str, Any], *,
                                 deliberate_terminal: str = "", may_read: bool = False,
-                                may_replay: bool = True,
+                                may_replay: bool = True, read_admitted: Optional[Callable[[], bool]] = None,
                                 replay_admitted: Optional[Callable[[], bool]] = None, pause_check=None) -> Dict[str, Any]:
     """Recover the run (if any) behind an orphaned pending invocation, idempotently.
 
@@ -800,7 +801,8 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     with nothing re-sent; accepted work custody cannot bind now, an answer from a store this start
     is not for, or a typed refusal to read it keeps it pending with no replay (``NO_REPLAY``).
     Nothing found, the engine is made to refuse a start whose ended sender was told that its create
-    never arrived whole (``delegate_unsent_start``); one it cannot decide stays pending, never sent.
+    never arrived whole (``delegate_unsent_start``), while ``read_admitted`` still holds; one it
+    cannot decide stays pending, never sent.
     Otherwise, only with ``may_replay``, the stored canonical body is
     re-POSTed under the invocation's own wire key: the engine returns the ORIGINAL handle when
     the first POST was accepted, and starts fresh only when the daemon truly never saw it. Keys
@@ -858,7 +860,7 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     held, looked = recover(drive_root, gateway, record) if may_read else (None, {"reason": "", "lookup": "not_read"})
     from ouroboros.delegate_unsent_start import settle_answered_start
 
-    if held is None and (decided := settle_answered_start(drive_root, gateway, record, looked)) is not None:
+    if held is None and (decided := settle_answered_start(drive_root, gateway, record, looked, read_admitted)) is not None:
         held, looked = decided
         if held is None:
             return looked
@@ -997,7 +999,7 @@ def recovered_custody(drive_root: Any, gateway: Any, record: Dict[str, Any], run
     custody = _custody().RunCustody(
         engine_ref=engine,
         run_id=run_id, task_id=task_id, daemon_store_id=str(daemon_store_id or ""),
-        window_started_at=str(record.get("requested_at") or ""),
+        window_started_at=str(record.get("requested_at") or ""), row_effort=record.get("row_effort"),
         max_seconds=int(record.get("max_seconds") or body.get("maxSeconds") or 0),
         **plan_facts(record),
         route_id=str(record["route"] or ("peer" if peer else body.get("primaryHarness") or "")),

@@ -33,7 +33,8 @@ QUEUED_WITHOUT_RUN_ID = "queued_without_run_id"  # an entered start returned bef
 # transport call, moves it to ``entered`` and never back. No ``handoff`` (any other start, an older row) is unknown.
 HANDOFF_UNSENT, HANDOFF_ENTERED = "unsent", "entered"
 # A later START_REQUESTED of the same start is a replay's, durable before that replay may be sent
-# (``delegate_unsent_start.unsent_admits``). An older body's sweep recorded only what became of its own (``replay_outcome``).
+# (``delegate_unsent_start.unsent_admits``). An older body's sweep recorded only what became of its own, and of some sends
+# only the engine tells: it says that it accepted the start (``replay_outcome``).
 REPLAYED = "replay_requested"
 # A START that creates only through its engine's start claim records ``MODE``; the claim it saved before that create
 # (ENGINE_CLAIM, first one only, while pending) is ``CLAIM`` (``delegate_engine_claims``).
@@ -70,13 +71,16 @@ def sealed_later(record: Mapping[str, Any]) -> bool:
 
 
 def replay_outcome(event: Mapping[str, Any]) -> bool:
-    """A sweep sent this start again and its answer proved nothing: a run may be at work, in whichever store it asked."""
-    from ouroboros.delegate_custody import RECONCILED, START_FAILED
+    """A sweep sent this start again and its answer proved nothing, or the engine, asked to refuse an old start, said that it
+    had accepted it and named no run (``delegate_unsent_start``; a review's own lookup keeps only the reason, for its
+    panel's rules): a run may be at work, in whichever store was asked."""
+    from ouroboros.delegate_custody import RECONCILED, START_FAILED, START_LOOKED_UP
 
     kind, reason = event.get("type"), str(event.get("reason") or "")
     return (kind == START_FAILED and event.get("definite") is not True and reason.startswith("recovery_refused_")
             or kind == RECONCILED and (event.get("action") in ("recovery_unreachable", "recovery_pending")
-                                       or reason == "start_refusal_unproven"))
+                                       or reason == "start_refusal_unproven")
+            or kind == START_LOOKED_UP and bool(event.get("claim_resolution")))
 
 
 def operation_key(operation_id: str, slot_id: str) -> str:

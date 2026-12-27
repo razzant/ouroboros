@@ -453,7 +453,7 @@ def test_addressed_resume_of_a_queued_retry_resolves_the_logical_roots_original_
     from ouroboros.delegate_invocation import CLAIM
     from ouroboros.gateways import claudexor_start_claims as wire
     from tests._owner_pause_ended_helpers import REQUEST, _resume
-    from tests.test_delegate_engine_claims import ClaimEngine
+    from tests._claim_engine_shared import ClaimEngine
 
     _hung_first_attempt(host, monkeypatch, clock)
     engine, token = ClaimEngine(host.root), "lost-claim"

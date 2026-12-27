@@ -1,8 +1,12 @@
-"""Pending inventories use typed facts; replay and one-time legacy backfill read exact bodies."""
+"""Pending inventories use typed facts; replay and one-time legacy backfill read exact bodies. The same job reads the
+journal back for what an older build sent again."""
+import json
+
 import pytest
 
-from ouroboros import delegate_custody as custody, delegate_pending, maintenance, store
-from ouroboros import delegate_custody_current as current
+from ouroboros import delegate_custody as custody, delegate_pending, delegate_recovery, maintenance, store
+from ouroboros import delegate_custody_current as current, delegate_invocation as inv
+from ouroboros.jsonl_tail import JsonlChainSnapshot
 from ouroboros.observability import write_blob
 
 
@@ -95,6 +99,285 @@ def test_backfill_does_not_mark_a_racing_import_done(tmp_path, monkeypatch):
     assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "pending"
     assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
     assert {row["invocation_id"] for row in custody.pending_invocations(tmp_path)} == {"first", "arriving"}
+
+
+def test_backfill_leaves_a_request_that_changed_meanwhile_to_its_next_run(tmp_path, monkeypatch):
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_row("custody_open", "invocation:changing", {"request": request(tmp_path, "changing")})
+    original, raced = delegate_pending.pending_invocations, []
+    def changing(root, rows=None, **kwargs):
+        if not raced:
+            raced.append(True)
+            with store.open_store(root, write=True) as txn:
+                facts = txn.get_row("custody_open", "invocation:changing")
+                txn.put_row("custody_open", "invocation:changing", {**facts, "start_lookup": {"reason": "asked"}})
+        return original(root, rows, **kwargs)
+    monkeypatch.setattr(delegate_pending, "pending_invocations", changing)
+    assert maintenance.run_job(tmp_path, "pending_invocations") == {"state": "pending", "items": 0}
+    assert maintenance.run_job(tmp_path, "pending_invocations") == {"state": "done", "items": 1}
+    with store.open_store(tmp_path, write=False) as txn:
+        facts = txn.get_row("custody_open", "invocation:changing")
+    assert facts["start_lookup"] == {"reason": "asked"} and "request_shape" in facts["pending"][0]
+
+
+def requested(root, *identities):
+    """These starts are requested, in this order; returns the ordinal of each."""
+    assert all(custody.emit(root, custody.START_REQUESTED, request(root, identity)) for identity in identities)
+    rows = {row["invocation_id"]: row["custody_ordinal"] for row in custody.custody_rows(root)}
+    return [rows[identity] for identity in identities]
+
+
+def older(root, monkeypatch, kind, identity, **facts):
+    """An older build records this of a start and marks nothing."""
+    advance = inv.advance
+    with monkeypatch.context() as body:
+        body.setattr(inv, "advance", lambda *a: {key: fact for key, fact in advance(*a).items() if key != inv.REPLAYED})
+        assert custody.emit(root, kind, {"invocation_id": identity, "task_id": "owner", "run_id": "", **facts})
+
+
+def rotate(root, name):
+    """What the log's own rotation does to the live journal."""
+    (root / "archive").mkdir(exist_ok=True)
+    custody.event_log_path(root).rename(root / "archive" / f"events_{name}.jsonl")
+
+
+def known(root, *ordinals):
+    with store.open_store(root, write=False) as txn:
+        return [delegate_pending.replays_read(txn, ordinal) for ordinal in ordinals]
+
+
+def marked(root):
+    with store.open_store(root, write=False) as txn:
+        return {identity for identity, record in txn.set_rows(inv.INVOCATIONS).items() if record.get(inv.REPLAYED)}
+
+
+@pytest.fixture
+def reads(monkeypatch):
+    """The journal segments the job reads, by number; ``reads.on`` answers each read first."""
+    class Reads(list):
+        on = staticmethod(lambda _number: None)
+    seen, segment = Reads(), JsonlChainSnapshot.segment
+    def counted(self, index):
+        seen.append(index)
+        seen.on(len(seen))
+        return segment(self, index)
+    monkeypatch.setattr(JsonlChainSnapshot, "segment", counted)
+    return seen
+
+
+def test_one_journal_read_marks_every_open_start_an_older_build_sent_again(tmp_path, monkeypatch, reads):
+    """What the outbox still holds counts too. A read that nobody asked for opens no journal."""
+    names = ["first", "requested", "unreachable", "queued", "refused", "unproven", "parked", "only looked up", "bound", "last"]
+    ordinals = requested(tmp_path, *names)
+    older(tmp_path, monkeypatch, custody.START_REQUESTED, "requested")
+    older(tmp_path, monkeypatch, custody.RECONCILED, "unreachable", action="recovery_unreachable")
+    older(tmp_path, monkeypatch, custody.RECONCILED, "queued", action="recovery_pending")
+    older(tmp_path, monkeypatch, custody.START_FAILED, "refused", reason="recovery_refused_busy", definite=False)
+    older(tmp_path, monkeypatch, custody.RECONCILED, "unproven", action="invocation_retained", reason="start_refusal_unproven")
+    older(tmp_path, monkeypatch, custody.RECONCILED, "only looked up", action="invocation_retained", reason="accepted_start_not_found")
+    older(tmp_path, monkeypatch, custody.RECONCILED, "bound", action="recovery_unreachable")
+    assert custody.emit(tmp_path, custody.STARTED, {"invocation_id": "bound", "run_id": "run", "task_id": "owner"})
+    with monkeypatch.context() as cut:
+        cut.setattr(current, "flush_outbox", lambda _root: 0)
+        older(tmp_path, monkeypatch, custody.RECONCILED, "parked", action="recovery_unreachable")
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done" and not reads
+    assert known(tmp_path, *ordinals) == [False] * 10 and marked(tmp_path) == set()
+    delegate_pending.ask_replays(tmp_path, ordinals[5])  # one read serves every open start, and those still to come
+    delegate_pending.ask_replays(tmp_path, ordinals[0])
+    assert known(tmp_path, *ordinals) == [False] * 10
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done" and reads == [0]
+    assert known(tmp_path, *ordinals) == [True] * 10
+    assert marked(tmp_path) == {"requested", "unreachable", "queued", "refused", "unproven", "parked"}
+    delegate_pending.ask_replays(tmp_path, ordinals[3])
+    assert maintenance.run_job(tmp_path, "pending_invocations") is None and known(tmp_path, *requested(tmp_path, "new")) == [True]
+    monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", "the next server process")
+    assert known(tmp_path, *ordinals) == [False] * 10
+
+
+@pytest.mark.parametrize("lost", [None, "delegate_terminal_custody_reconciled", "delegated_runs_unreconciled",
+                                  "delegate_supervision_wait_entered"])
+def test_rows_of_every_type_are_met_and_any_lost_one_leaves_the_start_unknown(tmp_path, lost):
+    """These production types say nothing of a start. The index names no type, so a lost row may have been a replay's."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_supervision, delegate_terminal
+
+    [own] = requested(tmp_path, "own")
+    audited = {"task_id": "another", "trigger": "finalization", "audit_status": "ok", "outcomes": [], "unreconciled": []}
+    delegate_terminal._emit_audit_evidence(tmp_path, audited)
+    delegate_terminal._emit_audit_evidence(tmp_path, {**audited, "unreconciled": ["run-9"]})
+    assert delegate_supervision._emit(SimpleNamespace(drive_root=tmp_path, task_id="another"),
+                                      "delegate_supervision_wait_entered", {"run_id": "run-9", "wait_id": "wait-1"})
+    log = custody.event_log_path(tmp_path)
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    if lost:
+        assert [row["type"] for row in rows].count(lost) == 1
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows if row["type"] != lost))
+    delegate_pending.ask_replays(tmp_path, own)
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
+    assert known(tmp_path, own) == [lost is None] and marked(tmp_path) == set()
+
+
+REPLAY = {"ts": "then", "type": custody.RECONCILED, "event_id": "of 7.7.0", "invocation_id": "own", "action": "recovery_pending"}
+
+
+@pytest.mark.parametrize(("left", "colon"), [
+    (REPLAY, ": "), ({**REPLAY, "event_id": None}, ": "), ({"ts": "then", "type": custody.START_REQUESTED, "invocation_id": "own"}, ":"),
+    ({"ts": "then", "type": custody.STARTED, "run_id": "run-1", "invocation_id": "own"}, ": "),
+    ({"ts": "then", "type": custody.START_FAILED, "invocation_id": "own", "definite": False, "reason": "recovery_refused_busy"}, ":"),
+], ids=["a replay in no index", "a replay without an id", "a second request", "a run", "a refused replay"])
+def test_later_copies_of_all_that_is_owed_do_not_end_the_read_before_an_older_replay(tmp_path, monkeypatch, reads, left, colon):
+    """Two flushes that overlap append a start's request and what follows it once more, behind a row that no index knows:
+    request and answer, replay, request and answer. Nothing was recorded before that request. Builds differ in what they
+    wrote after a colon."""
+    [own] = requested(tmp_path, "own")
+    older(tmp_path, monkeypatch, custody.RECONCILED, "own", action="invocation_retained", reason="accepted_start_not_found")
+    log = custody.event_log_path(tmp_path)
+    copies = log.read_bytes()
+    assert copies.count(b"\n") == 2
+    rotate(tmp_path, 1)
+    row = {name: said for name, said in left.items() if said is not None}
+    log.write_text(json.dumps(row, separators=(",", colon)) + "\n")
+    rotate(tmp_path, 2)
+    log.write_bytes(copies)
+    delegate_pending.ask_replays(tmp_path, own)
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
+    assert marked(tmp_path) == {"own"} and reads == [2, 1, 0] and known(tmp_path, own) == [True]
+
+
+CUT = '{"ts": "then", "type": "delegate_run_%s", '
+
+
+@pytest.mark.parametrize(("cut", "holds"), [
+    (CUT % "reconciled" + '"invocation_id": "own", "act', {"after": True, "before": True}),
+    (CUT % "reconciled" + '"invocation_id": "another", "act', {"after": False, "before": False}),
+    (CUT % "started" + '"run_id": "run-1", "proj', {"after": True, "before": False}),
+    ('{"ts": "then", "type": "llm_usage", "invocation_id": "own", "co', {"after": False, "before": False}),
+    ('{"ts": "then", "type": "llm_us' + json.dumps(REPLAY), {"after": True, "before": True}),
+], ids=["it names the start", "it names another", "it names none", "of another type", "a replay behind one on its line"])
+@pytest.mark.parametrize("stands", ["after", "before"])
+def test_a_row_cut_short_is_not_taken_for_a_clean_one(tmp_path, monkeypatch, reads, stands, cut, holds):
+    """One that names no start may be about any requested before it. The read is stopped behind it and goes on later."""
+    monkeypatch.setattr(delegate_pending, "_READ_BYTES", 1)
+    log = custody.event_log_path(tmp_path)
+    log.parent.mkdir(parents=True)
+    ordinals = []
+    for number, segment in enumerate(["own", cut, "last"] if stands == "after" else ["first", cut, "own"]):
+        if segment is cut:
+            log.write_text(cut + "\n")
+        else:
+            ordinals += requested(tmp_path, segment)
+        rotate(tmp_path, number)
+    delegate_pending.ask_replays(tmp_path, ordinals[0])
+    assert maintenance.run_job(tmp_path, "pending_invocations", should_stop=lambda: len(reads) == 2)["state"] == "pending"
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done" and reads == [2, 1, 0]
+    older_start = {"first"} if stands == "before" and holds["after"] and "own" not in cut else set()
+    assert marked(tmp_path) == ({"own"} if holds[stands] else set()) | older_start
+    assert known(tmp_path, *ordinals) == [True, True]
+
+
+@pytest.mark.parametrize("again", [True, False], ids=["appended whole again", "never again"])
+@pytest.mark.parametrize("kind", ["its request", "its answer"])
+def test_an_indexed_row_cut_short_is_owed_whole(tmp_path, monkeypatch, kind, again):
+    [own] = requested(tmp_path, "own")
+    older(tmp_path, monkeypatch, custody.RECONCILED, "own", action="invocation_retained", reason="accepted_start_not_found")
+    log = custody.event_log_path(tmp_path)
+    lines = log.read_bytes().splitlines(keepends=True)
+    whole = lines[kind == "its answer"]
+    lines[kind == "its answer"] = whole[:-20] + b"\n"
+    log.write_bytes(b"".join([*lines, whole] if again else lines))
+    delegate_pending.ask_replays(tmp_path, own)
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
+    assert known(tmp_path, own) == [again] and marked(tmp_path) == set()
+
+
+def test_a_row_still_being_written_is_read_once_it_is_whole(tmp_path, reads):
+    [own] = requested(tmp_path, "own")
+    log = custody.event_log_path(tmp_path)
+    row = json.dumps(REPLAY) + "\n"
+    for end, state in ((40, "pending"), (len(row), "done")):
+        with log.open("a", encoding="utf-8") as live:
+            live.write(row[:40] if end == 40 else row[40:])
+        if end == 40:
+            delegate_pending.ask_replays(tmp_path, own)
+        assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == state
+        assert (known(tmp_path, own), marked(tmp_path)) == (([True], {"own"}) if state == "done" else ([False], set()))
+
+
+@pytest.mark.parametrize("ends", ["killed", "stopped"])
+@pytest.mark.parametrize("after", [1, 3, 5])
+def test_a_journal_read_that_was_cut_off_goes_on_from_its_kept_place(tmp_path, monkeypatch, reads, after, ends):
+    """Rows of one segment stand out of their order here, and the live log is rotated before the read goes on. The two
+    oldest segments owe nothing, for their starts have ended, and are read all the same."""
+    monkeypatch.setattr(delegate_pending, "_READ_BYTES", 1)
+    names, ordinals = [f"start {number}" for number in range(6)], []
+    for number, name in enumerate(names):
+        ordinals += requested(tmp_path, name)
+        if number < 2:
+            assert custody.emit(tmp_path, custody.START_FAILED, {"invocation_id": name, "definite": True})
+        if number == 3:
+            older(tmp_path, monkeypatch, custody.RECONCILED, "start 2", action="recovery_pending")
+        if number < 5:
+            rotate(tmp_path, number)
+    second, fourth = (tmp_path / "archive" / f"events_{number}.jsonl" for number in (2, 4))
+    second.rename(tmp_path / "aside"), fourth.rename(second), (tmp_path / "aside").rename(fourth)
+    delegate_pending.ask_replays(tmp_path, ordinals[3])
+    if ends == "killed":
+        def on(number):
+            if number == after + 1:
+                raise KeyboardInterrupt
+        reads.on = on
+        with pytest.raises(KeyboardInterrupt):
+            maintenance.run_job(tmp_path, "pending_invocations")
+        assert reads.pop() == 5 - after
+    else:
+        assert maintenance.run_job(tmp_path, "pending_invocations", should_stop=lambda: len(reads) == after)["state"] == "pending"
+    assert reads == [5, 4, 3, 2, 1, 0][:after] and known(tmp_path, *ordinals) == [False] * 6
+    reads.on = lambda _number: None
+    rotate(tmp_path, 5)
+    requested(tmp_path, "of the new log")
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
+    rest = [5, 4, 3, 2, 1, 0][after:]  # the live log had been read alone: under its new name it is read once more
+    assert reads[after:] == ([5, *rest] if after == 1 else rest)
+    assert known(tmp_path, *ordinals) == [False, False, True, True, True, True] and marked(tmp_path) == {"start 2"}
+
+
+def test_a_row_the_journal_lost_leaves_the_starts_up_to_it_unknown_and_is_looked_for_once(tmp_path, monkeypatch, reads):
+    ordinals = []
+    for number, name in enumerate(["first", "lost", "later", "last"]):
+        ordinals += requested(tmp_path, name)
+        rotate(tmp_path, number)
+    (tmp_path / "archive" / "events_1.jsonl").unlink()
+    delegate_pending.ask_replays(tmp_path, ordinals[3])
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
+    assert known(tmp_path, *ordinals) == [False, False, True, True] and reads == [2, 1, 0]
+    for generation in (delegate_recovery._PROCESS_GENERATION, "the next server process"):
+        monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", generation)
+        for ordinal in ordinals[:2]:
+            delegate_pending.ask_replays(tmp_path, ordinal)
+        assert maintenance.run_job(tmp_path, "pending_invocations") is None
+    delegate_pending.ask_replays(tmp_path, ordinals[3])
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
+    assert known(tmp_path, *ordinals) == [False, False, True, True] and reads == [2, 1, 0] * 2
+
+
+def test_a_read_that_the_next_server_process_asked_for_anew_meanwhile_proves_nothing(tmp_path, monkeypatch, reads):
+    """The child goes by the job's row alone: what it read for a replaced ask is not kept."""
+    ordinals = []
+    for number, name in enumerate(["first", "second", "third"]):
+        ordinals += requested(tmp_path, name)
+        rotate(tmp_path, number)
+    older(tmp_path, monkeypatch, custody.RECONCILED, "third", action="recovery_unreachable")
+    delegate_pending.ask_replays(tmp_path, ordinals[2])
+    def asked_again(number):
+        if number == 1:
+            monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", "the next server process")
+            delegate_pending.ask_replays(tmp_path, ordinals[2])
+    reads.on = asked_again
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "pending"
+    assert known(tmp_path, *ordinals) == [False] * 3 and marked(tmp_path) == set()
+    assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
+    assert known(tmp_path, *ordinals) == [True] * 3 and marked(tmp_path) == {"third"}
 
 
 @pytest.mark.parametrize("inline", [None, {}])
