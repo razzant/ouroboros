@@ -555,9 +555,9 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     nor a derived census's filesystem resolution of each active folder.
 
     ``admitted``: the host takes back work it accepted on this view (a saved row, a crash retry, a republished
-    occurrence, a released hold). An id with no Project then stays so for that work: one registered since, often by its
-    own next start, changes neither its chat nor its folder, and nothing is recaptured (yields ``None``, as then: a
-    retry is stamped with no model or helper mode of that room, while a setting read live by id is that room's). A
+    occurrence, a released hold). An id with no Project then stays so for that work: one registered since, often by new
+    work that it starts, changes neither its chat nor its folder, and nothing is recaptured (yields ``None``, as then:
+    a retry is stamped with no model or helper mode of that room, while a setting read live by id is that room's). A
     preparation still compares it, for it chose both without that room. ``bound``: a binding names this room, so it
     has to exist; a released hold judges the work's own binding itself.
     """

@@ -80,7 +80,7 @@ def test_bare_promotion_checks_scope_before_drive_effects(host, tmp_path, monkey
 @pytest.mark.parametrize("opened_by", ["its own start", "a person", "the host"])
 def test_sleeping_work_outlives_a_restart_after_its_id_became_a_project(host, tmp_path, monkeypatch, opened_by):  # noqa: F811
     """Work admitted under an id that no Project had: taken from its folder, or named through the task API. One is
-    registered under it later: by the work's own start in a second folder that names no Project, by a person, or by
+    registered under it later: by new work that it starts in a second folder, naming no Project, by a person, or by
     the host, which registers the shelf such work writes its notes on. Asleep through a restart, the work goes on
     from its saved point as it was admitted: its own folder, its own chat, no room."""
     from starlette.requests import Request
