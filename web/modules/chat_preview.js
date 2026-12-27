@@ -27,9 +27,8 @@
  * Project deleted where this origin hears none of these keeps its entry until one comes or the total gives it way, and
  * the same Project's rooms under another profile keep theirs. Its imports are the feed's tie rule and the words a
  * bubble draws (a host notice's line), so neither the order nor the words fork. */
-import { forwardedWords } from './chat_reply_quote.js';
 import { compareTimelineOrder, nextRevisionOrder, timelineTime } from './chat_timeline_order.js';
-import { hostRowDisplayText } from './host_notice_text.js';
+import { forwardedWords, hostRowDisplayText } from './host_notice_text.js';
 import { tx } from './i18n.js';
 
 // The record names the form, under the one key every eraser of every earlier version removes: entries are read only

@@ -9,6 +9,7 @@ import { currentLanguage, dictionaryRevision, fmt, tr, tx } from './i18n.js';
 import { formatMsgTime, selectionInside } from './chat_activity.js';
 import { attachmentViews } from './chat_attachments.js';
 import { validExcerpt } from './chat_reply_excerpt.js';
+import { forwardedWords } from './host_notice_text.js';
 import { ellipsize, fitText } from './text_fit.js';
 import { bindScrollFade, replaceScrollFade } from './scroll_fade.js';
 import { AWAY_ICON, fluentIcon } from './page_icons.js';
@@ -42,9 +43,6 @@ export const resayReplyLabel = (node) => REPLY_LABELS.get(node)?.() || false;
 /** The default author word of `role` (user, assistant, system), or '' for any other role. `options` is `tx`'s. */
 export const authorOf = (role, options = {}) => Object.hasOwn(DEFAULT_AUTHOR, role)
     ? tx(DEFAULT_AUTHOR[role], DEFAULT_AUTHOR_CODE[role], options) : '';
-/** After the owner's name over a message they forwarded: whose words stand under it (`''`: its chat named nobody). */
-export const forwardedWords = (from, options) => `· ${from ? fmt('forwarded from {name}', { name: from }, undefined, options)
-    : tr('chat.forwarded', 'forwarded', 'forwarded', options)}`;
 /** The host ref a derived question quote was built from, or null for any other quote. */
 export const derivedQuoteRaw = (node) => QUOTE_REFS.get(node) || null;
 const roomLabelOf = (ref) => (ref?.room_label_kind ? DEFAULT_ROOM_LABEL[ref.room_label_kind]() : ref?.room || '');

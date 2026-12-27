@@ -8,7 +8,7 @@
 // is mounted. A host notice says its one line, Copy keeps that line, and its raw details open from Details.
 import { escapeHtmlText as escapeHtml } from './utils.js';
 import { destroyChatMarkdown, linkify, renderChatMarkdown } from './chat_markdown.js';
-import { hostRowDisplayText, hostSentenceText, hostWords, noticeWords } from './host_notice_text.js';
+import { forwardedWords, hostRowDisplayText, hostSentenceText, hostWords, noticeWords } from './host_notice_text.js';
 import { tr, tx, withPassiveLookups } from './i18n.js';
 import { rawDetails } from './ui_primitives.js';
 import { attachmentCaption, attachmentViews, resayUnconfirmedSends } from './chat_attachments.js';
@@ -18,7 +18,7 @@ import { evidenceLinkHtml, senderLabel, stampNodeTimestamp } from './chat_activi
 import { adoptsRetainedCopy, captionRevisionKey, rowAddressStem, stampHistoryNode, stampVersion } from './chat_history_replay.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { decorateContactSource, messageTimeHtml, resayMediaChrome, resayMessageTimes } from './chat_media.js';
-import { DEFAULT_AUTHOR, DEFAULT_AUTHOR_CODE, forwardedWords } from './chat_reply_quote.js';
+import { DEFAULT_AUTHOR, DEFAULT_AUTHOR_CODE } from './chat_reply_quote.js';
 import { recordAnswerWords } from './message_actions.js';
 import { PROJECT_ROW_TYPES, decorateProjectRow, openAnswerAt, resayTerminalTime, syncSavedProjectContext } from './project_answer.js';
 import { markSwarmLabel } from './swarm_presentation.js';
