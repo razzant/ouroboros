@@ -220,7 +220,7 @@ Each quantity is one record in a style sheet; the book names its role and points
 | Role | Record |
 | --- | --- |
 | Type sizes · line heights | `--type-*` · `--line-*` (`web/ui.css`) |
-| The one large sum (what is left of the month, §5) | `--sum-size` (`web/ui.css`) |
+| The one large sum, what is left of the month | `--sum-size` (`web/ui.css`) |
 | Ink: primary, secondary, meta, disabled | `--text-primary`, `--text-secondary`, `--text-meta`, `--text-disabled` (`web/ui.css`) |
 | Spacing | `--space-*` (`web/ui.css`) |
 | Corner radii by role | `--radius-object`, `--radius-inner`, `--radius-sheet`, `--pill-radius` (`web/ui.css`) |

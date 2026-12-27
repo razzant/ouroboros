@@ -8196,11 +8196,15 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
    crimson, the day the money runs out in the owner's amber, days to come standing white and empty. A press on a day dims
    the others while its sheet is open. Below 30rem a day keeps its number and fill, and the last days are listed under them
    with their sums. */
-.costs-month { --sum-words: calc(var(--sum-size) * 5 / 12); max-width: 48rem; padding-top: var(--space-2); }
+.costs-month {
+    --sum-words: calc(var(--sum-size) * 5 / 12);  /* the words on the sum's line */
+    max-width: 48rem;
+    padding-top: var(--space-2);
+}
 .costs-month :is(p, h3) { margin: 0; }
 .costs-month-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-4); padding-inline: var(--space-1); }
 .costs-month-sum { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-3); min-height: calc(var(--sum-size) * 1.125); min-width: 0; }
-.costs-month-figure { color: var(--text-primary); font-size: var(--sum-size); line-height: 1.1; font-weight: 650; letter-spacing: -0.022em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.costs-month-figure { color: var(--text-primary); font-size: var(--sum-size); line-height: 1.1; font-weight: 600; letter-spacing: -0.022em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .costs-month:not([data-lead="available"]):not([data-elsewhere]) .costs-month-figure { font-size: var(--type-page); letter-spacing: 0; }
 .costs-month-of { color: var(--text-meta); font-size: var(--sum-words); font-weight: 600; }
 .costs-month[data-elsewhere] .costs-month-sum > .costs-number { display: none; }  /* another month's limit is not changed here */
@@ -8241,7 +8245,10 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
 button.costs-day { cursor: pointer; }
 .costs-day[data-kind="none"] { color: var(--text-disabled); }
 .costs-day[data-kind="none"] > b { font-weight: 400; }
-.costs-day[data-kind="spent"] { --fill: calc(5px + var(--share) * (100% - 30px)); background: var(--surface-tray); }
+.costs-day[data-kind="spent"] {
+    --fill: calc(5px + var(--share) * (100% - 30px));
+    background: var(--surface-tray);
+}
 .costs-day[data-kind="spent"] > b { color: var(--text-meta); font-weight: 500; }
 .costs-day[data-kind="spent"] > i { position: absolute; inset: auto 0 0; height: var(--fill); background: var(--tone-crimson-soft); }
 .costs-day[data-kind="spent"] > span { position: absolute; inset: auto auto 6px var(--space-3); white-space: nowrap; }
@@ -8306,7 +8313,11 @@ button.costs-day-row { cursor: pointer; }
     .costs-day[data-kind="spent"] > span { inset-inline-start: var(--space-2); }
 }
 @container dashboard (max-width: 30rem) {
-    .costs-month { --sum-words: 1.0625rem; gap: var(--space-3); padding-top: 0; }
+    .costs-month {
+        --sum-words: calc(var(--sum-size) * 17 / 48);
+        gap: var(--space-3);
+        padding-top: 0;
+    }
     .costs-month-head { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-1); }
     .costs-month-turns { order: -1; justify-self: stretch; justify-content: space-between; margin-bottom: var(--space-1); }
     .costs-month-name { font-size: var(--type-page); }
@@ -8319,7 +8330,7 @@ button.costs-day-row { cursor: pointer; }
     .costs-mind-glyph { grid-row: 1; align-self: start; }
     .costs-mind-sum { flex-wrap: wrap; grid-column: 2; grid-row: 2; }
     .costs-week > span { font-size: 0; }
-    .costs-week > span::before { content: attr(data-letter); font-size: var(--type-meta); }
+    .costs-week > span::before { content: attr(data-letter); font-size: var(--type-meta); line-height: var(--line-meta); }
     .costs-day { height: 46px; padding: 6px var(--space-2); border-radius: var(--radius-inner); }
     .costs-day > span { display: none; }
     .costs-day[data-kind="spent"] { --fill: calc(4px + var(--share) * (100% - 4px)); }
