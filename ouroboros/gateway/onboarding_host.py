@@ -120,10 +120,13 @@ def offer_first_restart(request: Request, access: str = "") -> Dict[str, str]:
 def first_restart_header(request: Request) -> Dict[str, str]:
     """The offer as a header, ``{}`` once it is gone: it was used, the person opened the app without it (``DELETE``),
     Access was saved again, or any work was ever queued or begun in this process."""
-    from ouroboros.gateway.settings import _work_has_begun
+    from ouroboros.gateway.settings import _has_running_agent_tasks
+    from supervisor import active_activity, queue
 
     access = getattr(getattr(getattr(request, "app", None), "state", None), "first_restart", "")
-    return {FIRST_ACCESS_HEADER: access} if access and not _work_has_begun() else {}
+    worked = _has_running_agent_tasks() or queue.QUEUE_SEQ_COUNTER_REF["value"] \
+        or active_activity.get_direct_activity_registry().begun  # finished work counts too
+    return {FIRST_ACCESS_HEADER: access} if access and not worked else {}
 
 
 async def api_onboarding_restart(request: Request) -> Response:
