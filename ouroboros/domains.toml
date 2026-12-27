@@ -855,6 +855,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/model_send_seal.py" = "D16"
 "ouroboros/mutation_attribution.py" = "D01"
 "ouroboros/nanny_pacing.py" = "D07"
+"ouroboros/net_tls.py" = "D02"  # process-shared default and extra-CA SSLContext cache
 "ouroboros/net_transport.py" = "D02"
 "ouroboros/observability.py" = "D16"
 "ouroboros/redaction.py" = "D16"  # secret redaction of stored projections: rules, walk, records

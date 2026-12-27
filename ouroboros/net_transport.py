@@ -46,6 +46,7 @@ from collections.abc import Mapping
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.loopback_http import is_loopback_base_url
+from ouroboros.net_tls import _ssl_context_cache, default_ssl_context, ssl_context_for_bundle
 
 
 class ExtraCaBundleError(RuntimeError):
@@ -58,7 +59,6 @@ class ExtraCaBundleUnreadable(ExtraCaBundleError):
 
 _EXTRA_CA_BUNDLE_KEY = "OUROBOROS_EXTRA_CA_BUNDLE"
 _merged_bundle_cache: Dict[Tuple[Any, ...], str] = {}
-_ssl_context_cache: Dict[str, Any] = {}
 
 
 def _extra_ca_path(value: Optional[str] = None):
@@ -197,26 +197,18 @@ def extra_ca_bundle() -> Optional[str]:
 
 
 def trust_ssl_context():
-    """The ``ssl.SSLContext`` over the merged bundle, or None without the setting.
+    """The process-shared ``ssl.SSLContext`` for first-party HTTP clients.
 
-    httpx deprecates a path-valued ``verify``; one context per merged bundle is
-    built here and shared by every httpx client (a context is read-only after
-    construction, so sharing across clients and threads is safe).
+    With ``OUROBOROS_EXTRA_CA_BUNDLE`` configured, returns the cached context
+    for the content-addressed merged bundle; otherwise returns
+    ``default_ssl_context()`` (shared across clients and threads).
     """
     bundle = extra_ca_bundle()
-    if bundle is None:
-        return None
-    context = _ssl_context_cache.get(bundle)
-    if context is None:
-        import ssl
-
-        context = ssl.create_default_context(cafile=bundle)
-        _ssl_context_cache[bundle] = context
-    return context
+    return default_ssl_context() if bundle is None else ssl_context_for_bundle(bundle)
 
 
 def verify_kwargs() -> Dict[str, Any]:
-    """``{"verify": <SSLContext>}`` for an httpx constructor, ``{}`` without the setting."""
+    """``{"verify": <SSLContext>}`` for an httpx constructor (merged bundle or shared default)."""
     context = trust_ssl_context()
     return {"verify": context} if context is not None else {}
 
@@ -250,6 +242,8 @@ def remote_httpx_transport(
     }
     if extra_ca:
         kwargs.update(verify_kwargs())
+    else:
+        kwargs["verify"] = default_ssl_context()
     if limits is not None:
         kwargs["limits"] = limits
     try:

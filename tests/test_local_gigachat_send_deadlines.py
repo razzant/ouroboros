@@ -208,8 +208,27 @@ def test_a_caller_without_its_own_time_waits_as_on_every_other_route_not_the_lib
         call(client, timeout=timeout)
 
     assert [(item.kind, item.timeout) for item in seen] == [
-        ("auth", phases(45.0)), ("chat", phases(45.0)), ("auth", phases(DEFAULT)), ("chat", phases(DEFAULT))]
+        ("auth", phases(45.0)), ("chat", phases(45.0)), ("chat", phases(DEFAULT))]
+    assert len(client._gigachat_clients) == 1
     assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 2
+
+
+def test_gigachat_reuses_one_cached_client_across_varying_timeouts(env, monkeypatch):
+    """Shrinking task deadlines pass different timeouts per call; GigaChat must reuse one client and token."""
+    seen = gigachat_network(monkeypatch, env)
+    client = gigachat_client(monkeypatch)
+    for timeout in (120.0, 60.0, 15.0, None):
+        call(client, timeout=timeout)
+
+    assert len(client._gigachat_clients) == 1
+    assert [(item.kind, item.timeout) for item in seen] == [
+        ("auth", phases(120.0)),
+        ("chat", phases(120.0)),
+        ("chat", phases(60.0)),
+        ("chat", phases(15.0)),
+        ("chat", phases(DEFAULT)),
+    ]
+    assert [row["state"] for row in ledger_rows(env.root)] == ["settled"] * 4
 
 
 def test_library_requests_outside_an_accounted_send_keep_their_timeout(env, monkeypatch):

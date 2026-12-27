@@ -35,26 +35,36 @@ _TEXT_JOIN = ""  # what a message's blocks are folded with (``_gigachat_text``)
 
 # True only while one accounted ``client.chat`` runs on its sender thread.
 _ACCOUNTED_SEND: contextvars.ContextVar[bool] = contextvars.ContextVar("gigachat_accounted_send", default=False)
+# Caller's effective per-send socket timeout (seconds) for the active accounted send.
+_ACCOUNTED_TIMEOUT: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "gigachat_accounted_timeout", default=None
+)
 
 
 def _bound_library_request(request: Any) -> None:
     """httpx request hook: narrow each library request of an accounted send as it starts (#572).
 
-    The library takes its socket timeout (the caller's, else every route's own) when
-    it builds its HTTP clients and sends none per request, while one
-    ``client.chat`` may make several requests: an OAuth token request, the chat
-    request and, after a 401, another token request and the same sealed bytes
-    again. Each keeps that timeout narrowed to the caller's bounds left as it
-    starts; a spent window or a Stop refuses it before its bytes. The value bounds
-    each socket wait (connect, write, every read), not a request's total wall time.
-    Requests outside an accounted send are untouched.
+    The cached library client is built once with the route's default timeout
+    and sends none per request, while one ``client.chat`` may make several
+    requests: an OAuth token request, the chat request and, after a 401,
+    another token request and the same sealed bytes again. Each takes the
+    caller's effective timeout (``_ACCOUNTED_TIMEOUT``) narrowed to the
+    caller's bounds left as it starts; a spent window or a Stop refuses it
+    before its bytes. The value bounds each socket wait (connect, write, every
+    read), not a request's total wall time. Requests outside an accounted send
+    are untouched.
     """
     if not _ACCOUNTED_SEND.get():
         return
     import httpx
 
-    request.extensions["timeout"] = physical_dispatch_timeout(
-        httpx.Timeout(**request.extensions["timeout"])).as_dict()
+    call_timeout = _ACCOUNTED_TIMEOUT.get()
+    base = (
+        httpx.Timeout(call_timeout)
+        if call_timeout is not None
+        else httpx.Timeout(**request.extensions["timeout"])
+    )
+    request.extensions["timeout"] = physical_dispatch_timeout(base).as_dict()
 
 
 def _is_model_post(request: Any) -> bool:
@@ -134,11 +144,13 @@ def gigachat_client_options(target: Dict[str, Any]) -> Dict[str, Any]:
         "scope": str(target.get("scope") or "GIGACHAT_API_PERS"),
         "verify_ssl_certs": bool(target.get("verify_ssl_certs", True)),
     }
-    from ouroboros.net_transport import extra_ca_bundle
+    from ouroboros.net_transport import extra_ca_bundle, trust_ssl_context
 
     bundle = extra_ca_bundle()
     if bundle:
         kwargs["ca_bundle_file"] = bundle
+    elif kwargs["verify_ssl_certs"]:
+        kwargs["ssl_context"] = trust_ssl_context()
     # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
     # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries
     # an authorization key and an access token before a user and password. An init argument outranks that
@@ -205,10 +217,11 @@ class _GigaChatLaneMixin:
         to the host's own ladder, re-prepared and re-measured. The SDK's 401
         refresh still repeats the sealed bytes on ordinary calls; a strict
         single send surfaces the first refusal instead.
-        A caller-supplied per-request ``timeout`` becomes part of the cache key
-        (the library takes it at construction), so the safety-supervisor timeout
-        SSOT bounds this lane too (v6.54.3); each request of a send is further
-        narrowed to the caller's absolute bounds (``_bound_library_request``)."""
+        The cached client is constructed with the route's default timeout
+        (never the library's own thirty seconds), and ``timeout`` is NOT part
+        of the cache key: per-send timeouts and caller deadlines are applied
+        on every request by ``_bound_library_request`` so shrinking task
+        deadlines reuse one client and its OAuth access token."""
         from ouroboros.credential_refusal import gigachat_effective_access_token, require_gigachat_auth
 
         require_gigachat_auth(target)  # no usable auth: refuse before a client holds the environment's instead
@@ -218,7 +231,7 @@ class _GigaChatLaneMixin:
         scope = str(target.get("scope") or "GIGACHAT_API_PERS")
         base_url = str(target.get("base_url") or "")
         verify = bool(target.get("verify_ssl_certs", True))
-        timeout = timeout_key = llm_transport_timeout_sec(timeout)  # never the library's own thirty seconds
+        default_timeout = llm_transport_timeout_sec(None)  # never the library's own thirty seconds
         from ouroboros.net_transport import extra_ca_bundle, way_out
 
         # The connection and its effective access token are part of the client's identity: an explicit field (empty
@@ -228,12 +241,12 @@ class _GigaChatLaneMixin:
         # built-in client's operator token whenever every other field matched.
         connection = str(target.get("connection") or "")
         token = gigachat_effective_access_token(target)
-        cache_key = (credentials, user, password, scope, base_url, verify, timeout_key, extra_ca_bundle(),
+        cache_key = (credentials, user, password, scope, base_url, verify, extra_ca_bundle(),
                      connection, token, way_out(target))
 
         if cache_key not in self._gigachat_clients:
             self._gigachat_clients[cache_key] = _bind_library_requests(
-                self._new_gigachat_client(target, timeout=timeout, max_retries=0))
+                self._new_gigachat_client(target, timeout=default_timeout, max_retries=0))
         return self._gigachat_clients[cache_key]
 
     @staticmethod
@@ -400,11 +413,15 @@ class _GigaChatLaneMixin:
         candidate = bound_reply_allowance(target, _physical_candidate(stamp_clock_note(payload)))
         request = _attempt_request(target, candidate, source="llm.gigachat")
 
+        effective_timeout = llm_transport_timeout_sec(timeout)
+
         def send():
             token = _ACCOUNTED_SEND.set(True)
+            timeout_token = _ACCOUNTED_TIMEOUT.set(effective_timeout)
             try:
                 return client.chat(candidate)
             finally:
+                _ACCOUNTED_TIMEOUT.reset(timeout_token)
                 _ACCOUNTED_SEND.reset(token)
 
         completion = _execute_candidate(

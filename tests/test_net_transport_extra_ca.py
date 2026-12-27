@@ -34,20 +34,72 @@ def _isolated_bundle(monkeypatch, tmp_path):
     net_transport._merged_bundle_cache.clear()
 
 
-def test_unset_setting_leaves_every_client_as_before(monkeypatch):
+def test_unset_setting_shares_default_ssl_context_and_leaves_requests_as_before(monkeypatch):
     import httpx
 
     assert net_transport.extra_ca_bundle() is None
-    assert net_transport.verify_kwargs() == {} and net_transport.requests_verify_kwargs() == {}
-    seen: dict = {}
+    assert net_transport.requests_verify_kwargs() == {}
+    default_ctx = net_transport.default_ssl_context()
+    assert isinstance(default_ctx, ssl.SSLContext)
+    assert net_transport.trust_ssl_context() is default_ctx
+    assert net_transport.verify_kwargs() == {"verify": default_ctx}
+    seen: list[dict] = []
 
     class _Transport:
         def __init__(self, **kwargs):
-            seen.update(kwargs)
+            seen.append(kwargs)
 
     monkeypatch.setattr(httpx, "HTTPTransport", _Transport)
     net_transport.remote_httpx_transport()
-    assert "verify" not in seen and "trust_env" not in seen  # httpx's own trust, the environment's certificates in it
+    net_transport.remote_httpx_transport(extra_ca=False)
+    assert seen[0]["verify"] is default_ctx and "trust_env" not in seen[0]
+    assert seen[1]["verify"] is default_ctx and "trust_env" not in seen[1]
+
+
+def test_default_ssl_context_honors_and_rotates_with_ssl_cert_file_and_dir(monkeypatch, tmp_path):
+    import os
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    base = net_transport.default_ssl_context()
+    assert net_transport.default_ssl_context() is base
+
+    first, _c1, _k1 = throwaway_ca(tmp_path / "ca1")
+    second, _c2, _k2 = throwaway_ca(tmp_path / "ca2")
+    env_ca = tmp_path / "env.pem"
+    env_ca.write_bytes(first.read_bytes())
+    monkeypatch.setenv("SSL_CERT_FILE", str(env_ca))
+    ctx_file_1 = net_transport.default_ssl_context()
+    assert ctx_file_1 is not base
+    assert net_transport.default_ssl_context() is ctx_file_1
+    assert ctx_file_1.cert_store_stats()["x509_ca"] == 1
+
+    # Replace the file under the same path with a different certificate.
+    staged = tmp_path / "staged.pem"
+    staged.write_bytes(first.read_bytes() + second.read_bytes())
+    os.replace(staged, env_ca)
+    ctx_file_2 = net_transport.default_ssl_context()
+    assert ctx_file_2 is not ctx_file_1
+    assert ctx_file_2.cert_store_stats()["x509_ca"] == 2
+
+    monkeypatch.delenv("SSL_CERT_FILE")
+    assert net_transport.default_ssl_context() is base
+
+    ca_dir = tmp_path / "capath"
+    ca_dir.mkdir()
+    monkeypatch.setenv("SSL_CERT_DIR", str(ca_dir))
+    ctx_dir_1 = net_transport.default_ssl_context()
+    assert ctx_dir_1 is not base
+    assert net_transport.default_ssl_context() is ctx_dir_1
+
+    ca_dir_2 = tmp_path / "capath2"
+    ca_dir_2.mkdir()
+    monkeypatch.setenv("SSL_CERT_DIR", str(ca_dir_2))
+    ctx_dir_2 = net_transport.default_ssl_context()
+    assert ctx_dir_2 is not ctx_dir_1
+
+    monkeypatch.delenv("SSL_CERT_DIR")
+    assert net_transport.default_ssl_context() is base
 
 
 def test_setting_merges_the_owner_file_over_certifi_and_rotates_with_its_content(monkeypatch, tmp_path):
@@ -214,6 +266,10 @@ def test_gigachat_client_receives_the_bundle_only_when_configured(monkeypatch, t
 
     _GigaChatLaneMixin._new_gigachat_client(target)
     assert "ca_bundle_file" not in seen[-1]
+    assert seen[-1]["ssl_context"] is net_transport.default_ssl_context()
+
+    _GigaChatLaneMixin._new_gigachat_client({**target, "verify_ssl_certs": False})
+    assert "ca_bundle_file" not in seen[-1] and "ssl_context" not in seen[-1]
 
     extra, _cert, _key = throwaway_ca(tmp_path)
     monkeypatch.setenv("OUROBOROS_EXTRA_CA_BUNDLE", str(extra))
@@ -305,7 +361,7 @@ def test_openrouter_ground_truth_verifies_against_the_owner_bundle(monkeypatch, 
     monkeypatch.setattr(httpx, "get", fake_get)
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     assert check_openrouter_ground_truth() == {"total_usd": 1.5, "daily_usd": 0.5}
-    assert seen["context"] is None
+    assert seen["context"] is net_transport.default_ssl_context()
 
     extra, _cert, _key = throwaway_ca(tmp_path)
     monkeypatch.setenv("OUROBOROS_EXTRA_CA_BUNDLE", str(extra))
