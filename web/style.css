@@ -1870,13 +1870,6 @@ html[data-layout="docked"] .section-place > .app-page-header:not([data-sidebar-n
         padding-inline-start: var(--space-3);
     }
 }
-/* Widgets' band holds its name alone: without the macOS band (a browser, Windows, Linux) its row is as low as the
-   name needs, where it drew no row before; in the macOS window the band is the window's height, as Circles'. */
-:root:not([data-window-chrome="integrated"])[data-layout="docked"] #page-widgets > .app-page-header[data-lead] {
-    min-height: 0;
-    padding-block: var(--page-header-padding-y) var(--space-2);
-    overflow: visible;  /* nothing scrolls sideways in a name and a return: the return's shadow stays whole */
-}
 /* One column holding a page: Back and the page's name take the row; the place's name stays for readers. */
 @container sectionplace (max-width: calc(40rem - 0.02px)) {
     html[data-layout="docked"] .section-place[data-section-view="page"] > .app-page-header:not([data-sidebar-names]) .app-page-title {
