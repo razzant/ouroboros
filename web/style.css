@@ -2426,6 +2426,7 @@ html[data-layout="stack"] .chat-find {
     display: flex;
     align-items: stretch;
     justify-content: center;
+    outline: none;
 }
 
 .onboarding-overlay-backdrop {

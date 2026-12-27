@@ -15,9 +15,9 @@ These tests pin the startup REORDERING and the single wizard host:
   `POST /api/onboarding/complete` on every host, whose first write saves the
   fresh-install `OUROBOROS_SAFETY_MODE=light` as any creating write does, while an
   ordinary save still cannot lower safety;
-* closing the setup window without saving stays non-fatal;
+* setup has no window of its own: the main window opens where it stands;
 * both setup entries follow the core they reach: an older core keeps setup in
-  its main window, Help reloads only with consent, and two missing pages give a
+  its main page, Help reloads only with consent, and two missing pages give a
   terminal notice, never a 404 or a main window without its bridge.
 """
 
@@ -27,8 +27,8 @@ import asyncio
 import contextlib
 import inspect
 import json
-import logging
 import os
+import pathlib
 import socket
 import sys
 import threading
@@ -205,13 +205,13 @@ def test_first_run_onboarding_is_presented_only_after_the_gateway_is_healthy():
         "_requested_server_port()",
         "lifecycle_thread.start()",
         "_await_server_ready(port, _shutdown_event, lifecycle_thread)",
-        "_present_first_run_onboarding(",
+        "_first_run_page(",
     ]
     positions = [src.index(marker) for marker in order]
     assert positions == sorted(positions), f"startup order drifted: {order}"
 
     # Presented against the AUTHORITATIVE bound port, and only once healthy.
-    call_at = src.index("_present_first_run_onboarding(")
+    call_at = src.index("_first_run_page(")
     call = src[call_at:call_at + 160]
     assert "onboarding_settings, at[1]" in call
     assert "headless=_headless" in call
@@ -220,160 +220,97 @@ def test_first_run_onboarding_is_presented_only_after_the_gateway_is_healthy():
     assert "_run_first_run_wizard" not in src
 
 
-def test_launcher_restart_request_is_not_charged_to_the_crash_fuse():
-    """A launcher-requested recycle (adopting first-run configuration) must be
-    handled like the agent's own code-42 restart: no crash accounting, no crash
-    backoff — otherwise four first-run saves would trip the five-crash fuse."""
-    import launcher
-
-    loop_src = inspect.getsource(launcher.agent_lifecycle_loop)
-    restart_at = loop_src.index("_agent_restart_requested.is_set()")
-    crash_at = loop_src.index("crash_times.append(now)")
-    fuse_at = loop_src.index("len(crash_times) >= MAX_CRASH_RESTARTS")
-    assert restart_at < crash_at < fuse_at
-    assert "_agent_restart_requested.clear()" in loop_src
-
-
-def test_request_agent_restart_flags_intent_then_stops_the_child(monkeypatch):
-    import launcher
-
-    stopped = []
-    monkeypatch.setattr(launcher, "stop_agent", lambda: stopped.append(True))
-    launcher._agent_restart_requested.clear()
-    try:
-        # No live agent: the flag must NOT be left armed, or the next ordinary
-        # agent exit would masquerade as a requested restart and skip the fuse.
-        monkeypatch.setattr(launcher, "_agent_proc", None)
-        launcher._request_agent_restart()
-        assert launcher._agent_restart_requested.is_set() is False
-        assert stopped == []
-
-        monkeypatch.setattr(launcher, "_agent_proc", object())
-        launcher._request_agent_restart()
-        assert launcher._agent_restart_requested.is_set() is True
-        assert stopped == [True]
-    finally:
-        launcher._agent_restart_requested.clear()
-
-
 # --------------------------------------------------------------------------
-# 2. The setup window loads the live page
+# 2. Setup stands in the main window
 # --------------------------------------------------------------------------
 
 
-def test_setup_window_loads_the_live_onboarding_page(monkeypatch):
-    from ouroboros import launcher_onboarding
+@pytest.mark.parametrize("status", [405, None, 401, 303, 500])
+@pytest.mark.parametrize("interface", ["", "none", "/srv/my-interface"])
+def test_a_core_that_serves_setup_gets_no_window_of_its_own(monkeypatch, interface, status):
+    """The answer always names a page: ``None`` ends startup, and only the dismissed two-404 notice may say it. An
+    interface of the owner's own replaces ``/``, so there the window opens the setup page itself."""
+    from ouroboros import launcher_onboarding as host
 
-    created, _fake = _install_fake_webview(monkeypatch)
-
-    opened = []
-    outcome = launcher_onboarding.present_first_run_onboarding(
-        {}, 8899, open_external_url=lambda url: opened.append(url) or {"ok": True},
-    )
-
-    assert created["url"] == "http://127.0.0.1:8899/onboarding"
-    assert created.get("html") is None
-    assert created["started"] is True
-    # Window lifecycle and external links, but no settings authority:
-    # completion is the same atomic endpoint a browser owner posts to, so a
-    # bridge method able to write settings.json would be a live authority with
-    # no caller and no audit.
-    api = created["js_api"]
-    assert callable(getattr(api, "onboarding_finished", None))
-    assert api.open_external_url("https://example.test/signin") == {"ok": True}
-    assert opened == ["https://example.test/signin"]
-    assert not hasattr(api, "save_wizard")
-    assert not hasattr(api, "claude_code_status")
-    assert not hasattr(api, "install_claude_code")
-    assert not hasattr(api, "fetch_compatible_models")
-    # Nothing was saved: a window that merely opened is not a completion.
-    assert outcome == {"saved": False, "restart_required": False}
+    created, webview = _install_fake_webview(monkeypatch, real_probe=True)
+    monkeypatch.setattr(host, "_answer", lambda *_: status)
+    face = host.first_run_page({"OUROBOROS_UI_DIR": interface}, 8899)
+    assert face is (host.SETUP_FACE if interface else host.MAIN_FACE)
+    assert face.path == ("/onboarding" if interface else "/") and not created and not webview.windows
 
 
-def test_closing_the_setup_window_without_saving_is_non_fatal(monkeypatch, caplog):
-    """Startup continues and the blocking overlay remains the owner's surface. The host that showed the window
-    says it was closed: a run that showed none (headless, an older core's own page) never reads as a close."""
-    import launcher
-    from ouroboros import launcher_onboarding
+@pytest.mark.parametrize("interface", ["none", "directory"])
+def test_an_interface_of_ones_own_is_seen_where_the_core_selects_it(monkeypatch, tmp_path, interface):
+    """Chosen by the environment alone, before any settings document exists: the launcher reads the choice the
+    server applies. Its ``/`` shows no setup, and ``/onboarding`` still does."""
+    from ouroboros import config as cfg
+    from ouroboros import launcher_onboarding as host
+    from ouroboros.gateway.router import collect_routes
+    from ouroboros.server_auth import NetworkAuthGate
+    from ouroboros.server_web import UI_OWNER_MARKER, ServedUI
 
-    _install_fake_webview(monkeypatch)  # start() returns without any bridge call
+    if interface == "directory":
+        interface = str(tmp_path / "mine")
+        (tmp_path / "mine").mkdir()
+        (tmp_path / "mine/index.html").write_text("<h1>My interface</h1>", encoding="utf-8")
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "data/settings.json")
+    monkeypatch.setattr(cfg, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(host, "_apply_settings_to_env", lambda settings: None)
+    monkeypatch.setenv("OUROBOROS_UI_DIR", interface)
+    settings, due = host.prepare_first_run_settings()
+    assert due is True
 
-    with caplog.at_level(logging.INFO, logger="launcher"):
-        assert launcher_onboarding.present_first_run_onboarding(
-            {}, 8765, open_external_url=launcher._open_external_url,
-        )["saved"] is False
-    assert "Setup was closed without saving. Launching anyway" in caplog.text
-    # The actual launcher outcome (Main vs terminal two-404 Close) is driven in test_launcher_startup_quit.py.
+    served = ServedUI(pathlib.Path(__file__).resolve().parents[1])
+    app = Starlette(routes=[Route("/", endpoint=served.index_page), *collect_routes(data_dir=tmp_path / "data"),
+                            *served.mounts()])
+    served.apply(app, settings, environ={})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with _served(NetworkAuthGate(app, served_ui=served)) as port:
+        assert host.first_run_page(settings, port) is host.SETUP_FACE
+        try:
+            with opener.open(f"http://127.0.0.1:{port}/", timeout=5) as response:
+                main = response.read().decode()
+        except urllib.error.HTTPError as exc:
+            main = exc.read().decode()
+            exc.close()
+        assert UI_OWNER_MARKER not in main
+        with opener.open(f"http://127.0.0.1:{port}/onboarding", timeout=5) as response:
+            assert "onboarding" in response.read().decode()
+    assert not cfg.SETTINGS_PATH.exists()
 
 
-def test_setup_bridge_reports_restart_required_on_completion(monkeypatch):
-    import launcher
-    from ouroboros import launcher_onboarding
-
-    def drive(created):
-        created["js_api"].onboarding_finished({"ok": True, "restart_required": True})
-
-    _created, fake = _install_fake_webview(monkeypatch, on_start=drive)
-
-    outcome = launcher_onboarding.present_first_run_onboarding(
-        {}, 8765, open_external_url=launcher._open_external_url,
-    )
-
-    assert outcome == {"saved": True, "restart_required": True}
-    assert all(window.destroyed for window in fake.windows)
-    # The launcher consumer exercises the recycle and second readiness wait in test_launcher_startup_quit.py.
-
-
-def test_macos_recovery_uses_the_live_window_and_current_gateway_after_setup(monkeypatch):
+def test_macos_recovery_uses_the_live_window_and_current_gateway(monkeypatch):
     from ouroboros import launcher_onboarding as host
 
     monkeypatch.setattr(sys, "platform", "darwin")
-    created, webview = _install_fake_webview(monkeypatch)
+    _created, webview = _install_fake_webview(monkeypatch)
     gateway, process = {"port": 8899}, object()
     read_endpoint = lambda: (gateway["port"], process) if gateway["port"] is not None else None
-    outcome = host.present_first_run_onboarding(
-        {}, 8765, open_external_url=lambda url: {"ok": True}, read_endpoint=read_endpoint,
-    )
-    setup = created["window"]
+    main = webview.create_window("Ouroboros", url="http://127.0.0.1:8899")
+    webview.start(menu=host.setup_recovery_menu(main, read_endpoint))
     assert webview.app_menu[0].title == "Help"
     assert [item.title for item in webview.app_menu[0].items] == ["Open built-in setup"], (
         "a hung web view commits no load, so the menu offers no reload that pretends to rescue one")
-    setup_action = webview.app_menu[0].items[0]
-    assert setup_action.title == "Open built-in setup"
-    setup_action.function()  # no page JavaScript or bridge receiver participates
-    assert setup.loaded_urls == ["http://127.0.0.1:8899/onboarding?builtin=1"]
-    assert outcome == {"saved": False, "restart_required": False}
+    (action,) = webview.app_menu[0].items
+    action.function()  # no page JavaScript or bridge receiver participates
+    assert main.loaded_urls == ["http://127.0.0.1:8899/onboarding?builtin=1"]
 
     gateway["port"] = 8900
-    setup_action.function()
-    assert setup.loaded_urls[-1] == "http://127.0.0.1:8900/onboarding?builtin=1"
+    action.function()
+    assert main.loaded_urls[-1] == "http://127.0.0.1:8900/onboarding?builtin=1"
     gateway["port"] = None
-    setup_action.function()
-    assert len(setup.loaded_urls) == 2, "an unavailable generation has no recovery endpoint"
+    action.function()
+    assert len(main.loaded_urls) == 2, "an unavailable generation has no recovery endpoint"
 
-    created["js_api"].onboarding_finished({"ok": True, "restart_required": True})
-    assert outcome == {"saved": True, "restart_required": True}
-    assert setup.destroyed and webview.active_window() is None
+    main.destroy()
+    webview.windows.remove(main)
     gateway["port"] = 8901
-    setup_action.function()  # retained native menu while no window exists
+    action.function()  # the retained native menu while no window exists
     failed = webview.create_window("Ouroboros — Startup Failed", html="server unavailable")
     webview.start(private_mode=False)  # retained menu, exactly like the failure path
-    assert webview.app_menu[0].items[0] is setup_action
-    setup_action.function()
-    assert not failed.loaded_urls and len(setup.loaded_urls) == 2
-    failed.destroy()
-
-    main = webview.create_window("Ouroboros", url="http://127.0.0.1:8901")
-    webview.start(menu=host.setup_recovery_menu(main, read_endpoint))
-    (main_action,) = webview.app_menu[0].items
-    assert main_action is not setup_action, "the main GUI loop replaces the old binding"
-    main_action.function()
-    assert main.loaded_urls == ["http://127.0.0.1:8901/onboarding?builtin=1"]
-    setup_action.function()
-    assert len(setup.loaded_urls) == 2
-    webview.windows.remove(main)
-    main_action.function()
-    assert len(main.loaded_urls) == 1, "a retired window is no longer a navigation target"
+    assert webview.app_menu[0].items[0] is action
+    action.function()
+    assert not failed.loaded_urls and len(main.loaded_urls) == 2, "a retired window is no longer a navigation target"
 
 
 @pytest.mark.parametrize("platform", ["win32", "linux"])
@@ -385,11 +322,10 @@ def test_recovery_adds_no_menu_chrome_on_other_platforms(monkeypatch, platform):
     assert host.setup_recovery_menu(object(), lambda: pytest.fail("must not read a port")) == []
 
 
-def test_launcher_binds_both_recovery_menus_to_its_generation_endpoint():
+def test_launcher_binds_the_recovery_menu_to_its_generation_endpoint():
     import launcher
 
     source = inspect.getsource(launcher.main)
-    assert "read_endpoint=_ready_setup_endpoint" in source
     assert "menu=setup_recovery_menu(window, _ready_setup_endpoint)" in source
 
 
@@ -467,12 +403,12 @@ def _older_core(setup_reads: list, *, main_page: bool = True, fail_first: bool =
 
 
 @pytest.mark.parametrize("core", ["current", "older", "older-without-main-page"])
-def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, caplog, core):
+def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, core):
     """#4411: a launcher can start a preserved checkout's older core, which has no /onboarding. First run then
-    opens no setup window (that core's own main window offers its setup), and Help over that main page, where
+    opens that core's own main page, which offers its setup, and Help over that main page, where
     entries may be typed but not saved, only reloads after consent. A core with neither page gets a terminal
     notice with no Help binding. A real main window's Help can still explain two 404s without navigating. A
-    current core keeps both entries as they were. Neither probe runs the older core's setup read."""
+    current core frames setup over its main page. Neither probe runs the older core's setup read."""
     from ouroboros import launcher_onboarding as host
     from ouroboros.standalone_page import window_page
 
@@ -489,17 +425,13 @@ def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, ca
         monkeypatch.setattr(host, "window_page", render_notice)
     setup_reads, attached = [], []
     app = _current_core(tmp_path) if core == "current" else _older_core(setup_reads, main_page=core == "older")
-    with _served(app) as port, caplog.at_level(logging.INFO, logger="launcher"):
+    with _served(app) as port:
         created, webview = _install_fake_webview(monkeypatch, real_probe=True)
         process = object()
         read_endpoint = lambda: (port, process)
-        outcome = host.present_first_run_onboarding({}, port, open_external_url=lambda url: {"ok": True},
-                                                    read_endpoint=read_endpoint, attach=attached.append)
+        outcome = host.first_run_page({}, port, attach=attached.append)
         first_run = dict(created)
-        if core == "current":  # that window's own Help, while it is the active one
-            webview.app_menu[0].items[0].function()
-        else:
-            assert webview.app_menu == []  # no menu was bound to a terminal notice
+        assert webview.app_menu == []  # no menu was bound to a terminal notice
         main = webview.create_window("Ouroboros", url=f"http://127.0.0.1:{port}")
         main.typed = "sk-typed-not-saved"
         (help_action,) = host.setup_recovery_menu(main, read_endpoint)[0].items
@@ -515,15 +447,12 @@ def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, ca
                 assert title == "Setup cannot open" and "web/index.html" in message and buttons == ["OK"]
                 main.answer_sheet(True)
 
-    assert outcome == (None if core == "older-without-main-page" else {"saved": False, "restart_required": False})
+    assert outcome is (None if core == "older-without-main-page" else host.MAIN_FACE)
     assert setup_reads == []
     if core == "current":
-        assert first_run["url"] == f"http://127.0.0.1:{port}/onboarding" and attached == [first_run["window"]]
-        assert first_run["window"].loaded_urls == [f"http://127.0.0.1:{port}/onboarding?builtin=1"]
+        assert first_run == {} and attached == []
         assert main.loaded_urls == [f"http://127.0.0.1:{port}/onboarding?builtin=1"] and main.dialogs == []
-        assert "Setup was closed without saving" in caplog.text
         return
-    assert "closed without saving" not in caplog.text, "no setup window was there to close"
     assert main.loaded_urls == [] and main.typed == "sk-typed-not-saved"
     if core == "older":
         assert first_run == {} and attached == []
@@ -627,8 +556,7 @@ def test_terminal_setup_notice_is_not_started_if_quit_arrives_during_render(monk
         return "setup unavailable"
 
     monkeypatch.setattr(host, "window_page", render)
-    host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
-                                      background=background)
+    assert host.first_run_page({}, 8765, stopping=stop.is_set, background=background) is host.MAIN_FACE
     assert not created and not webview.windows
 
 
@@ -719,8 +647,7 @@ def test_quit_during_terminal_notice_registration_closes_it_at_native_readiness(
     monkeypatch.setattr(webview, "create_window", create_window)
     monkeypatch.setattr(webview, "start", start)
     try:
-        assert host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
-                                                  background=background) is None
+        assert host.first_run_page({}, 8765, stopping=stop.is_set, background=background) is None
     finally:
         finish_teardown.set()
         shown_latch.set()
@@ -852,18 +779,16 @@ def test_help_loads_nothing_when_its_target_moved(monkeypatch, moved, when):
 # --------------------------------------------------------------------------
 
 
-def test_the_desktop_setup_window_cannot_write_settings_at_all(monkeypatch, tmp_path):
-    """D-8 closed: the desktop host has NO save path of its own.
+def test_an_ordinary_save_cannot_lower_safety_on_any_install(monkeypatch, tmp_path):
+    """D-8 closed: the desktop host has NO save path of its own, so nothing here is exempt.
 
-    The one deliberately preserved exception was authoring the fresh-install
-    `light` safety coverage. A fresh install now reads `light` without any writer,
+    A fresh install reads `light` without any writer,
     and the write that creates the file saves it (see
     `test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install`
-    in tests/test_onboarding_complete_endpoint.py), so the exception is gone and
+    in tests/test_onboarding_complete_endpoint.py), and
     the lowering ratchet is the ONLY rule an ordinary save sees: below `light`
     before a settings file exists, below `full` once a file omits the level."""
     from ouroboros import config as cfg
-    from ouroboros import launcher_onboarding
 
     monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
@@ -872,25 +797,6 @@ def test_the_desktop_setup_window_cannot_write_settings_at_all(monkeypatch, tmp_
     # Generic (non-owner) save of a lowering: refused on a fresh install.
     with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
         cfg.save_settings({"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10})
-    assert not (tmp_path / "settings.json").exists()
-
-    seen = {}
-
-    def drive(created):
-        api = created["js_api"]
-        seen["methods"] = [n for n in dir(api) if not n.startswith("_")]
-        api.onboarding_finished({"ok": True, "restart_required": True})
-
-    _created, _fake = _install_fake_webview(monkeypatch, on_start=drive)
-    outcome = launcher_onboarding.present_first_run_onboarding(
-        {}, 8765, open_external_url=lambda url: {"ok": False},
-    )
-
-    # Completion, the external opener and the caption tint: none of them writes settings.
-    assert seen["methods"] == ["onboarding_finished", "open_external_url", "set_native_appearance"]
-    assert outcome == {"saved": True, "restart_required": True}
-    # The window reported completion, and the LAUNCHER still wrote nothing: the
-    # bytes on disk (if any) came from the endpoint the page posted to.
     assert not (tmp_path / "settings.json").exists()
 
     # With a settings file present that omits the level, `light` is a lowering too.
@@ -905,24 +811,17 @@ def test_the_launcher_never_authors_settings_during_first_run(monkeypatch, tmp_p
     Payload validation and the refusal-writes-nothing rule now belong to the
     completion endpoint (tests/test_onboarding_complete_endpoint.py:
     `test_subscription_alone_does_not_satisfy_the_launch_gate`). What remains
-    true HERE is stronger and simpler: presenting first-run onboarding writes
-    nothing, whatever the page does."""
+    true HERE is stronger and simpler: neither choosing the page that shows
+    setup nor asking whether the first setup is still due writes anything."""
     from ouroboros import config as cfg
     from ouroboros import launcher_onboarding
 
     monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
 
-    def drive(created):
-        # Nothing on the bridge can persist, so a page that tries finds no door.
-        assert not hasattr(created["js_api"], "save_wizard")
-
-    _install_fake_webview(monkeypatch, on_start=drive)
-    outcome = launcher_onboarding.present_first_run_onboarding(
-        {}, 8765, open_external_url=lambda url: {"ok": False},
-    )
-
-    assert outcome["saved"] is False
+    created, _webview = _install_fake_webview(monkeypatch)
+    assert launcher_onboarding.first_run_page({}, 8765) is launcher_onboarding.MAIN_FACE and not created
+    assert launcher_onboarding.first_setup_due() is True
     assert not (tmp_path / "settings.json").exists()
 
 

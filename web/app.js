@@ -283,8 +283,9 @@ function mainOnScreen() {
 // Selection commits before the drawer, inert layer and arriving room finish moving. A feed may load underneath;
 // only its exposure can earn read credit. Main beside an open non-covering Project shows; a leaving one still hides it.
 function isReadExposed(page) {
-    if (state.activePage !== 'chat' || !page.isConnected || page.hidden || page.closest('[inert], [data-leaving]')) return false;
-    if (navState.mobileDrawerOpen || shellMotion.coversReading()) return false;
+    if (state.activePage !== 'chat' || !page.isConnected || page.hidden) return false;
+    // Asked before `inert`: the shell offers a read again only for a cover it was asked about (setup's makes the app inert).
+    if (shellMotion.coversReading() || navState.mobileDrawerOpen || page.closest('[inert], [data-leaving]')) return false;
     if (page !== mainChat?.page) return page === shownRoom()?.page && shellMotion.panelExposed(projectPanel);
     return projectPanel?.hidden !== false || (Boolean(navState.activeProjectId) && !roomCoversMain());
 }

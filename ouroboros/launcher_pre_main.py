@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 class PreMainClose:
-    """One captured GUI recipient for Setup's completion/handoff and the launcher's Quit.
+    """One captured GUI recipient for the setup notice's handoff and the launcher's Quit.
 
     Quit may owe its close before the backend exists. GTK is ready at before_show: its
     WebView can die before shown. Other backends first take an early Quit when shown

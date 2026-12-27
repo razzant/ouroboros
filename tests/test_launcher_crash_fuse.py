@@ -28,8 +28,7 @@ URL = "http://127.0.0.1:8765"
 
 def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoint_events=None, **real):
     """``generations``: (serves, exit code, output, then) per child; ``then`` is set before its ``wait`` returns
-    ("stop": the launcher's shutdown latch, "recycle": the launcher's own restart request). ``real``: what a test
-    puts in place of a stand-in below."""
+    ("stop": the launcher's shutdown latch). ``real``: what a test puts in place of a stand-in below."""
     import launcher
 
     repo = tmp_path / "repo"
@@ -52,8 +51,6 @@ def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoi
         def wait(self):
             if self.then == "stop":
                 launcher._shutdown_event.set()
-            elif self.then == "recycle":
-                launcher._agent_restart_requested.set()
             self.ended = True
             return self.returncode
 
@@ -66,7 +63,7 @@ def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoi
     for name, value in {
         "IS_WINDOWS": False, "DATA_DIR": tmp_path, "REPO_DIR": repo, "EMBEDDED_PYTHON": sys.executable,
         "_shutdown_event": threading.Event(), "_agent_exit_before_ready": threading.Event(),
-        "_agent_restart_requested": threading.Event(), "_agent_proc": None, "_agent_start": None,
+        "_agent_proc": None, "_agent_start": None,
         "_agent_stopping": None, "_background": SimpleNamespace(renderer=renderer, stopped=""),
         "_start_output": None, "_generation_at": None, "_external_host_result": {}, "_headless": headless,
         "_crash_fuse": fuse, "_pre_generation_cleanup": lambda: [], "automatic_launch_allowed": lambda *a: True,
@@ -145,14 +142,14 @@ def test_the_lifecycle_probes_and_publishes_the_address_its_binding_names(native
 @pytest.mark.parametrize("case", ["never served", "headless", "restarts are not crashes"])
 def test_only_a_served_desktop_servers_fifth_crash_trips_it(native_guard, tmp_path, monkeypatch, case):
     """Negative controls: a server that never served keeps main()'s Startup Failed path; a headless launcher keeps
-    its exit; exit 42 and the launcher's own recycle are no crashes, so four crashes and a quit trip nothing."""
+    its exit; exit 42, before or after its server served, is no crash, so four crashes and a quit trip nothing."""
     if case == "never served":
         generations = [(False, 3, b"ModuleNotFoundError\n", None)] * 5
     elif case == "headless":
         generations = _served_then_crash_loop()
     else:
         generations = [(True, 1, b"crash 1\n", None), (False, 42, b"update\n", None), (False, 1, b"crash 2\n", None),
-                       (True, 0, b"recycle\n", "recycle"), (False, 1, b"crash 3\n", None),
+                       (True, 42, b"restart\n", None), (False, 1, b"crash 3\n", None),
                        (False, 1, b"crash 4\n", None), (False, 0, b"quit\n", "stop")]
     launcher, fuse, spawned = _run_lifecycle(monkeypatch, tmp_path, generations, headless=case == "headless")
     assert fuse.failure is None and fuse.document(URL) == {"url": URL}
@@ -291,12 +288,11 @@ def test_winforms_shown_does_not_allow_late_webview2_init_to_restore_the_url(tmp
     assert window.loaded == ([window.html] if trip_at == "after init" else [])
 
 
-@pytest.mark.parametrize("page", ["wizard", "two 404s"])
 @pytest.mark.parametrize(("backend", "event"), [
     ("gtk", "normal close"), ("gtk", "fuse before shown"), ("gtk", "owner closed first"),
     ("winforms", "fuse before webview init"), ("winforms", "quit while queued"),
 ])
-def test_onboarding_fuse_only_replaces_the_setup_window_it_actually_closed(tmp_path, monkeypatch, page, backend, event):
+def test_onboarding_fuse_only_replaces_the_setup_notice_it_actually_closed(tmp_path, monkeypatch, backend, event):
     from ouroboros import launcher_onboarding as host
 
     fuse = CrashFuse("1.2.3", tmp_path, 120)
@@ -340,11 +336,7 @@ def test_onboarding_fuse_only_replaces_the_setup_window_it_actually_closed(tmp_p
 
     def start(**kwargs):
         [window] = windows
-        if page == "wizard":
-            assert not hasattr(window.js_api, "panic_stop") and not hasattr(window.js_api, "open_logs_folder")
-            assert window.js_api.onboarding_finished({"restart_required": True}) == "ignored"
-        else:
-            assert window.js_api is None and "Setup cannot open" in window.html
+        assert window.js_api is None and "Setup cannot open" in window.html
         if event != "normal close":
             fuse.trip(None, 5, True)
         if event == "fuse before shown":  # GTK may never report the failed view's show
@@ -379,23 +371,18 @@ def test_onboarding_fuse_only_replaces_the_setup_window_it_actually_closed(tmp_p
 
     webview.create_window, webview.start = create, start
     monkeypatch.setitem(sys.modules, "webview", webview)
-    monkeypatch.setattr(host, "_setup_page_status", lambda port: 405 if page == "wizard" else 404)
+    monkeypatch.setattr(host, "_setup_page_status", lambda port: 404)
     monkeypatch.setattr(host, "_main_page_status", lambda port: 404)
-    monkeypatch.setattr(host, "fit_to_work_area", lambda window: None)
     monkeypatch.setattr(host, "paint_room", lambda window: None)
-    monkeypatch.setattr(host, "NativeAppearance", lambda: SimpleNamespace(attach=lambda window: None))
-    result = host.present_first_run_onboarding({}, 8765, open_external_url=lambda url: {},
-                                              crash_fuse=fuse, background=background)
+    result = host.first_run_page({}, 8765, crash_fuse=fuse, background=background)
     assert not windows and len(made) == 1
     assert background._setup_notice is None
     window = made[0]
     handed_off = event in {"fuse before shown", "fuse before webview init"}
     assert native_closes == ([window] if handed_off else [])
-    assert window.loaded == []  # neither Setup document is rewritten with a different bridge
-    if page == "wizard":
-        assert window.js_api.onboarding_finished({"ok": True, "restart_required": True}) == "ignored"
-    if page == "wizard" or handed_off:
-        assert result == {"saved": False, "restart_required": False}
+    assert window.loaded == []  # the notice is not rewritten with a different bridge
+    if handed_off:
+        assert result is host.MAIN_FACE  # Main says what followed
     else:
         assert result is None  # ordinary dismissal still has no successor, even with a published fuse result
     if handed_off:
@@ -408,8 +395,7 @@ def test_setup_fuse_requires_a_native_close_owner_before_probing(tmp_path, monke
 
     monkeypatch.setattr(host, "_setup_page_status", lambda port: pytest.fail("must fail before opening Setup"))
     with pytest.raises(ValueError, match="desktop background owner"):
-        host.present_first_run_onboarding({}, 8765, open_external_url=lambda url: {},
-                                          crash_fuse=CrashFuse("1.2.3", tmp_path, 120))
+        host.first_run_page({}, 8765, crash_fuse=CrashFuse("1.2.3", tmp_path, 120))
 
 
 def test_a_server_that_never_served_trips_nothing(tmp_path):

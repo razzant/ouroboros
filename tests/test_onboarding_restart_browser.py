@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import runpy
 import threading
 import time
 
@@ -169,6 +170,70 @@ def test_a_refused_restart_says_so_and_a_page_opened_again_carries_it_out(setup_
     effective, waits, boot = _running(srv)
     assert (effective, waits, boot != born) == ("pro", False, True)
     assert _admitted_by(srv, boot), _meetings(srv.data_dir)
+
+
+# pywebview's bridge as a desktop window gives it: to the window's own page only, some time after its load.
+BRIDGE = """if (window.top === window) setTimeout(() => {
+    window.pywebview = {api: {shell_info: async () => ({source_launcher: false}), open_external_url: async () => ({ok: true})}};
+}, 400);"""
+
+
+@pytest.mark.parametrize("size", [(1100, 750), (800, 500)])
+def test_the_linux_qualification_sees_setup_begin_and_end_in_the_one_page(setup_server, tmp_path, size):  # noqa: F811
+    """``scripts/qualify_linux_appimage.py`` over the real server and page, at the desktop window's own size and at its
+    smallest; what stays unproved here is X11 and the AppImage. Setup stands over the main page with its way on in
+    view, its frame reaches the bridge only the parent has, and the frame's own message ends it: no restart, no
+    second page, no overlay."""
+    from playwright.sync_api import expect, sync_playwright
+
+    qualify = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / "scripts/qualify_linux_appimage.py"))
+    srv, out = setup_server, _out(tmp_path)
+    born, port = _empty_server(srv), int(srv.url.rsplit(":", 1)[1])
+    receiver, received, _unexpected = qualify["fixture_receiver"](tmp_path, "nonce")
+    fixture = tmp_path / "index.html"
+    fixture.write_text("", encoding="utf-8")
+    qualify["install_witness"](fixture, receiver.server_port, "nonce", tmp_path)
+
+    def carry(route):  # the disposable checkout's index.html there; the same bytes appended to the answer here
+        answer = route.fetch()
+        route.fulfill(response=answer, body=answer.text() + fixture.read_text(encoding="utf-8"))
+
+    def told(page, fact):
+        deadline = time.time() + 90
+        while not any(data.get(fact) for data in received):
+            assert time.time() < deadline, received
+            page.wait_for_timeout(100)
+        return next(data for data in received if data.get(fact))
+
+    try:
+        with sync_playwright() as pw:
+            browser, page = _browser(pw, "webkit", size=size)
+            try:
+                page.add_init_script(BRIDGE)
+                page.route(srv.url + "/", carry)
+                page.goto(srv.url + "/", wait_until="domcontentloaded", timeout=60_000)
+                qualify["assert_setup"](told(page, "setup_visible"), port)
+                expect(page.frame_locator(".onboarding-frame").locator("#next-btn")).to_be_in_viewport(ratio=1)
+                page.screenshot(path=str(out / f"desktop-first-start-{size[0]}.png"))
+                # The keyboard is setup's: no key reaches the app under it, and Escape does not end a setup that is due.
+                assert page.evaluate("document.activeElement.className") == "onboarding-frame"
+                for key in ("Escape", "Tab", "Tab", "Tab", "Shift+Tab"):
+                    page.keyboard.press(key)
+                    assert page.evaluate("""[document.querySelector('#app').inert,
+                        document.querySelector('#app').contains(document.activeElement),
+                        Boolean(document.querySelector('.onboarding-frame'))]""") == [True, False, True], key
+                receiver.receipt = qualify["complete_setup"](port, f"http://127.0.0.1:{receiver.server_port}/v1", tmp_path)
+                proof = told(page, "overlay_absent")
+                assert proof["href"] == srv.url + "/" and proof["main_visible"] is True
+                assert [bool(data.get("setup_visible")) for data in received] == [True, False]
+                assert page.evaluate("document.querySelector('#app').inert") is False
+                page.screenshot(path=str(out / f"desktop-after-setup-{size[0]}.png"))
+            finally:
+                browser.close()
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+    assert _running(srv) == ("advanced", False, born)
 
 
 @pytest.mark.parametrize("then", ["work stands in the queue", "opened without it"])
