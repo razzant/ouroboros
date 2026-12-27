@@ -119,19 +119,19 @@ license: they justify *not* imposing isolation (a change that can only ever rest
 instances), and they are explicitly NOT a 731-wide count — no claim about the full set is
 made on the strength of a 287-instance sample.
 
-**Reporting rule.** Headline = **raw Pass@1 over submitted instances** (one patch per
-task, first final answer; no manual patch repair, no audit-based re-weighting). The
-formula is unchanged by v6.75.0. What is added is honesty about the denominator:
-`grade_pro.py` classifies every instance as `pass` / `fail` / **`ungraded`** with a
-typed reason (`no_official_output`, `output_unparseable`, `no_required_tests`,
-`instance_not_in_dataset`), prints `ungraded=N/total` beside the unchanged headline,
-and writes `grade_summary.json`. An instance the official evaluator never scored is not
-a model failure. The `pass/(total−ungraded)` percentage is printed only when there ARE
-ungraded instances and is explicitly labelled **diagnostic, not leaderboard-valid** —
-it shrinks the denominator and must never be reported as the headline. Any
-retry-on-transient resampling (§3.1) is disclosed with conditions + counts
-(conditional best-of-N, not pure pass@1). `CONTAMINATION_AUDIT.md` is diagnostic-only
-and never re-weights scores.
+**Reporting rule.** Divide official passes by every task assigned to the cohort,
+including tasks with no patch or no grade. Without a matching assignment ledger,
+the cohort score is unknown; pass over submitted patches and pass over graded
+patches are diagnostics. Call the cohort score raw Pass@1 only if the records show
+no retries. A prepared-workspace capture does not establish solve history (§3.1). Keep provider
+cutoffs, infrastructure failures, absent submissions and ungraded outputs visible.
+`grade_summary.json` retains these counts and typed per-patch reasons. No manual
+patch repair or audit-based re-weighting enters this score; historical publications
+keep their originally reported denominators.
+
+If patches were submitted and the evaluator graded none, the summary keeps the
+assigned count and the reasons but leaves percentages unset. With no submissions,
+a recorded empty answer can still establish zero; an entirely unobserved run cannot.
 
 Sources: SWE-bench Pro paper <https://arxiv.org/abs/2509.16941>; official harness +
 evaluator <https://github.com/scaleapi/SWE-bench_Pro-os>; dataset
@@ -207,8 +207,17 @@ Important details:
   inspecting diagnostics.
 
 - If the official progress-bar accuracy aggregator fails or prints a misleading
-  zero, inspect per-instance output files directly. The official evaluator
-  output remains the source of truth; the local diagnostic only helps debug.
+  zero, inspect per-instance output files from that invocation. Each invocation
+  gets a new `grade_attempt-*` directory. The previous summary moves aside before
+  input loading. A new evaluation supersedes both spellings of each task in the
+  current receipt, keeping the previous receipt with the attempt. `--skip-run`
+  matches CSV verdicts and receipts with or without `instance_`, opening the exact
+  recorded output and still checking its digest, patch, model and capture attempt.
+  Duplicate receipts for the same task and prefix refuse aggregation. A complete
+  output written by the current evaluator can still
+  be scored after a nonzero evaluator exit, which the summary records. Missing or
+  partial outputs are ungraded. Identical duplicate test results count once;
+  contradictory required results leave it ungraded.
 
 - Pro tamper protection restores test files from the fix commit after applying
   the agent patch. Agent edits to test files do not count as passing fixes.
@@ -219,20 +228,21 @@ The evolutionary harness is now `e1v2/`. Its hypothesis: solving instances in
 sequence *with one self-improvement cycle between each* beats independent frozen
 runs, because learned memory and reviewed self-modifications carry forward.
 
-Scaffold defaults in the committed templates (v6.55.0, disclosed here):
-`OUROBOROS_RUNTIME_MODE=pro` (the container is a disposable jail; unchanged),
-`OUROBOROS_MAX_WORKERS=4` (was 5 — same-model subagent decomposition slots
-within one instance, aligned with the TB/GAIA templates; NOT independent
-attempts with selection), and `OUROBOROS_SAFETY_MODE=light` (the LLM safety
-pass adds cost/latency inside an isolated jail while the deterministic guards
-do the protecting; the LLM check stays for integration tools).
+The server settings come from the product's fresh-install settings, plus the
+chosen template and the driver flags. `settings_source` lists every choice with its
+reason: a committed template's own `_why`, or a neutral note for a caller's file, whose
+wording stays private. It includes the environment's helper
+depth 2 and active helper cap 3. `served_settings.json` reads back the task's
+actual local server and refuses a mismatched load-bearing setting or an open
+web tool, starter skill, provider search or MCP route. `task_receipt` records
+what the completed task itself reveals, including the used model and tool exclusions.
 Fixed-model profiles carry one canonical `api_model` actor in `OUROBOROS_SUBAGENTS`
 plus separately marked review seats on the same solve model. Thus decomposition
 cannot inherit a default Light scout, second provider family, or agent-session
-substrate even after the product's install defaults evolve. The launcher preserves
-packet delivery where the profile declares it; for a new series drop
-`"delivery": "packet"` there, so the reviewer opens files itself as in an
-ordinary install (a different review axis from the packet runs).
+substrate even after the product's install defaults evolve. An optional second Safety
+checker must match the solve model. Reviewers open files
+as in an ordinary install. Set `"delivery": "packet"` on every active API reviewer
+in the template to reproduce the historical initial-excerpts review protocol.
 The E1v2 manifest's `available_subagents` describes the current request. A
 `RESUME` row reuses a patch without rerunning its reviewer: the timeline marks
 `original_review_pool` as `unknown`. Check the original run before attributing it.
@@ -245,7 +255,10 @@ E1v2 contract:
 
 - The task repository is `/app` inside the official SWE-bench Pro image.
 - `obo-data` and `obo-repo` volumes carry Ouroboros memory and self-modified
-  source across tasks.
+  source across tasks. Pro initializes fresh state through the product's isolated
+  benchmark birth record, installs its authored settings before first boot and
+  reads those settings back before solving. A legacy volume with no such witness
+  needs to be preserved separately and replaced with fresh volumes.
 - (v6.56.0) The solve phase runs `/app` as the ACTIVE EXTERNAL WORKSPACE by
   default: the entrypoint passes `--workspace /app`, so contextual repo tools
   resolve against the task repo and the runtime records a workspace patch
@@ -259,13 +272,19 @@ E1v2 contract:
   Budget/pacing disclosure: the solve task carries
   `budget_profile = {improvement_policy: fixed, max_improvement_passes: 6, cost_hard_stop_pct: 0}`
   — NO in-task cost stop (cost milestones are informational against the start
-  snapshot); the bounds are the task deadline (`OBO_SOLVE_TIMEOUT`), the round
-  ceiling (`OUROBOROS_MAX_ROUNDS=200`, below the leaderboard-relevant 250-step
-  norms), and the per-task budget reset between instances.
-- (v6.56.0) Per-task memory defaults to an EMPTY child drive
-  (`OBO_MEMORY_MODE=empty` in the entrypoint): the measured artifact is the
-  harness on each task, not memory accreted across tasks. Stateful/evolution
-  runs export `OBO_MEMORY_MODE=shared` explicitly and disclose it.
+  snapshot); the adapter supplies the solve timeout and per-task budget. Round
+  and absolute runtime limits otherwise inherit fresh-install defaults. Set
+  and explain limits required by an historical comparison (e.g. 200 rounds and
+  six hours inherited by old settings documents). `--solve-timeout` defaults to
+  4,500 seconds and remains a separate adapter limit.
+- The entrypoint's default is `OBO_MEMORY_MODE=empty`: a task gets a folder of
+  its own, empty at the start. Its scratchpad and knowledge notes still go to
+  the data volume, and the first request of every later task on that volume
+  carries the scratchpad and the index of the notes. Tasks that share a volume
+  are therefore not independent ("Memory between tasks" in
+  `devtools/benchmarks/README.md`). In v6.81.0, the version of the published
+  run, a start read only the task's own folder. Stateful/evolution runs export
+  `OBO_MEMORY_MODE=shared` explicitly and disclose it.
 - Patch capture uses Method C: `git add -A` then `git diff --cached <base_commit>`
   with validated junk/binary filters.
 - The benchmark-only evolution steer asks for exactly one reviewed commit and a
@@ -293,10 +312,11 @@ E1v2 contract:
   instead). A current core's own boot reconciliation + supervisor auto-restart
   makes it a no-op; on agents seeded from an older core it prevents a poison-pill
   that wedges enqueue for every later task (E1v2 → E1).
-- `owner_chat_id` is seeded into `state.json` BEFORE the per-task budget reset.
-  The reset's load-modify-write creates `state.json` with only zeroed budget
-  keys on a fresh volume; seeding after it would leave `owner_chat_id` unset and
-  silently disable native post-task evolution (E1v2 would equal E0).
+- Pre-task and post-task evolution are separate opt-in experiments. They start
+  on the configured server, but their own tasks do not inherit the solve's
+  per-task tool exclusions. A pre-task cycle is followed by a fresh observation
+  before the solve. Do not claim the solve's no-web or settings receipt for an
+  evolution task, or interpret the no-web controls as shell network isolation.
 
 Stateful runs introduce failure classes that frozen baseline runs do not have.
 
@@ -314,9 +334,9 @@ Stateful runs introduce failure classes that frozen baseline runs do not have.
   forbidden with an external workspace. Verify that canonical knowledge the agent
   authors (`memory/knowledge_history.jsonl`) carries across tasks.
 
-- If task N has an infrastructure failure, restore state to the snapshot after
-  the last clean task and rerun the suffix. Keep per-task snapshots of runtime
-  data and source state.
+- Keep per-task data dumps for diagnosis. Restoring an old data volume also
+  restores its old balance. Keep the same data volume throughout a shard,
+  including every retry. A different volume has its own spending history.
 
 ### 3.1 Retry-on-transient policy (report this honestly)
 
@@ -324,10 +344,12 @@ Stateful runs introduce failure classes that frozen baseline runs do not have.
 transient rather than a genuine model failure. The accept gate is
 `ok = (patch_bytes is not None) and (patch_bytes > 0 or genuine_0b or permanent_skip)`:
 
-- a **non-empty** patch is always accepted;
+- a **non-empty** patch is accepted when the current capture is bound and the
+  solve was not classified as an infrastructure non-run; retain any provider
+  cutoff that accompanied it;
 - an **empty (0-byte)** patch is accepted as a *genuine* model failure only when
   `genuine_0b` holds — the agent actually ran (`n_events >= 2`), the provider
-  channel was healthy (`api_errors < 3`), and the run was not cut short by infra
+  channel had no reported failure and `api_errors < 3`, and the run was not cut short by infra
   (no OOM kill, no host `TIMEOUT`);
 - a **`permanent_skip`** (a known non-recoverable environment fault:
   `pyexpat_abi_mismatch` / `server_import_failed` / `pip_bootstrap_failed` /
@@ -335,11 +357,15 @@ transient rather than a genuine model failure. The accept gate is
 - **everything else** is a transient — an empty patch with API errors or too few
   events, an infra-cut run, or a task that did not execute at all (`patch_bytes`
   is None, e.g. an image-unavailable or musl env-volume skip): the
-  `obo-data`/`obo-repo` volumes are rolled back to last-good and the SAME task is
-  re-run after `--retry-wait` (default 300s), up to `--max-retries` (default 5).
+  driver restores `obo-repo` and the `memory/` tree of `obo-data` to the last
+  checkpoint, then retries after `--retry-wait` (default 300s), up to
+  `--max-retries` (default 5). Server state, task records, logs and the usage
+  store stay on the data volume. The driver reads the stopped server's
+  `state/usage.sqlite` with its journals before and after rollback. An unreadable
+  or changed total or an incomplete restore stops the shard before another solve.
 
 Two consecutive tasks exhausting their retries stop the shard (provider/infra is
-likely down). Because each retry restores memory volumes, it is a fresh sample.
+likely down). Retries share the installation's state outside the restored trees.
 
 This must be disclosed in any results write-up: it is best-of-N **conditioned on
 infrastructure-transient failures** (an empty patch with ≥3 API errors or too
@@ -429,7 +455,7 @@ renders from that profile with its own remaining budget. An unreadable profile, 
 manifest identifies a bad roster as `settings_template/invalid_subagents`; the drivers
 record a configuration refusal (`invalid_settings`) for exit 78. `auto_run.py` leaves
 the refused index eligible for resume after correction; `orchestrate_probe.py` stops
-scheduling and leaves prior aggregate files intact. Both recognize this exit before
+scheduling, and starts only in an empty `--out-dir`. Both recognize this exit before
 reading task results, while still recovering results already written before a teardown timeout.
 
 ## 4. Container And Environment Pitfalls

@@ -70,7 +70,8 @@ a clean source tree or preserve this provenance beside the Harbor output.
 
 ## Runtime State In The Container
 
-Example trial environment (`--task-review-mode required` shown; the default is `auto`):
+The container is a fresh install configured by its environment; no settings file is handed
+to it. Example (`--task-review-mode required` shown; the default is `auto`):
 
 ```text
 OUROBOROS_REPO_DIR=/opt/ouroboros-src
@@ -95,6 +96,19 @@ This means:
 ```
 
 The host `/Users/anton/Ouroboros/data` is not copied into the container.
+
+A setting reaches the container from the first of these that names it: the launcher's own
+flags and fixed benchmark values, `--agent-env`, the launch environment, the host settings
+file. A file named by `--settings-path` supplies the run's profile. The
+installation the launcher finds without being told lends only its connection, spending
+limits and API reviewers; its other choices (context mode, efforts, review-cycle cap) stay
+behind, and the container keeps a fresh install's values. The FrontierHarness preset reads
+the found file whole. A shell started by a running Ouroboros carries that server's settings
+in its environment, and the launch environment counts: `settings_source` shows it.
+
+Harbor uses built-in connections only. A saved switch can withhold a disabled connection's
+key. Named connection rows stay on the host. A model or reviewer that needs one stops the
+launch, and `--agent-env OUROBOROS_CONNECTIONS=…` is refused before Harbor can save the rows.
 
 ## Provider Secret Boundary
 
@@ -193,7 +207,9 @@ await agent.run(instruction, environment, context)
 2. checks configured provider/network reachability;
 3. resolves `/app` vs `/workspace`;
 4. ensures the workspace is a git worktree root;
-5. starts in-container Ouroboros server;
+5. starts the in-container server, waits until it is ready and compares what it serves with
+   this trial's settings; a difference the run depends on, or no answer, fails the trial
+   before any task or model call;
 6. creates an Ouroboros task through `/api/tasks`;
 7. polls `/api/tasks/<task_id>` until a final status, retrying a transient read
    failure while the server process lives (see "Infra-Failure Semantics");
@@ -255,10 +271,20 @@ name — the run is deadline-blind instead. The trial's agent metadata records
 `review_max_cycles_source` before the instruction upload. After the upload it adds
 `forwarded_settings` (`OUROBOROS_EFFORT_TASK`, `OUROBOROS_EFFORT_MIN`, and
 `OUROBOROS_EFFORT_MAX`; empty = not forwarded) and `review_pool` (each forwarded
-reviewer seat's model, effort and delivery). A Harbor `--agent-env` value takes
-precedence over a forwarded value for the same key (the run manifest lists those
-keys in `agent_env_keys`). The cap and its source are recorded separately from
-`forwarded_settings` and reflect that override.
+reviewer seat's model, effort and delivery). These describe what was sent. Beside them:
+
+- `settings_source`: every difference from a fresh install with its value and reason;
+  connection settings by name only, values outside the public vocabulary as `withheld`;
+- `server_observation`: what the container's server answered before the task, the
+  mismatches and `refuse`, the reasons a trial was stopped;
+- `task_receipt`: the model that answered and whether the tools were withheld, from the
+  task's own record; `unknown` where the record is silent.
+
+The disclosure ledger and the run manifest count them in `server_evidence`: trials observed,
+refused and not observed, one row per distinct server, and how many tasks the pinned model
+answered. The reading precedes the task, so a setting changed during it is not seen there.
+A Harbor `--agent-env` value takes precedence over a forwarded value for the same key (the
+run manifest lists those keys in `agent_env_keys`); a launcher flag keeps its own.
 The cap handed to the agent is the task's own `[agent].timeout_sec`: a job's
 `override_timeout_sec`, `max_timeout_sec` or agent timeout multiplier changes Harbor's kill but
 not that deadline (leaderboard-valid runs set none of them). See `METHODOLOGY.md` § "Dataset identity". Therefore

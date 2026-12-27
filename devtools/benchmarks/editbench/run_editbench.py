@@ -17,6 +17,13 @@ Shell/process/web/delegation tools are disabled in EVERY config so the agent
 cannot bypass the editing tool under test (e.g. sed via run_command), and
 task review / LLM safety are off so token counts measure editing work only.
 
+The server's settings are a fresh install's plus the deviations ``run_settings``
+names, each with its reason; the operator's settings file lends its connection
+and nothing else. Before the first task the launcher reads back what its server
+serves (``run_profile.observe_server``) and refuses a server that differs or
+leaves the web reachable; the manifest keeps ``settings_source`` and
+``server_observation``, and each row the task's own ``receipt``.
+
 Benchmarking the CURRENT WORKING TREE is this launcher's purpose (evaluating
 uncommitted editing-tool changes), so real runs on a dirty tree need the
 recorded ``--allow-dirty-seed`` escape; the admission gate refuses otherwise.
@@ -38,7 +45,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import os
 import pathlib
 import shutil
 import subprocess
@@ -52,23 +58,24 @@ REPO_DIR = HERE.parents[2]
 sys.path.insert(0, str(REPO_DIR))
 sys.path.insert(0, str(HERE))
 
+from devtools.benchmarks.common.launch_folder import claim_launch_folder  # noqa: E402
 from devtools.benchmarks.common.manifests import (  # noqa: E402
     admit_benchmark_run,
     finalize_run_manifest,
     model_slot_snapshot,
 )
+from devtools.benchmarks.common import run_profile  # noqa: E402
 from devtools.benchmarks.common.model_slots import (  # noqa: E402
     configured_subagents_snapshot,
     disabled_subagents_setting,
+    pin_single_model,
+    read_benchmark_settings,
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo, timestamp_run_id  # noqa: E402
 from devtools.benchmarks.common.server_runner import (  # noqa: E402
     IsolatedServer,
     _api,
-    build_isolated_settings,
-    seed_owner_state,
 )
-from ouroboros.config import SETTINGS_DEFAULTS  # noqa: E402
 from ouroboros.event_token_totals import event_token_totals  # noqa: E402
 from ouroboros.tool_call_log import CALL_SETTLED, CALL_STARTED, CALL_WAIT_ENDED, logical_calls  # noqa: E402
 from checker import grade_generic, oracle_problems  # noqa: E402
@@ -99,7 +106,11 @@ EDIT_TOOLS = ("write_file", "edit_text", "apply_patch", "edit_batch")
 
 # Disabled in EVERY config: escape hatches (shell can sed files; claude_code_edit is a
 # whole delegated agent), delegation, web, and misc heavy tools irrelevant to editing.
-BASE_DISABLED = [
+# ``with_no_web_tools`` completes the web part from the shared list, so a tool that reads a
+# page or installs a skill that does is withheld here the day the product gains it. This is
+# tool admission only: the server keeps the host's ordinary egress to reach its model, and
+# with no shell tool admitted a task has no other way to use it.
+BASE_DISABLED = run_profile.with_no_web_tools([
     "claude_code_edit",
     "run_command", "run_script", "start_service", "stop_service",
     "service_status", "service_logs", "verify_and_record",
@@ -109,7 +120,7 @@ BASE_DISABLED = [
     "analyze_screenshot", "vlm_query", "view_image", "ocr_pdf", "extract_video_frames",
     "advisory_review", "review_change", "request_deep_self_review",
     "plan_task",
-]
+]).split(",")
 
 CONFIGS: dict[str, list[str]] = {
     "write_file_only": [t for t in EDIT_TOOLS if t != "write_file"],
@@ -221,43 +232,55 @@ def _clone_working_tree(run_root: pathlib.Path) -> pathlib.Path:
     return clone
 
 
-def _seed_settings(data_root: pathlib.Path, model: str = "") -> pathlib.Path:
-    settings_path = data_root / "settings.json"
-    live = pathlib.Path.home() / "Ouroboros" / "data" / "settings.json"
-    live_cfg: dict = {}
-    if live.exists():
-        try:
-            live_cfg = json.loads(live.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            live_cfg = {}
-    effective_model = (
-        str(model or "").strip()
-        or str(live_cfg.get("OUROBOROS_MODEL") or "").strip()
-        or str(os.environ.get("OUROBOROS_MODEL") or "").strip()
-        or str(SETTINGS_DEFAULTS["OUROBOROS_MODEL"])
-    )
-    overrides = {
-        "OUROBOROS_RUNTIME_MODE": "advanced",
-        "OUROBOROS_POST_TASK_EVOLUTION": "false",
-        # Delegation is outside the measured editing surface.  Make that explicit
-        # instead of relying on disabled tool names or an empty legacy Heavy slot.
-        "OUROBOROS_MODEL": effective_model,
-        "OUROBOROS_SUBAGENTS": disabled_subagents_setting(effective_model),
-        # Keep the measurement about EDITING: no end-of-task review passes, no
-        # LLM safety calls (deterministic guards stay), no consciousness lane.
-        "OUROBOROS_TASK_REVIEW_MODE": "off",
-        "OUROBOROS_SAFETY_MODE": "off",
+NO_WEB_REASON = "an EditBench task is a closed file edit: nothing may reach it from the web"
+_EDITING_ONLY = "token and round counts measure the editing work alone"
+
+
+def _connection_source() -> dict:
+    """The operator's settings file. It lends its connection; its saved choices are another installation's."""
+    try:
+        return read_benchmark_settings(pathlib.Path.home() / "Ouroboros" / "data" / "settings.json")
+    except (OSError, ValueError):
+        return {}
+
+
+def run_settings(model: str = "", source: dict | None = None) -> tuple[dict, dict]:
+    """The settings document of a run and its ``settings_source`` record.
+
+    A fresh install plus EditBench's own deviations, each with its reason. Without ``model`` the
+    Main model is the one a fresh install proposes for the lent connection."""
+    source = _connection_source() if source is None else source
+    choices: dict = {
+        "OUROBOROS_TASK_REVIEW_MODE": ("off", f"{_EDITING_ONLY}: no result-review pass"),
+        "OUROBOROS_SAFETY_MODE": ("off", f"{_EDITING_ONLY}: no LLM safety call (deterministic guards stay)"),
+        **run_profile.no_web_deviations(NO_WEB_REASON),
     }
+    # The name the run's server will use: without ``model`` the proposal for this connection, and with a
+    # single provider's own key that provider's spelling, which the server gives to Main alone.
+    main = run_profile.resolved_main_model(model, source, choices)
     if model:
-        # Pin the WHOLE main lane, fallbacks included — otherwise a transient
-        # failure silently retries on the live fallback model and contaminates
-        # the per-model comparison.
-        overrides["OUROBOROS_MODEL_FALLBACKS"] = model
-    cfg = build_isolated_settings(live_cfg, **overrides)
-    cfg.setdefault("TOTAL_BUDGET", 50.0)
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    return settings_path
+        # Every role, fallbacks included: a transient failure must not retry on another model
+        # and contaminate the per-model comparison.
+        pinned: dict = {}
+        pin_single_model(main, target=pinned)
+        choices.update({key: (value, "one measured model in every role (--model)") for key, value in pinned.items()})
+    # Delegation is outside the measured editing surface; the roster only records the measured model.
+    choices["OUROBOROS_SUBAGENTS"] = (
+        disabled_subagents_setting(main), "one model does every edit: delegation is off and the roster records that model")
+    return run_profile.fresh_settings({**choices, **run_profile.connection_choices(source, choices)})
+
+
+def _seed_settings(data_root: pathlib.Path, model: str = "", *, document: dict | None = None) -> pathlib.Path:
+    """Write the run's settings where the server reads them, readable by its owner alone."""
+    return run_profile.write_private_settings(
+        data_root / "settings.json", run_settings(model)[0] if document is None else document)
+
+
+def _refuse(final: dict, stage: str, reason: str, **facts) -> int:
+    final.update({"outcome": "refused", "exit_code": 3,
+                  "refusal": {"stage": stage, "reason": reason, "exit_code": 3, **facts}})
+    _log(f"REFUSED {stage}: {reason}")
+    return 3
 
 
 def _make_workspace(run_root: pathlib.Path, name: str, src: pathlib.Path) -> pathlib.Path:
@@ -280,6 +303,7 @@ def _submit(server: IsolatedServer, prompt: str, workspace: pathlib.Path, disabl
         "workspace_root": str(workspace),
         "workspace_mode": "external",
         "disabled_tools": disabled,
+        "allowed_resources": {"web": False, "network": False},
         "metadata": {
             "source": "editbench",
             "delegation_role": "root",
@@ -384,7 +408,7 @@ def _mine_metrics(data_root: pathlib.Path, task_id: str) -> dict:
 
 
 def _one_run(server: IsolatedServer, run_root: pathlib.Path, data_root: pathlib.Path,
-             task_name: str, config: str, idx: int, task_timeout: int) -> dict:
+             task_name: str, config: str, idx: int, task_timeout: int, model: str = "") -> dict:
     task = TASKS[task_name]
     name = f"{task_name}.{config}_{idx}"
     ws = _make_workspace(run_root, name, task["workspace"])
@@ -416,6 +440,8 @@ def _one_run(server: IsolatedServer, run_root: pathlib.Path, data_root: pathlib.
         "files_total": graded["files_total"],
         "behavior_ok": graded["behavior"].get("ok", False),
         "grade": graded,
+        # What the task's own record proves: the model that answered and that the tools were withheld.
+        "receipt": run_profile.task_receipt(result, model=model, withheld_tools=disabled, no_web=True),
         **metrics,
     }
     _log(
@@ -452,9 +478,12 @@ def _summarize(rows: list[dict]) -> dict:
         for total in combined_tokens.values():
             if total["known_count"] and not (total["unknown_count"] or total["legacy_zero_count"]):
                 total["total"] = total["known_total"]
+        provider_outcomes = Counter((r.get("receipt") or {}).get("provider_failure", "unknown") for r in sub)
         by_config[f"{task_name}/{config}"] = {
             "runs": n,
             "pass_rate": round(sum(1 for r in sub if r["pass"]) / n, 2),
+            "provider_outcome_unknown": provider_outcomes.pop("unknown", 0),
+            "provider_failures": {cause: count for cause, count in provider_outcomes.items() if cause},
             "avg_files_matched": round(sum(r["files_matched"] for r in sub) / n, 1),
             "avg_wall_sec": round(sum(r["wall_sec"] for r in sub) / n, 1),
             "avg_prompt_tokens": average_tokens(sub, "prompt_tokens"),
@@ -476,7 +505,8 @@ def main() -> int:
     ap.add_argument("--task-timeout", type=int, default=900)
     ap.add_argument("--model", default="", help="pin the main model lane (and its fallbacks), e.g. google/gemini-3.6-flash")
     ap.add_argument("--parallel", type=int, default=1, help="concurrent tasks on the isolated server")
-    ap.add_argument("--out", default="", help="results dir (default: <run_root>/results; must be outside the repo)")
+    ap.add_argument("--out", default="", help="results dir outside the repo; one that exists is left as it is and gets a subfolder "
+                         "for this launch (default: <run_root>/results)")
     ap.add_argument("--keep", action="store_true", help="keep the temp run root")
     ap.add_argument(
         "--allow-dirty-seed",
@@ -508,16 +538,18 @@ def main() -> int:
             task_configs = TASKS[task_name]["configs"]
         jobs.extend((task_name, config, idx) for config in task_configs for idx in range(1, args.runs + 1))
 
-    # DERIVE the run root, do not CREATE it: admission is the outer boundary, so a
-    # seed-gate refusal must leave no filesystem footprint (DEVELOPMENT's
-    # admission-as-outer-boundary rule). timestamp_run_id's pid+counter suffix is
-    # what keeps two runs started in the same second apart; the atomic manifest
-    # write below creates the tree.
+    # DERIVE the run root, do not fill it: admission is the outer boundary, so a seed-gate
+    # refusal leaves only this launch's results folder and its manifest (DEVELOPMENT's
+    # admission-as-outer-boundary rule). timestamp_run_id's pid+counter suffix is what
+    # keeps two runs started in the same second apart.
     run_root = pathlib.Path(tempfile.gettempdir()) / timestamp_run_id("editbench")
     data_root = run_root / "data"
     out_dir = pathlib.Path(args.out).expanduser() if args.out else run_root / "results"
     out_dir = assert_outside_repo(out_dir, REPO_DIR)
     _log(f"run root: {run_root}")
+    requested_out, out_dir = out_dir, claim_launch_folder(out_dir)
+    if out_dir != requested_out:
+        _log(f"{requested_out} already exists and is left as it is; this launch is in {out_dir}")
 
     # Admission is the outermost refusal point: nothing above spends money or binds ports,
     # so a refused run leaves out_dir holding only the persisted refusal manifest. Editbench
@@ -535,10 +567,11 @@ def main() -> int:
         output_paths={"results": str(out_dir)},
         extra={
             "outcome": "started",
+            "requested_out_dir": str(requested_out),
             "tasks": task_names,
             "configs": args.configs,
             "runs_per_config": args.runs,
-            "model_pin": args.model or "(live settings default)",
+            "model_pin": args.model or "(a fresh install's proposal for the lent connection)",
             "parallel": args.parallel,
         },
     )
@@ -564,38 +597,64 @@ def main() -> int:
         # its runs.json rows were measured on.
         manifest["workloads"] = workloads
         final.checkpoint("fixtures_validated")
-        data_root.mkdir(parents=True)
         clone = _clone_working_tree(run_root)
-        settings_path = _seed_settings(data_root, model=args.model)
+        document, settings_record = run_settings(args.model)
+        measured = document["OUROBOROS_MODEL"] if args.model else ""  # the name its server uses for --model
+        record = manifest.setdefault("extra", {})
+        record["settings_source"] = settings_record
+        if run_profile.subscription_models(document):
+            return _refuse(final, "settings", "a subscription model runs only on the installation that holds its accounts")
+        record["own_server"] = {"data_root": run_profile.claim_data_root(data_root, fresh=True)}
+        settings_path = _seed_settings(data_root, document=document)
         manifest["model_slots"] = model_slot_snapshot(settings_path, env_overrides=False)
         manifest["available_subagents"] = configured_subagents_snapshot(
             settings_path,
             env_overrides=False,
         )
         if args.model:
-            _log(f"main model lane pinned to {args.model}")
-        seed_owner_state(data_root)
+            _log(f"main model lane pinned to {measured}")
         from supervisor import state as sstate
 
         (data_root / sstate.ISOLATED_BENCHMARK_SENTINEL).write_text("isolated benchmark data root\n", encoding="utf-8")
 
         rows: list[dict] = []
-        server = IsolatedServer(clone, data_root, settings_path)
+        server = IsolatedServer(clone, data_root, settings_path, settings_authoritative_env=True)
+        served_first: dict = {}  # the settings as served: compared in memory with the last reading, never recorded
+        served_last: dict = {}
+
+        def observed(raw: dict) -> dict:
+            return run_profile.observe_server(
+                server.base_url, expected=run_profile.expected_values(document),
+                chosen=settings_record["deviations"], data_root=data_root, no_web=BASE_DISABLED, raw=raw)
+
         try:
             _log(f"starting isolated server on {server.base_url} …")
             server.start(ready_timeout=240)
+            # Before the first task spends anything: the server this run started serves the
+            # profile above, on this run's data root, with every web route shut.
+            seen = record["server_observation"] = observed(served_first)
+            if seen["refuse"]:
+                return _refuse(final, "server_observation", "the run's server does not serve its profile",
+                               refuse=seen["refuse"])
             _log(f"{len(jobs)} runs queued")
             if args.parallel <= 1:
                 for task_name, config, idx in jobs:
-                    rows.append(_one_run(server, run_root, data_root, task_name, config, idx, args.task_timeout))
+                    rows.append(_one_run(server, run_root, data_root, task_name, config, idx, args.task_timeout,
+                                         measured))
                     (out_dir / "runs.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
-                    futures = {pool.submit(_one_run, server, run_root, data_root, task_name, config, idx, args.task_timeout): (task_name, config, idx)
+                    futures = {pool.submit(_one_run, server, run_root, data_root, task_name, config, idx, args.task_timeout,
+                                           measured): (task_name, config, idx)
                                for task_name, config, idx in jobs}
                     for fut in concurrent.futures.as_completed(futures):
                         rows.append(fut.result())
                         (out_dir / "runs.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+            # Settings can move while tasks run; the report says so instead of assuming they did not.
+            again = observed(served_last)
+            record["server_observation_at_end"] = {
+                "available": again["available"], "mismatches": again["mismatches"],
+                "changed": run_profile.settings_changed(served_first, served_last)}
         finally:
             teardown_unconfirmed = server.stop()
 

@@ -2,8 +2,8 @@
 
 Part of the multi-harness GAIA comparison rig (sibling of ``claude_code_solver``).
 Codex is OpenAI-lane (model-locked to OpenAI providers in practice); default model
-is gpt-5.5. Auth via OPENAI_API_KEY injected from env / ``data/settings.json`` /
-``~/file1.txt`` (never logged).
+is gpt-5.5. Use the HTTP override for a direct OpenAI API key and leave
+client-managed authentication on its own transport.
 
 Driver self-test:  python3.11 codex_solver.py "What is 7 times 8?"
 """
@@ -23,18 +23,20 @@ if str(pathlib.Path(__file__).resolve().parents[4]) not in sys.path:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[4]))
 
 from devtools.benchmarks.gaia.inspect_solver.claude_code_solver import _extract_final_answer  # noqa: E402
+from devtools.benchmarks.gaia.inspect_solver.harness_auth import OPENAI_HTTP_BASE, prepare_api_key  # noqa: E402
 from devtools.benchmarks.gaia.inspect_solver.ouroboros_solver import (  # noqa: E402
     _attachment_paths_from_state,
-    _ensure_gaia_run_root,
     _state_prompt,
+    new_attempt_dir,
 )
-from devtools.benchmarks.common.run_roots import run_root  # noqa: E402
 from devtools.benchmarks.gaia.inspect_solver import (  # noqa: E402
     GAIA_ANTI_LEAK_INSTRUCTION,
     GAIA_EPISTEMIC_INSTRUCTION,
     GAIA_FORMAT_INSTRUCTION,
+    invoke_harness,
+    trace_metadata,
+    write_trace,
 )
-from devtools.benchmarks.gaia.bwrap_isolate import wrap as _bwrap_wrap  # noqa: E402
 
 try:
     from inspect_ai.solver import Generate, TaskState, solver
@@ -44,27 +46,6 @@ except Exception:  # pragma: no cover
 
     def solver(fn):  # type: ignore
         return fn
-
-
-def _resolve_openai_key() -> str:
-    key = os.environ.get("OPENAI_API_KEY")
-    if key:
-        return key
-    repo = pathlib.Path(__file__).resolve().parents[4]
-    try:
-        s = json.loads((repo.parent / "data" / "settings.json").read_text(encoding="utf-8"))
-        for k in ("OPENAI_API_KEY", "openai_api_key"):
-            if s.get(k):
-                return str(s[k])
-    except Exception:
-        pass
-    try:
-        for line in (pathlib.Path.home() / "file1.txt").read_text(encoding="utf-8").splitlines():
-            if line.strip().lower().startswith("openai:"):
-                return line.split(":", 1)[1].strip()
-    except Exception:
-        pass
-    return ""
 
 
 def run_codex(
@@ -111,10 +92,14 @@ def run_codex(
     # This is transport-only: identical endpoint (api.openai.com), model, and direct
     # OpenAI routing — it does not align/relocate the endpoint. Disable via
     # GAIA_CODEX_HTTP_PROVIDER=0 if a future codex build fixes WS API-key auth.
-    if os.environ.get("GAIA_CODEX_HTTP_PROVIDER", "1") != "0":
+    env = dict(os.environ)
+    use_http = env.get("GAIA_CODEX_HTTP_PROVIDER", "1") != "0" and not env.get("CODEX_API_KEY", "").strip()
+    if use_http and (refusal := prepare_api_key(env, "openai", fixed_endpoint=True)):
+        return refusal
+    if use_http and env.get("OPENAI_API_KEY", "").strip():
         cmd[3:3] = [
             "-c", 'model_providers.openai_http.name="OpenAI HTTP"',
-            "-c", 'model_providers.openai_http.base_url="https://api.openai.com/v1"',
+            "-c", f'model_providers.openai_http.base_url="{OPENAI_HTTP_BASE}"',
             "-c", 'model_providers.openai_http.env_key="OPENAI_API_KEY"',
             "-c", 'model_providers.openai_http.wire_api="responses"',
             "-c", 'model_provider="openai_http"',
@@ -123,27 +108,14 @@ def run_codex(
         cmd[2:2] = ["-c", f"model_reasoning_effort={effort}"]  # override config.toml default
     if model:
         cmd[2:2] = ["--model", model]  # insert before the prompt is fine; codex parses flags anywhere
-    env = dict(os.environ)
-    key = _resolve_openai_key()
-    if key:
-        env["OPENAI_API_KEY"] = key
 
-    try:
-        proc = subprocess.run(
-            _bwrap_wrap(cmd), capture_output=True, text=True, timeout=timeout_sec,
-            cwd=str(work), env=env, stdin=subprocess.DEVNULL,  # DEVNULL: codex exec else waits on stdin
-        )
-    except subprocess.TimeoutExpired as exc:
-        return {"final_answer": "", "returncode": -1, "raw": "", "stderr_tail": f"TIMEOUT: {str(exc)[:300]}"}
-    except Exception as exc:  # noqa: BLE001
-        return {"final_answer": "", "returncode": -1, "raw": "", "stderr_tail": f"SPAWN ERROR: {type(exc).__name__}: {str(exc)[:300]}"}
+    # Without DEVNULL codex exec waits on stdin.
+    proc = invoke_harness(cmd, timeout=timeout_sec, cwd=str(work), env=env, stdin=subprocess.DEVNULL)
+    if isinstance(proc, dict):
+        return proc
 
-    if trace_path is not None and proc.stdout:
-        try:  # pure JSONL event dump for audit_leakage
-            trace_path.parent.mkdir(parents=True, exist_ok=True)
-            trace_path.write_text(proc.stdout, encoding="utf-8")
-        except Exception:
-            pass
+    # pure JSONL event dump for audit_leakage
+    trace_sha256 = write_trace(trace_path, proc.stdout) if trace_path is not None and proc.stdout else ""
     result_text = ""
     try:
         if last_msg.exists():
@@ -156,6 +128,7 @@ def run_codex(
         "final_answer": _extract_final_answer(result_text),
         "returncode": proc.returncode,
         "raw": result_text[:4000],
+        "trace_sha256": trace_sha256,
         "effort": effort,
         "stderr_tail": (proc.stderr or "")[-2000:],
     }
@@ -165,13 +138,8 @@ def run_codex(
 def codex_solver():
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         sample_id = str(getattr(state, "sample_id", "") or getattr(state, "id", "") or "sample")
-        repo = pathlib.Path(__file__).resolve().parents[4]
-        root = _ensure_gaia_run_root(
-            pathlib.Path(os.environ.get("GAIA_HARNESS_RUN_ROOT") or run_root("gaia_harness")).resolve(strict=False),
-            repo,
-        )
-        safe = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in sample_id)
-        sample_dir = root / "samples" / safe
+        # A folder per attempt: a re-run or another epoch must not read this one's files or trace.
+        sample_dir = new_attempt_dir(sample_id, root_env="GAIA_HARNESS_RUN_ROOT", benchmark="gaia_harness")
         workdir = sample_dir / "workdir"
         prompt = _state_prompt(state)
         attachments = _attachment_paths_from_state(state, sample_dir, prompt)
@@ -187,10 +155,12 @@ def codex_solver():
                     dest.write_bytes(a.read_bytes())
             except Exception:
                 pass
+        trace = sample_dir / "codex_trace.jsonl"
         result = run_codex(prompt, sample_id=sample_id, attachments=attachments, workdir=workdir,
-                           trace_path=sample_dir / "codex_trace.jsonl")
+                           trace_path=trace)
         if getattr(state, "metadata", None) is None:
             state.metadata = {}
+        state.metadata.update(trace_metadata(trace, result))  # what audit_leakage.py reads for this answer
         state.metadata["codex_raw"] = result.get("raw", "")
         state.metadata["codex_stderr"] = result.get("stderr_tail", "")
         state.metadata["codex_effort"] = result.get("effort", "")

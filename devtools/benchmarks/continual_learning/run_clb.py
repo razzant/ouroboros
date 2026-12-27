@@ -15,15 +15,20 @@ pinned at commit 56764d6 in the run handoff bundle) live in the external
 ``continual-learning-bench`` repository, which must be obtained separately and
 pointed at via ``--runner-path``. The wrapper adds the house launch pattern:
 
-- fresh append-only run root under ``bench_runs/continual_learning/``;
-- per-run settings rendered from ``settings_base.json`` (secrets blanked in
-  the on-disk copy; live keys travel via child env only);
+- fresh append-only run root under ``bench_runs/continual_learning/``; an ``--out-dir``
+  that already exists is left as it is and gets a subfolder for this launch;
+- per-run settings: a fresh install's plus the named choices of
+  ``settings_base.json`` and the flags (no key in the on-disk copy; live keys
+  travel via child env only);
+- a refusal before anything starts when the adapter checkout could not prove its
+  server's settings and withheld tools before the first task (``launch_blockers``);
 - a ``run_manifest.json`` with provenance + an explicit template-fidelity
   report (which template knobs the pinned external adapter actually enforces);
 - normalized ``results.json`` + denominator-preserving ``result_index.jsonl``
   collected from the runner's per-question trace artifacts.
 
-Two observed entrypoints of the external repo are supported:
+Two observed entrypoints of the external repo are planned and collected; a real
+launch takes the first one only (``launch_blockers`` says why):
 
 - ``standard``: ``python run_benchmark.py run <domain> --system ouroboros
   --system-params '{...}' --task.schedule default --runs 1 --max-workers 1
@@ -44,10 +49,12 @@ import os
 import pathlib
 import subprocess
 import sys
+from typing import Mapping
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 
+from devtools.benchmarks.common.launch_folder import claim_launch_folder
 from devtools.benchmarks.common.manifests import (
     admit_benchmark_run,
     finalize_run_manifest,
@@ -56,14 +63,31 @@ from devtools.benchmarks.common.manifests import (
     write_json,
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo, live_repo_roots, run_root
-from devtools.benchmarks.common.secrets import load_secret_env, redacted_env_summary
+from devtools.benchmarks.common.secrets import SECRET_KEYS, flat_credential_keys, redacted_env_summary, settings_path
 from devtools.benchmarks.common.model_slots import (
     configured_subagents_snapshot,
     declared_review_delivery,
-    single_model_subagents_setting,
+    pin_single_model,
+    read_benchmark_settings,
+    review_pool_projection,
 )
-from ouroboros.context_mode_compat import normalize_context_mode_compat
-from ouroboros.provider_models import CONNECTIONS_KEY
+from devtools.benchmarks.common.run_profile import (
+    _binding_keys,
+    bind_connection_inputs,
+    expected_view,
+    file_connection_inputs,
+    fresh_settings,
+    no_web_deviations,
+    profile_choices,
+    resolved_main_model,
+    shipped_template,
+    with_no_web_tools,
+)
+from devtools.benchmarks.continual_learning.results import (
+    AUTO_RESOLVED_STATUS as AUTO_RESOLVED_STATUS, DISABLED_TOOLS_KEY, bare_model as _bare_model, collect_results, read_object,
+)
+from ouroboros.openrouter_attribution import openrouter_base_url
+from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_ENV_KEYS
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 HERE = pathlib.Path(__file__).resolve().parent
@@ -77,32 +101,21 @@ DOMAINS = (
     "sales_prediction",
 )
 BRIDGE_PHASES = ("stateless", "stateful_noevo", "stateful_evo")
-# Honest label for an instance the bridge recovered from the shim's full
-# ``instance_outcomes`` list: officially scored, but closed as a side effect of another
-# question's step, so the agent never had its own turn on it. Written by the tracked
-# operator patch ``clb_multi_instance_outcomes.v6746.patch``; read here for disclosure.
-AUTO_RESOLVED_STATUS = "auto_resolved_no_agent_turn"
 BRIDGE_MODULE = "src.systems.ouroboros.run_clbench_bridge_agent"
 # In-runner Ouroboros adapter subtree + the commit the reference run pinned it at
 # (MANIFEST.json of the v6.52.2_full40_db handoff bundle).
 ADAPTER_REL = pathlib.Path("src") / "systems" / "ouroboros"
 ADAPTER_PINNED_COMMIT = "56764d61afa2860e4893bc14e6229e33fcebf06b"
 
-# Model slots pinned to the single solve model in the rendered settings (single-model
-# fairness: the external adapter pins the same set inside the container).
-_PINNED_MODEL_KEYS = (
-    "OUROBOROS_MODEL",
-    "OUROBOROS_MODEL_LIGHT",
-    "OUROBOROS_MODEL_FALLBACKS",
-    "OUROBOROS_SCOPE_REVIEW_MODEL",
-    "OUROBOROS_SCOPE_REVIEW_MODELS",
+# Exported like the knobs the adapter is known to read, but whether it writes them into its own
+# server's settings file is not visible from here.
+_EXPORTED_UNCONFIRMED = (
+    "OUROBOROS_REVIEW_MAX_CYCLES", "OUROBOROS_MAX_ROUNDS", "OUROBOROS_TASK_ABS_CEILING_SEC",
+    "OUROBOROS_CONTEXT_MODE", "OUROBOROS_MAX_SUBAGENT_DEPTH", "OUROBOROS_STARTER_SKILLS",
+    "OUROBOROS_MAIN_WEB_SEARCH",
 )
-
-
-def _bare_model(model: str) -> str:
-    """litellm ``openrouter/anthropic/claude-sonnet-4.6`` -> Ouroboros ``anthropic/claude-sonnet-4.6``."""
-    text = str(model or "").strip()
-    return text.split("openrouter/", 1)[-1] if text.startswith("openrouter/") else text
+# The ones among them that ``clb_env_campaign_overrides.v6745`` writes into the container's settings.
+_PATCHED_INTO_CONTAINER = frozenset({"OUROBOROS_CONTEXT_MODE", "OUROBOROS_MAX_SUBAGENT_DEPTH"})
 
 
 def _litellm_model(model: str) -> str:
@@ -115,47 +128,66 @@ def _litellm_model(model: str) -> str:
     return text if text.startswith("openrouter/") else f"openrouter/{text}"
 
 
-def render_run_settings(base_path: pathlib.Path, run_dir: pathlib.Path, *, solve_model: str,
-                        evolution: bool, total_budget: float | None, template: dict | None = None) -> dict:
-    """Render the per-run settings template into ``<run>/_run_settings.json``.
+def _is_secret(key: str) -> bool:
+    return key == CONNECTIONS_KEY or any(
+        token in key.upper() for token in ("API_KEY", "TOKEN", "PASSWORD", "SECRET", "CREDENTIALS"))
 
-    The on-disk copy blanks every secret-shaped value and the added keys' rows, whose
-    fields carry their keys (house rule: live keys enter only through the child
-    environment, never through committed/persisted files). The rendered dict is the
-    run's DECLARED Ouroboros configuration; see the manifest ``fidelity`` block for
-    which keys the pinned external adapter actually enforces.
-    """
-    settings = (dict(template) if template is not None
-                else json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8")))
-    if ("OUROBOROS_CONTEXT_MODE" in settings
-            and "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in settings):
-        # A benchmark template mode is an explicit operator declaration.
-        settings["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = "false"
-    settings = normalize_context_mode_compat(settings)
-    settings["OUROBOROS_TASK_REVIEW_MODE"] = "required"
-    settings.pop("OUROBOROS_MODEL_HEAVY", None)
-    settings.pop("USE_LOCAL_HEAVY", None)
-    bare = _bare_model(solve_model)
-    for key in _PINNED_MODEL_KEYS:
-        settings[key] = bare
-    settings["OUROBOROS_SUBAGENTS"] = single_model_subagents_setting(
-        bare, review_delivery=declared_review_delivery(settings.get("OUROBOROS_SUBAGENTS")))
-    # Carry the legacy reviewer list for the external adapter; the structured
-    # roster above is the current runtime's authority and has one Auto seat.
-    if not str(settings.get("OUROBOROS_REVIEW_MODELS") or "").strip():
-        settings["OUROBOROS_REVIEW_MODELS"] = ",".join([bare] * 3)
-    else:
-        settings["OUROBOROS_REVIEW_MODELS"] = ",".join(
-            _bare_model(x.strip()) for x in str(settings["OUROBOROS_REVIEW_MODELS"]).split(",") if x.strip())
-    settings["OUROBOROS_POST_TASK_EVOLUTION"] = "true" if evolution else "false"
+
+def setting_choices(template: dict, *, solve_model: str, evolution: bool, total_budget: float | None,
+                    cadence: str = "", effort: str = "", or_provider: str = "") -> dict[str, tuple[object, str]]:
+    """``{setting: (value, why)}``: what this run changes in a fresh install, credentials excluded."""
+    shipped = shipped_template(HERE / "settings_base.json", template)
+    template = dict(template)
+    if "OUROBOROS_CONTEXT_MODE" in template:
+        # A benchmark template's mode is an explicit choice, never an older install's leftover.
+        template.setdefault("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "false")
+    named, _withheld = profile_choices(template, "chosen in the settings template", trusted_reasons=shipped)
+    pinned = {key: value for key, (value, _why) in named.items()}
+    # As many seats as the template's panel has: a rebuilt roster must not shrink the review.
+    seats = len(review_pool_projection(named["OUROBOROS_SUBAGENTS"][0])) if "OUROBOROS_SUBAGENTS" in named else 0
+    pin_single_model(_bare_model(solve_model), review_slots=seats or 3, target=pinned)
+    named = {key: (value, named[key][1] if key in named and named[key][0] == value
+                   else "one measured model in every role") for key, value in pinned.items()}
+
+    def flag(key: str, value: object, why: str) -> None:
+        if key not in named or named[key][0] != value:
+            named[key] = (value, why)
+
+    flag("OUROBOROS_TASK_REVIEW_MODE", "required", "every answer of this benchmark is reviewed before delivery")
+    flag("OUROBOROS_POST_TASK_EVOLUTION", "true" if evolution else "false", "--evolution of this run")
+    if evolution and cadence:
+        flag("OUROBOROS_POST_TASK_EVOLUTION_CADENCE", cadence, "--cadence of this run")
+    if effort:
+        flag("OUROBOROS_EFFORT_TASK", effort, "--effort of this run")
+    if or_provider:
+        flag("OUROBOROS_OR_PROVIDER", or_provider, "--or-provider of this run")
     if total_budget is not None:
-        settings["TOTAL_BUDGET"] = float(total_budget)
-    for key in list(settings):
-        if key == CONNECTIONS_KEY or any(
-                token in key.upper() for token in ("API_KEY", "TOKEN", "PASSWORD", "SECRET", "CREDENTIALS")):
-            settings[key] = ""
+        flag("TOTAL_BUDGET", float(total_budget), "--total-budget of this run")
+    return {**named, **no_web_deviations("the web could hold the benchmark's answers")}
+
+
+def render_run_settings(base_path: pathlib.Path, run_dir: pathlib.Path, *, solve_model: str,
+                        evolution: bool, total_budget: float | None, template: dict | None = None,
+                        **flags: str) -> dict:
+    """Write ``<run>/_run_settings.json``: a fresh install's settings plus ``setting_choices``.
+
+    It is the run's DECLARED configuration, beside the solve-time tool list the external bridge
+    reads; the manifest ``fidelity`` block says how each key reaches the adapter's own server. A
+    template's secret-shaped keys are blanked: live keys enter only through the child environment.
+    """
+    if template is None:
+        template = json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8"))
+    settings, _record = fresh_settings(setting_choices(
+        template, solve_model=solve_model, evolution=evolution, total_budget=total_budget, **flags))
+    settings[DISABLED_TOOLS_KEY] = with_no_web_tools(template.get(DISABLED_TOOLS_KEY) or []).split(",")
+    settings.update({key: "" for key in template if _is_secret(key)})
     write_json(run_dir / "_run_settings.json", settings)
     return settings
+
+
+def _unused_template_keys(template: dict, settings: dict) -> list[str]:
+    """Template keys this version of the product has no setting for; they change nothing."""
+    return sorted(key for key in template if key not in settings and not key.startswith("_"))
 
 
 def check_runner(runner: pathlib.Path) -> dict:
@@ -185,26 +217,39 @@ def check_runner(runner: pathlib.Path) -> dict:
 # mention `OUROBOROS_SAFETY_MODE` or `CLBENCH_SOLVE_DISABLED_TOOLS` in a comment or a `-e`
 # passthrough list without the patch being applied, and the resulting false positive errs in
 # the DANGEROUS direction: the manifest reports `enforced_via_operator_patch` for a run that
-# actually executed unenforced. Every token in the tuple must match, never just one.
-ADAPTER_PATCH_MARKERS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "clb_docker_runtime_attestation.v6746": ("_docker_launcher.py", (
-        "def _attest_runtime(", "self.runtime_attestation")),
-    "clb_env_campaign_overrides.v6745": ("_docker_launcher.py", (
+# actually executed unenforced. Every token of every file must match, never just one.
+SERVER_PROFILE_PATCH = "clb_server_profile.v7149"  # the one a real launch requires
+ADAPTER_PATCH_MARKERS: dict[str, dict[str, tuple[str, ...]]] = {
+    "clb_docker_runtime_attestation.v6746": {"_docker_launcher.py": (
+        "def _attest_runtime(", "self.runtime_attestation")},
+    "clb_env_campaign_overrides.v6745": {"_docker_launcher.py": (
         "Operator env overrides (campaign knobs)", "_v = os.environ.get(_k)",
-        '"OUROBOROS_SUBAGENTS"):')),
-    "clb_host_available_subagents.phase1d": ("_launcher.py", (
+        '"OUROBOROS_SUBAGENTS"):')},
+    "clb_host_available_subagents.phase1d": {"_launcher.py": (
         "Canonical benchmark actor bytes are authored by run_clb.py through Phase-1A",
-        'OUROBOROS_SUBAGENTS=os.environ.get("OUROBOROS_SUBAGENTS", "")')),
-    "clb_disabled_tools_env.v6745": ("run_clbench_bridge_agent.py", (
+        'OUROBOROS_SUBAGENTS=os.environ.get("OUROBOROS_SUBAGENTS", "")')},
+    "clb_disabled_tools_env.v6745": {"run_clbench_bridge_agent.py": (
         "Operator patch 2026-07-23: honor CLBENCH_SOLVE_DISABLED_TOOLS",
-        '_os.environ.get("CLBENCH_SOLVE_DISABLED_TOOLS"')),
+        '_os.environ.get("CLBENCH_SOLVE_DISABLED_TOOLS"')},
+    SERVER_PROFILE_PATCH: {
+        "_run_profile.py": ("def withheld_tools(", "def run_settings(", "def launch_environment(",
+                            "def confirm_server(", "file_connection_inputs("),
+        "_launcher.py": ("_run_profile.run_settings(self, overrides)",
+                         "_run_profile.confirm_server(self, launch_env=self._server._env(), same_host=True)",
+                         "self._submit(self.primer, pt)", "self._submit(prompt, self.task_timeout)"),
+        "_docker_launcher.py": ("_run_profile.run_settings(self, overrides)",
+                                "if not _run_profile.profile_requested():",
+                                "_run_profile.launch_environment(env_flags)",
+                                "_run_profile.confirm_server(self, launch_env=launch_env)",
+                                '"allowed_resources": {"web": False}',
+                                '"disabled_tools": _run_profile.withheld_tools()')},
 }
 
 # Which adapter module each entrypoint actually executes. The bridge entrypoint runs
 # `run_clbench_bridge_agent.py`; `--path standard` (the DEFAULT) goes through
 # `run_benchmark.py` -> `system.py` -> `_docker_launcher.submit()`, which hardcodes
-# `"disabled_tools": []`. A marker in a module the chosen entrypoint never imports says
-# nothing about the run.
+# `"disabled_tools": []` until SERVER_PROFILE_PATCH is applied. A marker in a module the chosen
+# entrypoint never imports says nothing about the run.
 _DISABLED_TOOLS_FORWARDING_ENTRYPOINTS = ("bridge",)
 
 
@@ -233,14 +278,14 @@ def adapter_patch_probe(runner: pathlib.Path) -> dict:
     adapter = pathlib.Path(runner).expanduser().resolve(strict=False) / ADAPTER_REL
     probe: dict = {"adapter_path": str(adapter), "evidence": "static_source_scan", "patches": {}}
     sources: dict[str, str] = {}
-    for name, (filename, markers) in ADAPTER_PATCH_MARKERS.items():
-        if filename not in sources:
-            try:
-                sources[filename] = (adapter / filename).read_text(encoding="utf-8")
-            except OSError:
-                sources[filename] = ""
-        text = sources[filename]
-        probe["patches"][name] = bool(text) and all(marker in text for marker in markers)
+    for filename in {filename for files in ADAPTER_PATCH_MARKERS.values() for filename in files}:
+        try:
+            sources[filename] = (adapter / filename).read_text(encoding="utf-8")
+        except OSError:
+            sources[filename] = ""
+    for name, files in ADAPTER_PATCH_MARKERS.items():
+        probe["patches"][name] = all(marker in sources[filename]
+                                     for filename, markers in files.items() for marker in markers)
     return probe
 
 
@@ -275,6 +320,11 @@ def check_clone(clone: pathlib.Path) -> None:
                          f"(missing devtools/benchmarks/common/server_runner.py): {resolved}")
 
 
+_UNCONFIRMED_STATUS = (
+    "exported in env; not known here whether the external adapter passes it on or writes another value into its "
+    "server's settings file. A file that leaves it out can read as an older install's value")
+
+
 def _fidelity_report(settings: dict, args: argparse.Namespace,
                      patch_probe: dict | None = None) -> dict:
     """Declared-vs-enforced template knobs, read off the EXECUTION CLONE rather than a constant.
@@ -290,9 +340,12 @@ def _fidelity_report(settings: dict, args: argparse.Namespace,
 
     Knobs land under ``enforced_via_operator_patch`` when the patch is present and under
     ``declared_only_pinned_adapter_gap`` when it is not, so a reader can tell what was
-    actually in force without inspecting the clone.
+    actually in force without inspecting the clone. ``SERVER_PROFILE_PATCH`` closes every gap of
+    ``--path standard`` at once: the server starts on this run's own settings file, each task
+    carries the tool list, and the adapter compares what is served before it sends the first one.
     """
-    disabled = list(settings.get("CLBENCH_SOLVE_DISABLED_TOOLS") or [])
+    disabled = list(settings.get(DISABLED_TOOLS_KEY) or [])
+    settings = {**expected_view(settings), DISABLED_TOOLS_KEY: disabled}
     applied = dict((patch_probe or {}).get("patches") or {})
     # ONE marker for the env knobs is CORRECT, not a shortcut: the campaign-override
     # patch adds OUROBOROS_RUNTIME_MODE, OUROBOROS_SAFETY_MODE and OUROBOROS_SUBAGENTS
@@ -329,10 +382,21 @@ def _fidelity_report(settings: dict, args: argparse.Namespace,
         "exported in env, but the docker engine forwards only an explicit -e list and DROPS "
         "it: operator patch clb_env_campaign_overrides.v6745 is NOT applied in this adapter "
         "checkout")
-    (enforced if env_knobs_forwarded else gap)["OUROBOROS_SAFETY_MODE"] = {
+    # The host adapter's own patch writes "light" into the server's file, and a file wins over the environment.
+    safety_hard_set = (not args.docker and applied.get("clb_host_available_subagents.phase1d")
+                       and settings.get("OUROBOROS_SAFETY_MODE") != "light")
+    (enforced if env_knobs_forwarded and not safety_hard_set else gap)["OUROBOROS_SAFETY_MODE"] = {
         "declared": settings.get("OUROBOROS_SAFETY_MODE"),
-        "status": _env_status,
+        "status": "exported in env, but the host adapter writes light into the server's settings file"
+        if safety_hard_set else _env_status,
     }
+    unconfirmed: dict = {}
+    for key in _EXPORTED_UNCONFIRMED:
+        patched = args.docker and env_knobs_forwarded and key in _PATCHED_INTO_CONTAINER
+        (enforced if patched else unconfirmed)[key] = {
+            "declared": settings.get(key),
+            "status": _env_status if patched else _UNCONFIRMED_STATUS,
+        }
     gap["OUROBOROS_TASK_REVIEW_MODE"] = {
         "declared": "required",
         "status": "requested in rendered settings and child environment; executing external adapter settings and pre-review output producer are not attested by this launcher",
@@ -365,6 +429,16 @@ def _fidelity_report(settings: dict, args: argparse.Namespace,
           "applied in this clone, so the pinned adapter submits tasks WITHOUT disabled_tools "
           "(no claude_code_edit exclusion)")),
     }
+    profile_applied = bool(applied.get(SERVER_PROFILE_PATCH)) and args.path == "standard"
+    if profile_applied:
+        served = ("in the settings file the server starts on; the adapter sends no task unless the server "
+                  f"serves it (operator patch {SERVER_PROFILE_PATCH})")
+        enforced = {key: {**row, "status": served} for key, row in {**enforced, **gap, **unconfirmed}.items()}
+        enforced[DISABLED_TOOLS_KEY]["status"] = (
+            f"sent with every task (operator patch {SERVER_PROFILE_PATCH})" if not args.evolution else
+            f"sent with every benchmark task (operator patch {SERVER_PROFILE_PATCH}); evolution tasks, which the "
+            "server creates itself, do not carry it")
+        gap, unconfirmed = {}, {}
     return {
         # STATIC availability of each tracked patch in the `--runner-path` ADAPTER checkout —
         # NOT a claim that any of them ran. The full probe (adapter_path, evidence) is recorded
@@ -373,8 +447,9 @@ def _fidelity_report(settings: dict, args: argparse.Namespace,
         "adapter_operator_patches_evidence": "static_source_scan",
         "enforced_via_operator_patch": enforced,
         "declared_only_pinned_adapter_gap": gap,
+        "exported_but_not_confirmed": unconfirmed,
         "enforced_via_runner_interface": {
-            "model_slots": _bare_model(args.model) + " (adapter pins every active slot in-container)",
+            "model_slots": _bare_model(args.model) + " (every active slot)",
             "OUROBOROS_MAX_WORKERS": int(settings.get("OUROBOROS_MAX_WORKERS") or 1),
             "OUROBOROS_POST_TASK_EVOLUTION": settings.get("OUROBOROS_POST_TASK_EVOLUTION"),
             "OUROBOROS_EFFORT_TASK": (
@@ -387,6 +462,7 @@ def _fidelity_report(settings: dict, args: argparse.Namespace,
             # `clb_env_campaign_overrides.v6745` lets an exported value WIN. Stating the
             # constant on a patched clone naming a different mode would misreport the run.
             "OUROBOROS_RUNTIME_MODE": (
+                f"{settings.get('OUROBOROS_RUNTIME_MODE')} (this run's settings file)" if profile_applied else
                 f"{settings.get('OUROBOROS_RUNTIME_MODE')} (exported; operator patch "
                 "clb_env_campaign_overrides.v6745 lets the export override the adapter's "
                 "hard-set 'advanced')"
@@ -402,57 +478,121 @@ def _print_fidelity_warnings(fidelity: dict) -> None:
     for key, info in fidelity.get("declared_only_pinned_adapter_gap", {}).items():
         print(f"[clb] WARNING: template knob {key} is DECLARED but not enforced by the pinned "
               f"external adapter — {info['status']}", file=sys.stderr)
+    if unconfirmed := fidelity.get("exported_but_not_confirmed"):
+        print(f"[clb] note: exported, but this launcher cannot confirm the server uses: {', '.join(unconfirmed)}",
+              file=sys.stderr)
 
 
-def _sanitized_child_env(run_dir: pathlib.Path, settings: dict, args: argparse.Namespace) -> dict:
-    """Child env for the external runner: strip live-runtime/secret env, add the knobs the
-    adapter observes, resolve provider keys env-first (never printed)."""
-    settings = normalize_context_mode_compat(settings)
+def launch_blockers(args: argparse.Namespace, patches: Mapping[str, bool],
+                    clone: pathlib.Path | None) -> dict[str, str]:
+    """``{reason: what to do}``: why this launch could not prove its profile before the first task.
+
+    The external runner starts the servers and sends the tasks, so the proof is the adapter's to make.
+    What its saved source (``operator_patches/``) does not carry is refused here, before anything is
+    started: a warning would let a no-web run spend with the web open. ``--evolution`` is no reason to
+    refuse: it is an experiment of its own, and ``experiment`` says which of its tasks keep the web."""
+    blockers: dict[str, str] = {}
+    if args.path == "bridge":
+        blockers["bridge_transport_not_installed"] = (
+            "the bridge agent answers only through the remote_work skill, which Ouroboros no longer installs into a "
+            "fresh data root; use --path standard --no-resume")
+    elif not args.no_resume:
+        blockers["conversation_resume_not_supported"] = (
+            "with resume the adapter sends only the latest observation and leaves the earlier turns to the server, "
+            "which no longer replays them; add --no-resume")
+    if not patches.get(SERVER_PROFILE_PATCH):
+        blockers["adapter_without_server_profile_patch"] = (
+            "this adapter neither starts its server on the run's settings file nor withholds the web tools from a "
+            f"task; apply operator_patches/{SERVER_PROFILE_PATCH}.patch to --runner-path (operator_patches/README.md)")
+    if clone is not None and not (clone / "devtools" / "benchmarks" / "common" / "run_profile.py").is_file():
+        blockers["clone_without_run_profile"] = (
+            "the adapter checks its server with common/run_profile.py of --ouroboros-clone, which has none; "
+            "use a clone of this launcher's version")
+    return blockers
+
+
+def served_profiles(run_dir: pathlib.Path) -> dict:
+    """What each server of this run served before its first task, as the adapter's check recorded it.
+
+    One row per engine root under ``runner_state``. A root without a readable record is a refusal
+    too: the check ended before it could confirm that server."""
+    unread = {"available": False, "mismatches": [], "refuse": ["server_not_observed"]}
+    servers = {root.name: read_object(root / "server_observation.json") or unread
+               for root in sorted((pathlib.Path(run_dir) / "runner_state").glob("obo_*"))}
+    rows = list(servers.values()) or [unread]
+    return {"available": all(row.get("available") is True for row in rows),
+            "mismatches": sorted({str(item["key"]) for row in rows for item in row.get("mismatches") or []}),
+            "refuse": sorted({str(reason) for row in rows for reason in row.get("refuse") or []}),
+            "servers": servers}
+
+
+def _provider_env() -> dict[str, str]:
+    """This process's environment without live-runtime settings and secrets, plus the provider keys a run may use."""
     env = {
         key: value for key, value in os.environ.items()
         if not key.startswith(("OUROBOROS_", "USE_LOCAL_"))
         and not any(token in key.upper() for token in ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIALS"))
     }
-    env.update(load_secret_env())  # OPENROUTER/OPENAI/ANTHROPIC keys + GITHUB_TOKEN, env-first
-    env.pop("GITHUB_TOKEN", None)  # owner secret; the bench never needs it
+    # A saved key travels with its endpoint; an environment key owns its region and plan.
+    saved = file_connection_inputs(read_benchmark_settings(settings_path()))
+    allowed = flat_credential_keys((), True, saved)
+    for kind, key in PROVIDER_ENV_KEYS.items():
+        if key not in SECRET_KEYS:
+            continue
+        if os.environ.get(key, "").strip():
+            env[key] = os.environ[key]
+        elif key in allowed and saved.get(key):
+            inputs = bind_connection_inputs(env, saved, keys={key, *_binding_keys(kind)})
+            if key in inputs:
+                env.update({name: str(value) for name, (value, _) in inputs.items()})
+    base = env.get("OPENROUTER_BASE_URL", "").strip().rstrip("/")
+    if base and base != openrouter_base_url().rstrip("/") and env.pop("OPENROUTER_API_KEY", None):
+        print("not used: OPENROUTER_API_KEY: the server uses its built-in OpenRouter endpoint", file=sys.stderr)
+    return env
+
+
+def _sanitized_child_env(run_dir: pathlib.Path, settings: dict, args: argparse.Namespace,
+                         *, provider_env: dict[str, str] | None = None) -> dict:
+    """Child env for the external runner: strip live-runtime/secret env, add the knobs the
+    adapter observes, resolve provider keys env-first (never printed)."""
+    disabled = settings.get(DISABLED_TOOLS_KEY) or []
+    # What the document means, not only what it spells out: the adapter's own file may leave a key out.
+    settings = expected_view(settings)
+    env = _provider_env() if provider_env is None else dict(provider_env)
     env.update({
         "OUROBOROS_BENCH_CLONE": str(pathlib.Path(args.ouroboros_clone).expanduser().resolve(strict=False)),
         # Adapter sidecar ledgers + engine run roots (obo_clbench_*/obo_dockerclbench_*)
         # land INSIDE this run dir instead of the default ~/cl_bench_runs.
         "OUROBOROS_BENCH_RUNS_ROOT": str(run_dir / "runner_state"),
+        # Read by SERVER_PROFILE_PATCH: the file every server of this run starts on.
+        "CLBENCH_RUN_SETTINGS": str(run_dir / "_run_settings.json"),
         "OUROBOROS_EFFORT_TASK": args.effort,
         "OUROBOROS_TOTAL_BUDGET": str(float(settings.get("TOTAL_BUDGET") or 0.0)),
-        # Declared-only knobs (see _fidelity_report): effective on the host engine path,
-        # forward-channel for a patched adapter on the docker path.
-        "OUROBOROS_SAFETY_MODE": str(settings.get("OUROBOROS_SAFETY_MODE") or "light"),
-        # Operator patch 2026-07-23: forward review MODE (not just enforcement) and
-        # subagent depth so a submittable "review required" / no-swarm run is achievable
-        # from the launcher instead of silently living on defaults (auto / depth 2).
         "OUROBOROS_TASK_REVIEW_MODE": "required",
-        "OUROBOROS_MAX_SUBAGENT_DEPTH": str(settings.get("OUROBOROS_MAX_SUBAGENT_DEPTH") or 2),
-        "CLBENCH_SOLVE_DISABLED_TOOLS": (
-            _dt if isinstance((_dt := settings.get("CLBENCH_SOLVE_DISABLED_TOOLS") or []), str)
-            else ",".join(_dt)
-        ),
+        DISABLED_TOOLS_KEY: disabled if isinstance(disabled, str) else ",".join(disabled),
     })
-    # Operator patch 2026-07-23 (round 2): forward the remaining campaign knobs a patched
-    # adapter observes via env (see _docker_launcher._overrides operator-env block) —
-    # runtime mode, reviewer list, split review efforts, context mode, workers. Only set
-    # when the template declares them, so unpatched adapters keep parity defaults.
-    for _knob in ("OUROBOROS_RUNTIME_MODE", "OUROBOROS_REVIEW_MODELS", "OUROBOROS_EFFORT_REVIEW",
-                  "OUROBOROS_EFFORT_SCOPE_REVIEW", "OUROBOROS_CONTEXT_MODE",
-                  "OUROBOROS_CONTEXT_MODE_AUTO_LOW", "OUROBOROS_MAX_WORKERS",
-                  "OUROBOROS_SUBAGENTS"):
+    # The adapter observes these through its environment (``_fidelity_report`` says which reach its server).
+    for _knob in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_RUNTIME_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW",
+                  "OUROBOROS_MAX_WORKERS", "OUROBOROS_SUBAGENTS", *_EXPORTED_UNCONFIRMED):
         _val = settings.get(_knob)
         if _val not in (None, ""):
-            env[_knob] = (
-                "false" if _knob == "OUROBOROS_CONTEXT_MODE_AUTO_LOW"
-                and str(_val).strip().lower() in {"0", "false", "off"}
-                else str(_val)
-            )
+            env[_knob] = str(_val)
     if args.or_provider:
         env["OUROBOROS_OR_PROVIDER"] = args.or_provider
     return env
+
+
+def experiment(args: argparse.Namespace) -> dict[str, str]:
+    """Which of the two experiments this launch is, and how far its web prohibition reaches."""
+    if not args.evolution:
+        return {"name": "memory", "web_tools_withheld_from": "every task the adapter sends"}
+    return {
+        "name": "self_evolution",
+        "web_tools_withheld_from": "the benchmark's own tasks and the primer",
+        "web_tools_kept_by": "evolution tasks, which the server creates itself between instances",
+        "server_checked": "before its first task; an absorbed evolution restarts it on code it changed",
+        "comparable_with": "other self_evolution runs only",
+    }
 
 
 def _system_params(settings: dict, args: argparse.Namespace) -> dict:
@@ -514,162 +654,6 @@ def build_planned_argv(args: argparse.Namespace, settings: dict, run_dir: pathli
     return plans
 
 
-# ------------------------------------------------------------------ collection
-def _mean(values: list) -> float | None:
-    nums = [v for v in values if isinstance(v, (int, float))]
-    return round(sum(nums) / len(nums), 4) if nums else None
-
-
-def collect_results(run_dir: pathlib.Path) -> dict:
-    """Normalize bridge-layout traces (``traces/<condition>/<domain>/q###/task_outcome.json``)
-    into ``results.json`` + a denominator-preserving ``result_index.jsonl``. Best-effort:
-    standard-path runs keep their artifacts inside the external runner's own output tree,
-    so for those this records sidecar pointers only. Official scoring stays external."""
-    run_dir = pathlib.Path(run_dir)
-    traces = run_dir / "traces"
-    conditions: dict[str, dict] = {}
-    ledger_rows: list[dict] = []
-    # Denominator preservation: a requested question whose task_outcome.json never
-    # appeared must surface as an explicit missing row, not silently vanish —
-    # INCLUDING when a whole planned condition/phase directory is absent (runner
-    # died before creating it). Requested ids and planned bridge phases come from
-    # this run's own manifest (absent for foreign dirs -> best-effort as before).
-    expected_ids: list[str] = []
-    expected_conditions: list[str] = []
-    manifest_path = run_dir / "run_manifest.json"
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            expected_ids = [str(x) for x in (manifest.get("requested_task_ids") or [])]
-            phases = str((manifest.get("extra") or {}).get("phases") or "")
-            expected_conditions = [ph.strip() for ph in phases.split(",") if ph.strip()]
-        except (OSError, ValueError):
-            expected_ids, expected_conditions = [], []
-    found_condition_names: list[str] = (
-        sorted(p.name for p in traces.iterdir() if p.is_dir()) if traces.is_dir() else []
-    )
-    if not found_condition_names and not expected_conditions and expected_ids:
-        # Standard-path run (no bridge trace conditions at all): the external
-        # runner keeps per-question artifacts in its OWN output tree, so this
-        # ledger can only assert the request — one explicit pointer row per
-        # requested run keeps the denominator instead of an empty file.
-        for expected in expected_ids:
-            domain, _, rest = expected.partition(":")
-            ledger_rows.append({
-                "benchmark": "continual_learning",
-                "condition": "standard",
-                "domain": domain,
-                "instance_index": None,
-                "instance_id": rest or expected,
-                "reward": None,
-                "success": None,
-                "ouroboros_status": "external_runner_sidecar_only",
-                "runtime_outcome": {"available": False},
-                "cost_usd": None,
-            })
-    for cond_name in sorted(set(found_condition_names) | set(expected_conditions)):
-        cond_dir = traces / cond_name
-        rewards: dict[int, float | None] = {}
-        costs: list[float] = []
-        found_keys: set[tuple[str, str]] = set()
-        auto_resolved: list[int | None] = []
-        if cond_dir.is_dir():
-            for outcome_path in sorted(cond_dir.glob("*/q*/task_outcome.json")):
-                try:
-                    row = json.loads(outcome_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    row = {}
-                idx = row.get("instance_index")
-                idx = int(idx) if isinstance(idx, (int, float)) else None
-                reward = row.get("reward") if isinstance(row.get("reward"), (int, float)) else None
-                if idx is not None:
-                    rewards[idx] = reward
-                if isinstance(row.get("cost_usd"), (int, float)):
-                    costs.append(float(row["cost_usd"]))
-                domain = str(row.get("domain") or outcome_path.parent.parent.name)
-                qid = outcome_path.parent.name
-                found_keys.add((domain, qid))
-                if str(row.get("ouroboros_status") or "") == AUTO_RESOLVED_STATUS:
-                    auto_resolved.append(idx)
-                ledger_rows.append({
-                    "benchmark": "continual_learning",
-                    "condition": cond_name,
-                    "domain": domain,
-                    "instance_index": idx,
-                    "instance_id": qid,
-                    "reward": reward,
-                    "success": row.get("success"),
-                    "ouroboros_status": str(row.get("ouroboros_status") or ""),
-                    "cost_usd": row.get("cost_usd"),
-                    # The RUNTIME's own terminal reason, written by operator patch
-                    # clb_multi_instance_outcomes.v6746. `ouroboros_status` cannot carry
-                    # it: a question the per-task USD rail truncated says "failed" exactly
-                    # like a genuinely wrong answer. Rows written before that patch carry
-                    # no such key, so the gap is STATED rather than assumed absent.
-                    "runtime_outcome": (row.get("runtime_outcome")
-                                        if isinstance(row.get("runtime_outcome"), dict)
-                                        else {"available": False}),
-                })
-        for expected in expected_ids:
-            domain, _, qid = expected.partition(":")
-            if qid and (domain, qid) not in found_keys:
-                ledger_rows.append({
-                    "benchmark": "continual_learning",
-                    "condition": cond_name,
-                    "domain": domain,
-                    "instance_index": None,
-                    "instance_id": qid,
-                    "reward": None,
-                    "success": None,
-                    "ouroboros_status": "missing_outcome",
-                    "cost_usd": None,
-                    "runtime_outcome": {"available": False},
-                })
-        scored = [r for r in rewards.values() if r is not None]
-        conditions[cond_name] = {
-            "n_outcomes": len(rewards),
-            "n_scored": len(scored),
-            "missing_reward_indices": sorted(i for i, r in rewards.items() if r is None),
-            "mean_reward": _mean(list(rewards.values())),
-            "cost_usd": round(sum(costs), 2) if costs else None,
-            # Instances the bridge recovered from the shim's full instance_outcomes list
-            # because ONE task.step() closed several at once — officially scored, but the
-            # agent never had its own turn on them (see METHODOLOGY §4a). Disclose this
-            # count next to any mean; it is also why n_outcomes can exceed the requested
-            # --num-instances window.
-            "n_auto_resolved_no_agent_turn": len(auto_resolved),
-            "auto_resolved_no_agent_turn_indices": sorted(i for i in auto_resolved if i is not None),
-        }
-    def _cond_mean(name: str) -> float | None:
-        return (conditions.get(name) or {}).get("mean_reward")
-
-    results = {
-        "schema": "ouroboros.benchmark.clbench_results.v1",
-        "run_root": str(run_dir),
-        "conditions": conditions,
-        # stateful_noevo - stateless == the memory-driven continual-learning gain.
-        "memory_effect": (
-            round(_cond_mean("stateful_noevo") - _cond_mean("stateless"), 4)
-            if _cond_mean("stateful_noevo") is not None and _cond_mean("stateless") is not None else None
-        ),
-        "evolution_effect": (
-            round(_cond_mean("stateful_evo") - _cond_mean("stateful_noevo"), 4)
-            if _cond_mean("stateful_evo") is not None and _cond_mean("stateful_noevo") is not None else None
-        ),
-        "runner_sidecars": sorted(
-            str(p.relative_to(run_dir)) for p in (run_dir / "runner_state").glob("cl_bench/*/run_manifest.json")
-        ) if (run_dir / "runner_state").is_dir() else [],
-        "scoring_note": ("raw per-instance rewards; the RANKED leaderboard metric (normalized_reward_mean vs the "
-                         "fixed cross-system stateless gpt-5.4 baseline) is computed only by the external runner's "
-                         "official analysis scripts"),
-    }
-    write_json(run_dir / "results.json", results)
-    ledger_path = run_dir / "result_index.jsonl"
-    ledger_path.write_text(
-        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in ledger_rows), encoding="utf-8")
-    return results
-
-
 # ------------------------------------------------------------------------ main
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -684,7 +668,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ouroboros-clone", default=os.environ.get("OUROBOROS_BENCH_CLONE", ""),
                         help="dedicated Ouroboros CLONE for the adapter's isolated servers (NEVER the live repo)")
     parser.add_argument("--settings", default=str(HERE / "settings_base.json"))
-    parser.add_argument("--out-dir", default="", help="run root (default: fresh bench_runs/continual_learning/<ts>)")
+    parser.add_argument("--out-dir", default="",
+                        help="run root (default: fresh bench_runs/continual_learning/<ts>); one that already "
+                             "exists is left as it is, and this launch gets its own attempt_* subfolder")
     parser.add_argument("--path", default="standard", choices=["standard", "bridge"],
                         help="standard = run_benchmark.py per-action clean path (adapter METHODOLOGY go-forward); "
                              "bridge = run_clbench_bridge_agent whole-question path (reference full40 run shape)")
@@ -714,9 +700,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-docker", dest="docker", action="store_false")
     parser.add_argument("--docker-image", default="clbench-ouroboros:dev")
     parser.add_argument("--no-resume", action="store_true",
-                        help="standard path: disable within-question conversation-resume chaining")
+                        help="standard path: disable within-question conversation-resume chaining "
+                             "(required: this Ouroboros replays no earlier turn)")
     parser.add_argument("--evolution", action="store_true",
-                        help="enable post-task self-evolution (OFF by default; a separately-disclosed condition)")
+                        help="run the separate self_evolution experiment: post-task self-evolution on (OFF by "
+                             "default). The benchmark's own tasks still go without the web tools; the evolution tasks "
+                             "the server creates keep them, so its numbers are not the memory experiment's")
     parser.add_argument("--cadence", default="every_n:1", help="post-task evolution cadence (with --evolution)")
     parser.add_argument("--effort", default="", help=(
         "task reasoning effort (default: settings OUROBOROS_EFFORT_TASK or low); "
@@ -769,10 +758,13 @@ def main(argv: list[str] | None = None) -> int:
     # Confine against EVERY checkout this run touches, not just the launcher's own. Validating
     # only against REPO let admission artefacts land inside the execution clone — the very seed
     # whose cleanliness the gate is about to attest — which both pollutes it and can make the
-    # seed dirty. ASSERT, not ensure: the directory must not exist before the manifest does.
+    # seed dirty. ASSERT, not ensure: ``claim_launch_folder`` alone creates it, once every check has passed.
     for authority in (REPO, execution_clone):
         if authority is not None:
             out = assert_outside_repo(out, authority)
+    requested_root, out = out, claim_launch_folder(out)
+    if out != requested_root:
+        print(f"[clb] {requested_root} already exists and is left as it is; this launch is in {out}", file=sys.stderr)
     manifest_path = out / "run_manifest.json"
     if args.path == "bridge":
         requested = [f"{args.domain}:q{i:03d}" for i in range(args.num_instances)]
@@ -799,11 +791,15 @@ def main(argv: list[str] | None = None) -> int:
             "argv": sys.argv if argv is None else [sys.argv[0], *argv],
             "dataset": "continual-learning-bench (external)",
             "settings_path": str(out / "_run_settings.json"),
+            # Both engines start their server on that file, never on this process's environment.
+            "settings_authoritative_env": True,
             "output_paths": {"traces": str(out / "traces"), "runner_state": str(out / "runner_state"),
                              "results": str(out / "results.json")},
             "timeout_sec": args.task_timeout_sec,
             "extra": {
                 "domain": args.domain,
+                "requested_out_dir": str(requested_root),
+                "experiment": experiment(args),
                 "path": args.path,
                 "phases": args.phases if args.path == "bridge" else "",
                 "schedule": args.schedule if args.path == "standard" else "default",
@@ -851,6 +847,11 @@ def main(argv: list[str] | None = None) -> int:
         args.or_provider = args.or_provider or str(settings_template.get("OUROBOROS_OR_PROVIDER") or "")
         if not args.model:
             raise SystemExit("no solve model: pass --model or set OUROBOROS_MODEL in the settings template")
+        # With one direct provider's key the server respells some roles alone, so every role and the record
+        # get that name here. The docker engine hands its container the OpenRouter key and no other.
+        provider_env = _provider_env()
+        keys = {key: value for key, value in provider_env.items() if not args.docker or key == "OPENROUTER_API_KEY"}
+        args.model = resolved_main_model(_bare_model(args.model), {}, {}, keys)
         if args.evolution and args.path == "bridge" and "stateful_evo" not in args.phases:
             print("[clb] note: --evolution on the bridge path only takes effect in the stateful_evo phase",
                   file=sys.stderr)
@@ -874,16 +875,19 @@ def main(argv: list[str] | None = None) -> int:
         if execution_clone is not None:
             check_clone(execution_clone)
 
-        rendered = render_run_settings(pathlib.Path(args.settings), out, solve_model=args.model,
-                                       evolution=args.evolution, total_budget=args.total_budget,
-                                       template=settings_template)
+        choices = {"solve_model": args.model, "evolution": args.evolution, "total_budget": args.total_budget,
+                   "cadence": args.cadence, "effort": args.effort, "or_provider": args.or_provider}
+        rendered = render_run_settings(pathlib.Path(args.settings), out, template=settings_template, **choices)
+        manifest["settings_source"] = {
+            **fresh_settings(setting_choices(settings_template, **choices))[1],
+            "template_keys_without_a_setting": _unused_template_keys(settings_template, rendered)}
+        manifest["server_observation"] = {"available": False, "reason": "no server was started", "servers": {}}
         # RE-SNAPSHOT the slots from the settings the engines are actually handed. Admission
-        # declared this path, but the file did not exist yet at that moment, so `model_slots`
-        # described only the launcher's environment — for the docker engine, which gets a fresh
-        # container environment, that is a description of nobody. The SWE-Pro smoke found the
-        # same class one file over (a manifest naming the template's model, not the run's).
+        # declared this path, but the file did not exist yet at that moment. The launcher's own
+        # environment describes neither engine: a container gets a fresh one, and
+        # `_sanitized_child_env` keeps the inherited model slots from the host engine.
         rendered_path = out / "_run_settings.json"
-        manifest["model_slots"] = model_slot_snapshot(rendered_path, env_overrides=not args.docker)
+        manifest["model_slots"] = model_slot_snapshot(rendered_path, env_overrides=False)
         manifest["available_subagents"] = configured_subagents_snapshot(
             rendered_path,
             env_overrides=False,
@@ -896,7 +900,9 @@ def main(argv: list[str] | None = None) -> int:
         patch_probe = adapter_patch_probe(pathlib.Path(runner_report["path"]))
         fidelity = _fidelity_report(rendered, args, patch_probe)
         _print_fidelity_warnings(fidelity)
-        child_env = _sanitized_child_env(out, rendered, args) if args.ouroboros_clone != "(unset)" else dict(os.environ)
+        blockers = launch_blockers(args, patch_probe["patches"], execution_clone)
+        child_env = (_sanitized_child_env(out, rendered, args, provider_env=provider_env)
+                     if args.ouroboros_clone != "(unset)" else provider_env)
 
         # Late facts on the RETAINED manifest: the finalization seam writes this same dict.
         manifest["official_command"] = plans[0]
@@ -914,6 +920,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest["extra"].update({
             "solve_model": _litellm_model(args.model),
             "fidelity": fidelity,
+            "launch_blockers": blockers,
             "adapter_operator_patches": patch_probe,
             "runtime_attestation_path": (
                 ("docker engine: operator_patch clb_docker_runtime_attestation.v6746 "
@@ -939,10 +946,23 @@ def main(argv: list[str] | None = None) -> int:
                   "rather than claiming a check that did not run.", file=sys.stderr)
 
         if args.dry_run:
+            for reason, remedy in blockers.items():
+                print(f"[clb] WARNING (dry-run): a real launch is refused, {reason}: {remedy}", file=sys.stderr)
             final.update({"outcome": "dry_run", "exit_code": 0})
-            print(json.dumps({"run_root": str(out), "planned_invocations": plans, "fidelity": fidelity}, indent=2))
+            print(json.dumps({"run_root": str(out), "experiment": experiment(args)["name"],
+                              "planned_invocations": plans, "fidelity": fidelity,
+                              "launch_blockers": blockers}, indent=2))
             return 0
+        if blockers:
+            final.update({"outcome": "refused", "exit_code": 1, "refusal": {
+                "stage": "launch_path", "reason": "server_profile_not_provable", "blockers": list(blockers),
+                "exit_code": 1}})
+            raise SystemExit("[clb] nothing was started: " + "; ".join(
+                f"{reason}: {remedy}" for reason, remedy in blockers.items()))
 
+        # Durable before anything is spent: a run stopped halfway still says what it started.
+        manifest["server_observation"]["reason"] = "the run ended before its servers' records were read"
+        final.checkpoint("runner_dispatch")
         rc = 0
         for plan in plans:
             proc = subprocess.run(plan, cwd=runner_report["path"], env=child_env)
@@ -951,8 +971,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[clb] runner invocation failed rc={proc.returncode}: {' '.join(plan[:4])} ...",
                       file=sys.stderr)
                 break
+        served = manifest["server_observation"] = served_profiles(out)
         collect_results(out)
-        final.update({"outcome": "completed" if rc == 0 else "runner_failed", "exit_code": int(rc)})
+        outcome = "runner_failed" if rc else "refused" if served["refuse"] else "completed"
+        if served["refuse"]:  # the runner may exit 0 although its adapter sent such a server no task
+            rc = rc or 1
+            final["refusal"] = {"stage": "server_observation", "refuse": served["refuse"], "exit_code": int(rc),
+                                "reason": "served_settings_mismatch" if served["available"] else "server_not_observed"}
+            print("[clb] not every server of this run was confirmed to serve its settings: "
+                  + ", ".join(served["refuse"]), file=sys.stderr)
+        final.update({"outcome": outcome, "exit_code": int(rc)})
         print(f"[clb] run root: {out}")
         return rc
 
