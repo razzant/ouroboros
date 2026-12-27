@@ -50,12 +50,13 @@ def _to_summary(page, *, pro: bool) -> None:
     page.wait_for_selector(".summary-card", timeout=30_000)
 
 
-def _start(page, posts) -> None:
-    """Start once the wizard's own preview gate opens (it refuses to send while subagents update)."""
+def _start(page, posts, host=None) -> None:
+    """Start once the wizard's own preview gate opens (it refuses to send while subagents update). ``host``: the page
+    around a framed wizard, whose frame may be gone a moment after the press."""
     sent = len(posts)
     for _ in range(60):
         page.locator("#next-btn:not([disabled])").click(timeout=30_000)
-        page.wait_for_timeout(500)
+        (host or page).wait_for_timeout(500)
         if len(posts) > sent:
             return
     raise AssertionError("the wizard never sent the completion")

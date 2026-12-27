@@ -117,7 +117,7 @@ def test_the_chosen_access_runs_before_the_first_words(setup_server, tmp_path, a
             wizard = page.locator(".onboarding-frame").element_handle().content_frame()
             _to_start(wizard, srv.llm_url, access)
             pressed = time.time()
-            _start(wizard, seen["completions"])
+            _start(wizard, seen["completions"], page)
             if access == "pro":
                 expect(page.locator(CARD)).to_contain_text("Restarting once to apply Pro access", timeout=120_000)
                 assert page.locator(CARD + " button").count() == 0
@@ -255,8 +255,9 @@ def test_nothing_restarts_once_the_moment_has_passed(setup_server, tmp_path, mon
             _refuse(page)
             page.goto(srv.url + "/", wait_until="domcontentloaded", timeout=60_000)
             page.wait_for_selector(".onboarding-frame", timeout=60_000)
-            _to_start(page.locator(".onboarding-frame").element_handle().content_frame(), srv.llm_url, "pro")
-            _start(page.locator(".onboarding-frame").element_handle().content_frame(), seen["completions"])
+            wizard = page.locator(".onboarding-frame").element_handle().content_frame()
+            _to_start(wizard, srv.llm_url, "pro")
+            _start(wizard, seen["completions"], page)
             card = page.locator(CARD)
             expect(card).to_contain_text("I could not restart to apply Pro access.", timeout=120_000)
             doors = _doors(page)
