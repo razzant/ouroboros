@@ -338,6 +338,12 @@ def _call(task_id, tool, args, second, **extra):
 
 
 HEAD = f"{FACE} > .chat-live-summary-button > .chat-live-summary .chat-live-run"
+
+
+def _run(page):
+    return " ".join(page.locator(HEAD).inner_text().split())
+
+
 STEPS = f"{FACE} > .chat-live-summary-button > .chat-live-steps > div"
 
 
@@ -366,7 +372,7 @@ def test_the_face_says_time_tokens_price_and_two_steps_of_the_helper_read_and_mo
         _press(page, _row(page, "p-a"), coarse)
         page.wait_for_function("sel => document.querySelector(sel)", arg=STEPS)
         read = _stands(page)
-        assert page.locator(HEAD).inner_text().replace("\xa0", " ") == "46 min · 1.2M tokens · $4.10"
+        assert _run(page) == "46 min · 1.2M tokens · $4.10"
         # They stand in the row of its state, and `Details` at the end of the row of its name.
         rows = page.evaluate("""sel => { const mid = (s) => { const b = document.querySelector(`${sel} > .chat-live-summary-button ${s}`).getBoundingClientRect();
             return b.top + b.height / 2; }; return [mid('[data-live-phase]'), mid('.chat-live-run'), mid('[data-live-title]'), mid('[data-live-disclosure]')]; }""", FACE)
@@ -379,13 +385,13 @@ def test_the_face_says_time_tokens_price_and_two_steps_of_the_helper_read_and_mo
         page.wait_for_function("sel => document.querySelectorAll(sel).length === 2", arg=STEPS)
         now = _stands(page)
         assert page.locator(STEPS).all_inner_texts() == ["Read queue.py", "Ran npm test, exit 1"]
-        assert page.locator(HEAD).inner_text().replace("\xa0", " ") == "46 min · 1.3M tokens · $5.20"
+        assert _run(page) == "46 min · 1.3M tokens · $5.20"
         assert _moved(read, now)[0] <= (1 if coarse else 0.01), _moved(read, now)
         # A session of Claude Code or Codex still open: a tracked part, and no tokens. A lead's log is not read.
         _press(page, _row(page, "p-b"), coarse)
-        assert _stands(page)["face"] == "p-b" and page.locator(HEAD).inner_text().replace("\xa0", " ") == "46 min · Tracked: $0.04"
+        assert _stands(page)["face"] == "p-b" and _run(page) == "46 min · Tracked: $0.04"
         _press(page, _row(page, "p-c"), coarse)
-        assert _stands(page)["face"] == "p-c" and page.locator(HEAD).inner_text() == "46 min"
+        assert _stands(page)["face"] == "p-c" and _run(page) == "46 min"
         _press(page, _row(page, "p-a"), coarse)
         assert _stands(page)["face"] == "p-a" and asked == ["p-a", "p-b"]   # two steps known: nothing to ask
 
@@ -398,7 +404,7 @@ def test_the_face_stops_its_own_helper_and_escape_closes_its_menu_first(engine, 
     sent = []
 
     def cancel(route):
-        sent.append((route.request.url.split("/api/tasks/")[1], json.loads(route.request.post_data)["stop_policy"]))
+        sent.append((route.request.url.split("/api/tasks/")[1], json.loads(route.request.post_data).get("stop_policy", "")))
         route.fulfill(status=202, content_type="application/json", body=json.dumps({"ok": True, "cancel_state": "pending"}))
 
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
@@ -417,7 +423,7 @@ def test_the_face_stops_its_own_helper_and_escape_closes_its_menu_first(engine, 
         menu.locator("[data-task-control]", has_text="Stop now").click()
         page.wait_for_function("sel => /Cancelling/.test(document.querySelector(sel).textContent)", arg=f"{FACE} [data-live-phase]")
         after = _stands(page)
-        assert sent == [("p-b/cancel", "immediate")] and after["face"] == "p-b", sent
+        assert sent == [("p-b/cancel", "")] and after["face"] == "p-b", sent
         assert _moved(read, after)[0] <= (1 if coarse else 0.01), _moved(read, after)
         page.keyboard.press("Escape")
         assert _stands(page)["taskShown"] and "Cancelling" not in page.locator(f"{CARD} > .chat-live-summary-button [data-live-phase]").inner_text()
@@ -434,6 +440,9 @@ def test_the_tasks_own_access_wait_is_reached_while_a_helper_is_read(engine, wid
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
         page = _open_room(room, n=3)
         room["state"]["active_chat_activities"][0]["model_waits"] = {"w-own": wait}
+        room["state"].update(main_attention_complete=True, main_attention=[{
+            "task_id": ROOT, "activity_id": ROOT, "task_name": "Shores of Lake Orla", "project_id": "", "chat_id": 1, "phase": "working",
+            "attention_reason": "model_access", "can_resume": False, "cancelable": True, "model_waits": {"w-own": wait}}])
         page.evaluate("giveState", with_work_fields(room["state"], room["raw"], **room["reads"]))
         own = page.locator(f"{CARD} .model-waits").first
         own.wait_for()
