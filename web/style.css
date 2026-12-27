@@ -1478,6 +1478,8 @@ html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window :is(.pl
 
 #page-files > :is(.app-page-header, .files-band) { position: relative; z-index: 2; pointer-events: none; }
 #page-files > :is(.app-page-header, .files-band) :is(button, input, label) { pointer-events: auto; }
+/* In a sheet the whole head takes the finger that pulls the sheet down (drawer_drag.js), as every place's does. */
+html:is([data-layout="stack"], [data-telegram-fullscreen]) #page-files > .app-page-header { pointer-events: auto; }
 /* A location or a row of actions that scrolls takes the pointer whole, so a sideways wheel or swipe between two of its
    controls moves it as one on a control does; the band's other empty parts stay the list's. */
 #page-files > :is(.app-page-header, .files-band) :is(.files-breadcrumb, .app-page-toolbar):is([data-scroll-start], [data-scroll-end]) { pointer-events: auto; }

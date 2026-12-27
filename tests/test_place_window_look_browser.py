@@ -8,7 +8,7 @@ import pytest
 from tests._phone_touch import touch
 from tests.test_design_system_gate_browser import seed_page
 from tests.test_place_window_browser import CLOSED, DESK, PHONE, ROOMS, enter, press_icon, rows, subscription_ui
-from tests.test_shell_interactions_browser import boot, evidence, shell_ui
+from tests.test_shell_interactions_browser import CALL_MARK, _route_call_mark_assets, boot, evidence, shell_ui
 
 pytestmark = [pytest.mark.ui_browser]
 __all__ = ['shell_ui', 'subscription_ui']
@@ -142,3 +142,51 @@ def test_a_finger_pulls_the_sheet_down_and_never_the_list_out(shell_ui, tmp_path
     for name in ('sideways', 'sideways on the strip', 'a short pull'):
         assert facts[name] == {'place': 'circles', 'drawer': False, 'project': over == 'project', 'top': 52}, (name, facts)
     assert (facts['closed']['place'], facts['closed']['drawer'], facts['closed']['project']) == ('', False, over == 'project'), facts
+
+
+def test_the_name_of_files_pulls_its_sheet_down_too(shell_ui, tmp_path):
+    if shell_ui['engine'] != 'chromium':
+        pytest.skip('CDP Input.dispatchTouchEvent requires Chromium')
+    page = seed_page(shell_ui, *PHONE)
+    try:
+        boot(page, shell_ui)
+        press_icon(page, PHONE, 'files')
+        at = page.evaluate('''() => { const head = document.querySelector('#page-files > .app-page-header').getBoundingClientRect();
+            for (let x = 20; x < 220; x += 4) { const y = head.top + head.height / 2, hit = document.elementFromPoint(x, y);
+                if (!hit.closest('button, input, label')) return [x, y]; } }''')
+        assert at, 'the head shows a part that is no control'
+        touch(page, *at, 300, (0, 420))
+        page.wait_for_function(CLOSED)
+    finally:
+        evidence(tmp_path, 'place-sheet-pull-files', {})
+        page.close()
+
+
+@pytest.mark.parametrize('size,way', [(DESK, ''), ((960, 600), ''), ((1726, 1093), ''), (PHONE, ''), (PHONE, 'telegram')],
+                         ids=['desk', '150 per cent', 'large', 'phone', 'telegram'])
+def test_the_mark_of_a_running_call_stands_in_the_free_strip_above_the_window(shell_ui, tmp_path, size, way):
+    page = seed_page(shell_ui, *size, telegram=bool(way))
+    if way:
+        page.add_init_script(f'({TELEGRAM})(true)')
+    facts, row = {}, 47 + 46 if way else 0
+    probe = '''() => { const box = (what) => { const b = document.querySelector(what).getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; };
+        return {mark: box('.call-mark'), end: box('.call-mark-end'), window: box('#place-window'), list: document.documentElement.style.getPropertyValue('--call-mark-height')}; }'''
+    try:
+        _route_call_mark_assets(page)
+        boot(page, shell_ui)
+        page.evaluate(CALL_MARK)
+        facts['room'] = page.evaluate(probe)
+        press_icon(page, size, 'files')
+        page.wait_for_timeout(200)
+        facts['open'] = page.evaluate(probe)
+        page.locator('.call-mark-end').click()
+        facts['ended'], facts['place'] = page.evaluate("[window.__testCallMark.ended, document.documentElement.dataset.placeOpen]")
+        page.locator('#place-window').screenshot(path=str(tmp_path / 'window.png'))
+    finally:
+        evidence(tmp_path, f'place-call-mark-{"x".join(map(str, size))}{way}-{shell_ui["engine"]}', facts)
+        page.close()
+    left, top, right, bottom = facts['open']['mark']
+    assert row <= top and bottom <= facts['open']['window'][1] and 0 <= left and right <= size[0], facts
+    assert abs((left + right) / 2 - size[0] / 2) <= 1 and bottom - top <= 48, facts
+    assert (facts['ended'], facts['place']) == (1, 'files'), 'End ends the call, and the place stays'
+    assert facts['open']['list'] == facts['room']['list'], ('the list keeps the room it had', facts)

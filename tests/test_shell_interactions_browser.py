@@ -1408,6 +1408,21 @@ def test_telegram_paired_side_insets_cap_docked_sidebar_to_actual_app_width(shel
     assert facts['saved_after_inward'] and facts['saved_after_inward'][-1] == {'sidebar_width': 360}, facts
 
 
+# The mark of a running call as its own module draws it; `__testCallMark` counts what its two buttons were asked.
+CALL_MARK = """async () => {
+    await new Promise((ok, err) => document.head.append(Object.assign(document.createElement('link'),
+        {rel: 'stylesheet', href: '/api/extensions/live_conversation/ui/test/call.css', onload: ok, onerror: () => err(new Error('call.css'))})));
+    const { trackCallMark } = await import('/api/extensions/live_conversation/ui/test/call_mark.js');
+    const ctrl = {onScreen: false, ended: 0, revealed: 0};
+    ctrl.session = {active: true, liveSince: Date.now() - 12_000, end() { ctrl.ended += 1; }};
+    ctrl.entry = trackCallMark({session: ctrl.session, label: () => 'Project 0: a descriptive project name',
+        onScreen: () => ctrl.onScreen, reveal() { ctrl.revealed += 1; }, page: document.getElementById('page-chat')});
+    ctrl.entry.changed();
+    window.__testCallMark = ctrl;
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+}"""
+
+
 def _route_call_mark_assets(page):
     call_ui_dir = setup_browser.WEB.parent / 'skills' / 'live_conversation' / 'ui'
 
@@ -1496,18 +1511,6 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
     its actions menu scroll cleanly above the badge and open via real pointer activation without hitting End call;
     stack layout, hide and destroy reserve zero extra clearance."""
     ten = PROJECTS[:10]
-    mount_js = """async () => {
-        await new Promise((ok, err) => document.head.append(Object.assign(document.createElement('link'),
-            {rel: 'stylesheet', href: '/api/extensions/live_conversation/ui/test/call.css', onload: ok, onerror: () => err(new Error('call.css'))})));
-        const { trackCallMark } = await import('/api/extensions/live_conversation/ui/test/call_mark.js');
-        const ctrl = {onScreen: false, ended: 0, revealed: 0};
-        ctrl.session = {active: true, liveSince: Date.now() - 12_000, end() { ctrl.ended += 1; }};
-        ctrl.entry = trackCallMark({session: ctrl.session, label: () => 'Project 0: a descriptive project name',
-            onScreen: () => ctrl.onScreen, reveal() { ctrl.revealed += 1; }, page: document.getElementById('page-chat')});
-        ctrl.entry.changed();
-        window.__testCallMark = ctrl;
-        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    }"""
     synced_height_js = """() => {
         const mark = document.querySelector('.call-mark');
         if (!mark || mark.hidden) return false;
@@ -1607,7 +1610,7 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
         boot(page, shell_ui)
         facts['before_call'] = page.evaluate(probe_js)
 
-        page.evaluate(mount_js)
+        page.evaluate(CALL_MARK)
         page.wait_for_function(synced_height_js, timeout=5_000)
         settle(page)
         facts['docked_scrollers'] = [row['node'] for row in sidebar_metrics(page)]
@@ -1664,7 +1667,7 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
         _route_call_mark_assets(page)
         boot(page, shell_ui)
         page.locator('#nav-version-check').wait_for(state='visible')
-        page.evaluate(mount_js)
+        page.evaluate(CALL_MARK)
         page.wait_for_function(synced_height_js, timeout=5_000)
         settle(page)
         facts['touch_check'] = page.evaluate(foot_hits)
