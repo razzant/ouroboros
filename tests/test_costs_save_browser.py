@@ -256,6 +256,7 @@ def test_a_limit_for_each_month_is_set_and_removed_where_it_stands(costs_ui, the
     _type(page, MONTH, "40000", leave="Enter")
     _says(page, MONTH, "Saved · was no limit · Undo", "ok")
     assert saves == [{MONTH: 40000, ZONE: zone}], saves
+    page.locator('[data-costs-view="month"] >> text=Full breakdown').click()  # the page opens on the month now; the card is a level further
     page.wait_for_function(said, arg=["costs-meter-total", "This month"])
     assert [page.text_content(f"#{name}") for name in ("cost-spent", "cost-of", "cost-left", "cost-when")] == [
         "$27,800", "of $40,000", "$12,200 left", "Lasts until about Dec\N{NO-BREAK SPACE}31. Starts over on January\N{NO-BREAK SPACE}1 (Europe/Moscow)."]

@@ -113,7 +113,7 @@ def test_the_limit_for_each_month_goes_from_the_page_to_the_ledger_and_back(dire
 
             typed(page, "1")
             card(page, "This month", "$2", "Limit reached: new paid work is refused", turns)
-            _nav(page, "chat")
+            page.click(".place-window .place-close")
             expect(page.locator("#chat-budget-text")).to_have_text("$2 of $1", timeout=60_000)
             _nav(page, "dashboard")
             page.click('[data-dashboard-tab="costs"]')
