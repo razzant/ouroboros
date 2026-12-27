@@ -1057,13 +1057,12 @@ function openCardControls(anchor, record, read, { stop, afterAction }) {
     const stopOne = (target, action) => target === record.groupId && !record.finished ? stop(action) : requestStop(target, action);
     if (!work) return legacy ? openTaskControls(anchor, record.groupId, { canAct, afterAction,
         stop: action => stopOne(record.groupId, action), actions: cardMenuActions(null, record, activity, work, stopOnly) }) : null;
-    return openWorkControls(anchor, work, { cancelPending, canAct, afterAction, stopOne, note: leadsWork(record) ? HELPERS_STOP_TOO : '' });
+    return openWorkControls(anchor, work, { cancelPending, canAct, afterAction, stopOne, note: record.isSubagent ? HELPERS_STOP_TOO : '' });
 }
 
-// A Stop takes the whole tree under its task; on a helper's card only the helper itself is in sight.
-const HELPERS_STOP_TOO = 'Its own subagents stop too.';
-const leadsWork = (record) => record.isSubagent
-    && [...(record.subagentsEl?.querySelectorAll?.('.chat-live-card') || [])].some((card) => card.dataset.finished !== '1');
+// A Stop takes the whole tree under its task, those it starts while the menu stands open with it; on a helper's card only the
+// helper itself is in sight.
+const HELPERS_STOP_TOO = 'Its own subagents stop too, if it has any.';
 
 let cardNameSeq = 0;
 

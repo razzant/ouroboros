@@ -618,7 +618,7 @@ export function newerSince(record, grants, activity) {
 
 /** Take back the Cancelling… a press put on an open card: `prior` is the phase to restore. Another mark since (the next
  *  attempt's own press, or a cancellation its record proved) is not this press's to take (`stopMark`). */
-export function releaseStop(record, btn, mark, prior = captureLiveCardPhaseState(record)) {
+export function releaseStop(record, btn, mark, prior = { ...captureLiveCardPhaseState(record), cancelPendingPolicy: '' }) {
     if (record.finished || record.stopMark !== mark) return false;
     if (btn) btn.disabled = false;
     const view = restoreLiveCardPhaseState(record, prior);

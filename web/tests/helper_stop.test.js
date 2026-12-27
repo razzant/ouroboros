@@ -49,9 +49,11 @@ test('an older server states no controls, so no helper has a Stop; a newer one g
     page.state({ a: member('working', both('a')), b: member('queued', { controls: [stopOf('b')] }) });
     assert.deepEqual([page.stopOf('a').textContent, page.stopOf('b').textContent], ['Stop this one…', 'Stop this one…']);
     press(page.stopOf('b'));
-    assert.deepEqual([page.menu(), page.note()], [['stop_now'], []]);
+    // A helper alone now can lead a team before the press: the Stop takes that team too, so the menu always says it.
+    const says = ['Its own subagents stop too, if it has any.'];
+    assert.deepEqual([page.menu(), page.note()], [['stop_now'], says]);
     press(page.stopOf('a'));
-    assert.deepEqual([page.menu(), page.note()], [['finalize', 'stop_now'], ['Its own subagents stop too.']], 'a lead stops its tree');
+    assert.deepEqual([page.menu(), page.note()], [['finalize', 'stop_now'], says]);
 });
 
 test('a lead without an offer never takes its helper\'s button, nor does the task; the button stays the same through every body', async (t) => {
@@ -111,6 +113,52 @@ test('when both the Stop and the reading of the result are lost the button comes
     assert.equal(page.cancels.length, 2);
     assert.equal(page.cancels[0].stop_action_id, page.cancels[1].stop_action_id);
     assert.match(page.chip('b'), /Cancelling/);
+});
+
+test('a Stop refused after another attempt began leaves that attempt its phase and its button', async (t) => {
+    let answer;
+    const page = await room(t, { answer: () => new Promise((resolve) => { answer = resolve; }) });
+    const body = (attempt) => page.state({ a: member('working'), b: member('working', { ...both('b'), task_attempt: attempt, queue_attempt: attempt }) });
+    body(1);
+    press(page.stopOf('b'));
+    page.choose('stop_now');
+    page.record('b').controlEpisode = {};   // the state body told the card of the next attempt (noteControlQueue)
+    body(2);
+    answer({ ok: false, status: 503, json: async () => ({ error: 'busy' }) });
+    await settle();
+    body(2);
+    assert.match(toastMessages(page.body).join(), /Cancel failed/);
+    assert.deepEqual([page.stopOf('b').disabled, page.chip('b')], [false, 'Working']);
+});
+
+test('a refused Stop now leaves an accepted Wrap up as it was', async (t) => {
+    let refuse = false;
+    const tasks = { b: { task_id: 'b', status: 'running', cancel_state: 'pending', stop_policy: 'finalize_then_cancel', ...lineage('b', 'writer', 'a') } };
+    const page = await room(t, { tasks, answer: () => (refuse ? { ok: false, status: 503, json: async () => ({ error: 'busy' }) }
+        : { ok: true, status: 202, json: async () => ({ ok: true, cancel_state: 'pending' }) }) });
+    page.state({ a: member('working'), b: member('working', both('b')) });
+    press(page.stopOf('b'));
+    page.choose('finalize');
+    await settle();
+    const chip = page.chip('b');
+    assert.match(chip, /Finalizing/);
+    refuse = true;
+    tasks.b = new Error('offline');
+    press(page.stopOf('b'));
+    page.choose('stop_now');
+    await settle();
+    assert.deepEqual([page.chip('b'), page.stopOf('b').disabled], [chip, false]);
+    press(page.stopOf('b'));
+    assert.deepEqual(page.menu(), ['stop_now'], 'the Wrap up is not offered again');
+});
+
+test('a card that learns late that it is a helper asks for its buttons then', async (t) => {
+    const page = await room(t);
+    page.state({ a: member('working'), late: member('working', both('late')) });
+    page.chat({ role: 'assistant', is_progress: true, narration: true, content: 'I start', text: 'I start', task_id: 'late', ts: at(3), task_attempt: 1 });
+    assert.equal(page.stopOf('late'), null);
+    page.chat(said('late', 'I go on', 4));
+    assert.equal(page.stopOf('late')?.textContent, 'Stop this one…');
 });
 
 test('a helper stopped from another window settles from its stored result, with its own cause and no complaint', async (t) => {

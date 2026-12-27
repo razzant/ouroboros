@@ -950,7 +950,7 @@ export function createChatInstance({
         const stored = await (moved() ? undefined : readCardDetail(record, { fresh: true }).catch(() => {}));
         withStableViewport(() => {
             if (moved() || restore === false && outlivesStop(record, cancelableTaskIds.get(taskId), stored)) {
-                return restore === false && !isPortal(record) && releaseStop(record, btn, mark);
+                return restore !== undefined && !isPortal(record) && releaseStop(record, btn, mark);
             }
             if (btn && !record.finished && soft && record.cancelPendingPolicy === 'finalize') btn.disabled = false;
             if (stored && isPortal(record) && !portals.acceptsDetail(record, stored)) return false;
@@ -1396,6 +1396,7 @@ export function createChatInstance({
             record.root.dataset.subagent = '1';
             promoteChildCard(record, workState);
             if (record.finished) setLiveCardPhase(record, replayTerminalPhase(record), record.phaseEl.textContent, record.phaseEl.className);
+            syncCancelRunButton(record);
             // This shell received frames before its lineage.
             syncBlockChrome(record);
             refitCollapsedActivity(record);  // a child shows one line
