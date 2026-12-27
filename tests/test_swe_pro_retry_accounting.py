@@ -1,6 +1,5 @@
 """Offline fixtures for the sequential Pro driver's volume and retry contracts."""
 
-import json
 import shutil
 import subprocess
 import sys
@@ -9,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from devtools.benchmarks.common.manifests import read_json
 from devtools.benchmarks.swe_bench_pro import run_records as records
 from devtools.benchmarks.swe_bench_pro.e1v2 import auto_run, run_pro
 from ouroboros import usage_accounting, usage_store
@@ -142,7 +142,7 @@ def test_auto_retry_keeps_paid_attempts_or_stops_before_replay(tmp_path, monkeyp
         if attempt:
             assert code == 0 and restores == ["-synthetic"]
             assert not (folder / records.RESTORE_PENDING).exists()
-        run = records.RunFolder(folder, json.loads((folder / records.CONFIGURATION).read_text()))
+        run = records.RunFolder(folder, read_json(folder / records.CONFIGURATION))
         run.open({})
         patch = "patch" if attempt else ""
         errors = 3 if fault == "empty_with_errors" and not attempt else 0
@@ -155,7 +155,7 @@ def test_auto_retry_keeps_paid_attempts_or_stops_before_replay(tmp_path, monkeyp
     monkeypatch.setattr(auto_run, "restore", restore)
     monkeypatch.setattr(auto_run, "run_one", solve)
     assert auto_run.main() == code
-    extra = json.loads((out / "auto_run_manifest.json").read_text())["extra"]
+    extra = read_json(out / "auto_run_manifest.json")["extra"]
     assert extra.get("stop_reason") == reason
     assert attempts == ([0, 1] if code == 0 else [0])
     assert restores == (["-synthetic"] if code in (0, 4) else [])

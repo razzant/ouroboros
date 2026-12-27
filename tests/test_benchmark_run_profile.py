@@ -4,6 +4,7 @@ Offline: synthetic settings, toy repositories and loopback stubs. No model, hub,
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -13,7 +14,9 @@ import pytest
 
 from devtools.benchmarks.common import run_profile as rp
 from ouroboros.gateway.owner_authorship import in_force
+from ouroboros.safety_config import OWN_LIFE_COVERAGE_KEY, supervisor_levels
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+from ouroboros.settings_integrity import SETTINGS_INTEGRITY_ENV
 from tests._benchmark_servers import MODEL, _serving, committed_template, stub_server
 
 CONTEXT, SAFETY, ROUNDS, CEILING = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_SAFETY_MODE", "OUROBOROS_MAX_ROUNDS",
@@ -97,11 +100,31 @@ def test_named_choices_survive_when_empty_equal_to_the_default_or_in_an_old_form
     assert rp.expected_view(unmarked)["OUROBOROS_MAX_WORKERS"] != 10
 
 
-def test_safety_choice_names_the_consciousness_level_it_also_moves():
-    document, record = rp.fresh_settings({SAFETY: ("off", "the container is the boundary")})
-    level = rp.expected_view(document)["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]
-    assert level == "off" != _fresh_view()["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]
-    assert record["implied_by_deviations"] == {"OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}
+@pytest.mark.parametrize("owner_level, own_life_level", [
+    pytest.param("light", None, id="owner-light"),
+    pytest.param("off", None, id="owner-off"),
+    pytest.param("full", None, id="owner-full"),
+    pytest.param("off", "light", id="independent-level"),
+])
+def test_first_save_keeps_safety_levels_independent(owner_level, own_life_level):
+    choices = {SAFETY: (owner_level, "the benchmark method")}
+    if own_life_level is not None:
+        choices[OWN_LIFE_COVERAGE_KEY] = (own_life_level, "the method's separate background setting")
+    document, record = rp.fresh_settings(choices)
+    expected = {SAFETY: owner_level, OWN_LIFE_COVERAGE_KEY: (
+        _fresh_view()[OWN_LIFE_COVERAGE_KEY] if own_life_level is None else own_life_level)}
+    assert document.get(OWN_LIFE_COVERAGE_KEY) == expected[OWN_LIFE_COVERAGE_KEY]
+    ambient = {OWN_LIFE_COVERAGE_KEY: "light" if expected[OWN_LIFE_COVERAGE_KEY] == "full" else "full"}
+    raw_bytes = json.dumps(document, ensure_ascii=False, indent=2).encode()
+    pinned = {SETTINGS_INTEGRITY_ENV: hashlib.sha256(raw_bytes).hexdigest()}
+    for environ in ({}, pinned, ambient, {**ambient, **pinned}):
+        levels = supervisor_levels(json.loads(raw_bytes), environ=environ)
+        assert {key: levels[key].get("next_task") for key in expected} == expected
+    view = rp.expected_view(document)
+    assert {key: view[key] for key in expected} == expected
+    assert OWN_LIFE_COVERAGE_KEY not in record["implied_by_deviations"]
+    assert (OWN_LIFE_COVERAGE_KEY in record["deviations"]) is (own_life_level is not None)
+    assert (OWN_LIFE_COVERAGE_KEY in record["carried_first_save_values"]) is (own_life_level is None)
 
 
 def test_choices_made_in_the_environment_are_checked_to_survive_the_file():

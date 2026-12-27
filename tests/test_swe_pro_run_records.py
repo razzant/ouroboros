@@ -277,10 +277,26 @@ def test_duplicate_test_outcomes_are_order_independent(tmp_path, statuses, expec
 
 def test_only_required_test_conflicts_affect_the_verdict(tmp_path):
     path = tmp_path / "output.json"
-    records.write_json(path, {"tests": [{"name": "required", "status": "PASSED"},
-                                         {"name": "extra", "status": "PASSED"},
-                                         {"name": "extra", "status": "FAILED"}]})
-    assert grade_pro.instance_verdict(path, {"PASS_TO_PASS": ["required"]}) == ("pass", "", "1/0/1")
+    required = "test_例"
+    output = {"tests": [{"name": required, "status": "PASSED"},
+                        {"name": "extra", "status": "PASSED"},
+                        {"name": "extra", "status": "FAILED"}]}
+    path.write_text(json.dumps(output, ensure_ascii=False), encoding="utf-8")
+    assert grade_pro.instance_verdict(path, {"PASS_TO_PASS": [required]}) == ("pass", "", "1/0/1")
+
+
+def test_grade_joins_utf8_sample_and_output_with_literal_line_separator(tmp_path):
+    iid = "instance_пример"
+    required = "test_例\u2028second_part"
+    raw_sample = tmp_path / "sample.jsonl"
+    payload = json.dumps({"instance_id": iid, "FAIL_TO_PASS": [required]}, ensure_ascii=False)
+    raw_sample.write_bytes(b'\r\n{invalid}\r\n' + payload.encode("utf-8") + b"\r\n")
+    output = tmp_path / "ours_output.json"
+    output.write_text(json.dumps({"tests": [{"name": required, "status": "PASSED"}]},
+                                 ensure_ascii=False), encoding="utf-8")
+
+    row = grade_pro.raw_sample_index(raw_sample).get(records.norm(iid))
+    assert grade_pro.instance_verdict(output, row) == ("pass", "", "1/0/1")
 
 
 def test_assigned_score_does_not_invent_pass_at_1_for_capture():
