@@ -28,12 +28,15 @@ import { resetSecretReveals } from './settings_secrets.js';
 import { checkerReads, checkerUses } from './settings_policy.js';
 import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
-(() => {
+/** The four bodies; a test hands in its own. */
+const BODIES = { signin: createSigninStep, skills: createStarterSkillsStep, limits: createLimitsStep, summary: createSummaryStep };
+
+/** Run setup in `root` from the served `bootstrap`; it ends by leaving the page. */
+export function startSetup({ bootstrap, root, bodies = BODIES }) {
     // The served document needs its own menu-key binding, and sign-in links must work inside the embedded WebView:
     // when framed, the pywebview bridge lives on the PARENT window; the installer finds it lazily.
     installAltMenuSuppression();
     installDesktopShellLinkInterceptor();
-    const bootstrap = window.__OURO_ONBOARDING_BOOTSTRAP__ || {};
     const contract = bootstrap.contract || {};
     const FRESH = bootstrap.freshInstall === true;
     const served = bootstrap.stepOrder || (contract.steps || []).map((step) => step.id);
@@ -43,7 +46,6 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     const PROFILES = contract.providerProfiles || {};
     const SLOTS = contract.modelSlots || [];
     const INITIAL = bootstrap.initialState || {};
-    const root = document.getElementById('root');
     const trim = (value) => String(value || '').trim();
 
     const state = {
@@ -214,8 +216,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     // ---- The preview: helpers, reviewers and roles for this draft, asked in the background -------------------------
-    const sentTiers = (draft) => setupTiers(startDraft(draft, opened, starts, { fresh: FRESH }), SLOTS, localSlot,
-        { token: state.role_tiers_if_unchanged, base: tierBase, retained: state.retainedTier, chosen: state.tierChoices });
+    const sentTiers = (draft) => startDraft(setupTiers(draft, SLOTS, localSlot,
+        { token: state.role_tiers_if_unchanged, base: tierBase, retained: state.retainedTier, chosen: state.tierChoices }), opened, starts, { fresh: FRESH });
     const proposals = () => (proposing() ? { propose_models: SLOTS.filter((slot) => ours(slot.stateKey)).map((slot) => slot.settingKey) } : {});
     function previewDraft() {
         const draft = draftSettings(), slots = SLOTS.filter(mayPropose);
@@ -310,12 +312,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             onPreviewStatus: sync,
         },
     };
-    signin = createSigninStep(env);
-    const limits = createLimitsStep(env);
-    const skills = createStarterSkillsStep({ ...env, offered: ORDER.includes('skills'), open: () => press('step', 'skills'),
+    signin = bodies.signin(env);
+    const limits = bodies.limits(env);
+    const skills = bodies.skills({ ...env, offered: ORDER.includes('skills'), open: () => press('step', 'skills'),
         keyLabels: Object.fromEntries(PROVIDER_FIELDS.map((field) => [field.settingKey, field.label])),
         draftHasKey: (key) => starterDraftHasKey(key, state, PROVIDER_FIELDS, bootstrap.secretPlaceholder) });
-    const summary = createSummaryStep({ ...env, consciousness: limits.consciousness, reads: env.facts,
+    const summary = bodies.summary({ ...env, consciousness: limits.consciousness, reads: env.facts,
         accessLabel: (mode) => (contract.runtimeModes || []).find((item) => item.value === mode)?.label || 'Advanced',
         keyWords: (key) => keyChoices.words(key), keySaid: (key) => signin.keySaid?.(key) || '' });
     // The list of skills and Review's row of it paint into the node a body leaves for them.
@@ -663,4 +665,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         resetSecretReveals(root);
     });
     show();
-})();
+}
+
+if (globalThis.window?.__OURO_ONBOARDING_BOOTSTRAP__) {
+    startSetup({ bootstrap: window.__OURO_ONBOARDING_BOOTSTRAP__, root: document.getElementById('root') });
+}

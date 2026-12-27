@@ -2429,12 +2429,12 @@ html[data-layout="stack"] .chat-find {
     outline: none;
 }
 
+/* The sheet's own calm ground (onboarding_sheet.css), up to the window's edges: nothing under setup works yet, so
+   nothing of it shows. */
 .onboarding-overlay-backdrop {
     position: absolute;
     inset: 0;
-    background: rgba(var(--media-rgb), 0.78);
-    backdrop-filter: var(--scrim-filter);
-    -webkit-backdrop-filter: var(--scrim-filter);
+    background: rgb(var(--media-rgb));
 }
 
 .onboarding-surface {
@@ -2458,7 +2458,6 @@ html[data-layout="stack"] .chat-find {
     display: flex;
     justify-content: flex-end;
     padding: 8px;
-    background: var(--bg-primary);
 }
 
 .onboarding-restart-card {

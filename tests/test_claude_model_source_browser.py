@@ -28,7 +28,7 @@ from tests._subscription_browser_shared import (
     role_ui as role_ui,
     subscription_ui as subscription_ui,
 )
-from tests.test_onboarding_layout_browser import ABSENT_AGY, OLD_PROGRAM
+from tests.test_onboarding_signin_browser import ABSENT_AGY, OLD_PROGRAM
 from tests.settings_browser_helpers import open_entry, open_settings, press_editor_save, settings_page
 
 pytestmark = [pytest.mark.ui_browser]

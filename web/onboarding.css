@@ -637,35 +637,7 @@ textarea::placeholder {
 .settings-inline-status[data-tone="warn"] { color: var(--status-warn-fg); }
 .settings-inline-status[data-tone="error"] { color: var(--status-error-fg); }
 
-@media (max-height: 820px), (max-width: 900px) {
-  :root {
-      }
-
-  .agent-family-row {
-    padding: 6px 10px;
-  }
-
-  .agent-family-list {
-    gap: 5px;
-    margin-top: 8px;
-  }
-
-  .agent-outcome {
-    margin-top: 8px;
-  }
-
-  .panel-card,
-  .summary-card,
-  .wizard-choice,
-  .wizard-runtime-strip {
-    padding: 10px 12px;
-  }
-}
-
-@media (max-width: 760px) {
-  :root {
-    }
-
+@container setup (max-width: 719px) {
   .field-grid,
   .grid.two,
   .grid.three,

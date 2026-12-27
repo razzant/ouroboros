@@ -48,7 +48,7 @@ def test_a_fresh_subagent_row_invites_and_only_a_save_attempt_makes_it_red() -> 
     assert "row._uiAttempted = true" in editor
     assert "Boolean(row._uiAttempted) && " in editor
     assert "row._uiAttempted && errors.length" in primitives
-    assert "agentsStep?.noteSaveAttempt?.();" in _read(MODULES / "onboarding_wizard.js")
+    assert "agents()?.noteSaveAttempt?.();" in _read(MODULES / "onboarding_wizard.js")
 
 
 def test_the_review_pool_is_a_catalog_mark_and_the_route_primitives_stay_reviewer_free() -> None:
@@ -91,9 +91,8 @@ def test_onboarding_previews_and_commits_the_visible_owner_draft() -> None:
     assert "'/api/onboarding/subagents/preview'" in client
     assert "response?.available_subagents" in _read(MODULES / "subagents_settings.js")
     assert "refreshSubagentsPreview" in step
-    assert "OUROBOROS_SUBAGENTS: catalogDraft()," in wizard
-    assert "function catalogDraft() { return agentsStep?.availableSubagents || state.availableSubagents; }" in wizard
-    assert "Heavy', trim(state.heavyModel)" not in wizard
+    # What Start sends of the list, and when, is held by web/tests/onboarding_core.test.js.
+    assert "OUROBOROS_SUBAGENTS: roster()" in wizard
     assert "OUROBOROS_MODEL_HEAVY" not in wizard
 
 
@@ -125,8 +124,8 @@ def test_generated_preview_is_background_and_whole_draft_clean_gated() -> None:
     editor = _read(MODULES / "subagents_settings.js")
     wizard = _read(MODULES / "onboarding_wizard.js")
     assert "void maybeRefreshGeneratedPreview({ force: true });" in editor
-    assert "void agentsStep.refreshSubagentsPreview({ force: true });" in wizard
-    assert "agentsStep?.invalidateGeneratedPreview();" in wizard
+    assert "void agents()?.refreshSubagentsPreview({ force: true });" in wizard
+    assert "agents()?.invalidateGeneratedPreview();" in wizard
 
 
 def test_status_refresh_and_active_task_copy_keep_the_frozen_semantics() -> None:

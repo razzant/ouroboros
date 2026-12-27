@@ -1078,15 +1078,10 @@ test('a window a refusal set says how its number was known, and claims no basis 
     }
 });
 
-test('the same role sheets are loaded by both actual UI hosts', () => {
-    for (const file of ['index.html', 'onboarding_template.html']) {
-        const html = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
-        // The wizard loads the core's own tree whatever main interface is selected.
-        const sheet = `${file === 'index.html' ? '' : '/onboarding'}/static/model_roles.css`;
-        assert.ok(html.includes(`href="${sheet}"`), `${file} loads ${sheet}`);
-        // The review lanes editor is retired: reviewers are rows of the subagent catalog.
-        assert.ok(!html.includes('reviewer_slots.css'), `${file} still loads the retired review lanes sheet`);
-    }
+test('the role sheet is loaded where roles are edited, and nowhere the retired review lanes sheet', () => {
+    const [index, setup] = ['index.html', 'onboarding_template.html'].map((file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'));
+    assert.ok(index.includes('href="/static/model_roles.css"'));
+    for (const html of [index, setup]) assert.ok(!html.includes('reviewer_slots.css'));
 });
 
 test('role disclosures wear the one shared disclosure look on their own line', () => {

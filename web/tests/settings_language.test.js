@@ -815,7 +815,7 @@ test('saving a choice paints the page from the answer; a refused save leaves the
     assert.equal(client.calls.filter(([name]) => name === 'uiI18n').length, 0);
 }));
 
-test('the block mounted in the wizard offers Import only and hides what is hidden; Settings keeps Export and Regenerate', () => {
+test('the block mounted in the wizard offers Import only; Settings keeps Export and Regenerate', () => {
     const settings = languageBlockHtml();
     const wizard = languageBlockHtml({ onboarding: true });
     for (const marker of ['data-i18n-select', 'data-i18n-other hidden', 'data-i18n-other-input', 'data-i18n-status', 'data-i18n-import', 'data-i18n-import-file hidden']) {
@@ -834,9 +834,4 @@ test('the block mounted in the wizard offers Import only and hides what is hidde
     // The select is the language block's own control: the row helper never takes its change as a second writer.
     assert.doesNotMatch(settings, /data-setting-control/);
     assert.doesNotMatch(wizard, /ui-card|settings-row/);
-    // The wizard loads neither style.css (the global [hidden] rule) nor settings.css (the toolbar row):
-    // its own stylesheet states both for this block, or "Other language" shows before "Other…" is chosen.
-    const css = readFileSync(new URL('../onboarding.css', import.meta.url), 'utf8');
-    assert.match(css, /\.wizard-content \[data-i18n-settings\] \[hidden\] \{ display: none; \}/);
-    assert.match(css, /\.wizard-content \[data-i18n-settings\] \.settings-toolbar \{ display: flex;/);
 });

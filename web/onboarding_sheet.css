@@ -25,15 +25,15 @@ body {
     max-width: none;
     height: 100%;
     margin: 0;
-    padding: 20px;
+    container: setup / size;
 }
 .wizard-shell {
     position: relative;
     display: grid;
     grid-template-columns: 280px minmax(0, 1fr);
     box-sizing: border-box;
-    width: min(880px, 100%);
-    height: min(560px, 100%);
+    width: min(880px, 100% - 40px);
+    height: min(560px, 100% - 40px);
     overflow: hidden;
     border-radius: var(--radius-sheet);
     background: var(--surface-object-opaque);
@@ -117,7 +117,7 @@ body {
 /* Words wait past the lower edge: they fade there. The title stands on top while its step scrolls, so the language chip
    beside it never lies over a row. */
 .sheet-body[data-scroll-below] { -webkit-mask-image: linear-gradient(#000 calc(100% - 44px), transparent); mask-image: linear-gradient(#000 calc(100% - 44px), transparent); }
-@media (min-width: 720px) {
+@container setup (min-width: 720px) {
     .wizard-shell:not([data-hero]) .sheet-body > .step-title:first-child { position: sticky; top: -34px; z-index: 1; margin: -34px -40px 0; padding: 34px 170px 10px 40px; background: var(--surface-object-opaque); }
     .wizard-shell:not([data-hero]) .sheet-body > .step-title:first-child + .step-copy { margin-top: calc(-3px - var(--gap)); }
 }
@@ -152,23 +152,22 @@ body {
 .sheet-language-menu [role^="menuitem"] { min-height: 36px; font-weight: 500; }
 .sheet-language-menu [aria-checked="true"] { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }
 .sheet-language-menu .ui-menu-note { padding: 8px 12px 6px; }
+@media (pointer: coarse) { .sheet-language-menu [role^="menuitem"] { min-height: 46px; font-size: var(--type-section); } }
 .sheet-language-field { display: grid; gap: 8px; width: 288px; padding: 14px; }
 .sheet-language-field > div { display: flex; gap: 8px; }
 .sheet-language-field .ui-control { flex: 1; min-width: 0; }
 .sheet-language-field .ui-menu-note { padding: 0; }
 
 /* A lower window: the sheet takes its height, the sign gives some back. */
-@media (min-width: 720px) and (max-height: 640px) {
-    #root { padding: 12px 20px; }
+@container setup (min-width: 720px) and (max-height: 640px) {
+    .wizard-shell { height: min(560px, 100% - 24px); }
     .sheet-sign { width: 128px; height: 128px; }
     .sheet-rail { margin-top: 14px; }
     .wizard-step { height: 46px; }
 }
 
 /* The phone: the full screen. The sign is big over the first face and goes to the corner after it. */
-@media (max-width: 719px) {
-    body { background: var(--surface-object-opaque); }
-    #root { align-items: stretch; padding: 0; }
+@container setup (max-width: 719px) {
     .wizard-shell { grid-template: "sign mood lang" auto "rail rail rail" auto "main main main" minmax(0, 1fr) / auto minmax(0, 1fr) auto; width: 100%; height: 100%;
         padding-top: calc(12px + env(safe-area-inset-top)); border-radius: 0; box-shadow: none; }
     .sheet-side { display: contents; }
@@ -193,7 +192,6 @@ body {
     .sheet-act { width: 100%; }
     .sheet-big.btn { --control-h: 54px; }
     .sheet-row { min-height: 60px; }
-    .sheet-language-menu [role^="menuitem"] { min-height: 46px; font-size: var(--type-section); }
     .wizard-shell[data-hero] { grid-template: "none none lang" auto "rail rail rail" auto "sign sign sign" minmax(92px, 1fr) "mood mood mood" auto "main main main" auto / 1fr 1fr auto;
         overflow-y: auto; scrollbar-width: none; }
     [data-hero] .sheet-sign { grid-template-rows: minmax(0, 1fr); box-sizing: border-box; width: 100%; height: auto; min-height: 0; margin: 0; padding: 18px 0 10px; }
@@ -202,12 +200,12 @@ body {
     [data-hero] .sheet-body { --gap: 22px; padding: 18px 20px calc(22px + env(safe-area-inset-bottom)); overflow: visible; }
     [data-hero] .wizard-footer { padding: 0 16px calc(12px + env(safe-area-inset-bottom)); }
 }
-@media (max-width: 719px) and (max-height: 700px) {
+@container setup (max-width: 719px) and (max-height: 700px) {
     [data-hero] .sheet-body { --gap: 14px; padding-top: 10px; }
     [data-hero] .sheet-sign { padding: 12px 0 6px; }
     .sheet-big.btn { --control-h: 48px; }
 }
-@media (max-width: 380px) {
+@container setup (max-width: 380px) {
     .wizard-step:not([aria-current]) .wizard-step-index { display: none; }
     .sheet-mood { margin-inline: 8px; }
     .wizard-footer { gap: 2px; padding-inline: 4px 12px; }

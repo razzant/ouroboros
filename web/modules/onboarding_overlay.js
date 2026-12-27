@@ -53,8 +53,8 @@ function removeOverlay() {
  * full-viewport fixed layer, so it intercepts the ordinary UI while transparent.
  * The app under it is inert from the first moment (no key reaches it, no room
  * there is read) and gets that and its focus back when the shell leaves.
- * The dark scrim arrives with the answer, so a configured install (204) never
- * flashes a dimmed screen on its way to the app.
+ * Its ground arrives with the answer, so a configured install (204) never
+ * flashes an empty screen on its way to the app.
  */
 function mountOverlayShell() {
     removeOverlay();
