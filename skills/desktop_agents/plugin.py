@@ -8,6 +8,7 @@ import os
 import pathlib
 import stat
 import urllib.parse
+from datetime import datetime
 from typing import Any, Optional
 
 from .lib import common as c
@@ -172,14 +173,14 @@ def register(api: Any) -> None:
         """The host's return door for this exact send's later answer (``POST /late_result``)."""
         return host("/late_result", report)
 
-    def origin(record: dict, *, room_matches=None) -> str:
-        """Would the work that sent a letter still take its answer? The host's one reading, as a later report of the
-        same send is read: '' yes, 'busy' (store), 'held' (Pause or unreadable), 'gone'."""
+    def origin(record: dict, *, room_matches=None) -> tuple[str, datetime | None]:
+        """Would the work that sent a letter still take its answer? The host checks the work and its room once,
+        returning '' for yes, 'busy' (store), 'held' (Pause or unreadable) or 'gone', and the earliest deadline."""
         from ouroboros.extension_late_result import letter_source_state
         if not data_dir:
-            return "held"
+            return "held", None
         return letter_source_state(data_dir, str(record.get("call_ref") or ""), str(record.get("origin_task_id") or ""),
-                                   distinguish_busy=True, room_matches=room_matches)
+                                   distinguish_busy=True, room_matches=room_matches, with_deadline=True)
 
     def room(task_id: str) -> dict:
         """The host's current placement of a work (its open Project and that room's incarnation, or Main); ``{}``

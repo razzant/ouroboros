@@ -36,13 +36,14 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from typing import Any, Callable, Optional
 
+from ouroboros import deadline_utils, server_control
 from ouroboros.store_access import acquisition_until, bounded_wait
 
-from . import antigravity
+from . import antigravity, codex_inbox, connect, cursor
 from . import common as c
-from . import codex_inbox, connect, cursor
 from .store import ACTIVE, EXPIRED, PENDING_SEND, POSTING, WAITING, expired, new_corr_id, now_iso, read_json
 
 fence = c.fence()
@@ -59,35 +60,56 @@ class _Stopped(Exception):
 
 
 class _Window:
-    """One watcher clock from accept through pool, locks, checks, commit and reply."""
+    """Start the commit before ``deadline``. Only a committed, one-use sidecar grant (``letter``) may use
+    the remaining time up to ``end`` to return the answer. Both limits run from connection acceptance, before the
+    connection's task has its first turn of the loop."""
     def __init__(self):
         self.start = time.monotonic()
-        self.deadline = self.start + fence.ASK_TIMEOUT_SEC - 0.5  # leave room for the old client's read
+        self.end = self.start + fence.ASK_TIMEOUT_SEC
+        self.deadline = self.end - 0.5  # leave room for the old client's read
+        self.letter: Optional[dict] = None
+        self.source_deadline: datetime | None = None
         self.stage = "queue"
-        self.outcome = "refused"
+        self.outcome = "refused"  # the decision's; the listener keeps what it answered itself
+        self.steps = [("read", self.start)]  # what began when
 
-    def check(self, stage: str) -> None:
-        if time.monotonic() >= self.deadline:
+    @property
+    def reply_by(self) -> float:
+        return self.end if self.letter else self.deadline
+
+    def check(self, stage: str, now: Optional[float] = None) -> None:
+        now = time.monotonic() if now is None else now
+        if now >= self.reply_by:
             raise TimeoutError
         self.stage = stage
+        self.steps.append((stage, now))
+
+    def line(self, outcome: str) -> str:
+        """An answer's facts for the journal: fixed words and this clock's milliseconds, nothing of the request."""
+        steps = [*self.steps, ("", time.monotonic())]  # a copy: a worker given up on may still be adding
+        spent = [(step, round(1000 * (until - since))) for (step, since), (_, until) in zip(steps, steps[1:])]
+        return (f"stage={self.stage} outcome={outcome} elapsed_ms={round(1000 * (steps[-1][1] - self.start))} "
+                f"steps_ms={','.join(f'{step}:{ms}' for step, ms in spent)}")
 
 
 class _GrantServer:
-    """One pool for a listener's grants and pings. The extension loop's default pool also serves long jobs.
-    Two slots allow a ping while a grant holds the connection lock. Waiters spend their own deadline on the
-    event loop. Even a timed-out check keeps its slot until it actually finishes."""
+    """One pool for a listener's grants and pings and the last look at each. The extension loop's default pool also
+    serves long jobs. Two slots allow a ping while a grant holds the connection lock. Waiters spend their own
+    deadline on the event loop. Even a timed-out check keeps its slot until it actually finishes."""
     def __init__(self):
         self.workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="desktop-grant")
         self.logs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="desktop-log")
         self.slots = asyncio.Semaphore(2)
         self.closed = False
 
-    async def decide(self, grant, request, secret, window):
+    async def run(self, by: float, check: Callable, *args: Any) -> Any:
+        """``check``'s answer from a worker; TimeoutError, nothing started, if its turn comes at ``by`` or later."""
         await self.slots.acquire()
         try:
-            window.check("queue")
+            if time.monotonic() >= by:
+                raise TimeoutError
             job = asyncio.get_running_loop().run_in_executor(
-                self.workers, contextvars.copy_context().run, grant, request, secret, window)
+                self.workers, contextvars.copy_context().run, check, *args)
         except BaseException:
             self.slots.release()
             raise
@@ -142,7 +164,7 @@ class Authority:
             with acquisition_until(window.deadline):
                 window.check("epoch")
                 result = self._decide(request, secret, window)
-                window.check("reply" if result["ok"] else window.stage)
+                window.check("decided" if result["ok"] else window.stage)
                 if result["ok"]:
                     window.outcome = "ready" if request.get("op") == "ping" else "granted"
                 return result
@@ -159,6 +181,8 @@ class Authority:
             from ouroboros.store import busy
             window.outcome = "busy" if busy(exc, exact=True) else "unavailable"
             return {"ok": False, "detail": "the outbox could not confirm the grant"}
+        finally:
+            window.steps.append(("return", time.monotonic()))  # from here until the listener's loop takes it up
 
     def _decide(self, request: dict, secret: str, window: _Window) -> dict:
         """The live answer the hooks and the sidecar act on, for a request proved with ``secret``: ``ping`` names the
@@ -227,7 +251,7 @@ class Authority:
                 refusal = "the letter is no longer waiting"
                 return False
             window.check("source")
-            state = self._source_state(record)
+            state, window.source_deadline = self._source_check(record)
             if state:
                 gone = state == "gone"
                 if gone:
@@ -258,7 +282,9 @@ class Authority:
 
         window.check("outbox")
         try:
-            if self.outbox.transition(corr_id, where=eligible, before_commit=commit):
+            if granted := self.outbox.transition(corr_id, where=eligible, before_commit=commit):
+                if not via_hook:
+                    window.letter = granted
                 return ""
         except _Stopped:
             return "Ouroboros may not act now (Panic, off or stopping)"
@@ -266,6 +292,52 @@ class Authority:
             self.outbox.transition(corr_id, states={PENDING_SEND, WAITING}, state=EXPIRED,
                                    status=c.FAILED, last_error=_SOURCE_GONE)
         return refusal
+
+    async def _last_look(self, server: _GrantServer, secret: str, window: _Window) -> str:
+        """Return '' to write immediately, else the reason to refuse. Only a committed sidecar grant has a reply
+        reserve. If even this last check crosses the decision cutoff, recheck the grant's conditions once in
+        the pool, then check the clocks and Panic again. Panic can be set in memory before its file appears
+        and before the watcher's next tick closes the epoch."""
+        async def look(check: Callable, *args: Any) -> Any:
+            return await asyncio.wait_for(server.run(window.reply_by, check, *args),
+                                          max(0, window.reply_by - time.monotonic()))
+
+        window.check("last_look")
+        rechecked = False
+        while True:
+            if not (self._quiet() or await look(self._host_ok)):
+                return "stopped"
+            # From here until the caller's write nothing waits, unless the letter is read again.
+            if window.letter and expired(window.letter):
+                return "expired"
+            if window.source_deadline is not None and deadline_utils.utc_now() >= window.source_deadline:
+                return "gone"
+            if (server.closed or secret != self.secret or not self._epoch_live()
+                    or server_control.panic_termination_requested()):
+                return "stopped"
+            now = time.monotonic()
+            if rechecked or not window.letter or now < window.deadline:
+                window.check("reply", now)
+                return ""
+            window.check("recheck", now)  # the grant's result or a look above came back late
+            changed, deadline = await look(self._letter_changed, window.letter, window.end)
+            if changed:
+                return changed
+            if deadline is not None and (window.source_deadline is None or deadline < window.source_deadline):
+                window.source_deadline = deadline  # a later reading cannot extend a grant
+            rechecked = True
+
+    def _letter_changed(self, letter: dict, end: float) -> tuple[str, datetime | None]:
+        """Check the sending work, room, registration and skill without taking the grant locks or writing again."""
+        with acquisition_until(end):
+            state, deadline = self._source_check(letter)
+            if state:
+                return (state if state in ("gone", "busy", "held") else "unavailable"), None
+            if time.monotonic() >= end:
+                return "expired", None
+            if not connect.sidecar_registered(self.state_dir) or not self._skill_ok():
+                return "stopped", None
+            return "", deadline
 
     def _epoch_live(self) -> bool:
         """An epoch is only as live as the run of the watcher that opened it (one opened outside a run has none)."""
@@ -382,7 +454,9 @@ class Authority:
     async def _serve_authority(self) -> Any:
         """Listen on a loopback port the hooks find in ``authority.json`` (any platform, any folder length). Each
         connection is ``fence``'s mutual proof: the watcher proves this epoch's secret over the asker's nonce, then
-        answers one request the asker proved over the watcher's nonce; nothing else is answered."""
+        answers one request the asker proved over the watcher's nonce; nothing else is answered. A positive grant
+        or ping passes ``_last_look``; Codex offers keep their own checks in ``codex_inbox``. A late worker cannot
+        change the logged outcome of the listener's answer."""
 
         offers = self._codex_inbox = codex_inbox.Inbox(self, self._live)
         server = _GrantServer()
@@ -391,8 +465,8 @@ class Authority:
             writer.write((json.dumps(value, ensure_ascii=True) + "\n").encode("ascii"))
             await writer.drain()
 
-        async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            window, subject = _Window(), ""
+        async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, window: _Window) -> None:
+            subject, outcome = "", "unconfirmed"
             secret = self.secret  # the epoch this connection proves; another one by the request's turn refuses it
             try:
                 raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
@@ -408,32 +482,40 @@ class Authority:
                     answer = await offers.accept(request, secret)
                 else:
                     ref = str(request.get("corr_id") or "")
+                    until = window.deadline
                     if request.get("op") == "ping":
                         subject = "ping"
                     elif request.get("op") == "grant":
                         subject = "grant" + (f" ref={ref}" if re.fullmatch(r"dag-[0-9a-f]{12}", ref) else "")
+                        if request.get("kind") == "sidecar":  # a commit begun in time may end after the deadline
+                            until = window.end
                     try:
-                        answer = await asyncio.wait_for(server.decide(self._grant, request, secret, window),
-                                                        max(0, window.deadline - time.monotonic()))
-                        if answer.get("ok"):
-                            window.check("reply")
-                            if server.closed or secret != self.secret or not self._epoch_live():
-                                window.outcome, answer = "stopped", {"ok": False}
+                        window.check("queue")
+                        answer = await asyncio.wait_for(
+                            server.run(window.deadline, self._grant, request, secret, window),
+                            max(0, until - time.monotonic()))
+                        if answer.get("ok") and (refusal := await self._last_look(server, secret, window)):
+                            outcome, answer = refusal, {"ok": False}
+                        else:
+                            outcome = window.outcome
                     except (asyncio.TimeoutError, TimeoutError):
-                        window.outcome, answer = "expired", {"ok": False}
+                        outcome, answer = "expired", {"ok": False}
                 await say(writer, answer)
             except Exception:  # malformed, slow or gone: the asker acts on nothing it did not read
-                window.outcome = "unconfirmed"
+                outcome = "unconfirmed"
             finally:
                 writer.close()
                 if subject and not server.closed:
-                    elapsed = round(1000 * (time.monotonic() - window.start))
-                    message = f"desktop {subject} stage={window.stage} outcome={window.outcome} elapsed_ms={elapsed}"
+                    message = f"desktop {subject} {window.line(outcome)}"
                     await asyncio.get_running_loop().run_in_executor(server.logs, self._log, "info", message)
 
         try:
-            # Escaping an allowed Unicode letter can exceed asyncio's default 64 KiB line limit.
-            server.listener = await asyncio.start_server(answer, host="127.0.0.1", port=0, limit=fence.MAX_LINE)
+            # asyncio calls this in the connection's own callback and makes one task of what it returns: the clock
+            # starts before a busy loop gives that task a turn. Escaping an allowed Unicode letter can exceed
+            # asyncio's default 64 KiB line limit.
+            server.listener = await asyncio.start_server(
+                lambda reader, writer: answer(reader, writer, _Window()), host="127.0.0.1", port=0,
+                limit=fence.MAX_LINE)
         except OSError as exc:
             message = f"desktop_agents: no loopback authority ({exc}); hooks and the sidecar stay inactive"
             server.logs.submit(self._log, "warning", message)
@@ -491,8 +573,9 @@ class Authority:
                                    origin_task_id=owed["origin_task_id"])
 
     def _quiet(self) -> bool:
-        """The idle loop's own look, one ``stat`` and no thread: True only while a live run's epoch is open and the
-        host's Panic input is certainly absent, so nothing could have changed what the watcher may do."""
+        """The loop's own look, idle or before a yes leaves, one ``stat`` and no thread: True only while a live run's
+        epoch is open and the host's Panic input is certainly absent, so nothing could have changed what the watcher
+        may do."""
         if not (self.epoch and self._epoch_live() and self.panic_quiet):
             return False
         try:

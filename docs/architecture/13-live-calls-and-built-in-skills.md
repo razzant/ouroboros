@@ -24,7 +24,9 @@ Code, in `skills/telegram/`: `telegram_pairing.py`, `telegram_outbox.py`, `teleg
 
 My human can also connect a session that holds one window of this Mac (`window_session_server.py`). Its input is off by default. With Take, my human pauses this task's window actions on that application until they press Give for that Take or the task's run ends. If the server cannot read which Takes are in force, it treats every application as held.
 
-**Letters.** `skills/desktop_agents/` signs my letters to open Claude Code, Codex, Cursor and Antigravity chats. The watcher checks grants on its own threads so other work cannot fill their queue. Antigravity shortens long letters: only the matching full record proves receipt. A reply must answer the letter alone. To interrupt Cursor I name the running turn; another can still take its place after the last check.
+**Letters.** `skills/desktop_agents/` signs my letters to open Claude Code, Codex, Cursor and Antigravity chats. Antigravity shortens long letters: only the matching full record proves receipt. A reply must answer the letter alone. To interrupt Cursor I name the running turn; another can still take its place after the last check.
+
+The watcher checks grants on its own threads so other work cannot fill their queue. A busy event loop can still delay the answer. In the time left for a reply to Antigravity, the watcher can confirm a recorded grant once it rechecks the sending work, registration and skill. It checks Panic before handing over permission. A lost reply never frees the grant. The built-in skill and host ship together: the work and deadline checks in `extension_late_result.py` and the Panic signal in `server_control.py` are private to that release.
 
 Code: `macos_capture.py`, `macos_stream.py`, `mac_input.py`, `ax_window.py`, `ax_semantics.py`, `window_stop.py`, `macos_window_input.py`, `macos_cursor.py` (desktop); `service.py`, `connect.py`, `store.py`, `authority.py`, `antigravity.py`, `cursor.py`, `cursor_history.py`, `codex.py`, `codex_inbox.py`, `reports.py`, `notices.py` (letters).
 
