@@ -10,6 +10,7 @@ import { forgetSettingRows } from '../modules/settings_controls.js';
 import { rowById, rowsOf } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { setup } from './dashboard_dom_fixture.js';
+import { inZone } from './helpers/time_zone.js';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const settle = async (rounds = 8) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
@@ -286,11 +287,7 @@ test('the limits line and a conditional price register their closed words as mis
 
 const [TOTAL, MONTH, ZONE] = ['TOTAL_BUDGET', 'OUROBOROS_MONTHLY_BUDGET_USD', 'OUROBOROS_BUDGET_TIMEZONE'];
 // Another reader's clock and calendar: the dates of the month never follow it.
-const deviceZone = (t, zone) => {
-    const prior = process.env.TZ;
-    process.env.TZ = zone;
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
-};
+const deviceZone = inZone;
 // `accounting.month` of a state body (usage_days.month_facts): every key is always there.
 const monthFacts = (more = {}) => ({ key: '2026-12', zone: 'Europe/Moscow', limit_usd: null, counting: false, spent_usd: 27799.996,
     left_usd: null, unpriced: 2, lasts_until: null, starts_at: '2026-11-30T21:00:00+00:00', resets_at: '2026-12-31T21:00:00+00:00',
