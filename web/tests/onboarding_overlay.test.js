@@ -298,25 +298,137 @@ test('the copied client can recover a broken selected setup without its iframe J
 // A separately hosted page reaches the app without the gate's login page, and an
 // open page outlives its session: the gate's 401 hands over to its own sign-in.
 
-test('a completion that needs a restart names the chosen access level by its label, as the wizard screen does', async () => {
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+// --- Setup's own restart ---------------------------------------------------
+// One scripted server: which boot answers, which Access runs, and what the restart door says.
+
+const labelled = (node, label) => node.children.flatMap((child) => [child, ...child.children]).find((child) => child.textContent === label);
+
+async function firstSetup(run, { framed = false, first = true, door = () => 200 } = {}) {
     const dom = installDom({ coreOwned: true });
+    const core = { boot: 'boot-1', running: 'advanced', down: false, due: framed, door, doors: 0, reloads: 0, first };
+    const reply = (status, body, access = '') => ({ status, ok: status < 300, json: async () => body,
+        headers: { get: (name) => (name === 'X-Ouroboros-First-Access' ? access || null : null) } });
+    globalThis.fetch = async (path, init = {}) => {
+        if (core.down) throw new Error('Failed to fetch');
+        if (path === '/api/health') return reply(200, { boot: { since: core.boot } });
+        if (path === '/api/settings') return reply(200, { _meta: { policy_state: { access: { effective: core.running } } } });
+        if (path === '/api/onboarding/restart') { core.doors += 1; assert.equal(init.method, 'POST'); return reply(core.door(), {}); }
+        assert.equal(path, '/api/onboarding');
+        return core.due ? reply(200, {}) : reply(204, null, core.first && core.running !== 'pro' ? 'pro' : '');
+    };
+    const { setTimeout: realSet, clearTimeout: realClear } = globalThis;
+    const realNow = Date.now;
+    let clock = 1_000_000;
+    const timers = new Map();
+    // The long lifetime of a read never runs out here; the pause between two readings is stepped by hand.
+    globalThis.setTimeout = (handler, delay) => { const id = Symbol('timer'); if (delay <= 2000) timers.set(id, [handler, delay]); return id; };
+    globalThis.clearTimeout = (id) => timers.delete(id);
+    Date.now = () => clock;
+    const settle = async () => { for (let i = 0; i < 12; i += 1) await tick(); };
+    core.later = async (ms = 1000) => {
+        clock += ms;
+        const waiting = [...timers.values()];
+        timers.clear();
+        waiting.forEach(([handler]) => handler());
+        await settle();
+    };
+    core.card = () => overlayIn(dom.body)?.querySelector('[data-onboarding-restart]');
+    core.state = () => core.card()?.getAttribute('data-onboarding-restart') || '';
+    core.press = async (label) => { labelled(core.card(), label).click(); await settle(); };
     try {
-        globalThis.fetch = async () => ({ status: 200, ok: true });
-        await dom.init();
-        for (const handler of dom.listeners) handler({
-            origin: window.location.origin,
-            data: { type: 'ouroboros:onboarding-complete', restart_required: true, runtime_mode: 'cyber_pro', runtime_label: 'Cyber Pro' },
-        });
-        const card = overlayIn(dom.body).innerHTML;
-        assert.match(card, /Cyber Pro access applies from the next start\. Until you restart Ouroboros, it keeps the access level it started with\./);
-        assert.doesNotMatch(card, /cyber_pro|<code>/, 'the stored id is not what a person chose');
-        assert.match(card, />Open Ouroboros now</, 'the button opens the app now, whatever it was started with');
+        window.location.reload = () => { core.reloads += 1; };
+        await dom.init({ onReady: () => { core.entered = true; } });
+        if (framed) {
+            core.due = false;
+            for (const handler of dom.listeners) handler({ origin: window.location.origin,
+                data: { type: 'ouroboros:onboarding-complete', restart_required: true, runtime_mode: 'pro', runtime_label: 'Pro' } });
+        }
+        await settle();
+        await run(core, dom);
     } finally {
+        Object.assign(globalThis, { setTimeout: realSet, clearTimeout: realClear });
+        Date.now = realNow;
         dom.restore();
     }
-});
+}
 
-const tick = () => new Promise((resolve) => setImmediate(resolve));
+test('a first setup restarts by itself and ends only on another boot that runs the chosen access', () => firstSetup(async (core, dom) => {
+    assert.equal(core.state(), 'asking', 'one sentence, no card and no button');
+    assert.match(core.card().children[0].textContent, /^Restarting once to apply Pro access/);
+    assert.equal(core.card().children.length, 1);
+    core.down = true;
+    await core.later();
+    core.down = false;   // the network came back to the same process: a failed read and a 204 prove nothing
+    await core.later();
+    assert.equal(core.reloads, 0);
+    core.boot = 'boot-2';
+    core.running = 'pro';
+    await core.later();
+    assert.equal(core.reloads, 1, 'the chat opens');
+    assert.equal(overlayIn(dom.body), null);
+    assert.equal(core.doors, 1, 'the restart is asked for once');
+}, { framed: true }));
+
+test('a restart quicker than one reading is still seen', () => firstSetup(async (core) => {
+    Object.assign(core, { boot: 'boot-2', running: 'pro' });
+    await core.later();
+    assert.equal(core.reloads, 1, 'no read has to fail first');
+}));
+
+test('a lost answer is settled by reading, never by a second send', () => firstSetup(async (core) => {
+    assert.equal(core.state(), 'asking');
+    for (let i = 0; i < 5; i += 1) await core.later();
+    assert.equal(core.doors, 1);
+    Object.assign(core, { boot: 'boot-2', running: 'pro' });
+    await core.later();
+    assert.equal(core.reloads, 1);
+    assert.equal(core.doors, 1);
+}, { door: () => { throw new Error('connection reset'); } }));
+
+test('a refusal is one sentence with Try again, and the app can still be opened', () => firstSetup(async (core, dom) => {
+    assert.equal(core.state(), 'refused');
+    assert.equal(core.card().children[0].textContent, 'Setup is saved. I could not restart to apply Pro access.');
+    core.door = () => 200;
+    await core.press('Try again');
+    assert.deepEqual([core.doors, core.state()], [2, 'asking']);
+    await core.later(61_000);
+    assert.equal(core.state(), 'refused', 'the server that took the request goes on answering: it did not restart');
+    await core.press('Open Ouroboros now');
+    assert.equal(overlayIn(dom.body), null);
+    assert.equal(core.entered, true, 'opened without a reload, which would ask for the restart again');
+    await core.later();
+    assert.deepEqual([core.doors, core.reloads], [2, 0]);
+}, { door: () => 409 }));
+
+test('a server that stays away is said, and the page goes on reading', () => firstSetup(async (core) => {
+    core.down = true;
+    await core.later(61_000);
+    assert.equal(core.state(), 'slow');
+    assert.match(core.card().children[0].textContent, /not back from the restart yet/);
+    await core.press('Try again');
+    assert.equal(core.doors, 1, 'nothing answers: Try again reads, it cannot send');
+    Object.assign(core, { down: false, boot: 'boot-2', running: 'pro' });
+    await core.later();
+    assert.equal(core.reloads, 1);
+}));
+
+test('a used install keeps the restart card with its words; so does a restart that left another access in force', async () => {
+    const card = (dom) => overlayIn(dom.body).innerHTML;
+    const words = /Pro access applies from the next start\. Until you restart Ouroboros, it keeps the access level it started with\./;
+    await firstSetup(async (core, dom) => {
+        assert.match(card(dom), words);
+        assert.match(card(dom), />Open Ouroboros now</);
+        assert.equal(core.doors, 0, 'nothing restarts by itself');
+    }, { framed: true, first: false });
+    await firstSetup(async (core, dom) => {
+        core.boot = 'boot-2';
+        await core.later();
+        assert.match(card(dom), words);
+        assert.equal(core.reloads, 0);
+    });
+});
 
 test('a 401 readiness answer opens the gate sign-in returning here, never the dead-end card', async () => {
     const dom = installDom();

@@ -1035,7 +1035,10 @@ async def api_onboarding(request: Request) -> Response:
         return refusal
 
     bootstrap = onboarding_host._due_setup(request)
-    return Response(status_code=204) if bootstrap is None else HTMLResponse(render_onboarding_html(bootstrap))
+    if bootstrap is not None:
+        return HTMLResponse(render_onboarding_html(bootstrap))
+    waits = onboarding_host.first_access_waits(request)  # the restart a first setup still owes its chosen Access
+    return Response(status_code=204, headers={onboarding_host.FIRST_ACCESS_HEADER: waits} if waits else None)
 
 
 def _apply_settings_save_side_effects(

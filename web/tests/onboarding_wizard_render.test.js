@@ -637,6 +637,21 @@ test('a confirmed restart comes from the attempt\'s own receipt, never from a gu
     }, { fetch: server.fetch, location: server.location });
 });
 
+test('a first setup in a plain tab goes to the main page, which restarts it; any other keeps the card', async () => {
+    // The server's own word on the readiness probe decides (setup_restart.js), never the draft.
+    for (const access of ['pro', '']) {
+        const server = completionServer({ posted: { status: 200, body: receipt('pro', true) } });
+        const probe = { status: 204, ok: true, headers: { get: (name) => (name === 'X-Ouroboros-First-Access' ? access || null : null) } };
+        const fetch = (url, init) => (String(url) === '/api/onboarding' ? Promise.resolve(probe) : server.fetch(url, init));
+        await withWizard(SUMMARY_FIRST, `save=first-setup-${access || 'used'}`, async ({ doc }) => {
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+            assert.deepEqual(server.replaced, access ? ['/'] : []);
+            assert.equal(/restart to apply it/.test(doc.getElementById('root').innerHTML), !access);
+        }, { fetch, location: server.location });
+    }
+});
+
 test('a framed wizard tells its host the chosen access level by its label as well as its id', async () => {
     // The browser twin of the restart screen (onboarding_overlay.js) prints the label; without it a person reads only "The chosen access…".
     const server = completionServer();

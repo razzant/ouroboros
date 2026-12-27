@@ -1389,6 +1389,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             if consent and boundary.committed and not consent.selection:
                 consent.saved()  # an ordinary consent settles once its write landed and released its lock
 
+        # Only a setup of a new install may restart by itself (onboarding_host.first_access_waits).
+        request.app.state.first_setup_access = pending_mode if eligible and active_mode != pending_mode else ""
         payload: Dict[str, Any] = {
             "ok": True,
             "status": "saved",

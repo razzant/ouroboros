@@ -25,6 +25,10 @@ whose answer the client lost. Readiness cannot say that: an older provider
 already passes it. The settings document names the attempt its completion write
 came from, and this process remembers how the runs it served ended
 (``recorded_attempt``, around the writer's own commit boundary).
+
+``POST /api/onboarding/restart`` is the one restart setup asks for by itself: a FIRST setup chose another Access than
+this process runs. ``GET /api/onboarding`` names that Access beside its 204 (``FIRST_ACCESS_HEADER``), so a page closed
+in the middle and opened again still carries the restart out; a used install is never offered it.
 """
 
 from __future__ import annotations
@@ -56,6 +60,7 @@ from ouroboros.settings_setup_contract import (
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
+FIRST_ACCESS_HEADER = "X-Ouroboros-First-Access"
 
 
 def _consciousness_control(request: Request) -> "tuple[bool | None, bool]":
@@ -102,6 +107,36 @@ def _due_setup(request: Request) -> Optional[dict]:
     except SettingsDocumentUnreadable:
         return None
     return None if has_startup_ready_provider(settings) else bootstrap
+
+
+def first_access_waits(request: Request) -> str:
+    """The Access this install's first setup chose while this process still runs another, else ``""``.
+
+    ``app.state.first_setup_access`` is written by the completion that found the install new, and lives as long as this
+    process. Nothing is offered once Settings chose again or while work runs that a restart would stop, nor on an
+    install that serves an interface of its own at ``/``: its page keeps the restart card it knows."""
+    from ouroboros.config import get_runtime_mode, normalize_runtime_mode
+    from ouroboros.gateway.settings import _has_started_agent_tasks
+
+    state = getattr(getattr(request, "app", None), "state", None)
+    chosen = str(getattr(state, "first_setup_access", "") or "")
+    served_ui = getattr(state, "served_ui", None)
+    if not chosen or chosen == get_runtime_mode() or (served_ui is not None and served_ui.selection.source != "builtin"):
+        return ""
+    saved = normalize_runtime_mode(_owner_settings_document().get("OUROBOROS_RUNTIME_MODE"))
+    return chosen if saved == chosen and not _has_started_agent_tasks() else ""
+
+
+async def api_onboarding_restart(request: Request) -> JSONResponse:
+    """``OnboardingRestartResponse``: restart into the Access the first setup chose, through the door Reset uses. The
+    answer says that the restart was asked for; a changed ``boot.since`` in ``/api/health`` proves it."""
+    from ouroboros.server_control import request_owner_restart
+
+    if not first_access_waits(request):
+        return json_error("No first setup is waiting for a restart.", 409, reason_code="setup_restart_not_due")
+    if not request_owner_restart(request.app.state, require_consumer=True):
+        return json_error("This server cannot restart itself.", 409, reason_code="setup_restart_unavailable")
+    return JSONResponse({"restarting": True})
 
 
 def _reset_interrupted_response(request: Any = None, *, settings_write: bool = False) -> Optional[JSONResponse]:
@@ -227,4 +262,5 @@ async def api_onboarding_attempt(request: Request) -> JSONResponse:
     return JSONResponse(answer, headers=_NO_STORE)
 
 
-__all__ = ["api_onboarding_attempt", "api_onboarding_bootstrap", "onboarding_page", "recorded_attempt"]
+__all__ = ["FIRST_ACCESS_HEADER", "api_onboarding_attempt", "api_onboarding_bootstrap", "api_onboarding_restart",
+           "first_access_waits", "onboarding_page", "recorded_attempt"]

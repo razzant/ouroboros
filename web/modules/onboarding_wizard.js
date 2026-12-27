@@ -33,6 +33,7 @@ import { accountRowFacts } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { createStarterSkillsStep, starterDraftHasKey } from './onboarding_starter_skills.js';
 import { createConsciousnessStep } from './onboarding_consciousness.js';
+import { mainPageRestarts } from './setup_restart.js';
 import { createSummaryStep, subscriptionQuotaNote } from './onboarding_summary.js';
 import { connectionRows, createConnectionsEditor } from './settings_connections.js';
 import { KIMI, KIMI_CODE } from './kimi_code_preset.js';
@@ -1370,16 +1371,17 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             });
             return;
         }
-        // PLAIN BROWSER TAB. Nothing here owns the server process, so a receipt
-        // that says a restart is required cannot be discharged by navigating —
-        // and redirecting anyway drops the owner into an app running a runtime
-        // mode DIFFERENT from the one they just chose, with nothing on screen
-        // saying so. The other two shells each show this (the overlay's restart
-        // card, the launcher's own recycle); this one used to be the only place
-        // the flag was silently thrown away.
+        // PLAIN BROWSER TAB. The main page restarts a first setup by itself
+        // (onboarding_overlay.js). On any other install a receipt that says a restart
+        // is required cannot be discharged by navigating: the owner would land in an
+        // app running another Access than the one just chose, with nothing saying so.
         if (restartRequired) {
-            Object.assign(state, { saving: false, completedRestartMode: runtimeMode });
-            render();
+            void mainPageRestarts().then((restarts) => {
+                if (disposed) return;
+                if (restarts) return window.location.replace('/');
+                Object.assign(state, { saving: false, completedRestartMode: runtimeMode });
+                render();
+            });
             return;
         }
         window.location.replace('/');

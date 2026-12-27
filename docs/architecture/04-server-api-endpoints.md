@@ -49,6 +49,7 @@ Code: `server_web.py`, `gateway/state_publication.py`.
 | GET | `/api/onboarding/bootstrap` | What it starts from |
 | POST | `/api/onboarding/complete` | Saves the setup whole or not at all |
 | GET | `/api/onboarding/complete` | What became of it; `null` is unknown |
+| POST | `/api/onboarding/restart` | The restart a first setup asks for, into the access level it chose |
 | POST | `/api/onboarding/subagents/preview` | Agents it would switch on |
 | POST | `/api/onboarding/model-catalog` | Models it can reach |
 | POST | `/api/onboarding/connection/identity` | Whose account a typed token is |

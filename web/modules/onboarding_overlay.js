@@ -1,5 +1,8 @@
 import { apiFetch, openSignIn } from './api_client.js';
 import { fmt } from './i18n.js';
+import { rowById } from './settings_rows.js';
+import { firstAccessOf, restartIntoAccess } from './setup_restart.js';
+import { statusMarkHtml } from './status_mark.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { pageOwnedByCore } from './ws.js';
 
@@ -153,7 +156,47 @@ function showRestartRequiredOverlay(runtimeLabel) {
     });
 }
 
+const accessLabel = (access) => rowById('OUROBOROS_RUNTIME_MODE').control.options.find(({ value }) => value === access)?.label || access;
+
+/** The restart a first setup asks for by itself (setup_restart.js), in one sentence and, when it does not come, its way on. */
+function showFirstRestart(overlay, access, state, { again, open }) {
+    const said = { access: accessLabel(access) };
+    const card = document.createElement('section');
+    card.className = 'onboarding-restart-card';
+    card.setAttribute('data-onboarding-restart', state);
+    const copy = document.createElement('p');
+    copy.setAttribute('role', 'status');
+    copy.textContent = state === 'asking' ? fmt('Restarting once to apply {access} access', said)
+        : state === 'refused' ? fmt('Setup is saved. I could not restart to apply {access} access.', said)
+            : 'Setup is saved. I am not back from the restart yet; this page keeps checking.';
+    card.appendChild(copy);
+    if (state === 'asking') {
+        const mark = document.createElement('span');
+        mark.innerHTML = statusMarkHtml('', { shape: 'moving' });
+        copy.appendChild(mark);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'onboarding-restart-actions';
+    const button = (name, label, look, press) => {
+        const node = document.createElement('button');
+        node.type = 'button';
+        node.className = `btn ${look}`;
+        node.setAttribute(name, '');
+        node.textContent = label;
+        node.addEventListener('click', press);
+        actions.appendChild(node);
+    };
+    if (state !== 'asking') card.appendChild(actions);
+    if (state !== 'asking') button('data-onboarding-retry', 'Try again', 'btn-primary', again);
+    if (state === 'refused') button('data-onboarding-continue', 'Open Ouroboros now', 'btn-default', open);
+    setOverlayContent(overlay, card);
+}
+
 export async function initOnboardingOverlay({ onReady } = {}) {
+    let framed = false;    // this page showed setup, so the app under it started without a provider
+    let finished = null;   // the completion message of a setup that needs a restart
+    let restart = null;
+
     function handleMessage(event) {
         // Same-origin only: any web page can postMessage into this window;
         // without the origin check a foreign page could dismiss onboarding or
@@ -161,7 +204,8 @@ export async function initOnboardingOverlay({ onReady } = {}) {
         if (event.origin !== window.location.origin) return;
         if (event?.data?.type !== 'ouroboros:onboarding-complete') return;
         if (event.data.restart_required) {
-            showRestartRequiredOverlay(event.data.runtime_label);
+            finished = event.data;
+            void probeReadiness();  // the server says whether this is a first setup, which restarts by itself
             return;
         }
         removeOverlay();
@@ -183,6 +227,21 @@ export async function initOnboardingOverlay({ onReady } = {}) {
         retryTimer = null;
     };
 
+    function restartInto(access) {
+        const open = () => {
+            restart.dispose();
+            if (framed) return window.location.reload();
+            removeOverlay();
+            onReady?.();
+        };
+        restart ||= restartIntoAccess(access, {
+            show: (state) => (state === 'pending' ? showRestartRequiredOverlay(accessLabel(access))
+                : showFirstRestart(overlay, access, state, { again: () => restart.again(), open })),
+            done: () => { removeOverlay(); window.location.reload(); },
+            signIn: openSignIn,
+        });
+    }
+
     async function probeReadiness() {
         // One check at a time: Try again during a pending check joins it.
         if (probing || disposed) return;
@@ -195,6 +254,9 @@ export async function initOnboardingOverlay({ onReady } = {}) {
             const response = await apiFetch('/api/onboarding', { cache: 'no-store' });
             if (disposed) return;
             if (response.status === 204) {
+                const access = firstAccessOf(response);
+                if (access) return restartInto(access);
+                if (finished) return showRestartRequiredOverlay(finished.runtime_label);
                 removeOverlay();
                 onReady?.();
                 return;
@@ -214,6 +276,7 @@ export async function initOnboardingOverlay({ onReady } = {}) {
                 return;
             }
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            framed = true;
             showSetupFrame(overlay);
         } catch (error) {
             if (disposed) return;
@@ -230,6 +293,7 @@ export async function initOnboardingOverlay({ onReady } = {}) {
     return () => {
         disposed = true;
         clearRetry();
+        restart?.dispose();
         window.removeEventListener('message', handleMessage);
     };
 }
