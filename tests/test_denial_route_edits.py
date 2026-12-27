@@ -366,3 +366,48 @@ def test_passive_route_moved_survives_owner_launch_authority_contention_without_
                           accounts=("account-b", "account-c"))
     assert len(contended) == 1 and run.cards == 1
     assert run.models == [A, C, D] and run.text == "fourth", (run.models, run.sent, run.text)
+
+
+@pytest.mark.parametrize("pick_refused", [False, True], ids=["pick-unrelated-F", "pick-refused-B"])
+def test_passive_route_moved_survives_owner_model_yield_while_releasing_only_the_chosen_model(
+    main_call, monkeypatch, pick_refused,
+):
+    """A -> 400, B -> 400, C -> quota, D -> content refusal. Settings replaces C with E (quota), opening E's card.
+    - Picking unrelated F on E's card yields owner_model; when F also fails 400, unchanged B must stay held (not resent)
+      so the walk moves on to E -> [A, B, D, F, E].
+    - Picking B itself releases B via chosen_since -> [A, B, D, B]."""
+    from ouroboros import owner_model
+
+    _ctx, _gateway, _owner, events, _decide, _observations = main_call
+    fifth, sixth, E, F = "claudexor::codex=fifth-model", "claudexor::codex=sixth-model", "fifth-model", "sixth-model"
+    replaced, picked, real = [], [], route_choice.wait_watch_change
+
+    def watching(waiter, *args, **kwargs):
+        passive = real(waiter, *args, **kwargs)
+        cards = {ev["wait_id"] for ev in list(events.queue) if ev.get("type") == "task_model_wait"}
+        if len(cards) == 1 and not replaced:
+            replaced.append(1)
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{SIBLING},{fifth},{FOURTH}")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-e", "account-d"]}))
+        elif len(cards) == 2 and not picked:
+            target = SIBLING if pick_refused else sixth
+            picked.append(owner_model.request("task-one", {"action": "set", "request_id": f"pick-{pick_refused}",
+                                                           "model": target, "use_local": False}))
+        return passive
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", watching)
+    run = _scripted_round(
+        main_call, monkeypatch, [SIBLING, THIRD, FOURTH],
+        {A: [_BAD, _says("never-a")],
+         B: [_BAD, _says("picked-b" if pick_refused else "never-b")],
+         C: [_QUOTA, _says("never-c")],
+         D: [_FILTERED],
+         E: [_QUOTA, _says("e-answered")],
+         F: [_BAD, _says("never-f")]},
+        accounts=("account-b", "account-c", "account-d"),
+    )
+    assert len(replaced) == 1 and len(picked) == 1 and run.cards == 2, (replaced, picked, run.cards)
+    if pick_refused:
+        assert run.models == [A, B, D, B] and run.text == "picked-b", (run.models, run.text)
+    else:
+        assert run.models == [A, B, D, F, E] and run.text == "e-answered", (run.models, run.text)

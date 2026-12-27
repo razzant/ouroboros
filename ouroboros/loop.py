@@ -1239,7 +1239,8 @@ def run_llm_loop(
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
                 transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
                 reason = getattr(error, "control_reason", "")
-                passive_route_moved = reason == "route_moved" or (passive_move and reason == "owner_launch_authority_unavailable")
+                passive_route_moved = reason == "route_moved" or (
+                    passive_move and reason in {"owner_launch_authority_unavailable", "owner_model"})
                 continue
             finally:  # an answer, a leaf's hold, a moved route: whatever closed the wait, its mark goes with it
                 settle_wait_mark(ctx, transport_wait)
