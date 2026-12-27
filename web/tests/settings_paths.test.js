@@ -540,7 +540,7 @@ test('one column: a row pressed before the list\'s last scroll was said leaves t
     row.setAttribute('data-settings-open', 'test-place');
     home.querySelector('[data-settings-list]').appendChild(row);
     const press = async () => { await home.fire('click', { target: row }); await settle(); home.scrollTop = 0; };
-    const back = async () => { controls.pressedAgain(); await settle(); return [shell.dataset.settingsView, home.scrollTop]; };
+    const back = async () => { await controls.open(''); await settle(); return [shell.dataset.settingsView, home.scrollTop]; };
     home.scrollTop = 200;
     await shell.fire('scroll', { target: home });
     // Moved on, and the row pressed before the engine said the move (its scroll event comes with the next frame).
@@ -561,58 +561,6 @@ test('one column: a row pressed before the list\'s last scroll was said leaves t
     assert.deepEqual([shell.dataset.settingsView, home.scrollTop], ['page', 120], 'beside its page again, the list stands where it was left');
 });
 
-test('Settings pressed again in the sidebar: two panes keep a first-level page and return from a deeper one; one column shows the list', async (t) => {
-    const { env, content, state, showPage, layers } = world(t);
-    const drawn = { first: 0, deeper: 0 };
-    let letGo = 0;
-    let firstCtx = null;
-    registerSettingsPage('test-first', { title: 'First', mount(body, { ctx }) {
-        drawn.first += 1;
-        firstCtx = ctx;
-        return { unmount() { letGo += 1; } };
-    } });
-    registerSettingsPage('test-deeper', { title: 'Deeper', mount() { drawn.deeper += 1; } });
-    const controls = initSettings({ state, layers, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
-    const wide = { on: true };
-    layout(t, controls, content, wide);
-    const pages = () => content.querySelectorAll('.settings-page').map((el) => el.dataset.settingsPage).filter(Boolean);
-    const level = (path) => content.querySelectorAll('.settings-page').find((el) => el.dataset.settingsPage === path);
-    let announced = 0;
-    env.window.addEventListener('ouro:settings-page-shown', () => { announced += 1; });
-    await controls.open('test-first');
-    await settle();
-    const firstEl = level('test-first');
-    announced = 0;
-
-    // Beside the list, a first-level page: nothing closes, nothing is drawn or announced again.
-    assert.equal(controls.pressedAgain(), true);
-    await settle();
-    assert.deepEqual([pages(), state.settingsPath, drawn.first, letGo, announced], [['test-first'], 'test-first', 1, 0, 0]);
-    assert.equal(level('test-first'), firstEl);
-
-    // A deeper level: back to its section's first-level page, as it was left.
-    firstCtx.openSettings('test-deeper');
-    await settle();
-    controls.pressedAgain();
-    await settle();
-    assert.deepEqual([pages(), state.settingsPath, drawn.first, letGo], [['test-first'], 'test-first', 1, 0]);
-    assert.equal(firstEl.hidden, false);
-
-    // One column: the list, whatever level was open.
-    wide.on = false;
-    firstCtx.openSettings('test-deeper');
-    await settle();
-    controls.pressedAgain();
-    await settle();
-    assert.deepEqual([pages(), state.settingsPath], [[], '']);
-
-    // Settings not shown: the press is the sidebar's ordinary showing, not this one.
-    state.activePage = 'chat';
-    assert.equal(controls.pressedAgain(), false);
-});
-
-// The sidebar's press (app.js `pressNavPage`): Settings pressed while shown goes to `pressedAgain`, never to an opening
-// anew, and the open drawer it was pressed in closes as it does for every other place; another page is shown.
 test('app.js: a press on an icon shows its place as it was left, a map choice, and resets nothing in it', () => {
     const source = readFileSync(join(ROOT, 'web/app.js'), 'utf8').replace(/\r\n?/g, '\n');
     // Execute the actual registration: an unused correct helper is no protection against an old callback.

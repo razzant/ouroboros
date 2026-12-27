@@ -204,7 +204,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     const disposeFade = bindScrollFade(rail);
     // Two panes from a 40rem box where the engine draws them (ui.css @container sectionplace), as Settings.
     const panes = () => sectionHoldsTwoPanes(page);
-    let level = false;   // an explicit choice stays open when two panes narrow to one
+    let level = false;   // a page is open, chosen or read beside the list; one column then shows it in the list's place
     let layered = false;
     let paneShown = false;   // the open page has a box: one column's list hides it
     const tabAnswers = new Map();
@@ -258,6 +258,8 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
 
     function paint() {
         // The container query shows the automatic page beside its list. Keeping that intent independent of width
+        // A page read beside its list is the page open: it stays when a narrower box leaves room for one of the two.
+        if (state.activePage === 'dashboard' && panes()) level = true;
         // leaves the rail rendered even before a layout event or ResizeObserver can report a narrower box.
         const view = level ? 'page' : 'auto';
         page.dataset.sectionView = view;
@@ -272,8 +274,8 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         paneShown = panelsEl.getClientRects().length > 0;
         if (wasShown !== paneShown) paintAnswers();
         syncLayer();
-        // The open page lost its box while the Dashboard stays (one column's Back, the Dashboard pressed again, a
-        // window narrowed to one column): no tab or page event says it. Leaving the Dashboard is `ouro:page-shown`'s.
+        // The open page lost its box while the Dashboard stays (one column's Back): no tab or page event says it.
+        // Leaving the Dashboard is `ouro:page-shown`'s.
         if (wasShown && !paneShown && state.activePage === 'dashboard') {
             window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-hidden', { detail: { tab: state.dashboardActiveSubtab } }));
         }
@@ -336,14 +338,8 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     });
 
     const onPageShown = (event) => {
-        if (event.detail?.page !== 'dashboard') {
-            paint();
-            return;
-        }
-        // The Dashboard comes into view: in one column as its list (a deep link opens its page right after).
-        level = false;
         paint();
-        paintAnswers();
+        if (event.detail?.page === 'dashboard') paintAnswers();
     };
     const onShownTab = () => paintAnswers();
     window.addEventListener('ouro:page-shown', onPageShown);
@@ -440,11 +436,6 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         setControls(tab, node) {
             node.dataset.dashboardControls = tab;
             header.querySelector('.section-lead-page').appendChild(node);
-            paint();
-        },
-        pressedAgain() {
-            if (level) places?.take();  // the same-page sidebar press can hide the pane before its scroll's frame
-            level = false;
             paint();
         },
         capture() {

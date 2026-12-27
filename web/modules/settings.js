@@ -399,16 +399,6 @@ export function initSettings(ctx = {}) {
         } finally { opening = false; }
     }
 
-    // Settings pressed in the sidebar while it is shown (app.js). Two panes: the list beside a first-level page (or
-    // Ouroboros's card) stays as it stands, nothing closes or repaints; a deeper level returns to its section's
-    // first-level page. One column: the list.
-    function pressedAgain() {
-        if (!shown()) return false;
-        if (!panes()) { if (levels.length) closeLevels(0); }
-        else if (levels.length > 1) closeLevels(1);
-        return true;
-    }
-
     // A column that is not shown says no place: an engine says a box's scroll with a later frame, for a box hidden by then as 0.
     const onScroll = (event) => {
         const box = event.target;
@@ -494,7 +484,7 @@ export function initSettings(ctx = {}) {
 
     // Loopback-only debug hook, like app.js's __ouroWs: Settings has no URL, so browser tests open a path through it.
     window.__ouroSettings = { open: openFromOutside };
-    return { page, open: openFromOutside, pressedAgain, stateApplied: (data) => home.stateApplied(data),
+    return { page, open: openFromOutside, stateApplied: (data) => home.stateApplied(data),
         returnResetAbout() {
             try {
                 const session = globalThis.sessionStorage;

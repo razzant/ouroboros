@@ -1294,7 +1294,7 @@ test('the list reads when it comes on screen: never at a press beside it, again 
     wide.on = false;
     await resized();
     assert.equal(reads(), 3 * LIST.length, 'a width that takes the list away reads nothing');
-    controls.pressedAgain();
+    await controls.open('');
     await settle();
     assert.equal(reads(), 4 * LIST.length, 'one column back on the list: read');
     // A width that brings the list beside an open page reads it as it comes.
