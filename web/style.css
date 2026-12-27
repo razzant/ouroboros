@@ -4059,6 +4059,7 @@ button.chat-live-window-toggle.btn-ghost {
 .chat-live-fact { display: contents; }
 .chat-live-fact > dt { color: var(--text-secondary); }
 .chat-live-fact > dd { margin: 0; min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.chat-live-fact > dd > .chat-live-effort { color: inherit; }
 @container livecard (max-width: 400px) {
     .chat-live-facts { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
     .chat-live-fact > dd { margin-bottom: var(--space-1); }
@@ -4591,7 +4592,9 @@ button.chat-live-window-toggle.btn-ghost {
 .chat-live-card.subagent[data-task-map]:not([data-portal="1"]) > .chat-live-summary-button > .chat-live-summary { column-gap: var(--space-3); }
 .chat-live-card.subagent[data-task-map] > .chat-live-summary-button .chat-live-phase { min-width: min-content; white-space: normal; }
 .chat-live-name { display: flex; align-items: flex-start; gap: var(--space-2); }
-.chat-live-meta-part > .card-model-fact { vertical-align: top; }   /* its model stands on the line of what follows it, not its mark */
+/* Its model is a plain run of its line's text (a copied line reads as it looks), the mark in it. */
+.chat-live-meta-part > .card-model-fact { display: inline; overflow-wrap: anywhere; }
+.chat-live-meta-part > .card-model-fact > .card-model-mark { margin-inline-end: 6px; vertical-align: -2px; }
 .chat-live-card.subagent[data-task-map]:not([data-portal="1"]) > .chat-live-summary-button > .chat-live-name > .chat-live-title {
     flex: 1 1 0;
     min-width: 0;

@@ -16,6 +16,11 @@ from tests.test_subscription_setup_browser import subscription_ui as subscriptio
 pytestmark = [pytest.mark.ui_browser]
 
 
+# The executor at the foot of a helper's card read on its root's map: its mark beside the model less the word the mark
+# says; its name, `requested` and the whole identifier are the block's accessible name (DESIGN §5 "The subagent map").
+FACE = ':scope > .chat-live-foot .card-model-fact[role="img"]'
+
+
 def executor_sentence(card):
     # The chip's detail sentence (#360 A) is the first row of the card's own details (refined A, 21.10).
     row = card.locator(':scope > .chat-live-details > [data-live-facts] > div').first
@@ -84,16 +89,16 @@ def test_observed_executor_role_activity_and_project_pointer_live_replay(subscri
     assert 'gpt-6-astra' in root_meta.inner_text() and 'gpt-6-astra' in root_facts.text_content()
     assert 'helper-model' not in root_meta.inner_text() + root_facts.text_content()
     assert card.locator('.chat-live-title').first.inner_text() == 'UI reviewer'
-    # The child's compact line names its executor and the executor's own (requested) model; the coordinating
-    # model is a labelled row of its details, so it never reads as the executor's.
+    # The child's compact line shows its executor's mark and the executor's own model, and a screen reader hears who and
+    # that it was requested; the coordinating model is a labelled row of its details, so it never reads as the executor's.
     child_meta = card.locator(':scope > .chat-live-foot > .chat-live-meta')
     child_facts = card.locator(':scope > .chat-live-details > [data-live-facts]').text_content()
-    assert 'requested cursor-grok-4.6-xhigh-fast' in child_meta.inner_text()
+    assert card.locator(FACE).get_attribute('aria-label') == 'Cursor · requested cursor-grok-4.6-xhigh-fast'
     assert 'gpt-6-astra' not in child_meta.inner_text()
     assert 'Coordinator' in child_facts and 'gpt-6-astra' in child_facts
     # #360 A: the chip keeps the observation word; the detail sentence is a row of the
     # expanded card's details, so the collapsed child stays one quiet identity row.
-    assert card.locator('.chat-live-executor-chip').inner_text().strip() == 'Cursor · last update'
+    assert ' '.join(child_meta.inner_text().split()).startswith('grok-4.6-xhigh-fast · last update')
     detail = executor_sentence(card)
     assert '(requested)' in detail.text_content() and not detail.is_visible()
     activity=card.locator('.chat-live-activity').first
@@ -169,7 +174,7 @@ def runs(started, settled, ok=None, **extra):
     return {**counts, **extra}
 
 
-MATRIX = (  # task, frame, visible label, a fragment of the detail sentence
+MATRIX = (  # task, frame, the executor and its visible phrase, a fragment of the detail sentence
     ('m-assigned', child('m-assigned', 'assigned', executor_route='codex'), 'Codex', 'Dispatched to Codex'),
     ('m-observed', child('m-observed', 'observed', executor_route='cursor',
                          executor_observation={**OBSERVED, 'task_id': 'm-observed'}),
@@ -252,13 +257,15 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     for task, _, label, fragment in MATRIX:
         card = look(task)
         assert card.get_attribute('data-expanded') == '0', task
-        assert part(card, '.chat-live-executor-chip').inner_text().strip() == label, task
+        name, _, phrase = label.partition(' · ')
+        shown = 'grok-4.6-xhigh-fast · last update' if task == 'm-observed' else label   # with no model known, the name itself
+        assert card.locator(FACE).get_attribute('aria-label').split(' · ')[0] == name, task
         detail = executor_sentence(card)
         assert fragment in detail.text_content(), task
         # Collapsed: the sentence is out of sight and out of the copied line, with no dangling dot.
         assert not detail.is_visible(), task
         copied = ' '.join(card.locator(':scope > .chat-live-foot [data-live-meta]').evaluate(COPY).split())
-        assert copied.startswith(label) and fragment not in copied and '· ·' not in copied, (task, copied)
+        assert copied.startswith(shown) and phrase in copied and fragment not in copied and '· ·' not in copied, (task, copied)
         meta = part(card, '[data-live-meta]')
         assert meta.evaluate('e => e.scrollWidth <= e.clientWidth + 1'), task
     capture(page, f'{shot}-collapsed')
@@ -287,12 +294,10 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     detail_text = executor_sentence(mixed)
     assert detail_text.is_visible()
     sentence = detail_text.inner_text().strip()
-    assert sentence == part(mixed, '.chat-live-executor-chip').get_attribute('title')
     copied = ' '.join(part(mixed, '[data-live-meta]').evaluate(COPY).split())
     assert copied.startswith('Codex · 1 of 2 runs failed') and sentence not in copied, copied
     facts_copy = ' '.join(mixed.locator(':scope > .chat-live-details > [data-live-facts]').evaluate(COPY).split())
     assert f'Executor {sentence}' in facts_copy, facts_copy
-    assert part(mixed, '.chat-live-executor-chip').inner_text().strip() == 'Codex · 1 of 2 runs failed'
     capture(page, f'{shot}-expanded')
     # Keyboard: Enter closes and Space reopens through the same control.
     mixed.locator(':scope > .chat-live-summary-button [data-live-disclosure]').focus()
@@ -304,15 +309,15 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     emit = 'frame => { for (const fn of executorMatrix.handlers.get("chat") || []) fn({...frame, chat_id: 102}); }'
     page.evaluate(emit, {**child('m-live', 'live', executor_route='codex'), 'ts': '2026-09-09T10:02:00Z'})
     live = look('m-live')  # a newcomer joins the map, and the reader picks it there
-    assert part(live, '.chat-live-executor-chip').inner_text().strip() == 'Codex'
+    assert part(live, '[data-live-meta]').inner_text().split(' · ')[0].strip() == 'Codex'
     page.evaluate(emit, {**child('m-live', 'live', executor_route='codex',
                                 executor_observation={**OBSERVED, 'harness_id': 'codex', 'task_id': 'm-live'}),
                          'ts': '2026-09-09T10:02:10Z'})
-    page.wait_for_function("document.querySelector('#executor-matrix [data-task-id=\"m-live\"] .chat-live-executor-chip')"
+    page.wait_for_function("document.querySelector('#executor-matrix [data-task-id=\"m-live\"] > .chat-live-foot [data-live-meta]')"
                            ".textContent.includes('last update')")
     page.evaluate(emit, {**child('m-live', 'live', 'completed', runs(3, 3, 2), executor_route='codex'),
                          'ts': '2026-09-09T10:03:00Z'})
-    page.wait_for_function("document.querySelector('#executor-matrix [data-task-id=\"m-live\"] .chat-live-executor-chip')"
+    page.wait_for_function("document.querySelector('#executor-matrix [data-task-id=\"m-live\"] > .chat-live-foot [data-live-meta]')"
                            ".textContent.includes('1 of 3 runs failed')")
     # Touch: the same sentence opens by tap on a touch context, not by hover.
     touch = ui['new_page'](has_touch=True, viewport={'width': 375, 'height': 812})
@@ -395,9 +400,9 @@ SEL_META = '''ids => Object.fromEntries(ids.map(id => {
     const meta = card?.querySelector(':scope > .chat-live-foot [data-live-meta]');
     const facts = [...(card?.querySelectorAll(':scope > .chat-live-details > [data-live-facts] > div') || [])]
         .map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent]);
-    const chip = card?.querySelector(':scope > .chat-live-foot .chat-live-executor-chip');
+    const chip = card?.querySelector(':scope > .chat-live-foot .card-model-fact[role="img"]')?.getAttribute('aria-label') || '';
     const box = meta?.getBoundingClientRect(), cardBox = card?.getBoundingClientRect();
-    return [id, {line: meta ? meta.innerText.replace(/\\s+/g, ' ').trim() : null, chip: chip ? chip.innerText.trim() : null,
+    return [id, {line: meta ? meta.innerText.replace(/\\s+/g, ' ').trim() : null, chip: chip.split(' · ')[0] || null, heard: chip,
         facts: Object.fromEntries(facts), phase: card?.querySelector('[data-live-phase]')?.innerText || null,
         finished: card?.dataset.finished === '1', fits: meta ? meta.scrollWidth <= meta.clientWidth + 1 : null,
         inside: box && cardBox ? box.right <= cardBox.right + 1 && box.left >= cardBox.left - 1 : null}];
@@ -629,9 +634,10 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     page.locator(f'.chat-live-card[data-task-id="{SEL_MISSED}"]').wait_for(state='attached')
     queued = measure('1-queued')
     # Queued: each card names its selected executor and model as a request; an API row has no harness chip.
-    assert queued[SEL_KID]['chip'] == 'Codex' and 'requested gpt-5.5' in queued[SEL_KID]['line'], queued
+    assert queued[SEL_KID]['chip'] == 'Codex' and queued[SEL_KID]['heard'] == 'Codex · requested gpt-5.5', queued
+    assert queued[SEL_KID]['line'].startswith('gpt-5.5'), queued
     assert queued[SEL_API]['chip'] is None and 'requested gpt-5.5-pro' in queued[SEL_API]['line'], queued
-    assert queued[SEL_MISSED]['chip'] == 'Claude Code' and f'requested {SEL_LONG_MODEL}' in queued[SEL_MISSED]['line']
+    assert queued[SEL_MISSED]['chip'] == 'Claude Code' and f'requested {SEL_LONG_MODEL}' in queued[SEL_MISSED]['heard']
     assert 'work-account' not in json.dumps(frames), 'the row account pin never travels with the selection'
     # A local API row is marked local once, never `(local) (local)`.
     assert queued[SEL_LOCAL]['chip'] is None and 'requested qwen.gguf (local)' in queued[SEL_LOCAL]['line'], queued
@@ -648,7 +654,7 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
                            ".textContent.includes('last update')")
     running = measure('2-running')
     # Running: a model-less report of the selected harness keeps the request; the coordinator stays in Details.
-    assert running[SEL_KID]['chip'] == 'Codex · last update' and 'requested gpt-5.5' in running[SEL_KID]['line']
+    assert running[SEL_KID]['line'].startswith('gpt-5.5 · last update') and 'requested gpt-5.5' in running[SEL_KID]['heard']
     assert 'gpt-6-astra' not in running[SEL_KID]['line'] and running[SEL_KID]['facts']['Coordinator'].startswith('gpt-6-astra')
     # The progress report's chip carries no coordinator facts: the recorded route, provenance and billing stay.
     coordinators = {SEL_KID: 'gpt-6-astra (inherited) · bills as unknown',
@@ -668,13 +674,13 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     page.wait_for_function(f"document.querySelector('.chat-live-card[data-task-id=\"{SEL_KID}\"]').dataset.finished === '1'")
     done = measure('3-done')
     # Done: the observed model takes the line and the request moves to Details; the missed child is still open.
-    assert 'gpt-5.5-codex' in done[SEL_KID]['line'] and 'requested' not in done[SEL_KID]['line'], done[SEL_KID]
+    assert 'gpt-5.5-codex' in done[SEL_KID]['line'] and 'requested' not in done[SEL_KID]['heard'], done[SEL_KID]
     assert done[SEL_KID]['facts'].get('Requested') == 'Codex · gpt-5.5', done[SEL_KID]
-    assert not done[SEL_MISSED]['finished'] and f'requested {SEL_LONG_MODEL}' in done[SEL_MISSED]['line'], done[SEL_MISSED]
+    assert not done[SEL_MISSED]['finished'] and f'requested {SEL_LONG_MODEL}' in done[SEL_MISSED]['heard'], done[SEL_MISSED]
     # Cancelled before dispatch: it lost no run, so it keeps its selection and request with no missing-receipt warning.
     undispatched = 'Selected Codex, model gpt-5.5-mini (requested); no dispatch was recorded before it ended'
     assert done[SEL_CANCELLED]['finished'] and done[SEL_CANCELLED]['chip'] == 'Codex', done[SEL_CANCELLED]
-    assert 'requested gpt-5.5-mini' in done[SEL_CANCELLED]['line'], done[SEL_CANCELLED]
+    assert 'requested gpt-5.5-mini' in done[SEL_CANCELLED]['heard'], done[SEL_CANCELLED]
     assert done[SEL_CANCELLED]['facts']['Executor'] == undispatched, done[SEL_CANCELLED]
     assert done[SEL_CANCELLED]['phase'] == 'Stopped', done[SEL_CANCELLED]
     # The ended child's own coordinator changed after start. The queued cancellation retains its recorded snapshot.
@@ -693,7 +699,7 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     recovered = measure('4-missed-terminal-recovered')
     assert any(SEL_MISSED in url for url in details[reads_before_root_end:]), details[reads_before_root_end:]
     held_ending['on'] = False  # history now tells the ending too: a reload replays what recovery showed
-    assert 'claude-opus-5-5' in recovered[SEL_MISSED]['line'] and 'requested' not in recovered[SEL_MISSED]['line']
+    assert 'opus-5-5' in recovered[SEL_MISSED]['line'] and recovered[SEL_MISSED]['heard'] == 'Claude Code · claude-opus-5-5'
     assert recovered[SEL_MISSED]['chip'] == 'Claude Code', recovered[SEL_MISSED]
     assert recovered[SEL_MISSED]['facts'].get('Requested') == f'Claude Code · {SEL_LONG_MODEL}', recovered[SEL_MISSED]
     assert recovered[SEL_MISSED]['facts'].get('Coordinator') == coordinators[SEL_MISSED], recovered[SEL_MISSED]

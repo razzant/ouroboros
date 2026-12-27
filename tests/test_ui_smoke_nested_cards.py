@@ -55,7 +55,7 @@ FACTS = """sel => {
         activityFont: activityStyle.fontSize,
         metaDisplay: style(q('[data-live-meta]')).display, metaText: q('[data-live-meta]').textContent,
         metaTop: rect(q('[data-live-meta]')).top,
-        chipText: q('.chat-live-executor-chip')?.textContent || '', chipHeight: q('.chat-live-executor-chip') ? rect(q('.chat-live-executor-chip')).height : 0,
+        chipText: (q('.card-model-fact[role="img"]')?.getAttribute('aria-label') || '').split(' · ')[0], chipHeight: q('.card-model-fact[role="img"]')?.getBoundingClientRect().height || 0,
         reviewsText: q('[data-live-review-summary]')?.textContent || '', reviewsHidden: q('[data-live-review-summary]')?.hidden ?? true,
         reviewsDisplay: q('[data-live-review-summary]') ? style(q('[data-live-review-summary]')).display : 'none',
         reviewsTop: q('[data-live-review-summary]') ? rect(q('[data-live-review-summary]')).top : -1,
@@ -166,8 +166,8 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                         assert facts["countText"] and facts["countText"] in facts["disclosureName"], facts
                     assert facts["titleWeight"] == root["titleWeight"], (facts, root)
                     assert facts["titleColor"] == root["titleColor"], (facts, root)
-                # The owner's first fact on a subagent — which helper ran — is the collapsed
-                # row's harness chip; every settled run ok keeps it the bare name (#360 A).
+                # The owner's first fact on a subagent — which helper ran — is the collapsed row's harness mark, heard
+                # as its name; every settled run ok adds no phrase to it (#360 A).
                 for facts in (twin_a, twin_b):
                     assert facts["chipText"] == "Cursor" and facts["chipHeight"] > 0, facts
                 assert lone["chipText"] == "", lone

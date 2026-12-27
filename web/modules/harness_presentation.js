@@ -393,7 +393,7 @@ export function executorIdentityMarkup(chip, { model = '', face = false } = {}) 
         const head = name + META_PART_SEPARATOR, phrase = String(chip.label || '').startsWith(head) ? chip.label.slice(head.length) : '';
         return joinMetaParts([`<span class="card-model-fact" role="img" aria-label="${said}" title="${said}"><span class="card-model-mark">`
             + `<svg class="model-source-mark" viewBox="${viewBox}" fill="currentColor" aria-hidden="true" focusable="false"><path d="${path}"></path></svg></span>`
-            + `<span class="card-model-name"><span class="card-model-id">${escapeHtmlText(markedModel(model.model, name) || name)}</span></span></span>`,
+            + `${escapeHtmlText(markedModel(model.model, name) || name)}</span>`,
         phrase && `<span class="chat-live-meta-text">${escapeHtmlText(phrase)}</span>`]);
     }
     const identity = `<span class="harness-chip chat-live-executor-chip" title="${escapeHtml(executorTitle(chip))}">`
