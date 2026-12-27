@@ -20,7 +20,9 @@
  * A page that changes hands is left first (`hidden`: its reads end, its frames are told to stop), then its body moves,
  * once whatever must end before a move has ended (`settle`: a frame still stopping would reload in its new place),
  * stands where it was scrolled to under that list, and is shown. The control a page keeps in its band (Costs' Refresh)
- * goes with the body to the band of the list that shows the page, and shows there only while the page does.
+ * goes with the body to the band of the list that shows the page, and shows there only while the page does. A list that
+ * closes with its window (place_window.js) folds away as it stood: the control keeps its band, whose height the page
+ * stands under, until a place opens again.
  *
  * A door that opens a place also lands there: its named row is revealed, or the place starts at its top. A page whose
  * body is still on its way has nothing to land on yet, so what the door asked rides with the move (`landLivePages`) and
@@ -65,6 +67,7 @@ function onPlace() {
         const { state } = held;
         if (state?.activePage === 'dashboard' && state.dashboardActiveSubtab === held.name) take(held, 'dashboard', 'returned');
         else if (stands(held, 'dashboard') || (stands(held, 'settings') && state?.activePage !== 'settings')) leave(held);
+        else if (!held.shown && state?.activePage !== 'chat') placeControl(held, false);  // it stayed as its window closed
     }
 }
 const HEARD = [['ouro:page-shown', onPlace], ['ouro:dashboard-subtab-shown', onTabShown], ['ouro:dashboard-subtab-hidden', onTabHidden]];
@@ -106,7 +109,7 @@ function leave(held) {
     held.coming = null;
     if (!held.shown) return;
     held.shown = '';
-    placeControl(held, false);
+    if (held.state?.activePage !== 'chat') placeControl(held, false);
     tell(held, 'hidden');
 }
 
