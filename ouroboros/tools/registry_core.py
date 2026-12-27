@@ -1527,36 +1527,6 @@ class ToolRegistry:
             if name in self._scoped_entries:
                 self._scoped_entries[name] = projected
 
-    _TURN_CTX_CLEAR_IMMEDIATE = (
-        "owner_message_admission_agent", "_reasoning_retirement_progress",
-        "begin_acceptance_fence", "inspect_acceptance_fence", "end_acceptance_fence",
-        "owner_wait_callback", "review_wait_callback",
-    )
-    _TURN_CTX_CLEAR_AFTER_TOOLS = (
-        "messages", "context_fit_plan", "_authored_memory_plan",
-        "_resident_tool_schemas", "_schema_reference_registry", "_custom_schema_reads",
-    )
-
-    def release_turn_refs(self) -> None:
-        """Release agent back-refs now and transcript/fit/schema refs once any live tool tails settle."""
-        from ouroboros.tool_custody import defer_until_tools_settled
-        from ouroboros.tools.tool_discovery import unbind_resident_schemas
-
-        if (ctx := getattr(self, "_ctx", None)) is None:
-            unbind_resident_schemas(self)
-            return
-        for attr in self._TURN_CTX_CLEAR_IMMEDIATE:
-            if hasattr(ctx, attr):
-                setattr(ctx, attr, None)
-
-        def _clear_after_tools() -> None:
-            unbind_resident_schemas(self)
-            for attr in self._TURN_CTX_CLEAR_AFTER_TOOLS:
-                if hasattr(ctx, attr):
-                    setattr(ctx, attr, None)
-
-        defer_until_tools_settled(ctx, _clear_after_tools)
-
     @property
     def CODE_TOOLS(self) -> frozenset:
         return frozenset(e.name for e in self._entries.values() if e.is_code_tool)

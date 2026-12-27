@@ -171,19 +171,15 @@ def _attach_late_tool_settlement(
     # ``future.done()`` is not callback-complete (#1196).
     release_quiescence = budget_pause.hold_tool_settlement(tool_ctx, str(correlation.get("invocation_id") or tool_call_id))
 
-    state: List[Any] = [on_settled, event_queue, release_quiescence]
-
     def _settled(_future: Any) -> None:
-        cb, eq, rel = state
-        state[:] = (None, None, None)
         try:
-            if cb is not None:
+            if on_settled is not None:
                 try:
-                    cb()
+                    on_settled()
                 except Exception:
                     log.debug("Late tool cleanup failed", exc_info=True)
             emit_cognitive_operation_event(
-                eq,
+                event_queue,
                 task_id=task_id,
                 operation_id=str(correlation.get("invocation_id") or tool_call_id),
                 phase="finished",
@@ -194,8 +190,7 @@ def _attach_late_tool_settlement(
                 tool=str(correlation.get("tool") or ""),
             )
         finally:
-            if rel is not None:
-                rel()
+            release_quiescence()
 
     try:
         future.add_done_callback(_settled)
@@ -1042,12 +1037,9 @@ def _execute_with_timeout(
                 target, cleanup = (_retire_stateful_tool(stateful_executor, tool_ctx, future)
                                    if use_stateful else (future, None))
                 def settled():
-                    try:
-                        _settle_host_error(tools, drive_logs, live, invocation, future)
-                        if cleanup is not None:
-                            cleanup()
-                    finally:
-                        invocation.pop("_worker_future", None)
+                    _settle_host_error(tools, drive_logs, live, invocation, future)
+                    if cleanup is not None:
+                        cleanup()
                 _attach_late_tool_settlement(
                     tools, target, task_id=task_id, tool_call_id=tool_call_id,
                     correlation={**correlation, **invocation_fields(invocation), "tool": fn_name}, on_settled=settled)
@@ -1060,8 +1052,6 @@ def _execute_with_timeout(
                     tools=tools, invocation=invocation,
                     live={**live, "duration_sec": round(time.perf_counter() - started_at, 3)})
             finally:
-                if future.done():
-                    invocation.pop("_worker_future", None)
                 release_tool_custody()
     except (TimeoutError, concurrent.futures.TimeoutError):
         raise

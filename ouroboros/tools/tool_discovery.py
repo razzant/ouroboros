@@ -853,21 +853,6 @@ def bind_resident_schemas(registry: "ToolRegistry", resident: List[Dict[str, Any
     return enabled_late
 
 
-_BOUND_DISCOVERY_TOOLS = ("list_available_tools", "enable_tools", TOOL_GATEWAY_NAME, GATEWAY_TOOL, "web_search")
-
-
-def unbind_resident_schemas(registry: "ToolRegistry") -> None:
-    """Restore base discovery handlers on ``registry`` to break resident-schema closure cycles."""
-    base = getattr(getattr(registry, "_base_catalog", None), "entries", None)
-    entries, scoped = getattr(registry, "_entries", None), getattr(registry, "_scoped_entries", None)
-    if hasattr(base, "get") and isinstance(entries, dict):
-        for name in _BOUND_DISCOVERY_TOOLS:
-            if (entry := base.get(name)) is not None:
-                entries[name] = entry
-                if isinstance(scoped, dict) and name in scoped:
-                    scoped[name] = entry
-
-
 def _unbound(ctx: ToolContext, what: str) -> str:
     """No loop bound this catalog, so there is no task whose tools it could speak for."""
     return _publish_tool_result(ctx, ToolResult(

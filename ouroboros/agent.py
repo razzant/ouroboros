@@ -14,7 +14,6 @@ import threading
 import time
 import traceback
 import uuid
-import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -70,7 +69,7 @@ from ouroboros.subagents import (
 from ouroboros.settings_setup_contract import resolve_total_budget_usd
 from ouroboros.usage_origin import payer_root
 from ouroboros.project_placement import live_card_origin_meta
-from ouroboros.subagent_messages import detached_progress_target, stamp_progress_observations, subagent_message_meta
+from ouroboros.subagent_messages import stamp_progress_observations, subagent_message_meta
 from ouroboros.realtime_turn import prepare_turn_step, recovery_refusal, refuse_call_authority
 
 
@@ -960,14 +959,15 @@ class OuroborosAgent:
     ) -> Callable[[str], Any]:
         """Keep a task's progress address stable after its worker turn ends. ``record_only`` is the originating
         task's own fact (``schedule_report_run``): an older schedule's held report is its record, never narration."""
-        agent_ref, fallback_queue = weakref.ref(self), self._event_queue
         def emit_task_progress(text: str, **kwargs: Any) -> Optional[bool]:
             if record_only and kwargs.get("narration"):
                 return None
-            meta = {**(kwargs.pop("_progress_meta_override", None) or {}), **(progress_meta or {})}
-            target = detached_progress_target(agent_ref, fallback_queue, OuroborosAgent)
-            return target._emit_progress(text, _task_id_override=task_id, _chat_id_override=chat_id,
-                                         _progress_meta_override=meta, _task_attempt_override=task_attempt, **kwargs)
+            # A producer can attach per-row facts; the callback's frozen task provenance still wins after this worker changes tasks.
+            meta = dict(kwargs.pop("_progress_meta_override", None) or {})
+            meta.update(progress_meta or {})
+            return self._emit_progress(text, _task_id_override=task_id, _chat_id_override=chat_id,
+                                       _progress_meta_override=meta, _task_attempt_override=task_attempt, **kwargs)
+
         return emit_task_progress
 
     @task_timing_scope()
@@ -1376,7 +1376,6 @@ class OuroborosAgent:
             except Exception:
                 log.debug("Failed to cleanup browser", exc_info=True)
             mcp_task_session.close_context_sessions(self.tools._ctx, reason="its task turn ended")  # never raises
-            getattr(self.tools, "release_turn_refs", lambda: None)()
             if heartbeat_stop is not None:
                 heartbeat_stop.set()
             self._current_task_type = None

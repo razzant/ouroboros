@@ -232,20 +232,10 @@ class _Owned:
     """The sessions one exact ToolContext owns, stored on that context."""
 
     def __init__(self, ctx: Any) -> None:
-        # Prefer a weak ref to avoid a ctx -> _Owned -> ctx cycle on every ended turn; fall back for non-weakref stubs.
-        try:
-            self._owner_ref: Optional[weakref.ReferenceType[Any]] = weakref.ref(ctx)
-            self._owner_strong: Any = None
-        except TypeError:
-            self._owner_ref = None
-            self._owner_strong = ctx
+        self.owner = ctx  # identity, not a copy's view: a plain reference works for every context type
         self.lock = threading.Lock()
         self.sessions: Dict[str, "TaskSession"] = {}
         self.retired = False  # its loop ended: no new session in this context
-
-    @property
-    def owner(self) -> Any:
-        return self._owner_ref() if self._owner_ref is not None else self._owner_strong
 
 
 def _owned(ctx: Any) -> _Owned:
@@ -257,25 +247,6 @@ def _owned(ctx: Any) -> _Owned:
         return owned
 
 
-def _detach_tracebacks(exc: BaseException) -> None:
-    """Drop traceback frame chains before storing an exception on a finished TaskSession."""
-    seen: set[int] = set()
-    stack: list[BaseException] = [exc]
-    while stack:
-        cur = stack.pop()
-        if id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        cur.__traceback__ = None
-        if cur.__cause__ is not None:
-            stack.append(cur.__cause__)
-        if cur.__context__ is not None:
-            stack.append(cur.__context__)
-        for sub in getattr(cur, "exceptions", ()) or ():
-            if isinstance(sub, BaseException):
-                stack.append(sub)
-
-
 class TaskSession:
     """One server process and its initialized client session, owned by one ToolContext."""
 
@@ -285,13 +256,11 @@ class TaskSession:
         self._stop_requested, self._start_deadline = stop_requested, start_deadline
         self._stopped_for_task = False
         self.guard: Any = None  # its BrowserGuard for browser policy and/or live per-step Stop
-        self._masking_cfg = cfg  # immutable snapshot updated when guard attaches; survives teardown
         self.closure = ""  # once the worker ended: "closed" or "unconfirmed: ..."
         self.close_reason = ""  # why it was asked to end; once the worker ended, also how it ended by itself
         self.restarted = ""  # the host note its first answered call carries when it replaced an ended session
         self._host_env: Dict[str, str] = {}
         self._ready: concurrent.futures.Future = concurrent.futures.Future()
-        self._ready_error: Optional[BaseException] = None
         self._stop, self._finished = threading.Event(), threading.Event()
         self._call_lock, self._submit_lock = threading.Lock(), threading.Lock()
         self._accepting = self._entered = self._transport_closed = False
@@ -310,19 +279,14 @@ class TaskSession:
     def usable(self) -> bool:
         return not self._stop.is_set() and not self._finished.is_set()
 
-    def attach_guard(self, guard: Any) -> None:
-        """Attach a BrowserGuard and freeze its callback tokens into ``_masking_cfg`` before worker start."""
-        self.guard = guard
-        if guard is not None:
-            tokens = tuple(token for token in (guard.token, guard.stop_token) if token)
-            self._masking_cfg = self.cfg if not tokens else dataclasses.replace(
-                self.cfg, secret_values=(*self.cfg.secret_values, *tokens))
-
     @property
     def masking_cfg(self) -> Any:
         """``cfg`` with this session's callback tokens among the values to mask, for its launch and what comes back.
-        A copy frozen when the guard attaches so teardown never unmasks readiness diagnostics."""
-        return self._masking_cfg
+        A copy: the manager's shared cfg, its catalog and every identity stay without them."""
+        tokens = () if self.guard is None else tuple(
+            token for token in (self.guard.token, self.guard.stop_token) if token)
+        return self.cfg if not tokens else dataclasses.replace(
+            self.cfg, secret_values=(*self.cfg.secret_values, *tokens))
 
     def start(self) -> None:
         """Start the worker; the caller holds Pause admission around this call only."""
@@ -330,11 +294,8 @@ class TaskSession:
 
     def never_started(self) -> None:
         self._stop.set()
-        if (guard := self.guard) is not None:
-            guard.close()
-            self.guard = None
-        self._stop_requested = None
-        self._thread = None
+        if self.guard is not None:
+            self.guard.close()
         self.closure = "closed"
         self._finished.set()
 
@@ -345,8 +306,8 @@ class TaskSession:
                 return
             self.close_reason, self._stopped_for_task = reason, task_stop
             self._stop.set()
-            if (guard := self.guard) is not None:
-                guard.closing()
+            if self.guard is not None:
+                self.guard.closing()
             if self._loop is not None and self._wake is not None and not self._loop.is_closed():
                 self._loop.call_soon_threadsafe(self._wake.set)
 
@@ -391,7 +352,6 @@ class TaskSession:
             asyncio.set_event_loop(None)
             if self.guard is not None:
                 self.guard.close()  # it could still get questions until the transport shutdown had run
-                self.guard = None
             if getattr(self.cfg, "window_preview", False):
                 from ouroboros.window_preview import retire
 
@@ -408,12 +368,8 @@ class TaskSession:
             self.closure = ("closed" if self._transport_closed or never_launched
                             else f"unconfirmed: {type(failure).__name__ if failure else 'transport exit'}")
             self._finished.set()
-            self._stop_requested = None
             if not self._ready.done():  # a readiness failure carries this worker's actual exit evidence
-                err = failure or TaskSessionUnavailable("the session closed before it was ready")
-                _detach_tracebacks(err)
-                self._ready_error = err
-                self._ready.set_result(False)
+                self._ready.set_exception(failure or TaskSessionUnavailable("the session closed before it was ready"))
             with self._end_lock:
                 owed, self._at_end = self._at_end, []
             for report in owed:
@@ -503,10 +459,9 @@ class TaskSession:
     def _observe_stop(self, deadline: float) -> bool:
         from ouroboros.store_access import acquisition_until
 
-        stop_requested = self._stop_requested
-        if not self._stop.is_set() and stop_requested is not None and time.monotonic() < deadline:
+        if not self._stop.is_set() and self._stop_requested is not None and time.monotonic() < deadline:
             with acquisition_until(deadline):  # one remaining budget across all acquisitions in the probe
-                stopping = stop_requested()
+                stopping = self._stop_requested()
             if stopping:
                 self.close("the task received Stop now", task_stop=True)
         return self._stopped_for_task
@@ -594,13 +549,6 @@ class TaskSession:
                     ended.set()
         self._after_end(report)
 
-    def _take_ready_error(self) -> BaseException:
-        err = self._ready_error
-        self._ready_error = None
-        if err is not None:
-            return err
-        return TaskSessionUnavailable(f"the session closed before it was ready ({self.close_reason})")
-
     def _closing_unsent(self, message: str, *, local: bool = False) -> BaseException:
         """No tool was sent. Report session exit only as observed. Local deadline/refusal is not a server timeout."""
         closure = self.wait_closed(0)
@@ -632,13 +580,10 @@ class TaskSession:
                     raise self._stopped_call()
                 _require_time(deadline)
 
-            from_ready = False
             try:
                 if not self._wait_for(self._ready, deadline):
                     raise self._stopped_call()
-                if not self._ready.result():
-                    from_ready = True
-                    raise self._take_ready_error()
+                self._ready.result()
                 release = hold_invocation()  # this invocation lives until the call's coroutine has ended
                 with operation_start(before_lock=before_submission):
                     future = self._submit(name, arguments, sent, deadline=deadline)
@@ -647,7 +592,7 @@ class TaskSession:
                     self._exit_at_end(exited, caller, release if release is not None else hold_invocation())
                     raise self._stopped_call() from None
                 if isinstance(exc, _CallDeadlineExpired):
-                    if not self._ready.done() or not self._ready.result():
+                    if not self._ready.done() or self._ready.exception() is not None:
                         self.close("its session did not become ready within the call's time")
                         # close() now excludes a future claim, including when the worker has yet to run _serve.
                         self._exit_at_end(exited, caller, release if release is not None else hold_invocation())
@@ -661,7 +606,7 @@ class TaskSession:
                 if getattr(exc, "mcp_unsent_closing", False):
                     self._exit_at_end(exited, caller, release if release is not None else hold_invocation())
                     raise
-                if from_ready and self.closure != "closed":
+                if self._ready.done() and self._ready.exception() is exc and self.closure != "closed":
                     exc.mcp_unsent_closing = True  # the worker ended; the transport's exit was not confirmed
                     exc.mcp_unsent_joined = False
                 else:
@@ -811,7 +756,7 @@ def _session_for(ctx: Any, cfg: Any, deadline: float, live: Callable[..., bool])
             if cfg.browser_policy or stop_available:
                 step_stop = (_step_stop_callback(ctx, current_model_wait(), lambda: session._session)
                              if stop_available else None)
-                session.attach_guard(BrowserGuard(ctx, browser_policy=cfg.browser_policy, step_stop=step_stop))
+                session.guard = BrowserGuard(ctx, browser_policy=cfg.browser_policy, step_stop=step_stop)
             env = session.guard.environment() if session.guard is not None else {}
             shown = launch_env(ctx, cfg) if getattr(cfg, "window_preview", False) else {}
             if holds := holds_env(ctx, shown, earlier):  # no Window without the file: a take there could not be passed on
