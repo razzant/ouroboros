@@ -212,6 +212,18 @@ test('Remove the monthly limit gives today\'s page back at once, at the limit\'s
     assert.deepEqual([page.full.hidden, page.calendar.hidden, page.now(MONTH).textContent, page.document.activeElement === page.now(MONTH)], [true, false, '$30,000', true]);
 });
 
+test('what was typed before Remove was pressed is no sum: the field that goes away with it saves nothing', async (t) => {
+    const page = await costs(t);
+    let heard = true;
+    const change = () => page.node(MONTH).fire('change', { target: page.field(MONTH), stopPropagation() { heard = false; } });
+    await page.type(MONTH, '5');
+    await change();
+    assert.equal(heard, true, 'a field left by itself says its change to the rows');
+    await page.press(page.at('[data-setting-no-limit]'));
+    await change();
+    assert.deepEqual([heard, page.server.posts], [false, [{ [MONTH]: 'unlimited' }]]);
+});
+
 test('without a monthly limit, and beside a server that knows none, the page is today\'s and never asks for the month', async (t) => {
     const none = await costs(t, { month: facts({ limit_usd: null, left_usd: null, lasts_until: null }) });
     assert.deepEqual([none.handle.hasLevels(), none.full.hidden, none.calendar.hidden, none.mount.querySelector('[data-costs-set-month]').hidden], [false, false, true, false]);

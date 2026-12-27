@@ -217,6 +217,7 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
     /* The two numbers. A field is open while it is typed in or holds a refused text, else its number stands. */
     const rows = [MONTH_KEY, MIND_KEY].map((key) => { const row = rowById(key); return { ...row, control: { ...row.control, blankKeeps: true } }; });
     const refused = new Set();
+    let lifting = false;  // Remove was pressed: what its field held is no sum to save any more
     const pieces = (node) => ({ now: node.querySelector('[data-costs-number]'), field: node.querySelector('[data-costs-field]'),
         input: node.querySelector('[data-setting-control]'), lift: node.querySelector('[data-costs-lift]') });
     function sayNumber(node) {
@@ -228,7 +229,9 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
     function turnField(node, open) {
         const { now, field, input, lift } = pieces(node);
         if (field.hidden === !open) return;
-        const at = document.activeElement, free = !at || at === document.body || at === now;
+        const at = document.activeElement;
+        // WebKit gives a pressed button no focus: the page around it holds the keyboard then.
+        const free = !at || at === document.body || node.contains(at) || Boolean(at.contains?.(node));
         now.hidden = open;
         field.hidden = !open;
         if (lift) lift.hidden = !open;
@@ -244,17 +247,21 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         refused.add(node);  // the text stands in its field again, with why it was not saved beside it
         turnField(node, true);
     } });
-    host.addEventListener('input', (event) => { if (inField(event)) refused.delete(nodeOf(event)); });
-    // After settings_controls.js, which takes an unsaved text back at Escape: that press is spent on the number.
-    host.addEventListener('keydown', (event) => {
-        if (!inField(event) || event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
-        const node = nodeOf(event), { now } = pieces(node);
-        event.preventDefault();
-        if (event.key === 'Escape') refused.delete(node);
-        if (refused.has(node)) return;
+    host.addEventListener('input', (event) => { if (inField(event)) { refused.delete(nodeOf(event)); lifting = false; } });
+    monthNode.addEventListener('change', (event) => { if (lifting) event.stopPropagation(); });  // before the rows hear it
+    function closeField(node) {
+        const { now } = pieces(node);
         now.hidden = false;
         now.focus({ preventScroll: true });  // leaving the field saves what was typed in it
         turnField(node, false);
+    }
+    // After settings_controls.js, which takes an unsaved text back at Escape: that press is spent on the number.
+    host.addEventListener('keydown', (event) => {
+        if (!inField(event) || event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
+        const node = nodeOf(event);
+        event.preventDefault();
+        if (event.key === 'Escape') refused.delete(node);
+        if (!refused.has(node)) closeField(node);
     });
     host.addEventListener('focusout', (event) => {
         if (!inField(event) || refused.has(nodeOf(event))) return;
@@ -393,7 +400,7 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
     host.addEventListener('click', (event) => {
         const hit = (selector) => event.target?.closest?.(selector);
         if (hit('[data-costs-number]')) turnField(nodeOf(event), true);
-        else if (hit('[data-setting-no-limit]')) { refused.delete(monthNode); turnField(monthNode, false); }
+        else if (hit('[data-setting-no-limit]')) { refused.delete(monthNode); lifting = true; closeField(monthNode); }
         else if (hit('[data-costs-turn]')) turn(Number(hit('[data-costs-turn]').dataset.costsTurn));
         else if (hit('[data-costs-again]')) void show({ again: true });
         else if (hit('[data-day]')) openDay(hit('[data-day]').dataset.day, hit('[data-day]'));
