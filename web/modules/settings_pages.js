@@ -7,7 +7,8 @@
  * `mount(container, { path, row, ctx })` renders the body for that path and may return `{ unmount() }`. The shell
  * imports the page modules; a path no page serves opens the home with the path's last word searched.
  * `exists(path)` may verify a dynamic address before restoring it from device memory. Without it the registered
- * page and its children are trusted at landing. `revealRow(node)` may finish a live row landing itself. */
+ * page and its children are trusted at landing. `revealRow(node, { focus })` may finish a live row landing itself, and
+ * takes the focus only where `focus` says so. */
 
 const PAGES = new Map();
 
@@ -33,11 +34,11 @@ export function settingsPageFor(path) {
  *  `main:context`, `skills:tools/<id>`). */
 export const isDoorId = (path) => /^(dashboard|page|main|skills):/.test(String(path || ''));
 
-/** The first-level page of Extensions (extensions.js) that `path` stands on, '' for a page of Settings. Extensions'
 /** Of these, a door into a conversation: it alone closes the window over the rooms and wears ↗. One to another place
  *  changes what the same window shows, and wears the chevron of any row that opens a page. */
 export const leadsToRoom = (path) => /^main:/.test(String(path || ''));
 
+/** The first-level page of Extensions (extensions.js) that `path` stands on, '' for a page of Settings. Extensions'
  *  pages are `installed`, `tools` (MCP servers), `browse` and `sources`; `tools/<id>` and Add's `tools/+new` lie on MCP
  *  servers, `skill` and `skill/<name>` on Skills, `skill-sources` on Sources. Settings opens these addresses there. */
 export function extensionsPageOf(path) {

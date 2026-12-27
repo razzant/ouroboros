@@ -13,6 +13,13 @@ function editable(node) {
 /** Whether what is typed goes to `node`, the focused element: a field, or a frame, whose own fields this page cannot see. */
 export const takesTyping = (node) => editable(node) || node?.tagName === 'IFRAME';
 
+/** Asked at a press whose answer may come late; the function it gives says, when it has come, whether the answer may
+ *  still take the focus. A field the person has gone to since keeps it: what is typed must not land elsewhere. */
+export function focusWaits(doc = globalThis.document) {
+    const from = doc?.activeElement;
+    return () => doc?.activeElement === from || !takesTyping(doc?.activeElement);
+}
+
 function chromeTarget(doc, target) {
     const element = target?.nodeType === 1 ? target : target?.parentElement;
     if (!element) return false;

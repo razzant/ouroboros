@@ -26,6 +26,7 @@ import { hostLivePage, isLivePage, landLivePages, settingsShows, watchLivePage }
 import { renderPageHeader } from './page_header.js';
 import { placeMount } from './place_window.js';
 import { revealPastFade, bindScrollFade } from './scroll_fade.js';
+import { focusWaits } from './selection_lifecycle.js';
 import { readSettings } from './settings_controls.js';
 import { isDoorId, mountSettingsHome, settingsTitle } from './settings_home.js';
 import { retireMcpStatusRead } from './mcp_settings.js';
@@ -332,7 +333,8 @@ export function initSettings(ctx = {}) {
         if (!quiet) {
             if (level && !row) { landLivePages(level.el, null); sectionLevels.cancelReveal(); }
             if (row && level) {
-                if (!landLivePages(level.el, () => revealRow(level, row))) revealRow(level, row);
+                const free = focusWaits();
+                if (!landLivePages(level.el, () => revealRow(level, row, free))) revealRow(level, row, free);
             } else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row
                 opened.el.focus({ preventScroll: true });
                 // A page both lists show scrolls in its body, not in its level: the keyboard goes on into the body (named

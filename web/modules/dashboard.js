@@ -5,7 +5,7 @@ import { LIVE_PAGES, landLivePages, livePageShown, sayLivePage, watchLivePage } 
 import { fluentIcon } from './page_icons.js';
 import { placeMount } from './place_window.js';
 import { bindScrollFade } from './scroll_fade.js';
-import { writeTextInPlace } from './selection_lifecycle.js';
+import { focusWaits, writeTextInPlace } from './selection_lifecycle.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow } from './settings_controls.js';
 import { homeAnswers, homeFactsSeen } from './settings_home.js';
 import { rowsOf } from './settings_rows.js';
@@ -140,15 +140,16 @@ export function mountTabSettings(host, tab, { state, cards = null, custom = null
     };
 }
 
-/** Bring a row of the panel into view and its control under the focus: a row behind a fold opens it first. */
-export function focusSettingRow(panel, id) {
+/** Bring a row of the panel into view and its control under the focus, while that is `free` to go there: a row behind a
+ *  fold opens it first. */
+export function focusSettingRow(panel, id, free = focusWaits()) {
     const node = Array.from(panel.querySelectorAll('[data-setting-row]')).find((row) => row.dataset.settingRow === id);
     if (!node) return false;
     const fold = node.closest('details');
     if (fold) fold.open = true;
     node.scrollIntoView?.({ block: 'center' });
     const control = node.matches('[data-setting-door]') ? node : node.querySelector('[data-setting-control], [data-setting-value], button');
-    control?.focus?.({ preventScroll: true });
+    if (free()) control?.focus?.({ preventScroll: true });
     return true;
 }
 
@@ -257,9 +258,9 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     }
 
     function paint() {
-        // The container query shows the automatic page beside its list. Keeping that intent independent of width
         // A page read beside its list is the page open: it stays when a narrower box leaves room for one of the two.
         if (state.activePage === 'dashboard' && panes()) level = true;
+        // The container query shows the automatic page beside its list. Keeping that intent independent of width
         // leaves the rail rendered even before a layout event or ResizeObserver can report a narrower box.
         const view = level ? 'page' : 'auto';
         page.dataset.sectionView = view;
@@ -400,7 +401,8 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         if (layers?.batch) layers.batch(steps); else steps();
         // A row of a page still on its way to this panel (live_pages.js) is revealed when the page has arrived; a door
         // that names no row withdraws the row an earlier door asked of that page.
-        if (!row || !focusSettingRow(panel, row)) landLivePages(panel, row ? () => focusSettingRow(panel, row) : null);
+        const free = focusWaits();
+        if (!row || !focusSettingRow(panel, row, free)) landLivePages(panel, row ? () => focusSettingRow(panel, row, free) : null);
         return true;
     }
 

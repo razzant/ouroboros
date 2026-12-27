@@ -827,6 +827,32 @@ test('after a jump from another place a level opened in Settings peels before th
     assert.deepEqual([pages(), kinds(), said()], [['test-landing', 'test-after'], ['Settings', 'Landing'], 'Back to Landing']);
 });
 
+test('a row that a page draws late is brought into view, and takes the focus only while the person has gone to no other field', async (t) => {
+    const { env, content, state, showPage, layers } = world(t);
+    env.document.createElement = (tag) => new DescendantStub(tag);
+    const watched = [], before = globalThis.MutationObserver;
+    globalThis.MutationObserver = class { constructor(fn) { this.fn = fn; watched.push(this); } observe() {} disconnect() {} };
+    t.after(() => { globalThis.MutationObserver = before; });
+    let body = null;
+    registerSettingsPage('test-late', { title: 'Late', mount(container) { body = container; } });
+    const controls = initSettings({ state, layers, ws: { on() {} }, showPage, setBeforePageLeave() {} });
+    const search = content.querySelector('#settings-search');
+    for (const typing of [true, false]) {
+        await controls.open(''); await settle();
+        env.document.activeElement = null;
+        await controls.open('test-late', { row: 'late' }); await settle();
+        if (typing) search.focus();
+        const row = new DescendantStub('div'), control = new DescendantStub('button');
+        let seen = 0;
+        row.setAttribute('data-setting-row', 'late'); control.setAttribute('data-setting-control', '');
+        row.scrollIntoView = () => { seen += 1; };
+        row.append(control); body.append(row);
+        watched.at(-1).fn();
+        assert.equal(seen, 1, 'the row is shown');
+        assert.equal(env.document.activeElement, typing ? search : control);
+    }
+});
+
 test('a direct child address keeps its named parent and row; a first-level address has no extra level', async (t) => {
     const { env, content, state, showPage, layers, shown } = world(t);
     env.document.createElement = (tag) => new DescendantStub(tag);

@@ -1112,6 +1112,12 @@ test('the Dashboard owns only its list level; a jump keeps its return while its 
     assert.equal(panel.querySelector('details').open, true);
     assert.equal(document.activeElement, panel.querySelector('input'));
     assert.equal(focusSettingRow(panel, 'missing'), false);
+    const field = new NodeStub('textarea'), control = panel.querySelector('[data-setting-control]');
+    globalThis.document.activeElement = field;
+    assert.equal(focusSettingRow(panel, 'rounds', () => false), true, 'a row that comes late is shown');
+    assert.equal(globalThis.document.activeElement, field, 'and leaves the focus where the person has put it');
+    focusSettingRow(panel, 'rounds');
+    assert.equal(globalThis.document.activeElement, control);
     dashboard.destroy();
 });
 
