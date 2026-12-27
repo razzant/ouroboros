@@ -2,18 +2,18 @@
   "id": "models",
   "name": ["Модели и аккаунты", "Models and accounts"],
   "sub": [
-    "Подключение подписок и API-ключей, выбор моделей и смена аккаунта.",
-    "Connecting subscriptions and API keys, choosing models and rotating accounts."
+    "Подключение подписок, ключей и своих серверов; выбор моделей.",
+    "Connect subscriptions, keys and your own servers; choose models."
   ],
   "min": 5,
   "what": [
-    "Настройки моделей и аккаунтов задают, какие нейросети отвечают в чате и выполняют отдельные роли. Подключите подписку, API-ключ (платный доступ напрямую) или локальную модель, чтобы продолжать работу, когда заканчивается квота (лимит подписки).",
-    "Model and account settings control which AI models reply in chat and handle roles. Connect subscriptions, a pay-per-use API key or a local model so you can keep working when a subscription quota runs out."
+    "Выберите источник для основного чата: подписку, API-ключ, встроенную локальную модель GGUF или свой сервер моделей. Здесь же можно назначить модели для отдельных ролей.",
+    "Choose a source for the main chat: a subscription, an API key, a built-in local GGUF model or your own model server. You can also assign models to other roles here."
   ],
   "need": [
     [
-      "Подписка, API-ключ поддерживаемого провайдера или файл локальной модели GGUF.",
-      "A supported subscription, a provider API key or a local GGUF model file."
+      "Подписка, ключ провайдера, файл GGUF или адрес работающего сервера с API в формате OpenAI.",
+      "A subscription, a provider key, a GGUF file, or the address of a running server with an OpenAI-compatible API."
     ]
   ],
   "when": [
@@ -61,6 +61,12 @@
         ["По расходу, с баланса у провайдера", "Per use, from your provider balance"]
       ],
       [
+        ["Свой сервер (Ollama, LM Studio, прокси)", "Your own server (Ollama, LM Studio, proxy)"],
+        ["Да", "Yes"],
+        ["Да", "Yes"],
+        ["Зависит от условий сервера", "Depends on the server’s pricing"]
+      ],
+      [
         [
           "Локальная модель (файл GGUF, например с Hugging Face)",
           "Local model (GGUF file, e.g. Hugging Face)"
@@ -73,17 +79,26 @@
   },
   "steps": [
     {
-      "t": ["Подключите подписку или ключ", "Connect a subscription or key"],
+      "t": ["Подключите источник модели", "Connect a model source"],
       "p": [
         "Откройте `Settings` → `Accounts and keys`. Подключите аккаунт с подпиской или нажмите `Add key`, чтобы сохранить API-ключ. Несколько аккаунтов одного сервиса сменяют друг друга автоматически.",
         "Open `Settings` → `Accounts and keys`. Sign in to a subscription or click `Add key` to save an API key. Multiple accounts for one provider rotate automatically."
+      ],
+      "list": [
+        [
+          ["`OpenAI Compatible`", "`OpenAI Compatible`"],
+          [
+            "Для Ollama, LM Studio или своего совместимого прокси нажмите `Add key` в блоке `API keys` (или `API and membership keys`) и выберите `OpenAI Compatible` в поле `Provider`. Дайте подключению уникальное имя в обязательном поле `Name` (например, `Ollama`). Для Ollama введите в `Base URL` адрес `http://127.0.0.1:11434/v1`, если обе программы работают на одном компьютере без Docker. Для LM Studio возьмите адрес из окна запущенного сервера и добавьте `/v1`, если его ещё нет. Для прокси укажите базовый адрес API без `/chat/completions`. Адрес должен быть доступен оттуда, где работает Ouroboros: при установке в Docker проверьте его из контейнера. Заполните `API key`, если сервер его требует, и нажмите `Save`.",
+            "For Ollama, LM Studio or your own compatible proxy, click `Add key` under `API keys` (or `API and membership keys`) and choose `OpenAI Compatible` under `Provider`. Give the connection a unique name in the required `Name` field (for example, `Ollama`). Enter the `Base URL`, for example `http://127.0.0.1:11434/v1` for Ollama if both programs run on the same computer without Docker. For LM Studio, use the address displayed by its running server and add `/v1` if needed. For a proxy, use its API base address without `/chat/completions`. Use an address reachable from where Ouroboros runs, inside its container if you use Docker. Enter an `API key` if required and click `Save`."
+          ]
+        ]
       ]
     },
     {
       "t": ["Выберите основную модель", "Choose the main model"],
       "p": [
-        "Откройте `Settings` → `Models` и выберите `Main model`. Укажите источник, нужную модель и сохраните выбор: он начнёт действовать со следующего запроса.",
-        "Open `Settings` → `Models` and select `Main model`. Choose a source and model, then save your changes. Active chats switch on the next request."
+        "Откройте `Settings` → `Models` → `Main model`. В `Source` выберите источник (для своего сервера — имя подключения). В `Model` выберите модель из списка или введите её точный ID. Для сервера оставьте флажок `Use the local model for this role` снятым: он включает встроенную модель GGUF. Проверьте, что в `Source` по-прежнему нужное подключение, и нажмите `Save`. Чаты, которые используют `Main model`, перейдут на неё со следующего запроса. Чтобы проверить сервер, откройте сохранённое подключение в `Accounts and keys` и нажмите `Test`.",
+        "Open `Settings` → `Models` → `Main model`. Under `Source`, choose a provider or your server connection by name. Under `Model`, pick a model from the list or enter its exact ID. For a server, leave `Use the local model for this role` off: it selects the built-in GGUF model. Check that `Source` still shows the connection you want and click `Save`. Chats that follow `Main model` switch on the next request. To test your server, open its connection in `Accounts and keys` and click `Test`."
       ]
     },
     {
@@ -150,8 +165,8 @@
       "Local model setting changes do not affect a running model: click `Stop` and `Start` on the `Local model` page."
     ],
     [
-      "Локальные модели не умеют читать изображения: для работы с картинками назначьте отдельную `Vision model`.",
-      "Local models cannot read images: assign a separate `Vision model` if you send images."
+      "Для работы с картинками при запуске модели через `Local model` назначьте отдельную `Vision model`.",
+      "To send images with a model started from `Local model`, assign a separate `Vision model`."
     ],
     [
       "Откройте роль в `Settings` → `Models`, чтобы закрепить за ней определённый аккаунт или задать скорость обработки.",
@@ -159,6 +174,26 @@
     ]
   ],
   "fix": [
+    {
+      "q": [
+        "Ollama просит обновления или модель не вмещает историю",
+        "Ollama needs an update, or the history does not fit"
+      ],
+      "a": [
+        "Если сервер работает на Ollama и вы видите `Ollama needs an update`, обновите её до указанной версии или новее. Если история не помещается, запустите `ollama ps` на машине с Ollama и проверьте окно загруженной модели. Поле `Context window` находится в `Settings` → `Models` → `Main model` → `More: processing, context window, max output`. Если Ouroboros распознал Ollama, здесь можно увеличить окно в пределах возможностей модели и доступной памяти. При `Auto` у всех ролей с этой моделью и подключением размер задаёт Ollama. Если прокси скрывает Ollama, увеличить окно нужно на самом сервере.",
+        "If the server runs Ollama and you see `Ollama needs an update`, install the version named in the message or a later one. If the history does not fit, run `ollama ps` on the Ollama machine to check the loaded model’s context window. The `Context window` field is in `Settings` → `Models` → `Main model` → `More: processing, context window, max output`. If Ouroboros detects Ollama, you can increase the window here as far as the model and memory allow. Ollama sets the size if all roles using this model on this connection are set to `Auto`. If a proxy hides Ollama, increase the window on the server itself."
+      ]
+    },
+    {
+      "q": [
+        "После `Test` у подключения появилось `Needs your consent`",
+        "After `Test`, the connection shows `Needs your consent`"
+      ],
+      "a": [
+        "Ouroboros не смог определить, какая программа работает по этому адресу. Сервер может незаметно обрезать длинную переписку. Уточните у владельца сервера, как он обрабатывает длинные запросы. Если готовы принять риск, в той же форме после `Test` отметьте `Continue via the compatible API without confirmation that history is preserved` и нажмите `Save`. Если вы открыли форму заново и флажка нет, повторите `Test`.",
+        "Ouroboros could not identify the server software. The server may silently shorten long conversations. Check with the operator how it handles long requests. If you accept the risk, stay in the form after `Test`, select `Continue via the compatible API without confirmation that history is preserved` and click `Save`. If the checkbox is missing after you reopen the form, click `Test` again."
+      ]
+    },
     {
       "q": [
         "Подключённых Claude Code или Cursor нет в списке `Main model`",
@@ -189,7 +224,7 @@
   ],
   "rel": ["start", "composer", "swarm", "costs"],
   "keys": [
-    "нейросети, ллм, gpt, minimax, gemini, openrouter, openai, anthropic, deepseek, тарифы",
-    "llm, gpt, minimax, gemini, openrouter, openai, anthropic, deepseek, billing, llama"
+    "нейросети, ллм, gpt, minimax, gemini, openrouter, openai, anthropic, deepseek, тарифы, ollama, lm studio, openai compatible, base url, proxy, прокси, смена аккаунта, ротация аккаунтов, настройки моделей, изображения",
+    "llm, gpt, minimax, gemini, openrouter, openai, anthropic, deepseek, billing, llama, ollama, lm studio, openai compatible, base url, proxy, прокси, rotating accounts, account rotation, pay-per-use, choosing models"
   ]
 }
