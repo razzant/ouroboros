@@ -263,14 +263,17 @@ Cleanup holds change neither axis. Counts are ledger-derived; this join does not
 fence later starts. Partial cash keeps its confirmed/estimated basis and unpriced
 remainder, with no bound.
 
-Custody changes owe task/root `cost_revision` in the existing `delegated_runs`
-set. No debt means no monetary read/write/emit. Refresh checks ownership at the
-addressed root and acknowledges only the observed revision after an available
-projection was published or already matches; concurrent changes and failed or
-unavailable reads keep debt. An absent optional carrier alone emits nothing.
-Missing/nonterminal owners await their terminal write without repeated projection
-attempts. Fold/import/rebuild derive debt only for still-open monetary custody,
-never a burst over closed history; no new poller or monetary backfill.
+Custody changes owe task/root `cost_revision` in `delegated_runs`. No debt means
+no monetary read/write/emit: refreshed evidence keeps its cost; one ledger read
+answers an unread cost, another settled count or a due first block. Either payer
+states the cost, its count and that block before it acknowledges; deferred debt
+keeps both. No write replaces a reading restated since unless its own counts more
+runs, nor, without one, a newer unread mark, which holds the receipt. Refresh
+checks ownership at the addressed root and pays only the observed revision, its
+projection published or matching; newer changes and failed or unavailable reads
+keep debt. An absent optional carrier emits nothing. Missing/nonterminal owners
+await their terminal write. Fold/import/rebuild derive debt only for open monetary
+custody: no burst over closed history, no new poller.
 
 Continue checks the effective group ceiling and its known spend in one money
 read. Review wave admission prices seats outside the store lock, then compares

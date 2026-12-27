@@ -13,6 +13,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -1125,6 +1126,190 @@ def test_a_grant_reads_the_disable_the_letters_work_the_skills_off_and_panic_aga
         assert not hook or service.outbox.cursor_slot(SID)["corr_id"] == letter
 
 
+def test_grant_waits_share_one_clock_and_never_authorize_late(skill, seam, monkeypatch):
+    from ouroboros.store_access import bounded_wait
+
+    clock = [0.0]
+    monkeypatch.setattr(skill.authority, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    service = _service(skill)
+    ref = _letter(service, skill, "antigravity", SID, authority_epoch=EPOCH)
+    request = {"op": "grant", "kind": "sidecar", "corr_id": ref, "session_id": SID, "epoch": EPOCH, "protocol": 2}
+    seen = []
+    def source(row):
+        seen.append(bounded_wait(10))
+        clock[0] += 4
+        return ""
+
+    # Delay inside the grant executor, before it gets to the first check.
+    service.origin = source
+    queued = skill.authority._Window()
+    clock[0] += 4
+    assert not service._grant(request, SECRET, queued)["ok"] and seen == []
+    # A real lock acquisition must not refill a deadline. Check the current store's remaining allowance too.
+    monkeypatch.setattr("ouroboros.store_access.time", skill.authority.time)
+    def lock_delay():
+        clock[0] += 1
+    seam.on_lock = lock_delay
+    assert not service._grant(request, SECRET)["ok"] and 0 < seen[0] < 2
+    assert not service.outbox.get(ref).get("granted_at")
+    service.origin = lambda row: ""
+    # An open SQLite transaction can still roll back when writing the wake marker used the remaining time.
+    touch = Path.touch
+    def slow_marker(path, *args, **kwargs):
+        touch(path, *args, **kwargs)
+        if path == service.outbox.flag:
+            clock[0] += 4
+    monkeypatch.setattr(Path, "touch", slow_marker)
+    assert not service._grant(request, SECRET)["ok"]
+    assert not service.outbox.get(ref).get("granted_at")
+
+
+def test_codex_source_reads_share_the_offers_remaining_time(skill, monkeypatch):
+    from ouroboros import store_access
+
+    clock, waits = [10.0], []
+    time_source = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    monkeypatch.setattr(skill.codex_inbox, "time", time_source)
+    monkeypatch.setattr(store_access, "time", time_source)
+
+    def origin(record):
+        waits.append(store_access.bounded_wait(10))
+        clock[0] += 0.25
+        return ""
+
+    observer = SimpleNamespace(service=_service(skill, origin=origin), _live_epoch=lambda epoch: True)
+    record = {"expires_at": _later()}
+    for expected in ("granted", "deferred"):
+        assert skill.codex_inbox.Inbox._permission(observer, record, EPOCH, 10.5) == expected
+    assert waits == [0.5, 0.25]
+
+
+def test_grant_rechecks_the_letter_after_outbox_contention(skill, seam, monkeypatch):
+    controls = _Controls()
+    service = _service(skill, controls)
+    box, real = service.outbox, service.outbox.transition
+    def waited(ref, **kwargs):
+        arrive()
+        return real(ref, **kwargs)
+    monkeypatch.setattr(box, "transition", waited)
+    for change in ("stopped", "off", "panic", "old", "replaced", "expired", "epoch"):
+        ref = _letter(service, skill, "antigravity", SID, authority_epoch=EPOCH)
+        controls.panic, controls.admitted, service.origin = False, True, lambda row: ""
+        def arrive():
+            if change == "stopped":
+                service.origin = lambda row: "gone"
+            elif change == "off":
+                controls.admitted = False
+            elif change == "panic":
+                controls.panic = True
+            else:
+                real(ref, **{"old": {"state": skill.store.WAITING}, "replaced": {"session_id": OTHER},
+                             "expired": {"expires_at": PAST}, "epoch": {"authority_epoch": "older"}}[change])
+        assert not _ask(service, "sidecar", ref, SID)["ok"]
+        assert not box.get(ref).get("granted_at")
+
+
+def test_grant_waits_for_a_short_rollback_reader_before_checking_the_source(skill, seam, monkeypatch):
+    service = _service(skill)
+    ref = _letter(service, skill, "antigravity", SID, authority_epoch=EPOCH)
+    reader = service.outbox._connect()
+    assert reader.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    reader.execute("BEGIN")
+    reader.execute("SELECT data FROM corr").fetchone()
+    started, checked = threading.Event(), threading.Event()
+    connect = service.outbox._connect
+
+    def observe():
+        conn = connect()
+        conn.set_trace_callback(lambda sql: started.set() if sql.startswith("BEGIN") else None)
+        return conn
+
+    service.origin = lambda _: checked.set() or ""
+    monkeypatch.setattr(service.outbox, "_connect", observe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        grant = pool.submit(_ask, service, "sidecar", ref, SID)
+        try:
+            assert started.wait(1)
+            assert not checked.wait(0.05)
+        finally:
+            reader.close()
+        assert grant.result(timeout=2)["ok"] and checked.is_set()
+    assert service.outbox.get(ref)["granted_at"]
+    assert not _ask(service, "sidecar", ref, SID)["ok"]
+
+
+def test_grant_lock_and_busy_outbox_have_bounded_waits(skill, monkeypatch):
+    service = _service(skill)
+    ref = _letter(service, skill, "antigravity", SID, authority_epoch=EPOCH)
+    request = {"op": "grant", "kind": "sidecar", "corr_id": ref, "session_id": SID, "epoch": EPOCH, "protocol": 2}
+    monkeypatch.setattr(skill.connect, "sidecar_registered", lambda _: True)
+    blocked = service.outbox._connect()
+    try:
+        blocked.execute("BEGIN IMMEDIATE")
+        for lock in (skill.connect.connection_lock(service.state_dir), service._grant_lock, nullcontext()):
+            with lock:
+                window = skill.authority._Window()
+                window.deadline = time.monotonic() + 0.05
+                assert not service._grant(request, SECRET, window)["ok"]
+                assert window.outcome in ("busy", "expired")
+                assert time.monotonic() - window.start < 1.5
+    finally:
+        blocked.close()
+    assert not service.outbox.get(ref).get("granted_at")
+
+
+def test_backoff_reuses_existing_schema_and_does_not_refresh_the_flag(skill, seam, monkeypatch):
+    service = _service(skill)
+    ref = _letter(service, skill)
+    _waiting(service, skill, ref)
+    service._next_check[ref] = (time.monotonic() + 60, 1)
+    conn = service.outbox._connect()
+    try:
+        default = conn.execute("PRAGMA journal_mode").fetchone()
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    finally:
+        conn.close()
+    opens, sql = [], []
+    original = sqlite3.connect
+    def opened(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        opens.append(1)
+        conn.set_trace_callback(sql.append)
+        return conn
+    monkeypatch.setattr(sqlite3, "connect", opened)
+    flag = service.outbox.flag_mtime()
+    assert service.watch_once() == 1
+    assert service.outbox.flag_mtime() == flag and len(opens) < 4
+    assert not any(query.startswith(("CREATE", "BEGIN IMMEDIATE", "PRAGMA journal_mode=")) for query in sql)
+    # The next file at the same path may not have any tables.
+    service.outbox.db.rename(service.state_dir / "saved.sqlite")
+    assert service.outbox.active() == []
+    conn = service.outbox._connect()
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == default
+    finally:
+        conn.close()
+
+
+def test_first_use_stops_between_antigravity_probes_and_keeps_the_notice(skill, seam, monkeypatch):
+    controls, probes, notices = _Controls(), [], []
+    service = _service(skill, controls)
+    def target(*args):
+        probes.append(1)
+        if len(probes) == 2:
+            controls.stop = "stop"
+        return None, skill.common.ADAPTER_NOT_CONNECTED, ""
+    def setup(target, origin, notes):
+        notes.append("already changed")
+        return True
+    monkeypatch.setattr(skill.antigravity, "target", target)
+    monkeypatch.setattr(service, "_auto_connect", setup)
+    monkeypatch.setattr(skill.authority.time, "sleep", _unexpected)
+    row, refusal, why = service._antigravity_target(SID, MAIN, notices)
+    assert row is None and refusal == skill.common.FAILED and why == skill.common.STOPPED
+    assert len(probes) == 2 and notices == ["already changed"]
+
+
 def test_a_letter_a_hook_already_took_stays_the_chats_when_its_work_is_gone(skill, seam):
     service = _service(skill, origin=lambda record: "gone")
     letter = _hook_letter(service, skill)
@@ -1644,7 +1829,12 @@ def test_a_letter_without_a_reference_goes_only_while_the_project_or_main_that_s
             raise place
         return place
 
-    service = _service(skill, origin=lambda record: source["state"], room=room)
+    def origin(record, *, room_matches=None):
+        if source["state"] or not room_matches:
+            return source["state"]
+        return "" if room_matches(room(record["origin_task_id"])) else "gone"
+
+    service = _service(skill, origin=origin, room=room)
     store, project = skill.store, {"project_id": "p1", "incarnation": "i1"}
     record = {"corr_id": "dag-0123456789ab", "origin_task_id": "abcd1234", "return_to": project, "call_ref": ""}
     main = {**record, "return_to": {"chat_id": 1}}
@@ -2873,6 +3063,79 @@ def test_a_watcher_that_ends_clears_its_latch_and_listener_in_the_loop_and_retir
     asyncio.run(cancelled_while_idle())
     assert order == ended and service.port == 0
     assert service._live is not first and not first.is_set() and not service._live.is_set()  # a latch per run
+
+
+def test_watcher_opens_after_panic_and_hands_off_to_codex_with_a_full_default_pool(skill, monkeypatch):
+    service = skill.service.Service(skill.state)
+    inbox = skill.codex_inbox
+    gate, opened = threading.Event(), threading.Event()
+    registered, checks = [], []
+
+    async def listen(*args, **kwargs):
+        return SimpleNamespace(sockets=[SimpleNamespace(getsockname=lambda: ("test", 1))], close=lambda: None)
+
+    def host_ok():
+        # Panic during _start. The very next idle pass has to open the epoch.
+        checks.append(threading.get_ident())
+        return len(checks) > 1
+
+    publish = service._publish
+    monkeypatch.setattr(service, "_publish", lambda: publish() or opened.set())
+    monkeypatch.setattr(service, "_repair", lambda *_: None)
+    monkeypatch.setattr(service, "_host_ok", host_ok)
+    monkeypatch.setattr(asyncio, "start_server", listen)
+    monkeypatch.setattr(inbox.inbox, "supported", lambda: True)
+    monkeypatch.setattr(inbox.Inbox, "_open_registration", lambda _: registered.append(threading.get_ident()))
+    monkeypatch.setattr(inbox.Inbox, "_registered", lambda *_: True)
+    monkeypatch.setattr(inbox._Socket, "open", lambda *_: True)
+    monkeypatch.setattr(skill.codex, "active_offer_turn", lambda _: True)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        started = asyncio.Event()
+
+        def occupy():
+            loop.call_soon_threadsafe(started.set)
+            gate.wait(10)
+
+        busy = loop.run_in_executor(None, occupy)
+        await started.wait()
+        peers = asyncio.Queue()
+        monkeypatch.setattr(loop, "sock_accept", lambda _: peers.get())
+        watcher = asyncio.create_task(service.watch_forever())
+        try:
+            with ThreadPoolExecutor(max_workers=1) as probe:
+                assert await loop.run_in_executor(probe, opened.wait, 2)
+            assert registered and service.epoch
+            text = "[Message from Ouroboros · room: synthetic] hello"
+            ref = _letter(service, skill, codex_offer=True,
+                          pre_send_watermark={"steer_turn_id": TURN, "letter_sha256": skill.common.letter_digest(text)})
+            offers = service._codex_inbox
+            request = {"epoch": service.epoch, "corr_id": ref, "text": text}
+            assert (await asyncio.wait_for(offers.accept(request, service.secret), 2))["ok"]
+            for op, seconds in (("notice", inbox.inbox.NOTICE_SECONDS), ("read", inbox.inbox.READ_SECONDS)):
+                client, peer = socket.socketpair()
+                with client:
+                    client.setblocking(False)
+                    peers.put_nowait((peer, None))
+                    control = {"op": op, "address": [SID, TURN], "remaining_seconds": seconds}
+                    await loop.sock_sendall(client, (json.dumps(control) + "\n").encode())
+                    response = await inbox._control(client, time.monotonic() + seconds)
+                    assert response == ({"available": True} if op == "notice" else {"text": text})
+                    if op == "read":
+                        await loop.sock_sendall(client, b'{"ack":true}\n')
+            await asyncio.wait_for(asyncio.shield(offers.tasks[ref]), 2)
+            assert service.outbox.get(ref)["state"] == skill.store.STEERED
+            assert threading.get_ident() not in registered + checks and not busy.done()
+        finally:
+            gate.set()
+            watcher.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await watcher
+            await busy
+
+    asyncio.run(run())
 
 
 def _epoch_letter(service, skill, session_id=SID) -> str:

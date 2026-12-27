@@ -6,8 +6,7 @@ Drives N workers over a run CSV. Each task is one isolated `run_pro.py --limit 1
   * per-task hard-reset: --reset-state recreates the worker's obo-repo/obo-data
     volumes => every task starts pristine and independent (matches v25 per-instance
     independence; no cross-task contamination, incl. /obo-repo);
-  * worker isolation: --volume-suffix=-wN gives each worker its own
-    obo-repo-wN/obo-data-wN volumes + container names (no cross-worker races).
+  * worker isolation: the run folder and worker number scope volumes and container names.
 
 Disk-bounded by design: images are pulled just-in-time by run_pro, each task is
 graded inline (official eval) right after it solves, then its task image is removed
@@ -18,19 +17,23 @@ merges per-task predictions/timeline, and writes a run manifest with per-task
 new-vs-v25 verdicts.
 
   OPENROUTER_API_KEY=... OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS=1 \
-  python orchestrate_probe.py --run-csv runs/probe/run_csv.csv --out-dir runs/probe \
+  python orchestrate_probe.py --run-csv run_csv_probe.csv --out-dir runs/probe-1 \
     --workers 3 --solve-model anthropic/claude-sonnet-4.6 \
     --settings .../settings_sonnet46_probe.json --eval-repo .../SWE-bench_Pro-os
 """
 from __future__ import annotations
-import argparse, csv, hashlib, json, os, subprocess, sys, threading, time, pathlib
+import argparse, csv, hashlib, json, math, os, subprocess, sys, threading, time, pathlib
 
 PRO = pathlib.Path(__file__).resolve().parent
 SRC = pathlib.Path(__file__).resolve().parents[4]
 if str(SRC) not in sys.path:  # run standalone — put the repo root on the path for the shared helpers
     sys.path.insert(0, str(SRC))
 from devtools.benchmarks.common.run_roots import ensure_outside_repo
-from devtools.benchmarks.swe_bench_pro.e1v2.run_pro import SETTINGS_REFUSAL, SETTINGS_REFUSED_EXIT
+from devtools.benchmarks.swe_bench_pro.e1v2.run_pro import (
+    SETTINGS_REFUSED_EXIT, child_refusal, default_model_label, read_spent_usd, run_volume_suffix,
+)
+from devtools.benchmarks.swe_bench_pro import run_records
+from devtools.benchmarks.swe_bench_pro.grade_pro import set_aside
 from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs  # cross-platform process group/tree
 RUN_PRO = PRO / "run_pro.py"
 GRADE_PRO = PRO.parent / "grade_pro.py"
@@ -38,10 +41,10 @@ IMG_REPO = "jefzda/sweap-images"
 DEFAULT_DOCKER_HOST = os.environ.get("DOCKER_HOST", "")  # portable: respect the operator's DOCKER_HOST; never hardcode a host-specific socket
 
 
-def reap_timed_out_runpro(proc, worker: int, env: dict) -> int | None:
+def reap_timed_out_runpro(proc, worker: int, env: dict, *, suffix: str = "") -> int | None:
     """On a host timeout, kill the run_pro process TREE (cross-platform via platform_layer —
     not a raw POSIX os.killpg) AND reap any leaked solving container for THIS worker (run_pro
-    names them ``obopro-w{worker}-*``). Factored out so it is unit-testable (review round-4)."""
+    names them ``obopro{suffix}-w{worker}-*``)."""
     try:
         kill_process_tree(proc)
     except Exception:
@@ -52,7 +55,7 @@ def reap_timed_out_runpro(proc, worker: int, env: dict) -> int | None:
     except Exception:
         pass
     try:
-        ids = subprocess.run(["docker", "ps", "-q", "--filter", f"name=obopro-w{worker}-"],
+        ids = subprocess.run(["docker", "ps", "-q", "--filter", f"name=obopro{suffix}-w{worker}-"],
                              capture_output=True, text=True, env=env, timeout=60).stdout.split()
         for cid in ids:
             subprocess.run(["docker", "rm", "-f", cid], capture_output=True, env=env, timeout=60)
@@ -78,8 +81,6 @@ def read_graded_verdict(eval_dir: pathlib.Path, instance_id: str) -> tuple[str, 
         return "ERR", ""
     rows = [r for r in (summary.get("verdicts") or []) if isinstance(r, dict)]
     row = next((r for r in rows if str(r.get("instance_id")) == str(instance_id)), None)
-    if row is None and len(rows) == 1:
-        row = rows[0]          # single-instance grading: accept the only row (prefixed vs bare id)
     if row is None:
         return "ERR", ""
     verdict = str(row.get("verdict") or "")
@@ -98,18 +99,13 @@ def grade_one(tdir: pathlib.Path, pred: pathlib.Path, iid: str, *,
               host_python: str, eval_repo: str, run_csv: pathlib.Path) -> tuple[str, str]:
     """Grade ONE task and return its verdict, or ``("ERR", "")`` — never a stale one.
 
-    A task directory can already hold ``pro_eval/grade_summary.json`` from an earlier
-    attempt (this orchestrator is rerun over partial runs, and ``--out-dir`` is reused).
-    The summary is therefore REMOVED before the grader runs, and the verdict is accepted
-    only when the grader both exited 0 AND produced that artefact in THIS attempt.
-    Without those two conditions a grader that timed out or crashed left the previous
-    PASS/FAIL in place and it was silently attributed to the new attempt — a wrong
-    headline number with no error anywhere.
+    Preserve an older summary before starting the grader and read only its newly written result.
     """
     ev = tdir / "pro_eval"
     summary = ev / "grade_summary.json"
     try:
-        summary.unlink()
+        if summary.exists():
+            set_aside(summary, "")
     except FileNotFoundError:
         pass
     except OSError as exc:
@@ -182,7 +178,7 @@ def main() -> int:
     ap.add_argument("--solve-timeout", type=int, default=4500)
     ap.add_argument("--review-slots", type=int, default=1)
     ap.add_argument("--mem-limit", default="8g")
-    ap.add_argument("--model-name", default="ouroboros-v6501-sonnet46")
+    ap.add_argument("--model-name", help="prediction label (default: derived from --solve-model)")
     ap.add_argument("--disable-tools",
                     default="web_search,browse_page,browser_action,analyze_screenshot,vlm_query,view_image,youtube_transcript,claude_code_edit,switch_model")
     ap.add_argument("--start", type=int, default=1)
@@ -192,6 +188,8 @@ def main() -> int:
     ap.add_argument("--keep-images", action="store_true", help="do NOT docker rmi the task image after grading")
     ap.add_argument("--no-grade", action="store_true", help="solve only; skip inline official grading")
     args = ap.parse_args()
+    if args.model_name is None:
+        args.model_name = default_model_label(args.solve_model)
 
     if not os.environ.get("OPENROUTER_API_KEY", "").strip() and not os.environ.get("OPENAI_API_KEY", "").strip():
         print("error: neither OPENROUTER_API_KEY nor OPENAI_API_KEY set", file=sys.stderr); return 2
@@ -207,8 +205,16 @@ def main() -> int:
 
     run_csv = pathlib.Path(args.run_csv).expanduser().resolve()
     out_dir = ensure_outside_repo(pathlib.Path(args.out_dir).expanduser(), SRC)  # never dirty repo/ (DEVELOPMENT)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rows = read_run_csv(run_csv)[args.start - 1: args.start - 1 + args.limit]
+    if any(out_dir.iterdir()):
+        ap.error("the probe needs a fresh --out-dir; prior per-task results are left in place")
+    order = read_run_csv(run_csv)
+    if twice := run_records.duplicate_assignments(r["instance_id"] for r in order):
+        ap.error(f"duplicate probe assignment: {twice[0]}")
+    rows = order[args.start - 1: args.start - 1 + args.limit]
+    positions = {row["instance_id"]: position for position, row in enumerate(order, 1)}
+    scope = run_volume_suffix(out_dir)
+    assigned = {r["instance_id"]: run_records.unanswered_row(r["instance_id"]) for r in rows}
+    run_records.write_rows(out_dir / run_records.LEDGER, assigned.values())
     tags = resolve_tags(run_csv, args.host_python)
     print(f"[orch] {len(rows)} tasks, {args.workers} workers, budget=${args.total_budget}, "
           f"grade={'off' if args.no_grade else 'inline'}, rmi={'off' if args.keep_images else 'on'}", file=sys.stderr)
@@ -219,7 +225,10 @@ def main() -> int:
 
     lock = threading.Lock()
     stop = threading.Event()
-    state = {"cum_spent": 0.0, "results": []}
+    state = {"known_spent": 0.0, "n_spend_unknown": 0, "results": []}
+
+    def budget_accounted() -> float:
+        return state["known_spent"] + state["n_spend_unknown"] * args.per_task_cost
 
     def run_task(w: int, r: dict) -> None:
         idx = int(r["idx"]); iid = r["instance_id"]
@@ -227,8 +236,8 @@ def main() -> int:
         tdir = out_dir / f"w{w}" / f"t{idx:02d}"
         tdir.mkdir(parents=True, exist_ok=True)
         cmd = [args.host_python, str(RUN_PRO),
-               "--csv", str(run_csv), "--start", str(idx), "--limit", "1",
-               "--reset-state", "--baseline", "--cadence", "off", f"--volume-suffix=-w{w}",
+               "--csv", str(run_csv), "--start", str(positions[iid]), "--limit", "1",
+               "--reset-state", "--baseline", "--cadence", "off", f"--volume-suffix={scope}-w{w}",
                "--solve-model", args.solve_model, "--review-slots", str(args.review_slots),
                "--runtime-mode", "pro", "--settings", str(args.settings),
                "--per-task-cost", str(args.per_task_cost), "--total-budget", "999999",
@@ -238,37 +247,63 @@ def main() -> int:
         t0 = time.time()
         # Launch run_pro in its OWN session so a host timeout can kill the whole group (the
         # run_pro process + its `docker run` child), then reap any leaked solving container for
-        # THIS worker — run_pro names them obopro-w{w}-* (review round-3: was a print-only leak).
+        # THIS worker in THIS run.
         with open(tdir / "orchestrator_run.log", "w") as lg:
             proc = subprocess.Popen(cmd, stdout=lg, stderr=subprocess.STDOUT,
                                     env=dict(os.environ), **subprocess_new_group_kwargs())
             try:
                 exit_code = proc.wait(timeout=args.solve_timeout + 3600)
             except subprocess.TimeoutExpired:
-                print(f"[orch] w{w} t{idx} {iid[:36]}: HOST TIMEOUT — killing run_pro + reaping obopro-w{w}-* containers", file=sys.stderr)
-                exit_code = reap_timed_out_runpro(proc, w, dict(os.environ))
-        if exit_code == SETTINGS_REFUSED_EXIT:
+                print(f"[orch] w{w} t{idx} {iid[:36]}: HOST TIMEOUT — reaping this worker's containers", file=sys.stderr)
+                exit_code = reap_timed_out_runpro(proc, w, dict(os.environ), suffix=scope)
+        refusal = child_refusal(tdir, exit_code) if exit_code in (2, SETTINGS_REFUSED_EXIT) else {}
+        if refusal.get("stage") == "volume_reset":
             with lock:
-                state.setdefault("refusal", {**SETTINGS_REFUSAL, "task_index": idx, "instance_id": iid})
+                assigned[iid] = run_records.unanswered_row(iid, "volume_reset_failed", status="failed")
+                run_records.write_rows(out_dir / run_records.LEDGER, assigned.values())
+            return  # this worker's reset never started a solve; other work can continue
+        if refusal:
+            with lock:
+                state.setdefault("refusal", {**refusal, "task_index": idx, "instance_id": iid})
                 stop.set()
             print(f"[orch] w{w} t{idx}: run_pro refused its configuration; check the task log.", file=sys.stderr)
             return
-        spent = 0.0; patch_bytes = 0; infra = ""; pred = None
+        spent = None; patch_bytes = 0; infra = ""; pred = None
         tl = tdir / "timeline.jsonl"
         if tl.exists():
             try:
                 row = [json.loads(l) for l in tl.read_text().splitlines() if l.strip()][-1]
-                spent = float(row.get("spent_after_usd") or 0.0)
+                amount = row.get("spent_after_usd")
+                if row.get("instance_id") == iid and type(amount) in (int, float) and math.isfinite(amount) and amount >= 0:
+                    spent = float(amount)
                 patch_bytes = int(row.get("patch_bytes") or 0)
                 infra = row.get("infra_reason") or ("secret" if row.get("secret_opt_in_required") else "") or row.get("libc_skip") or ""
             except Exception:
                 pass
         pf = tdir / "predictions.jsonl"
-        if pf.exists() and pf.read_text().strip():
-            try:
-                pred = [json.loads(l) for l in pf.read_text().splitlines() if l.strip()][-1]
-            except Exception:
-                pred = None
+        try:
+            ledger = run_records.read_ledger(tdir / run_records.LEDGER)
+            record = (ledger or {}).get(iid) or run_records.unanswered_row(
+                iid, "no_task_record", status="not_attempted" if ledger is None else "failed")
+            if record["status"] == "not_attempted":
+                spent = 0.0
+            if matches := run_records.recorded_predictions(tdir, {iid: record}) if record.get("status") == "completed" else []:
+                if run_records.read_rows(pf) == matches:
+                    pred = matches[0]
+                else:
+                    record = run_records.unanswered_row(iid, "prediction_artifact_mismatch", status="failed")
+        except (ValueError, OSError, run_records.ResultsFromAnotherRun):
+            record = run_records.unanswered_row(iid, "prediction_evidence_unavailable", status="failed")
+        if spent is None:
+            # --reset-state and the worker suffix leave only this task's spend in the volume.
+            spent = read_spent_usd(f"obo-data{scope}-w{w}")
+        with lock:
+            if spent is None:
+                state["n_spend_unknown"] += 1
+            else:
+                state["known_spent"] += spent
+            if budget_accounted() >= args.total_budget:
+                stop.set(); print(f"[orch] !! TOTAL BUDGET ${args.total_budget} reached — stop scheduling", file=sys.stderr)
         verdict_new, tests = "", ""
         if pred and not args.no_grade:
             verdict_new, tests = grade_one(tdir, pf, iid, host_python=args.host_python,
@@ -276,17 +311,17 @@ def main() -> int:
         if tag and not args.keep_images:
             subprocess.run(["docker", "rmi", "-f", f"{IMG_REPO}:{tag}"], capture_output=True, env=dict(os.environ))
         with lock:
-            state["cum_spent"] += spent
+            assigned[iid] = record
+            run_records.write_rows(out_dir / run_records.LEDGER, assigned.values())
             state["results"].append({"idx": idx, "instance_id": iid, "repo": r.get("repo") or "",
                                      "verdict_v25": r.get("verdict"), "bucket": r.get("bucket"), "worker": w,
-                                     "spent_usd": round(spent, 4), "patch_bytes": patch_bytes, "infra": infra,
+                                     "spent_usd": round(spent, 4) if spent is not None else None,
+                                     "patch_bytes": patch_bytes, "infra": infra,
                                      "verdict_new": verdict_new, "tests": tests, "has_pred": bool(pred),
                                      "secs": int(time.time() - t0), "pred": pred})
-            cum = state["cum_spent"]
+            amount = f"${spent:.2f}" if spent is not None else f"unknown (counts ${args.per_task_cost:.2f})"
             print(f"[orch] w{w} t{idx:02d} {iid[len('instance_'):][:34]:34} v25={r.get('verdict'):4} -> new={verdict_new or '-':9} "
-                  f"patch={patch_bytes}B ${spent:.2f} cum=${cum:.2f} {infra or ''} ({int(time.time()-t0)}s)", file=sys.stderr)
-            if cum >= args.total_budget:
-                stop.set(); print(f"[orch] !! TOTAL BUDGET ${args.total_budget} reached — stop scheduling", file=sys.stderr)
+                  f"patch={patch_bytes}B spend={amount} budget accounted=${budget_accounted():.2f} {infra or ''} ({int(time.time()-t0)}s)", file=sys.stderr)
 
     def worker(w: int) -> None:
         for r in parts[w]:
@@ -301,12 +336,8 @@ def main() -> int:
     results = sorted(state["results"], key=lambda x: x["idx"])
     preds = [r["pred"] for r in results if r["pred"]]
     refusal = state.get("refusal")
-    if not refusal:
-        (out_dir / "predictions.jsonl").write_text(
-            "\n".join(json.dumps(p, ensure_ascii=False) for p in preds) + ("\n" if preds else ""), encoding="utf-8")
-        (out_dir / "timeline.jsonl").write_text(
-            "\n".join(json.dumps({k: v for k, v in r.items() if k != "pred"}, ensure_ascii=False) for r in results) + "\n",
-            encoding="utf-8")
+    run_records.write_rows(out_dir / "predictions.jsonl", preds)
+    run_records.write_rows(out_dir / "timeline.jsonl", ({k: v for k, v in r.items() if k != "pred"} for r in results))
     try:
         repo_sha = subprocess.run(["git", "-C", str(SRC), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     except Exception:
@@ -314,25 +345,28 @@ def main() -> int:
     npass = sum(1 for r in results if r["verdict_new"] == "PASS")
     manifest = {
         "run_csv": str(run_csv), "out_dir": str(out_dir), "workers": args.workers,
-        "solve_model": args.solve_model, "review_slots": args.review_slots,
+        "solve_model": args.solve_model, "model_name_or_path": args.model_name, "review_slots": args.review_slots,
         "per_task_cost": args.per_task_cost, "total_budget": args.total_budget,
         "repo_sha": repo_sha, "src": str(SRC), "settings": str(args.settings),
         "settings_sha": sha256(pathlib.Path(args.settings)), "prompt_sha": sha256(PRO / "prompt_baseline.txt"),
         "disable_tools": args.disable_tools, "eval_repo": args.eval_repo,
-        "n_tasks": len(results), "n_predictions": len(preds),
+        "n_tasks": len(results), "n_assigned": len(assigned), "n_predictions": len(preds),
         "n_infra_skip": sum(1 for r in results if r["infra"]),
-        "n_pass_new": npass, "cum_spent_usd": round(state["cum_spent"], 4),
-        "stopped_on_budget": stop.is_set() and state["cum_spent"] >= args.total_budget,
+        "n_pass_new": npass, "cum_spent_usd": None if state["n_spend_unknown"] else round(state["known_spent"], 4),
+        "known_spent_usd": round(state["known_spent"], 4), "n_spend_unknown": state["n_spend_unknown"],
+        "budget_accounted_usd": round(budget_accounted(), 4), "volume_scope": scope,
+        "stopped_on_budget": stop.is_set() and budget_accounted() >= args.total_budget,
         "results": [{k: v for k, v in r.items() if k != "pred"} for r in results],
     }
     if refusal:
-        manifest.update(outcome="refused", exit_code=SETTINGS_REFUSED_EXIT, refusal=refusal,
-                        aggregates_written=False)
+        manifest.update(outcome="refused", exit_code=refusal["exit_code"], refusal=refusal,
+                        aggregates_written=True)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     if refusal:
-        return SETTINGS_REFUSED_EXIT
+        return refusal["exit_code"]
     print(f"\n[orch] DONE: tasks={len(results)} preds={len(preds)} new_PASS={npass} "
-          f"infra_skip={manifest['n_infra_skip']} spent=${state['cum_spent']:.2f} -> {out_dir}", file=sys.stderr)
+          f"infra_skip={manifest['n_infra_skip']} known spend=${state['known_spent']:.2f} "
+          f"unknown spends={state['n_spend_unknown']} -> {out_dir}", file=sys.stderr)
     return 0
 
 

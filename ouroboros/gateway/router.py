@@ -99,7 +99,7 @@ def _setup_routes() -> list[BaseRoute]:
     """What the setup wizard asks before and at its Finish: the preview of its draft and the draft's own model
     catalog (neither saves), a connection card's token check (writes nothing), the one atomic owner-scoped completion
     (D-8: it replaced the wizard's old POST /api/settings + POST /api/owner/runtime-mode pair), the read-back of
-    one completion attempt and the restart into the Access a first setup chose."""
+    one completion attempt and the restart a first setup offers."""
     from ouroboros.gateway.onboarding import (
         api_onboarding_complete,
         api_onboarding_model_catalog,
@@ -115,7 +115,7 @@ def _setup_routes() -> list[BaseRoute]:
         # A connection card's code names an account's owner: never from the Telegram Mini App (onboarding_connections).
         Route("/api/onboarding/complete", endpoint=guard_completion(api_onboarding_complete), methods=["POST"]),
         Route("/api/onboarding/complete", endpoint=api_onboarding_attempt, methods=["GET"]),
-        Route("/api/onboarding/restart", endpoint=api_onboarding_restart, methods=["POST"]),
+        Route("/api/onboarding/restart", endpoint=api_onboarding_restart, methods=["POST", "DELETE"]),
     ]
 
 

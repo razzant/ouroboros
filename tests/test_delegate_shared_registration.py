@@ -6,10 +6,11 @@ import errno
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ouroboros import delegate_custody as custody
@@ -23,7 +24,7 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.task_results import write_task_result
 from ouroboros.tools import delegate
 from tests._delegated_transport_shared import (
-    _LiveRunStub, _nanny_ctx, _select_transport_access,
+    _LiveRunStub, _nanny_ctx, _select_transport_access, never_connected,
     _owned_gateway_uses_each_test_transport as _owned_gateway_fixture,
 )
 from tests._bound_registration import BoundRegistry, STORE, binding, owner_facts, release
@@ -208,30 +209,38 @@ def _after_the_fence(monkeypatch, action):
     monkeypatch.setattr(policy, "checked_registration", window)
 
 
-def _a_never_runs_while_b_is_pending(w):
-    """A creates the registration; at A's launch fence B adopts it and POSTs, and B's answer is lost; then A's
-    fence refuses A (it definitely never ran). Returns (A's result, B's result)."""
+def _a_never_runs_while_b_is_pending(w, entered=False):
+    """A creates the registration; at A's launch fence, or while A's own POST is under way (``entered``), B adopts it
+    and POSTs, and B's answer is lost; then A definitely never ran: its fence refuses it, or our client could not send
+    its create. Returns (A's result, B's result)."""
     b = {}
 
     def b_starts_and_loses_its_answer():
         w.engine.start_error = ClaudexorUnavailable("daemon_unreachable", "POST answer lost", status_code=0)
         b.update(_start(w.root, "t-b"))
+        w.engine.start_error = never_connected() if entered else None
 
-    w.fenced["t-a"] = b_starts_and_loses_its_answer
+    if entered:
+        w.engine.on_start = b_starts_and_loses_its_answer
+    else:
+        w.fenced["t-a"] = b_starts_and_loses_its_answer
     return _start(w.root, "t-a"), b
 
 
-def test_a_creator_that_never_ran_keeps_what_a_pending_start_still_needs(w):
-    a, b = _a_never_runs_while_b_is_pending(w)
-    assert a["reason"] == "owner_pause" and a["definitely_unrun"] is True and a["project_id"] == "prj-1"
+@pytest.mark.parametrize("entered", [False, True], ids=["refused-before-its-post", "unsent-create"])
+def test_a_creator_that_never_ran_keeps_what_a_pending_start_still_needs(w, entered):
+    a, b = _a_never_runs_while_b_is_pending(w, entered)
+    assert a["reason"] == ("daemon_unreachable" if entered else "owner_pause")
+    assert a["definitely_unrun"] is True and a["project_id"] == "prj-1"
     [failed] = _rows(w.root, custody.START_FAILED, "t-a")
     assert failed["definite"] is True
     token = b["pending_invocation_id"]
     assert custody.invocation_record(w.root, token)["state"] == "pending", "B's POST answer is UNKNOWN"
-    assert w.engine.run_posts == [token] and w.engine.started == []
+    assert w.engine.run_posts == [*([failed["invocation_id"]] if entered else ()), token] and w.engine.started == []
     assert w.engine.deletes == [], "a POST whose answer was lost may have a run on this registration"
     assert (a["project_retired"], a["project_retention_reason"]) == (False, policy.REGISTRATION_IN_USE)
-    assert (failed["project_retired"], failed["project_retention_reason"]) == (False, "retirement_owed")
+    assert (failed["project_id"], failed["project_retired"], failed.get("project_retention_reason")) == (
+        "prj-1", False, None if entered else "retirement_owed")
     [owed] = current.owed_registrations(w.root)
     assert (owed["project_id"], owed["task_id"], owed["invocation_id"]) == ("prj-1", "t-a", failed["invocation_id"])
     assert len(w.engine.posts) == 2 and "list" not in w.engine.lookups, (
@@ -510,18 +519,24 @@ def test_one_project_id_on_two_engines_is_two_registrations(tmp_path, monkeypatc
     assert work_retired["run_id"] == "run-w" and work_retired["engine_ref"] == WORK_REF
 
 
-@pytest.mark.parametrize("lost", [custody.START_UNSENT, custody.START_FAILED], ids=["unsent-close", "cleanup-row"])
-def test_failed_definite_publication_keeps_the_request_and_prevents_delete(w, monkeypatch, lost):
-    """A lost unsent close keeps the request pending and unknown; a cleanup row lost after that close keeps the
-    creation's duty for the sweep. Neither deletes nor sends anything."""
+@pytest.mark.parametrize("lost, entered", [
+    (custody.START_UNSENT, False), (custody.START_FAILED, False), (custody.START_FAILED, True)],
+    ids=["unsent-close", "cleanup-row", "unsent-creates-close"])
+def test_failed_definite_publication_keeps_the_request_and_prevents_delete(w, monkeypatch, lost, entered):
+    """A lost close, of a start refused before its POST or of a create our client could not send, keeps the request
+    pending and unknown; a cleanup row lost after its close keeps the creation's duty for the sweep. None deletes
+    anything or sends it again."""
     emit = custody.emit
     monkeypatch.setattr(custody, "emit", lambda root, kind, row, **kw:
                         False if kind == lost else emit(root, kind, row, **kw))
-    w.fenced["t-a"] = lambda: None
+    if entered:
+        w.engine.start_error = never_connected()
+    else:
+        w.fenced["t-a"] = lambda: None
     result = _start(w.root, "t-a")
     [requested] = _rows(w.root, custody.START_REQUESTED, "t-a")
     state = custody.invocation_record(w.root, requested["invocation_id"])["state"]
-    if lost == custody.START_UNSENT:
+    if entered or lost == custody.START_UNSENT:
         assert not result.get("definitely_unrun") and result["pending_invocation_id"] == requested["invocation_id"]
         [request] = custody.pending_invocations(w.root)
         assert request["project_id"] == "prj-1" and state == "pending"
@@ -529,7 +544,65 @@ def test_failed_definite_publication_keeps_the_request_and_prevents_delete(w, mo
         assert result["definitely_unrun"] and custody.pending_invocations(w.root) == [] and state == "failed_definite"
         assert "workspace_unprepared" not in result, "the owner's Pause refused it, not its folder"
     assert not result["project_retired"] and _owed(w.root) == ["prj-1"]
-    assert not w.engine.deletes and not w.engine.run_posts
+    assert not w.engine.deletes and w.engine.run_posts == [requested["invocation_id"]] * entered
+
+
+class _Stopped(BaseException):
+    """The process ends here: nothing after this point runs."""
+
+
+def _open_to_an_older_release(rows):
+    """The starts that a release without START_UNSENT finds open in these rows, and may send again."""
+    closed = {row["invocation_id"] for row in rows if row["type"] == custody.STARTED
+              or row["type"] == custody.START_FAILED and row.get("definite") is True}
+    return [row["invocation_id"] for row in rows
+            if row["type"] == custody.START_REQUESTED and row["invocation_id"] not in closed]
+
+
+@pytest.mark.parametrize("stopped", [True, False], ids=["stopped-after-its-close", "cleaned-up"])
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
+def test_an_unsent_create_is_closed_for_every_release_by_its_first_closing_row(w, monkeypatch, failure, stopped):
+    """An older release sends a start it finds open again, so the first closure of a create our client could not send
+    must already be the one it reads, with all that the start's history and registration need. A process that stops
+    right after that row leaves only the duty recorded before the POST, and a later pass retires the registration
+    once."""
+    emit = custody.emit
+
+    def stop_after_the_close(root, kind, row, **kw):
+        landed = emit(root, kind, row, **kw)
+        if stopped and landed and row.get("definite") is True:
+            raise _Stopped
+        return landed
+
+    monkeypatch.setattr(custody, "emit", stop_after_the_close)
+    w.engine.start_error = never_connected(failure)
+    with pytest.raises(_Stopped) if stopped else nullcontext():
+        result = _start(w.root, "t-a")
+        assert (result["definitely_unrun"], result["project_id"], result["project_retired"]) == (True, "prj-1", True)
+    [requested] = _rows(w.root, custody.START_REQUESTED)
+    [failed] = _rows(w.root, custody.START_FAILED)
+    token = requested["invocation_id"]
+    assert _open_to_an_older_release(custody.custody_rows(w.root)) == [] == _rows(w.root, custody.START_UNSENT)
+    assert _open_to_an_older_release([requested, {**failed, "type": custody.START_UNSENT}]) == [token], (
+        "the control: that release does not read the same closure under the newer name")
+    assert (failed["invocation_id"], failed["definite"], failed["unsent_proof"]) == (
+        token, True, {"transport": failure.__name__})
+    assert (failed["project_id"], failed["route"], failed["model"], failed["access"]) == (
+        "prj-1", "some-route", "weak-model", "readonly")
+    assert (w.engine.deletes, _owed(w.root)) == (([], ["prj-1"]) if stopped else (["prj-1"], []))
+    # A restart whose store is built again from the log alone.
+    custody._CUSTODY.clear()
+    policy._CREATED_REPORTED.clear()
+    current.rebuild(w.root, replace=True)
+    assert custody.invocation_record(w.root, token)["state"] == "failed_definite"
+    assert custody.pending_invocations(w.root) == []
+    _finish(w.root, "t-a")
+    for _ in range(2):
+        _sweep(w.root, w.engine)
+    [retired] = _rows(w.root, custody.PROJECT_RETIRED)
+    assert retired["project_id"] == "prj-1" and w.engine.deletes == ["prj-1"] and _owed(w.root) == []
+    assert _rows(w.root, custody.START_FAILED) == [failed], "one closing row, whoever cleaned up"
+    assert w.engine.run_posts == [token] and w.engine.started == [], "nothing is sent again"
 
 
 @pytest.mark.parametrize("owner", ["tool", "review"])

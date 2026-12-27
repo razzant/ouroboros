@@ -1126,7 +1126,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   shared mark's green dot (the amber dot while the room waits for the owner's move, defined next). Both speak only at rest.
 - **Amber is the owner's attention and nothing else:** (1) the owner's move — a
   question still unanswered (the ones Main's pill counts, whether its task stands on it, goes on under its
-  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, a spending limit, Resume after a
+  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, Reconnect a stopped MCP server, a spending limit, Resume after a
   restart, crash or Panic, grant access, a skill review that must run first, local
   changes before an update, an Evolution chip, the consciousness chip or a Consciousness sentence that needs the owner
   or was stopped by a spending limit (new starts refused by its allowance, or its own wake proven held by a limit: its
@@ -2182,24 +2182,21 @@ explicitly. Existing task-detail hydration and replay refresh this projection.
 
 A living card is an object Ouroboros made inside its own message (`show_card`), never a host decision: no status
 chip, no amber, no answer field. The bubble is the object, so the card adds no box of its own: its title
-(`--type-section`, 600) leads, then its body — components drawn exactly as on the Widgets board, a skill's widget, or
+(`--type-section`, 600) leads, then its body — components drawn as on the Widgets board, a skill's widget, or
 an app in a tray — and a foot that says `Ouroboros made this` in meta ink with the card's capsules on the right:
-`Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when it was kept before; on
-the Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
-app, which only puts a request into the draft. Until the body arrives, the card shows its plain words (the text
-Telegram gets) with its loading, retry, unavailable or skill-off line. A failed quiet reconnect keeps the body on
-screen. Each room fetches at most two bodies at once. Queued reads wait while the room is away;
-a row leaving the feed drops its read. A reported press invalidates earlier requests already sent.
-Rooms can share the next fetch, even if queued before the press.
-An explicit refresh keeps a mounted form and draft with Retry on a transient failure; a `404` on that
-refresh replaces the body with its plain words and unavailable line. A press on a card's control is the owner's:
-it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a paused task reads it) or
-the honest failure, and a control meant once locks after it counted. An app's
-frame reads the theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and
-surfaces), at mount and at every theme change. A frame in
-a message (an app, a skill's widget) is at least 120 px and at most 70 % of the window, with `Expand` / `Collapse`
-beyond (a widget the host draws fades where the cap cuts it); at most three run at once, started near the view, and a far one rests as its words with `Open`. A running
-frame has `Close`, which leaves it as its words with `Open` on this device until the owner opens it again; a frame
+`Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when kept before; on the
+Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
+app, which only puts a request in the draft. Until the body arrives, the card shows its plain words (the text
+Telegram gets) with its loading, retry, unavailable or skill-off line. After a failed read the card stands as it was,
+shows the error with `Retry` under its components or its plain words, or, on a `404`, its plain words with the
+unavailable line and no `Retry`; CLIENT_CONTRACT §5 ("Drawing a card") says when each applies. A press on a card's
+control is the owner's: it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a
+paused task reads it) or the honest failure, and a control meant once locks after it counted. An app's frame reads the
+theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and surfaces), at mount and
+every theme change. A frame in a message (an app, a skill's widget) is from 120 px to 70 % of the window tall, with
+`Expand` / `Collapse` beyond (a widget the host draws fades where the cap cuts it); at most three run at once, started
+near the view, and a far one rests as its words with `Open`. A running frame has `Close`, which rests it the same way
+on this device until the owner opens it again; a frame
 held after a start the page did not outlive rests the same way with its one line (Skills in the page). An app's
 script error, unhandled rejection or policy refusal shows on the status line (`App error: …`). What an app hands
 back lands as one line in the owner's draft: nothing in a card ever sends. Copy takes the plain words, Reply
@@ -2528,7 +2525,8 @@ where a sign-in that returns to the computer cannot finish, says instead where t
 
 The same kind of button can open an MCP server. Read the current connection before offering a sign-in. When a
 program or a skill manages access, show where to repair it. Report sign-in and tool discovery separately on the
-server card and on the provider return page. Telegram gives the path and the Server ID.
+server card and on the provider return page. Telegram gives the path and the Server ID. How a server that does not
+work says so: §7 “Settings”.
 
 ### Dashboard › Consciousness
 
@@ -3628,6 +3626,18 @@ is heads: a press opens the entry's page, Add an unsaved one. The card speaks in
 read that waits for the owner here, each with its one action; a fact it has not read is said by the row it concerns,
 never on the card.
 
+**An MCP server that does not work says so with its cause and one button**, alike on the card, first on its own page
+and on its line of the list; the rows that lead there name it before their counts (`Slack stopped`, in the narrow rail
+`Stopped: Slack`) and wear the owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not
+answer or its list failed (it is asked for its tools again), `Sign in again` when its sign-in ended (`Sign in` for the
+first one), `Open` when something has to be corrected, which its own page does not repeat. `Reconnect` is answered in the
+same line: that the server is asked, why it did not help, with the button kept, or `Slack answers again` with the count
+that list returned, and that only when the server itself gave its list; the first status that says something newer ends
+these words. Beside unsaved changes the page offers no `Reconnect` and says to save them first: a Save has it asked. A
+sign-in step is answered in the page's sign-in row. A failed list keeps the last tools, so none is said to be lost; their
+count, times and codes stay among the page's facts, raw errors behind Details. A server that answers with something
+missing from its list is a fact without the mark (`1 failing`), since no press mends it.
+
 **A current choice is its role and its value.** A role that holds one choice (Main model) is a card whose head
 names the role and what it does, then one door row: the value in the primary ink at the title size, under it the
 mark of its source and `Source · how it pays`, and a chevron; one line under the row says what a change does to
@@ -4068,7 +4078,7 @@ page controls. The chosen row names its page; the heading stays for readers, dee
 jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
 Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
-Extensions holds Skills, MCP servers, Browse and Sources. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
+Extensions holds Skills, MCP servers, Browse and Sources; its rows carry the owner's mark for what waits on their page. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
 Narrower, the list stands under the section name and Ouroboros's picture, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).
 

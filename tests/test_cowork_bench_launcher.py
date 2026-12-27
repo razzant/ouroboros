@@ -187,7 +187,7 @@ def test_empty_resume_never_calls_official_runner_with_zero_task_arguments(dry_l
     out, argv = dry_launcher
     args = launcher.parse_args(argv)
     template = json.loads(launcher.SETTINGS_TEMPLATE.read_text(encoding="utf-8"))
-    settings, _actor = launcher.render_settings(template, args)
+    settings, _actor, _record = launcher.compile_profile(template, args)
     config = launcher.bench_config(args, settings)
     previous = out.parent / "previous-run"
     write_json(previous / "run_manifest.json", {

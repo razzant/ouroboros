@@ -21,6 +21,8 @@ test "$(git -C "$build_tmp/source" rev-parse FETCH_HEAD)" = "$source_sha"
 mkdir "$repo"
 git -C "$build_tmp/source" archive FETCH_HEAD | tar -x -C "$repo"
 test -f "$repo/devtools/benchmarks/ple/serve.py"
+# The trial compiles its settings and reads its server back with the shared profile module.
+test -f "$repo/devtools/benchmarks/common/run_profile.py"
 printf '%s\n' "$source_sha" > "$root/submitted-source-sha"
 
 # The runtime attests a Git HEAD during startup. Use a synthetic root commit

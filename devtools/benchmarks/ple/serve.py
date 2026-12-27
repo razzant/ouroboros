@@ -16,6 +16,7 @@ from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
 
+from devtools.benchmarks.common import run_profile
 from ouroboros.review_records import recorded_stop_rationale
 
 from . import policy
@@ -24,9 +25,10 @@ from .runtime import (
     LOCAL_NO_PROXY,
     TrialServer,
     git_environment,
-    settings_for,
+    report,
     source_provenance,
     task_budget,
+    trial_profile,
 )
 from .vendor import taskbridge
 
@@ -159,7 +161,8 @@ class Harness:
         try:
             async with policy.Relay(session) as relay:
                 servers = policy.mcp_servers(relay)
-                settings = settings_for(self.model, servers, time_left=session.time_left())
+                settings, source = trial_profile(self.model, servers, time_left=session.time_left())
+                report("settings_source", source)
                 server = TrialServer(self.repo, root, self.node, settings)
                 stage = "start Ouroboros and discover task tools"
                 if await stopped(session, thread(server.prepare, servers, stop)) or session.cancelled.is_set():
@@ -206,6 +209,8 @@ class Harness:
         result = await self.wait_result(session, server, task_id, meter)
         if result is None:
             return STOPPED
+        report("task_receipt", run_profile.task_receipt(
+            result, model=self.model.route, withheld_tools=policy.withheld_tools(), no_web=True))
         if problem := failure(result):
             session.final_message = ""
             raise taskbridge.TaskError(problem)

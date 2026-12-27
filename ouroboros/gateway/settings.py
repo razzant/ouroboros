@@ -328,6 +328,15 @@ def _has_started_agent_tasks() -> bool:
         return False
 
 
+def _work_has_begun() -> bool:
+    """Whether this process ever queued a task or began a turn, finished ones too: from then on a restart that nobody
+    pressed could stop somebody's work."""
+    from supervisor import active_activity, queue
+
+    return bool(_has_running_agent_tasks() or queue.QUEUE_SEQ_COUNTER_REF["value"]
+                or active_activity.get_direct_activity_registry().begun)
+
+
 async def _run_settings_writer(fn: Any, context: Any, body: Any) -> JSONResponse:
     """Run one settings WRITER endpoint body off the event loop, bounded.
 
@@ -411,6 +420,7 @@ def _api_owner_runtime_mode_sync(request: Request, body: Any) -> JSONResponse:
     active_mode = _config.get_runtime_mode()
     next_mode = _config.normalize_runtime_mode(raw_mode)
     restart_required = active_mode != next_mode
+    request.app.state.first_restart = ""  # Access is chosen again: setup's own restart is no longer offered
     changes = {}
     if next_mode != previous_mode:
         # A no-change POST must not rewrite settings.json: the rewrite raced a
@@ -1037,8 +1047,7 @@ async def api_onboarding(request: Request) -> Response:
     bootstrap = onboarding_host._due_setup(request)
     if bootstrap is not None:
         return HTMLResponse(render_onboarding_html(bootstrap))
-    waits = onboarding_host.first_access_waits(request)  # the restart a first setup still owes its chosen Access
-    return Response(status_code=204, headers={onboarding_host.FIRST_ACCESS_HEADER: waits} if waits else None)
+    return Response(status_code=204, headers=onboarding_host.first_restart_header(request))
 
 
 def _apply_settings_save_side_effects(

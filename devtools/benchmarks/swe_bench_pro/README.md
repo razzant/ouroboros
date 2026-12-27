@@ -13,9 +13,14 @@ Files:
 - `pro_predictions.py` creates Ouroboros-style prediction JSONL by running
   `capture_patch.sh` for prepared task repositories.
 - `grade_pro.py` invokes the official Pro evaluator when `--skip-run` is not
-  supplied, then aggregates official per-instance outputs. It intentionally
-  remains official-output-only; the Ouroboros denominator ledger is emitted by
-  `pro_predictions.py` for the prediction/capture phase.
+  supplied, then aggregates official per-instance outputs. The assignment ledger
+  supplies the raw denominator, and each evaluation receipt binds its output
+  to the same patch bytes, capture attempt and model label. `--skip-run` marks
+  missing, partial and unbound outputs ungraded. Without an assignment ledger
+  the raw score is unknown; submitted-patch statistics are separate. Provider
+  failures are shown alongside the score even when their patch passed. If a
+  task was retried, the report labels the result an assigned-task score and
+  leaves Pass@1 unset.
 - `e1v2/` contains the persistent-agent evolutionary harness: sequential Pro
   tasks with carried Ouroboros data/source volumes and native post-task
   evolution between tasks. It also offers an OPTIONAL, default-OFF pre-task
@@ -33,6 +38,12 @@ eval output remains the source of truth.
   capture failures and empty patches.
 - `<predictions>.errors.jsonl` records failed capture rows.
 - `<predictions>.run_manifest.json` records source/model/output provenance.
+
+If both `<predictions>.ledger.jsonl` and `ledger.jsonl` exist, `grade_pro.py`
+requires `--ledger`. Choose the capture or subset ledger for that export, or
+the run ledger for the whole run. Repeat the option only for disjoint shards.
+`run_pro.py --reset-state` archives the default prediction file and all three
+companions together.
 
 `capture_patch.sh` deliberately keeps source/config fixes such as `setup.py`,
 `pyproject.toml`, and lockfiles. It filters environment junk and binary blobs,
@@ -77,8 +88,9 @@ host-mounted directory (e.g. `/Users/...`), not `/tmp`.
   `--task-wall-timeout` (default 9000s): if one task overruns, it kills `run_pro` + the
   `obopro-*` container and continues — the captured patch is already on disk and recorded
   LEGIT, so a colima teardown stall no longer hangs the whole run or triggers a needless
-  re-pull/re-solve. A completed task with an existing non-empty `patch.diff` is RESUME-skipped
-  (unless `--reset-state`).
+  re-pull/re-solve. Resume accepts only the recorded answer matching the attempt,
+  base commit and configuration, a genuine empty patch included. A loose historical patch stays untouched;
+  use a new run directory instead of assigning it a model from today's flags.
 - **Gold-history strip (issue #93, OPEN/unpatched).** Public `jefzda` images carry future git
   history, so `git show <fix>` / `git log --all` / tags can leak the gold solution.
   `entrypoint_pro.sh` strips it before the agent starts (detach at `base_commit`, delete all

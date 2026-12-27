@@ -71,7 +71,7 @@ from ouroboros.gateway.owner_settings import (
 )
 from ouroboros.gateway._helpers import request_drive_root
 from ouroboros.gateway.claudexor_passive import ACCOUNT_MODEL_UNSUPPORTED
-from ouroboros.gateway.onboarding_host import recorded_attempt
+from ouroboros.gateway.onboarding_host import offer_first_restart, recorded_attempt
 from ouroboros.gateway.secret_rows import LaunchRowsChanged, authored_list, typed_connection_secret_fields
 from ouroboros.provider_models import CONNECTIONS_KEY
 from ouroboros.server_runtime import (
@@ -1389,8 +1389,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             if consent and boundary.committed and not consent.selection:
                 consent.saved()  # an ordinary consent settles once its write landed and released its lock
 
-        # Only a setup of a new install may restart by itself (onboarding_host.first_access_waits).
-        request.app.state.first_setup_access = pending_mode if eligible and active_mode != pending_mode else ""
+        offer = offer_first_restart(request, pending_mode if eligible and active_mode != pending_mode else "")
         payload: Dict[str, Any] = {
             "ok": True,
             "status": "saved",
@@ -1403,7 +1402,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 "receipt": dict(preset.receipt) if preset else {},
             },
         }
-        return JSONResponse(payload)
+        return JSONResponse(payload, headers=offer)
 
     # Lazy, in the direction ``_persist`` already imports (settings.py imports
     # nothing from this module).

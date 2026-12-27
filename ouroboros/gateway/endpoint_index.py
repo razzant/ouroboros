@@ -269,6 +269,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/onboarding/complete",
     "GET /api/onboarding/complete",
     "POST /api/onboarding/restart",
+    "DELETE /api/onboarding/restart",
     "GET /api/files/list",
     "GET /api/files/read",
     "GET /api/files/content",
@@ -327,7 +328,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /onboarding": Shape("200:html 303:empty", query="builtin",
                              note="selected setup or builtin wizard; builtin=1 forces builtin; interrupted Reset redirects to the selected main interface"),
     "GET /api/onboarding": Shape("200:html 204:empty 409:ErrorResponse",
-                                note="204: a ready provider exists, with X-Ouroboros-First-Access while a first setup waits for its restart; 409 reset_interrupted: finish Reset in Settings"),
+                                note="204: a ready provider exists, with X-Ouroboros-First-Access while a first setup's restart is offered; 409 reset_interrupted: finish Reset in Settings"),
     "GET /api/onboarding/bootstrap": Shape("200:OnboardingBootstrapResponse 409:ErrorResponse",
                                            note="read-only; writes nothing; 409 reset_interrupted: finish Reset in Settings"),
     "POST /api/onboarding/subagents/preview": Shape(
@@ -346,8 +347,9 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:OnboardingAttemptResponse 400:ErrorResponse", query="attempt",
         note="read-only; what became of the completion attempt whose attempt_id is given"),
     "POST /api/onboarding/restart": Shape(
-        "200:OnboardingRestartResponse 409:ErrorResponse",
-        note="only while GET /api/onboarding names a first setup's Access; asked for, not finished: read boot.since"),
+        "204:empty 409:ErrorResponse",
+        note="only while X-Ouroboros-First-Access is offered; asked for, not finished: read boot.since"),
+    "DELETE /api/onboarding/restart": Shape("204:empty", note="the person goes on without it; the offer is gone"),
     "GET /api/settings": Shape(
         "200:SettingsReadResponse|MainMemoryBudgetResponse|ResponseLimitPreview|WebSearchRoute 400:ErrorResponse",
         query="websearch_preview response_limit_preview main_memory_budget model account local backend role window window_from window_account",
@@ -544,7 +546,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         query="attempt room session after",
         headers="X-Window-Preview! X-Profile-Scope! Content-Type!",
         note="local desktop owner only. Send at most 1024 bytes of UTF-8 JSON with exactly the keys for one op, "
-             "each once. Integer ranges are 1 <= seq < 2**63, 0 <= x,y < 2**31 and 0 <= hold_generation < 2**53. "
+             "each once. Integer ranges are seq [1, 2**63), x and y [0, 2**31) and hold_generation [0, 2**53). "
              "A successful guide returns the exact dated PNG with X-Window-Frame. Other commands return JSON. "
              "Verify checks an existing hold; "
              "a typed command refusal returns JSON with ok:false; a Guide 503 may also withhold both pictures as above; "

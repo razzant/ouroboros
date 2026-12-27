@@ -43,6 +43,7 @@ from ouroboros.contracts.skill_payload_policy import (
     names_folder, reads_argv,
 )
 from ouroboros.platform_file_rename import publish_exclusive
+from ouroboros.store_access import bounded_wait
 
 from . import antigravity
 from . import common as c
@@ -69,15 +70,14 @@ class PartialChange(ValueError):
 
 @contextlib.contextmanager
 def connection_lock(state_dir: pathlib.Path) -> Iterator[None]:
-    """This installation's changes of other programs' files, one at a time: SQLite's exclusive lock on
-    ``connect.lock`` in the state directory, which the system frees when a holder dies. Not re-entrant: its holder
-    passes ``locked=True`` to what it calls inside, and enables nothing there (that starts a Python to prove it)."""
+    """SQLite frees this installation's exclusive lock on death. The holder passes ``locked=True`` within
+    and enables nothing there (that starts a Python). A watcher grants only within its remaining time."""
     lock = pathlib.Path(state_dir) / LOCK
     lock.parent.mkdir(parents=True, exist_ok=True)
     _checked(lock, lock)  # never through a link: the host follows none either, so it would not be one lock
     conn = None
     try:
-        conn = sqlite3.connect(lock, timeout=LOCK_WAIT_SEC, isolation_level=None)
+        conn = sqlite3.connect(lock, timeout=bounded_wait(LOCK_WAIT_SEC), isolation_level=None)
         conn.execute("BEGIN EXCLUSIVE")
     except sqlite3.Error as exc:
         if conn is not None:

@@ -174,6 +174,42 @@ test('a line written in place keeps the words its selection held, never an old c
         'an end outside the line stays; the end at its end stays at its end');
 });
 
+test('an insertion before a selected suffix moves its start but leaves a range end and caret there', () => {
+    const f = line('Window 1'), leaf = f.node.firstChild, outside = {};
+    f.select('1', true);
+    const kept = [[leaf, 7, leaf, 8], [leaf, 7, outside, 2], [outside, 2, leaf, 7], [leaf, 7, leaf, 7]];
+    writeTextInPlace(f.node, 'Window number 1', kept);
+    assert.deepEqual(f.ends(), [15, 14], 'the live selection stays backward');
+    assert.deepEqual(kept.map(([, a, , b]) => [a, b]), [[14, 15], [14, 2], [2, 7], [7, 7]]);
+});
+
+test('a crossing start follows its whole suffix past an insertion that repeats its first letters', () => {
+    const before = 'Take control of App Store?', after = 'Take control of Apple’s App Store?';
+    const at = before.indexOf('App Store?'), moved = after.indexOf('App Store?'), outside = {};
+    for (const backward of [false, true]) {
+        const f = line(before), leaf = f.node.firstChild;
+        Object.assign(f.selection, { getRangeAt: () => ({ startContainer: leaf }) }, backward
+            ? { anchorNode: outside, anchorOffset: 2, focusOffset: at }
+            : { anchorOffset: at, focusNode: outside, focusOffset: 2 });
+        writeTextInPlace(f.node, after);
+        assert.deepEqual(f.ends(), backward ? [2, moved] : [moved, 2]);
+    }
+});
+
+test('a start before a later insertion, a range end, a caret and an append stay where they were', () => {
+    const f = line('Take control of App Store?'), leaf = f.node.firstChild, outside = {};
+    const at = f.text().indexOf('App');
+    const kept = [[leaf, 5, outside, 2], [outside, 2, leaf, at], [leaf, at, leaf, at], [leaf, at, leaf, at + 3]];
+    const expected = kept.map(([, a, , b]) => [a, b]);
+    writeTextInPlace(f.node, 'Take control of Apple’s App Store?', kept);
+    assert.deepEqual(kept.map(([, a, , b]) => [a, b]), expected);
+
+    const appended = line('Retry'), text = appended.node.firstChild;
+    const crossing = [[text, 0, outside, 2]];
+    writeTextInPlace(appended.node, 'Retry Retry', crossing);
+    assert.deepEqual(crossing[0].slice(1), [0, outside, 2], 'a repeated append is still an append');
+});
+
 test('a crossing selection follows a partial literal through rewording from either side in both directions', () => {
     const reason = 'E_DEMO "paper" & <literal>';
     const before = `Wake failed (${reason}); retry at 14:27.`, after = `Причина: ${reason}; повтор позднее.`;

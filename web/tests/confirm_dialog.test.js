@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { captureQuestionPlace, captureQuestionTurn, openConfirmDialog } from '../modules/confirm_dialog.js';
-import { EXCLUDE_SELECTOR, SKIP_ROOTS, applyPayload, fmt, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { EXCLUDE_SELECTOR, SKIP_ROOTS, applyPayload, catalogLabel, createTranslator, fmt, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { createLayerStack } from '../modules/layers.js';
 import { openAddSourceDialog, openRenameSourceDialog } from '../modules/skill_dialogs.js';
 import { resumeTaskAction } from '../modules/task_control_menu.js';
@@ -216,6 +216,146 @@ test('composed words said again through recompose land in place and ask for noth
     take(memory(3, { [sentence]: { text: 'Ðëłëţëš {n} ƒïłëš ƒöř ĝööđ.' }, [action]: { text: 'Ŕëłëäšë {n} ƒïłëš' } }));
     assert.deepEqual([words.textContent, ok.textContent, offered()], ['Ðëłëţëš 3 ƒïłëš ƒöř ĝööđ.', 'Ŕëłëäšë 3 ƒïłëš', []]);
     await press(dialog, '[data-confirm-cancel]');
+    assert.equal(await answer, false);
+});
+
+/** Says a dictionary of these entries (none: English) and the event an open page hears after it. */
+function dictionaries(t, window) {
+    setMissTransport(() => Promise.resolve(null));
+    let revision = 0;
+    const say = (entries) => {
+        const page = globalThis.document;
+        globalThis.document = undefined;  // the producer alone: no overlay walks this stub
+        try {
+            applyPayload(entries ? { language: 'art-x-test', english: false, revision: ++revision, entries }
+                : { language: '', english: true, entries: {} });
+        } finally { globalThis.document = page; }
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    t.after(() => say(null));
+    return say;
+}
+
+test('a question composes its scoped words on the mounted elements and passively says them again', async (t) => {
+    const { window } = setup(t);
+    const say = dictionaries(t, window);
+    const pins = (word) => ({
+        'Take control of this app?\u001fh3': { text: `${word}?`, provenance: 'owner' },
+        'Pause actions.\u001f[data-confirm-body]': { text: `${word}.`, provenance: 'owner' },
+        'Take control\u001f[data-confirm-ok]': { text: word, provenance: 'owner' },
+    });
+    say(pins('First'));
+    const answer = openConfirmDialog({ composed: true, recompose: ({ title, body, confirmLabel }) => ({
+        title: catalogLabel(title, 'test.take_title', 'Take control of this app?'),
+        body: catalogLabel(body, 'test.take_body', 'Pause actions.'),
+        confirmLabel: catalogLabel(confirmLabel, 'test.take', 'Take control'),
+    }) });
+    const dialog = opened();
+    const nodes = ['h3', '[data-confirm-body]', '[data-confirm-ok]'].map((selector) => dialog.querySelector(selector));
+    const words = () => nodes.map((node) => node.textContent);
+    assert.deepEqual(words(), ['First?', 'First.', 'First']);
+    assert.ok(nodes.every((node) => node.closest(EXCLUDE_SELECTOR)));
+    say(pins('Next'));
+    assert.deepEqual([words(), pendingMisses()], [['Next?', 'Next.', 'Next'], []]);
+    say({});
+    assert.deepEqual([words(), pendingMisses()], [['Take control of this app?', 'Pause actions.', 'Take control'], []]);
+    await press(dialog, '[data-confirm-cancel]');
+    assert.equal(await answer, false);
+});
+
+/** One Text in the element, as an engine keeps it: `textContent` puts a new one in its place. */
+function ownText(node) {
+    let leaf = { nodeType: 3, data: node.textContent };
+    Object.defineProperties(node, {
+        firstChild: { configurable: true, get: () => leaf },
+        childNodes: { configurable: true, get: () => [leaf] },
+        textContent: { configurable: true, get: () => leaf.data, set(value) { leaf = { nodeType: 3, data: String(value) }; } },
+    });
+    return leaf;
+}
+
+// The owner may have selected the name to copy it: a dictionary that arrives rewords the sentence around it, or says the
+// same words again, and the selection stays on the name.
+test('a selected name stays selected while a new dictionary rewords the title and the composed body around it', async (t) => {
+    const { window } = setup(t);
+    const say = dictionaries(t, window), app = 'Garden notes';
+    const title = 'Take control of {app}?', sentence = 'Only {app} is paused.';
+    const translated = { [title]: { text: '«{app}»: ţäķë ċöñţŕöļ?' }, [sentence]: { text: 'Ṗäüšëđ: {app}.' } };
+    const compose = () => ({ body: fmt(sentence, { app }), confirmLabel: 'Take control' });
+    const answer = openConfirmDialog({ title, titleParams: { app }, ...compose(), composed: true, recompose: compose });
+    const dialog = opened();
+    const selection = { rangeCount: 1, getRangeAt() { return { startContainer: this.anchorNode }; },
+        setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+            Object.assign(this, { anchorNode, anchorOffset, focusNode, focusOffset });
+        } };
+    dialog.ownerDocument.getSelection = () => selection;
+    for (const [selector, english, other] of [['h3', 'Take control of Garden notes?', '«Garden notes»: ţäķë ċöñţŕöļ?'],
+        ['[data-confirm-body]', 'Only Garden notes is paused.', 'Ṗäüšëđ: Garden notes.']]) {
+        const node = dialog.querySelector(selector), leaf = ownText(node), at = leaf.data.indexOf(app);
+        selection.setBaseAndExtent(leaf, at, leaf, at + app.length);
+        for (const [entries, said] of [[{}, english], [translated, other], [null, english]]) {
+            say(entries);
+            assert.deepEqual([node.textContent, node.firstChild === leaf, leaf.data.slice(selection.anchorOffset, selection.focusOffset)],
+                [said, true, app], selector);
+            assert.deepEqual(pendingMisses().filter((key) => [title, sentence].includes(key)), [], 'nothing is asked for again');
+        }
+    }
+    await press(dialog, '[data-confirm-cancel]');
+    assert.equal(await answer, false);
+});
+
+// The body has a name only while it scrolls (scroll_fade.js): it follows the language whether it scrolls already or later.
+test('the scrolling body is named in the language of the moment, and its name is asked for once', async (t) => {
+    const { window } = setup(t);
+    const say = dictionaries(t, window), code = 'code:confirm.body_region';
+    const view = document.defaultView, frames = [], resized = [];
+    const fakes = {
+        ResizeObserver: class { constructor(changed) { resized.push(changed); } observe() {} unobserve() {} disconnect() {} },
+        MutationObserver: class { observe() {} disconnect() {} },
+        requestAnimationFrame: (fn) => frames.push(fn), cancelAnimationFrame() {},
+        getComputedStyle: () => ({ visibility: 'visible', overflowY: 'auto' }),
+    };
+    for (const [name, value] of Object.entries(fakes)) {
+        const own = Object.getOwnPropertyDescriptor(view, name);
+        Object.defineProperty(view, name, { configurable: true, writable: true, value });
+        t.after(() => { if (own) Object.defineProperty(view, name, own); else delete view[name]; });
+    }
+    say({});
+    const answer = openConfirmDialog({ title: 'Resume?', body: 'What goes on, and what does not.' });
+    const body = opened().querySelector('.ui-modal-body');
+    const layout = (scrollHeight) => {
+        for (const [name, value] of Object.entries({ clientHeight: 100, scrollHeight, scrollTop: 0 })) {
+            Object.defineProperty(body, name, { configurable: true, writable: true, value });
+        }
+        resized.forEach((changed) => changed());
+        while (frames.length) frames.shift()();
+    };
+    const named = () => [body.hasAttribute('aria-label') ? body.getAttribute('aria-label') : null, pendingMisses().includes(code)];
+    layout(100);
+    assert.deepEqual(named(), [null, true], 'it fits: no name yet, asked for as the dialog opened');
+    say({ [code]: { text: 'Ţëẋţ öñë' } });
+    assert.deepEqual(named(), [null, false], 'a new language names no body that fits');
+    layout(400);
+    assert.deepEqual(named(), ['Ţëẋţ öñë', false], 'it scrolls only now: the words of now');
+    say({ [code]: { text: 'Ţëẋţ ţŵö' } });
+    assert.deepEqual(named(), ['Ţëẋţ ţŵö', false], 'it scrolls already: renamed in place');
+    say({ [code]: { text: 'Generated', provenance: 'generated' },
+        'Confirmation text': { text: 'Pinned', provenance: 'owner' } });
+    assert.deepEqual(named(), ['Pinned', false]);
+    say({ 'Confirmation text\u001f.ui-modal-body': { text: 'Scoped', provenance: 'owner' } });
+    assert.deepEqual(named(), ['Scoped', false]);
+    // A dictionary refresh walks attributes before announcing its language change. The old name belongs to the dialog.
+    const page = globalThis.document;
+    globalThis.document = undefined;
+    try { applyPayload({ language: 'fr', english: false, entries: {} }); } finally { globalThis.document = page; }
+    createTranslator().applyTo({ ownerDocument: { createTreeWalker: () => ({ nextNode: () => null }) },
+        querySelectorAll: () => [body] });
+    assert.deepEqual(pendingMisses(), [], 'the previous translation never becomes a source');
+    say({});
+    assert.deepEqual(named(), ['Confirmation text', false], 'a dictionary without it: English, and nothing asked for again');
+    layout(100);
+    assert.deepEqual(named(), [null, false], 'it fits again: the name is given back');
+    await press(opened(), '[data-confirm-cancel]');
     assert.equal(await answer, false);
 });
 

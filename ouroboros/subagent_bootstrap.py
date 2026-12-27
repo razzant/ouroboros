@@ -37,8 +37,8 @@ def _with_coordination_context(ctx: Any, raw: str) -> str:
 # LOAD-BEARING COUPLING: "malformed_response"/"daemon_unreachable" can also be
 # raised post-POST (a run may be live) — they are safe here ONLY because the
 # ClaudexorUnavailable handler in tools/delegate attaches the pending
-# invocation handle to every fault after its POST was entered (a 4xx too) whose
-# request is not proven never to have left (``remote_deadline.start_proven_unrun``),
+# invocation handle to every fault after its POST was entered (a 4xx too) that
+# does not prove the start unrun (``remote_deadline.start_proven_unrun``),
 # and the custody-handle guard below then forces the wake. Refactors of that
 # error path must keep every other post-POST refusal carrying a handle.
 _DEFINITE_UNRUN_REASONS = frozenset({
@@ -67,9 +67,10 @@ def _startup_refusal_definite(payload: Mapping[str, Any]) -> bool:
 
     The custody-handle guard always wins: a handle means a run may exist,
     whatever the producer claims. Past it, the PRODUCER's own
-    ``definitely_unrun`` verdict (stamped at the pre-POST refusal sites in
-    ``tools/delegate``) is authoritative — the frozenset covers the
-    engine-originated reason codes that arrive without the marker."""
+    ``definitely_unrun`` verdict (stamped where a start is refused before its
+    POST, and where an entered POST is settled as proven to have begun no run:
+    ``tools/delegate._settle_failed_start``) is authoritative — the frozenset
+    covers the engine-originated reason codes that arrive without the marker."""
 
     if str(payload.get("status") or "") != "refused":
         return False

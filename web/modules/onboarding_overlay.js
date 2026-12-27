@@ -1,9 +1,8 @@
-import { apiFetch, openSignIn } from './api_client.js';
+import { apiFetch, openSignIn, withinRequestLifetime } from './api_client.js';
 import { fmt } from './i18n.js';
-import { rowById } from './settings_rows.js';
-import { firstAccessOf, restartIntoAccess } from './setup_restart.js';
+import { policyValueLabel } from './settings_policy.js';
+import { offeredAccess, passRestartBy, restartOnce } from './setup_restart.js';
 import { statusMarkHtml } from './status_mark.js';
-import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { pageOwnedByCore } from './ws.js';
 
 export const OVERLAY_ID = 'onboarding-overlay';
@@ -99,6 +98,40 @@ function showSetupFrame(overlay) {
     return setOverlayContent(overlay, surface);
 }
 
+/** One card on the shell: what happened in a sentence, and `buttons` ([marker, label, press]), the first one primary. */
+function showCard(overlay, marker, { state = '', title = '', text, moving = false, buttons = [] }) {
+    const card = document.createElement('section');
+    card.className = 'onboarding-restart-card';
+    card.setAttribute(marker, state);
+    if (title) {
+        const heading = document.createElement('h2');
+        heading.textContent = title;
+        card.appendChild(heading);
+    }
+    const copy = document.createElement('p');
+    copy.setAttribute('role', 'status');
+    copy.textContent = text;
+    if (moving) {
+        const mark = document.createElement('span');
+        mark.innerHTML = statusMarkHtml('', { shape: 'moving' });
+        copy.appendChild(mark);
+    }
+    card.appendChild(copy);
+    const actions = document.createElement('div');
+    actions.className = 'onboarding-restart-actions';
+    buttons.forEach(([name, label, press], index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `btn ${index ? 'btn-default' : 'btn-primary'}`;
+        button.setAttribute(name, '');
+        button.textContent = label;
+        button.addEventListener('click', press);
+        actions.appendChild(button);
+    });
+    if (buttons.length) card.appendChild(actions);
+    return setOverlayContent(overlay, card);
+}
+
 /**
  * The readiness probe failed. This is NOT "no onboarding is due" — that answer
  * is a 204 and nothing else. The overlay stays up and says what happened, with
@@ -109,92 +142,30 @@ function showReadinessFailure(overlay, detail, onRetry) {
     const text = fmt('Could not check whether Ouroboros is configured ({detail}). Setup stays blocked until that check succeeds; it is checked again automatically.',
         { detail });
     const shown = overlay.querySelector('[data-onboarding-failure]');
-    if (shown) {
-        shown.querySelector('p').textContent = text;
-        return shown;
-    }
-    const card = document.createElement('section');
-    card.className = 'onboarding-restart-card';
-    card.setAttribute('data-onboarding-failure', '');
-    const heading = document.createElement('h2');
-    heading.textContent = 'Setup unavailable';
-    const copy = document.createElement('p');
-    copy.setAttribute('role', 'status');
-    copy.textContent = text;
-    const retry = document.createElement('button');
-    retry.type = 'button';
-    retry.className = 'btn btn-primary';
-    retry.setAttribute('data-onboarding-retry', '');
-    retry.textContent = 'Try again';
-    retry.addEventListener('click', onRetry);
-    card.appendChild(heading);
-    card.appendChild(copy);
-    card.appendChild(retry);
-    return setOverlayContent(overlay, card);
+    if (shown) shown.querySelector('p').textContent = text;
+    else showCard(overlay, 'data-onboarding-failure', { title: 'Setup unavailable', text, buttons: [['data-onboarding-retry', 'Try again', onRetry]] });
 }
 
-function showRestartRequiredOverlay(runtimeLabel) {
-    const level = escapeHtml(runtimeLabel || 'The chosen');
-    const overlay = document.getElementById(OVERLAY_ID) || document.createElement('div');
-    overlay.id = OVERLAY_ID;
-    overlay.className = 'onboarding-overlay';
-    overlay.setAttribute('role', 'dialog');
-    overlay.setAttribute('aria-modal', 'true');
+function showRestartRequired(overlay, runtimeLabel) {
     overlay.setAttribute('aria-label', 'Ouroboros restart required');
-    overlay.innerHTML = `
-        <div class="onboarding-overlay-backdrop"></div>
-        <section class="onboarding-restart-card">
-            <h2>Restart Required</h2>
-            <p>${level} access applies from the next start. Until you restart Ouroboros, it keeps the access level it started with.</p>
-            <button type="button" class="btn btn-primary" data-onboarding-continue>Open Ouroboros now</button>
-        </section>
-    `;
-    if (!overlay.parentElement) document.body.appendChild(overlay);
-    overlay.querySelector('[data-onboarding-continue]')?.addEventListener('click', () => {
-        removeOverlay();
-        window.location.reload();
-    });
+    showCard(overlay, 'data-onboarding-restart-required', { title: 'Restart Required',
+        text: fmt('{level} access applies from the next start. Until you restart Ouroboros, it keeps the access level it started with.',
+            { level: runtimeLabel || 'The chosen' }),
+        buttons: [['data-onboarding-continue', 'Open Ouroboros now', () => window.location.reload()]] });
 }
-
-const accessLabel = (access) => rowById('OUROBOROS_RUNTIME_MODE').control.options.find(({ value }) => value === access)?.label || access;
 
 /** The restart a first setup asks for by itself (setup_restart.js), in one sentence and, when it does not come, its way on. */
 function showFirstRestart(overlay, access, state, { again, open }) {
-    const said = { access: accessLabel(access) };
-    const card = document.createElement('section');
-    card.className = 'onboarding-restart-card';
-    card.setAttribute('data-onboarding-restart', state);
-    const copy = document.createElement('p');
-    copy.setAttribute('role', 'status');
-    copy.textContent = state === 'asking' ? fmt('Restarting once to apply {access} access', said)
-        : state === 'refused' ? fmt('Setup is saved. I could not restart to apply {access} access.', said)
-            : 'Setup is saved. I am not back from the restart yet; this page keeps checking.';
-    card.appendChild(copy);
-    if (state === 'asking') {
-        const mark = document.createElement('span');
-        mark.innerHTML = statusMarkHtml('', { shape: 'moving' });
-        copy.appendChild(mark);
-    }
-    const actions = document.createElement('div');
-    actions.className = 'onboarding-restart-actions';
-    const button = (name, label, look, press) => {
-        const node = document.createElement('button');
-        node.type = 'button';
-        node.className = `btn ${look}`;
-        node.setAttribute(name, '');
-        node.textContent = label;
-        node.addEventListener('click', press);
-        actions.appendChild(node);
-    };
-    if (state !== 'asking') card.appendChild(actions);
-    if (state !== 'asking') button('data-onboarding-retry', 'Try again', 'btn-primary', again);
-    if (state === 'refused') button('data-onboarding-continue', 'Open Ouroboros now', 'btn-default', open);
-    setOverlayContent(overlay, card);
+    const said = { access: policyValueLabel(access) };
+    showCard(overlay, 'data-onboarding-restart', { state, moving: state === 'asking',
+        text: state === 'asking' ? fmt('Restarting once to apply {access} access', said)
+            : state === 'refused' ? fmt('Setup is saved. I could not restart to apply {access} access.', said)
+                : 'Setup is saved. I am not answering yet; this page keeps checking.',
+        buttons: state !== 'refused' ? [] : [['data-onboarding-retry', 'Try again', again],
+            ['data-onboarding-continue', 'Open Ouroboros now', open]] });
 }
 
 export async function initOnboardingOverlay({ onReady } = {}) {
-    let framed = false;    // this page showed setup, so the app under it started without a provider
-    let finished = null;   // the completion message of a setup that needs a restart
     let restart = null;
 
     function handleMessage(event) {
@@ -204,8 +175,8 @@ export async function initOnboardingOverlay({ onReady } = {}) {
         if (event.origin !== window.location.origin) return;
         if (event?.data?.type !== 'ouroboros:onboarding-complete') return;
         if (event.data.restart_required) {
-            finished = event.data;
-            void probeReadiness();  // the server says whether this is a first setup, which restarts by itself
+            if (event.data.restart_offered) restartInto(event.data.runtime_mode);
+            else showRestartRequired(overlay, event.data.runtime_label);
             return;
         }
         removeOverlay();
@@ -228,18 +199,11 @@ export async function initOnboardingOverlay({ onReady } = {}) {
     };
 
     function restartInto(access) {
-        const open = () => {
-            restart.dispose();
-            if (framed) return window.location.reload();
-            removeOverlay();
-            onReady?.();
-        };
-        restart ||= restartIntoAccess(access, {
-            show: (state) => (state === 'pending' ? showRestartRequiredOverlay(accessLabel(access))
-                : showFirstRestart(overlay, access, state, { again: () => restart.again(), open })),
-            done: () => { removeOverlay(); window.location.reload(); },
-            signIn: openSignIn,
-        });
+        const reopen = () => window.location.reload();
+        // Opened as it runs: the server drops the offer first, or the page opened anew would restart after all.
+        const open = () => void passRestartBy().then(reopen, () => {});
+        restart ||= restartOnce({ reopen,
+            show: (state) => showFirstRestart(overlay, access, state, { again: () => restart.again(), open }) });
     }
 
     async function probeReadiness() {
@@ -251,12 +215,11 @@ export async function initOnboardingOverlay({ onReady } = {}) {
             // Readiness probe only: 204 means the install is structurally
             // configured and no blocking overlay is due. The wizard itself is
             // served by the /onboarding page the frame loads.
-            const response = await apiFetch('/api/onboarding', { cache: 'no-store' });
+            const response = await withinRequestLifetime((signal) => apiFetch('/api/onboarding', { cache: 'no-store', signal }));
             if (disposed) return;
             if (response.status === 204) {
-                const access = firstAccessOf(response);
+                const access = offeredAccess(response);  // a page closed before the first setup's restart
                 if (access) return restartInto(access);
-                if (finished) return showRestartRequiredOverlay(finished.runtime_label);
                 removeOverlay();
                 onReady?.();
                 return;
@@ -276,7 +239,6 @@ export async function initOnboardingOverlay({ onReady } = {}) {
                 return;
             }
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            framed = true;
             showSetupFrame(overlay);
         } catch (error) {
             if (disposed) return;

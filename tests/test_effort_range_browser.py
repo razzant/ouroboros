@@ -16,20 +16,18 @@ host fact reads as one plain note; Settings → Agents says Auto or the level in
 from __future__ import annotations
 
 import json
-import os
-import pathlib
 import time
 
 import pytest
 
 from tests import test_subscription_role_routes_browser as roles
+from tests._real_chat_browser import CONTROL, _evidence_dir, _open_chat
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
 
 pytestmark = [pytest.mark.ui_browser]
 subscription_ui = roles.subscription_ui
 role_ui = roles.role_ui
 
-CONTROL = "#page-chat .chat-effort-range"
 HEAD = f"{CONTROL} .chat-effort-head"
 HOVER_MEDIA = "(hover: hover) and (pointer: fine)"
 # A strip's morph (capsule_morph.js) has ended: its glass is gone and no control on its line is still leaving.
@@ -92,23 +90,8 @@ FACTS = """sel => {
 }""" % HOVER_MEDIA
 
 
-def _evidence_dir(tmp_path: pathlib.Path) -> pathlib.Path:
-    target = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path)))
-    target.mkdir(parents=True, exist_ok=True)
-    return target
-
-
 def _shot(page, tmp_path, name: str) -> None:
     page.screenshot(path=str(_evidence_dir(tmp_path) / f"{name}.png"), animations="disabled")
-
-
-def _open_chat(page, url: str, *, width: int, height: int = 900, theme: str = "dark") -> None:
-    page.add_init_script(f"try {{ localStorage.setItem('ouroboros.theme', '{theme}'); }} catch (e) {{}}")
-    page.set_viewport_size({"width": width, "height": height})
-    page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-    page.wait_for_selector("#chat-input", timeout=30_000)
-    # The control paints the one global value once /api/state answered.
-    page.wait_for_function(f"() => document.querySelector('{CONTROL}')?.dataset.known === 'true'", timeout=30_000)
 
 
 def _painted(page) -> list:

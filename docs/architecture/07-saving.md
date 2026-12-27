@@ -6,13 +6,13 @@ How a setting gets its value (saved, environment, default, rules), who saves my 
 
 ### Where the installation keeps its files
 
-One parent folder, `OUROBOROS_APP_ROOT` (`~/Ouroboros` by default), holds the repository, the data root with `settings.json`, and the files with the process id and the port. A launch variable can place each elsewhere (DEPLOYMENT).
+One parent folder, `OUROBOROS_APP_ROOT` (`~/Ouroboros` by default), holds the launcher's repository, the data root with `settings.json`, and the files with the process id and the port. A launch variable can place each elsewhere (DEPLOYMENT).
 
 **When the place is in doubt, nothing is guessed.** A server started without the launcher refuses to start (`AmbiguousDataRoot`) if the launch names an app root but no data root while `~/Ouroboros/data` is another folder that may hold my memory. The desktop app has no such check and uses the data root under its app root, even a new one. If the default folder for Projects, worktrees or deliverables is unclear, I get the error `WorkRootUnavailable` until one is named.
 
 **If the settings file exists but cannot be read at start,** the server shows its pages, says why, and begins no work, because no default is my human's choice. It saves nothing until somebody repairs the file, and works again after a restart. Without any file I start with default limits, no saved keys and no saved network password.
 
-A benchmark's server and the review of a contributor's change are bound to one state of the file (`OUROBOROS_SETTINGS_SHA256`): they refuse a changed one and never write settings.
+Some benchmark servers and the review of a contributor's change are bound to one state of the file (`OUROBOROS_SETTINGS_SHA256`): they refuse a changed one and never write settings.
 
 Code: `launch_roots.py` (folders), `config.py`, `settings_integrity.py` (the checked reading), `safety_config.py` (fills in a missing Safety level).
 
@@ -27,7 +27,7 @@ A value comes from the first of these that has one:
 
 **The rules of the deployment** (`OUROBOROS_DEPLOYMENT_POLICY`, DEPLOYMENT) are applied last, over all of these.
 
-Some keys never take a launch value, such as the model and rules of the Main chat, the routing rules, the second checker of Safety and `OUROBOROS_DESKTOP_KEEP_RUNNING`.
+Some keys never take a launch value, such as the model and rules of the Main chat, the routing rules, the second checker of Safety and `OUROBOROS_DESKTOP_KEEP_RUNNING`. For `OUROBOROS_SERVER_HOST` the launch comes before the file.
 
 **A saved blank** may be a choice or a leftover of an older version, so the kind of key decides. A saved `false` or `0` of a switch is a no and hides the launch; so does an empty list in a few keys, such as `OUROBOROS_SKILL_SOURCES`.
 
@@ -48,7 +48,7 @@ Some keys never take a launch value, such as the model and rules of the Main cha
 
 Rounds, lifetime and review cycles accept a positive whole number or `unlimited`, which removes this one limit and nothing else: money, deadlines, Stop and Panic still bind. An unreadable value reads as the old limit, for review cycles as 2.
 
-A saved placeholder of a masked key reads as empty. On Colab the notebook's options come first and are saved; without any choice the budget is 200 dollars.
+A saved placeholder of a masked key reads as empty. On Colab the notebook's options come first and are saved.
 
 Code: `config.py` (`settings_of_document`), `settings_scales.py`, `deployment_policy.py`, `review_cycles.py`, `upgrade_notices.py`, `secret_masking.py`, `review_pool_migration.py` (old reviewer seats, §11.4).
 
@@ -56,9 +56,9 @@ Code: `config.py` (`settings_of_document`), `settings_scales.py`, `deployment_po
 
 Settings shows for each key when a change counts, from now to after a restart.
 
-**A task keeps most of what it started with,** also when it is restored after a stop: its context mode, effort, review settings and catalog of helpers. Its lifetime and the silence before it draws attention follow Settings at once, so a shorter lifetime also ends running work. Before each model call the task reads again the routes that follow Settings, the keys, the prices and what may go to engines on other computers. So no later request uses a provider key that my human removed; the work goes on over a fallback, waits or ends. Skills and commands read their values from the file at that moment. But my GitHub tools keep the old token and repository until the next task, even if the token was removed.
+**A task keeps most of what it started with,** its context mode, effort, review settings and catalog of helpers; restored after a stop, it keeps the first two and reads the others anew. Its lifetime and the silence before it draws attention follow Settings at once, so a shorter lifetime can end running work. Before each model call the task reads again the routes that follow Settings, the keys, the prices and what may go to engines on other computers. So no later request uses a provider key that my human removed; the work goes on over a fallback, waits or ends. Skills, and commands that name a setting, read values from the file at that moment. My GitHub tools read the token at each call; without one they use the sign-in of `gh`.
 
-If the file becomes unreadable while the server runs, a new task uses the last values read, without provider keys and whatever else only the file holds. The named reviewers are then refused, never replaced by Main.
+If the file becomes unreadable while the server runs, a new task uses the last values read, without provider keys and whatever else only the file holds. The named reviewers are then as a rule refused, never replaced by Main.
 
 **Each room keeps its own** context mode, effort and switch for helpers. A new Project copies them from Main once, though as a rule not a Low that only the launch gave; a later change of Main moves no Project. If the switch for all rooms in Settings → Agents is off, no room can start a helper.
 
@@ -68,7 +68,7 @@ Code: `settings_scales.py` (`setting_effect`), `settings_integrity.py` (`TaskSet
 
 Every endpoint that saves settings uses one entry point, which locks the file, checks the edit and writes. I change ordinary settings through it too, under my own name and without extra rights (CLIENT_CONTRACT §9). A new writer is added to `tests/_shared.py::SETTINGS_WRITERS`.
 
-**What lands** is what the edit decides and what follows from it. A proposal or launch value that was only shown is not saved, because a saved value no longer follows a new access or launch. `unset` lets the launch or the default count again; secrets, Access, granting, the context mode, the levels of Safety and some others cannot be unset.
+**What lands** is what the edit decides and what follows from it. A proposal or launch value that was only shown is as a rule not saved, because a saved value no longer follows a new access or launch. `unset` lets the launch or the default count again; secrets, Access, granting, the context mode, the levels of Safety and some others cannot be unset.
 
 Before the write, the whole file is judged:
 
@@ -77,15 +77,15 @@ Before the write, the whole file is judged:
 - If calls of Main, of a role that follows it or of the Main chat would now go to an engine on another computer, my human has to confirm it first (CLIENT_CONTRACT §13).
 - A role that moves to another provider or engine loses, as a rule, the account and the window chosen for it.
 
-**Two edits at once.** An edit is bound to the file it was decided on. If the file has changed, the Settings page checks and saves once more; other endpoints as a rule answer 409 and save nothing. At the endpoint for the Safety level (`POST /api/owner/safety-mode`) the later of two edits wins.
+**Two edits at once.** The server binds an edit to the file it read; a client protects its earlier reading with `if_unchanged`. If the file has changed, the Settings page checks and saves once more; other endpoints as a rule answer 409 and save nothing. At the endpoint for the Safety level (`POST /api/owner/safety-mode`) the later of two edits wins.
 
-Many saves write an event to `events.jsonl`, never with the value of a secret. The file is written first, so a missing event does not prove that nobody chose a value. If a save did not come from the app's own page, Main as a rule gets a notice; Access, granting and effort changed through their own endpoints give none.
+Many saves write an event to `events.jsonl`, never with the value of a secret. The file is written first, so a missing event does not prove that nobody chose a value. If a save did not come from the app's own page, Main as a rule gets a notice; Access, granting, effort and routing rules changed through their own endpoints give none.
 
 Code: `gateway/owner_settings.py` (`_owner_update_settings`), `gateway/owner_authorship.py` (what lands), `remote_recipients.py`, `colab_bootstrap.py` (Colab saves its whole document).
 
 ### Values given at launch
 
-The installation also exports its settings to the processes it starts. The host keeps these copies apart from what the launch gave, so that Undo, `unset` and a restart can return to the launch's value. For secrets, Access, the trust in engines and a few others it cannot: once a saved value has replaced the launch's, clearing it brings the launch's back only when somebody launches the installation anew with the variable. A Restart from the app is not enough.
+The installation exports most settings to the processes it starts. The host keeps these copies apart from what the launch gave, so that Undo, `unset` and a restart can return to the launch's value. For secrets, Access, the trust in engines and a few others it cannot: once a saved value has replaced the launch's, clearing it surely brings the launch's back only when somebody launches anew with the variable; a Restart from the app only may.
 
 Code: `settings_launch_inputs.py`, `config.py`.
 
@@ -103,8 +103,8 @@ API connections (`OUROBOROS_CONNECTIONS`), MCP servers (`MCP_SERVERS`) and engin
 | The edit | What is saved |
 |---|---|
 | with the token of the list it was made on (`if_unchanged`) | own rows and choices apart, so later launch rows still appear; but whole, if the list was saved whole or never held a launch row |
-| without the token | the list as sent, whole. With launch rows in force, a missing secret or an empty list gives 409; only an empty list of engines is saved and shuts out the launch's |
-| changes more on a launch row than a choice | the row as my human's own; without its credentials 409 (`launch_rows_changed`) |
+| without the token | the list as sent, whole. With launch rows in force, a masked secret or an empty list gives 409; only an empty list of engines is saved and shuts out the launch's |
+| changes more on a launch row than a choice | the row as my human's own; with masked credentials 409 (`launch_rows_changed`) |
 | changes a launch row of an engine, even only to off | the whole row as my human's own |
 | removes or replaces a launch row | its exclusion |
 | removes an own row | nothing new; a launch row it replaced stays out until `unset` |
@@ -118,7 +118,7 @@ API connections (`OUROBOROS_CONNECTIONS`), MCP servers (`MCP_SERVERS`) and engin
 
 So a right given to one server does not pass to another that takes its place. An older version knows neither these choices nor chosen blanks, so after a return to it the launch counts again.
 
-Outside Cyber Pro (§6.1) my editing tools leave `settings.json` alone. A command I run can still change it: the result then says `OWNER_SETTINGS_CHANGED`, and nothing is undone. The change may be my human's save, so I look before I put anything back.
+Outside Cyber Pro (§6.1) my editing tools leave `settings.json` alone. A command I run can still change it: the result then usually says `OWNER_SETTINGS_CHANGED`, and nothing is undone. The change may be my human's save, so I look before I put anything back.
 
 Code: `settings_launch_inputs.py` (`row_binding`); CLIENT_CONTRACT §§9 and 11; PERSISTENCE §1.
 
@@ -126,13 +126,13 @@ Code: `settings_launch_inputs.py` (`row_binding`); CLIENT_CONTRACT §§9 and 11;
 
 A model id names its route: `kind::model` and `kind@default::model` use the built-in key, any other `kind@name::model` a row of `OUROBOROS_CONNECTIONS`. The kinds are `openrouter`, `openai`, `anthropic`, `deepseek`, `zai`, `minimax`, `aimlapi`, `cloudru`, `gigachat` and `openai-compatible`. `claudexor::source=model` goes to the subscription engine (§6.9). An id without `::`, or with a mistyped kind, goes to OpenRouter as written.
 
-If the row is missing or off, the call ends as `connection_unavailable` before anything is sent. No other key steps in, because that would change who pays; fallbacks my human set are another matter (§6.2).
+If the row is missing or off, the call ends as `connection_unavailable` before anything is sent. No other key steps in, because that would change who pays; fallbacks my human set are another matter (§6.2), and memory drafts and translation can move to Main.
 
-An id such as `deepseek/…` belongs to OpenRouter. The host reads it as the direct route only for Main, Light and the fallbacks, and only if that provider is the only direct one, its built-in key works, and there is no OpenRouter or ordinary compatible key.
+An id such as `deepseek/…` belongs to OpenRouter. The host reads it as the direct route only for Main, Light and the fallbacks, and only if that provider is the only direct one, its built-in key works, and there is no OpenRouter key and no ordinary compatible server.
 
 **OpenRouter.** The headers with my app's name go only to `https://openrouter.ai`; OpenCode Go and the Kimi membership get the name as `User-Agent`. A fork sets its own name and gateway in `openrouter_attribution.py`, but not `PUBLIC_OPENROUTER_BASE_URL`, which named keys use.
 
-**Compatible keys with a profile** are tied to one plan's address: `qwencloud` (one region), `kimi-code` (the membership), `kimi-payg` (paid by use) and `hopscotch`. A call to another address, without a key or with an unknown profile is refused before it is sent. No call with such a key follows a redirect. A changed address or profile needs the key typed again, else 409. A version that does not know the profile cannot save a list with such a row, so such a key is removed before a return to it. Without a manual tariff the price of QwenCloud, `kimi-payg` and Hopscotch is unknown when the reply names none.
+**Compatible keys with a profile** are tied to one plan's address: `qwencloud` (one region), `kimi-code` (the membership), `kimi-payg` (paid by use) and `hopscotch`. A call to another address, without a key or with an unknown profile is refused before it is sent. No call with such a key follows a redirect. A changed address or profile needs the key typed again; a masked one gives 409. A version that does not know the profile cannot save a list with such a row, so my human removes such a key before returning to it. Without a manual tariff the price of QwenCloud, `kimi-payg` and Hopscotch is unknown when the reply names none.
 
 Code: `provider_models.py` (`parse_model_route`), `llm_routing.py`, `openrouter_attribution.py`, `compatible_profiles.py`, `qwencloud.py`, `net_transport.py`.
 
@@ -147,7 +147,7 @@ Where a provider has fewer levels of effort, mine is translated and the usage ro
 - **OpenCode Go** is recognised by its exact address. Only `usage.cost` is money; without it the price is unknown, and a manual tariff has no effect.
 - **QwenCloud:** `insufficient_quota` means requests come too fast; `Arrearage` and `PostpaidBillOverdue` mean missing money.
 - **Hopscotch** refuses its own keys a cache mark of one hour, so my marks last at most five minutes there.
-- **Kimi:** a key of one plan fails on the other. The membership reports neither price nor what is left, a manual tariff has no effect, and while its window is spent the host retries nothing on this key by itself. As Main it also carries every role that follows Main, background work included, though Kimi's terms cover personal interactive use only. The card says so, and my human decides.
+- **Kimi:** a key of one plan fails on the other. The membership reports neither price nor what is left, a manual tariff has no effect, and while its window is spent the host retries nothing on this key by itself. As Main it also carries every role that follows Main, background work included, though Kimi's terms cover personal interactive use only; my human decides.
 
 **Reasoning that has to come back.** The Kimi plans and direct Z.ai get the reasoning of an earlier reply back only at the address, connection, model and key it came from. That of DeepSeek and MiniMax may go to any key of the same provider.
 
@@ -155,7 +155,7 @@ Code: `provider_models.py` (effort, addresses), `llm_gigachat.py`, `credential_r
 
 ### Ollama and other private servers
 
-Ollama's compatible `/v1` can drop the beginning of a long conversation without an error. So the host asks a server at a private address which program it is, and talks to Ollama through its own `/api/chat` with this cutting turned off. Versions below 0.12.6 are refused. An Ollama at a public address is not recognised and keeps the risk.
+Ollama's compatible `/v1` can drop the beginning of a long conversation without an error. So the host asks a server at a private address which program it is, and talks to Ollama through its own `/api/chat` with this cutting turned off. Versions below 0.12.6 are refused. An Ollama at a public address or name is not recognised and keeps the risk.
 
 A private server that does not say what it is gets a request only with my human's consent, unless an update recorded that this connection and address had already answered. Tailscale addresses need none.
 
@@ -175,6 +175,6 @@ Code: `local_role_order.py`, `loop_routes.py` (`catalogue_optional`), `extension
 
 The window of the built-in model is what its server was started with. A larger request is refused and never cut, because silent trimming would lose instructions or history.
 
-This model usually returns text, so the host reads tool calls from it in two notations, Qwen's and Gemma 4's. A model with another notation, such as Mistral's, can call tools only if the server returns the calls as fields. Calls must be whole and end the reply; if the notation is broken or words follow, the reply as a rule stays text and no call runs. An example at the very end can become a real call if the host misses that it is quoted.
+This model usually returns text, so the host reads tool calls from it in two notations, Qwen's and Gemma 4's. With another notation it can call tools only if the server returns them as fields. Calls must be whole and end the reply; if the notation is broken or words follow, the reply as a rule stays text and no call runs. An example at the very end can become a real call if the host misses that it is quoted.
 
 Code: `llm_local.py`, `local_reply_grammar.py` (its rule is held by `tests/test_local_tool_parsing.py`), `tool_discovery.py` (types of arguments), `local_model_server.py`.

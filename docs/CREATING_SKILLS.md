@@ -829,7 +829,8 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 
 What a server sends as `instructions` stands in a request only up to the first blank line after
 a finished sentence, unless the person has the server's schemas ready from the start. The rest
-reaches the mind with the schemas or the first answer, so begin with the rule that changes a call.
+reaches the mind with the schemas or the first answer, if the request has room for it, so begin with
+the rule that changes a call.
 
 - `id` (required) names every tool as `mcp_<id>__<tool>`. Use up to 24 lowercase
   letters and digits joined by single underscores.
@@ -2423,7 +2424,8 @@ Companion framing and call doors: `CLIENT_CONTRACT.md`, “Live Conversation”.
 ```python
 def register(api):
     # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. Unpinned extension tools
-    # appear in Block B `## Connections` with full descriptions and are callable from round one via
+    # appear in Block B `## Connections` with full descriptions (a small window that needs the room for memory
+    # shows their names) and are callable from round one via
     # call_tool(name, arguments); enable_tools("<skill name>") returns their full schemas in text
     # without changing the request's tools array (owners may pin a skill via OUROBOROS_STANDING_TOOLS).
     api.register_tool(
@@ -2839,15 +2841,13 @@ host cannot inspect their opaque document. The owner may give any card a
 height of their own, taller or shorter than its content: the frame is then
 exactly that tall and your document scrolls inside it when it needs to (the host
 releases its vertical overflow there), so keep useful controls reachable in a
-shorter or taller viewport. The parent owns iframe removal and
-the module bootstrap rejects pending fetch promises and errors open body streams
-on disposal, so module
-code must not invent a second resize, vertical-scrolling, or teardown protocol:
-the host-owned dispose → acknowledgement handshake described under "Launch
-policy" below is the teardown protocol, and `window.__ouroWidgetOnDispose(fn)`
-is the only hook into it.
-These geometry keys are valid only for framed `iframe` and `module` renders;
-declarative renders remain content-driven and reject them.
+shorter or taller viewport. The parent owns iframe removal; on
+disposal the bootstrap rejects pending fetch promises and errors open body
+streams. Module code must not invent a second resize, vertical-scrolling, or
+teardown protocol: `window.__ouroWidgetOnDispose(fn)` is the only hook into the
+host's dispose handshake ("Launch policy" below).
+These geometry keys are valid only for `iframe` and `module` renders; declarative
+ones are content-driven and reject them.
 
 Any render kind may add `span`: `1` (the default) or `2`, the card's default
 column span on the Widgets masonry (`grid_span` is read as an alias; a larger
@@ -2866,17 +2866,16 @@ box sized as a share of the viewport (60vh, `max-height: 70vh`) shrinks with the
 frame until its content stops it. A layout that should fill an area, or a share
 of one, can declare `height`.
 
-For auto-height module CSS, prefer one owner of padding and box geometry between
-`body` and `#root`, and choose `border-box` deliberately. Nested percentage
+In auto-height module CSS, give padding and box geometry one owner, `body` or
+`#root`, and choose `border-box` deliberately. Nested percentage
 `min-height`/padding owners, especially with `overflow-x: hidden`, can compute
 `overflow-y: auto` and feed scrollbar width back into wrapping; such CSS stays
-supported. For auto-height modules, the host bootstrap suppresses only
-document-viewport `overflow-y` below the ceiling and releases it at the ceiling;
-horizontal overflow stays the author's. The bootstrap re-measures after a
-`ResizeObserver` notice, never inside its delivery, where a layout write can
+supported. The host bootstrap suppresses only document-viewport `overflow-y`,
+until the ceiling; horizontal overflow stays the author's. It re-measures after
+a `ResizeObserver` notice, never inside its delivery, where a layout write can
 leave a change undelivered and the loop error would reach the fault channel as
-a widget script error (WebKit: `Script error.`); an author observer that writes
-layout in its own callback can raise the same error.
+a widget script error (WebKit: `Script error.`), as an author observer that
+writes layout in its own callback can.
 
 #### The in-frame bridge (`window.OuroborosWidget`)
 
@@ -2889,30 +2888,25 @@ loads of its own declared files, are the exceptions — "What the frame may do"
 below). The bridge exposes:
 
 - **`OuroborosWidget.fetch(url, init)`** (also installed as the frame's
-  `fetch`). `url` must resolve under `/api/extensions/<skill>/...`, or, for an
-  ESM widget, be a GET/HEAD of one of its declared files (a relative `url`
-  resolves against the mount's file lease, the document base); anything
-  else — another skill's prefix, a host API, another mount's files, an off-origin
-  URL — rejects with `module widget fetch outside extension route prefix`. The
-  parent sends a route request with the owner's session and a declared-file
-  read with `credentials: "omit"`, and refuses to follow a redirect — the
-  prefix is checked once, before the request, and a followed hop would carry
-  your request and the owner's session wherever it pointed — so a route that
-  answers with a redirect rejects instead of being followed; it streams the
-  answer back, so you get a
-  real `Response`: `status`, `statusText`, **every** response header, and a
-  body that is binary by default. Each next chunk is read only when your
-  consumer requests it — `.text()`, `.json()`, `.arrayBuffer()`,
-  `.blob()` and incremental `body.getReader()` reads all work. Server-sent
-  events are a plain streaming `GET` with `Accept: text/event-stream` read
-  through `body.getReader()` (there is no `EventSource` polyfill); NDJSON works
-  the same way. `HEAD` and 204/205/304 answers carry a `null` body.
-  `init.method`, `init.headers` and `init.body` (string, `ArrayBuffer`, typed
-  array or `Blob`) pass through. There is **no default timeout**: a request or
-  stream lives until it ends, until you abort it, or until the frame is
-  disposed. `init.signal` (an `AbortController`) or cancelling the body stream
-  aborts the parent's request; the optional `init.timeoutMs` is an author-side
-  bound that aborts it for you (the read fails with
+  `fetch`). `url` must resolve under `/api/extensions/<skill>/...` or, in an ESM
+  widget, name one of its declared files for GET/HEAD (a relative `url` resolves
+  against the document base, the mount's file lease). Anything else — another
+  skill's prefix, a host API, another mount's files, an off-origin URL — rejects
+  with `module widget fetch outside extension route prefix`. A route request
+  carries the owner's session, a declared-file read none (`credentials: "omit"`).
+  A redirect is never followed, it rejects: the prefix is checked once, and the
+  next hop could take your request and the session anywhere. The answer streams
+  back as a real `Response`: `status`, `statusText`, **every** response header
+  and a body that is binary by default, each chunk read only when your consumer
+  asks for it, so `.text()`, `.json()`, `.arrayBuffer()`, `.blob()` and
+  `body.getReader()` all work. Server-sent events are a streaming `GET` with
+  `Accept: text/event-stream` read through `body.getReader()` (there is no
+  `EventSource` polyfill); NDJSON works the same way. `HEAD` and 204/205/304
+  answers carry a `null` body. `init.method`, `init.headers` and `init.body`
+  (string, `ArrayBuffer`, typed array or `Blob`) pass through. There is **no
+  default timeout**: a request or stream lives until it ends, the frame is
+  disposed or you abort it (`init.signal`, or cancelling the body stream). The
+  optional `init.timeoutMs` aborts it for you (the read fails with
   `widget request timed out`).
 - **`OuroborosWidget.resourceUrl(url)`** (classic widgets) returns the URL your
   frame's own elements load a route through: this mount's route lease,
@@ -2926,43 +2920,34 @@ below). The bridge exposes:
   `api.send_ws_message(type, data)` — `type` is the short name you passed; the
   host strips its own namespace prefix. The first listener subscribes the frame,
   the last unsubscribe stops delivery, and other skills' events never reach it.
-
-- **`OuroborosWidget.onTheme(callback)`** is an optional resolved-palette
-  subscription for module widgets. The callback receives `light` or `dark`
-  through the parent bridge; `onTheme` returns an unsubscribe function.
-  The module applies the value itself, commonly with
-  `document.documentElement.dataset.theme = theme`; the host never injects CSS,
-  changes the child DOM or forces a remount. The first callback receives the
-  resolved value embedded in the frame's initial document, later changes arrive
-  on authenticated bridge messages derived from the host's `ouro:theme-changed`
-  event, and disposal releases the parent subscription. The first listener
-  normally sees the injected bootstrap value immediately, then the parent
-  confirms the current value asynchronously; after a prior unsubscribe, the
-  next listener waits for that confirmation instead of using stale bootstrap.
-  A route
-  page gets the bridge by loading it ("What the frame may do" below). A module declaration may record
-  `render.appearance: host | independent | fixed` for author/reviewer intent:
-  `host` opts into the resolved bridge, `independent` leaves palette choice to
-  the author, and `fixed` names an intentionally stable visual world;
-  the declaration does not gate legacy modules or prove that the source repaints.
-  `appearance` is valid only inside a `kind: module` render; adding it to an
-  iframe or declarative render is a registration error rather than a theme claim.
+- **`OuroborosWidget.input`** is the object a card in a message opens
+  ("Your widget inside Ouroboros's messages" below).
+- **`OuroborosWidget.onTheme(callback)`** gives the callback the host's resolved
+  palette, `light` or `dark`, first and at every change, and returns an
+  unsubscribe function. The first value is normally the one embedded in the
+  frame's document, which the host then confirms; a listener added after the
+  last one left waits for that confirmation. Apply it yourself, commonly with
+  `document.documentElement.dataset.theme = theme`: the host never injects CSS,
+  changes the child DOM or forces a remount. A module may declare
+  `render.appearance: host | independent | fixed` to tell reviewers its intent:
+  `host` follows this palette, `independent` leaves the palette to the author
+  and `fixed` names an intentionally stable visual world. The declaration gates
+  nothing and does not prove that the source repaints; outside a `kind: module`
+  render it is a registration error.
   The frame inherits the page's colour scheme; a document whose own scheme
   differs gets the browser's opaque canvas of that scheme (white around narrow
   content on the dark theme, which keeps an unstyled page readable). A module that
   paints its own dark palette on a transparent page declares `color-scheme: dark`
   on its root while it is dark; the host changes neither.
-
 - **`OuroborosWidget.download(name, source)`** saves an existing `Blob`, a
   `data:` URL, a URL under this skill's extension route prefix or an ESM
-  widget's declared file. It resolves to the host's delivery result or rejects
-  with a visible error. In the desktop app it uses the same native Downloads
-  owner as other file controls; in a browser success means the download was
+  widget's declared file, and resolves to the host's delivery result or rejects
+  with a visible error. In a module widget an ordinary `<a download>` to one of
+  these or to a Blob URL the frame made does the same. The desktop app saves with
+  its native Downloads owner; in a browser success means the download was
   started, not that disk writing was confirmed. A declared file is saved as its
   captured bytes (the 32 MiB set bounds it); pass large backend files as route
-  URLs so the host does not turn an HTTP stream into a Blob. Ordinary
-  `<a download>` controls using these URLs, `data:` URLs or frame-created Blob
-  URLs use this same path.
+  URLs so the host does not turn an HTTP stream into a Blob.
 
 Out-of-process routes execute standard Starlette responses in the child and
 stream their ordered headers and body to the host, including `FileResponse`
@@ -3021,13 +3006,9 @@ closed. The classic capabilities below are verified on Chromium and WebKit throu
   "Assets" below, including the CORS rule for fonts.
 - **Clipboard write** (`navigator.clipboard.writeText`) from a user click; the
   clipboard is never readable from the frame.
-- **Downloads**: module widgets use `OuroborosWidget.download` or ordinary
-  `<a download>` controls for their own route files, declared ESM files, data
-  URLs and frame-created Blobs; the existing host save path supports both the
-  desktop app and browsers.
-  A `kind: iframe` route page gets the same native Downloads handoff through
-  `OuroborosWidget.download` once it loads the bridge; its own `<a download>`
-  clicks are left to the embedding engine.
+- **Downloads**: `OuroborosWidget.download` and `<a download>` (above). A
+  `kind: iframe` route page has the first once it loads the bridge; its own
+  `<a download>` clicks are left to the embedding engine.
 - **Links to other sites**: in a module widget an ordinary `<a href>` to an
   `http:`, `https:` or `mailto:` address and `window.open(url)` open it outside
   the app; `OuroborosWidget.openExternal(url)` does the same, also in a route
@@ -3062,8 +3043,8 @@ bridge, admitted by your own policy (a nonce, or `'self'`):
 
 It gives the page `OuroborosWidget.fetch` (any method, headers and body, to
 your own routes, with the owner's session, streamed back), `onEvent`, `onTheme`,
-`download`, `openExternal`, `resourceUrl` and `ready` (resolves once the host
-accepted the page). A relative `url` resolves against your page. It changes
+`download`, `openExternal`, `resourceUrl`, `input` and `ready` (resolves once
+the host accepted the page). A relative `url` resolves against your page. It changes
 nothing else: your page's own `fetch`, links, popups and error handling stay
 yours, and media stay native under the lease. The host hears the page only on a
 channel its own document opened, proven by the lease in its URL: a page your
@@ -3073,40 +3054,37 @@ its origin is opaque, the page's own `fetch` calls are cross-origin: a route it
 reads that way must answer with `Access-Control-Allow-Origin: *` (or be
 requested with `mode: "no-cors"` for a fire-and-forget opaque response).
 
-What the module frame does not give you, by design: a scriptable network (`connect-src` is
-closed — use `OuroborosWidget.fetch`), `eval`/`new Function` (there is no
+What the module frame does not give you, by design: a scriptable network (use
+`OuroborosWidget.fetch`), `eval`/`new Function` (there is no
 `'unsafe-eval'`; WebAssembly is the sanctioned compiled-code path), and any
 load from another skill's prefix or a foreign origin (the document policy
 refuses it and dispatches a `securitypolicyviolation` event you can observe).
 
 #### Launch policy (`render.start`)
 
-A widget card declares how it starts with `render.start`. The validator in
-`ouroboros/extension_ui_validation.py` (`WIDGET_START_MODES`) is the single
-source of truth for the allowed values and fills the default into the stored
-declaration, so every framed or declarative widget tab carries an explicit value
-(a tab without a render has nothing to launch):
+A widget card declares how it starts with `render.start`. `WIDGET_START_MODES` in
+`ouroboros/extension_ui_validation.py` owns the allowed values, and the validator
+there writes the default into the stored declaration (a tab without a render has
+nothing to launch):
 
 | `start` | Behaviour | Default for |
 |---|---|---|
 | `auto` | Starts when the Widgets page is shown; leaving the page stops it. For cheap instruments (a quota gauge, a status board). | `declarative` — the only value it accepts: the host draws it, there is nothing to start |
-| `manual` | The card shows the title, icon, and a Start button; the program runs only after the owner presses Start. Leaving the page is an ordered Stop: for `kind: module` (and a route page that loaded `/api/widget-bridge.js`) the host sends the dispose message and gives the widget up to one second to save before the frame is removed; a route page without the bridge is removed at once. | `module`, `iframe` |
+| `manual` | The card shows the title, icon, and a Start button; the program runs only after the owner presses Start. Leaving the page is an ordered Stop (the handshake below). | `module`, `iframe` |
 | `retain` | "Keep running": starts on the first Widgets visit like `auto` and keeps running while the owner is on other pages; the card's status reads "Keeps running". It stops on the owner's Stop, on skill disable / unload / delete (also while Widgets is hidden), when the window reloads, and when Ouroboros closes. A server reconnect with the same served code keeps the frame when the skill is live again with the same revision; a changed revision stops it in order and starts it again. An `entry_type: "module"` widget also restarts on a new publication of the same bytes, because its file lease ends with the old one. | — |
 
 Rules every module author follows:
 
 - **`icon` is one glyph** — an emoji or a symbol character — shown beside the
   title on a stopped card's facade. An identifier-like name (`cloud`,
-  `gamepad`, the `extension` default) is not a glyph: the host has no named-icon
-  set, does not render the word, and shows its own widgets glyph instead.
+  `gamepad`, the `extension` default) is not a glyph: the host shows its own
+  widgets glyph instead.
 - **Declare `start` explicitly for a heavy program.** A game, emulator, or
   simulation that should not run all the time is `manual`; only a program that
   genuinely must keep running while the owner is elsewhere — and that stays
   cheap while hidden — is `retain`. Omitting the key gives a framed widget
-  `manual`. An existing `module` or `iframe` widget whose declaration omits
-  `start` therefore now renders as a stopped facade with a Start button until
-  either the author republishes it with `start: "auto"` or the owner selects
-  Auto in the card's menu.
+  `manual`: a stopped facade with a Start button until you republish it with
+  `start: "auto"` or the owner selects Auto in the card's menu.
 - **The owner always wins, and Stop always wins.** The owner can change any
   card's mode from the card; that choice is stored in
   `ui_preferences.widget_start_mode` (`"<skill>:<tab_id>"` → mode) and
@@ -3126,18 +3104,14 @@ Rules every module author follows:
   frame like an editor tab (VS Code's `getState`/`setState` model): autosave
   through your own `/api/extensions/<skill>/...` routes while running, and
   register `window.__ouroWidgetOnDispose(fn)` — the hook may be async — to
-  flush what is left. Register with the function; never assign over it. The
-  declared handshake is the teardown protocol: the host posts the dispose
-  message, your hooks run and may finish bridged requests within one second,
-  the bootstrap acknowledges, and only then is the frame removed. `localStorage`
+  flush what is left. Register with the function; never assign over it. On a
+  stop your hooks may finish bridged requests within one second, and only then is
+  the frame removed. `localStorage`
   and cookies throw in the opaque origin; never keep state only in the frame.
-- **`retain` is not a daemon.** It never survives Ouroboros closing: closing the
-  app ends every widget together with every other Ouroboros process, and a page
-  reload ends every widget too — a frame cannot outlive the page that hosts it.
-  Retained instances are per browser client, not a singleton
-  — a second window or device runs a second instance. A program that must be a
-  singleton, be supervised, or be independent of any window is a
-  `companion_process`, not a widget.
+- **`retain` is not a daemon.** A frame cannot outlive the page that hosts it:
+  a reload or closing Ouroboros ends every widget, and a second window or device
+  runs a second instance. A program that must be a singleton, be supervised, or
+  be independent of any window is a `companion_process`, not a widget.
 - **Hidden pages are throttled by the browser, not by the host.** While the
   page or the widgets view is hidden, Chromium-based browsers and the Windows
   shell (WebView2) pause a kept frame's animation frames, and the macOS shell
@@ -3148,25 +3122,12 @@ Rules every module author follows:
   browser code themselves. Showing Widgets, showing Costs for a card placed there,
   or adding a card to either page while it is open can start it under its launch policy.
 
-What the host does today: all three policies are honoured — an `auto` card
-mounts when Widgets is shown and stops when the owner leaves, a `manual` card
-waits behind its Start button, and a `retain` card starts on the first visit
-and stays mounted while the owner is elsewhere with a "Keeps running" status
-until Stop, the skill leaving the live list (even while Widgets is hidden) or
-the window going away; the owner's
-per-card override wins over your declaration; and the dispose →
-acknowledgement handshake is live for `kind: module`: your
-`__ouroWidgetOnDispose` hooks may be async and may use the fetch bridge, and
-the parent gives them up to one second before it removes the frame — on Stop,
-on leaving the page, and when your skill's revision changes while the card
-runs (the old frame flushes first, then the fresh card mounts). A route page
-gets the same handshake once it loads the bridge; without it, it is removed at once. Autosave while running plus the one-second flush
-is still the whole durable path — nothing survives a reload or Ouroboros
-closing, kept-running cards included. When the owner disables your skill while
-its widget runs, the dispose hook still runs, but the server unregisters the
-skill's routes before the lifecycle event reaches the page, so a bridged
-request to your own route from that hook may already answer 409 — autosave
-while running remains the durable path.
+The handshake runs on Stop, on leaving the page and when your skill's revision
+changes while the card runs (the old frame flushes first, then the new one
+mounts). A route page gets it once it loads `/api/widget-bridge.js`; without the
+bridge it is removed at once. When the owner disables your skill, the hook still runs, but the server
+has already unregistered its routes, so a request to one of them may answer 409:
+only what was saved while running is safe.
 
 #### WebAssembly (`.wasm`) in the payload
 
@@ -3183,9 +3144,8 @@ remain hard review blockers. Reviewers judge the JavaScript that instantiates th
 and the module's provenance instead of its bytes.
 
 Ship and load it through your own route: register a route that returns the
-module bytes with a Starlette `Response` or `FileResponse`. The same response
-runs in an isolated child for dependency-bearing skills and streams without the
-old serialized-result body cap. Then in the widget:
+module bytes with a Starlette `Response` or `FileResponse`; an isolated child
+streams it too. Then in the widget:
 
 ```js
 const bytes = await (await OuroborosWidget.fetch('/api/extensions/<skill>/core.wasm')).arrayBuffer();
@@ -3201,11 +3161,9 @@ may instead declare them in `assets` (below). The frame CSP admits this with `'w
 
 #### Assets: fonts, audio, video, images
 
-For classic widgets, assets travel the same way as WebAssembly: your own routes serve them (`register_route` returning a standard
-response, streamed from an isolated child when required), the
+For classic widgets, assets travel the same way as WebAssembly: your own routes serve them, the
 widget references them by `/api/extensions/<skill>/...` URL, and review
-sees each non-text asset as a content-hash-bound descriptor. The module
-endpoint stays JavaScript-only. Installs from sources and ClawHub archives
+sees each non-text asset as a content-hash-bound descriptor. Installs from sources and ClawHub archives
 admit inert assets such as `.png .jpg .jpeg .gif .webp .svg`, `.mp3 .ogg .wav`,
 `.mp4 .webm`, `.woff .woff2 .ttf .otf` and `.wasm`, and refuse loadable binaries
 outside Cyber Pro; a credential-like name such as `.env` refuses nothing. Both are capped at 8 MiB per
@@ -3213,10 +3171,9 @@ file, 50 MiB in total and 200 files (`ouroboros/marketplace/fetcher.py`). A larg
 — a v86 disk image of several megabytes and up — does not fit a package: have
 the installer fetch it through an exact `download` spec and serve it from
 `<skill_dir>/.ouroboros_env/resources/` (`skill_dir` comes from
-`api.get_runtime_info()`). The existing runtime-download path into the skill
-state directory remains available for dynamic data. Declared automatic
-dependencies select the existing process executor; persistent subscriptions
-and long-lived work still use the documented companion facilities.
+`api.get_runtime_info()`). Dynamic data may be downloaded into the skill state
+directory. Declared automatic dependencies select the process executor;
+persistent subscriptions and long-lived work use the companion facilities.
 Locally installed skills have no per-file cap; the review pack budget is the
 only bound. A classic frame's elements load your routes natively through the
 mount's **route lease**: `img.src = OuroborosWidget.resourceUrl('logo.png')`,
@@ -3280,8 +3237,8 @@ traversal, excluded dependency/cache files and missing files refuse loading.
 Accepted suffixes are `.js .mjs .css .json .txt .wasm .bin`,
 `.png .jpg .jpeg .gif .webp .avif .svg .ico`, `.woff .woff2 .ttf .otf`,
 `.mp3 .wav .ogg .mp4 .webm`. Text formats must be UTF-8. HTML applications and
-native worker graphs are outside this contract; larger runtime downloads
-continue to use the existing extension routes.
+native worker graphs are outside this contract; larger runtime downloads use
+the extension routes.
 
 The host captures these exact reviewed bytes at publication, in both in-process
 and isolated-dependency loading. Native static imports, re-exports, valid
@@ -3289,14 +3246,14 @@ cycles and computed or delayed `import()` resolve normally within that set.
 For module-relative resources use `new URL('../images/logo.png', import.meta.url)`.
 The document base is the captured skill root: `<link href="style.css">`, CSS
 `@import`, CSS-relative `url()`, images and fonts work without bundling.
-`fetch('./data.bin')` resolves from that document base through the existing
-parent bridge; `fetch(new URL(..., import.meta.url))` is module-relative.
-Explicit `/api/extensions/<skill>/...` requests retain their existing bridge.
+`fetch('./data.bin')` resolves from that document base through the parent
+bridge; `fetch(new URL(..., import.meta.url))` is module-relative. Explicit
+`/api/extensions/<skill>/...` requests use the same bridge.
 
 Each open widget receives a temporary read URL for only its declared files.
 The frame can see and share it; anyone holding it can read those bytes while
 valid. It grants no session, settings, chats, other skill or control-API access.
-HTTP exposes the URL in transit; HTTPS protects transport. The parent renews
+HTTP exposes the URL in transit; HTTPS protects it. The parent renews
 its 120-second lease every 40 seconds. Stop/disposal, unload/reload, disable,
 authority withdrawal, logout and password changes end access. A lost cleanup
 request or a crashed/disconnected tab leaves at most 120 seconds after the last
@@ -3310,11 +3267,11 @@ credentialless CORS from the opaque origin. The host's access/fault logs redact
 the lease URL; a reverse proxy must redact its own access logs. Host implementers:
 [`WIDGET_HOST_PROTOCOL.md`](WIDGET_HOST_PROTOCOL.md).
 
-Classic widgets retain the existing `/api/extensions/<skill>/module/...`
-endpoint and inline entry semantics. It captures reviewed UTF-8 `.js`/`.mjs`
-files outside dependency/cache and dot-prefixed paths. Direct sibling loads
-still depend on network authentication; opting into the contract above gives
-ordinary modules and resources the same loader on local and network installs.
+Classic widgets keep the `/api/extensions/<skill>/module/...` endpoint and the
+inline entry. It captures reviewed UTF-8 `.js`/`.mjs` files outside
+dependency/cache and dot-prefixed paths. Direct sibling loads depend on network
+authentication; the contract above loads modules and resources the same way on
+local and network installs.
 GET/HEAD for `manifest`, `module/...`, `ui/<revision>/...` and `settings_section`
 under the extension prefix are host-owned and shadow skill routes there;
 POST dispatch is unaffected.
@@ -3323,8 +3280,6 @@ For everything else, prefer declarative components (`form`, `action`, `poll`,
 `subscription`, `stream`, `table`, `chart`, `markdown`, `json`, `kv`, `status`,
 `tabs`, `progress`, media/file/gallery, map/calendar/kanban, `group`, `metric`,
 and `callout`). They handle XSS, CSRF, and lifecycle automatically.
-`subscription.render` is transitively passive and may contain display children
-only; never nest interactive or mutating lifecycle components anywhere below it.
 
 ### Widget composition rules
 
@@ -3335,15 +3290,13 @@ explicit `id` when it needs a durable author-facing identity; otherwise the host
 uses its stable tree path. Never rely on a top-level array index for lifecycle
 identity.
 
-Nested composition still has one strict passive boundary:
-`subscription.render` cannot contain `form`, `action`, `poll`, `stream`, another
-`subscription`, or mutating `kanban`, even through nested groups or tabs. One
-widget-level disposer owns timers, streams, abort controllers, charts, and
-snapshots, and inactive tabs do not restart lifecycle work. Job widgets keep
-their `job_id` across bounded retryable transport/server failures and request
-timeouts; explicit terminal states clear it. Skill declarations cannot supply
-arbitrary HTML/JavaScript/CSS, raw chart options, colors, selectors, or
-cross-widget bindings.
+`subscription.render` only displays: it cannot contain `form`, `action`, `poll`,
+`stream`, another `subscription`, or mutating `kanban`, even through nested
+groups or tabs. One widget-level disposer owns timers, streams, abort controllers,
+charts, and snapshots, and inactive tabs do not restart lifecycle work (jobs:
+"Async job error contract" below). Skill declarations cannot supply arbitrary
+HTML/JavaScript/CSS, raw chart options, colors, selectors, or cross-widget
+bindings.
 
 The additive schema-v1 composition components are intentionally small:
 
@@ -3361,20 +3314,86 @@ unknown/non-finite values as `null`, use `spanGaps=false`, and expose an ARIA
 label plus an expandable same-data semantic table (also the Chart.js fallback).
 Kanban drag/drop (a column takes only its own board's card, never a file or
 text) and the native `Move to` control call the same `on_move` route with
-`{card_id, column_id}` and share busy/error state. A `status` component can
-also observe `refreshing`: a background poll refetch that already has
-data keeps the content and shows a thin indicator instead of a loading swap —
-your declared `loading` label is reused unless you declare a `refreshing` one.
+`{card_id, column_id}` and share busy/error state. A background poll refetch
+over existing data keeps the content, and a `status` component shows it as
+`refreshing`, a thin indicator with your `loading` label unless you declare a
+`refreshing` one.
 
 ### Your widget inside Ouroboros's messages
 
-Ouroboros can show an installed skill's widget inline in its own chat message
-with `show_card(widget={skill, tab_id, input?})`. Only a live tab qualifies (the
-tool refuses a disabled, unreviewed or unloaded skill and names the live tabs),
-and the card refers to the widget instead of copying it: the chat draws the tab
-`GET /api/widgets` lists for that skill, so a later disable or upgrade applies
-there too. Nothing extra is declared for this; keep the widget usable at a
-compact height, since a message gives it less room than the Widgets page.
+Ouroboros can show an installed skill's widget in its own chat message with
+`show_card(widget={skill, tab_id, input?})`. Only a live tab qualifies (the tool
+refuses a disabled, unreviewed or unloaded skill and names the live tabs), and
+the card refers to the tab instead of copying it, so a later disable or upgrade
+applies there too. Keep the widget usable at a compact height. A module's
+auto-height frame there counts `body`'s padding but not its margin, so set
+`margin: 0`, or its last lines are cut.
+
+`input` is an object saying what this card is about, such as
+`{"exhibit": 7, "version": 3}`. Your SKILL.md names its fields, the kind of
+value each takes and the tool whose answer gives it, because Ouroboros fills them
+from that text. An id or version that can exceed 2^53-1 must be a string: a
+browser may round such a number. Ask there too for a `title` and a
+`fallback_text` that name the object in words: Telegram and a closed card show
+nothing else.
+
+In a declarative form, `input` prefills fields by name. Edits last until reload,
+a different `input`, a change of widget, its removal from the card or a switch
+to a frame. Changing the widget's `render` drops results and stops tracking jobs
+without cancelling them on your server. Matching forms keep edits by field name
+and type. Give each form an `id` so it can be matched.
+
+A `module` widget, or a `kind: iframe` page with `/api/widget-bridge.js`, reads
+`input` from a promise:
+
+```js
+// with entry_type: "module"
+const input = (await window.OuroborosWidget?.input) ?? null;
+// in a classic script
+Promise.resolve(window.OuroborosWidget?.input).then((input) => render(input ?? null));
+```
+
+Both also run on a host without the field. `if (OuroborosWidget.input)` tells
+nothing: a promise is always true. `docs/examples/card_object/` is a small skill
+doing all of the following; `docs/examples/author_ui_kit/` builds with the host's
+own controls.
+
+**What arrives.** An object, or `null`: on the Widgets page and Costs, in a card
+without `input` and on an older host. The model wrote it and may be wrong, so
+have three answers ready:
+
+- your field is absent: show the general view. Look for the field itself, since
+  `{}` is an object too;
+- its value is not of the declared kind: say that the card names nothing you can
+  open;
+- the server does not find the object, refuses it or holds another version of
+  it: say which of the three.
+
+In the last two cases offer the general list as a button and never open it
+unasked, or a person takes it for the object. Show values as text
+(`textContent`) and put them into a path or a query only through
+`encodeURIComponent` or `URLSearchParams`. No secret belongs in `input`. Your
+route checks rights and version at every request, and the name and version on the
+screen come from its answer, never from `input`.
+
+**What may happen before a person presses.** A card near the screen starts its
+frame by itself, even when the tab's launch policy is `manual`. `input` chooses
+what to show and stands for no press, so the route that reads the object marks
+nothing as seen and creates nothing.
+
+**What lives on in old messages.** Every start of a card's frame gives its
+`input`, as it was sent, to whatever version of your skill is installed. So go on
+reading fields you once declared and never rename a `tab_id`. Several frames of
+one widget may run at once, each with its own object: never keep "the open object"
+in one variable on the server, and name the object in your events, since each
+reaches all the skill's frames. A frame in a message goes at once when it scrolls
+far away or its card is replaced, so save what a person enters as they enter it
+and leave nothing to a dispose hook.
+
+**Your own page (`kind: iframe`).** Each document of yours that opens in the frame
+gets the same `input`, so the page's own address must outrank it: `page` opens
+the card's object, `page?exhibit=9` another one and `page?list=1` the list.
+
 Ouroboros's own component cards (`show_card(components=...)`) reuse this
 catalog without routes: their `action`/`form` controls bind
 `submit: {id, once?}`, and a press returns to Ouroboros as owner input.
@@ -3397,15 +3416,19 @@ predates the field passes it through unused, so the widget stays on Widgets alon
 
 ### Async job error contract
 
-Long-running widget actions follow the declarative async job contract: start
-route returns `job_id`; status route normally returns `queued`, `running`,
-`done`, or `error`; the host resumes polling by `job_id` after tab switches.
-Transport/408/429/5xx failures and the host's bounded request timeout retain
-the job id and retry on the existing interval. A missing or malformed status
-envelope is shown as an immediate protocol error; a non-empty vendor-specific
-in-progress status remains pending until the existing `max_ticks` bound. If
-you use `asyncio.gather(..., return_exceptions=True)`, convert exceptions into
-an explicit job failure instead of only logging them:
+Long-running widget actions work as jobs: the start route returns `job_id`; the
+status route normally returns `queued`, `running`, `done`, or `error`. The host
+reads the status at once, then every `interval_ms` (default 2000), at most
+`max_ticks` times per run (default 240, about 8 minutes; up to 1000). On remount
+a pending job resumes by `job_id`. A final state ends the job.
+Transport/408/429/5xx failures and the host's request timeout use up a read and
+keep the job id while reads remain. If the last read finds the job pending, the
+widget shows a timeout; if it fails, that error. Polling does not restart, though
+another copy of the card may still bring the outcome. Your server's job is not
+cancelled. A missing or malformed status envelope is an immediate protocol
+error; any other non-empty status counts as pending. With
+`asyncio.gather(..., return_exceptions=True)`, make exceptions an explicit job
+failure, not just a log line:
 
 ```python
 results = await asyncio.gather(*tasks, return_exceptions=True)

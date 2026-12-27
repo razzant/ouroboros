@@ -61,7 +61,8 @@ def test_the_start_notice_dates_a_broken_server_on_its_one_line_and_is_silent_wh
     [row] = breakage.start_notice_rows(_work(tmp_path), [])
     assert row == {"surface": "mcp", "reason": "capability_broken", "error": (
         f"demo: calls not answered since {since} (MCP_TIMEOUT; changed at {since} on ping); "
-        "its card: send_links place mcp-server/demo (settings; no sign-in open)")}
+        "its card: send_links place mcp-server/demo (settings; no sign-in open); to ask it for its tools again: "
+        "python -m ouroboros.cli mcp refresh --server-id demo (run_command, cwd system_repo)")}
 
     async def offline(cfg, timeout):
         raise TimeoutError("offline")
@@ -363,7 +364,8 @@ def test_an_unavailable_write_scope_stays_broken_through_an_answered_read_until_
 def test_a_servers_line_names_its_card_with_a_sign_in_only_where_the_server_asked_for_one(monkeypatch, tmp_path):
     """The card a line names is the ``send_links`` place a mind can give the owner (``link_actions``): a sign-in is
     open there only when the server asked for one, never because sign-in applies to it; sign-out
-    alone is a state; a server's unpublished tools, or its listing row that is not broken, carry the card too."""
+    alone is a state; a server's unpublished tools, or its listing row that is not broken, carry the card too.
+    A line ends with the command that lists the server again only where its answer is all that is missing."""
     from ouroboros import mcp_oauth
 
     manager = _manager(("notes", True), ("keyed_api", True), ("local_files", True))
@@ -391,11 +393,47 @@ def test_a_servers_line_names_its_card_with_a_sign_in_only_where_the_server_aske
     monkeypatch.setattr(manager, "server_records", unpublished)
     omissions = [{"surface": "mcp", "reason": "catalog_provenance", "servers": [{"id": "notes"}], "error": "partial"}]
     partial, keyed, local = [row["error"] for row in breakage.start_notice_rows(_work(tmp_path), omissions)]
-    assert partial == "partial; its card: send_links place mcp-server/notes (sign-in open there)"
+    assert partial == "partial; its card: send_links place mcp-server/notes (sign-in open there)"  # signed out: no list
     assert keyed.startswith("keyed_api: calls not answered since ") and keyed.endswith(
         "; signed out; its card: send_links place mcp-server/keyed_api (sign-in open there)")
     assert local == ("local_files: its listed tools could not be published (two tools share one name); "
-                     "its card: send_links place mcp-server/local_files (settings; no sign-in open)")
+                     "its card: send_links place mcp-server/local_files (settings; no sign-in open)")  # asked again, the same
+
+
+def test_only_a_server_that_did_not_answer_is_said_with_the_command_that_asks_it_again(tmp_path):
+    from ouroboros import mcp_catalog
+
+    manager, command = _manager(("demo", True), ("later", True)), "mcp refresh --server-id"
+    mcp_catalog.catalog_path("later").unlink()  # its first listing has not come
+    manager._servers["later"].catalog = None
+
+    def error(server):
+        note = [{"surface": "mcp", "reason": "catalog_provenance", "servers": [{"id": server}], "error": "noted"}]
+        return next(row["error"] for row in breakage.start_notice_rows(_work(tmp_path), note) if row["reason"] == "catalog_provenance")
+
+    # A list that came, with a note on it: asked again it would come the same.
+    assert error("demo") == "noted; its card: send_links place mcp-server/demo (settings; no sign-in open)"
+    assert command in error("later")
+    _call(manager, "demo", TimeoutError("slow"))
+    assert command in error("demo")
+    manager.refresh_server("demo")  # a whole list ends the unanswered call
+    assert command not in error("demo")
+    _relist(manager, "connection refused")
+    assert command in error("demo")
+
+
+def test_the_command_a_broken_servers_line_names_is_the_refresh_of_its_card(monkeypatch, tmp_path):
+    from ouroboros import cli
+
+    manager = _manager(("demo", True))
+    _relist(manager, "connection refused")
+    [row] = breakage.start_notice_rows(_work(tmp_path), [])
+    command = row["error"].split("to ask it for its tools again: python -m ouroboros.cli ")[1].split(" (run_command")[0]
+    sent = []
+    monkeypatch.setattr(cli.OuroborosHTTPClient, "request",
+                        lambda _self, method, path, body=None, **_kw: sent.append((method, path, body)) or {})
+    assert cli.main(command.split()) == 0
+    assert sent[-1] == ("POST", "/api/mcp/refresh", {"server_id": "demo"})
 
 
 def test_a_listing_failure_says_its_reason_and_only_a_changed_reason_reaches_a_running_work(monkeypatch, tmp_path):

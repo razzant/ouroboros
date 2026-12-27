@@ -4,6 +4,7 @@ and opens its page at that row, the Ask line leaves the words in Main as a draft
 Skills page leads back there."""
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 import pytest
@@ -98,6 +99,106 @@ def test_the_home_answers_from_passive_reads_and_the_card_lists_what_waits(subsc
     assert [url for url in ui["reads"] if _passive_roster(url)], ("the list asks the engine's passive roster again", ui["reads"])
     assert not _starts(ui), ui["reads"]
     assert not card.locator("[data-being-count]").is_visible(), "nothing waits: the card says who it is and its state"
+    page.close()
+
+
+DOWN = "ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception) [ConnectError: All connection attempts failed]"
+AT = "2026-12-20T12:00:00Z"
+
+
+@pytest.mark.parametrize("width,height", [(1087, 740), (390, 844), (320, 640)])
+def test_a_stopped_tool_server_is_named_on_the_list_and_asked_again_from_the_card(subscription_ui, width, height):
+    """The first list names the server and marks the row; the card says the cause and has its one button, which asks once,
+    keeps the keyboard, says why it did not help, and leaves only when the server gave its list again."""
+    from playwright.sync_api import expect
+
+    ui, phone = subscription_ui, width < 720
+    slack = {"id": "slack", "name": "Slack", "enabled": True, "transport": "stdio", "tool_count": 11, "listed_at": AT, "last_error": DOWN,
+             "latest_attempt": {"at": AT, "ok": False, "error": DOWN, "partial": False},
+             "latest_call": {"ok": False, "code": "MCP_TIMEOUT", "at": AT, "since": AT}}
+    asked = []
+    page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=phone)
+    page.route("**/api/mcp/status", lambda route: route.fulfill(json={"enabled": True, "sdk_available": True, "servers": [slack], "weights": {}}))
+    page.route("**/api/mcp/refresh", lambda route: asked.append(route))
+    page.goto(ui["url"] + "/#settings")
+    card = show_card(page)
+    row = card.locator('[data-need-id="slack"]')
+    title, note, button = row.locator(".ui-row-title"), row.locator(".ui-row-meta"), row.locator("[data-need-action]")
+    expect(title).to_have_text("Slack stopped")
+    expect(note).to_have_text("No answer in time")
+    expect(button).to_have_text("Reconnect")
+    expect(button).to_be_in_viewport(ratio=1)
+    door = page.locator(f'{HOME} [data-settings-open="page:skills"]')
+    expect(door.locator("[data-settings-answer]")).to_have_text(re.compile(r"^Slack stopped · .*1 of 1 MCP server on$"))
+    expect(door.locator('.settings-door-mark[data-hue="owner"]')).to_be_attached()
+    expect(card.locator("[data-being-count]")).to_have_text("One thing needs you")
+    setup_browser.capture(page, f"settings-stopped-server-{width}x{height}")
+    assert not asked, "showing Settings asks nothing"
+
+    place = button.bounding_box()
+    button.focus()
+    with page.expect_request("**/api/mcp/refresh"):
+        page.keyboard.press("Enter")
+    expect(note).to_have_text("Asking again...")
+    page.keyboard.press("Enter")
+    assert button.evaluate("button => document.activeElement === button") and button.bounding_box() == place, "held where it stands"
+    assert [route.request.post_data_json for route in asked] == [{"server_id": "slack"}], "one question"
+    asked.pop().fulfill(json={"server_id": "slack", "ok": False, "published": True, "retained_previous": True, "tool_count": 11, "error": DOWN})
+    expect(note).to_have_text("Its tools still could not be listed")
+    stands, words = button.bounding_box(), [title.bounding_box(), note.bounding_box()]
+    assert [stands[side] for side in ("x", "width", "height")] == [place[side] for side in ("x", "width", "height")], (place, stands)
+    assert words[0]["y"] <= stands["y"] and stands["y"] + stands["height"] <= words[1]["y"] + words[1]["height"], "beside the words, not under Details"
+    details = row.locator("summary")
+    details.tap() if phone else details.click()
+    expect(row.locator(".ui-result-details")).to_have_text(DOWN)
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"), "the raw words wrap inside the card"
+    setup_browser.capture(page, f"settings-stopped-server-still-{width}x{height}")
+
+    with page.expect_request("**/api/mcp/refresh"):
+        button.tap() if phone else button.click()
+    slack.update(last_error="", tool_count=12, latest_attempt={"at": AT, "ok": True, "error": "", "partial": False})
+    slack.pop("latest_call")
+    asked.pop().fulfill(json={"server_id": "slack", "ok": True, "complete": True, "published": True, "tool_count": 12})
+    expect(title).to_have_text("Slack answers again")
+    expect(note).to_have_text("12 tools")
+    expect(button).to_have_count(0)
+    expect(card.locator("[data-being-count]")).to_be_hidden()
+    expect(door.locator("[data-settings-answer]")).not_to_contain_text("stopped")
+    setup_browser.capture(page, f"settings-stopped-server-again-{width}x{height}")
+    show_page(page, "skills")
+    show_page(page, "settings")
+    expect(row).to_have_count(0)
+    page.close()
+
+
+@pytest.mark.parametrize("width,first", [(1087, 3), (390, 2)])
+def test_servers_that_answer_again_hide_none_of_those_that_wait(subscription_ui, width, first):
+    """The card shows its first two or three rows; a row that only says a server answers again takes no place among them."""
+    from playwright.sync_api import expect
+
+    ui, names = subscription_ui, ["Slack", "Docs", "Mail", "Notes", "Files", "Maps"]
+    bad = {"at": AT, "ok": False, "error": DOWN, "partial": False}
+    servers = [{"id": name.lower(), "name": name, "enabled": True, "transport": "stdio", "tool_count": 3, "listed_at": AT, "last_error": DOWN,
+                "latest_attempt": bad} for name in names]
+    page = ui["new_page"](viewport={"width": width, "height": 844}, has_touch=width < 720)
+    page.route("**/api/mcp/status", lambda route: route.fulfill(json={"enabled": True, "sdk_available": True, "servers": servers, "weights": {}}))
+
+    def listed(route):
+        server = next(one for one in servers if one["id"] == route.request.post_data_json["server_id"])
+        server.update(last_error="", latest_attempt={**bad, "ok": True, "error": ""})
+        route.fulfill(json={"server_id": server["id"], "ok": True, "complete": True, "published": True, "tool_count": 3})
+
+    page.route("**/api/mcp/refresh", listed)
+    page.goto(ui["url"] + "/#settings")
+    card = show_card(page)
+    waits, more = card.locator("[data-waits]:visible"), card.locator("[data-needs-more]")
+    expect(waits).to_have_count(first)
+    for back in names[:2]:
+        card.get_by_role("button", name=f"Reconnect: {back}", exact=True).click()
+        expect(card.locator(f'[data-need-id="{back.lower()}"]')).to_contain_text(f"{back} answers again")
+        expect(waits).to_have_count(first)
+    expect(more).to_be_visible()
+    setup_browser.capture(page, f"settings-servers-back-{width}")
     page.close()
 
 

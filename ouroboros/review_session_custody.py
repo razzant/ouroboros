@@ -700,7 +700,7 @@ def review_start_submission(invocation, end, root, launch_source, submit, *, req
 
 
 def _require_reissue_open(root, token):
-    """Send no recorded start again that its first sender closed as never sent. Read after this reissue's own request row,
+    """Send no recorded start again that its first sender closed without a run. Read after this reissue's own request row,
     which from then on keeps such a closure out (``delegate_unsent_start.unsent_admits``)."""
     from ouroboros.delegate_custody import invocation_record
     from ouroboros.delegate_resume import UNREADABLE
@@ -711,7 +711,7 @@ def _require_reissue_open(root, token):
         raise _route_unavailable(f"the recorded review start could not be read again ({exc}); nothing was re-sent",
                                  code=UNREADABLE) from exc
     if closed:
-        raise _route_unavailable("the recorded review start closed as never sent before this reissue; nothing was "
+        raise _route_unavailable("the recorded review start closed without a run before this reissue; nothing was "
                                  "re-sent", code="review_custody_lost")
 
 
@@ -1521,7 +1521,7 @@ def retire_orphaned_review_registration(
     """Record START_FAILED; only a proven no-start may release its registration.
 
     An entered POST may still have created a run unless its gateway proved non-admission (``start_sent``)
-    or that the request never left (``unsent_proof``).
+    or that our client could not send it (``unsent_proof``).
     For a definite nonstart, retire_unstarted checks other users and preserves the duty when shared.
     """
     from ouroboros.delegate_registration_policy import retire_unstarted
@@ -1577,7 +1577,7 @@ def fresh_unsent_close_error(exc: BaseException, *, closed: bool) -> BaseExcepti
         exc.delegated_start_unsent = True
     elif isinstance(exc, Exception):
         return _route_unavailable(f"{exc}; this send began no run, but the recorded start could not be confirmed "
-                                  "closed and its outcome stays unknown. Only the recorded key may be looked up.",
+                                  "closed. Look up the recorded key to determine its outcome.",
                                   code=REVIEW_START_LOOKUP_ONLY)
     return exc
 

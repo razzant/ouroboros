@@ -8280,7 +8280,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 .storage-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 /* A busy action keeps its focus (aria-disabled, not disabled) but stops looking pressable. */
-:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
+:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line, .ui-row-actions, .settings-page-lead) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
 .storage-progress {
     display: flex;
     align-items: baseline;
@@ -9646,6 +9646,31 @@ dialog .confirm-dialog.is-simple {
     font-size: var(--type-body);
     line-height: var(--line-body);
     color: var(--text-primary);
+}
+
+/* A second press in place must never answer the question an alternative opens. Both dialogs
+   are centred; keep the alternative at the start and its confirmation at the opposite end.
+   Let translated labels grow downwards within their share of the row. */
+.ui-modal-actions.is-choice {
+    --control-h: auto;
+    --control-pad-y: var(--space-2);
+    overflow-wrap: anywhere;
+}
+.ui-modal-actions.is-choice > :is([data-confirm-cancel], [data-confirm-ok]) {
+    --control-pad-x: var(--space-2);
+}
+.ui-modal-actions > [data-confirm-alternative] {
+    margin-inline-end: auto;
+    max-inline-size: calc(50% - var(--space-5));
+}
+.ui-modal-actions.is-choice > [data-confirm-cancel]:first-child + [data-confirm-ok] {
+    max-inline-size: calc(50% + var(--space-4));
+}
+@media (pointer: coarse) {
+    .ui-modal-actions.is-choice {
+        --control-pad-y: calc((var(--touch-target-min) - 1lh - 2px) / 2);
+        --control-pad-x: var(--space-2);
+    }
 }
 
 /* The facts behind a dialog's one line open from the one disclosure (ui.css details.ui-disclosure). */
@@ -12459,6 +12484,31 @@ html[data-layout="stack"] .project-panel {
     font-weight: 600;
     color: var(--text-primary);
 }
+.updates-conflicts {
+    display: grid;
+    gap: var(--space-2);
+    font-size: var(--type-body);
+    line-height: var(--line-body);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+.updates-conflicts-preview { display: contents; }
+.updates-conflicts-preview:has(+ details[open]) { display: none; }
+.updates-conflicts ul {
+    list-style: none;
+    padding: 0;
+    margin: var(--space-1) 0 0;
+    color: var(--text-secondary);
+}
+.updates-conflicts li { display: flex; gap: var(--space-2); }
+.updates-conflicts li > bdi {
+    flex: none;
+    font-family: var(--font-mono);
+    color: var(--text-meta);
+}
+/* The conflict summary and the choices it informs scroll together, even on a small phone. */
+.confirm-dialog-content:has(> .updates-conflicts) { max-height: none; overflow: visible; }
+.updates-conflicts + .updates-letter-label { margin-top: var(--space-4); }
 /* The real writing time stays quiet; detailed range provenance is disclosed below. */
 .updates-letter-meta {
     font-size: var(--type-meta);

@@ -527,9 +527,11 @@ const SUMMARY_FIRST = {
 };
 const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
-function completionServer({ posted = SAVE_TIMEOUT, attempts = {}, language = null, starter = {} } = {}) {
+function completionServer({ posted = SAVE_TIMEOUT, attempts = {}, language = null, starter = {}, offered = '' } = {}) {
     const server = { requests: [], sent: [], bodies: [], attempts, replaced: [], held: [], hold: () => false };
-    const answer = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => '', json: async () => body });
+    // `offered`: the Access a first setup's answer offers to restart into (setup_restart.js).
+    const headers = { get: (name) => (name === 'X-Ouroboros-First-Access' ? offered || null : null) };
+    const answer = (status, body) => ({ ok: status >= 200 && status < 300, status, headers, text: async () => '', json: async () => body });
     server.fetch = async (url, init = {}) => {
         const call = `${init.method || 'GET'} ${String(url)}`;
         if (!PASSIVE_READS.has(call)) server.requests.push(call);
@@ -637,24 +639,28 @@ test('a confirmed restart comes from the attempt\'s own receipt, never from a gu
     }, { fetch: server.fetch, location: server.location });
 });
 
-test('a first setup in a plain tab goes to the main page, which restarts it; any other keeps the card', async () => {
-    // The server's own word on the readiness probe decides (setup_restart.js), never the draft.
-    for (const access of ['pro', '']) {
-        const server = completionServer({ posted: { status: 200, body: receipt('pro', true) } });
-        const probe = { status: 204, ok: true, headers: { get: (name) => (name === 'X-Ouroboros-First-Access' ? access || null : null) } };
-        const fetch = (url, init) => (String(url) === '/api/onboarding' ? Promise.resolve(probe) : server.fetch(url, init));
-        await withWizard(SUMMARY_FIRST, `save=first-setup-${access || 'used'}`, async ({ doc }) => {
+test('a first setup\'s own answer says that its restart is offered, whether it came at once or was read back', async () => {
+    // Offered: a plain tab goes to the main page, which restarts. Any other keeps the card. The readiness probe is never read.
+    for (const [offered, late] of [['pro', false], ['pro', true], ['', false]]) {
+        const server = completionServer({ offered, ...(late ? {} : { posted: { status: 200, body: receipt('pro', true) } }) });
+        await withWizard(SUMMARY_FIRST, `save=first-setup-${offered || 'used'}-${late}`, async ({ doc }) => {
             doc.getElementById('next-btn').fire('click');
             await settle();
-            assert.deepEqual(server.replaced, access ? ['/'] : []);
-            assert.equal(/restart to apply it/.test(doc.getElementById('root').innerHTML), !access);
-        }, { fetch, location: server.location });
+            if (late) {
+                server.attempts[server.sent[0]] = { saved: true, receipt: receipt('pro', true) };
+                doc.getElementById('check-save-btn').fire('click');
+                await settle();
+            }
+            assert.deepEqual(server.replaced, offered ? ['/'] : []);
+            assert.equal(/restart to apply it/.test(doc.getElementById('root').innerHTML), !offered);
+            assert.ok(!server.requests.includes('GET /api/onboarding'));
+        }, { fetch: server.fetch, location: server.location });
     }
 });
 
 test('a framed wizard tells its host the chosen access level by its label as well as its id', async () => {
     // The browser twin of the restart screen (onboarding_overlay.js) prints the label; without it a person reads only "The chosen access…".
-    const server = completionServer();
+    const server = completionServer({ offered: 'cyber_pro' });
     await withWizard(SUMMARY_FIRST, 'save=framed-restart', async ({ doc }) => {
         const posted = [];
         window.parent = { postMessage: (message) => posted.push(message) };
@@ -663,8 +669,8 @@ test('a framed wizard tells its host the chosen access level by its label as wel
         server.attempts[server.sent[0]] = { saved: true, receipt: receipt('cyber_pro', true) };
         doc.getElementById('check-save-btn').fire('click');
         await settle();
-        assert.deepEqual(posted.map((message) => [message.type, message.restart_required, message.runtime_mode, message.runtime_label]),
-            [['ouroboros:onboarding-complete', true, 'cyber_pro', 'Cyber Pro']]);
+        assert.deepEqual(posted, [{ type: 'ouroboros:onboarding-complete', restart_required: true, runtime_mode: 'cyber_pro',
+            runtime_label: 'Cyber Pro', restart_offered: true }]);
     }, { fetch: server.fetch, location: server.location });
 });
 
