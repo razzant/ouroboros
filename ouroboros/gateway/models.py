@@ -1000,6 +1000,9 @@ _DEDICATED_KEY, _DEDICATED_URL, *_COMPATIBLE_CHOICES = (PROVIDER_KINDS["openai-c
 # key is read from the named pair and never guessed from an address.
 _COMPATIBLE_PAIRS = {_DEDICATED_KEY: _DEDICATED_URL,
                      COMPATIBLE_LEGACY_PAIR[_DEDICATED_KEY]: COMPATIBLE_LEGACY_PAIR[_DEDICATED_URL]}
+_DUPLICATE_CONNECTION_ERROR = (
+    f"Duplicate ID. Use unique internal names in {CONNECTIONS_KEY}. The Name field only changes the label."
+)
 
 
 async def api_openai_compatible_models(request: Request) -> JSONResponse:
@@ -1007,15 +1010,22 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
     try:
         body = await request.json()
         base_url = str(body.get("baseUrl", "") or "").strip()
-        api_key = str(body.get("apiKey", "") or "").strip()
+        posted_key = str(body.get("apiKey", "") or "")
+        api_key = posted_key.strip()
         if not base_url:
             return json_error("baseUrl is required", 400)
         name = str(body.get("connection") or "").strip()
         key_setting = str(body.get("apiKeySetting") or "").strip()
         if key_setting and (name or key_setting not in _COMPATIBLE_PAIRS):
             return json_error(f"apiKeySetting must be {' or '.join(_COMPATIBLE_PAIRS)}, for the built-in pair only", 400)
-        saved_rows = connection_rows(skill_settings(load_settings).get(CONNECTIONS_KEY)) if name else ()
-        row = find_row(saved_rows, "openai-compatible", name) if name else None
+        from ouroboros.secret_masking import looks_masked_settings_secret
+
+        settings = await asyncio.to_thread(skill_settings, load_settings) if name or api_key else {}
+        matches = [r for r in connection_rows(settings.get(CONNECTIONS_KEY))
+                   if name and find_row((r,), "openai-compatible", name)]
+        if len(matches) > 1:
+            return json_error(_DUPLICATE_CONNECTION_ERROR, 400)
+        row = matches[0] if matches else None
         if row and (wrong := profile_error(row.get("profile", ""))):
             return json_error(wrong, 400)
         if profile_of(row) == qwencloud.PROFILE:
@@ -1023,8 +1033,10 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
         # A wizard reopening an install holds a masked key, just as Settings does.
         # Resolve only the selected identity, for the address it was saved with: any page can post
         # here, so a placeholder never carries a key elsewhere. An explicit blank still means no auth.
-        from ouroboros.secret_masking import looks_masked_settings_secret
-        masked = looks_masked_settings_secret(key_setting or _DEDICATED_KEY, api_key)
+        pair = key_setting or (_DEDICATED_KEY if str(settings.get(_DEDICATED_URL) or "").strip()
+                               else COMPATIBLE_LEGACY_PAIR[_DEDICATED_KEY])
+        current_key = (row or {}).get("api_key") if name else settings.get(pair)
+        masked = looks_masked_settings_secret(pair, posted_key, current=current_key)
         target = None
         if profile := profile_of(row):
             from ouroboros.compatible_profiles import target_profile
@@ -1043,22 +1055,8 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
             base_url = address
             target = target_profile("openai-compatible", {"profile": profile, "base_url": base_url}.get, name)
         elif masked:
-            from ouroboros.gateway.secret_rows import rehydrate_connections
-            settings = skill_settings(load_settings)  # saved values as setup reads them, never our old mirrors
-            if name:
-                draft = {"kind": "openai-compatible", "name": name, "api_key": api_key}
-                api_key = rehydrate_connections([draft], settings.get(CONNECTIONS_KEY))[0]["api_key"].strip()
-                saved_url = (find_row(connection_rows(settings.get(CONNECTIONS_KEY)), "openai-compatible", name) or {}).get("base_url")
-            elif key_setting:
-                api_key = str(settings.get(key_setting) or "").strip()
-                saved_url = settings.get(_COMPATIBLE_PAIRS[key_setting])
-            else:
-                from ouroboros.llm_routing import resolve_target
-                # Explicit discovery also works while the built-in source is off.
-                settings[CONNECTIONS_KEY] = [row for row in connection_rows(settings.get(CONNECTIONS_KEY))
-                                             if (row.get("kind"), row.get("name")) != ("openai-compatible", BUILTIN_CONNECTION)]
-                builtin = resolve_target("openai-compatible::catalog", settings)  # its key and address only
-                api_key, saved_url = builtin["api_key"], builtin.get("base_url")
+            api_key = str(current_key or "").strip()
+            saved_url = (row or {}).get("base_url") if name else settings.get(_COMPATIBLE_PAIRS[pair])
             # Provider Test's endpoint identity (``_saved_secret_moved``): one key-to-address binding for both.
             if api_key and _endpoint_identity(saved_url) != _endpoint_identity(base_url):
                 return json_error("This server's address changed since its key was saved. Enter its key again "
@@ -1248,7 +1246,10 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
         settings = skill_settings(load_settings)  # Earlier clients and unguarded built-ins use the current saved values.
     before = dict(settings)  # the read a save of this draft would start from
     saved_rows = connection_rows(settings.get(CONNECTIONS_KEY))
-    saved_row = find_row(saved_rows, provider_id, connection) if connection else None
+    matches = [r for r in saved_rows if connection and find_row((r,), provider_id, connection)]
+    if len(matches) > 1:
+        return {"error": _DUPLICATE_CONNECTION_ERROR, "code": "duplicate_connection_name", "_http_status": 400}
+    saved_row = matches[0] if matches else None
     if draft_only and saved_row is not None:
         return {"error": "This test name is now in use. Enter a different name or reopen Add key.",
                 "code": "draft_connection_occupied", "_http_status": 409}
@@ -1257,10 +1258,10 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
     secrets = {field if connection else flat: flat for field, flat, secret in PROVIDER_KINDS[provider_id].fields if secret}
     if key_setting:  # the legacy pair's OPENAI_API_KEY is no field of this kind
         secrets[key_setting] = key_setting
-    fresh = {value.strip() for key, value in overrides.items() if key in secrets and value.strip()
-             and not looks_masked_settings_secret(secrets[key], value)}
+    current = (saved_row or {}) if connection else settings
     draft = {key: value.strip() for key, value in overrides.items()
-             if not (key in secrets and looks_masked_settings_secret(secrets[key], value))}
+             if not (key in secrets and looks_masked_settings_secret(secrets[key], value, current=current.get(key)))}
+    fresh = {value for key, value in draft.items() if key in secrets and value}
     saved = {**settings, CONNECTIONS_KEY: [*rows, *([{**saved_row, "enabled": True}] if saved_row else [])]}
     if connection:
         row = {**(saved_row or {"kind": provider_id, "name": connection}), **draft, "enabled": True}

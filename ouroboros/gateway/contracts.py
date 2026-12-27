@@ -1472,6 +1472,7 @@ class SettingsPostCommitFailureResponse(SettingsReceipt):
     status: str  # saved_with_post_commit_error.
     saved: bool  # always true.
     post_commit_failed: str
+    ignored_keys: NotRequired[Dict[str, str]]  # masked fields the settings write kept
 
 
 class OnboardingPresetFailureResponse(TypedDict):

@@ -2477,11 +2477,13 @@ def _bootstrap_draft(onboarding, monkeypatch, **environ) -> dict:
             "subscriptionsConnected": False}
 
 
-@pytest.mark.parametrize(("environ", "key"), [
-    ({"OUROBOROS_CONNECTIONS": json.dumps([_WORK_ROW])}, "openai@work"),
-    ({"OPENAI_API_KEY": "env-built-in-key-0001"}, "openai"),
-], ids=["named", "built-in"])
-def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(onboarding, monkeypatch, environ, key):
+@pytest.mark.parametrize(("environ", "key", "echo"), [
+    ({"OUROBOROS_CONNECTIONS": json.dumps([_WORK_ROW])}, "openai@work", None),
+    ({"OPENAI_API_KEY": "env-built-in-key-0001"}, "openai", None),
+    ({"OPENAI_API_KEY": " env-built-in-key-0001 "}, "openai", None),
+    ({"OUROBOROS_CONNECTIONS": json.dumps([{**_WORK_ROW, "api_key": " row-work-key-0001"}])}, "openai@work", " row-wor..."),
+], ids=["named", "built-in", "padded-built-in", "older-page"])
+def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(onboarding, monkeypatch, environ, key, echo):
     """The wizard shows an operator's key masked (or as the configured placeholder); preview and completion read it
     where the runtime does, so the reviewers the preview shows are the ones the install then runs."""
     import ouroboros.config as config
@@ -2490,6 +2492,8 @@ def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(
 
     draft = _bootstrap_draft(onboarding, monkeypatch, **environ)
     assert draft["OUROBOROS_MODEL"].startswith(f"{key}::")
+    if echo:
+        draft["OUROBOROS_CONNECTIONS"][0]["api_key"] = echo
     if key == "openai":
         assert draft["OPENAI_API_KEY"] == CONFIGURED_SECRET_PLACEHOLDER
     preview = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)
@@ -2509,6 +2513,7 @@ def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(
     if key == "openai":
         # Start saves the resolved flat credential, not its placeholder. A masked named launch row above does not pin its key.
         assert onboarding.saved()["OPENAI_API_KEY"] == environ["OPENAI_API_KEY"]
+        assert resolve_target(draft["OUROBOROS_MODEL"], loaded)["api_key"] == environ["OPENAI_API_KEY"].strip()
         monkeypatch.setenv("OPENAI_API_KEY", "env-built-in-key-0002")
         assert config.load_settings()["OPENAI_API_KEY"] == environ["OPENAI_API_KEY"]
     else:
@@ -2516,6 +2521,21 @@ def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(
         rotated = {**_WORK_ROW, "api_key": "row-work-key-0002"}
         monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([rotated]))
         assert config.load_settings()["OUROBOROS_CONNECTIONS"] == [rotated]
+
+
+def test_start_keeps_only_the_masks_of_each_provider_field(onboarding):
+    from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
+
+    stored = {"OPENAI_API_KEY": "old-api-key", "GIGACHAT_PASSWORD": "old-password",
+              "ANTHROPIC_API_KEY": " kept-key-with-padding ", "DEEPSEEK_API_KEY": " old-key-with-padding "}
+    onboarding.settings_path.write_text(json.dumps(stored), encoding="utf-8")
+    typed = {"OPENAI_API_KEY": "abcd...", "GIGACHAT_PASSWORD": "pass..."}
+    response = onboarding.client.post("/api/onboarding/complete", json={
+        **WIZARD_PAYLOAD, **typed, "skipSubscriptionPresets": True,
+        "ANTHROPIC_API_KEY": CONFIGURED_SECRET_PLACEHOLDER, "DEEPSEEK_API_KEY": " old-key..."})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert {key: saved[key] for key in stored} == {**stored, **typed}
 
 
 @pytest.mark.parametrize("choice", ["omit", "echo", "add_and_label"])
@@ -2805,7 +2825,8 @@ def test_a_draft_without_a_key_the_runtime_resolves_is_refused_by_both(onboardin
 @pytest.mark.parametrize("environ", [
     {"GIGACHAT_CREDENTIALS": "env-gigachat-authorization-key"},
     {"GIGACHAT_USER": "env-gigachat-user", "GIGACHAT_PASSWORD": "short"},  # a password is no API key: any length
-], ids=["authorization-key", "user-and-password"])
+    {"GIGACHAT_USER": "env-gigachat-user", "GIGACHAT_PASSWORD": " short "},
+], ids=["authorization-key", "user-and-password", "kept-password-with-spaces"])
 def test_a_built_in_gigachat_key_previews_and_completes_on_the_built_in_route(onboarding, monkeypatch, environ):
     """Either of GigaChat's declared ways to be ready, from the environment: the bootstrap shows a secret only as the
     configured placeholder, and the draft built from it previews and completes on ``gigachat::``."""
@@ -2837,6 +2858,8 @@ def test_a_built_in_gigachat_key_previews_and_completes_on_the_built_in_route(on
         **draft, SUBAGENTS_SETTING: preview.json()["available_subagents"], "attempt_id": "built-in-gigachat-0001"})
     assert done.status_code == 200, done.text
     assert config.load_settings()["OUROBOROS_MODEL"] == state["mainModel"]
+    for key in secrets.keys() & environ.keys():
+        assert onboarding.saved()[key] == environ[key]
 
 
 _OWN_ROW = {"subagent_id": "owner-helper", "recommended_use": "The owner's own helper, no reviewer marked.",

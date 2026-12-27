@@ -20,12 +20,12 @@
   "version": "1.0.0"
  },
  "gemini_live": {
-  "content_hash": "5d4dd66be806a35897039d158bbfa97acfeb53bf38ed3ca4ce0a34ee85a99e8b",
-  "version": "0.1.30"
+  "content_hash": "62d12a9b75ae0b76c7c3747e7e63d64dddd599f2cf88d5da9ed78d39aff13866",
+  "version": "0.1.31"
  },
  "grok_realtime": {
-  "content_hash": "923622aee68207610bd36302abdbdc271863412702be92f8368ba64f64204ce7",
-  "version": "0.1.25"
+  "content_hash": "1b5122c46543605bce9b3649d89676d32ddd387f78aac6c072355b9232193cf7",
+  "version": "0.1.26"
  },
  "live_conversation": {
   "content_hash": "82dc89238e2f1c1779e81521622107547ee1f0f7d1c15b82ebdaf8e784e0426c",

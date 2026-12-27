@@ -21,21 +21,20 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def _saved_settings() -> dict:
-    """The saved OpenRouter keys, built-in and added, read without load_settings' migrations."""
+    """One verified document with its launch inputs and list choices, without mirrors or migrations."""
     from ouroboros import config
-    from ouroboros.provider_models import CONNECTIONS_KEY
-    from ouroboros.settings_integrity import read_settings_json_verified
+    from ouroboros.settings_integrity import process_settings_environ, read_settings_json_strict, settings_read_environ
 
-    raw = (read_settings_json_verified(config.SETTINGS_PATH) if config.SETTINGS_PATH.exists() else {}) or {}
-    return {key: raw[key] if key in raw else config.runtime_setting(key, default)
-            for key, default in (("OPENROUTER_API_KEY", ""), (CONNECTIONS_KEY, None))}
+    raw = read_settings_json_strict(config.SETTINGS_PATH, behind_writer=True)
+    with settings_read_environ(process_settings_environ()):
+        return config.settings_of_document(raw, present=raw is not None)
 
 
-def _target() -> dict:
+def _target(settings: dict) -> dict:
     """The built-in OpenRouter connection's target."""
     from ouroboros.llm_routing import resolve_target
 
-    return resolve_target("openrouter::", _saved_settings())
+    return resolve_target("openrouter::", settings)
 
 
 def _target_for(row: dict) -> dict:
@@ -43,33 +42,47 @@ def _target_for(row: dict) -> dict:
     from ouroboros import openrouter_cost as cost
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import resolve_target
-    from ouroboros.provider_connections import connection_rows
+    from ouroboros.provider_connections import connection_routes, connection_rows, find_row
     from ouroboros.provider_models import CONNECTIONS_KEY
 
+    settings = _saved_settings()
     try:
-        builtin = _target()
+        builtin = _target(settings)
     except ConnectionUnavailable:  # the owner turned the built-in key off: keyless, so its GET is never sent
         builtin = {"provider": "openrouter", "base_url": "", "api_key": ""}
     binding = cost.generation_binding(row) or {}
     wanted = {key: binding.get(key) for key in ("endpoint", "credential_sha256")}
     legacy = bool(binding) and not binding["endpoint"].endswith("/")
     candidates = {}
-    if cost.binding_for_target(builtin) == wanted:
-        return builtin
-    if legacy and (recipient := cost.legacy_lookup_recipient(row, builtin)):
-        candidates[recipient] = builtin
-    settings = _saved_settings()
-    for added in connection_rows(settings.get(CONNECTIONS_KEY)):
-        if added.get("kind") != "openrouter":
+
+    def bought_with(target: dict, saved: object) -> dict | None:
+        """``target`` when its key bought the row. An older receipt fingerprinted that key as it was saved."""
+        spellings = [target]
+        key = target["api_key"]
+        if key and isinstance(saved, str) and saved != key and saved.strip() == key:
+            spellings.append({**target, "api_key": saved})
+        for spelled in spellings:
+            if cost.binding_for_target(spelled) == wanted:
+                return spelled
+            if legacy and (recipient := cost.legacy_lookup_recipient(row, spelled)):
+                candidates[recipient] = spelled
+        return None
+
+    if found := bought_with(builtin, settings.get("OPENROUTER_API_KEY")):
+        return found
+    rows = connection_rows(settings.get(CONNECTIONS_KEY))
+    for route in connection_routes(rows):
+        if route.kind != "openrouter" or not route.connection:
             continue
         try:
-            target = resolve_target(f"openrouter@{added.get('name')}::", settings)
+            target = resolve_target(f"openrouter@{route.connection}::", settings)
         except ConnectionUnavailable:
             continue  # A turned-off or unknown key stays unsent.
-        if cost.binding_for_target(target) == wanted:
-            return target
-        if legacy and (recipient := cost.legacy_lookup_recipient(row, target)):
-            candidates[recipient] = target
+        if target["connection"] != route.connection:
+            continue
+        added = find_row(rows, route.kind, route.connection)
+        if found := bought_with(target, added.get("api_key")):
+            return found
     if legacy:
         return next(iter(candidates.values())) if len(candidates) == 1 else {}
     return builtin
