@@ -1249,17 +1249,30 @@ class RecoveryRoutes:
         self.usage["_fallback_holds_said"] = said
 
 
-def held_acting_refusal(episode: Any, ctx: Any, usage: dict, model: str, round_idx: int) -> dict:
+def held_acting_refusal(episode: Any, ctx: Any, usage: dict, model: str, round_idx: int, *, passive_move: bool = False) -> dict:
     """The recorded refusal that keeps the acting route out of the next request while configured alternatives are asked:
-    an unchanged one after a wait's latest loss, or in a denial round, which opens no wait, one whose Retry-After runs."""
-    from ouroboros.loop_routes import declined_in_round
+    an unchanged one after a wait's latest loss, or in a denial round, which opens no wait, one whose Retry-After runs
+    (and after a passive route move in the same live round, an unchanged settled refusal on this binding)."""
+    from ouroboros.loop_routes import chosen_since, declined_in_round
     from ouroboros.loop_transport import _acting_binding
+    from ouroboros.transport_custody import round_call_tail
 
+    binding = _acting_binding(ctx, model)
     if episode is not None:
-        return RecoveryRoutes(usage, round_idx).holds(_acting_binding(ctx, model))[1]
+        return RecoveryRoutes(usage, round_idx).holds(binding)[1]
     if not declined_in_round(usage, round_idx):
         return {}
-    return next((row for _, row in _delayed_refusals(usage, round_idx, live_retry_binding(_acting_binding(ctx, model)))), {})
+    live = live_retry_binding(binding)
+    if delayed := next((row for _, row in _delayed_refusals(usage, round_idx, live)), None):
+        return delayed
+    if not passive_move or not live:
+        return {}
+    for row in round_call_tail(usage, round_idx):
+        if row.get("usable_reply"):
+            return {}
+        if _settled_refusal(row) and same_retry_binding(attempt_retry_binding(row), live) and not chosen_since(usage, row):
+            return row
+    return {}
 
 
 def vendor_retry_after_wait(

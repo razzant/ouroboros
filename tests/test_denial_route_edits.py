@@ -9,7 +9,7 @@ import pytest
 
 from ouroboros import route_choice
 from tests._native_model_testing import live_wait as live_wait, MODEL, setup as setup  # noqa: F401 -- the shared scripted engine and its fixtures
-from tests._native_model_testing import A, B, C, SIBLING, THIRD, _DENIED, _FILTERED, _LOST, _QUOTA, _says, _scripted_round, REPLACED, UNKNOWN, _edit_settings, main_call as main_call  # noqa: F401 -- the shared scripted engine and its fixtures
+from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _DENIED, _FILTERED, _LOST, _QUOTA, _says, _scripted_round, REPLACED, UNKNOWN, _edit_settings, main_call as main_call  # noqa: F401 -- the shared scripted engine and its fixtures
 
 def _replaced_spare(main_call, monkeypatch, *, during_card, **options):
     """The primary declines, the first spare reports quota and the second refuses; the first spare's refusal is kept for
@@ -129,3 +129,31 @@ def test_a_wait_a_retired_wait_is_not_ended_a_second_time(tmp_path):
     rows = [(row["phase"], row.get("detail")) for row in map(json.loads, (logs / "events.jsonl").read_text().splitlines())]
     assert rows.count(("entered", None)) == 1 and [detail for phase, detail in rows if phase == "ended"] == [
         "error_kind_changed:bad_request"], rows
+
+
+@pytest.mark.parametrize("refusal", [_DENIED, _FILTERED], ids=["codex-denial", "content-filter"])
+def test_passive_edit_during_quota_card_after_400_primary_and_content_refusal_never_resends_primary(
+    main_call, monkeypatch, refusal,
+):
+    """Primary returns HTTP 400, spare 1 reports quota, spare 2 returns a content refusal (_DENIED or _FILTERED).
+    Settings passively replaces spare 1 during its quota card: the wake forgets the replaced slot without pairing old
+    model B with account-e and NEVER resends primary A (which already returned HTTP 400 in this round)."""
+    ctx, gateway, _owner, _events, _decide, _observations = main_call
+    polls, real = [], route_choice.wait_watch_change
+
+    def watching(waiter, *args, **kwargs):
+        passive = real(waiter, *args, **kwargs)
+        polls.append(1)
+        if len(polls) == 1:
+            _edit_settings(monkeypatch)
+        return passive
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", watching)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_BAD, _says("never-primary")], B: [_QUOTA, _says("never-spare")], C: [refusal]},
+                          accounts=("account-b", "account-c"))
+    uploads = [(payload["model"], payload["account"].get("profileId")) for payload, _key in gateway.uploads]
+    assert run.cards == 1 and len(polls) >= 1
+    assert run.models == [A, C], (run.models, run.sent, uploads)
+    assert (B, "account-e") not in uploads and (C, "account-e") not in uploads and (C, "account-d") not in uploads
+    assert run.text not in ("never-primary", "never-spare")

@@ -1061,7 +1061,7 @@ def run_llm_loop(
                                 ctx, getattr(ctx, "_execution_trace", None))
     _owner_msg_seen: set = set()
     MAX_ROUNDS = _resolve_loop_max_rounds(ctx)
-    round_idx, free_redial, transport_wait = 0, False, None
+    round_idx, free_redial, transport_wait, passive_route_moved = 0, False, None, False
     limit_ctx: Optional[_RoundLimitContext] = None
     ctx._execution_trace, ctx._standard_retry_mark = llm_trace, standard_retry_marker(
         accumulated_usage, event_queue, task_id, work_attempt(ctx, task_id), drive_root=canonical_data_root(ctx))
@@ -1081,6 +1081,7 @@ def run_llm_loop(
             if not (free_redial or pending_tool_budget or pending_candidate):
                 for key in ("_quota_round", NANO_STEP_KEY): accumulated_usage.pop(key, None)
                 round_idx += 1  # Only a new round counts; a transport wait or retained tail does not.
+                passive_route_moved = False
             free_redial = False
             prepare_legacy_round(accumulated_usage, round_idx)
 
@@ -1168,7 +1169,8 @@ def run_llm_loop(
             try:
                 if timeout_repeat_blocked(accumulated_usage) or legacy_resume_held(accumulated_usage, task_id, round_idx):
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
-                if held := held_acting_refusal(transport_wait, ctx, accumulated_usage, active_model, round_idx):
+                passive_move, passive_route_moved = passive_route_moved, False
+                if held := held_acting_refusal(transport_wait, ctx, accumulated_usage, active_model, round_idx, passive_move=passive_move):
                     accumulated_usage.update(_last_llm_failure=held, _last_llm_error_kind=held["failure_code"])
                     msg, cost = None, 0.0  # revisit configured alternatives without resending the refused request
                 elif (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
@@ -1229,6 +1231,7 @@ def run_llm_loop(
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
                 transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
+                passive_route_moved = getattr(error, "control_reason", "") == "route_moved"
                 continue
             finally:  # an answer, a leaf's hold, a moved route: whatever closed the wait, its mark goes with it
                 settle_wait_mark(ctx, transport_wait)
