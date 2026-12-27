@@ -1,6 +1,6 @@
 """Shared fixtures of the exact budget-pause suite (#1196): the installed queue,
-the loop-side pause context, the fast HOLD stubs, one recorded pause and the
-supervisor-side context and parked row (``test_budget_pause_exact``,
+the loop-side pause context, the fast HOLD stubs, one recorded pause, a real cold
+sleep and the supervisor-side context and parked row (``test_budget_pause_exact``,
 ``test_budget_pause_exact_resume``, ``test_budget_pause_holds``,
 ``test_budget_pause_safety``, ``test_no_tool_budget_parity``)."""
 
@@ -251,6 +251,28 @@ def _supervisor_ctx(tmp_path, workers, queue, persisted, pushed):
         persist_queue_snapshot=lambda reason="": (persisted.append(reason) or True),
         bridge=SimpleNamespace(push_log=lambda event: pushed.append(event)),
     )
+
+
+def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", **selected):
+    """Arm and take a real cold sleep of RUNNING ``task_id`` (member of ``tree``), then park it in PENDING."""
+    from ouroboros import budget_pause as bp, model_sleep
+    from supervisor.events_budget import install_exact_budget_pause
+
+    ctx, limit = _loop_ctx(root, task_id)
+    ctx.root_task_id = tree or task_id
+    ctx.task_metadata = {"root_task_id": tree or task_id}
+    _fast_hold(monkeypatch, bp)
+    _quiet_external(monkeypatch, bp)
+    armed = model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, **selected), model_sleep.MODE_COLD)
+    assert armed["reason"] == "sleep_armed", armed
+    try:
+        with pytest.raises(bp.BudgetPauseRequested) as raised:
+            bp.enter_cold_sleep(limit)
+    finally:
+        bp.end_dispatch_fence(task_id)
+    install_exact_budget_pause(_supervisor_ctx(root, workers, queue, [], []), task_id,
+                               bp.exact_pause_marker(raised.value.pause)["checkpoint"])
+    return raised.value.pause
 
 
 def _parked(tmp_path, monkeypatch, *, task_id="pause-task", scope="global", root_task_id=None, extra=None):

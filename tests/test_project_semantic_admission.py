@@ -103,7 +103,10 @@ def test_original_preparation_basis_rejects_semantic_changes(room, change):
     assert room.queue.reserve_task_admission("attempt", "ours", drive_root=room.root)["status"] == "reserved"
     refused = room.queue.enqueue_task(task(_admission_token="ours"), project_admission=basis)
     assert refused["_admission_blocked"] == ("project_routing_fence" if change == "delete" else "project_routing_fence_changed")
-    assert refused["_admission_detail"] and not room.pending
+    said = {"rebind": "routing_generation, working_dir", "missing": "it is no longer registered",
+            "reconstruct": "routing_incarnation, created_at"}[change]
+    assert refused["_admission_detail"] == f"The Project changed since this task was prepared: {said}."  # no values
+    assert not room.pending
     assert "attempt" not in room.queue.ADMISSION_RESERVATIONS
 
 
@@ -153,6 +156,49 @@ def test_unregistered_scope_cannot_be_claimed_by_a_new_room(room):
     registry.create_project(room.root, "scope-only")
     refused = room.queue.enqueue_task(task("second", project_id="scope-only"), project_admission=basis)
     assert refused["_admission_blocked"] == "project_routing_fence_changed"
+    assert refused["_admission_detail"] == "The Project changed since this task was prepared: it was not registered then."
+
+
+@pytest.mark.parametrize(("door", "since", "refusal"), [
+    ("restore", "registered", None),
+    ("crash_retry", "registered", None),
+    ("restore", "root moved into it", None),
+    ("restore", "deleting", ("project_routing_fence", "The Project no longer accepts new work: it is being deleted.")),
+    ("restore", "tombstoned", ("project_routing_fence", "The Project no longer accepts new work: it was deleted.")),
+    ("restore", "root's room lost", ("project_routing_fence_changed", "The registered Project is missing.")),
+])
+def test_work_admitted_before_its_project_was_registered_is_taken_back(room, door, since, refusal):
+    """The other side of the test above: the host takes back work it accepted on that absence. The Project of today
+    neither ends it nor adopts it, whichever incarnation it is; a deleted one, or a bound room the registry lost,
+    still refuses it."""
+    from contextlib import nullcontext
+
+    basis = registry.project_scope_admission(room.root, project_id="scope-only")
+    accepted = room.queue.enqueue_task(task("early", project_id="scope-only", root_task_id="root"), project_admission=basis)
+    assert accepted["_project_admission"]["project"] is None
+    room.pending.clear()
+    registry.create_project(room.root, "scope-only")
+    if since.startswith("root"):
+        registry.bind_task_to_project(room.root, "root", "scope-only", origin={"absent": "system"})
+    if since == "root's room lost":
+        data = json.loads(registry._registry_path(room.root).read_text(encoding="utf-8"))
+        data["projects"] = [row for row in data["projects"] if row["id"] != "scope-only"]
+        registry._save(room.root, data)
+    if since in ("deleting", "tombstoned"):
+        registry.begin_project_deletion(room.root, "scope-only")
+    if since == "tombstoned":
+        registry.complete_project_deletion(room.root, "scope-only")
+    with room.queue.host_readmission("early", door) if door == "crash_retry" else nullcontext():
+        back = room.queue.enqueue_task(accepted, restoring_snapshot=door == "restore")
+    if refusal:
+        assert (back["_admission_blocked"], back["_admission_detail"]) == refusal and not room.pending
+        return
+    assert not back.get("_admission_blocked"), back
+    with registry.project_admission_guard(room.root, accepted["_project_admission"], admitted=True) as project:
+        assert project is None  # its admission reads no model, helper mode or closure of that room
+    assert [row["id"] for row in room.pending] == ["early"]
+    kept = ("project_id", "chat_id", "_project_admission")
+    assert {key: back[key] for key in kept} == {key: accepted[key] for key in kept}  # no room, nothing recaptured
 
 
 def test_foreign_reservation_is_preserved(room):

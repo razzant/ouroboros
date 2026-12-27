@@ -614,7 +614,7 @@ def test_a_left_review_park_prepares_only_while_a_seat_of_its_panel_works(world,
 
 def test_a_cold_sleep_beside_a_working_helper_parks_and_types_only_while_it_works(world, monkeypatch):
     """A sleep is a wait: a cold root beside a working native helper parks; its reply is prepared through the helper."""
-    from tests.test_sleep_tree_lease import cold_park
+    from tests._budget_pause_exact_helpers import cold_park
 
     _pooled(world, "root-c", chat_id=5)
     _pooled(world, "kid-c", chat_id=5, parent="root-c")
