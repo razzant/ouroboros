@@ -58,16 +58,24 @@ def _ledger_usage(drive_root: Any, source: Any, trees: Mapping[str, str], obs: A
     obs.read_failed |= bool(failures)
     with usage_store.read(root, allow_stale=True) as txn:
         captured = txn.summary_rows([("task", task_id, "key") for task_id in trees])
-        joined = {tree: cost_coverage(snapshot, txn, root) for tree, snapshot in sessions.items()}
+        joined = {tree: _by_task(cost_coverage(snapshot, txn, root)) for tree, snapshot in sessions.items()}
     rows, degraded = usage_store.SummaryRows(captured), usage_store.integrity_degraded(root)
     usage = {}
     for task_id, tree in trees.items():
         bucket = rows.bucket("task", task_id)
-        spent = with_cost_coverage(_with_integrity(bucket.render_breakdown(), degraded), joined[tree], task_id=task_id)
+        spent = with_cost_coverage(_with_integrity(bucket.render_breakdown(), degraded), joined[tree](task_id), task_id=task_id)
         tokens = _whole_tokens(bucket, spent)
         usage[task_id] = {**({"total_tokens": tokens} if tokens is not None else {}),
                           "cost_presentation": build_cost_presentation(spent, scope=COST_SCOPE_OWN)}
     return usage
+
+
+def _by_task(joined: Mapping[str, Any]) -> Any:
+    """A tree's sessions asked by task, grouped in one walk: a long tree keeps every session it ever had."""
+    own: Dict[str, Dict[str, Any]] = {}
+    for run_id, entry in joined["runs"].items():
+        own.setdefault(entry.task_id, {})[run_id] = entry
+    return lambda task_id: {**joined, "runs": own.get(task_id, {})}
 
 
 def _whole_tokens(bucket: Any, spent: Mapping[str, Any]) -> Any:
