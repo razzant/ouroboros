@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, List, Optional
+from ouroboros import platform_lock_stamp
 from ouroboros.git_selection import keep_reached_git
 from ouroboros.platform_darwin_abi import (  # noqa: F401 — platform facade
     app_location_labels, is_unstable_macos_app_path, local_boot_witness, start_token,
@@ -248,7 +249,6 @@ def _lock_identity(target: "int | pathlib.Path") -> tuple:
 # Other errors fail closed (ARCHITECTURE §1 "Platform substrate").
 _LOCK_HELD_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK})
 _LOCK_UNSUPPORTED_ERRNOS = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS})
-_POSIX_LOCK_WON = b"ouroboros_flock=won"  # stamp slot value: a COMPLETED kernel acquisition, never a creator's intent
 _WIN32_LOCK_ERRNOS = {33: errno.EAGAIN, 1: errno.ENOSYS, 50: errno.EOPNOTSUPP}  # violation = held; invalid function / not supported = no byte-range locks here
 _KERNEL_LOCK_TIER: dict = {}  # lock directory -> (kernel locks enforced there, the errno that selected the name tier or None)
 _KERNEL_LOCK_TIER_LOCK = threading.Lock()  # one probe per directory, one verdict for every thread
@@ -296,12 +296,26 @@ def _birth(pid: int) -> str:
     return own_kernel_birth() if pid == os.getpid() else process_kernel_birth(pid) or ""
 
 
-def _born_apart(pid: int, fields: List[bytes]) -> bool:
-    """Whether the living process of a stamp's number is proved another than its writer (``birth=``, the second field)."""
+def _owner_gone(pid: int, born: str) -> bool:
+    """Only confirmed death or a different measured birth disproves a stamped owner."""
     from ouroboros.process_identity import different_birth
 
-    born = fields[1][6:].decode("ascii", "replace") if fields[1:] and fields[1].startswith(b"birth=") else ""
-    return bool(born) and different_birth(_birth(pid), born)
+    return pid_provably_gone(pid) or (bool(born) and different_birth(_birth(pid), born))
+
+
+def lock_owner_may_hold(path: pathlib.Path, fd: int) -> bool:
+    """Display only. Read a newly opened sidecar without creating a probe file or reclaiming the lock."""
+    pid, born, completed = platform_lock_stamp.read(os.read(fd, 512), windows=IS_WINDOWS)
+    if pid and completed and kernel_file_locks_enforced(path, probe=False):
+        with contextlib.suppress(OSError):
+            file_lock_shared(fd, blocking=False)
+            file_unlock(fd)
+            return False
+    return not pid or not _owner_gone(pid, born)
+
+
+class _ClearPidOnRelease(int):
+    __slots__ = ()  # Keep the acquisition policy without rechecking a path or tracking reusable fd numbers.
 
 
 def acquire_exclusive_file_lock(
@@ -312,12 +326,13 @@ def acquire_exclusive_file_lock(
     metadata: str = "",
     poll_sec: float = 0.05,
     owner_aware_stale: bool = False,
+    recover_released: bool = False,
     refuse_name_tier_errnos: frozenset = frozenset(),
     writable_stale_probe: bool = False,
     outcome: Optional[dict] = None,
 ) -> Optional[int]:
-    """Acquire a descriptor-owned lock. Denials and stale-lock errors poll like contention; kernel and other refusals
-    are final. An absent outcome is unknown. Owner-aware recovery protects live writers. Name tier: ARCHITECTURE §1."""
+    """Both options recover completed, released kernel holds. Otherwise recover_released keeps age expiry
+    and owner_aware_stale protects a stamped PID until proven gone. No recorded outcome means unknown."""
     def report(reason, error=None):
         if outcome is not None:
             outcome.update(reason=reason, errno=getattr(error, "errno", None))
@@ -328,63 +343,59 @@ def acquire_exclusive_file_lock(
     if not enforced and _KERNEL_LOCK_TIER.get(os.path.realpath(str(lock_path.parent)), (False, None))[1] in refuse_name_tier_errnos:
         log.warning("Name-tier lock refused by caller policy at %s: no lock taken", lock_path)
         return report("name_tier_refused")
-    mark_owner = owner_aware_stale and enforced and not IS_WINDOWS
+    mark_owner = enforced and (owner_aware_stale or recover_released)
+    stamp_birth = owner_aware_stale and (IS_WINDOWS or not enforced) and _BIRTH_IN_STAMP
+    binary = getattr(os, "O_BINARY", 0)
+    stamp = (metadata or f"pid={os.getpid()} ts={time.time()}\n").encode("utf-8", "backslashreplace")
+    stamp, mark_slot = platform_lock_stamp.prepare(
+        stamp, birth=_birth(os.getpid()) if stamp_birth else "", mark=mark_owner, windows=IS_WINDOWS)
     deadline = time.monotonic() + timeout_sec
     repeats = 4 if IS_WINDOWS and timeout_sec <= 0 else 0  # of an ambiguous refusal; a call that waits polls anyway
     while True:
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
-            stamp = (metadata or f"pid={os.getpid()} ts={time.time()}\n").encode("utf-8")
-            if owner_aware_stale and not mark_owner and _BIRTH_IN_STAMP and (born := _birth(os.getpid())):  # tells a reused number
-                stamp = re.sub(rb"^pid=\d+", lambda own: own[0] + f" birth={born}".encode(), stamp)
-            mark_slot = stamp.partition(b"\n")[0].find(b" ") + 1 if mark_owner and stamp.startswith(b"pid=") else 0
-            if mark_slot:  # the marker rides as the stamp's second token (legacy readers skip it)
-                stamp = stamp[:mark_slot] + b"ouroboros_flock=... " + stamp[mark_slot:]  # placeholder, never won
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | binary, 0o644)
             try:  # Publish the PID before flock so a reclaimer need not judge a fresh file empty.
-                written = os.write(fd, stamp)
-                while mark_slot and 0 < written < len(stamp) and (count := os.write(fd, stamp[written:])) > 0:
-                    written += count
+                written = platform_lock_stamp.write_all(fd, stamp)
             except Exception:
-                written = 0
+                written = False
                 log.debug("Failed to write lock metadata to %s", lock_path, exc_info=True)
             try:
                 if enforced:
                     file_lock_exclusive_nb(fd)
             except OSError as exc:
+                if IS_WINDOWS and owner_aware_stale:
+                    platform_lock_stamp.retire(fd)  # no hold, but a reader can keep the file alive
                 if exc.errno not in _LOCK_HELD_ERRNOS:
                     release_exclusive_file_lock(lock_path, fd)  # ours, yet never a hold
                     log.warning("Kernel lock refused at %s (errno %s): no lock taken", lock_path, exc.errno)
                     return report("kernel_refused", exc)
             else:
+                marked = mark_slot and written and platform_lock_stamp.complete(fd, mark_slot, windows=IS_WINDOWS)
                 won, named = _lock_identity(fd)[:2], _lock_identity(lock_path)[:2]
+                blind_creator = not enforced and (not won or not named)
+                if owner_aware_stale and not marked and (IS_WINDOWS or blind_creator):
+                    fd = _ClearPidOnRelease(fd)  # a Windows reader or failed admission can leave the name behind
                 if won and won == named:
-                    if mark_slot and written == len(stamp):
-                        # A refused or partial fill leaves the held lock unmarked (PERSISTENCE).
-                        with contextlib.suppress(OSError):
-                            os.pwrite(fd, _POSIX_LOCK_WON, mark_slot)
                     report("acquired")
                     return fd
                 if not won or not named:
-                    with contextlib.suppress(OSError):
-                        if lock_path.read_bytes() == stamp:
-                            os.unlink(str(lock_path))
-                    os.close(fd)
-                    log.warning("Lock identity unreadable at %s: no lock taken", lock_path)
+                    release_exclusive_file_lock(lock_path, fd)
+                    log.warning("Lock identity unreadable at %s: no lock taken", lock_path.name)
                     return report("identity_unreadable")
             if IS_WINDOWS:  # a lock goes before its handle (see _win32_unlock)
                 file_unlock(fd)
-            os.close(fd)  # A racing evictor locked or removed our newly created name;
-            report("contention")  # creation alone is not ownership, so re-contend.
+            os.close(fd)
+            report("contention")  # A racing evictor locked or removed the new name.
         except (FileExistsError, PermissionError) as creation_error:
             permission_refused = isinstance(creation_error, PermissionError)
             report("permission" if permission_refused else "contention", creation_error if permission_refused else None)
             probe = evicting = winerror = None
             try:
-                if mark_owner or (enforced and writable_stale_probe):
+                if (mark_owner and not IS_WINDOWS) or (enforced and writable_stale_probe):
                     with contextlib.suppress(PermissionError, IsADirectoryError):
-                        probe = os.open(str(lock_path), os.O_RDWR)  # NFS may require this for LOCK_EX.
+                        probe = os.open(str(lock_path), os.O_RDWR | binary)  # NFS may require this for LOCK_EX.
                 if probe is None:
-                    probe = os.open(str(lock_path), os.O_RDONLY)
+                    probe = os.open(str(lock_path), os.O_RDONLY | binary)
                 with contextlib.ExitStack() as probe_hold:
                     probe_hold.callback(os.close, probe)
                     if IS_WINDOWS:
@@ -392,13 +403,12 @@ def acquire_exclusive_file_lock(
                     judged = _lock_identity(probe)
                     if not judged:
                         return report("identity_unreadable")
-                    # The bounded header precedes the free-form target (also used by _lock_holder).
-                    fields = os.read(probe, 512).partition(b"\n")[0].partition(b" target=")[0].split()
-                    owner_pid = ([int(f[4:]) for f in fields if f.startswith(b"pid=") and f[4:].isdigit()] or [0])[-1]
+                    owner_pid, born, completed = platform_lock_stamp.read(os.read(probe, 512), windows=IS_WINDOWS)
                     stale = (time.time() - judged[2] / 1e9) > stale_sec
-                    if owner_aware_stale and owner_pid > 0:
-                        stale = (mark_owner and fields[1:2] == [_POSIX_LOCK_WON] or not pid_is_alive(owner_pid)
-                                 or _born_apart(owner_pid, fields))  # still needs the same-inode flock below
+                    if owner_pid > 0 and mark_owner and completed:
+                        stale = True  # still needs the same-file kernel lock below
+                    elif owner_pid > 0 and owner_aware_stale:
+                        stale = _owner_gone(owner_pid, born)
                     if stale and enforced:
                         try:
                             file_lock_exclusive_nb(probe)
@@ -439,9 +449,7 @@ def acquire_exclusive_file_lock(
 
 
 def refresh_exclusive_file_lock(lock_path: pathlib.Path, lock_fd: Optional[int]) -> bool:
-    """Refresh only our held inode; False requires abandoning protected work.
-
-    Extends the stale-age clock without renewing a stolen/replaced lock."""
+    """Extend only our inode's stale-age clock. False requires abandoning protected work."""
     if lock_fd is None:
         return False
     held = _lock_identity(lock_fd)
@@ -456,45 +464,53 @@ def refresh_exclusive_file_lock(lock_path: pathlib.Path, lock_fd: Optional[int])
 
 
 def _unlink_lock_path(lock_path: pathlib.Path, held: Optional[tuple]) -> None:
-    """Unlink only the held identity (None means unconditional path-only cleanup). Retry transient Windows sharing
-    refusal within the bounded release window; leave a replaced path alone. See ARCHITECTURE §1 "Platform substrate"."""
+    """Retry Windows sharing refusals, rechecking identity each time (None means path-only cleanup)."""
     deadline = time.monotonic() + 2.0
     while True:
+        operation = "stat"
         try:
-            if held is None or (held and _lock_identity(lock_path)[:2] == held):
-                os.unlink(str(lock_path))
+            if held is not None:
+                named = lock_path.stat()
+                if not held:
+                    log.warning("Could not identify lock %s on release", lock_path.name)
+                    return
+                if (named.st_ino, named.st_dev) != held:
+                    return
+            operation = "unlink"
+            os.unlink(str(lock_path))
             return
         except Exception as exc:
             if IS_WINDOWS and isinstance(exc, PermissionError) and time.monotonic() < deadline:
                 time.sleep(0.005)
                 continue
             if not isinstance(exc, FileNotFoundError):
-                log.debug("Failed to unlink lock file %s", lock_path, exc_info=True)
+                log.warning("Failed to %s lock file %s (winerror %s, errno %s)", operation, lock_path.name,
+                            getattr(exc, "winerror", None), getattr(exc, "errno", None))
             return
 
 
 def release_exclusive_file_lock(lock_path: pathlib.Path, lock_fd: Optional[int]) -> None:
-    """Release only this descriptor's lock path, never a successor's. POSIX unlinks under the hold; Windows
-    unlocks/closes before identity-checked unlink. See ARCHITECTURE §1 "Platform substrate" for the sharing gap."""
+    """Unlink our file under the POSIX hold or after unlock and close on Windows (ARCHITECTURE §1)."""
     lock_path = pathlib.Path(lock_path)
     if lock_fd is None:
         return
     held = _lock_identity(lock_fd)[:2]
+    if isinstance(lock_fd, _ClearPidOnRelease):
+        platform_lock_stamp.retire(lock_fd)
     if IS_WINDOWS:
         file_unlock(lock_fd)
     else:
         _unlink_lock_path(lock_path, held)
     try:
         os.close(lock_fd)
-    except Exception:
-        log.debug("Failed to close lock fd %s for %s", lock_fd, lock_path, exc_info=True)
+    except Exception as exc:
+        log.warning("Failed to close lock file %s (errno %s)", lock_path.name, getattr(exc, "errno", None))
     if IS_WINDOWS:
         _unlink_lock_path(lock_path, held)
 
 
 def unlink_lockfile(lock_path: pathlib.Path) -> None:
-    """Best-effort cleanup for path-only locks whose fd was closed after acquire
-    (the same transient Windows refusal is retried, see :func:`_unlink_lock_path`)."""
+    """Best-effort cleanup for path-only locks whose fd was closed after acquire."""
     _unlink_lock_path(pathlib.Path(lock_path), None)
 
 

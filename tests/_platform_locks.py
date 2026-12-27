@@ -33,7 +33,8 @@ def refuse_creates(monkeypatch, lock, refusals, left=None, *, windows=True):
 
     clock = SimpleNamespace(time=time.time, monotonic=lambda: now[0], sleep=sleep)
     for name, value in (("IS_WINDOWS", windows), ("kernel_file_locks_enforced", lambda path: False),
-                        ("file_unlock", lambda fd: None), ("pid_is_alive", lambda pid: pid != 424242), ("time", clock)):
+                        ("file_unlock", lambda fd: None), ("pid_is_alive", lambda pid: pid != 424242),
+                        ("pid_provably_gone", lambda pid: pid == 424242), ("time", clock)):
         monkeypatch.setattr(platform, name, value)
     monkeypatch.setattr(os, "open", refusing)
     return seen
